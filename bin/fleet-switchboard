@@ -12730,6 +12730,23 @@ def format_status(report):
     return "\n".join(lines)
 
 
+def concise_status(report, now):
+    """The default `status` text (tools/status_render.py), or None when that module is not beside bin/ (the caller prints the legacy report)."""
+    try:
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "tools", "status_render.py")
+        spec = importlib.util.spec_from_file_location("status_render", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        rows, mtimes = mod.collect_files(state_dir_path())
+        seen = [e["observation"] for e in ((report.get("agents") or {}).get("list") or []) if e.get("observation")]
+        local = [o for o in seen if (o.get("fleet") or {}).get("role") != "caretaker" and not o.get("headless")]
+        return mod.render_status({"agents": seen, "floor_rows": rows, "now": now(), "mtimes": mtimes, "local_operators": len(local),
+                                  "decisions": report.get("decisions")})
+    except Exception as err:   # the legacy report is the fallback, and it is never silent: the cause goes to stderr
+        print("%s: status: the concise output failed (%s: %s); printing the full report" % (PROG, type(err).__name__, _one_line(str(err), 160)), file=sys.stderr)
+        return None
+
+
 def cmd_status(args, runner=subprocess.run, now=time.time):
     report = collect_status(runner, now)
     try:
@@ -12740,6 +12757,8 @@ def cmd_status(args, runner=subprocess.run, now=time.time):
         report["cloud"] = cloud_rows
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))
+    elif not getattr(args, "verbose", False) and (concise := concise_status(report, now)) is not None:
+        print(concise)
     else:
         print(format_status(report))
         try:
@@ -22692,6 +22711,7 @@ def add_core_parsers(sub):
     of them is no longer a line of the function that wires the registrars. Collected by name like every `add_<name>_parsers`; `build_parser` does not name it."""
     status = sub.add_parser("status", help="Config, clients, and every fleet agent with what is pending for it")
     status.add_argument("--json", action="store_true", help="Emit machine-readable JSON instead")
+    status.add_argument("--verbose", action="store_true", help="The full legacy report instead of the four concise sections")
     run = sub.add_parser("run", help="The daemon: observe, derive, decide, deliver, every poll seconds")
     run.add_argument("--once", action="store_true", help="One pass, then exit")
     run.add_argument("--poll", type=float, help="Seconds between passes (default: config poll_seconds)")

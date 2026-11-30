@@ -5,3 +5,7 @@
 Both call the cluster switchboard with a GET (`/v1/floor/sessions`, `/v1/floor/sessions/<id>/findings`) using the same URL and auth file as the other relay calls, and write nothing. A switchboard without these routes answers "not available on this switchboard". The logic is in `bin/floor_status.py`.
 
 The in-cluster switchboard serves exactly these two GET routes as a read-only proxy to the Floor controller (`FLOOR_HTTP_URL`): it checks the usual `X-Switchboard-Auth`, then forwards only those two path shapes (an id outside the allowed pattern is a 404; other methods on these routes are a 405) with the service auth header and, on the sessions route, only the `repo` query parameter. A non-JSON, oversize or unreachable upstream gives a one-line 502, logged with its cause. Nothing is writable. The limits (id pattern, body cap, timeout) live in `floor_proxy` in `tools/in-cluster-switchboard-server`.
+
+## `status` output
+
+`fleet-switchboard status` prints four short column-aligned sections (`tools/status_render.py`): caretakers, active cloud workers (running and queued, then the last 5 completed or failed with rc and landed sha, from `floor-live.json`), relay and local health (one line each for the cluster relay and `floor-live` freshness, from `tools/switchboard_health.py`, plus a local-operators line only when there are any) and one compact decisions line. It reads only what `status` already gathers and the two local state files. `status --verbose` prints the full legacy report; `--json` is unchanged.
