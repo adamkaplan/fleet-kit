@@ -56,7 +56,20 @@ class TestFloorProxy(unittest.TestCase):
         code, ans = self.call("GET", "/v1/floor/sessions?repo=acme/api&x=1")
         self.assertEqual((code, ans), (200, {"sessions": []}))
         self.assertEqual(self.seen[0][0], "/v1/floor/sessions?repo=acme%2Fapi")
-        self.assertEqual(self.seen[0][1:], ("svc-secret", None))
+        self.assertEqual(self.seen[0][1:], ("good", None))
+
+    def test_incoming_auth_forwarded_verbatim(self):
+        self.mod.floor_proxy("GET", "/v1/floor/sessions", "agent=a;session=s;secret=x", "svc-secret", lambda h, s: None)
+        self.assertEqual(self.seen[0][1], "agent=a;session=s;secret=x")
+
+    def test_configured_secret_is_wrapped_without_incoming_auth(self):
+        self.mod.floor_proxy("GET", "/v1/floor/sessions", None, "svc-secret", lambda h, s: None)
+        self.assertEqual(self.seen[0][1], "agent=switchboard;session=switchboard;secret=svc-secret")
+
+    def test_no_auth_at_all_sends_empty_header(self):
+        code, _ = self.mod.floor_proxy("GET", "/v1/floor/sessions", None, "", lambda h, s: None)
+        self.assertEqual(code, 200)
+        self.assertEqual(self.seen[0][1], "")
 
     def test_findings_route(self):
         self.assertEqual(self.call("GET", "/v1/floor/sessions/ses_a.1-b/findings")[0], 200)

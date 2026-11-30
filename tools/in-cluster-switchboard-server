@@ -988,6 +988,13 @@ FLOOR_ROUTE_RE = re.compile(r"^/v1/floor/sessions(?:/([A-Za-z0-9_.-]{1,128})/fin
 FLOOR_BODY_CAP = 256 * 1024
 
 
+def floor_auth_header(incoming_auth, secret):
+    """The caller's own header as received (Floor accepts the wrapped form); only without one, the service identity wrapped from the secret."""
+    if incoming_auth:
+        return incoming_auth
+    return "agent=switchboard;session=switchboard;secret=" + secret if secret else ""
+
+
 def floor_proxy(method, raw_path, incoming_auth, secret, verify):
     """Read-only proxy of two Floor controller GET routes; returns (status, json payload). Never raises."""
     from urllib.parse import parse_qs, urlencode, urlsplit
@@ -1005,7 +1012,7 @@ def floor_proxy(method, raw_path, incoming_auth, secret, verify):
     repo = parse_qs(parts.query).get("repo")
     if repo and not match.group(1):
         url += "?" + urlencode({"repo": repo[0]})
-    req = urllib.request.Request(url, method="GET", headers={"X-Switchboard-Auth": secret or incoming_auth or ""})
+    req = urllib.request.Request(url, method="GET", headers={"X-Switchboard-Auth": floor_auth_header(incoming_auth, secret)})
     try:
         try:
             resp = urllib.request.urlopen(req, timeout=5)
