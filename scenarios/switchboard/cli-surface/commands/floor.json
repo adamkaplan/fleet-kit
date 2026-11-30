@@ -1,0 +1,4 @@
+{
+ "command": "floor",
+ "help": "usage: fleet-switchboard floor [-h] {status,findings} ... positional arguments: {status,findings} status Active and recent author sessions, one per line findings A session's redacted findings and check failures options: -h, --help show this help message and exit"
+}

@@ -1,0 +1,121 @@
+"""floor status / floor findings: rows, the --repo filter, an empty list, findings, a bad id, HTTP errors, a 404."""
+import importlib.util
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+_spec = importlib.util.spec_from_file_location("floor_status", REPO / "bin" / "floor_status.py")
+fs = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(fs)
+
+
+class HttpFail(Exception):
+    def __init__(self, status, text):
+        super().__init__(text)
+        self.status = status
+
+
+SESSIONS = {"sessions": [
+    {"name": "widget-1", "repo": "acme-org/widget-service", "state": "running", "round": 2, "rc": None, "landed_sha": None, "reason": "waiting\nfor checks"},
+    {"name": "widget-2", "repo": "acme-org/other", "state": "done", "round": 1, "rc": 0, "landed_sha": "abc1234", "reason": "landed"}]}
+
+
+def fake(answer=None, error=None):
+    calls = []
+
+    def get(path):
+        calls.append(path)
+        if error:
+            raise error
+        return answer
+    get.calls = calls
+    return get
+
+
+def run(args, get):
+    lines, errors = [], []
+    out = lambda text, err=False: (errors if err else lines).append(text)
+    code = fs.status(get, args[2] if len(args) > 2 else None, out) if args[0] == "status" else fs.findings(get, args[1], out)
+    return code, lines, errors
+
+
+class TestFloorStatus(unittest.TestCase):
+    def test_rows(self):
+        get = fake(SESSIONS)
+        code, lines, _ = run(["status"], get)
+        self.assertEqual((code, get.calls), (0, ["/v1/floor/sessions"]))
+        self.assertEqual(len(lines), 2)
+        for word in ("widget-1", "running", "round=2", "waiting for checks"):
+            self.assertIn(word, lines[0])
+        self.assertIn("sha=abc1234", lines[1])
+
+    def test_repo_filter(self):
+        _, lines, _ = run(["status", "--repo", "acme-org/other"], fake(SESSIONS))
+        self.assertEqual(len(lines), 1)
+        self.assertIn("widget-2", lines[0])
+
+    def test_empty(self):
+        code, lines, _ = run(["status"], fake({"sessions": []}))
+        self.assertEqual(code, 0)
+        self.assertEqual(lines, ["no floor sessions"])
+
+    def test_answer_without_sessions_is_an_error(self):
+        code, lines, errors = run(["status"], fake({"error": "nope"}))
+        self.assertEqual((code, lines, len(errors)), (1, [], 1))
+
+    def test_findings_quotes_id(self):
+        get = fake({"findings": "lint: 2 errors"})
+        code, lines, _ = run(["findings", "ses_example 1"], get)
+        self.assertEqual((code, lines), (0, ["lint: 2 errors"]))
+        self.assertEqual(get.calls, ["/v1/floor/sessions/ses_example%201/findings"])
+
+    def test_bad_id(self):
+        for bad in ("", "a/b"):
+            get = fake({})
+            code, _, errors = run(["findings", bad], get)
+            self.assertEqual((code, get.calls, len(errors)), (1, [], 1))
+
+    def test_http_error_one_line(self):
+        code, lines, errors = run(["status"], fake(error=HttpFail(500, "Floor answered HTTP 500")))
+        self.assertEqual((code, lines, len(errors)), (1, [], 1))
+        self.assertIn("500", errors[0])
+        self.assertNotIn("\n", errors[0])
+
+    def test_404(self):
+        code, _, errors = run(["findings", "ses_example"], fake(error=HttpFail(404, "x")))
+        self.assertEqual(code, 1)
+        self.assertIn("not available on this switchboard", errors[0])
+
+
+class TestFloorCommand(unittest.TestCase):
+    """The CLI wiring: the real parser and cmd_floor with a fake transport."""
+    @classmethod
+    def setUpClass(cls):
+        import importlib.machinery
+        loader = importlib.machinery.SourceFileLoader("sb_floor_cmd", str(REPO / "bin" / "fleet-switchboard"))
+        spec = importlib.util.spec_from_loader("sb_floor_cmd", loader)
+        cls.sb = importlib.util.module_from_spec(spec)
+        loader.exec_module(cls.sb)
+
+    def call(self, words, get):
+        import argparse
+        parser = argparse.ArgumentParser()
+        self.sb.add_floor_parsers(parser.add_subparsers(dest="action"))
+        args = parser.parse_args(words)
+        return self.sb.cmd_floor(args, None, None, get=get)
+
+    def test_status_with_repo(self):
+        get = fake(SESSIONS)
+        self.assertEqual(self.call(["floor", "status", "--repo", "acme-org/other"], get), 0)
+        self.assertEqual(get.calls, ["/v1/floor/sessions"])
+
+    def test_findings_path_and_bad_id(self):
+        get = fake({"findings": "x"})
+        self.assertEqual(self.call(["floor", "findings", "ses_example"], get), 0)
+        self.assertEqual(get.calls, ["/v1/floor/sessions/ses_example/findings"])
+        self.assertEqual(self.call(["floor", "findings", "a/b"], get), 1)
+        self.assertEqual(len(get.calls), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

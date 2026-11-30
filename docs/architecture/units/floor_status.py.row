@@ -1,0 +1,1 @@
+| `floor_status.py` | 0 | read-only views of the Floor author sessions (`floor status`, `floor findings`): rows, redacted findings text, one-line errors | |
