@@ -1539,7 +1539,7 @@ def _live_row(record, found, state):
     return {"name": r("worker"), "session": r("session"), "repo": r("repo"), "issue": r("issue") or g("issue"), "branch": r("branch") or g("branch"),
             "mode": r("mode") or ("orchestrator" if r("agent") in NOT_AUTHORS else "author"), "agent": r("agent") or g("agent"),
             "state": state or r("floor_state") or "running", "busy": bool(g("busy", True)), "rounds": g("rounds") if isinstance(g("rounds"), int) else 1,
-            "started_at": g("started_at") or r("started_at"), "summary": brief_summary(g("title") or r("summary"), r("branch") or g("branch") or "")}
+            "started_at": g("started_at") or r("started_at"), "last_output_at": g("last_output_at"), "summary": brief_summary(g("title") or r("summary"), r("branch") or g("branch") or "")}
 def floor_watch_sync(state_dir, records, engine=None):
     """Read the Floor controller's sessions (the source of truth for backend=floor): audit `cloud.stopped` once for a finished session and add a virtual record for a session no local file holds. Never raises: an offline pass is not broken by it."""
     try:
