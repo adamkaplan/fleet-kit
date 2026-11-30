@@ -35,9 +35,19 @@ def _section(title, lines):
     return [title] + lines
 
 
-def caretakers_section(agents):
-    """`agents`: observation dicts ({"name", "status", "fleet": {...}}). Rows for those whose role is caretaker."""
+def is_caretaker(row):
+    """True for a floor-live row that is a cloud Caretaker (an orchestrator), not an author or swarm worker. The one definition for floor rows; agent observations use fleet.role."""
+    if not isinstance(row, dict):
+        return False
+    return row.get("mode") == "orchestrator" or row.get("agent") in ("caretaker", "orchestrator") or str(row.get("session") or row.get("name") or "").startswith("ct-")
+
+
+def caretakers_section(agents, floor_rows=()):
+    """`agents`: observation dicts ({"name", "status", "fleet": {...}}) whose role is caretaker; `floor_rows`: floor-live rows where is_caretaker holds."""
     rows = []
+    named = {str(a.get("name")) for a in agents if isinstance(a, dict) and (a.get("fleet") or {}).get("role") == "caretaker"}
+    for r in sorted((r for r in floor_rows if is_caretaker(r) and str(r.get("session") or r.get("name")) not in named), key=lambda r: str(r.get("session") or r.get("name"))):
+        rows.append([r.get("session") or r.get("name"), r.get("repo"), _state(r) or r.get("status"), r.get("rounds", r.get("round"))])
     for seen in sorted((a for a in agents if isinstance(a, dict) and (a.get("fleet") or {}).get("role") == "caretaker"), key=lambda a: str(a.get("name"))):
         fleet = seen.get("fleet") or {}
         rows.append([seen.get("name"), fleet.get("repo"), seen.get("status"), fleet.get("rounds", fleet.get("round"))])
@@ -57,7 +67,7 @@ def _order(row):
 
 def workers_section(rows, cap=RECENT_CAP):
     """`rows`: the floor-live.json session rows. Running/queued first, then the last `cap` completed or failed ones."""
-    rows = [r for r in rows if isinstance(r, dict)]
+    rows = [r for r in rows if isinstance(r, dict) and not is_caretaker(r)]
     active = [r for r in rows if _state(r) in ACTIVE_STATES]
     done = sorted((r for r in rows if _state(r) in DONE_STATES), key=_order)[-cap:] if cap else []
     if not active and not done:
@@ -73,12 +83,20 @@ def _age(seconds):
     return "%ds" % seconds if seconds < 120 else "%dm" % (seconds // 60) if seconds < 7200 else "%dh" % (seconds // 3600)
 
 
-def health_section(now, mtimes, local_operators=0):
-    """One line for the cluster relay, one for floor-live (both through switchboard_health.check_freshness), and a local-operators line when there are any."""
+def health_section(now, mtimes, local_operators=0, relay=None):
+    """`relay`: {"ok", "source", "age_s"} probed by the caller, or None to judge by the relay mtime alone. One line for the cluster relay, one for floor-live (both through switchboard_health.check_freshness), and a local-operators line when there are any."""
     bad = dict(_health().check_freshness(now, mtimes))
     lines = []
     for label, key in (("cluster relay", "relay"), ("floor-live", "floor-live")):
-        if key in bad:
+        if key == "relay" and relay is not None:
+            age = relay.get("age_s")
+            if not relay.get("ok"):
+                state = "missing"
+            elif age is not None and age > _health().STALL_BOUND_S:
+                state = "stale: %s old (via %s)" % (_age(age), relay.get("source"))
+            else:
+                state = "ok via %s%s" % (relay.get("source"), " (%s old)" % _age(age) if age is not None else "")
+        elif key in bad:
             state = bad[key]
         else:
             state = "fresh (%s old)" % _age(now - mtimes[key])
@@ -106,9 +124,9 @@ def decisions_section(decisions):
 
 def render_status(data):
     """`data`: {"agents": [observation dicts], "floor_rows": [...], "now": epoch, "mtimes": {"relay", "floor-live"}, "local_operators": int, "decisions": {...}}."""
-    blocks = [caretakers_section(data.get("agents") or []),
+    blocks = [caretakers_section(data.get("agents") or [], data.get("floor_rows") or []),
               workers_section(data.get("floor_rows") or []),
-              health_section(data.get("now") or 0, data.get("mtimes") or {}, data.get("local_operators") or 0),
+              health_section(data.get("now") or 0, data.get("mtimes") or {}, data.get("local_operators") or 0, data.get("relay")),
               decisions_section(data.get("decisions"))]
     return "\n\n".join("\n".join(b) for b in blocks)
 

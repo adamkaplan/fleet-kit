@@ -12730,6 +12730,30 @@ def format_status(report):
     return "\n".join(lines)
 
 
+def probe_relay(state_dir, mtimes, now, healthy=None):
+    """{"ok", "source", "age_s"}: the relay state file, else the local pane-relay /healthz, else a fresh floor-live.json. Never raises."""
+    def note(err):
+        print("%s: status: relay probe: %s: %s" % (PROG, type(err).__name__, _one_line(str(err), 160)), file=sys.stderr)
+    try:
+        m = os.stat(os.path.join(str(state_dir), "switchboard-relay.json")).st_mtime
+        return {"ok": True, "source": "switchboard-relay.json", "age_s": max(0, int(now - m))}
+    except FileNotFoundError:
+        pass
+    except Exception as err:
+        note(err)
+    try:
+        if healthy is None:
+            healthy = load_module("cloud_worker").bind(globals()).cloud_floor._healthy
+        if healthy():
+            return {"ok": True, "source": "pane-relay healthz", "age_s": None}
+    except Exception as err:
+        note(err)
+    m = (mtimes or {}).get("floor-live")
+    if m is not None and now - m <= 120:
+        return {"ok": True, "source": "floor-live", "age_s": max(0, int(now - m))}
+    return {"ok": False, "source": "", "age_s": None}
+
+
 def concise_status(report, now):
     """The default `status` text (tools/status_render.py), or None when that module is not beside bin/ (the caller prints the legacy report)."""
     try:
@@ -12741,7 +12765,7 @@ def concise_status(report, now):
         seen = [e["observation"] for e in ((report.get("agents") or {}).get("list") or []) if e.get("observation")]
         local = [o for o in seen if (o.get("fleet") or {}).get("role") != "caretaker" and not o.get("headless")]
         return mod.render_status({"agents": seen, "floor_rows": rows, "now": now(), "mtimes": mtimes, "local_operators": len(local),
-                                  "decisions": report.get("decisions")})
+                                  "relay": probe_relay(state_dir_path(), mtimes, now()), "decisions": report.get("decisions")})
     except Exception as err:   # the legacy report is the fallback, and it is never silent: the cause goes to stderr
         print("%s: status: the concise output failed (%s: %s); printing the full report" % (PROG, type(err).__name__, _one_line(str(err), 160)), file=sys.stderr)
         return None

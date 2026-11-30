@@ -70,6 +70,56 @@ class TestStatusRender(unittest.TestCase):
         self.assertIn("local operators", with_ops[3])
         self.assertEqual(with_ops[1].index("fresh"), with_ops[3].index("2"))
 
+    def test_caretaker_rows_split_from_workers(self):
+        ct = {"session": "ct-abc-p3ok", "mode": "orchestrator", "agent": "caretaker", "repo": "acme-org/widget-service", "state": "running"}
+        author = {"name": "widget-1", "repo": "acme-org/widget-api", "state": "running", "agent": "author"}
+        self.assertTrue(sr.is_caretaker(ct))
+        self.assertFalse(sr.is_caretaker(author))
+        self.assertTrue(sr.is_caretaker({"session": "ct-x"}))
+        self.assertTrue(sr.is_caretaker({"agent": "orchestrator"}))
+        text = "\n".join(sr.render_status({"floor_rows": [ct, author], "now": 1, "mtimes": {}}).splitlines())
+        caretakers, workers = text.split("Active Cloud Workers")
+        self.assertIn("ct-abc-p3ok", caretakers)
+        self.assertNotIn("ct-abc-p3ok", workers)
+        self.assertIn("widget-1", workers)
+        self.assertNotIn("widget-1", caretakers)
+        self.assertNotIn("none", caretakers)
+
+    def test_caretakers_none_only_without_any(self):
+        self.assertEqual(sr.caretakers_section([], [{"name": "widget-1", "agent": "author"}]), ["Caretakers", "  none"])
+
+    def test_relay_ok_from_probe_sources(self):
+        for source in ("floor-live", "pane-relay healthz"):
+            text = "\n".join(sr.health_section(1000, {"floor-live": 995}, 0, {"ok": True, "source": source, "age_s": 5}))
+            self.assertIn("ok via %s" % source, text)
+            self.assertNotIn("missing", text.splitlines()[1])
+
+    def test_relay_missing_when_probe_fails(self):
+        self.assertIn("missing", sr.health_section(1000, {"floor-live": 995}, 0, {"ok": False, "source": "", "age_s": None})[1])
+
+    def test_relay_stale_file_is_not_ok(self):
+        line = sr.health_section(1000, {"floor-live": 995}, 0, {"ok": True, "source": "switchboard-relay.json", "age_s": 36000})[1]
+        self.assertIn("stale", line)
+        self.assertNotIn("ok", line)
+
+    def test_probe_relay_sources(self):
+        loader = importlib.machinery.SourceFileLoader("fsw_probe", str(REPO / "bin" / "fleet-switchboard"))
+        mod = types.ModuleType("fsw_probe")
+        mod.__file__ = str(REPO / "bin" / "fleet-switchboard")
+        loader.exec_module(mod)
+        no, yes = (lambda: False), (lambda: True)
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(mod.probe_relay(d, {"floor-live": 990}, 1000, no)["source"], "floor-live")
+            self.assertEqual(mod.probe_relay(d, {}, 1000, yes)["source"], "pane-relay healthz")
+            self.assertFalse(mod.probe_relay(d, {"floor-live": 0}, 1000, no)["ok"])
+            (Path(d) / "switchboard-relay.json").write_text("{}")
+            self.assertEqual(mod.probe_relay(d, {}, 1000, no)["source"], "switchboard-relay.json")
+
+    def test_caretaker_in_both_sources_listed_once(self):
+        ct = {"session": "ct-abc", "mode": "orchestrator"}
+        lines = sr.caretakers_section([caretaker("ct-abc")], [ct])
+        self.assertEqual(sum("ct-abc" in l for l in lines), 1)
+
     def test_health_missing(self):
         self.assertIn("missing", "\n".join(sr.health_section(1000, {})))
 
