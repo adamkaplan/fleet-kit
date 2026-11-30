@@ -38,6 +38,23 @@ class TestSwitchboardHealth(unittest.TestCase):
         got = sh.check_silent_turns(1000, [{"name": "a", "busy": True, "last_output_at": None}])
         self.assertEqual([n for n, _ in got], ["a"])
 
+    def test_churn_flagged_at_threshold(self):
+        rows = [{"name": "w", "state": "done", "started_at": 900 + i} for i in range(3)]
+        self.assertEqual([n for n, _ in sh.check_churn(1000, rows)], ["w"])
+
+    def test_churn_below_threshold_ok(self):
+        rows = [{"name": "w", "state": "failed", "started_at": 900 + i} for i in range(2)]
+        self.assertEqual(sh.check_churn(1000, rows), [])
+
+    def test_churn_old_rows_ignored(self):
+        rows = [{"name": "w", "state": "failed", "started_at": 1 + i} for i in range(5)]
+        rows.append({"name": "w", "state": "failed", "started_at": None})
+        self.assertEqual(sh.check_churn(5000, rows), [])
+
+    def test_churn_suffix_stripping_groups(self):
+        rows = [{"name": n, "state": "done", "started_at": 990} for n in ("w", "w-v2", "w-r3")]
+        self.assertEqual([n for n, _ in sh.check_churn(1000, rows)], ["w"])
+
     def _main_with_live(self, text):
         import io
         from contextlib import redirect_stdout
@@ -64,6 +81,27 @@ class TestSwitchboardHealth(unittest.TestCase):
             code, out = self._main_with_live(text)
             self.assertEqual(code, 1)
             self.assertIn("unparseable", out)
+
+    def test_main_reports_churn(self):
+        now = time.time()
+        rows = ",".join('{"name": "w-v%d", "busy": false, "started_at": %s}' % (i, now - 10) for i in range(3))
+        code, out = self._main_with_live('{"sessions": [%s]}' % rows)
+        self.assertEqual(code, 1)
+        self.assertIn("w: churn", out)
+
+    def test_main_bad_started_at_reported(self):
+        code, out = self._main_with_live('{"sessions": [{"name": "w", "busy": false, "started_at": "x"}]}')
+        self.assertEqual(code, 1)
+        self.assertIn("row 0", out)
+
+    def test_churn_failed_rows_flagged(self):
+        rows = [{"name": "w", "state": "failed", "started_at": 900 + i} for i in range(4)]
+        self.assertIn("failed", sh.check_churn(1000, rows)[0][1])
+
+    def test_churn_custom_base_name_pattern(self):
+        rows = [{"name": "w.%d" % i, "state": "done", "started_at": 990} for i in range(3)]
+        self.assertEqual(sh.check_churn(1000, rows), [])
+        self.assertEqual([n for n, _ in sh.check_churn(1000, rows, base_name_re=r"\.\d+$")], ["w"])
 
     def test_main_malformed_row_reported(self):
         code, out = self._main_with_live('{"sessions": [{"busy": true}]}')
