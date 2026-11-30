@@ -43,6 +43,11 @@ def _landed(row):
     return isinstance(sha, str) and bool(sha.strip())
 
 
+def is_landing(row):
+    """The one definition of a landing for the HUD modules: `landed_sha` is a non-empty string."""
+    return isinstance(row, dict) and _landed(row)
+
+
 def _finished(row):
     return _landed(row) or row.get("state") in _FINISHED
 
