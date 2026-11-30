@@ -1815,6 +1815,31 @@ class TestFloorAuthority(FloorCase):
         self.assertEqual(reasons, [("done", 0), ("failed", 1)])
         self.assertIn("widget-api", [r["worker"] for r in records])
 
+    def _http_watch(self, get):
+        self.floor.TRANSPORT = types.SimpleNamespace()   # HTTP-style: no _state, no works
+        records = [{"worker": "widget-api-1-auth", "backend": "floor", "work_id": "w-1", "repo": "acme-org/widget-service", "agent": "coder", "mode": "author"}]
+        with mock.patch.object(self.m, "save_record", lambda *a: None), mock.patch.object(self.floor, "_observe", lambda record: {"state": "running"}), mock.patch.object(sb, "floor_get", get):
+            self.floor.floor_watch_sync(self.state, records, None)
+        return json.loads((Path(str(self.state)) / "floor-live.json").read_text())
+
+    def test_watch_sync_http_lists_untracked_active_sessions_once(self):
+        rows = [{"work_id": "w-1", "name": "widget-api-1-auth", "state": "running", "repo": "acme-org/widget-service"},
+                {"work_id": "w-2", "name": "widget-api-2-cache", "state": "running", "repo": "acme-org/widget-service", "round": 2},
+                {"work_id": "w-3", "name": "widget-api-3-old", "state": "done", "repo": "acme-org/widget-service"},
+                {"work_id": "w-4", "name": "widget-orch", "state": "running", "repo": "acme-org/widget-service", "agent": "orchestrator"},
+                {"work_id": "w-5", "name": "widget-ra", "state": "running", "repo": "acme-org/widget-service", "mode": "research-assistant"}]
+        body = self._http_watch(lambda path: {"sessions": rows})
+        self.assertEqual(sorted(r["name"] for r in body["sessions"]), ["widget-api-1-auth", "widget-api-2-cache"])
+
+    def test_watch_sync_http_error_still_writes_the_file(self):
+        def boom(path):
+            raise RuntimeError("HTTP Error 404")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            body = self._http_watch(boom)
+        self.assertEqual([r["name"] for r in body["sessions"]], ["widget-api-1-auth"])
+        self.assertEqual(err.getvalue().count("session list was not read"), 1)
+
     def test_watch_sync_writes_only_live_sessions_to_floor_live(self):
         class T:
             works = {"w-1": {"state": "done"}, "w-2": {"state": "running", "title": "Fix the auth flow", "busy": True},

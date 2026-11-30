@@ -6823,6 +6823,11 @@ def floor_get(path):
     return cloud_floor._parse(cloud_floor._request("GET", config["url"].rstrip("/") + path, None, headers)[1])
 
 
+def floor_live_sessions():
+    """The Floor controller's sessions for the live-state sync ({} and one warning on an error)."""
+    return load_module("floor_status").live_sessions(floor_get)
+
+
 def cmd_floor(args, runner, now, get=None):
     mod = load_module("floor_status")
     out = lambda text, err=False: print(text, file=sys.stderr if err else sys.stdout)

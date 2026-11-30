@@ -1546,7 +1546,7 @@ def floor_watch_sync(state_dir, records, engine=None):
         held = transport()
         sessions = held._state()["sessions"] if hasattr(held, "_state") else getattr(held, "works", None)
         if sessions is None and not hasattr(held, "_state"):
-            sessions = {}   # a transport with no session map (HTTP): each record is observed one by one below
+            sessions = D["H"]["floor_live_sessions"]()   # no session map (HTTP): the controller's session list ({} on an error); each record is also observed below
         if not isinstance(sessions, dict):
             return records
         sessions = {k: v for k, v in sessions.items() if isinstance(v, dict)}
