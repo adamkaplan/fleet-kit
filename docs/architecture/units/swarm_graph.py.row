@@ -1,0 +1,1 @@
+| `swarm_graph.py` | 0 | a swarm description (seats, tasks, /btw edges, nano_aiu, cost) as a JSON graph and an ASCII picture (`status --swarm`) | |

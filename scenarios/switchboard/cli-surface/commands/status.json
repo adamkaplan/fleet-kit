@@ -1,4 +1,4 @@
 {
  "command": "status",
- "help": "usage: fleet-switchboard status [-h] [--json] [--verbose] options: -h, --help show this help message and exit --json Emit machine-readable JSON instead --verbose The full legacy report instead of the four concise sections"
+ "help": "usage: fleet-switchboard status [-h] [--json] [--swarm FILE] [--verbose] options: -h, --help show this help message and exit --json Emit machine-readable JSON instead --swarm FILE Print the swarm description in FILE (JSON) as a graph: ASCII, or JSON with --json --verbose The full legacy report instead of the four concise sections"
 }

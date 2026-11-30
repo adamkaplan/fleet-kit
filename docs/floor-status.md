@@ -9,3 +9,5 @@ The in-cluster switchboard serves exactly these two GET routes as a read-only pr
 ## `status` output
 
 `fleet-switchboard status` prints four short column-aligned sections (`tools/status_render.py`): caretakers, active cloud workers (running and queued, then the last 5 completed or failed with rc and landed sha, from `floor-live.json`), relay and local health (one line each for the cluster relay and `floor-live` freshness, from `tools/switchboard_health.py`, plus a local-operators line only when there are any) and one compact decisions line. It reads only what `status` already gathers and the two local state files. `status --verbose` prints the full legacy report; `--json` is unchanged.
+
+`fleet-switchboard status --swarm FILE` prints a swarm description (JSON) as a small ASCII graph, or a JSON graph with `--json`. It reads only FILE; the data shape is in the docstring of `bin/swarm_graph.py`.
