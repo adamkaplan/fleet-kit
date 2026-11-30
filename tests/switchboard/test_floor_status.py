@@ -49,6 +49,26 @@ class TestFloorStatus(unittest.TestCase):
             self.assertIn(word, lines[0])
         self.assertIn("sha=abc1234", lines[1])
 
+    def test_live_controller_shape(self):
+        answer = {"sessions": [
+            {"session_id": "ses_example1", "repo": "acme-org/widget-service", "ref": "main", "mode": "author", "state": "running", "round_num": 2,
+             "candidate_sha": "cand111", "landed_sha": None, "updated_at": "2025-01-01T00:00:00Z"},
+            {"session_id": "ses_example2", "repo": "acme-org/widget-service", "ref": "fix", "mode": "author", "state": "landed", "round_num": 3,
+             "candidate_sha": "cand222", "landed_sha": "land222", "updated_at": "2025-01-02T00:00:00Z"}]}
+        lines = fs.format_status_rows(answer)
+        self.assertEqual(len(lines), 2)
+        for line, parts in zip(lines, (("ses_example1", "main", "running", "round=2", "sha=cand111"), ("ses_example2", "fix", "landed", "round=3", "sha=land222"))):
+            for part in parts + ("acme-org/widget-service",):
+                self.assertIn(part, line)
+            for col in line.split("  ")[:5]:
+                self.assertNotEqual(col, "-")
+        live = fs.live_sessions(lambda path: answer)
+        self.assertEqual(sorted(live), ["ses_example1", "ses_example2"])
+        one = live["ses_example1"]
+        self.assertEqual((one["branch"], one["rounds"], one["repo"], one["mode"], one["state"], one["worker"], one["busy"], one["started_at"]),
+                         ("main", 2, "acme-org/widget-service", "author", "running", "ses_example1", True, "2025-01-01T00:00:00Z"))
+        self.assertFalse(live["ses_example2"]["busy"])
+
     def test_repo_filter(self):
         _, lines, _ = run(["status", "--repo", "acme-org/other"], fake(SESSIONS))
         self.assertEqual(len(lines), 1)

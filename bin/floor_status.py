@@ -37,21 +37,36 @@ def live_sessions(get, err_out=None):
         return {}
     out = {}
     for row in rows:
-        key = row.get("work_id") or row.get("session") or row.get("id")
+        f = _fields(row)
+        key = f["id"]
         if isinstance(key, str) and key:
-            out[key] = {"state": row.get("state"), "worker": row.get("name"), "title": row.get("title") or row.get("name"), "repo": row.get("repo"),
-                        "issue": row.get("issue"), "branch": row.get("branch"), "busy": row.get("busy", True), "agent": row.get("agent"), "mode": row.get("mode"),
-                        "rounds": row.get("rounds") if isinstance(row.get("rounds"), int) else row.get("round"), "started_at": row.get("started_at"),
-                        "landed_sha": row.get("landed_sha"), "error": row.get("reason") if row.get("state") == "failed" else None, "session": key}
+            name = row.get("name") or row.get("title") or key
+            out[key] = {"state": f["state"], "worker": name, "title": row.get("title") or name, "repo": f["repo"],
+                        "issue": row.get("issue"), "branch": f["ref"], "busy": row.get("busy", f["state"] not in _FINISHED),
+                        "agent": row.get("agent"), "mode": row.get("mode"), "rounds": f["round"],
+                        "started_at": row.get("started_at") or row.get("updated_at"),
+                        "landed_sha": row.get("landed_sha"), "error": row.get("reason") if f["state"] == "failed" else None, "session": key}
     return out
 
 
+_FINISHED = ("landed", "completed", "merged", "done", "failed", "retired", "cancelled", "canceled", "closed", "abandoned")
+
+
+def _fields(row):
+    """One reading of a session row, the controller's shape or the older one: id, repo, ref, state, round, sha."""
+    rounds = row.get("rounds") if isinstance(row.get("rounds"), int) else row.get("round_num", row.get("round"))
+    return {"id": row.get("session_id") or row.get("work_id") or row.get("session") or row.get("id") or row.get("name"), "repo": row.get("repo"),
+            "ref": row.get("ref") or row.get("branch"), "state": row.get("state"), "round": rounds, "sha": row.get("landed_sha") or row.get("candidate_sha")}
+
+
 def format_status_rows(answer, repo=None):
-    """One line per session: name, state, round, rc, landed_sha, reason. `repo` keeps only that repository's sessions."""
+    """One line per session: id, repo (unless filtered), ref, state, round, rc (when known), sha, reason. `repo` keeps only that repository's sessions."""
     out = []
     for row in session_rows(answer, repo):
-        out.append("  ".join([_text(row.get("name"), 80), _text(row.get("state"), 30), "round=" + _text(row.get("round"), 10),
-                              "rc=" + _text(row.get("rc"), 10), "sha=" + _text(row.get("landed_sha"), 40), _text(row.get("reason"))]))
+        f = _fields(row)
+        cols = [_text(f["id"], 80)] + ([] if repo else [_text(f["repo"], 80)]) + [_text(f["ref"], 80), _text(f["state"], 30), "round=" + _text(f["round"], 10)]
+        cols += ["rc=" + _text(row.get("rc"), 10)] if row.get("rc") is not None else []
+        out.append("  ".join(cols + ["sha=" + _text(f["sha"], 40), _text(row.get("reason"))]))
     return out
 
 
