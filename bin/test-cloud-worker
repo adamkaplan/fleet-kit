@@ -658,7 +658,7 @@ class TestCloudWorkerLifecycle(Base):
         self.assertEqual(code, 0, err)
         self.assertIn("assistant: ack: please rebase", out)
 
-        code, out, err = self.main("status")
+        code, out, err = self.main("status", "--verbose")
         self.assertEqual(code, baseline, err)   # a cloud worker adds no failure of its own (the base status reflects the daemon and herdr: absent here)
         self.assertIn("cloud coder7: pod/coder7-7f9c, phase running, about $0.07 so far", out)
 
@@ -946,7 +946,7 @@ class TestWiring(Base):
             self.assertEqual(len(after), before + 1, argv)
             self.assertEqual(self.pf_alive(), [], argv)
             self.assertNothingKept()
-        self.assertIn("answers", self.main("status")[1])
+        self.assertIn("answers", self.main("status", "--verbose")[1])
 
     def test_s3_retire_normal_and_a_failing_end_hook(self):
         self.assertEqual(self.launch()[0], 0)
@@ -1553,7 +1553,7 @@ class TestStopAndStatus(Base):
         os.chmod(str(path), 0o600)
         probes = lambda: len([c for c in self.stub_calls() if c[0] == "status"])
         before = probes()
-        code, out, err = self.main("status")
+        code, out, err = self.main("status", "--verbose")
         self.assertIn("past its hard deadline", out + err)
         self.assertEqual(probes(), before)
 
