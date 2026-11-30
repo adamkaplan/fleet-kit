@@ -139,5 +139,42 @@ class TestSwitchboardHealth(unittest.TestCase):
             self.assertNotIn("relay: missing", out.getvalue())
 
 
+class TestIdleCaretaker(unittest.TestCase):
+    CT = {"name": "ct-a", "mode": "caretaker", "state": "working", "open_work": 2, "last_worker_at": 0, "issue": 7}
+
+    def test_idle_flagged_after_30m(self):
+        got = sh.check_idle_caretakers(1900, [self.CT], [])
+        self.assertEqual(got, [("ct-a", "IDLE_CARETAKER: no active worker for 31m")])
+
+    def test_below_threshold_ok(self):
+        self.assertEqual(sh.check_idle_caretakers(1800, [self.CT], []), [])
+
+    def test_parked_and_awaiting_user_ignored(self):
+        for st in ("parked", "awaiting-user"):
+            self.assertEqual(sh.check_idle_caretakers(9000, [dict(self.CT, state=st)], []), [])
+        self.assertEqual(sh.check_idle_caretakers(9000, [dict(self.CT, open_work=0)], []), [])
+
+    def test_active_worker_clears(self):
+        self.assertEqual(sh.check_idle_caretakers(9000, [self.CT], [{"name": "w", "caretaker": "ct-a", "state": "running"}]), [])
+        self.assertEqual(sh.check_idle_caretakers(9000, [self.CT], [{"name": "w", "issue": 7, "state": "running"}]), [])
+        self.assertEqual(len(sh.check_idle_caretakers(9000, [self.CT], [{"name": "w", "issue": 8}, {"bad": 1}])), 1)
+
+    def test_json_shape(self):
+        import io
+        import json
+        from contextlib import redirect_stdout
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "relay").write_text("x")
+            rows = [dict(self.CT, last_worker_at=time.time() - 4000, busy=False)]
+            Path(d, "floor-live.json").write_text(json.dumps({"sessions": rows}))
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc = sh.main([d, "--json"])
+            data = json.loads(out.getvalue())
+            self.assertEqual(rc, 1)
+            self.assertEqual(data["idle_caretakers"], ["ct-a"])
+            self.assertEqual(set(data["problems"][0]), {"check", "name", "reason"})
+
+
 if __name__ == "__main__":
     unittest.main()
