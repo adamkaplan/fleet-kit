@@ -1,0 +1,92 @@
+import http.server
+import importlib.machinery
+import importlib.util
+import json
+import threading
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+
+
+def load():
+    loader = importlib.machinery.SourceFileLoader("ics_floor", str(REPO / "tools/in-cluster-switchboard-server"))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("ics_floor", loader))
+    loader.exec_module(mod)
+    return mod
+
+
+class Denied(Exception):
+    status = 401
+
+
+def verify(header, secret):
+    if header != "good":
+        raise Denied("unauthorized")
+
+
+class TestFloorProxy(unittest.TestCase):
+    def setUp(self):
+        seen = self.seen = []
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append((self.path, self.headers.get("X-Switchboard-Auth"), self.headers.get("Cookie")))
+                raw = b"not json" if "broken" in self.path else json.dumps({"sessions": []}).encode()
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, *a):
+                pass
+
+        self.srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.mod = load()
+        self.mod.FLOOR_HTTP_URL = "http://127.0.0.1:%d" % self.srv.server_port
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+    def call(self, method, path, auth="good"):
+        return self.mod.floor_proxy(method, path, auth, "svc-secret", verify)
+
+    def test_sessions_forwarded_with_auth_and_repo_only(self):
+        code, ans = self.call("GET", "/v1/floor/sessions?repo=acme/api&x=1")
+        self.assertEqual((code, ans), (200, {"sessions": []}))
+        self.assertEqual(self.seen[0][0], "/v1/floor/sessions?repo=acme%2Fapi")
+        self.assertEqual(self.seen[0][1:], ("svc-secret", None))
+
+    def test_findings_route(self):
+        self.assertEqual(self.call("GET", "/v1/floor/sessions/ses_a.1-b/findings")[0], 200)
+
+    def test_bad_paths_404_without_upstream_call(self):
+        for p in ("/v1/floor/sessions/a%2Fb/findings", "/v1/floor/sessions/" + "a" * 129 + "/findings", "/v1/floor/other"):
+            self.assertEqual(self.call("GET", p)[0], 404)
+        self.assertEqual(self.seen, [])
+
+    def test_oversize_body_is_a_502_saying_so(self):
+        self.mod.FLOOR_BODY_CAP = 4
+        code, ans = self.call("GET", "/v1/floor/sessions")
+        self.assertEqual(code, 502)
+        self.assertIn("over", ans["error"])
+
+    def test_post_405(self):
+        self.assertEqual(self.call("POST", "/v1/floor/sessions")[0], 405)
+
+    def test_unauthenticated_401(self):
+        self.assertEqual(self.call("GET", "/v1/floor/sessions", auth=None)[0], 401)
+        self.assertEqual(self.seen, [])
+
+    def test_non_json_and_down_upstream_502(self):
+        code, ans = self.call("GET", "/v1/floor/sessions/broken/findings")
+        self.assertEqual(code, 502)
+        self.assertIn("non-JSON", ans["error"])
+        self.srv.shutdown()
+        self.srv.server_close()
+        self.assertEqual(self.call("GET", "/v1/floor/sessions")[0], 502)
+
+
+if __name__ == "__main__":
+    unittest.main()

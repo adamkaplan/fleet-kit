@@ -12,6 +12,7 @@ Modes (SWITCHBOARD_MODE env var, or the persisted switchboard-mode.json):
 """
 import datetime as dt
 import hashlib
+import http.client
 import http.server
 import importlib.machinery
 import importlib.util
@@ -982,6 +983,45 @@ def verify_mode_agreement(state_dir=STATE_DIR, env=None, app_root=APP_ROOT):
     return file_mode or env_mode or "shadow"
 
 
+FLOOR_HTTP_URL = os.environ.get("FLOOR_HTTP_URL", "http://floor-controller.cw.svc.cluster.local:8080").rstrip("/")
+FLOOR_ROUTE_RE = re.compile(r"^/v1/floor/sessions(?:/([A-Za-z0-9_.-]{1,128})/findings)?$")
+FLOOR_BODY_CAP = 256 * 1024
+
+
+def floor_proxy(method, raw_path, incoming_auth, secret, verify):
+    """Read-only proxy of two Floor controller GET routes; returns (status, json payload). Never raises."""
+    from urllib.parse import parse_qs, urlencode, urlsplit
+    parts = urlsplit(raw_path)
+    try:
+        verify(incoming_auth, secret)
+    except Exception as err:
+        return getattr(err, "status", 401) or 401, {"error": str(err)}
+    match = FLOOR_ROUTE_RE.match(parts.path)
+    if not match:
+        return 404, {"error": "not found"}
+    if method != "GET":
+        return 405, {"error": "method not allowed"}
+    url = FLOOR_HTTP_URL + parts.path
+    repo = parse_qs(parts.query).get("repo")
+    if repo and not match.group(1):
+        url += "?" + urlencode({"repo": repo[0]})
+    req = urllib.request.Request(url, method="GET", headers={"X-Switchboard-Auth": secret or incoming_auth or ""})
+    try:
+        try:
+            resp = urllib.request.urlopen(req, timeout=5)
+        except urllib.error.HTTPError as err:
+            resp = err
+        with resp:
+            status, raw = resp.getcode(), resp.read(FLOOR_BODY_CAP + 1)
+        if len(raw) > FLOOR_BODY_CAP:
+            log_line("floor_proxy_error", path=parts.path, error="response over cap")
+            return 502, {"error": "floor controller response over 256 KiB"}
+        return status, json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError, http.client.HTTPException) as err:
+        log_line("floor_proxy_error", path=parts.path, error=("%s: %s" % (type(err).__name__, err))[:160])
+        return 502, {"error": "floor controller unavailable or returned non-JSON"}
+
+
 def main():
     verify_pinned_code_sha()
     verify_mode_agreement()
@@ -1060,6 +1100,8 @@ def main():
                         "reminders": V1_STATE["reminders"][-20:],
                         "audit": V1_STATE["audit"][-20:],
                     }))
+            if path.startswith("/v1/floor/"):
+                return self._send(*floor_proxy("GET", self.path, self.headers.get("X-Switchboard-Auth"), expected_secret, cf_mod.verify_switchboard_auth))
             with STATE_LOCK:
                 code, ans = cf_mod.handle_switchboard_v1("GET", self.path, dict(self.headers), b"", expected_secret, state=V1_STATE)
             return self._send(code, ans)
@@ -1068,6 +1110,8 @@ def main():
             length = int(self.headers.get("Content-Length", "0") or "0")
             body = self.rfile.read(min(length, 16 << 20)) if length > 0 else b""
             path = self.path.split("?", 1)[0]
+            if path.startswith("/v1/floor/"):
+                return self._send(*floor_proxy("POST", self.path, self.headers.get("X-Switchboard-Auth"), expected_secret, cf_mod.verify_switchboard_auth))
             if path == "/v1/cloud-sync":
                 if self._auth_error() is not None:
                     return None
