@@ -15,6 +15,11 @@ def landed(ago_s, rounds=1, key="landed_at"):
     return {"state": "completed", "landed_sha": "abc1234", key: NOW - ago_s, "rounds": rounds}
 
 
+def ctl(state, round_num=1, landed_sha=None, updated_at=NOW):
+    return {"session_id": "ses_example1", "repo": "acme-org/widget-service", "ref": "main", "mode": "land", "state": state,
+            "round_num": round_num, "candidate_sha": "c0ffee1", "landed_sha": landed_sha, "updated_at": updated_at}
+
+
 class TestFleetHudVelocity(unittest.TestCase):
     def test_empty_input_is_unknown_and_does_not_raise(self):
         for rows in ([], None, "x", [None, 3]):
@@ -43,6 +48,40 @@ class TestFleetHudVelocity(unittest.TestCase):
         v = fv.velocity(rows, NOW)
         self.assertAlmostEqual(v["repair_rate"], 2 / 3)
         self.assertEqual(v["capacity_active"], 1)
+
+    def test_controller_landing_bucketed_by_updated_at(self):
+        row = ctl("landed", round_num=1, landed_sha="abc1234", updated_at=NOW - 3700)
+        v = fv.velocity([row], NOW)
+        self.assertEqual(v["landings_24h"], 1)
+        self.assertEqual(v["sparkline"][22], 1)
+
+    def test_controller_repair_rate_uses_round_num(self):
+        rows = [ctl("landed", round_num=2, landed_sha="a", updated_at=NOW - 5),
+                ctl("landed", round_num=1, landed_sha="b", updated_at=NOW - 5),
+                ctl("failed", round_num=3), ctl("running", round_num=5)]
+        v = fv.velocity(rows, NOW)
+        self.assertAlmostEqual(v["repair_rate"], 2 / 3)
+        self.assertEqual(v["capacity_active"], 1)
+
+    def test_controller_queue_depth(self):
+        v = fv.velocity([ctl("queued"), ctl("pending"), ctl("running"), ctl("failed")], NOW)
+        self.assertEqual(v["queue_depth"], 2)
+        self.assertEqual(v["capacity_active"], 1)
+
+    def test_mixed_old_and_new_rows(self):
+        rows = [landed(10, rounds=2), ctl("landed", round_num=1, landed_sha="a", updated_at=NOW - 20),
+                {"state": "running", "rounds": 4}, ctl("running", round_num=1), ctl("queued")]
+        v = fv.velocity(rows, NOW)
+        self.assertEqual(v["landings_24h"], 2)
+        self.assertEqual(v["capacity_active"], 2)
+        self.assertEqual(v["queue_depth"], 1)
+        self.assertAlmostEqual(v["repair_rate"], 1 / 2)
+
+    def test_needs_you_is_not_active_and_old_rows_ignore_updated_at(self):
+        v = fv.velocity([ctl("needs_you"), ctl("awaiting_person"), ctl("running"),
+                         {"state": "completed", "landed_sha": "a", "updated_at": NOW - 5}], NOW)
+        self.assertEqual(v["capacity_active"], 1)
+        self.assertEqual(v["landings_24h"], 0)
 
     def test_missing_data_gives_none(self):
         v = fv.velocity([{"state": "running"}], NOW)

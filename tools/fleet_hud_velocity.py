@@ -3,15 +3,18 @@
 Rows are the dicts of `floor-live.json` / GET /v1/floor/sessions (field names as `bin/floor_status.py` reads them):
 state, rounds, started_at, finished_at, landed_at, landed_sha, busy.
 
-A row is a LANDING when its `landed_sha` is a non-empty string. The landing time is `landed_at`, else `finished_at`;
-a landing without either time is counted in no hour bucket and not in landings_24h. A row is FINISHED when it has a landing
+A row is a LANDING when its `landed_sha` is a non-empty string. The landing time is `landed_at`, else `finished_at`, else (floor-controller rows only) `updated_at`;
+a landing without any of these is counted in no hour bucket and not in landings_24h. A row is FINISHED when it has a landing
 or its state is completed, failed or cancelled. Times are epoch seconds or ISO-8601 text; an unreadable time is unknown.
+Floor-controller session rows (session_id, repo, ref, mode, state, round_num, candidate_sha, landed_sha, updated_at) are
+also read: round_num replaces rounds.
 Every field that cannot be known is None."""
 import datetime
 
 _FINISHED = ("completed", "failed", "cancelled")
 _ACTIVE = ("running", "working", "active")
 _QUEUED = ("queued", "pending", "waiting")
+_NEEDS_YOU = ("needs_you", "awaiting_person")
 _BLOCKS = "▁▂▃▄▅▆▇█"
 
 
@@ -48,6 +51,28 @@ def is_landing(row):
     return isinstance(row, dict) and _landed(row)
 
 
+def _controller(row):
+    """A floor-controller session row (carries `round_num`), as opposed to an older floor-live row."""
+    return "round_num" in row
+
+
+def _rounds(row):
+    return row.get("round_num") if _controller(row) else row.get("rounds")
+
+
+def _landing_time(row):
+    for key in ("landed_at", "finished_at") + (("updated_at",) if _controller(row) else ()):
+        if row.get(key) is not None:
+            return row.get(key)
+    return None
+
+
+def _is_active(row):
+    if _controller(row):
+        return not _landed(row) and row.get("state") not in _FINISHED + _QUEUED + _NEEDS_YOU
+    return row.get("state") in _ACTIVE
+
+
 def _finished(row):
     return _landed(row) or row.get("state") in _FINISHED
 
@@ -55,7 +80,7 @@ def _finished(row):
 def velocity(rows, now, budget=None):
     """The panel's numbers. `now` is epoch seconds or ISO text. Keys: landings_24h, sparkline (24 hourly counts, oldest
     first, the last bucket being the hour ending at `now`), capacity_active, queue_depth, repair_rate (share of finished
-    rows with rounds > 1), cost_today (always None: no row carries cost), budget (as given), need_you (rows in state
+    rows with rounds, or round_num on controller rows, > 1), cost_today (always None: no row carries cost), budget (as given), need_you (rows in state
     `needs_you`/`awaiting_person`, else None when there are no rows)."""
     rows = _rows(rows)
     end = _epoch(now)
@@ -64,18 +89,18 @@ def velocity(rows, now, budget=None):
     if end is not None:
         counts = [0] * 24
         for row in rows:
-            at = _epoch(row.get("landed_at") if row.get("landed_at") is not None else row.get("finished_at"))
+            at = _epoch(_landing_time(row))
             if _landed(row) and at is not None and end - 86400 < at <= end:
                 counts[23 - int((end - at) // 3600)] += 1
         out["sparkline"] = counts
         out["landings_24h"] = sum(counts)
     if rows:
-        out["capacity_active"] = sum(1 for r in rows if r.get("state") in _ACTIVE)
+        out["capacity_active"] = sum(1 for r in rows if _is_active(r))
         out["queue_depth"] = sum(1 for r in rows if r.get("state") in _QUEUED)
         out["need_you"] = sum(1 for r in rows if r.get("state") in ("needs_you", "awaiting_person"))
     finished = [r for r in rows if _finished(r)]
     if finished:
-        out["repair_rate"] = sum(1 for r in finished if isinstance(r.get("rounds"), int) and r["rounds"] > 1) / len(finished)
+        out["repair_rate"] = sum(1 for r in finished if isinstance(_rounds(r), int) and _rounds(r) > 1) / len(finished)
     return out
 
 
