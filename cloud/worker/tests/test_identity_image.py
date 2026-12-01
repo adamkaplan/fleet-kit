@@ -20,7 +20,7 @@ PREVIOUS = {"ca-certificates", "curl", "gnupg", "git", "openssh-client", "python
             "iptables", "jq", "procps", "docker-ce", "docker-ce-cli", "containerd.io", "docker-compose-plugin", "docker-buildx-plugin", "xz-utils"}
 NAME, EMAIL = "Example Bot", "1+example-bot@users.noreply.example.invalid"   # dummy values: the build arguments are passed at build time
 IDFILE = "/etc/cw-default-identity"
-EXPECTED_ADDED = {"make", "tini"} | set(BROWSER_PACKAGES)   # tini: the init (ask #2353), added after this test
+EXPECTED_ADDED = {"make", "tini", "git-lfs"} | set(BROWSER_PACKAGES)   # tini: the init (ask #2353), added after this test; git-lfs: issue #34
 
 
 def read(p):
@@ -65,6 +65,9 @@ class Identity(unittest.TestCase):
     def test_s2_only_make_is_added_to_the_apt_list(self):
         self.assertEqual(apt_packages(read(DOCKERFILE)) - PREVIOUS, EXPECTED_ADDED)
         self.assertLessEqual(PREVIOUS, apt_packages(read(DOCKERFILE)))
+
+    def test_git_lfs_is_installed_in_the_image(self):
+        self.assertIn("git-lfs", apt_packages(read(DOCKERFILE)))
 
     def test_s2_the_pin_fails_for_a_package_outside_make_and_the_tuple(self):
         text = read(DOCKERFILE)
