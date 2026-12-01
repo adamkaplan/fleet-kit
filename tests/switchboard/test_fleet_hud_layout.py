@@ -158,15 +158,39 @@ class TestFleetHudLayout(unittest.TestCase):
         self.assertNotIn("no findings loaded", self.js)
         for s in ("loading findings", "findings unavailable", "(clipped)", "this.findings = {}"):
             self.assertIn(s, self.js)
-        fn = self._fn_method("loadFindings")
-        self.assertIn("exec('fleet-switchboard', ['floor', 'findings', id])", fn)
+        fn = self._fn_method("loadTab")
+        self.assertIn("exec('fleet-switchboard', ['floor', kind, id])", fn)
         self.assertLess(fn.index("cx.spawn(async"), fn.index("exec("))
         self.assertRegex(fn, r"if \(checking\(\)\) return;")
         self.assertIn("try {", fn)
         self.assertIn("catch (e)", fn)
-        self.assertIn("this.findings[id]", fn)
+        self.assertIn("cache[id]", fn)
         spawn = self.js.index("cx.spawn(async")
         self.assertRegex(self.js[spawn:], r"await readTextFile")
+
+    def test_console_tab_and_exit_reason(self):
+        for s in ("loading console", "console unavailable", "this.consoles = {}"):
+            self.assertIn(s, self.js)
+        self.assertNotIn("exit reason: none", self.js)
+        fn = self._fn_method("loadTab")
+        self.assertLess(fn.index("if (checking()) return;"), fn.index("cx.spawn(async"))
+        self.assertLess(fn.index("cx.spawn(async"), fn.index("exec('fleet-switchboard', ['floor', kind, id])"))
+        self.assertIn("this.loadTab('findings'", self.js)
+        self.assertIn("this.loadTab(name", self.js)
+        self.assertNotIn("loadFindings", self.js)
+
+    def test_tab_state_and_exit_reason_evaluate(self):
+        node = shutil.which("node")
+        if not node:
+            self.fail("node is required to evaluate the tab helpers")
+        code = (self._fn("tabState") + self._fn("reasonFromFindings") + "\n" + """
+const v = {findings: {a: 'f'}, consoles: {a: 'c'}};
+const long = 'x reason=' + 'y'.repeat(200);
+console.log(JSON.stringify([tabState(v, 'console', 'a'), tabState(v, 'findings', 'a'), tabState({}, 'console', 'a'),
+  reasonFromFindings('ok\\n  FAILED: boom'), reasonFromFindings(long).length, reasonFromFindings('findings unavailable (x reason=1)'),
+  reasonFromFindings('loading'), reasonFromFindings('nothing here'), reasonFromFindings(undefined)]));""")
+        out = subprocess.run([node, "-e", code], capture_output=True, text=True, timeout=30)
+        self.assertEqual(json.loads(out.stdout), ["c", "f", None, "FAILED: boom", 100, None, None, None, None])
 
     def _fn_method(self, name):
         m = re.search(r"^  %s\(.*?^  }" % name, self.js, re.M | re.S)

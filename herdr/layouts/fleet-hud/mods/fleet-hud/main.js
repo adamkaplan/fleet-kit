@@ -174,21 +174,30 @@ function stageTimeline(insp) {
   return h_flex().gap(2).children(stages.map((s, i) => text(String(s.name || s) + (i < stages.length - 1 ? ' >' : ''), FS.secondary, theme().muted)));
 }
 
-function findingsBody(tile, view) {
-  const state = (view.findings || {})[tile.id];
-  if (state === undefined || state === 'loading') return text('loading findings\u2026', FS.primary, theme().muted);
-  return div().id('findings-body').flex_1().overflow_y_scroll()
+function tabState(view, kind, id) {
+  return ((kind === 'console' ? view.consoles : view.findings) || {})[id];
+}
+
+function scrollBody(tile, view, kind) {
+  const state = tabState(view, kind, tile.id);
+  if (state === undefined || state === 'loading') return text(kind === 'console' ? 'loading console\u2026' : 'loading findings\u2026', FS.primary, theme().muted);
+  return div().id(kind + '-body').flex_1().overflow_y_scroll()
     .child(v_flex().children(String(state).split('\n').map((l) => div().text_size(FS.primary)
       .text_color(theme().foreground).child(l === '' ? ' ' : l))));
 }
 
+// One line naming why the session ended, from the fetched findings text.
+function reasonFromFindings(state) {
+  if (!state || state === 'loading' || String(state).startsWith('findings unavailable')) return null;
+  const line = String(state).split('\n').find((l) => /reason=|FAILED:|Unresolved council finding/.test(l));
+  return line ? line.trim().slice(0, 100) : null;
+}
+
 function tabBody(tile, insp, view) {
   const tab = view.activeTab;
-  if (tab === 'findings') return findingsBody(tile, view);
-  if (tab === 'console') {
-    return text((insp && insp.console) || 'no console loaded', FS.primary, theme().muted);
-  }
-  const reason = (insp && insp.exit_reason) || tile.exit_reason || 'none';
+  if (tab === 'findings' || tab === 'console') return scrollBody(tile, view, tab);
+  const reason = (insp && insp.exit_reason) || tile.exit_reason || tile.reason
+    || reasonFromFindings((view.findings || {})[tile.id]) || '\u2014';
   return v_flex().child(text((tile.tooltip || tile.id) + ' [' + (tile.status || '?') + ']', FS.primary, theme().foreground))
     .child(text('exit reason: ' + reason, FS.primary, theme().muted));
 }
@@ -215,6 +224,7 @@ export default class FleetHud extends View {
     this.selectedTileId = null;
     this.activeTab = 'summary';
     this.findings = {};
+    this.consoles = {};
     this.hoveredTile = null;
     if (checking()) return;
     cx.timer.every(5000, (cx2) => this.refresh(cx2));
@@ -244,35 +254,37 @@ export default class FleetHud extends View {
   select(id, cx) {
     this.selectedTileId = id;
     this.activeTab = 'summary';
-    if (id) this.loadFindings(id, cx);
+    if (id) this.loadTab('findings', id, cx); // the Summary reason reads it; the console loads on its tab
   }
 
   setTab(name, cx) {
     this.activeTab = name;
-    if (name === 'findings' && this.selectedTileId) this.loadFindings(this.selectedTileId, cx);
+    if ((name === 'findings' || name === 'console') && this.selectedTileId) this.loadTab(name, this.selectedTileId, cx);
   }
 
-  // Fetched once per tile; a failed fetch is retried when the tab is clicked again.
-  loadFindings(id, cx) {
-    const have = this.findings[id];
-    if (have === 'loading' || (have !== undefined && !have.startsWith('findings unavailable'))) return;
+  // Fetched once per tile and kind; a failed fetch is retried when the tab is clicked again.
+  loadTab(kind, id, cx) {
+    const cache = kind === 'console' ? this.consoles : this.findings;
+    const bad = kind === 'console' ? 'console unavailable' : 'findings unavailable';
+    const have = cache[id];
+    if (have === 'loading' || (have !== undefined && !have.startsWith(bad))) return;
     if (checking()) return;
-    this.findings[id] = 'loading';
+    cache[id] = 'loading';
     cx.spawn(async (cx) => {
       let out;
       try {
-        const res = await exec('fleet-switchboard', ['floor', 'findings', id]);
+        const res = await exec('fleet-switchboard', ['floor', kind, id]);
         if (res && res.code) {
           const line = String(res.stderr || '').split('\n')[0].trim().slice(0, 100);
-          out = 'findings unavailable (' + (line || 'exit ' + res.code) + ')';
+          out = bad + ' (' + (line || 'exit ' + res.code) + ')';
         } else {
           const body = String((res && res.stdout) || '');
-          out = body.length > FINDINGS_MAX ? body.slice(0, FINDINGS_MAX) + '\n\u2026 (clipped)' : body || 'no findings';
+          out = body.length > FINDINGS_MAX ? body.slice(0, FINDINGS_MAX) + '\n\u2026 (clipped)' : body || 'no ' + kind;
         }
       } catch (e) {
-        out = 'findings unavailable (' + String((e && e.name) || 'error').slice(0, 100) + ')';
+        out = bad + ' (' + String((e && e.name) || 'error').slice(0, 100) + ')';
       }
-      this.findings[id] = out;
+      cache[id] = out;
       cx.notify();
     });
   }
