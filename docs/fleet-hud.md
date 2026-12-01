@@ -12,6 +12,10 @@
 
 `tools/fleet_hud_tiles.py` holds the pure functions behind the Work Tile Grid and the Caretaker strip. Its module docstring is the one definition of the status mapping; a landing is defined by `tools/fleet_hud_velocity.py`. A caretaker key is a shape, a pulse flag and a colour, with no text.
 
+## Inspector
+
+`tools/fleet_hud_inspector.py` is the pure data behind the Work Inspector; its module docstring owns the shape, the stage timeline and the clip rule.
+
 ## Herdr layout
 
-`herdr/layouts/fleet-hud/` is the herdr layout and mod that draw the HUD (install steps in its README). Data flow: `fleet-switchboard hud --write` writes `state/hud.json` from `tools/fleet_hud_view.py`, and the mod reads that one file every few seconds. A missing file shows an empty HUD; an unreadable one shows an error line. The `hud` command and `tools/fleet_hud_view.py` are built in parallel work; until they land the HUD stays empty. The layout and mod have not been run under herdr (`herdr-app check` is still to do on the Mac), and the Work Inspector is a stub.
+`herdr/layouts/fleet-hud/` is the herdr layout and mod that draw the HUD (install steps in its README). Data flow: `fleet-switchboard hud --write` writes `state/hud.json` from `tools/fleet_hud_view.py`, and the mod reads that one file every few seconds. A missing file shows an empty HUD; an unreadable one shows an error line. The `hud` command and `tools/fleet_hud_view.py` are built in parallel work; until they land the HUD stays empty. The layout and mod have not been run under herdr (`herdr-app check` is still to do on the Mac), and the Work Inspector has no panel in the layout yet.
