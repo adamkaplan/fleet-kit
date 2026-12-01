@@ -33,22 +33,28 @@ function keySquare(key, accent) {
   return k.shape === 'hollow' ? sq : sq.bg(c);
 }
 
+function panel(title, body) {
+  const head = div().text_size(9).text_color(theme().muted).font_semibold().truncate().child(title);
+  return v_flex().h_full().gap(2).p(6).bg(theme().surface).border(1).border_color(theme().border).rounded(8)
+    .child(head).child(body);
+}
+
 function caretakerRow(c) {
-  return h_flex().gap(4).items_center().w(80)
+  return h_flex().gap(4).items_center().w(116)
     .child(keySquare(c.key, c.accent))
     .child(text(c.name || '', 10, theme().foreground));
 }
 
 function caretakerStrip(data) {
   const list = (data.caretakers || []).slice(0, 12);
-  return h_flex().flex_wrap().gap(2).w(180).h_full().content_start()
-    .children(list.map(caretakerRow));
+  return panel('CARETAKERS', h_flex().flex_wrap().gap(2).flex_1().content_start()
+    .children(list.map(caretakerRow))).w(250);
 }
 
 function tileBox(t, view) {
   const fill = t.fill || theme().muted;
-  return div().id('tile-' + t.id).w(18).h(18).rounded(4).bg(fill)
-    .border(1).border_color(t.border || theme().border)
+  return div().id('tile-' + t.id).w(20).h(20).rounded(5).bg(fill)
+    .border(2).border_color(t.border || theme().border)
     .on_hover((on, cx) => { view.setHover(on ? t : null); cx.notify(); })
     .on_click((_e, cx) => { view.select(t.id); cx.notify(); });
 }
@@ -57,7 +63,7 @@ function tileGrid(data, view) {
   const grid = h_flex().flex_1().flex_wrap().gap(3).p(2).content_start()
     .children((data.tiles || []).map((t) => tileBox(t, view)));
   const tip = view.hoveredTile ? text(view.hoveredTile.tooltip || '', 10, theme().foreground) : null;
-  return v_flex().flex_1().h_full().child(grid).when(!!tip, (d) => d.child(tip));
+  return panel('WORK', v_flex().flex_1().child(grid).when(!!tip, (d) => d.child(tip))).flex_1();
 }
 
 function pulseLine(label, value) {
@@ -80,13 +86,13 @@ function needPill(n) {
 function velocityPanel(data) {
   const v = data.velocity || {};
   const need = data.need_you || v.need_you || 0;
-  return v_flex().w(190).h_full().gap(1).px(4)
+  return panel('VELOCITY', v_flex().gap(1)
     .child(pulseLine('landings 24h', String(v.landings_24h ?? 0) + ' ' + spark(v.sparkline)))
     .child(pulseLine('capacity', String(v.capacity_active ?? 0)))
     .child(pulseLine('queue', String(v.queue_depth ?? 0)))
     .child(pulseLine('repair', String(v.repair_rate ?? 0)))
     .child(pulseLine('cost', String(v.cost_today ?? 0) + ' / ' + String(v.budget ?? 0)))
-    .when(need > 0, (d) => d.child(needPill(need)));
+    .when(need > 0, (d) => d.child(needPill(need)))).w(230);
 }
 
 function tabButton(name, view) {
@@ -131,7 +137,7 @@ function inspector(data, view) {
 }
 
 function dashboard(data, view) {
-  return h_flex().size_full().gap(6).p(4)
+  return h_flex().flex_1().gap(6)
     .child(caretakerStrip(data)).child(tileGrid(data, view)).child(velocityPanel(data));
 }
 
@@ -182,7 +188,7 @@ export default class FleetHud extends View {
   render(_cx) {
     const body = this.selectedTileId ? inspector(this.data, this) : dashboard(this.data, this);
     const err = this.data.error;
-    return v_flex().size_full().bg(theme().background).border_color(theme().border)
+    return v_flex().size_full().pt(26).px(12).pb(10).bg(theme().background).border_color(theme().border)
       .when(!!err, (d) => d.child(text(err, 10, theme().foreground)))
       .child(body);
   }

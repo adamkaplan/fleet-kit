@@ -102,6 +102,29 @@ class TestFleetHudLayout(unittest.TestCase):
                 self.assertRegex(body, r"\bcx\.notify\(\)")
         self.assertNotIn("this.cx", self.js)
 
+    def _fn(self, name):
+        m = re.search(r"^function %s\(.*?^}" % name, self.js, re.M | re.S)
+        self.assertTrue(m, name)
+        return m.group(0)
+
+    def test_band_padding_panels_and_sizes(self):
+        # each size lives in the function that draws that element
+        self.assertRegex(self._fn("caretakerStrip"), r"panel\('CARETAKERS'[\s\S]*\)\.w\(250\);")
+        self.assertRegex(self._fn("caretakerRow"), r"\.w\(116\)")
+        self.assertRegex(self._fn("tileGrid"), r"panel\('WORK'[\s\S]*\)\.flex_1\(\);")
+        self.assertRegex(self._fn("velocityPanel"), r"panel\('VELOCITY'[\s\S]*\)\.w\(230\);")
+        self.assertRegex(self.js, r"render\(_cx\)[\s\S]*size_full\(\)\.pt\(26\)\.px\(12\)\.pb\(10\)")
+        self.assertRegex(self._fn("tileBox"), r"w\(20\)\.h\(20\)\.rounded\(5\)[\s\S]*\.border\(2\)\.border_color\(t\.border")
+        self.assertRegex(self._fn("panel"), r"bg\(theme\(\)\.surface\)\.border\(1\)\.border_color\(theme\(\)\.border\)\.rounded\(8\)")
+
+    def test_hud_write_runs_before_the_read_inside_spawn(self):
+        spawn = self.js.index("cx.spawn(async")
+        ex = self.js.index("exec('fleet-switchboard', ['hud', '--write'])")
+        self.assertRegex(self.js[ex - 10:ex], r"await\s+$")
+        self.assertLess(spawn, ex)
+        self.assertLess(ex, self.js.index("await readTextFile"))
+        self.assertRegex(self.js[spawn:ex], r"try\s*\{\s*await\s+$")
+
 
 if __name__ == "__main__":
     unittest.main()
