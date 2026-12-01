@@ -123,5 +123,75 @@ class TestWaitingOnCli(unittest.TestCase):
                 self.assertEqual(len(out.stderr.strip().splitlines()), 1, out.stderr)
 
 
+CLOSED = {"kind": "issue-closed", "target": ISSUE}
+VERSION = {"kind": "platform-version", "target": PLATFORM, "version": "1.2.3"}
+
+
+class TestApplyEvent(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = self._tmp.name
+        self.addCleanup(self._tmp.cleanup)
+        self.path = os.path.join(self.dir, wo.FILE_NAME)
+        self.sent = []
+
+    def seed(self, store):
+        wo.save(self.path, store, write_private)
+
+    def apply(self, event, deliver=None):
+        return wo.apply_event(self.dir, event, deliver or (lambda s, t: self.sent.append((s, t))), write_private)
+
+    def test_wakes_and_clears_issue_subscriber_idempotent(self):
+        self.seed({"w1": [ISSUE, OTHER], "w2": [OTHER]})
+        self.assertEqual(self.apply(CLOSED), {"woken": ["w1"], "failed": []})
+        self.assertEqual(self.sent, [("w1", "waiting_on: %s changed (closed); resume w1" % ISSUE)])
+        self.assertEqual(wo.load(self.path), {"w1": [OTHER], "w2": [OTHER]})
+        self.assertEqual(self.apply(CLOSED), {"woken": [], "failed": []})
+        self.assertEqual(len(self.sent), 1)
+
+    def test_platform_version_wakes_only_platform_subscribers(self):
+        self.seed({"w1": [ISSUE], "w2": [PLATFORM]})
+        self.assertEqual(self.apply(VERSION)["woken"], ["w2"])
+        self.assertEqual(self.sent, [("w2", "waiting_on: %s changed (version 1.2.3); resume w2" % PLATFORM)])
+        self.assertEqual(wo.load(self.path), {"w1": [ISSUE]})
+
+    def test_failed_delivery_stays_subscribed_and_others_wake(self):
+        self.seed({"w1": [ISSUE], "w2": [ISSUE]})
+
+        def deliver(sub, text):
+            if sub == "w1":
+                raise RuntimeError("down")
+            self.sent.append(sub)
+        self.assertEqual(self.apply(CLOSED, deliver), {"woken": ["w2"], "failed": ["w1"]})
+        self.assertEqual(wo.load(self.path), {"w1": [ISSUE]})
+
+    def test_corrupt_store_is_refused_and_left_alone(self):
+        Path(self.path).write_text("{not json")
+        with self.assertRaises(ValueError):
+            self.apply(CLOSED)
+        self.assertEqual(Path(self.path).read_text(), "{not json")
+        self.assertEqual(self.sent, [])
+
+    def test_partly_invalid_store_is_not_rewritten(self):
+        raw = json.dumps({"w1": [ISSUE], "bad name": [ISSUE]})
+        Path(self.path).write_text(raw)
+        with self.assertRaises(ValueError):
+            self.apply(CLOSED)
+        self.assertEqual(Path(self.path).read_text(), raw)
+
+    def test_save_happens_before_delivery(self):
+        self.seed({"w1": [ISSUE]})
+        seen = []
+        self.apply(CLOSED, lambda s, t: seen.append(wo.load(self.path)))
+        self.assertEqual(seen, [{}])
+
+    def test_bad_events_raise(self):
+        for event in ({"kind": "x", "target": ISSUE}, {"kind": "issue-closed", "target": PLATFORM},
+                      {"kind": "platform-version", "target": PLATFORM}, {"kind": "platform-version", "target": PLATFORM, "version": "a b"},
+                      {"kind": "issue-closed", "target": "bad"}, []):
+            with self.assertRaises(ValueError, msg=event):
+                self.apply(event)
+
+
 if __name__ == "__main__":
     unittest.main()

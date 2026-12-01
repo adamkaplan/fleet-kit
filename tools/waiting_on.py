@@ -25,6 +25,29 @@ def check_target(target):
     return target
 
 
+_VERSION = re.compile(r"[A-Za-z0-9_.+-]{1,64}")
+
+
+def check_event(event):
+    """The event when it is well formed, else ValueError. Kinds: issue-closed (an issue target) and platform-version (the platform target and a version)."""
+    if not isinstance(event, dict):
+        raise ValueError("event must be a JSON object")
+    kind, target = event.get("kind"), check_target(event.get("target"))
+    if kind == "issue-closed" and target.startswith("issue:"):
+        return {"kind": kind, "target": target}
+    if kind == "platform-version" and target == "platform:floor-controller":
+        version = event.get("version")
+        if not isinstance(version, str) or not _VERSION.fullmatch(version):
+            raise ValueError("version must match [A-Za-z0-9_.+-]{1,64}")
+        return {"kind": kind, "target": target, "version": version}
+    raise ValueError("kind must be issue-closed (issue target) or platform-version (platform target)")
+
+
+def wake_text(event, subscriber):
+    what = "closed" if event["kind"] == "issue-closed" else "version %s" % event["version"]
+    return "waiting_on: %s changed (%s); resume %s" % (event["target"], what, subscriber)
+
+
 def _copy(store):
     return {s: list(t) for s, t in store.items()}
 
@@ -115,6 +138,31 @@ def load(path, strict=False):
 def save(path, store, write_private):
     """Write the store through `write_private` (atomic, 0600)."""
     write_private(path, json.dumps(store, indent=2, sort_keys=True) + "\n")
+
+
+def apply_event(state_dir, event, deliver, write_private):
+    """Wake every subscriber the event matches. The cleared store is saved BEFORE any delivery; a subscriber whose `deliver(subscriber, text)`
+    raises is put back, so a subscription is never lost silently. Returns {'woken': [...], 'failed': [...]}. A bad event or an unreadable store raises ValueError."""
+    event = check_event(event)
+    path = os.path.join(str(state_dir), FILE_NAME)
+    before = load(path, True)   # an unreadable file is refused (ValueError), never rewritten without its bad entries
+    names, cleared = subscribers_to_wake(before, event)
+    if not names:
+        return {"woken": [], "failed": []}
+    save(path, cleared, write_private)
+    woken, failed = [], []
+    for name in names:
+        try:
+            deliver(name, wake_text(event, name))
+            woken.append(name)
+        except Exception:
+            failed.append(name)
+    if failed:
+        back = load(path)   # re-read: a subscription added meanwhile is kept
+        for name in failed:
+            back = subscribe(back, name, event["target"])
+        save(path, back, write_private)
+    return {"woken": woken, "failed": failed}
 
 
 def run(state_dir, argv, write_private):

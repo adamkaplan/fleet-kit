@@ -101,5 +101,56 @@ class TestFloorProxy(unittest.TestCase):
         self.assertEqual(self.call("GET", "/v1/floor/sessions")[0], 502)
 
 
+class TestWaitingOnRoute(unittest.TestCase):
+    def setUp(self):
+        import io
+        import tempfile
+        self.mod = load()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.mod.STATE_DIR = Path(tmp.name)
+        sb_loader = importlib.machinery.SourceFileLoader("sb_for_route", str(REPO / "bin/fleet-switchboard"))
+        sb = importlib.util.module_from_spec(importlib.util.spec_from_loader("sb_for_route", sb_loader))
+        sb_loader.exec_module(sb)
+        self.sent = []
+
+        class Eng:
+            def send(_, sender, to, text, **kw):
+                self.sent.append((to, text))
+                return {}
+        self.mod.ENGINE_REF.update({"engine": Eng(), "sb_mod": sb})
+        self.sb = sb
+        self.io = io
+
+    def post(self, auth, raw, length=None):
+        return self.mod.waiting_on_event(auth, len(raw) if length is None else length, self.io.BytesIO(raw).read, "s", verify)
+
+    def test_unauthenticated_is_401(self):
+        self.assertEqual(self.post("bad", b"{}")[0], 401)
+
+    def test_bad_input_is_400(self):
+        for body in (b'{"kind": "nope", "target": "issue:a/b#1"}', b'{"kind": "issue-closed", "target": "x"}', b"not json"):
+            self.assertEqual(self.post("good", body)[0], 400, body)
+
+    def test_wakes_subscriber(self):
+        t = "issue:acme-org/widget-service#2"
+        wo = self.sb.load_module("waiting_on")
+        wo.save(str(self.mod.STATE_DIR / wo.FILE_NAME), {"w1": [t]}, self.sb._write_private)
+        code, ans = self.post("good", json.dumps({"kind": "issue-closed", "target": t}).encode())
+        self.assertEqual((code, ans), (200, {"woken": ["w1"], "failed": []}))
+        self.assertEqual(self.sent[0][0], "w1")
+
+    def test_failed_delivery_is_listed_in_a_200_answer(self):
+        t = "issue:acme-org/widget-service#2"
+        wo = self.sb.load_module("waiting_on")
+        wo.save(str(self.mod.STATE_DIR / wo.FILE_NAME), {"w1": [t]}, self.sb._write_private)
+        self.mod.ENGINE_REF["engine"].send = lambda *a, **k: 1 / 0
+        code, ans = self.post("good", json.dumps({"kind": "issue-closed", "target": t}).encode())
+        self.assertEqual((code, ans), (200, {"woken": [], "failed": ["w1"]}))
+
+    def test_oversize_body_refused(self):
+        self.assertEqual(self.post("good", b" " * 5000)[0], 413)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -633,6 +633,30 @@ def merge_preserved(path, rec):
                 rec[k] = old[k]
 
 
+WAITING_ON_MAX_BODY = 4096
+
+
+def waiting_on_event(auth_header, length, read, secret, verify):
+    """POST /v1/waiting-on/event: (status, answer). Authenticates like every /v1 route, caps the body, then hands the event to
+    tools/waiting_on.py; delivery is the existing eng.send."""
+    try:
+        verify(auth_header, secret)
+    except Exception as err:
+        return getattr(err, "status", 401) or 401, {"error": str(err)}
+    if length > WAITING_ON_MAX_BODY:
+        return 413, {"error": "body over %d bytes" % WAITING_ON_MAX_BODY}
+    raw = read(length) if length > 0 else b""
+    sb_mod, eng = ENGINE_REF.get("sb_mod"), ENGINE_REF.get("engine")
+    if sb_mod is None or eng is None:
+        return 503, {"error": "engine not ready"}
+    try:
+        event = json.loads(raw.decode("utf-8") or "{}")
+        return 200, sb_mod.load_module("waiting_on").apply_event(
+            STATE_DIR, event, lambda to, text: eng.send("switchboard", to, text), sb_mod._write_private)
+    except ValueError as err:
+        return 400, {"error": str(err)[:160]}
+
+
 def handle_on_v1_action(route_path, auth, body, state):
     """Bridge `/v1/{send,report,remind,retire,orders}` into the in-cluster Switchboard engine."""
     eng = ENGINE_REF.get("engine")
@@ -1115,6 +1139,11 @@ def main():
 
         def do_POST(self):
             length = int(self.headers.get("Content-Length", "0") or "0")
+            if self.path.split("?", 1)[0] == "/v1/waiting-on/event":
+                with STATE_LOCK:
+                    code, ans = waiting_on_event(self.headers.get("X-Switchboard-Auth"), length, self.rfile.read, expected_secret, cf_mod.verify_switchboard_auth)
+                log_line("v1_waiting_on_event", status=code)
+                return self._send(code, ans)
             body = self.rfile.read(min(length, 16 << 20)) if length > 0 else b""
             path = self.path.split("?", 1)[0]
             if path.startswith("/v1/floor/"):
