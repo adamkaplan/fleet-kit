@@ -89,6 +89,21 @@ class TestFloorStatus(unittest.TestCase):
         self.assertEqual((code, lines), (0, ["lint: 2 errors"]))
         self.assertEqual(get.calls, ["/v1/floor/sessions/ses_example%201/findings"])
 
+    def test_console(self):
+        get = fake({"console": ["line one", "line two"]})
+        out = []
+        self.assertEqual(fs.console(get, "ses_example 1", lambda t, e=False: out.append(t)), 0)
+        self.assertEqual((out, get.calls), (["line one\nline two"], ["/v1/floor/sessions/ses_example%201/console"]))
+
+    def test_console_404_and_bad_id(self):
+        out = []
+        o = lambda t, e=False: out.append(t)
+        self.assertEqual(fs.console(fake(error=HttpFail(404, "x")), "ses_example", o), 1)
+        self.assertIn("not available on this switchboard", out[0])
+        get = fake({})
+        self.assertEqual(fs.console(get, "a/b", o), 1)
+        self.assertEqual(get.calls, [])
+
     def test_bad_id(self):
         for bad in ("", "a/b"):
             get = fake({})
@@ -134,6 +149,11 @@ class TestFloorCommand(unittest.TestCase):
         self.assertEqual(self.call(["floor", "findings", "ses_example"], get), 0)
         self.assertEqual(get.calls, ["/v1/floor/sessions/ses_example/findings"])
         self.assertEqual(self.call(["floor", "findings", "a/b"], get), 1)
+
+    def test_console_path_dispatch(self):
+        get = fake({"console": "x"})
+        self.assertEqual(self.call(["floor", "console", "ses_example"], get), 0)
+        self.assertEqual(get.calls, ["/v1/floor/sessions/ses_example/console"])
         self.assertEqual(len(get.calls), 1)
 
 

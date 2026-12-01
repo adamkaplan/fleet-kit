@@ -1,4 +1,4 @@
 {
  "command": "floor",
- "help": "usage: fleet-switchboard floor [-h] {status,findings} ... positional arguments: {status,findings} status Active and recent author sessions, one per line findings A session's redacted findings and check failures options: -h, --help show this help message and exit"
+ "help": "usage: fleet-switchboard floor [-h] {status,findings,console} ... positional arguments: {status,findings,console} status Active and recent author sessions, one per line findings A session's redacted findings and check failures console A session's console text options: -h, --help show this help message and exit"
 }

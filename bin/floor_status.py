@@ -1,6 +1,6 @@
 """floor_status: read-only views of the Floor author sessions, behind `fleet-switchboard floor status|findings`.
 
-Client side only: the switchboard serves GET /v1/floor/sessions and GET /v1/floor/sessions/<id>/findings.
+Client side only: the switchboard serves GET /v1/floor/sessions GET /v1/floor/sessions/<id>/findings and GET /v1/floor/sessions/<id>/console.
 A transport is a callable `get(path) -> dict` that raises an error with a `status` attribute (HTTP status or None) when the call fails."""
 import sys
 import urllib.parse
@@ -78,6 +78,14 @@ def format_findings(answer):
     return str(found) if found else "no findings"
 
 
+def format_console(answer):
+    """The console text as returned (a string, or a list of strings, under `console` or `text`); nothing is unredacted here."""
+    found = answer.get("console", answer.get("text")) if isinstance(answer, dict) else None
+    if isinstance(found, list):
+        found = "\n".join(str(x) for x in found)
+    return str(found) if found else "no console output"
+
+
 def session_path(session_id, suffix=""):
     if not isinstance(session_id, str) or not session_id or "/" in session_id:
         raise FloorStatusError("floor findings: the session id must be non-empty and contain no '/'")
@@ -115,3 +123,8 @@ def status(get, repo, out):
 def findings(get, session_id, out):
     """`floor findings ID`: the id is checked before any call. Returns the exit code."""
     return _run(out, lambda: out(format_findings(_fetch(get, session_path(session_id, "/findings")))))
+
+
+def console(get, session_id, out):
+    """`floor console ID`: the same id check and client as findings. Returns the exit code."""
+    return _run(out, lambda: out(format_console(_fetch(get, session_path(session_id, "/console")))))

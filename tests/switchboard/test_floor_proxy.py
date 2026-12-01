@@ -74,6 +74,15 @@ class TestFloorProxy(unittest.TestCase):
     def test_findings_route(self):
         self.assertEqual(self.call("GET", "/v1/floor/sessions/ses_a.1-b/findings")[0], 200)
 
+    def test_console_route(self):
+        code, ans = self.call("GET", "/v1/floor/sessions/ses_a.1-b/console")
+        self.assertEqual((code, ans), (200, {"sessions": []}))
+        self.assertEqual(self.seen[-1][:2], ("/v1/floor/sessions/ses_a.1-b/console", "good"))
+        self.assertEqual(self.call("GET", "/v1/floor/sessions/a%2Fb/console")[0], 404)
+        self.assertEqual(self.call("GET", "/v1/floor/sessions/x/consoles")[0], 404)
+        self.assertEqual(self.call("POST", "/v1/floor/sessions/x/console")[0], 405)
+        self.assertEqual(self.call("GET", "/v1/floor/sessions/x/console", auth="bad")[0], 401)
+
     def test_bad_paths_404_without_upstream_call(self):
         for p in ("/v1/floor/sessions/a%2Fb/findings", "/v1/floor/sessions/" + "a" * 129 + "/findings", "/v1/floor/other"):
             self.assertEqual(self.call("GET", p)[0], 404)

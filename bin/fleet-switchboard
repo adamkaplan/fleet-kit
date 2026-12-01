@@ -6813,6 +6813,7 @@ def add_floor_parsers(sub):
     status.add_argument("--repo", help="Only this repository (OWNER/REPO)")
     findings = floor_sub.add_parser("findings", allow_abbrev=False, help="A session's redacted findings and check failures")
     findings.add_argument("session_id")
+    floor_sub.add_parser("console", allow_abbrev=False, help="A session's console text").add_argument("session_id")
 
 
 def floor_get(path):
@@ -6878,6 +6879,8 @@ def cmd_floor(args, runner, now, get=None):
     out = lambda text, err=False: print(text, file=sys.stderr if err else sys.stdout)
     if args.floor_action == "status":
         return mod.status(get or floor_get, args.repo, out)
+    if args.floor_action == "console":
+        return mod.console(get or floor_get, args.session_id, out)
     return mod.findings(get or floor_get, args.session_id, out)
 
 

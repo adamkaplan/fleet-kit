@@ -1008,7 +1008,7 @@ def verify_mode_agreement(state_dir=STATE_DIR, env=None, app_root=APP_ROOT):
 
 
 FLOOR_HTTP_URL = os.environ.get("FLOOR_HTTP_URL", "http://floor-controller.cw.svc.cluster.local:8080").rstrip("/")
-FLOOR_ROUTE_RE = re.compile(r"^/v1/floor/sessions(?:/([A-Za-z0-9_.-]{1,128})/findings)?$")
+FLOOR_ROUTE_RE = re.compile(r"^/v1/floor/sessions(?:/([A-Za-z0-9_.-]{1,128})/(?:findings|console))?$")
 FLOOR_BODY_CAP = 256 * 1024
 
 
@@ -1020,7 +1020,7 @@ def floor_auth_header(incoming_auth, secret):
 
 
 def floor_proxy(method, raw_path, incoming_auth, secret, verify):
-    """Read-only proxy of two Floor controller GET routes; returns (status, json payload). Never raises."""
+    """Read-only proxy of the Floor controller GET routes: sessions, sessions/<id>/findings, sessions/<id>/console; returns (status, json payload). Never raises."""
     from urllib.parse import parse_qs, urlencode, urlsplit
     parts = urlsplit(raw_path)
     try:
