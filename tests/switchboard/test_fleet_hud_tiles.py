@@ -25,12 +25,9 @@ class TestFleetHudTiles(unittest.TestCase):
             self.assertEqual(ft.tile_status(row), want, row)
 
     def test_key_shapes(self):
-        fresh = {"session_id": "s1", "state": "running", "updated_at": NOW - 10}
-        k = ft.caretaker_key(fresh, NOW)
+        k, q, s = ft.caretaker_key("ct", ["working"]), ft.caretaker_key("ct", ["landed"]), ft.caretaker_key("ct", ["working", "stuck"])
         self.assertEqual((k["shape"], k["pulse"]), ("solid", True))
-        q = ft.caretaker_key({"session_id": "s1", "state": "running", "updated_at": NOW - 5000}, NOW)
         self.assertEqual((q["shape"], q["pulse"]), ("hollow", False))
-        s = ft.caretaker_key({"state": "failed", "updated_at": NOW}, NOW)
         self.assertEqual((s["shape"], s["pulse"]), ("ring", False))
         for key in (k, q, s):
             self.assertTrue(all(not isinstance(v, str) or v in ("solid", "hollow", "ring") or v.startswith("#") for v in key.values()))
@@ -60,8 +57,8 @@ class TestFleetHudTiles(unittest.TestCase):
     def test_missing_fields_never_raise(self):
         for row in (None, 3, {}, {"state": None, "round_num": "x", "updated_at": "bad"}, {"name": 5}, {"updated_at": 10**400}, {"updated_at": float("inf")}):
             ft.tile_status(row)
-            ft.caretaker_key(row, NOW)
-            ft.caretaker_key(row, None, quiet_after_s=None)
+            ft.caretaker_key(row, [row])
+            ft.caretaker_key(None, None)
         self.assertEqual(ft.work_tiles(None, None), [])
         self.assertEqual(len(ft.work_tiles([None, {}, {"name": "a"}], "x")), 2)
         ft.accent_for(None)

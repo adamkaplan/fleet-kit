@@ -6834,7 +6834,7 @@ def cmd_hud(args, runner, now):
     """`hud [--json] [--write]`: the Fleet HUD view-model (tools/fleet_hud_view.py) from floor-live.json."""
     mod = load_module("fleet_hud_view")
     try:
-        text = mod.run(state_dir_path(), now(), args.json, args.write, _write_private)
+        text = mod.run(state_dir_path(), now(), args.json, args.write, _write_private, floor_get)
     except Exception as err:   # a failed build or write is an exit 1 with the cause, never an empty hud.json
         print("%s: hud: %s: %s" % (PROG, type(err).__name__, _one_line(str(err), 160)), file=sys.stderr)
         return 1

@@ -4,20 +4,27 @@
 controller rows or floor-live rows; the Caretaker rows (status_render.is_caretaker) become `caretakers`, the rest are the work tiles and the
 velocity. `caretakers` optionally maps a repo to its owning Caretaker name (a Caretaker row of the same repo is the default owner).
 `health` is an optional list of (name, reason) pairs from switchboard_health; without it the idle Caretakers are computed here.
-`run` is the CLI half: it reads floor-live.json and prints or writes the view; a fault in it is raised, not hidden."""
+`collect` is the I/O half: floor-live.json plus GET /v1/floor/sessions?limit=50 (bin/floor_status.py), merged by session id; a failed fetch
+never raises and is named in the view (`sessions_source`, `fetch_error`). `run` is the CLI half: it prints or writes the view; a fault in it is raised, not hidden.
+Border of a tile: the Caretaker whose repo equals the session's repo, else the one named like the branch prefix, else neutral."""
 import importlib.util
 import json
 import os
+import re
+import sys
+import threading
 
 
-def _sibling(name):
-    spec = importlib.util.spec_from_file_location(name, os.path.join(os.path.dirname(os.path.abspath(__file__)), name + ".py"))
+def _sibling(name, folder="."):
+    spec = importlib.util.spec_from_file_location(name, os.path.join(os.path.dirname(os.path.abspath(__file__)), folder, name + ".py"))
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
 
 
 _tiles, _velocity, _render, _health = (_sibling(n) for n in ("fleet_hud_tiles", "fleet_hud_velocity", "status_render", "switchboard_health"))
+LIMIT, TIMEOUT_S = 50, 5
+BOTH, LIVE_ONLY = "floor-controller+floor-live", "floor-live"
 
 
 def _named(row):
@@ -25,11 +32,31 @@ def _named(row):
     return dict(row, name=row.get("name") or row.get("session_id"))
 
 
-def _caretaker(row, now):
+def _caretaker(row, now, accent, status):
     rounds = row.get("round_num", row.get("rounds"))
     name = row.get("name")
     return {"name": name, "repo": row.get("repo"), "state": row.get("state"), "rounds": rounds,
-            "key": _tiles.caretaker_key(row, now), "accent": _tiles.accent_for(name)}
+            "key": _tiles.caretaker_key(name, status), "accent": accent}
+
+
+def _owner(row, cts_by_repo, names):
+    """The Caretaker name owning a session: same repo, else named like the branch prefix, else None."""
+    repo = row.get("repo")
+    if repo and repo in cts_by_repo:
+        return cts_by_repo[repo]
+    branch = row.get("branch") or row.get("ref")
+    prefix = branch.split("/")[0].lower() if isinstance(branch, str) and "/" in branch else ""
+    return next((n for n in names if prefix and n.lower() == prefix), None)
+
+
+def _tiles_and_status(workers, cts_by_repo, names):
+    """(tiles, {caretaker name: [tile statuses of its sessions]}); work_tiles owns the border, given an owner per session id."""
+    owner_of = {_tiles._name(w): _owner(w, cts_by_repo, names) for w in workers}
+    status = {}
+    for w in workers:
+        if owner_of[_tiles._name(w)]:
+            status.setdefault(owner_of[_tiles._name(w)], []).append(_tiles.tile_status(w))
+    return _tiles.work_tiles(workers, {k: v for k, v in owner_of.items() if k and v}), status
 
 
 def _idle(now, caretakers, workers, owners):
@@ -39,7 +66,7 @@ def _idle(now, caretakers, workers, owners):
     return [n for n, reason in _health.check_idle_caretakers(now, cts, ws) if "no numeric" not in reason]
 
 
-def _build(rows, caretakers, now, health, budget):
+def _build(rows, caretakers, now, health, budget, source=LIVE_ONLY, error=None):
     rows = [_named(r) for r in _velocity._rows(rows)]
     cts = [r for r in rows if _render.is_caretaker(r)]
     workers = [r for r in rows if not _render.is_caretaker(r)]
@@ -48,21 +75,77 @@ def _build(rows, caretakers, now, health, budget):
     epoch = _tiles._epoch(now)
     vel = _velocity.velocity(workers, now, budget)
     idle = [n for n, _ in health] if isinstance(health, list) else _idle(epoch, cts, workers, owners) if epoch is not None else []
-    return {"generated_at": epoch, "caretakers": [_caretaker(c, now) for c in cts], "tiles": _tiles.work_tiles(workers, owners),
-            "velocity": vel, "need_you": vel["need_you"], "idle_caretakers": idle}
+    tiles, status = _tiles_and_status(workers, owners, [c["name"] for c in cts if c.get("name")])
+    return {"generated_at": epoch, "caretakers": [_caretaker(c, now, _tiles.accent_for(c.get("name")), status.get(c.get("name"), [])) for c in cts],
+            "tiles": tiles, "velocity": vel, "need_you": vel["need_you"], "idle_caretakers": idle,
+            "sessions_source": source, "fetch_error": error}
 
 
-def build_view(rows, caretakers, now, health=None, budget=None):
+def build_view(rows, caretakers, now, health=None, budget=None, source=LIVE_ONLY, error=None):
     try:
-        return _build(rows, caretakers, now, health, budget)
+        return _build(rows, caretakers, now, health, budget, source, error)
     except Exception:   # never raises: an unreadable input is an empty view
         return {"generated_at": None, "caretakers": [], "tiles": [], "velocity": _velocity.velocity([], None, budget),
-                "need_you": None, "idle_caretakers": []}
+                "need_you": None, "idle_caretakers": [], "sessions_source": source, "fetch_error": error}
 
 
-def run(state_dir, now, as_json, write, write_private):
-    """Read floor-live.json under `state_dir`; return the text to print ('' after --write, which writes hud.json through `write_private`)."""
-    view = _build(_render.collect_files(state_dir)[0], {}, now, None, None)   # not build_view: a fault here is raised to the command, never published as an empty HUD
+def _scrub(err):
+    """One short line of an error message: no URL, no key=value text, nothing after a body-looking bracket."""
+    text = re.sub(r"\w+://\S*", "", " ".join(str(err).split()))
+    return re.sub(r"[{\[<].*", "", re.sub(r"\S*=\S*", "", text)).strip()[:80]
+
+
+def _fetch(get):
+    """Controller rows through floor_status.fetch_session_rows; never raises, gives up after TIMEOUT_S. Returns (rows, error text or None)."""
+    box = {}
+
+    def work():
+        try:
+            box["rows"] = _sibling("floor_status", "../bin").fetch_session_rows(get, limit=LIMIT)
+        except BaseException as err:   # noqa: BLE001 - any failure is a named partial view
+            box["error"] = "%s: %s" % (type(err).__name__, _scrub(err))
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    t.join(TIMEOUT_S)
+    if "rows" in box:
+        return box["rows"], None
+    return [], box.get("error") or "TimeoutError: no answer in %ds" % TIMEOUT_S
+
+
+def _id(row):
+    return row.get("session_id") or row.get("name") or row.get("id") if isinstance(row, dict) else None
+
+
+def merge(live, controller):
+    """Sessions by id, once each: floor-live rows win for name/agent, controller rows for state/round_num/landed_sha/updated_at."""
+    out = {}
+    for row in _velocity._rows(live):
+        out[_id(row) or id(row)] = dict(row)
+    for row in _velocity._rows(controller):
+        key = _id(row) or id(row)
+        base = out.get(key, {})
+        merged = dict(base, **{k: v for k, v in row.items() if v is not None})
+        merged.update({k: base[k] for k in ("name", "agent") if base.get(k) is not None})
+        out[key] = merged
+    return list(out.values())
+
+
+def collect(state_dir, get):
+    """(rows, source, error): floor-live.json merged with the controller's sessions; without `get` or on a failed fetch, floor-live only."""
+    live = _render.collect_files(state_dir)[0]
+    if get is None:
+        return live, LIVE_ONLY, None
+    fetched, error = _fetch(get)
+    if error:
+        print("hud: floor sessions not fetched (%s); showing floor-live only" % error.split(":")[0], file=sys.stderr)
+        return live, LIVE_ONLY, error
+    return merge(live, fetched), BOTH, None
+
+
+def run(state_dir, now, as_json, write, write_private, get=None):
+    """Collect, build and print or write the view ('' after --write, which writes hud.json through `write_private`)."""
+    rows, source, error = collect(state_dir, get)
+    view = _build(rows, {}, now, None, None, source, error)   # not build_view: a fault here is raised to the command, never published as an empty HUD
     text = json.dumps(view, indent=2, sort_keys=True)
     if write:
         write_private(os.path.join(str(state_dir), "hud.json"), text + "\n")

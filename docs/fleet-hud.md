@@ -10,7 +10,7 @@
 
 ## Tiles and keys
 
-`tools/fleet_hud_tiles.py` holds the pure functions behind the Work Tile Grid and the Caretaker strip. Its module docstring is the one definition of the status mapping; a landing is defined by `tools/fleet_hud_velocity.py`. A caretaker key is a shape, a pulse flag and a colour, with no text.
+`tools/fleet_hud_tiles.py` holds the pure functions behind the Work Tile Grid and the Caretaker strip. Its module docstring is the one definition of the status mapping; a landing is defined by `tools/fleet_hud_velocity.py`. A caretaker key (`caretaker_key` in that module) is a shape, a pulse flag and a colour, with no text.
 
 ## Inspector
 
@@ -18,4 +18,13 @@
 
 ## Herdr layout
 
-`herdr/layouts/fleet-hud/` is the herdr layout and mod that draw the HUD (install steps in its README). Data flow: `fleet-switchboard hud --write` writes `state/hud.json` from `tools/fleet_hud_view.py`, and the mod reads that one file every few seconds. A missing file shows an empty HUD; an unreadable one shows an error line. `fleet-switchboard hud [--json] [--write]` reads `state/floor-live.json`, builds the view with `tools/fleet_hud_view.py` (`build_view`), and prints an ASCII preview, the JSON, or (`--write`) writes `state/hud.json` atomically with mode 0600. The layout and mod have not been run under herdr (`herdr-app check` is still to do on the Mac), and the Work Inspector reads per-tile data from `hud.json` only when it carries `inspectors[tile_id]` (a follow-up). The layout JSON is the root node itself; the mod is `mods/fleet-hud/mod.json` (`{"place": "none", "size": 160}`, replacing `manifest.json`) plus a single `main.js`.
+`herdr/layouts/fleet-hud/` is the herdr layout and mod that draw the HUD (install steps in its README). Data flow: `fleet-switchboard hud --write` writes `state/hud.json` from `tools/fleet_hud_view.py`, and the mod reads that one file every few seconds. A missing file shows an empty HUD; an unreadable one shows an error line. `fleet-switchboard hud [--json] [--write]` (see "View-model CLI" below for its sources) builds the view with `tools/fleet_hud_view.py` (`build_view`), and prints an ASCII preview, the JSON, or (`--write`) writes `state/hud.json` atomically with mode 0600. The layout and mod have not been run under herdr (`herdr-app check` is still to do on the Mac), and the Work Inspector reads per-tile data from `hud.json` only when it carries `inspectors[tile_id]` (a follow-up). The layout JSON is the root node itself; the mod is `mods/fleet-hud/mod.json` (`{"place": "none", "size": 160}`, replacing `manifest.json`) plus a single `main.js`.
+
+## View-model CLI
+
+`fleet-switchboard hud [--json|--write]` merges `state/floor-live.json` with `GET /v1/floor/sessions?limit=50` (through `bin/floor_status.py`, 5 s at most, never raising), by session id: a session in both appears once, floor-live rows win for `name`/`agent`, controller rows for `state`, `round_num`, `landed_sha`, `updated_at`. The data contract is `generated_at`, `caretakers`, `tiles`, `velocity`, `need_you`, `idle_caretakers` and two fields that say how complete the sessions are:
+
+- `sessions_source`: `"floor-controller+floor-live"` when the fetch succeeded, `"floor-live"` when it did not (the view is partial).
+- `fetch_error`: `null` on success, else one short line (error type and message, at most 120 characters, no URL, header or response body). The command also prints `hud: floor sessions not fetched (<ErrorType>); showing floor-live only` on stderr.
+
+`tiles` lists every author session; a failed, error or stopped session is the `stuck` status. A tile's border is the accent of the Caretaker whose `repo` equals the session's repo, else the Caretaker named like the branch prefix, else neutral. A Caretaker's key (colour, shape, pulse) is defined only by `caretaker_key` in `tools/fleet_hud_tiles.py`; read its docstring.

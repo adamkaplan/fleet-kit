@@ -1,5 +1,7 @@
 """fleet_hud_view: the Caretaker/worker split, many rows, empty and junk input, idle Caretakers, and the `hud` command (--json, --write)."""
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import stat
@@ -15,7 +17,7 @@ fv = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(fv)
 
 NOW = 1_800_000_000
-CONTRACT = {"generated_at", "caretakers", "tiles", "velocity", "need_you", "idle_caretakers"}
+CONTRACT = {"generated_at", "caretakers", "tiles", "velocity", "need_you", "idle_caretakers", "sessions_source", "fetch_error"}
 LIVE = [{"name": "ct-widget", "state": "running", "repo": "acme-org/widget-service", "mode": "orchestrator", "updated_at": NOW - 5},
         {"name": "w1", "state": "running", "repo": "acme-org/widget-service", "rounds": 2},
         {"name": "w2", "state": "needs_you", "repo": "acme-org/widget-service", "rounds": 1}]
@@ -62,6 +64,114 @@ class TestFleetHudView(unittest.TestCase):
         self.assertEqual(fv.build_view([ct], {}, NOW)["idle_caretakers"], ["ct-widget"])
         busy = {"name": "w1", "state": "running", "repo": "acme/api", "mode": "author"}
         self.assertEqual(fv.build_view([ct, busy], {}, NOW)["idle_caretakers"], [])
+
+
+def _get(rows=None, exc=None):
+    def get(path):
+        assert path == "/v1/floor/sessions?limit=50", path
+        if exc:
+            raise exc
+        return {"sessions": rows}
+    return get
+
+
+class TestFleetHudLiveData(unittest.TestCase):
+    def state(self, d, live):
+        Path(d, "floor-live.json").write_text(json.dumps({"sessions": [dict(r, busy=True) for r in live]}))
+
+    def view(self, live, get):
+        with tempfile.TemporaryDirectory() as d:
+            self.state(d, live)
+            rows, source, error = fv.collect(d, get)
+            return fv.build_view(rows, {}, NOW, source=source, error=error), source, error
+
+    def test_merge_dedupes_by_id_and_floor_live_wins_names(self):
+        live = [{"name": "s1", "agent": "a-live", "state": "running", "repo": "acme/api"}]
+        ctl = [{"session_id": "s1", "name": "other", "agent": "a-ctl", "state": "landed", "round_num": 2, "landed_sha": "abc", "updated_at": NOW - 60, "repo": "acme/api"}]
+        rows = fv.merge(live, ctl)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["name"], rows[0]["agent"], rows[0]["state"], rows[0]["round_num"]), ("s1", "a-live", "landed", 2))
+
+    def test_60_sessions_60_tiles_with_the_right_borders(self):
+        ct = {"name": "ct-widget", "state": "running", "repo": "acme/api", "mode": "orchestrator", "updated_at": NOW - 5}
+        ctl = [{"session_id": "s%02d" % i, "state": "running", "round_num": 1, "repo": "acme/api" if i % 2 else "acme/other",
+                "branch": "ct-widget/x" if i % 2 == 0 else None} for i in range(60)]
+        ctl.append({"session_id": "lone", "state": "queued", "repo": "acme/none"})
+        view, source, error = self.view([ct], _get(ctl))
+        self.assertEqual((len(view["tiles"]), source, error), (61, fv.BOTH, None))
+        accent = fv._tiles.accent_for("ct-widget")
+        by_id = {t["id"]: t for t in view["tiles"]}
+        self.assertTrue(all(by_id["s%02d" % i]["border"] == accent for i in range(60)))
+        self.assertEqual(by_id["lone"]["border"], fv._tiles.MUTED)
+
+    def test_landings_count_and_sparkline(self):
+        ctl = [{"session_id": "a", "state": "landed", "landed_sha": "x", "updated_at": NOW - 100, "round_num": 3},
+               {"session_id": "b", "state": "landed", "landed_sha": "y", "updated_at": NOW - 7200, "round_num": 1},
+               {"session_id": "c", "state": "landed", "landed_sha": "z", "updated_at": NOW - 200000, "round_num": 1}]
+        vel = self.view([], _get(ctl))[0]["velocity"]
+        self.assertEqual((vel["landings_24h"], vel["sparkline"][23], len(vel["sparkline"])), (2, 1, 24))
+        self.assertEqual(vel["repair_rate"], 1 / 3)
+
+    def test_failed_session_is_a_stuck_tile(self):
+        view = self.view([], _get([{"session_id": "f", "state": "failed", "repo": "r"}]))[0]
+        self.assertEqual(view["tiles"][0]["status"], "stuck")
+
+    def test_fetch_failure_is_named_and_live_rows_render(self):
+        err = RuntimeError("boom https://sw.example/v1/x?token=SECRET Authorization=Bearer-ZZZ {\"body\": \"LEAKED\"}")
+        err_out = io.StringIO()
+        with contextlib.redirect_stderr(err_out):
+            view, source, error = self.view(LIVE, _get(exc=err))
+        self.assertEqual(source, "floor-live")
+        self.assertEqual(view["sessions_source"], "floor-live")
+        self.assertLessEqual(len(view["fetch_error"]), 120)
+        self.assertNotIn("SECRET", view["fetch_error"])
+        self.assertNotIn("http", view["fetch_error"])
+        for leak in ("ZZZ", "LEAKED", "Authorization"):
+            self.assertNotIn(leak, view["fetch_error"])
+        self.assertIn("hud: floor sessions not fetched (", err_out.getvalue())
+        self.assertIn("showing floor-live only", err_out.getvalue())
+        self.assertEqual(len(view["tiles"]), 2)
+
+    def test_success_names_the_merged_source(self):
+        view = self.view(LIVE, _get([]))[0]
+        self.assertEqual((view["sessions_source"], view["fetch_error"]), ("floor-controller+floor-live", None))
+
+    def test_run_write_carries_the_fields(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.state(d, LIVE)
+            with contextlib.redirect_stderr(io.StringIO()):
+                fv.run(d, NOW, False, True, lambda path, text: Path(path).write_text(text), _get(exc=OSError("down")))
+            written = json.loads(Path(d, "hud.json").read_text())
+        self.assertEqual((written["sessions_source"], "down" in written["fetch_error"]), ("floor-live", True))
+
+    def test_caretaker_key_shapes_and_colour(self):
+        accent = fv._tiles.accent_for("ct-widget")
+        ct = {"name": "ct-widget", "state": "running", "repo": "acme/api", "mode": "orchestrator", "updated_at": NOW - 5}
+
+        def key(*sessions):
+            return fv.build_view([ct] + [dict(s, repo="acme/api") for s in sessions], {}, NOW)["caretakers"][0]["key"]
+        self.assertEqual((key({"name": "w", "state": "running"})["shape"], key({"name": "q", "state": "queued"})["shape"]), ("solid", "solid"))
+        self.assertTrue(key({"name": "w", "state": "running"})["pulse"])
+        quiet = key({"name": "d", "state": "landed", "landed_sha": "x"})
+        self.assertEqual((quiet["shape"], quiet["border"]), ("hollow", accent))
+        stuck = key({"name": "w", "state": "running"}, {"name": "f", "state": "failed"})
+        self.assertEqual((stuck["shape"], stuck["ring_colour"]), ("ring", fv._tiles.CRIMSON))
+        for k in (key({"name": "w", "state": "running"}), quiet, stuck):
+            self.assertEqual(k["colour"], accent)
+
+    def test_an_aged_caretaker_follows_its_work_not_its_clock(self):
+        ct = {"name": "ct-widget", "state": "running", "repo": "acme/api", "mode": "orchestrator", "updated_at": NOW - 40000}
+
+        def shape(*sessions):
+            return fv.build_view([ct] + [dict(s, repo="acme/api") for s in sessions], {}, NOW)["caretakers"][0]["key"]["shape"]
+        self.assertEqual(shape({"name": "w", "state": "running"}), "solid")
+        self.assertEqual(shape({"name": "d", "state": "landed", "landed_sha": "x"}), "hollow")
+        self.assertEqual(shape(), "hollow")
+
+    def test_junk_rows_never_raise(self):
+        junk = [None, 5, "x", {"session_id": 7, "state": 3, "repo": []}, {}]
+        view = self.view([{"name": None}], _get(junk))[0]
+        self.assertIsInstance(view["tiles"], list)
 
 
 class TestFleetHudViewCli(unittest.TestCase):

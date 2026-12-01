@@ -5,13 +5,13 @@ updated_at} or the older floor-live rows {name, state, repo, branch, rounds, bus
 
 tile_status maps a row to one of queued, working, validating, revising, landed, stuck:
   landed_sha set (fleet_hud_velocity.is_landing), or state landed/completed/merged/done  -> landed
-  state failed/cancelled/stuck/blocked/error/timeout     -> stuck
+  state failed/cancelled/stuck/blocked/error/timeout     -> stuck (a failed, error or stopped session is the HUD's `stuck`)
   state queued/pending/waiting                           -> queued
   state validating/verifying/checking/reviewing          -> validating
   round > 1 and not terminal (landed or stuck)           -> revising (also state revising/repairing)
   state running/working/active/authoring, or any unknown -> working
 The round is round_num, else rounds, else round. Times are epoch seconds or ISO-8601 text; an unreadable time is unknown.
-The caretaker key carries no text: shape, pulse and colour only."""
+The caretaker key carries no text: shape, pulse and colour only (see caretaker_key)."""
 import datetime
 import importlib.util
 import zlib
@@ -107,33 +107,30 @@ def accent_for(name):
     return PALETTE[zlib.crc32(text.encode("utf-8", "replace")) % len(PALETTE)]
 
 
-def caretaker_key(row, now, quiet_after_s=900):
-    """{'shape', 'pulse', 'colour'}: stuck = crimson ring; active = solid + pulse; quiet (no update for quiet_after_s) = hollow, muted."""
-    row = row if isinstance(row, dict) else {}
-    if tile_status(row) == "stuck":
-        return {"shape": "ring", "pulse": False, "colour": CRIMSON}
-    seen, ref = _epoch(row.get("updated_at")), _epoch(now)
-    try:
-        limit = float(quiet_after_s)
-    except (TypeError, ValueError):
-        limit = 900.0
-    quiet = tile_status(row) == "landed" or seen is None or ref is None or ref - seen > limit
-    if quiet:
-        return {"shape": "hollow", "pulse": False, "colour": MUTED}
-    return {"shape": "solid", "pulse": True, "colour": accent_for(_name(row))}
+def caretaker_key(name, statuses):
+    """The one definition of a Caretaker's key, no text: colour is always accent_for(name); `statuses` are the tile statuses of its sessions.
+    Behaviour change on purpose: the key follows the Caretaker's work (its sessions' statuses), not how long ago it last updated, so a silent Caretaker with running work stays solid.
+    stuck work -> ring (+ ring_colour crimson, border = accent); queued/working/validating/revising -> solid + pulse; else hollow (border = accent)."""
+    accent = accent_for(name)
+    statuses = [x for x in statuses if isinstance(x, str)] if isinstance(statuses, (list, tuple)) else []
+    if "stuck" in statuses:
+        return {"shape": "ring", "pulse": False, "colour": accent, "border": accent, "ring_colour": CRIMSON}
+    if any(x in ("queued", "working", "validating", "revising") for x in statuses):
+        return {"shape": "solid", "pulse": True, "colour": accent}
+    return {"shape": "hollow", "pulse": False, "colour": accent, "border": accent}
 
 
 def work_tiles(rows, caretakers):
     """Tiles {id, status, fill, border, tooltip}, sorted stably by id then input order.
-    `caretakers` maps a repo (or session id) to the owning caretaker name; border is that caretaker's accent."""
+    `caretakers` maps a repo (or session id) to the owning caretaker name; border is that caretaker's accent, neutral (MUTED) when no caretaker owns the row."""
     owners = caretakers if isinstance(caretakers, dict) else {}
     out = []
     for row in _rows(rows):
         ident, status = _name(row), tile_status(row)
         repo = _str(row.get("repo"))
         owner = owners.get(ident, owners.get(repo))
-        owner = owner if isinstance(owner, str) and owner else repo
+        owner = owner if isinstance(owner, str) and owner else None
         rnd = _round(row)
         tip = "%s | %s | round %s | %s" % (ident or "?", _state(row) or "unknown", rnd if rnd is not None else "?", repo or "?")
-        out.append({"id": ident, "status": status, "fill": FILL[status], "border": accent_for(owner), "tooltip": tip})
+        out.append({"id": ident, "status": status, "fill": FILL[status], "border": accent_for(owner) if owner else MUTED, "tooltip": tip})
     return sorted(out, key=lambda t: t["id"])

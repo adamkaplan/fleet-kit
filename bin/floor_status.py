@@ -22,9 +22,9 @@ def session_rows(answer, repo=None):
     return [row for row in rows if isinstance(row, dict) and not (repo and row.get("repo") != repo)]
 
 
-def fetch_session_rows(get, repo=None):
-    """GET /v1/floor/sessions through `get` and return the session dicts; raises FloorStatusError (404 included)."""
-    return session_rows(_fetch(get, "/v1/floor/sessions"), repo)
+def fetch_session_rows(get, repo=None, limit=None):
+    """GET /v1/floor/sessions (with `?limit=N` when given) through `get` and return the session dicts; raises FloorStatusError (404 included)."""
+    return session_rows(_fetch(get, "/v1/floor/sessions" + ("?limit=%d" % limit if isinstance(limit, int) else "")), repo)
 
 
 def live_sessions(get, err_out=None):
