@@ -1,27 +1,191 @@
-// Fleet HUD mod entry: three panels in a row, refreshed with the loop helper.
-const data = require("./data.js");
-const caretakers = require("./caretakers.js");
-const tiles = require("./tiles.js");
-const inspector = require("./inspector.js");
-const velocity = require("./velocity.js");
+import { View, div } from 'gpui-kit';
+import { v_flex, h_flex } from 'gpui-base';
+import { exec, theme, checking, readTextFile, home } from 'herdr';
 
-module.exports = function main(host) {
-  let state = data.EMPTY;
-  let selected = null;
-  let tab = "Summary";
-  const draw = () => host.render({
-    type: "row",
-    children: [
-      caretakers.render(state),
-      selected
-        ? inspector.render(data.inspect(selected), tab, {
-            back: () => { selected = null; draw(); },
-            tab: (t) => { tab = t; draw(); },
-          })
-        : tiles.render(state, (id) => { selected = id; draw(); }),
-      velocity.render(state),
-    ],
-  });
-  host.loop(async () => { state = await data.load(host); draw(); }, data.REFRESH_MS);
-  draw();
-};
+const EMPTY = { caretakers: [], tiles: [], velocity: {}, need_you: 0 };
+const TABS = ['summary', 'findings', 'console'];
+
+// The one place the mod knows where the CLI writes the HUD file (docs/fleet-hud.md).
+const HUD_PATH = '/.local/state/fleet-switchboard/hud.json';
+
+function withError(msg) {
+  return { ...EMPTY, error: msg };
+}
+
+function parseHud(raw) {
+  try {
+    const d = JSON.parse(raw);
+    return d && typeof d === 'object' ? { ...EMPTY, ...d } : withError('hud.json unreadable: not an object');
+  } catch (e) {
+    return withError('hud.json unreadable: ' + (e && e.message));
+  }
+}
+
+function readHud() {
+  let raw;
+  try {
+    raw = readTextFile(home() + HUD_PATH);
+  } catch (_e) {
+    return EMPTY; // not written yet: an empty HUD
+  }
+  return raw ? parseHud(raw) : EMPTY;
+}
+
+function text(s, size, color) {
+  return div().text_size(size).text_color(color).truncate().child(String(s));
+}
+
+function keySquare(key, accent) {
+  const k = key || {};
+  const c = k.colour || accent || 'accent';
+  const sq = div().w(10).h(10).rounded(2).border(1).border_color(c);
+  if (k.shape === 'ring') return sq.rounded(5).border(2);
+  return k.shape === 'hollow' ? sq : sq.bg(c);
+}
+
+function caretakerRow(c) {
+  return h_flex().gap(4).items_center().w(80)
+    .child(keySquare(c.key, c.accent))
+    .child(text(c.name || '', 10, theme().text));
+}
+
+function caretakerStrip(data) {
+  const list = (data.caretakers || []).slice(0, 12);
+  return h_flex().flex_wrap().gap(2).w(180).h_full().content_start()
+    .children(list.map(caretakerRow));
+}
+
+function tileBox(t, view) {
+  const fill = t.fill || t.status || 'muted';
+  return div().id('tile-' + t.id).w(18).h(18).rounded(4).bg(fill)
+    .border(1).border_color(t.border || 'border')
+    .on_hover((on) => view.setHover(on ? t : null))
+    .on_click(() => view.select(t.id));
+}
+
+function tileGrid(data, view) {
+  const grid = h_flex().flex_1().flex_wrap().gap(3).p(2).content_start()
+    .children((data.tiles || []).map((t) => tileBox(t, view)));
+  const tip = view.hoveredTile ? text(view.hoveredTile.tooltip || '', 10, theme().text) : null;
+  return v_flex().flex_1().h_full().child(grid).when(!!tip, (d) => d.child(tip));
+}
+
+function pulseLine(label, value) {
+  return h_flex().justify_between().gap(4)
+    .child(text(label, 10, theme().muted)).child(text(value, 10, theme().text));
+}
+
+function spark(values) {
+  const bars = '▁▂▃▄▅▆▇█';
+  const vs = Array.isArray(values) ? values : [];
+  const max = Math.max(1, ...vs);
+  return vs.map((v) => bars[Math.min(7, Math.floor((v / max) * 7))]).join('');
+}
+
+function needPill(n) {
+  return div().px(6).py(1).rounded(8).bg('danger').font_semibold()
+    .child(text('[' + n + ' NEED YOU]', 10, theme().text));
+}
+
+function velocityPanel(data) {
+  const v = data.velocity || {};
+  const need = data.need_you || v.need_you || 0;
+  return v_flex().w(190).h_full().gap(1).px(4)
+    .child(pulseLine('landings 24h', String(v.landings_24h ?? 0) + ' ' + spark(v.sparkline)))
+    .child(pulseLine('capacity', String(v.capacity_active ?? 0)))
+    .child(pulseLine('queue', String(v.queue_depth ?? 0)))
+    .child(pulseLine('repair', String(v.repair_rate ?? 0)))
+    .child(pulseLine('cost', String(v.cost_today ?? 0) + ' / ' + String(v.budget ?? 0)))
+    .when(need > 0, (d) => d.child(needPill(need)));
+}
+
+function tabButton(name, view) {
+  const on = view.activeTab === name;
+  return div().id('tab-' + name).px(6).py(1).rounded(4).bg(on ? 'accent' : 'transparent')
+    .child(text(name, 10, theme().text)).on_click(() => view.setTab(name));
+}
+
+function inspectorFor(data, id) {
+  const all = data.inspectors || {};
+  return all[id] || null;
+}
+
+function stageTimeline(insp) {
+  const stages = (insp && insp.stages) || [];
+  return h_flex().gap(2).children(stages.map((s, i) => text(String(s.name || s) + (i < stages.length - 1 ? ' >' : ''), 10, theme().muted)));
+}
+
+function tabBody(tile, insp, tab) {
+  if (tab === 'findings') {
+    const f = (insp && insp.findings) || [];
+    return f.length ? v_flex().children(f.map((x) => text(String(x), 10, theme().text)))
+      : text('no findings loaded', 10, theme().muted);
+  }
+  if (tab === 'console') {
+    return text((insp && insp.console) || 'no console loaded', 10, theme().muted);
+  }
+  const reason = (insp && insp.exit_reason) || tile.exit_reason || 'none';
+  return v_flex().child(text((tile.tooltip || tile.id) + ' [' + (tile.status || '?') + ']', 10, theme().text))
+    .child(text('exit reason: ' + reason, 10, theme().muted));
+}
+
+function inspector(data, view) {
+  const tile = (data.tiles || []).find((t) => t.id === view.selectedTileId) || { id: view.selectedTileId };
+  const insp = inspectorFor(data, tile.id);
+  const head = h_flex().gap(6).items_center()
+    .child(div().id('back').px(6).py(1).rounded(4).border(1).border_color('border')
+      .child(text('<- Grid', 10, theme().text)).on_click(() => view.select(null)))
+    .child(stageTimeline(insp))
+    .children(TABS.map((t) => tabButton(t, view)));
+  return v_flex().size_full().gap(4).p(4).child(head).child(tabBody(tile, insp, view.activeTab));
+}
+
+function dashboard(data, view) {
+  return h_flex().size_full().gap(6).p(4)
+    .child(caretakerStrip(data)).child(tileGrid(data, view)).child(velocityPanel(data));
+}
+
+export default class FleetHud extends View {
+  init(_props, cx) {
+    this.data = EMPTY;
+    this.selectedTileId = null;
+    this.activeTab = 'summary';
+    this.hoveredTile = null;
+    if (checking()) return;
+    cx.timer.every(5000, (cx2) => this.refresh(cx2));
+    this.refresh(cx);
+  }
+
+  refresh(cx) {
+    let err = null;
+    try {
+      exec('fleet-switchboard', ['hud', '--write']);
+    } catch (e) {
+      err = 'fleet-switchboard hud --write failed: ' + (e && e.message);
+    }
+    this.data = readHud();
+    if (err && !this.data.error) this.data = { ...this.data, error: err };
+    cx.notify();
+  }
+
+  select(id) {
+    this.selectedTileId = id;
+    this.activeTab = 'summary';
+  }
+
+  setTab(name) {
+    this.activeTab = name;
+  }
+
+  setHover(tile) {
+    this.hoveredTile = tile;
+  }
+
+  render(_cx) {
+    const body = this.selectedTileId ? inspector(this.data, this) : dashboard(this.data, this);
+    const err = this.data.error;
+    return v_flex().size_full().bg(theme().background).border_color(theme().border)
+      .when(!!err, (d) => d.child(text(err, 10, theme().text)))
+      .child(body);
+  }
+}

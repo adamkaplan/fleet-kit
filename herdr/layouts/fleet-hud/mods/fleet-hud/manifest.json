@@ -1,7 +1,0 @@
-{
-  "id": "fleet-hud",
-  "name": "Fleet HUD",
-  "version": "0.1.0",
-  "main": "main.js",
-  "description": "Caretaker keys, Work Tile Grid, Work Inspector and Velocity panel, read from state/hud.json."
-}
