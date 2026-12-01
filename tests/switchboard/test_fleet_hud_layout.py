@@ -72,5 +72,36 @@ class TestFleetHudLayout(unittest.TestCase):
             self.assertIn(s, t)
 
 
+    def test_theme_keys_are_real(self):
+        self.assertNotRegex(self.js, r"theme\(\)\s*\.text\b")
+        self.assertNotRegex(self.js, r"\{[^}]*\btext\b[^}]*\}\s*=\s*theme\(\)")
+
+    def test_theme_keys_are_in_the_real_set(self):
+        real = {"foreground", "muted", "dim", "accent", "surface", "background",
+                "border", "working", "blocked", "done", "idle"}
+        used = set(re.findall(r"theme\(\)\s*\.(\w+)", self.js))
+        self.assertTrue(used)
+        self.assertLessEqual(used, real)
+        self.assertNotRegex(self.js, r"theme\(\)\s*\[")
+
+    def test_no_raw_colour_names(self):
+        for word in ("danger", "transparent"):
+            self.assertNotRegex(self.js, r"['\"]%s['\"]" % word)
+
+    def test_read_is_awaited_inside_spawn(self):
+        self.assertRegex(self.js, r"cx\.spawn\(async")
+        self.assertRegex(self.js, r"await\s+readTextFile")
+        self.assertEqual(len(re.findall(r"readTextFile\(", self.js)), len(re.findall(r"await\s+readTextFile\(", self.js)))
+
+    def test_callbacks_notify_with_their_own_cx(self):
+        for name in ("on_hover", "on_click"):
+            hits = re.findall(r"\.%s\(\s*\(([^)]*)\)\s*=>\s*(\{[^\n]*\}|[^\n]*)" % name, self.js)
+            self.assertTrue(hits, name)
+            for params, body in hits:
+                self.assertIn("cx", [p.strip() for p in params.split(",")], name)
+                self.assertRegex(body, r"\bcx\.notify\(\)")
+        self.assertNotIn("this.cx", self.js)
+
+
 if __name__ == "__main__":
     unittest.main()

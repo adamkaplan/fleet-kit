@@ -21,23 +21,13 @@ function parseHud(raw) {
   }
 }
 
-function readHud() {
-  let raw;
-  try {
-    raw = readTextFile(home() + HUD_PATH);
-  } catch (_e) {
-    return EMPTY; // not written yet: an empty HUD
-  }
-  return raw ? parseHud(raw) : EMPTY;
-}
-
 function text(s, size, color) {
   return div().text_size(size).text_color(color).truncate().child(String(s));
 }
 
 function keySquare(key, accent) {
   const k = key || {};
-  const c = k.colour || accent || 'accent';
+  const c = k.colour || accent || theme().accent;
   const sq = div().w(10).h(10).rounded(2).border(1).border_color(c);
   if (k.shape === 'ring') return sq.rounded(5).border(2);
   return k.shape === 'hollow' ? sq : sq.bg(c);
@@ -46,7 +36,7 @@ function keySquare(key, accent) {
 function caretakerRow(c) {
   return h_flex().gap(4).items_center().w(80)
     .child(keySquare(c.key, c.accent))
-    .child(text(c.name || '', 10, theme().text));
+    .child(text(c.name || '', 10, theme().foreground));
 }
 
 function caretakerStrip(data) {
@@ -56,23 +46,23 @@ function caretakerStrip(data) {
 }
 
 function tileBox(t, view) {
-  const fill = t.fill || t.status || 'muted';
+  const fill = t.fill || theme().muted;
   return div().id('tile-' + t.id).w(18).h(18).rounded(4).bg(fill)
-    .border(1).border_color(t.border || 'border')
-    .on_hover((on) => view.setHover(on ? t : null))
-    .on_click(() => view.select(t.id));
+    .border(1).border_color(t.border || theme().border)
+    .on_hover((on, cx) => { view.setHover(on ? t : null); cx.notify(); })
+    .on_click((_e, cx) => { view.select(t.id); cx.notify(); });
 }
 
 function tileGrid(data, view) {
   const grid = h_flex().flex_1().flex_wrap().gap(3).p(2).content_start()
     .children((data.tiles || []).map((t) => tileBox(t, view)));
-  const tip = view.hoveredTile ? text(view.hoveredTile.tooltip || '', 10, theme().text) : null;
+  const tip = view.hoveredTile ? text(view.hoveredTile.tooltip || '', 10, theme().foreground) : null;
   return v_flex().flex_1().h_full().child(grid).when(!!tip, (d) => d.child(tip));
 }
 
 function pulseLine(label, value) {
   return h_flex().justify_between().gap(4)
-    .child(text(label, 10, theme().muted)).child(text(value, 10, theme().text));
+    .child(text(label, 10, theme().muted)).child(text(value, 10, theme().foreground));
 }
 
 function spark(values) {
@@ -83,8 +73,8 @@ function spark(values) {
 }
 
 function needPill(n) {
-  return div().px(6).py(1).rounded(8).bg('danger').font_semibold()
-    .child(text('[' + n + ' NEED YOU]', 10, theme().text));
+  return div().px(6).py(1).rounded(8).bg(theme().blocked).font_semibold()
+    .child(text('[' + n + ' NEED YOU]', 10, theme().foreground));
 }
 
 function velocityPanel(data) {
@@ -101,8 +91,8 @@ function velocityPanel(data) {
 
 function tabButton(name, view) {
   const on = view.activeTab === name;
-  return div().id('tab-' + name).px(6).py(1).rounded(4).bg(on ? 'accent' : 'transparent')
-    .child(text(name, 10, theme().text)).on_click(() => view.setTab(name));
+  return div().id('tab-' + name).px(6).py(1).rounded(4).bg(on ? theme().accent : theme().surface)
+    .child(text(name, 10, theme().foreground)).on_click((_e, cx) => { view.setTab(name); cx.notify(); });
 }
 
 function inspectorFor(data, id) {
@@ -118,14 +108,14 @@ function stageTimeline(insp) {
 function tabBody(tile, insp, tab) {
   if (tab === 'findings') {
     const f = (insp && insp.findings) || [];
-    return f.length ? v_flex().children(f.map((x) => text(String(x), 10, theme().text)))
+    return f.length ? v_flex().children(f.map((x) => text(String(x), 10, theme().foreground)))
       : text('no findings loaded', 10, theme().muted);
   }
   if (tab === 'console') {
     return text((insp && insp.console) || 'no console loaded', 10, theme().muted);
   }
   const reason = (insp && insp.exit_reason) || tile.exit_reason || 'none';
-  return v_flex().child(text((tile.tooltip || tile.id) + ' [' + (tile.status || '?') + ']', 10, theme().text))
+  return v_flex().child(text((tile.tooltip || tile.id) + ' [' + (tile.status || '?') + ']', 10, theme().foreground))
     .child(text('exit reason: ' + reason, 10, theme().muted));
 }
 
@@ -133,8 +123,8 @@ function inspector(data, view) {
   const tile = (data.tiles || []).find((t) => t.id === view.selectedTileId) || { id: view.selectedTileId };
   const insp = inspectorFor(data, tile.id);
   const head = h_flex().gap(6).items_center()
-    .child(div().id('back').px(6).py(1).rounded(4).border(1).border_color('border')
-      .child(text('<- Grid', 10, theme().text)).on_click(() => view.select(null)))
+    .child(div().id('back').px(6).py(1).rounded(4).border(1).border_color(theme().border)
+      .child(text('<- Grid', 10, theme().foreground)).on_click((_e, cx) => { view.select(null); cx.notify(); }))
     .child(stageTimeline(insp))
     .children(TABS.map((t) => tabButton(t, view)));
   return v_flex().size_full().gap(4).p(4).child(head).child(tabBody(tile, insp, view.activeTab));
@@ -157,15 +147,23 @@ export default class FleetHud extends View {
   }
 
   refresh(cx) {
-    let err = null;
-    try {
-      exec('fleet-switchboard', ['hud', '--write']);
-    } catch (e) {
-      err = 'fleet-switchboard hud --write failed: ' + (e && e.message);
-    }
-    this.data = readHud();
-    if (err && !this.data.error) this.data = { ...this.data, error: err };
-    cx.notify();
+    cx.spawn(async (cx) => {
+      let err = null;
+      try {
+        await exec('fleet-switchboard', ['hud', '--write']);
+      } catch (e) {
+        err = 'fleet-switchboard hud --write failed: ' + (e && e.message);
+      }
+      let data = EMPTY;
+      try {
+        const raw = await readTextFile(home() + HUD_PATH);
+        data = raw ? parseHud(raw) : EMPTY;
+      } catch (e) {
+        data = withError('hud.json unreadable: ' + (e && e.message)); // an empty HUD, with the cause shown
+      }
+      this.data = err && !data.error ? { ...data, error: err } : data;
+      cx.notify();
+    });
   }
 
   select(id) {
@@ -185,7 +183,7 @@ export default class FleetHud extends View {
     const body = this.selectedTileId ? inspector(this.data, this) : dashboard(this.data, this);
     const err = this.data.error;
     return v_flex().size_full().bg(theme().background).border_color(theme().border)
-      .when(!!err, (d) => d.child(text(err, 10, theme().text)))
+      .when(!!err, (d) => d.child(text(err, 10, theme().foreground)))
       .child(body);
   }
 }
