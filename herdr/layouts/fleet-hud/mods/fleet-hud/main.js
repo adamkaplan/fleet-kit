@@ -54,12 +54,15 @@ function ownerOf(tile, list) {
 }
 
 function caretakerRow(c, owner) {
-  const row = h_flex().gap(6).items_center().w(166)
-    .child(keySquare(c.key, c.accent))
-    .child(text(c.name || '', FS.primary, theme().foreground));
-  if (c !== owner) return row;
-  // theme() has no raised key: the background is the lifted fill on the surface card
-  return row.bg(theme().background).rounded(4).border(1).border_color(c.accent).font_semibold();
+  const t = theme();
+  const highlighted = c === owner;
+  const accent = c.accent;
+  // Same box on every row: only colours change on hover, so nothing reflows.
+  return h_flex().border(1).rounded(4).px(6).py(2).gap(6).items_center().w(166)
+    .border_color(highlighted ? accent : t.surface)
+    .bg(highlighted ? t.background : t.surface)
+    .child(keySquare(c.key, accent))
+    .child(text(c.name || '', FS.primary, t.foreground));
 }
 
 function caretakerStrip(data, view) {

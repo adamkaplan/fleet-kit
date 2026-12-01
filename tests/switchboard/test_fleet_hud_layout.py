@@ -82,6 +82,7 @@ class TestFleetHudLayout(unittest.TestCase):
         real = {"foreground", "muted", "dim", "accent", "surface", "background",
                 "border", "working", "blocked", "done", "idle"}
         used = set(re.findall(r"theme\(\)\s*\.(\w+)", self.js))
+        used |= set(re.findall(r"\bt\.(\w+)", self._fn("caretakerRow")))
         self.assertTrue(used)
         self.assertLessEqual(used, real)
         self.assertNotRegex(self.js, r"theme\(\)\s*\[")
@@ -210,11 +211,20 @@ console.log(JSON.stringify([tabState(v, 'console', 'a'), tabState(v, 'findings',
         self.assertIn("function task_name", self.js)
         self.assertIn("Click to inspect", self.js)
         hl = self._fn("caretakerRow")
-        for part in ("rounded(4)", "border(1)", "accent", "font_semibold"):
+        for part in ("rounded(4)", "border(1)", "accent"):
             self.assertIn(part, hl)
         self.assertIn("hoveredTile", self._fn("caretakerStrip"))
         self.assertEqual(len(re.findall(r"ses_", self.js)), 1)
         self.assertIn("ses_", self._fn("task_name"))
+
+    def test_caretaker_row_box_is_constant(self):
+        row = self._fn("caretakerRow")
+        for call in (".border(1)", ".rounded(4)", ".px(6)", ".py(2)", ".gap(6)"):
+            self.assertIn(call, row)
+            self.assertNotRegex(row, r"(highlighted\s*\?|when\()[^\n]*" + re.escape(call))
+        self.assertRegex(row, r"\.border_color\(highlighted \? \w+ : t\.surface\)")
+        self.assertRegex(row, r"\.bg\(highlighted \? t\.background : t\.surface\)")
+        self.assertNotIn("if (", row)
 
     def test_task_name_evaluates(self):
         node = shutil.which("node")
