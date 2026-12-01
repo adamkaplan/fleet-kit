@@ -151,6 +151,32 @@ class TestFleetHudLayout(unittest.TestCase):
         out = subprocess.run([node, "-e", code], capture_output=True, text=True, timeout=30)
         self.assertEqual(json.loads(out.stdout), ["67%", "—", "—", "42%", "—", "$12 / $50", "$12", "—", "3"])
 
+    def test_hover_preview_and_cross_highlight(self):
+        self.assertIn("function task_name", self.js)
+        self.assertIn("Click to inspect", self.js)
+        hl = self._fn("caretakerRow")
+        for part in ("rounded(4)", "border(1)", "accent", "font_semibold"):
+            self.assertIn(part, hl)
+        self.assertIn("hoveredTile", self._fn("caretakerStrip"))
+        self.assertEqual(len(re.findall(r"ses_", self.js)), 1)
+        self.assertIn("ses_", self._fn("task_name"))
+
+    def test_task_name_evaluates(self):
+        node = shutil.which("node")
+        if not node:
+            self.fail("node is required to evaluate task_name")
+        code = self._fn("task_name") + "\nconsole.log(JSON.stringify([task_name('ses_fk34hudlayoutv2_1796155305211_0'), task_name('fk-34-hud-layout-v2')]));"
+        out = subprocess.run([node, "-e", code], capture_output=True, text=True, timeout=30)
+        self.assertEqual(json.loads(out.stdout), ["fk34hudlayoutv2", "fk-34-hud-layout-v2"])
+
+    def test_owner_is_matched_by_name_not_colour(self):
+        node = shutil.which("node")
+        if not node:
+            self.fail("node is required to evaluate ownerOf")
+        code = self._fn("ownerOf") + "\nconsole.log(JSON.stringify([ownerOf({owner:'b',border:'#1'},[{name:'a',accent:'#1'},{name:'b',accent:'#1'}]).name, ownerOf({border:'#1'},[{name:'a',accent:'#1'}]), ownerOf(null,[])]));"
+        out = subprocess.run([node, "-e", code], capture_output=True, text=True, timeout=30)
+        self.assertEqual(json.loads(out.stdout), ["b", None, None])
+
 
 if __name__ == "__main__":
     unittest.main()

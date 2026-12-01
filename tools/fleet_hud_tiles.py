@@ -121,7 +121,7 @@ def caretaker_key(name, statuses):
 
 
 def work_tiles(rows, caretakers):
-    """Tiles {id, status, fill, border, tooltip}, sorted stably by id then input order.
+    """Tiles {id, status, fill, border, tooltip, title, round, repo, owner, branch, sha} (the tooltip is display text only; the rest are the data), sorted stably by id then input order.
     `caretakers` maps a repo (or session id) to the owning caretaker name; border is that caretaker's accent, neutral (MUTED) when no caretaker owns the row."""
     owners = caretakers if isinstance(caretakers, dict) else {}
     out = []
@@ -132,5 +132,8 @@ def work_tiles(rows, caretakers):
         owner = owner if isinstance(owner, str) and owner else None
         rnd = _round(row)
         tip = "%s | %s | round %s | %s" % (ident or "?", _state(row) or "unknown", rnd if rnd is not None else "?", repo or "?")
-        out.append({"id": ident, "status": status, "fill": FILL[status], "border": accent_for(owner) if owner else MUTED, "tooltip": tip})
+        out.append({"id": ident, "status": status, "fill": FILL[status], "border": accent_for(owner) if owner else MUTED, "tooltip": tip,
+                    "title": ident, "round": rnd, "repo": repo, "owner": owner,
+                    "branch": _str(row.get("ref")), "sha": _str(row.get("landed_sha")) or _str(row.get("candidate_sha")),
+                    "exit_reason": _str(row.get("exit_reason"))})
     return sorted(out, key=lambda t: t["id"])

@@ -39,16 +39,30 @@ function panel(title, body) {
     .child(head).child(body);
 }
 
-function caretakerRow(c) {
-  return h_flex().gap(6).items_center().w(152)
-    .child(keySquare(c.key, c.accent))
-    .child(text(c.name || '', 13, theme().foreground));
+function task_name(raw) {
+  return String(raw || '').replace(/^ses_/, '').replace(/_\d{10,}(_\d+)?$/, '');
 }
 
-function caretakerStrip(data) {
+// The Caretaker owning a tile: the one named in tile.owner.
+function ownerOf(tile, list) {
+  if (!tile) return null;
+  return (list || []).find((c) => c && tile.owner && c.name === tile.owner) || null;
+}
+
+function caretakerRow(c, owner) {
+  const row = h_flex().gap(6).items_center().w(152)
+    .child(keySquare(c.key, c.accent))
+    .child(text(c.name || '', 13, theme().foreground));
+  if (c !== owner) return row;
+  // theme() has no raised key: the background is the lifted fill on the surface card
+  return row.bg(theme().background).rounded(4).border(1).border_color(c.accent).font_semibold();
+}
+
+function caretakerStrip(data, view) {
   const list = (data.caretakers || []).slice(0, 12);
+  const owner = ownerOf(view && view.hoveredTile, list);
   return panel('CARETAKERS', h_flex().flex_wrap().gap(2).flex_1().content_start()
-    .children(list.map(caretakerRow))).w(340);
+    .children(list.map((c) => caretakerRow(c, owner)))).w(340);
 }
 
 function tileBox(t, view) {
@@ -65,11 +79,33 @@ function legend(tiles) {
   return n.working + ' working \u00b7 ' + n.queued + ' queued \u00b7 ' + n.landed + ' landed';
 }
 
+function previewCard(t, data) {
+  const title = task_name(t.title || t.id);
+  const round = t.round;
+  const repo = t.repo || '';
+  const extra = [t.branch, t.sha && String(t.sha).slice(0, 7), t.exit_reason].filter(Boolean);
+  const owner = ownerOf(t, data.caretakers);
+  const roundBadge = round === null || round === undefined ? null : div().px(6).rounded(4).border(1)
+    .border_color(theme().border).child(text('R' + round, 11, theme().muted));
+  const pill = div().px(6).rounded(8).bg(t.fill || theme().muted).child(text(t.status || '?', 11, theme().background));
+  const head0 = h_flex().gap(6).items_center()
+    .child(div().flex_1().text_size(13).text_color(theme().foreground).font_semibold().truncate().child(title))
+    .child(pill);
+  const head = roundBadge ? head0.child(roundBadge) : head0;
+  const dot = div().w(8).h(8).rounded(4).bg((owner && owner.accent) || t.border || theme().muted);
+  const meta = [repo].concat(extra).filter(Boolean).join(' \u00b7 ');
+  const sub = h_flex().gap(6).items_center().child(dot)
+    .child(div().flex_1().text_size(12).text_color(theme().foreground).truncate().child(meta))
+    .child(text('Click to inspect', 12, theme().muted));
+  return v_flex().gap(2).p(4).bg(theme().background).rounded(4).border(1).border_color(t.border || theme().border)
+    .child(head).child(sub);
+}
+
 function tileGrid(data, view) {
   const grid = h_flex().flex_1().flex_wrap().gap(3).p(2).content_start()
     .children((data.tiles || []).map((t) => tileBox(t, view)));
-  const line = view.hoveredTile ? (view.hoveredTile.tooltip || '') : legend(data.tiles);
-  return panel('WORK', v_flex().flex_1().child(grid).child(text(line, 11, theme().muted))).flex_1();
+  const low = view.hoveredTile ? previewCard(view.hoveredTile, data) : text(legend(data.tiles), 11, theme().muted);
+  return panel('WORK', v_flex().flex_1().child(grid).child(low)).flex_1();
 }
 
 function fmt_pct(x) {
@@ -161,7 +197,7 @@ function inspector(data, view) {
 
 function dashboard(data, view) {
   return h_flex().flex_1().gap(6)
-    .child(caretakerStrip(data)).child(tileGrid(data, view)).child(velocityPanel(data));
+    .child(caretakerStrip(data, view)).child(tileGrid(data, view)).child(velocityPanel(data));
 }
 
 export default class FleetHud extends View {

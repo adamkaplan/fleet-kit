@@ -54,6 +54,13 @@ class TestFleetHudTiles(unittest.TestCase):
         self.assertEqual(a[0]["border"], ft.accent_for("widget-api"))
         self.assertIn("running", a[0]["tooltip"])
 
+    def test_tiles_carry_the_preview_fields(self):
+        row = {"session_id": "ses_a_1796155305211_0", "repo": "acme-org/widget-service", "state": "running", "round_num": 2,
+               "ref": "feat/x", "candidate_sha": "abcdef1234567", "exit_reason": "none"}
+        t = ft.work_tiles([row], {"acme-org/widget-service": "widget-api"})[0]
+        self.assertEqual((t["title"], t["round"], t["repo"], t["owner"]), (t["id"], 2, "acme-org/widget-service", "widget-api"))
+        self.assertEqual((t["branch"], t["sha"], t["exit_reason"]), ("feat/x", "abcdef1234567", "none"))
+
     def test_missing_fields_never_raise(self):
         for row in (None, 3, {}, {"state": None, "round_num": "x", "updated_at": "bad"}, {"name": 5}, {"updated_at": 10**400}, {"updated_at": float("inf")}):
             ft.tile_status(row)
