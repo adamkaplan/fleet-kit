@@ -14,6 +14,8 @@
 
 ## Inspector
 
+The Findings tab is live: on selecting a tile or clicking the tab, the mod runs `fleet-switchboard floor findings <tile id>` once per tile (a failed fetch retries on the next click) and shows the redacted text in a scrolling body, clipped at 4000 characters. Failures show one `findings unavailable (...)` line. Type sizes come from the `FS` constants at the top of `main.js`.
+
 `tools/fleet_hud_inspector.py` is the pure data behind the Work Inspector; its module docstring owns the shape, the stage timeline and the clip rule.
 
 ## Herdr layout

@@ -111,10 +111,10 @@ class TestFleetHudLayout(unittest.TestCase):
 
     def test_band_padding_panels_and_sizes(self):
         # each size lives in the function that draws that element
-        self.assertRegex(self._fn("caretakerStrip"), r"panel\('CARETAKERS'[\s\S]*\)\.w\(340\);")
-        self.assertRegex(self._fn("caretakerRow"), r"\.w\(152\)")
+        self.assertRegex(self._fn("caretakerStrip"), r"panel\('CARETAKERS'[\s\S]*\)\.w\(364\);")
+        self.assertRegex(self._fn("caretakerRow"), r"\.w\(166\)")
         self.assertRegex(self._fn("tileGrid"), r"panel\('WORK'[\s\S]*\)\.flex_1\(\);")
-        self.assertRegex(self._fn("velocityPanel"), r"panel\('VELOCITY'[\s\S]*\)\.w\(300\);")
+        self.assertRegex(self._fn("velocityPanel"), r"panel\('VELOCITY'[\s\S]*\)\.w\(320\);")
         self.assertRegex(self.js, r"render\(_cx\)[\s\S]*size_full\(\)\.pt\(26\)\.px\(12\)\.pb\(10\)")
         self.assertRegex(self._fn("tileBox"), r"w\(16\)\.h\(16\)\.rounded\(4\)[\s\S]*\.border\(2\)\.border_color\(t\.border")
         self.assertRegex(self._fn("panel"), r"bg\(theme\(\)\.surface\)\.border\(1\)\.border_color\(theme\(\)\.border\)\.rounded\(8\)")
@@ -133,14 +133,45 @@ class TestFleetHudLayout(unittest.TestCase):
         self.assertEqual(band, 216)
 
     def test_proportions_and_typography(self):
-        for s in ("w(340)", "w(152)", "w(300)", "w(12).h(12)", "w(16).h(16).rounded(4)"):
+        for s in ("w(364)", "w(166)", "w(320)", "w(12).h(12)", "w(16).h(16).rounded(4)"):
             self.assertIn(s, self.js)
-        self.assertIn("text(c.name || '', 13,", self.js)
-        self.assertIn("text(label, 12,", self.js)  # text() applies text_size(size)
+        self.assertIn("text(c.name || '', FS.primary,", self.js)
+        self.assertIn("text(label, FS.primary,", self.js)  # text() applies text_size(size)
         self.assertIn("fmt_pct", self.js)
         self.assertIn("fmt_money", self.js)
         for name in ("fmt_pct", "fmt_money"):
             self.assertIn("'—'", self._fn(name))
+
+    def test_font_scale_constants(self):
+        m = re.search(r"const FS = \{([^}]*)\}", self.js)
+        self.assertTrue(m)
+        sizes = dict((k, int(v)) for k, v in re.findall(r"(\w+):\s*(\d+)", m.group(1)))
+        self.assertGreaterEqual(sizes["primary"], 13)
+        self.assertGreaterEqual(sizes["title"], 13)
+        self.assertIn(sizes["secondary"], (11, 12))
+        self.assertIn(sizes["label"], (11, 12))
+        self.assertNotRegex(self.js, r"text_size\(\s*\d+")
+        # no text(...) call passes a bare numeric size either
+        self.assertNotRegex(self.js, r"text\([^\n]*,\s*\d+\s*,\s*theme\(\)")
+
+    def test_live_findings_tab(self):
+        self.assertNotIn("no findings loaded", self.js)
+        for s in ("loading findings", "findings unavailable", "(clipped)", "this.findings = {}"):
+            self.assertIn(s, self.js)
+        fn = self._fn_method("loadFindings")
+        self.assertIn("exec('fleet-switchboard', ['floor', 'findings', id])", fn)
+        self.assertLess(fn.index("cx.spawn(async"), fn.index("exec("))
+        self.assertRegex(fn, r"if \(checking\(\)\) return;")
+        self.assertIn("try {", fn)
+        self.assertIn("catch (e)", fn)
+        self.assertIn("this.findings[id]", fn)
+        spawn = self.js.index("cx.spawn(async")
+        self.assertRegex(self.js[spawn:], r"await readTextFile")
+
+    def _fn_method(self, name):
+        m = re.search(r"^  %s\(.*?^  }" % name, self.js, re.M | re.S)
+        self.assertTrue(m, name)
+        return m.group(0)
 
     def test_format_helpers_evaluate(self):
         node = shutil.which("node")

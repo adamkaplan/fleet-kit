@@ -2,6 +2,10 @@ import { View, div } from 'gpui-kit';
 import { v_flex, h_flex } from 'gpui-base';
 import { exec, theme, checking, readTextFile, home } from 'herdr';
 
+// The one type scale: primary rows 13, titles and tab labels 14, secondary 12, card headers 11.
+const FS = { primary: 13, title: 14, secondary: 12, label: 11 };
+const FINDINGS_MAX = 4000;
+
 const EMPTY = { caretakers: [], tiles: [], velocity: {}, need_you: 0 };
 const TABS = ['summary', 'findings', 'console'];
 
@@ -34,7 +38,7 @@ function keySquare(key, accent) {
 }
 
 function panel(title, body) {
-  const head = div().text_size(9).text_color(theme().muted).font_semibold().truncate().child(title);
+  const head = div().text_size(FS.label).text_color(theme().muted).font_semibold().truncate().child(title);
   return v_flex().h_full().gap(2).p(6).bg(theme().surface).border(1).border_color(theme().border).rounded(8)
     .child(head).child(body);
 }
@@ -50,9 +54,9 @@ function ownerOf(tile, list) {
 }
 
 function caretakerRow(c, owner) {
-  const row = h_flex().gap(6).items_center().w(152)
+  const row = h_flex().gap(6).items_center().w(166)
     .child(keySquare(c.key, c.accent))
-    .child(text(c.name || '', 13, theme().foreground));
+    .child(text(c.name || '', FS.primary, theme().foreground));
   if (c !== owner) return row;
   // theme() has no raised key: the background is the lifted fill on the surface card
   return row.bg(theme().background).rounded(4).border(1).border_color(c.accent).font_semibold();
@@ -62,7 +66,7 @@ function caretakerStrip(data, view) {
   const list = (data.caretakers || []).slice(0, 12);
   const owner = ownerOf(view && view.hoveredTile, list);
   return panel('CARETAKERS', h_flex().flex_wrap().gap(2).flex_1().content_start()
-    .children(list.map((c) => caretakerRow(c, owner)))).w(340);
+    .children(list.map((c) => caretakerRow(c, owner)))).w(364);
 }
 
 function tileBox(t, view) {
@@ -70,7 +74,7 @@ function tileBox(t, view) {
   return div().id('tile-' + t.id).w(16).h(16).rounded(4).bg(fill)
     .border(2).border_color(t.border || theme().border)
     .on_hover((on, cx) => { view.setHover(on ? t : null); cx.notify(); })
-    .on_click((_e, cx) => { view.select(t.id); cx.notify(); });
+    .on_click((_e, cx) => { view.select(t.id, cx); cx.notify(); });
 }
 
 function legend(tiles) {
@@ -86,17 +90,17 @@ function previewCard(t, data) {
   const extra = [t.branch, t.sha && String(t.sha).slice(0, 7), t.exit_reason].filter(Boolean);
   const owner = ownerOf(t, data.caretakers);
   const roundBadge = round === null || round === undefined ? null : div().px(6).rounded(4).border(1)
-    .border_color(theme().border).child(text('R' + round, 11, theme().muted));
-  const pill = div().px(6).rounded(8).bg(t.fill || theme().muted).child(text(t.status || '?', 11, theme().background));
+    .border_color(theme().border).child(text('R' + round, FS.label, theme().muted));
+  const pill = div().px(6).rounded(8).bg(t.fill || theme().muted).child(text(t.status || '?', FS.label, theme().background));
   const head0 = h_flex().gap(6).items_center()
-    .child(div().flex_1().text_size(13).text_color(theme().foreground).font_semibold().truncate().child(title))
+    .child(div().flex_1().text_size(FS.title).text_color(theme().foreground).font_semibold().truncate().child(title))
     .child(pill);
   const head = roundBadge ? head0.child(roundBadge) : head0;
   const dot = div().w(8).h(8).rounded(4).bg((owner && owner.accent) || t.border || theme().muted);
   const meta = [repo].concat(extra).filter(Boolean).join(' \u00b7 ');
   const sub = h_flex().gap(6).items_center().child(dot)
-    .child(div().flex_1().text_size(12).text_color(theme().foreground).truncate().child(meta))
-    .child(text('Click to inspect', 12, theme().muted));
+    .child(div().flex_1().text_size(FS.secondary).text_color(theme().foreground).truncate().child(meta))
+    .child(text('Click to inspect', FS.secondary, theme().muted));
   return v_flex().gap(2).p(4).bg(theme().background).rounded(4).border(1).border_color(t.border || theme().border)
     .child(head).child(sub);
 }
@@ -104,7 +108,7 @@ function previewCard(t, data) {
 function tileGrid(data, view) {
   const grid = h_flex().flex_1().flex_wrap().gap(3).p(2).content_start()
     .children((data.tiles || []).map((t) => tileBox(t, view)));
-  const low = view.hoveredTile ? previewCard(view.hoveredTile, data) : text(legend(data.tiles), 11, theme().muted);
+  const low = view.hoveredTile ? previewCard(view.hoveredTile, data) : text(legend(data.tiles), FS.label, theme().muted);
   return panel('WORK', v_flex().flex_1().child(grid).child(low)).flex_1();
 }
 
@@ -127,7 +131,7 @@ function fmt_money(cost, budget) {
 
 function pulseLine(label, value) {
   return h_flex().justify_between().gap(4)
-    .child(text(label, 12, theme().muted)).child(text(value, 12, theme().foreground));
+    .child(text(label, FS.primary, theme().muted)).child(text(value, FS.primary, theme().foreground));
 }
 
 function spark(values) {
@@ -139,7 +143,7 @@ function spark(values) {
 
 function needPill(n) {
   return div().px(6).py(1).rounded(8).bg(theme().blocked).font_semibold()
-    .child(text('[' + n + ' NEED YOU]', 10, theme().foreground));
+    .child(text('[' + n + ' NEED YOU]', FS.label, theme().foreground));
 }
 
 function velocityPanel(data) {
@@ -151,13 +155,13 @@ function velocityPanel(data) {
     .child(pulseLine('queue', fmt_count(v.queue_depth)))
     .child(pulseLine('repair', fmt_pct(v.repair_rate)))
     .child(pulseLine('cost', fmt_money(v.cost_today, v.budget)))
-    .when(need > 0, (d) => d.child(needPill(need)))).w(300);
+    .when(need > 0, (d) => d.child(needPill(need)))).w(320);
 }
 
 function tabButton(name, view) {
   const on = view.activeTab === name;
   return div().id('tab-' + name).px(6).py(1).rounded(4).bg(on ? theme().accent : theme().surface)
-    .child(text(name, 10, theme().foreground)).on_click((_e, cx) => { view.setTab(name); cx.notify(); });
+    .child(text(name, FS.title, theme().foreground)).on_click((_e, cx) => { view.setTab(name, cx); cx.notify(); });
 }
 
 function inspectorFor(data, id) {
@@ -167,21 +171,26 @@ function inspectorFor(data, id) {
 
 function stageTimeline(insp) {
   const stages = (insp && insp.stages) || [];
-  return h_flex().gap(2).children(stages.map((s, i) => text(String(s.name || s) + (i < stages.length - 1 ? ' >' : ''), 10, theme().muted)));
+  return h_flex().gap(2).children(stages.map((s, i) => text(String(s.name || s) + (i < stages.length - 1 ? ' >' : ''), FS.secondary, theme().muted)));
 }
 
-function tabBody(tile, insp, tab) {
-  if (tab === 'findings') {
-    const f = (insp && insp.findings) || [];
-    return f.length ? v_flex().children(f.map((x) => text(String(x), 10, theme().foreground)))
-      : text('no findings loaded', 10, theme().muted);
-  }
+function findingsBody(tile, view) {
+  const state = (view.findings || {})[tile.id];
+  if (state === undefined || state === 'loading') return text('loading findings\u2026', FS.primary, theme().muted);
+  return div().id('findings-body').flex_1().overflow_y_scroll()
+    .child(v_flex().children(String(state).split('\n').map((l) => div().text_size(FS.primary)
+      .text_color(theme().foreground).child(l === '' ? ' ' : l))));
+}
+
+function tabBody(tile, insp, view) {
+  const tab = view.activeTab;
+  if (tab === 'findings') return findingsBody(tile, view);
   if (tab === 'console') {
-    return text((insp && insp.console) || 'no console loaded', 10, theme().muted);
+    return text((insp && insp.console) || 'no console loaded', FS.primary, theme().muted);
   }
   const reason = (insp && insp.exit_reason) || tile.exit_reason || 'none';
-  return v_flex().child(text((tile.tooltip || tile.id) + ' [' + (tile.status || '?') + ']', 10, theme().foreground))
-    .child(text('exit reason: ' + reason, 10, theme().muted));
+  return v_flex().child(text((tile.tooltip || tile.id) + ' [' + (tile.status || '?') + ']', FS.primary, theme().foreground))
+    .child(text('exit reason: ' + reason, FS.primary, theme().muted));
 }
 
 function inspector(data, view) {
@@ -189,10 +198,10 @@ function inspector(data, view) {
   const insp = inspectorFor(data, tile.id);
   const head = h_flex().gap(6).items_center()
     .child(div().id('back').px(6).py(1).rounded(4).border(1).border_color(theme().border)
-      .child(text('<- Grid', 10, theme().foreground)).on_click((_e, cx) => { view.select(null); cx.notify(); }))
+      .child(text('<- Grid', FS.secondary, theme().foreground)).on_click((_e, cx) => { view.select(null, cx); cx.notify(); }))
     .child(stageTimeline(insp))
     .children(TABS.map((t) => tabButton(t, view)));
-  return v_flex().size_full().gap(4).p(4).child(head).child(tabBody(tile, insp, view.activeTab));
+  return v_flex().size_full().gap(2).p(2).child(head).child(tabBody(tile, insp, view));
 }
 
 function dashboard(data, view) {
@@ -205,6 +214,7 @@ export default class FleetHud extends View {
     this.data = EMPTY;
     this.selectedTileId = null;
     this.activeTab = 'summary';
+    this.findings = {};
     this.hoveredTile = null;
     if (checking()) return;
     cx.timer.every(5000, (cx2) => this.refresh(cx2));
@@ -231,13 +241,40 @@ export default class FleetHud extends View {
     });
   }
 
-  select(id) {
+  select(id, cx) {
     this.selectedTileId = id;
     this.activeTab = 'summary';
+    if (id) this.loadFindings(id, cx);
   }
 
-  setTab(name) {
+  setTab(name, cx) {
     this.activeTab = name;
+    if (name === 'findings' && this.selectedTileId) this.loadFindings(this.selectedTileId, cx);
+  }
+
+  // Fetched once per tile; a failed fetch is retried when the tab is clicked again.
+  loadFindings(id, cx) {
+    const have = this.findings[id];
+    if (have === 'loading' || (have !== undefined && !have.startsWith('findings unavailable'))) return;
+    if (checking()) return;
+    this.findings[id] = 'loading';
+    cx.spawn(async (cx) => {
+      let out;
+      try {
+        const res = await exec('fleet-switchboard', ['floor', 'findings', id]);
+        if (res && res.code) {
+          const line = String(res.stderr || '').split('\n')[0].trim().slice(0, 100);
+          out = 'findings unavailable (' + (line || 'exit ' + res.code) + ')';
+        } else {
+          const body = String((res && res.stdout) || '');
+          out = body.length > FINDINGS_MAX ? body.slice(0, FINDINGS_MAX) + '\n\u2026 (clipped)' : body || 'no findings';
+        }
+      } catch (e) {
+        out = 'findings unavailable (' + String((e && e.name) || 'error').slice(0, 100) + ')';
+      }
+      this.findings[id] = out;
+      cx.notify();
+    });
   }
 
   setHover(tile) {
@@ -248,7 +285,7 @@ export default class FleetHud extends View {
     const body = this.selectedTileId ? inspector(this.data, this) : dashboard(this.data, this);
     const err = this.data.error;
     return v_flex().size_full().pt(26).px(12).pb(10).bg(theme().background).border_color(theme().border)
-      .when(!!err, (d) => d.child(text(err, 10, theme().foreground)))
+      .when(!!err, (d) => d.child(text(err, FS.secondary, theme().foreground)))
       .child(body);
   }
 }
