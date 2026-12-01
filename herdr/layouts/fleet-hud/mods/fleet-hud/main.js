@@ -5,7 +5,7 @@ import { exec, theme, checking, readTextFile, home } from 'herdr';
 // The one type scale: primary rows 13, titles and tab labels 14, secondary 12, card headers 11.
 const FS = { primary: 13, title: 14, secondary: 12, label: 11 };
 const FINDINGS_MAX = 4000;
-const HOVER_H = 64;
+const HOVER_H = 80;
 
 const EMPTY = { caretakers: [], tiles: [], velocity: {}, need_you: 0 };
 const TABS = ['summary', 'findings', 'console'];
@@ -88,6 +88,32 @@ function tileBox(t, view) {
     .on_click((_e, cx) => { view.select(t.id, cx); cx.notify(); });
 }
 
+const PIP_ROW_H = 5;
+const MAX_PIPS = 3;
+
+// 'attempt N' plus how many older attempts failed (stuck/failed).
+function attemptLabel(tile) {
+  const prior = (tile && Array.isArray(tile.prior_attempts)) ? tile.prior_attempts : [];
+  const n = Number(tile && tile.attempt) || prior.length + 1;
+  const failed = prior.filter((a) => a && (a.status === 'stuck' || a.status === 'failed')).length;
+  return 'attempt ' + n + (failed > 0 ? ' \u00b7 ' + failed + ' prior failed' : '');
+}
+
+// Muted mini-pips for older attempts: never the status fill, never crimson.
+function attemptPips(t) {
+  const prior = Array.isArray(t.prior_attempts) ? t.prior_attempts : [];
+  const th = theme();
+  const row = h_flex().h(PIP_ROW_H).min_h(PIP_ROW_H).gap(1).items_center()
+    .children(prior.slice(0, MAX_PIPS).map((a) => div().w(5).h(5).rounded(2).bg(a && a.status === 'stuck' ? th.muted : th.dim)));
+  return prior.length > MAX_PIPS ? row.child(text('+' + (prior.length - MAX_PIPS), FS.label, th.muted)) : row;
+}
+
+// One cell per logical item; the pip row height is reserved for every tile so nothing shifts.
+function tileCell(t, view) {
+  return v_flex().h(16 + 2 + PIP_ROW_H).min_h(16 + 2 + PIP_ROW_H).gap(2)
+    .child(tileBox(t, view)).child(attemptPips(t));
+}
+
 function legend(tiles) {
   const n = { working: 0, queued: 0, landed: 0 };
   for (const t of tiles || []) if (t && Object.prototype.hasOwnProperty.call(n, t.status)) n[t.status] += 1;
@@ -113,12 +139,13 @@ function previewCard(t, data) {
     .child(div().flex_1().min_w(0).overflow_hidden().text_size(FS.secondary).text_color(theme().foreground).truncate().child(meta))
     .child(text('Click to inspect', FS.secondary, theme().muted));
   return v_flex().min_w(0).overflow_hidden().gap(2).p(4).bg(theme().background).rounded(4).border(1).border_color(t.border || theme().border)
-    .child(head).child(sub);
+    .child(head).child(sub)
+    .when(Array.isArray(t.prior_attempts) && t.prior_attempts.length > 0, (d) => d.child(text(attemptLabel(t), FS.secondary, theme().muted)));
 }
 
 function tileGrid(data, view) {
   const grid = h_flex().flex_1().min_h(0).min_w(0).overflow_hidden().flex_wrap().gap(3).p(2).content_start()
-    .children((data.tiles || []).map((t) => tileBox(t, view)));
+    .children((data.tiles || []).map((t) => tileCell(t, view)));
   const shown = view.hoveredTile ? previewCard(view.hoveredTile, data) : text(legend(data.tiles), FS.label, theme().muted);
   // Reserved slot: the same box whether the card or the legend is in it, so the grid never shifts.
   const low = div().id('hover-slot').h(HOVER_H).min_h(HOVER_H).min_w(0).overflow_hidden().child(shown);
@@ -215,15 +242,33 @@ function tabBody(tile, insp, view) {
     .child(text('exit reason: ' + reason, FS.primary, theme().muted));
 }
 
+function priorList(prior, primary, view) {
+  const th = theme();
+  const n = Number(primary.attempt) || prior.length + 1;
+  return v_flex().gap(1).child(text(attemptLabel(primary), FS.secondary, th.muted))
+    .children(prior.map((a, i) => h_flex().id('prior-' + a.id).gap(6).items_center().px(6).py(1).rounded(4).border(1).border_color(th.dim)
+      .on_click((_e, cx) => { view.selectedTileId = a.id; view.activeTab = 'summary'; view.loadTab('findings', a.id, cx); cx.notify(); })
+      .child(text(truncate(task_name(a.id), 40), FS.secondary, th.muted))
+      .child(div().px(6).rounded(8).border(1).border_color(th.dim).child(text(a.status || '?', FS.label, th.muted)))
+      .child(text('attempt ' + Math.max(1, n - 1 - i), FS.secondary, th.muted))));
+}
+
 function inspector(data, view) {
-  const tile = (data.tiles || []).find((t) => t.id === view.selectedTileId) || { id: view.selectedTileId };
+  const primary = (data.tiles || []).find((t) => t.id === (view.selectedPrimaryId || view.selectedTileId)) || { id: view.selectedTileId };
+  const prior = Array.isArray(primary.prior_attempts) ? primary.prior_attempts : [];
+  const onPrior = view.selectedTileId !== primary.id ? prior.find((a) => a.id === view.selectedTileId) : null;
+  const tile = onPrior || primary;
   const insp = inspectorFor(data, tile.id);
   const head = h_flex().gap(6).items_center()
     .child(div().id('back').px(6).py(1).rounded(4).border(1).border_color(theme().border)
       .child(text('<- Grid', FS.secondary, theme().foreground)).on_click((_e, cx) => { view.select(null, cx); cx.notify(); }))
     .child(stageTimeline(insp))
     .children(TABS.map((t) => tabButton(t, view)));
-  return v_flex().size_full().gap(2).p(2).child(head).child(tabBody(tile, insp, view));
+  return v_flex().size_full().gap(2).p(2).child(head)
+    .when(!!onPrior, (d) => d.child(div().id('back-to-latest').on_click((_e, cx) => { view.selectedTileId = primary.id; view.activeTab = 'summary'; view.loadTab('findings', primary.id, cx); cx.notify(); })
+      .child(text('prior attempt \u00b7 back to latest', FS.secondary, theme().muted))))
+    .child(tabBody(tile, insp, view))
+    .when(!onPrior && prior.length > 0, (d) => d.child(priorList(prior, primary, view)));
 }
 
 function dashboard(data, view) {
@@ -235,6 +280,7 @@ export default class FleetHud extends View {
   init(_props, cx) {
     this.data = EMPTY;
     this.selectedTileId = null;
+    this.selectedPrimaryId = null; // the grid tile; selectedTileId may point at one of its prior attempts
     this.activeTab = 'summary';
     this.findings = {};
     this.consoles = {};
@@ -266,6 +312,7 @@ export default class FleetHud extends View {
 
   select(id, cx) {
     this.selectedTileId = id;
+    this.selectedPrimaryId = id;
     this.activeTab = 'summary';
     if (id) this.loadTab('findings', id, cx); // the Summary reason reads it; the console loads on its tab
   }

@@ -268,6 +268,45 @@ console.log(JSON.stringify([tabState(v, 'console', 'a'), tabState(v, 'findings',
         out = subprocess.run([node, "-e", code], capture_output=True, text=True, timeout=30)
         self.assertEqual(json.loads(out.stdout), [True, True, True, "", ""])
 
+    def test_attempt_grouping_ui(self):
+        for word in ("prior_attempts", "attempt", "prior failed", "back to latest", "selectedPrimaryId"):
+            self.assertIn(word, self.js)
+        pips = self._fn("attemptPips")
+        self.assertRegex(pips, r"th\.dim|t\.dim")
+        self.assertNotRegex(pips, r"#[0-9a-fA-F]{6}|blocked|crimson")
+        self.assertNotRegex(pips, r"fill")
+        self.assertRegex(self._fn("tileCell"), r"\.h\(")
+        self.assertRegex(self._fn("tileCell"), r"\.min_h\(")
+
+    def test_attempt_label_evaluates(self):
+        node = shutil.which("node")
+        if not node:
+            self.fail("node is required to evaluate attemptLabel")
+        code = self._fn("attemptLabel") + (
+            "\nconsole.log(JSON.stringify([attemptLabel({attempt:1,prior_attempts:[]}),"
+            "attemptLabel({attempt:3,prior_attempts:[{status:'stuck'},{status:'failed'}]})]));")
+        out = subprocess.run([node, "-e", code], capture_output=True, text=True, timeout=30)
+        self.assertEqual(json.loads(out.stdout), ["attempt 1", "attempt 3 \u00b7 2 prior failed"])
+
+    def test_attempt_pips_evaluate(self):
+        node = shutil.which("node")
+        if not node:
+            self.fail("node is required to evaluate attemptPips")
+        stub = (
+            "const PIP_ROW_H=5,MAX_PIPS=3,FS={label:1};const theme=()=>({muted:'M',dim:'D'});"
+            "const div=()=>{const o={kids:[],bgs:[]};const P=new Proxy(o,{get:(t,p)=>p in t?t[p]:(...a)=>{"
+            "if(p==='child')t.kids.push(a[0]);if(p==='children')t.kids.push(...a[0]);if(p==='bg')t.bgs.push(a[0]);return P;}});return P;};"
+            "const h_flex=div;const text=(s)=>({txt:s});"
+        )
+        code = stub + self._fn("attemptPips") + (
+            "\nconst r=(n,st)=>attemptPips({prior_attempts:Array.from({length:n},()=>({status:st}))});"
+            "const a=r(0,'stuck'),b=r(2,'stuck'),c=r(5,'failed');"
+            "console.log(JSON.stringify([a.kids.length,b.kids.length,b.kids.every(k=>k.bgs[0]==='M'||k.bgs[0]==='D'),"
+            "c.kids.length,c.kids[3].txt]));"
+        )
+        out = subprocess.run([node, "-e", code], capture_output=True, text=True, timeout=30)
+        self.assertEqual(json.loads(out.stdout), [0, 2, True, 4, "+2"])
+
 
 if __name__ == "__main__":
     unittest.main()
