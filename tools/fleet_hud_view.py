@@ -32,6 +32,35 @@ def _named(row):
     return dict(row, name=row.get("name") or row.get("session_id"))
 
 
+def _derived_name(sid):
+    """`ct-widget-api-p3ok` -> `widget-api`; the raw id when nothing is left."""
+    sid = str(sid)
+    return re.sub(r"-p[a-z]*\d[0-9a-z]*$", "", sid[3:] if sid.startswith("ct-") else sid) or sid
+
+
+def merge_caretakers(rows):
+    """One row per Caretaker, by session id (`session` on floor-live rows, `session_id` on controller rows). The floor-live row wins for
+    name/repo/agent, the controller row for state/round_num/rounds/updated_at. A controller-only row is named by its id with the `ct-`
+    prefix and the trailing `-p<suffix>` stripped (`ct-widget-api-p3ok` -> `widget-api`, the raw id if that is empty; a suffix is `p`
+    plus letters/digits with at least one digit, so `ct-widget-pool` is kept whole), and so also
+    merges with a friendly-named row of that name. `rows` are Caretaker rows only (workers are not passed in)."""
+    cts, seen = [], {}
+    for r in rows:
+        sid = r.get("session") or r.get("session_id") or r.get("name")
+        ctl = not r.get("session") and bool(r.get("session_id"))
+        name = _derived_name(sid) if ctl else r.get("name") or sid
+        row = dict(r, name=name)
+        old = seen.get((0, sid)) or seen.get((1, name))
+        if old is None:
+            cts.append(row)
+            old = seen[(0, sid)] = seen[(1, name)] = row
+            continue
+        live, ctrl = (old, row) if r.get("session_id") else (row, old)
+        old.update(dict(live, **{k: ctrl[k] for k in ("state", "round_num", "rounds", "updated_at") if ctrl.get(k) is not None}))
+        seen[(0, sid)] = seen[(1, name)] = old
+    return cts
+
+
 def _caretaker(row, now, accent, status):
     rounds = row.get("round_num", row.get("rounds"))
     name = row.get("name")
@@ -68,7 +97,7 @@ def _idle(now, caretakers, workers, owners):
 
 def _build(rows, caretakers, now, health, budget, source=LIVE_ONLY, error=None):
     rows = [_named(r) for r in _velocity._rows(rows)]
-    cts = [r for r in rows if _render.is_caretaker(r)]
+    cts = merge_caretakers([r for r in rows if _render.is_caretaker(r)])
     workers = [r for r in rows if not _render.is_caretaker(r)]
     owners = {c.get("repo"): c["name"] for c in cts if c.get("repo") and c.get("name")}
     owners.update(caretakers if isinstance(caretakers, dict) else {})
@@ -117,17 +146,23 @@ def _id(row):
 
 
 def merge(live, controller):
-    """Sessions by id, once each: floor-live rows win for name/agent, controller rows for state/round_num/landed_sha/updated_at."""
-    out = {}
+    """Worker sessions by id, once each: floor-live rows win for name/agent, controller rows for state/round_num/landed_sha/updated_at. Caretaker rows pass through for `merge_caretakers`, the one place that joins them."""
+    out, cts = {}, []
     for row in _velocity._rows(live):
+        if _render.is_caretaker(_named(row)):
+            cts.append(dict(row))
+            continue
         out[_id(row) or id(row)] = dict(row)
     for row in _velocity._rows(controller):
+        if _render.is_caretaker(_named(row)):
+            cts.append(dict(row))
+            continue
         key = _id(row) or id(row)
         base = out.get(key, {})
         merged = dict(base, **{k: v for k, v in row.items() if v is not None})
         merged.update({k: base[k] for k in ("name", "agent") if base.get(k) is not None})
         out[key] = merged
-    return list(out.values())
+    return list(out.values()) + cts
 
 
 def collect(state_dir, get):

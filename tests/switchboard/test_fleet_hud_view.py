@@ -65,6 +65,55 @@ class TestFleetHudView(unittest.TestCase):
         busy = {"name": "w1", "state": "running", "repo": "acme/api", "mode": "author"}
         self.assertEqual(fv.build_view([ct, busy], {}, NOW)["idle_caretakers"], [])
 
+    def _fl(self, name, n):
+        return {"name": name, "session": "ct-%s-p%s" % (name, n), "mode": "orchestrator", "repo": "acme-org/" + name, "state": "idle", "round_num": 1}
+
+    def _ctl(self, name, n, **kw):
+        return dict({"session_id": "ct-%s-p%s" % (name, n), "state": "running", "round_num": 4, "updated_at": NOW - 3}, **kw)
+
+    def test_listed_twice_is_one_with_friendly_name_and_controller_state(self):
+        v = fv.build_view([self._fl("widget-api", "3ok"), self._ctl("widget-api", "3ok")], {}, NOW)
+        self.assertEqual([(c["name"], c["state"], c["rounds"]) for c in v["caretakers"]], [("widget-api", "running", 4)])
+
+    def test_four_listed_twice_are_four(self):
+        names = ["a-api", "b-api", "c-api", "d-api"]
+        rows = [self._fl(n, "x1") for n in names] + [self._ctl(n, "x1") for n in names]
+        self.assertEqual(sorted(c["name"] for c in fv.build_view(rows, {}, NOW)["caretakers"]), names)
+
+    def test_controller_only_gets_the_derived_name(self):
+        v = fv.build_view([self._ctl("widget-api", "3ok")], {}, NOW)
+        self.assertEqual([c["name"] for c in v["caretakers"]], ["widget-api"])
+
+    def test_derived_name_merges_with_a_friendly_row_of_another_session(self):
+        fl = dict(self._fl("widget-api", "1"), session="ct-other")
+        v = fv.build_view([fl, self._ctl("widget-api", "3ok")], {}, NOW)
+        self.assertEqual([c["name"] for c in v["caretakers"]], ["widget-api"])
+
+    def test_worker_with_similar_id_is_not_merged(self):
+        rows = [self._fl("widget-api", "3ok"), {"session_id": "widget-api-p3ok", "state": "running", "repo": "acme-org/widget-service"}]
+        v = fv.build_view(rows, {}, NOW)
+        self.assertEqual(len(v["caretakers"]), 1)
+        self.assertEqual(len(v["tiles"]), 1)
+
+    def test_junk_rows_never_raise(self):
+        v = fv._build([None, 3, "x", {}, {"session": None, "mode": "orchestrator"}, {"session_id": "ct-"}], {}, NOW, None, None)
+        self.assertIsInstance(v["caretakers"], list)
+
+    def test_a_name_that_only_looks_like_a_suffix_is_kept(self):
+        for sid in ("ct-widget-pool", "ct-api-proxy"):
+            v = fv.build_view([{"session_id": sid, "state": "running"}], {}, NOW)
+            self.assertEqual([c["name"] for c in v["caretakers"]], [sid[3:]])
+
+    def test_merge_then_build_gives_one_caretaker(self):
+        rows = fv.merge([self._fl("widget-api", "3ok")], [self._ctl("widget-api", "3ok")])
+        self.assertEqual([c["name"] for c in fv.build_view(rows, {}, NOW)["caretakers"]], ["widget-api"])
+
+    def test_controller_row_with_another_name_joins_by_session_id(self):
+        fl = self._fl("widget-api", "3ok")
+        v = fv.build_view([self._ctl("other", "9z", session_id="ct-widget-api-p3ok"), fl], {}, NOW)
+        self.assertEqual([(c["name"], c["state"]) for c in v["caretakers"]], [("widget-api", "running")])
+
+
 
 def _get(rows=None, exc=None):
     def get(path):

@@ -26,7 +26,7 @@ Hovering a tile highlights its owning Caretaker in the CARETAKERS card (the Care
 
 ## View-model CLI
 
-`fleet-switchboard hud [--json|--write]` merges `state/floor-live.json` with `GET /v1/floor/sessions?limit=50` (through `bin/floor_status.py`, 5 s at most, never raising), by session id: a session in both appears once, floor-live rows win for `name`/`agent`, controller rows for `state`, `round_num`, `landed_sha`, `updated_at`. The data contract is `generated_at`, `caretakers`, `tiles`, `velocity`, `need_you`, `idle_caretakers` and two fields that say how complete the sessions are:
+`fleet-switchboard hud [--json|--write]` merges `state/floor-live.json` with `GET /v1/floor/sessions?limit=50` (through `bin/floor_status.py`, 5 s at most, never raising), by session id: a session in both appears once, floor-live rows win for `name`/`agent`, controller rows for `state`, `round_num`, `landed_sha`, `updated_at`. A Caretaker is listed once, joined by session id (or by derived name for a controller-only row) and named as `merge_caretakers` in `tools/fleet_hud_view.py` documents (`ct-widget-api-p3ok` is `widget-api`). The data contract is `generated_at`, `caretakers`, `tiles`, `velocity`, `need_you`, `idle_caretakers` and two fields that say how complete the sessions are:
 
 - `sessions_source`: `"floor-controller+floor-live"` when the fetch succeeded, `"floor-live"` when it did not (the view is partial).
 - `fetch_error`: `null` on success, else one short line (error type and message, at most 120 characters, no URL, header or response body). The command also prints `hud: floor sessions not fetched (<ErrorType>); showing floor-live only` on stderr.
