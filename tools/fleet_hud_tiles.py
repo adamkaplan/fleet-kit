@@ -14,6 +14,7 @@ The round is round_num, else rounds, else round. Times are epoch seconds or ISO-
 The caretaker key carries no text: shape, pulse and colour only (see caretaker_key)."""
 import datetime
 import importlib.util
+import re
 import zlib
 from pathlib import Path
 
@@ -55,11 +56,17 @@ def _round(row):
     return None
 
 
-def _name(row):
-    for key in ("session_id", "name", "id"):
+def _pick(row, keys):
+    """The first non-empty text among `keys`: the one selector that names a row."""
+    for key in keys:
         if _str(row.get(key)):
             return _str(row.get(key))
     return ""
+
+
+def _name(row):
+    """The tile id: the session id first."""
+    return _pick(row, ("session_id", "name", "id"))
 
 
 def _epoch(value):
@@ -120,20 +127,86 @@ def caretaker_key(name, statuses):
     return {"shape": "hollow", "pulse": False, "colour": accent, "border": accent}
 
 
+_TS_TAIL = re.compile(r"_\d{10,}(_\d+)?$")
+_RETRY = re.compile(r"(r|v)(\d+)$")
+
+
+def _session_name(row):
+    """The task name for grouping: the human name or branch first, so retries that get new session ids still group."""
+    return _pick(row, ("name", "branch", "ref", "session_id", "session"))
+
+
+def _normalised(row):
+    """(normalised name, trailing retry number or None) of a row."""
+    name = _TS_TAIL.sub("", _session_name(row).lower())
+    if name.startswith("ses_"):
+        name = name[4:]
+    name = _TS_TAIL.sub("", name)
+    name = re.sub(r"[^a-z0-9]", "", name)
+    retry = None
+    while True:
+        m = _RETRY.search(name)
+        if not m or m.start() == 0:
+            break
+        retry = int(m.group(2)) if retry is None else retry
+        name = name[:m.start()]
+    return name, retry
+
+
+def work_key(row):
+    """The identity of a task across retries: `<repo>|<normalised name>` (name lowercased, `ses_` and trailing timestamp blocks removed, non-alphanumerics removed, trailing r<N>/v<N> retry suffixes stripped). "" for a row with no name."""
+    if not isinstance(row, dict):
+        return ""
+    name, _ = _normalised(row)
+    return "%s|%s" % (_str(row.get("repo")), name) if name else ""
+
+
+def group_attempts(rows):
+    """Groups [{key, attempts}] with the attempts of one task newest-first. Newest = greatest updated_at/started_at, else highest retry suffix, else later input position. Stable and deterministic; a row with no name is its own group."""
+    groups, order = {}, []
+    for pos, row in enumerate(_rows(rows)):
+        key = work_key(row) or "\0%d" % pos
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        t = None
+        for f in ("updated_at", "started_at"):
+            t = _epoch(row.get(f))
+            if t is not None:
+                break
+        retry = _normalised(row)[1]
+        groups[key].append(((t if t is not None else float("-inf"), retry if retry is not None else 0, pos), row))
+    return [{"key": k if not k.startswith("\0") else "", "attempts": [r for _, r in sorted(groups[k], key=lambda x: x[0], reverse=True)]}
+            for k in order]
+
+
+def _tile(row, owners):
+    ident, status = _name(row), tile_status(row)
+    repo = _str(row.get("repo"))
+    owner = owners.get(ident, owners.get(repo))
+    owner = owner if isinstance(owner, str) and owner else None
+    rnd = _round(row)
+    tip = "%s | %s | round %s | %s" % (ident or "?", _state(row) or "unknown", rnd if rnd is not None else "?", repo or "?")
+    return {"id": ident, "status": status, "fill": FILL[status], "border": accent_for(owner) if owner else MUTED, "tooltip": tip,
+            "title": ident, "round": rnd, "repo": repo, "owner": owner,
+            "branch": _str(row.get("ref")), "sha": _str(row.get("landed_sha")) or _str(row.get("candidate_sha")),
+            "exit_reason": _str(row.get("exit_reason"))}
+
+
 def work_tiles(rows, caretakers):
-    """Tiles {id, status, fill, border, tooltip, title, round, repo, owner, branch, sha} (the tooltip is display text only; the rest are the data), sorted stably by id then input order.
-    `caretakers` maps a repo (or session id) to the owning caretaker name; border is that caretaker's accent, neutral (MUTED) when no caretaker owns the row."""
+    """ONE primary tile per task (group_attempts), sorted stably by id then input order: {id, status, fill, border, tooltip, title, round, repo, owner, branch, sha, exit_reason, attempt, prior_attempts}.
+    The tile is the latest attempt's; `attempt` is the number of attempts and `prior_attempts` the older ones newest-first as {id, status, tooltip, updated_at} ([] when single). The tooltip is display text only.
+    `caretakers` maps a repo (or session id) to the owning caretaker name; border is that caretaker's accent, neutral (MUTED) when no caretaker owns the row.
+    Grouping is display-only: fleet_hud_velocity is given the raw rows."""
     owners = caretakers if isinstance(caretakers, dict) else {}
     out = []
-    for row in _rows(rows):
-        ident, status = _name(row), tile_status(row)
-        repo = _str(row.get("repo"))
-        owner = owners.get(ident, owners.get(repo))
-        owner = owner if isinstance(owner, str) and owner else None
-        rnd = _round(row)
-        tip = "%s | %s | round %s | %s" % (ident or "?", _state(row) or "unknown", rnd if rnd is not None else "?", repo or "?")
-        out.append({"id": ident, "status": status, "fill": FILL[status], "border": accent_for(owner) if owner else MUTED, "tooltip": tip,
-                    "title": ident, "round": rnd, "repo": repo, "owner": owner,
-                    "branch": _str(row.get("ref")), "sha": _str(row.get("landed_sha")) or _str(row.get("candidate_sha")),
-                    "exit_reason": _str(row.get("exit_reason"))})
+    for g in group_attempts(rows):
+        latest, *older = g["attempts"]
+        tile = _tile(latest, owners)
+        tile["attempt"] = len(g["attempts"])
+        tile["prior_attempts"] = []
+        for r in older:
+            p = _tile(r, owners)
+            tile["prior_attempts"].append({"id": p["id"], "status": p["status"], "tooltip": p["tooltip"], "updated_at": r.get("updated_at")})
+        out.append(tile)
     return sorted(out, key=lambda t: t["id"])

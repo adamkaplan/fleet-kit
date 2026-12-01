@@ -69,3 +69,55 @@ class TestFleetHudTiles(unittest.TestCase):
         self.assertEqual(ft.work_tiles(None, None), [])
         self.assertEqual(len(ft.work_tiles([None, {}, {"name": "a"}], "x")), 2)
         ft.accent_for(None)
+
+    def test_work_key(self):
+        R = "acme-org/widget-service"
+        k = lambda n, repo=R: ft.work_key({"name": n, "repo": repo})
+        self.assertEqual(k("fk-34-hud-layout"), R + "|fk34hudlayout")
+        self.assertEqual(k("ses_FK-34-hud-layout_1796157374698_0"), k("fk-34-hud-layout"))
+        for n in ("fk-34-hud-layout-r2", "fk-34-hud-layout-v3", "fk34hudlayoutv2", "fk34hudlayoutr2", "fk-34-hud-layout-r2-v3"):
+            self.assertEqual(k(n), k("fk-34-hud-layout"), n)
+        self.assertEqual(k("fk34"), R + "|fk34")
+        self.assertEqual(k("fk-34-swarm-r4-graph-v5"), R + "|fk34swarmr4graph")
+        self.assertNotEqual(k("a"), k("a", "acme-org/other"))
+        self.assertEqual(ft.work_key({"ref": "feat/x-r2", "repo": "r"}), "r|featx")
+        self.assertEqual(ft.work_key({"session_id": "ses_abc_1796157374698", "repo": "r"}), "r|abc")
+
+    def test_three_attempts_one_tile(self):
+        rows = [{"session_id": "ses_job_r1", "repo": "r", "state": "failed", "updated_at": 100},
+                {"session_id": "ses_job_r2", "repo": "r", "state": "failed", "updated_at": 200},
+                {"session_id": "ses_job_r3", "repo": "r", "state": "running", "updated_at": 300}]
+        for rs in (rows, rows[::-1], [rows[1], rows[2], rows[0]]):
+            (t,) = ft.work_tiles(rs, {"r": "ct"})
+            self.assertEqual((t["id"], t["status"], t["attempt"]), ("ses_job_r3", "working", 3))
+            self.assertEqual([p["id"] for p in t["prior_attempts"]], ["ses_job_r2", "ses_job_r1"])
+            self.assertEqual(t["border"], ft.accent_for("ct"))
+
+    def test_landed_retry_after_failures(self):
+        rows = [{"session_id": "a_v1", "repo": "r", "state": "failed", "updated_at": "2026-01-01T00:00:00Z"},
+                {"session_id": "a_v2", "repo": "r", "state": "completed", "updated_at": "2026-01-02T00:00:00Z"}]
+        (t,) = ft.work_tiles(rows, {})
+        self.assertEqual((t["id"], t["status"], t["attempt"]), ("a_v2", "landed", 2))
+        self.assertEqual(t["prior_attempts"][0]["status"], "stuck")
+
+    def test_mixed_time_formats_and_suffix_fallback(self):
+        rows = [{"session_id": "b", "repo": "r", "updated_at": "1970-01-01T00:20:00Z"}, {"session_id": "b-r2", "repo": "r", "updated_at": 600}]
+        self.assertEqual(ft.work_tiles(rows, {})[0]["id"], "b")
+        rows = [{"session_id": "c-r3", "repo": "r"}, {"session_id": "c-r2", "repo": "r"}]
+        self.assertEqual(ft.work_tiles(rows, {})[0]["id"], "c-r3")
+        self.assertEqual(ft.work_tiles(rows[::-1], {})[0]["id"], "c-r3")
+        self.assertEqual(ft.work_tiles([{"session_id": "d"}], {})[0]["prior_attempts"], [])
+
+    def test_150_sessions_40_retried(self):
+        rows = [{"session_id": "t%03d" % i, "repo": "r", "state": "running"} for i in range(110)]
+        rows += [{"session_id": "t%03d-r2" % i, "repo": "r", "state": "running"} for i in range(40)]
+        tiles = ft.work_tiles(rows, {})
+        self.assertEqual(len(tiles), 110)
+        self.assertEqual(sum(1 for t in tiles if t["attempt"] == 2), 40)
+
+    def test_junk_never_raises(self):
+        junk = [None, 3, "x", {}, {"name": 5}, {"name": "v2"}, {"name": "r1", "repo": None, "updated_at": 10**400}, {"ref": "_1234567890123"}]
+        ft.work_key(None)
+        ft.group_attempts(junk)
+        ft.group_attempts(None)
+        self.assertIsInstance(ft.work_tiles(junk, None), list)

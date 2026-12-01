@@ -239,7 +239,11 @@ class TestFleetHudViewCli(unittest.TestCase):
             self.state(home)
             out = self.run_cli(home, "--json")
             self.assertEqual(out.returncode, 0, out.stderr)
-            self.assertEqual(set(json.loads(out.stdout)), CONTRACT)
+            data = json.loads(out.stdout)
+            self.assertEqual(set(data), CONTRACT)
+            for tile in data["tiles"]:
+                self.assertIsInstance(tile["attempt"], int)
+                self.assertIsInstance(tile["prior_attempts"], list)
 
     def test_write_is_private_and_silent(self):
         with tempfile.TemporaryDirectory() as home:
