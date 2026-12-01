@@ -242,6 +242,32 @@ console.log(JSON.stringify([tabState(v, 'console', 'a'), tabState(v, 'findings',
         out = subprocess.run([node, "-e", code], capture_output=True, text=True, timeout=30)
         self.assertEqual(json.loads(out.stdout), ["b", None, None])
 
+    def test_hover_card_cannot_widen_the_work_card(self):
+        self.assertIn("function truncate(", self.js)
+        card = self._fn("previewCard")
+        self.assertIn("min_w(0)", self._fn("text"))
+        self.assertIn("overflow_hidden()", self._fn("text"))
+        self.assertRegex(card, r"return v_flex\(\)\.min_w\(0\)\.overflow_hidden\(\)")
+        for row in re.findall(r"^.*\.flex_1\(\).*$", card, re.M):
+            self.assertIn(".min_w(0).overflow_hidden()", row, row)
+        work = self._fn("tileGrid")
+        self.assertRegex(work, r"panel\('WORK'.*min_w\(0\)")
+        self.assertIn("overflow_hidden()", work)
+        self.assertRegex(work, r"hover-slot'\)\.h\(\w+\)\.min_h\(")
+
+    def test_hover_card_truncates_exit_reason(self):
+        card = self._fn("previewCard")
+        self.assertRegex(card, r"truncate\(t\.exit_reason")
+        self.assertNotRegex(card, r"[^(]t\.exit_reason")
+
+    def test_truncate_evaluates(self):
+        node = shutil.which("node")
+        if not node:
+            self.fail("node is required to evaluate truncate")
+        code = self._fn("truncate") + "\nconst a=truncate('x'.repeat(300)),b=truncate('y'.repeat(72)),c=truncate('z'.repeat(73));console.log(JSON.stringify([a.length<=72&&a.endsWith('\u2026'),b==='y'.repeat(72),c.length===72&&c.endsWith('\u2026'),truncate(''),truncate(null)]));"
+        out = subprocess.run([node, "-e", code], capture_output=True, text=True, timeout=30)
+        self.assertEqual(json.loads(out.stdout), [True, True, True, "", ""])
+
 
 if __name__ == "__main__":
     unittest.main()

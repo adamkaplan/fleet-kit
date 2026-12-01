@@ -5,6 +5,7 @@ import { exec, theme, checking, readTextFile, home } from 'herdr';
 // The one type scale: primary rows 13, titles and tab labels 14, secondary 12, card headers 11.
 const FS = { primary: 13, title: 14, secondary: 12, label: 11 };
 const FINDINGS_MAX = 4000;
+const HOVER_H = 64;
 
 const EMPTY = { caretakers: [], tiles: [], velocity: {}, need_you: 0 };
 const TABS = ['summary', 'findings', 'console'];
@@ -26,7 +27,14 @@ function parseHud(raw) {
 }
 
 function text(s, size, color) {
-  return div().text_size(size).text_color(color).truncate().child(String(s));
+  return div().min_w(0).overflow_hidden().text_size(size).text_color(color).truncate().child(String(s));
+}
+
+// Free text shown on the hover card is cut so the card never outgrows the WORK card.
+function truncate(s, max = 72) {
+  if (typeof s !== 'string' || !s) return '';
+  if (s.length <= max) return s;
+  return s.slice(0, max - 1).trimEnd() + '\u2026';
 }
 
 function keySquare(key, accent) {
@@ -87,32 +95,34 @@ function legend(tiles) {
 }
 
 function previewCard(t, data) {
-  const title = task_name(t.title || t.id);
+  const title = truncate(task_name(t.title || t.id), 40);
   const round = t.round;
-  const repo = t.repo || '';
-  const extra = [t.branch, t.sha && String(t.sha).slice(0, 7), t.exit_reason].filter(Boolean);
+  const repo = truncate(t.repo, 40);
+  const extra = [truncate(t.branch, 40), t.sha && String(t.sha).slice(0, 7), truncate(t.exit_reason)].filter(Boolean);
   const owner = ownerOf(t, data.caretakers);
   const roundBadge = round === null || round === undefined ? null : div().px(6).rounded(4).border(1)
     .border_color(theme().border).child(text('R' + round, FS.label, theme().muted));
   const pill = div().px(6).rounded(8).bg(t.fill || theme().muted).child(text(t.status || '?', FS.label, theme().background));
   const head0 = h_flex().gap(6).items_center()
-    .child(div().flex_1().text_size(FS.title).text_color(theme().foreground).font_semibold().truncate().child(title))
+    .child(div().flex_1().min_w(0).overflow_hidden().text_size(FS.title).text_color(theme().foreground).font_semibold().truncate().child(title))
     .child(pill);
   const head = roundBadge ? head0.child(roundBadge) : head0;
   const dot = div().w(8).h(8).rounded(4).bg((owner && owner.accent) || t.border || theme().muted);
   const meta = [repo].concat(extra).filter(Boolean).join(' \u00b7 ');
   const sub = h_flex().gap(6).items_center().child(dot)
-    .child(div().flex_1().text_size(FS.secondary).text_color(theme().foreground).truncate().child(meta))
+    .child(div().flex_1().min_w(0).overflow_hidden().text_size(FS.secondary).text_color(theme().foreground).truncate().child(meta))
     .child(text('Click to inspect', FS.secondary, theme().muted));
-  return v_flex().gap(2).p(4).bg(theme().background).rounded(4).border(1).border_color(t.border || theme().border)
+  return v_flex().min_w(0).overflow_hidden().gap(2).p(4).bg(theme().background).rounded(4).border(1).border_color(t.border || theme().border)
     .child(head).child(sub);
 }
 
 function tileGrid(data, view) {
-  const grid = h_flex().flex_1().flex_wrap().gap(3).p(2).content_start()
+  const grid = h_flex().flex_1().min_h(0).min_w(0).overflow_hidden().flex_wrap().gap(3).p(2).content_start()
     .children((data.tiles || []).map((t) => tileBox(t, view)));
-  const low = view.hoveredTile ? previewCard(view.hoveredTile, data) : text(legend(data.tiles), FS.label, theme().muted);
-  return panel('WORK', v_flex().flex_1().child(grid).child(low)).flex_1();
+  const shown = view.hoveredTile ? previewCard(view.hoveredTile, data) : text(legend(data.tiles), FS.label, theme().muted);
+  // Reserved slot: the same box whether the card or the legend is in it, so the grid never shifts.
+  const low = div().id('hover-slot').h(HOVER_H).min_h(HOVER_H).min_w(0).overflow_hidden().child(shown);
+  return panel('WORK', v_flex().flex_1().min_w(0).overflow_hidden().child(grid).child(low)).min_w(0).overflow_hidden().flex_1();
 }
 
 function fmt_pct(x) {
