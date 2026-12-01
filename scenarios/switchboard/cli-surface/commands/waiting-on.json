@@ -1,0 +1,4 @@
+{
+ "command": "waiting-on",
+ "help": "usage: fleet-switchboard waiting-on [-h] {add,list,remove} [subscriber] [target] positional arguments: {add,list,remove} add, list or remove subscriber The subscribing session name target issue:<owner>/<repo>#<n> or platform:floor-controller options: -h, --help show this help message and exit"
+}

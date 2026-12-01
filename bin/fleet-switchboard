@@ -139,6 +139,8 @@ def load_module(name):
     if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
         raise ValueError("not a module name: %r" % (name,))
     path = os.path.join(os.path.dirname(os.path.realpath(__file__)), name + ".py")
+    if not os.path.exists(path):   # a pure module of tools/ (beside bin/) loads the same way
+        path = os.path.join(os.path.dirname(os.path.dirname(path)), "tools", name + ".py")
     done = _MODULES_DONE.get(name)
     if done is not None and sys.modules.get(name) is done and os.path.realpath(getattr(done, "__file__", "") or "") == path:
         return done
@@ -6830,9 +6832,7 @@ def floor_live_sessions():
 
 def cmd_hud(args, runner, now):
     """`hud [--json] [--write]`: the Fleet HUD view-model (tools/fleet_hud_view.py) from floor-live.json."""
-    spec = importlib.util.spec_from_file_location("fleet_hud_view", os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "tools", "fleet_hud_view.py"))
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    mod = load_module("fleet_hud_view")
     try:
         text = mod.run(state_dir_path(), now(), args.json, args.write, _write_private)
     except Exception as err:   # a failed build or write is an exit 1 with the cause, never an empty hud.json
@@ -6849,6 +6849,28 @@ def add_hud_parsers(sub):
     hud = sub.add_parser("hud", allow_abbrev=False, help="The Fleet HUD view-model from floor-live.json: ASCII preview, --json, or --write state/hud.json")
     hud.add_argument("--json", action="store_true", help="Print the view-model as JSON")
     hud.add_argument("--write", action="store_true", help="Write state/hud.json (0600) and print nothing")
+
+
+def cmd_waiting_on(args, runner, now):
+    """`waiting-on add|list|remove`: local waiting_on subscriptions (tools/waiting_on.py, state/waiting-on.json); no network."""
+    argv = [args.verb] + [a for a in (args.subscriber, args.target) if a]
+    try:
+        text = load_module("waiting_on").run(state_dir_path(), argv, _write_private)
+    except (ValueError, OSError) as err:
+        print("%s: waiting-on: %s" % (PROG, _one_line(str(err), 160)), file=sys.stderr)
+        return 1
+    print(text) if text else None
+
+
+cmd_waiting_on.direct = True   # one local file: no daemon start
+
+
+def add_waiting_on_parsers(sub):
+    """`waiting-on add <subscriber> <target>`, `list [subscriber]`, `remove <subscriber> <target>`."""
+    wo = sub.add_parser("waiting-on", allow_abbrev=False, help="Local waiting_on subscriptions: add, list or remove an upstream target a session waits on")
+    wo.add_argument("verb", choices=["add", "list", "remove"], help="add, list or remove")
+    wo.add_argument("subscriber", nargs="?", help="The subscribing session name")
+    wo.add_argument("target", nargs="?", help="issue:<owner>/<repo>#<n> or platform:floor-controller")
 
 
 def cmd_floor(args, runner, now, get=None):
