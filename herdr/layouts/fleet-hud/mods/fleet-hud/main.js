@@ -164,8 +164,8 @@ function keySquare(key, accent) {
   return k.shape === 'hollow' ? sq : sq.bg(c);
 }
 
-function panel(title, body) {
-  const head = div().text_size(FS.label).text_color(theme().muted).font_semibold().truncate().child(title);
+function panel(title, body, hovered) {
+  const head = div().text_size(FS.label).text_color(theme().muted).font_semibold().truncate().child(hovered || title);
   return v_flex().h_full().gap(2).p(6).bg(theme().surface).border(1).border_color(theme().border).rounded(8)
     .child(head).child(body);
 }
@@ -182,7 +182,7 @@ function ownerOf(tile, list) {
 
 function caretakerRow(c, owner, view) {
   const t = theme();
-  const highlighted = c === owner;
+  const highlighted = c === owner || (view && view.hoveredCaretakerId === c.name);
   const accent = c.accent;
   // Same box on every row: only colours change on hover, so nothing reflows.
   return h_flex().id('ct-' + c.name).border(1).rounded(4).px(6).py(2).gap(6).items_center().w(166)
@@ -190,6 +190,7 @@ function caretakerRow(c, owner, view) {
     .bg(highlighted ? t.background : t.surface)
     .child(keySquare(c.key, accent))
     .child(text(c.name || '', FS.primary, t.foreground))
+    .on_hover((on, cx) => { view.hoveredCaretakerId = on ? c.name : (view.hoveredCaretakerId === c.name ? null : view.hoveredCaretakerId); cx.notify(); })
     .on_click((_e, cx) => { view.selectedCaretakerId = c.name; view.selectedTileId = null; view.loadCharter(c, cx); cx.notify(); });
 }
 
@@ -263,13 +264,29 @@ function previewCard(t, data) {
     .when(Array.isArray(t.prior_attempts) && t.prior_attempts.length > 0, (d) => d.child(text(attemptLabel(t), FS.secondary, theme().muted)));
 }
 
+// The one lookup of the hovered Caretaker; null for no id or an unknown one.
+function hoveredCaretaker(caretakers, id) {
+  return id ? (caretakers || []).find((x) => x && x.name === id) || null : null;
+}
+
+// All tiles, or only the hovered Caretaker's (the work-tab ownership rule); an unknown id shows all.
+function visibleTiles(tiles, caretakers, hoveredCaretakerId) {
+  const all = tiles || [];
+  const c = hoveredCaretaker(caretakers, hoveredCaretakerId);
+  return c ? workOf(c, { tiles: all }) : all;
+}
+
 function tileGrid(data, view) {
+  const hc = hoveredCaretaker(data.caretakers, view.hoveredCaretakerId);
+  const tiles = visibleTiles(data.tiles, data.caretakers, view.hoveredCaretakerId);
+  const hovered = hc ? 'WORK · ' + hc.name : null;
+  // Same box filtered or not: flex_1 with a minimum height, tiles wrap inside it.
   const grid = h_flex().flex_1().min_h(0).min_w(0).overflow_hidden().flex_wrap().gap(3).p(2).content_start()
-    .children((data.tiles || []).map((t) => tileCell(t, view)));
-  const shown = view.hoveredTile ? previewCard(view.hoveredTile, data) : text(legend(data.tiles), FS.label, theme().muted);
+    .children(tiles.length || !hc ? tiles.map((t) => tileCell(t, view)) : [text('no work tiles', FS.secondary, theme().muted)]);
+  const shown = view.hoveredTile ? previewCard(view.hoveredTile, data) : text(legend(tiles), FS.label, theme().muted);
   // Reserved slot: the same box whether the card or the legend is in it, so the grid never shifts.
   const low = div().id('hover-slot').h(HOVER_H).min_h(HOVER_H).min_w(0).overflow_hidden().child(shown);
-  return panel('WORK', v_flex().flex_1().min_w(0).overflow_hidden().child(grid).child(low)).min_w(0).overflow_hidden().flex_1();
+  return panel('WORK', v_flex().flex_1().min_w(0).overflow_hidden().child(grid).child(low), hovered).min_w(0).overflow_hidden().flex_1();
 }
 
 function fmt_pct(x) {
@@ -460,6 +477,7 @@ export default class FleetHud extends View {
     this.findings = {};
     this.consoles = {};
     this.hoveredTile = null;
+    this.hoveredCaretakerId = null;
     if (checking()) return;
     cx.timer.every(5000, (cx2) => this.refresh(cx2));
     this.refresh(cx);

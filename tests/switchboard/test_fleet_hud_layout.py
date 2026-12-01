@@ -217,6 +217,29 @@ console.log(JSON.stringify([tabState(v, 'console', 'a'), tabState(v, 'findings',
         self.assertEqual(len(re.findall(r"ses_", self.js)), 1)
         self.assertIn("ses_", self._fn("task_name"))
 
+    def test_caretaker_hover_filters_the_work_grid(self):
+        for part in ("hoveredCaretakerId", "visibleTiles", "WORK \u00b7 "):
+            self.assertIn(part, self.js)
+        row = self._fn("caretakerRow")
+        m = re.search(r"\.on_hover\(\(on, cx\) => \{(.*?)\}\)", row, re.S)
+        self.assertIsNotNone(m)
+        self.assertIn("cx.notify()", m.group(1))
+        self.assertRegex(m.group(1), r"hoveredCaretakerId === c\.name \? null : view\.hoveredCaretakerId")
+        self.assertRegex(self._fn("tileGrid"), r"h_flex\(\)\.flex_1\(\)\.min_h\(0\)")
+        self.assertIn("legend(tiles)", self._fn("tileGrid"))
+        self.assertIn("visibleTiles(", self._fn("tileGrid"))
+
+    def test_visible_tiles_evaluates(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+        code = self._fn("workOf") + self._fn("hoveredCaretaker") + self._fn("visibleTiles") + (
+            "\nconst T=[{id:1,owner:'a'},{id:2,owner:'b'},{id:3,owner:'a'}],C=[{name:'a'},{name:'b'}];"
+            "const ids=(x)=>x.map((t)=>t.id);"
+            "console.log(JSON.stringify([ids(visibleTiles(T,C,null)),ids(visibleTiles(T,C,'a')),ids(visibleTiles(T,C,'zzz'))]));")
+        out = subprocess.run([node, "-e", code], capture_output=True, text=True, timeout=30)
+        self.assertEqual(json.loads(out.stdout), [[1, 2, 3], [1, 3], [1, 2, 3]])
+
     def test_caretaker_row_box_is_constant(self):
         row = self._fn("caretakerRow")
         for call in (".border(1)", ".rounded(4)", ".px(6)", ".py(2)", ".gap(6)"):
