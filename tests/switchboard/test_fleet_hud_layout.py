@@ -1,5 +1,7 @@
 """The fleet-hud herdr layout and mod: structure only. No project imports."""
 import json
+import shutil
+import subprocess
 import re
 import unittest
 from pathlib import Path
@@ -37,12 +39,12 @@ class TestFleetHudLayout(unittest.TestCase):
     def test_band_and_main_blocks(self):
         by = {n["id"]: n for n in self.nodes}
         band = by["hud-band"]
-        self.assertTrue(150 <= band["size"]["px"] <= 170)
+        self.assertTrue(206 <= band["size"]["px"] <= 226)
         self.assertEqual(band["content"]["mod"], "fleet-hud")
         self.assertEqual(by["main"]["content"]["tab"], "active")
 
     def test_mod_json_replaces_manifest(self):
-        self.assertEqual(json.loads((MOD / "mod.json").read_text()), {"place": "none", "size": 160})
+        self.assertEqual(json.loads((MOD / "mod.json").read_text()), {"place": "none", "size": 216})
         self.assertFalse((MOD / "manifest.json").exists())
 
     def test_imports_and_default_class(self):
@@ -109,12 +111,12 @@ class TestFleetHudLayout(unittest.TestCase):
 
     def test_band_padding_panels_and_sizes(self):
         # each size lives in the function that draws that element
-        self.assertRegex(self._fn("caretakerStrip"), r"panel\('CARETAKERS'[\s\S]*\)\.w\(250\);")
-        self.assertRegex(self._fn("caretakerRow"), r"\.w\(116\)")
+        self.assertRegex(self._fn("caretakerStrip"), r"panel\('CARETAKERS'[\s\S]*\)\.w\(340\);")
+        self.assertRegex(self._fn("caretakerRow"), r"\.w\(152\)")
         self.assertRegex(self._fn("tileGrid"), r"panel\('WORK'[\s\S]*\)\.flex_1\(\);")
-        self.assertRegex(self._fn("velocityPanel"), r"panel\('VELOCITY'[\s\S]*\)\.w\(230\);")
+        self.assertRegex(self._fn("velocityPanel"), r"panel\('VELOCITY'[\s\S]*\)\.w\(300\);")
         self.assertRegex(self.js, r"render\(_cx\)[\s\S]*size_full\(\)\.pt\(26\)\.px\(12\)\.pb\(10\)")
-        self.assertRegex(self._fn("tileBox"), r"w\(20\)\.h\(20\)\.rounded\(5\)[\s\S]*\.border\(2\)\.border_color\(t\.border")
+        self.assertRegex(self._fn("tileBox"), r"w\(16\)\.h\(16\)\.rounded\(4\)[\s\S]*\.border\(2\)\.border_color\(t\.border")
         self.assertRegex(self._fn("panel"), r"bg\(theme\(\)\.surface\)\.border\(1\)\.border_color\(theme\(\)\.border\)\.rounded\(8\)")
 
     def test_hud_write_runs_before_the_read_inside_spawn(self):
@@ -124,6 +126,30 @@ class TestFleetHudLayout(unittest.TestCase):
         self.assertLess(spawn, ex)
         self.assertLess(ex, self.js.index("await readTextFile"))
         self.assertRegex(self.js[spawn:ex], r"try\s*\{\s*await\s+$")
+
+    def test_band_height_matches_in_both_files(self):
+        band = next(n for n in self.nodes if n["id"] == "hud-band")["size"]["px"]
+        self.assertEqual(band, json.loads((MOD / "mod.json").read_text())["size"])
+        self.assertEqual(band, 216)
+
+    def test_proportions_and_typography(self):
+        for s in ("w(340)", "w(152)", "w(300)", "w(12).h(12)", "w(16).h(16).rounded(4)"):
+            self.assertIn(s, self.js)
+        self.assertIn("text(c.name || '', 13,", self.js)
+        self.assertIn("text(label, 12,", self.js)  # text() applies text_size(size)
+        self.assertIn("fmt_pct", self.js)
+        self.assertIn("fmt_money", self.js)
+        for name in ("fmt_pct", "fmt_money"):
+            self.assertIn("'—'", self._fn(name))
+
+    def test_format_helpers_evaluate(self):
+        node = shutil.which("node")
+        if not node:
+            self.fail("node is required to evaluate the format helpers")
+        src = "\n".join(self._fn(n) for n in ("fmt_pct", "fmt_count", "fmt_money"))
+        code = src + "\nconsole.log(JSON.stringify([fmt_pct(0.6666666666666666), fmt_pct(null), fmt_pct(NaN), fmt_pct(42.4), fmt_money(null, null), fmt_money(12, 50), fmt_money(12.4, null), fmt_count(null), fmt_count(3)]));"
+        out = subprocess.run([node, "-e", code], capture_output=True, text=True, timeout=30)
+        self.assertEqual(json.loads(out.stdout), ["67%", "—", "—", "42%", "—", "$12 / $50", "$12", "—", "3"])
 
 
 if __name__ == "__main__":

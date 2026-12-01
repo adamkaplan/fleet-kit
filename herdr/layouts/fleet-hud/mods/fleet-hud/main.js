@@ -28,7 +28,7 @@ function text(s, size, color) {
 function keySquare(key, accent) {
   const k = key || {};
   const c = k.colour || accent || theme().accent;
-  const sq = div().w(10).h(10).rounded(2).border(1).border_color(c);
+  const sq = div().w(12).h(12).rounded(2).border(1).border_color(c);
   if (k.shape === 'ring') return sq.rounded(5).border(2);
   return k.shape === 'hollow' ? sq : sq.bg(c);
 }
@@ -40,35 +40,58 @@ function panel(title, body) {
 }
 
 function caretakerRow(c) {
-  return h_flex().gap(4).items_center().w(116)
+  return h_flex().gap(6).items_center().w(152)
     .child(keySquare(c.key, c.accent))
-    .child(text(c.name || '', 10, theme().foreground));
+    .child(text(c.name || '', 13, theme().foreground));
 }
 
 function caretakerStrip(data) {
   const list = (data.caretakers || []).slice(0, 12);
   return panel('CARETAKERS', h_flex().flex_wrap().gap(2).flex_1().content_start()
-    .children(list.map(caretakerRow))).w(250);
+    .children(list.map(caretakerRow))).w(340);
 }
 
 function tileBox(t, view) {
   const fill = t.fill || theme().muted;
-  return div().id('tile-' + t.id).w(20).h(20).rounded(5).bg(fill)
+  return div().id('tile-' + t.id).w(16).h(16).rounded(4).bg(fill)
     .border(2).border_color(t.border || theme().border)
     .on_hover((on, cx) => { view.setHover(on ? t : null); cx.notify(); })
     .on_click((_e, cx) => { view.select(t.id); cx.notify(); });
 }
 
+function legend(tiles) {
+  const n = { working: 0, queued: 0, landed: 0 };
+  for (const t of tiles || []) if (t && Object.prototype.hasOwnProperty.call(n, t.status)) n[t.status] += 1;
+  return n.working + ' working \u00b7 ' + n.queued + ' queued \u00b7 ' + n.landed + ' landed';
+}
+
 function tileGrid(data, view) {
   const grid = h_flex().flex_1().flex_wrap().gap(3).p(2).content_start()
     .children((data.tiles || []).map((t) => tileBox(t, view)));
-  const tip = view.hoveredTile ? text(view.hoveredTile.tooltip || '', 10, theme().foreground) : null;
-  return panel('WORK', v_flex().flex_1().child(grid).when(!!tip, (d) => d.child(tip))).flex_1();
+  const line = view.hoveredTile ? (view.hoveredTile.tooltip || '') : legend(data.tiles);
+  return panel('WORK', v_flex().flex_1().child(grid).child(text(line, 11, theme().muted))).flex_1();
+}
+
+function fmt_pct(x) {
+  if (x === null || x === undefined || Number.isNaN(Number(x))) return '—';
+  const n = Number(x);
+  return Math.round(n > 1.5 ? n : n * 100) + '%';
+}
+
+function fmt_count(x) {
+  return x === null || x === undefined || Number.isNaN(Number(x)) ? '—' : String(Math.round(Number(x)));
+}
+
+function fmt_money(cost, budget) {
+  const has = (x) => x !== null && x !== undefined && !Number.isNaN(Number(x));
+  if (!has(cost) && !has(budget)) return '—';
+  if (!has(budget)) return '$' + Math.round(Number(cost));
+  return (has(cost) ? '$' + Math.round(Number(cost)) : '—') + ' / $' + Math.round(Number(budget));
 }
 
 function pulseLine(label, value) {
   return h_flex().justify_between().gap(4)
-    .child(text(label, 10, theme().muted)).child(text(value, 10, theme().foreground));
+    .child(text(label, 12, theme().muted)).child(text(value, 12, theme().foreground));
 }
 
 function spark(values) {
@@ -87,12 +110,12 @@ function velocityPanel(data) {
   const v = data.velocity || {};
   const need = data.need_you || v.need_you || 0;
   return panel('VELOCITY', v_flex().gap(1)
-    .child(pulseLine('landings 24h', String(v.landings_24h ?? 0) + ' ' + spark(v.sparkline)))
-    .child(pulseLine('capacity', String(v.capacity_active ?? 0)))
-    .child(pulseLine('queue', String(v.queue_depth ?? 0)))
-    .child(pulseLine('repair', String(v.repair_rate ?? 0)))
-    .child(pulseLine('cost', String(v.cost_today ?? 0) + ' / ' + String(v.budget ?? 0)))
-    .when(need > 0, (d) => d.child(needPill(need)))).w(230);
+    .child(pulseLine('landings 24h', fmt_count(v.landings_24h) + ' ' + spark(v.sparkline)))
+    .child(pulseLine('capacity', fmt_count(v.capacity_active)))
+    .child(pulseLine('queue', fmt_count(v.queue_depth)))
+    .child(pulseLine('repair', fmt_pct(v.repair_rate)))
+    .child(pulseLine('cost', fmt_money(v.cost_today, v.budget)))
+    .when(need > 0, (d) => d.child(needPill(need)))).w(300);
 }
 
 function tabButton(name, view) {

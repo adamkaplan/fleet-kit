@@ -3,7 +3,7 @@
   "type": "column",
   "divider": {"width": 1, "color": "border"},
   "children": [
-    {"id": "hud-band", "type": "block", "size": {"px": 160}, "content": {"mod": "fleet-hud"}},
+    {"id": "hud-band", "type": "block", "size": {"px": 216}, "content": {"mod": "fleet-hud"}},
     {
       "id": "main",
       "type": "block",
