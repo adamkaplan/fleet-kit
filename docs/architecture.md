@@ -314,3 +314,5 @@ A site is listed by the function it sits in and its kind, with a count: `import(
 | `heavy_slots.py` | `_load_part:exec_module` | 1 | uses an identifier of the import machinery (exec_module) |
 | `heavy_slots.py` | `_load_part:import(importlib)` | 1 | imports a module that can load code by name, or one of its identifiers |
 | `heavy_slots.py` | `_load_part:importlib` | 2 | uses the module object (a call, an attribute, an argument) |
+
+`herdr/layouts/fleet-hud` (JS and JSON, no Python) is a consumer of `tools/fleet_hud_view.py` output (data flow in `docs/fleet-hud.md`); it imports nothing and owns no state.

@@ -1,0 +1,23 @@
+{
+  "name": "fleet-hud",
+  "description": "Fleet HUD: a fixed top band above one full-width terminal.",
+  "root": {
+    "id": "root",
+    "type": "split",
+    "direction": "vertical",
+    "children": [
+      {
+        "id": "hud-band",
+        "type": "block",
+        "size": {"px": 160},
+        "content": {"mod": "fleet-hud"}
+      },
+      {
+        "id": "primary-terminal",
+        "type": "block",
+        "size": {"weight": 80},
+        "content": {"terminal": true}
+      }
+    ]
+  }
+}
