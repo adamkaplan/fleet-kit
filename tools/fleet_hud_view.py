@@ -64,8 +64,9 @@ def merge_caretakers(rows):
 def _caretaker(row, now, accent, status):
     rounds = row.get("round_num", row.get("rounds"))
     name = row.get("name")
-    return {"name": name, "repo": row.get("repo"), "state": row.get("state"), "rounds": rounds,
-            "key": _tiles.caretaker_key(name, status), "accent": accent}
+    issue = row.get("issue")
+    return {"name": name, "repo": row.get("repo"), "issue": issue if isinstance(issue, int) and not isinstance(issue, bool) else None,
+            "state": row.get("state"), "rounds": rounds, "key": _tiles.caretaker_key(name, status), "accent": accent}
 
 
 def _owner(row, cts_by_repo, names):

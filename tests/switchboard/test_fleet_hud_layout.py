@@ -308,5 +308,58 @@ console.log(JSON.stringify([tabState(v, 'console', 'a'), tabState(v, 'findings',
         self.assertEqual(json.loads(out.stdout), [0, 2, True, 4, "+2"])
 
 
+    def _charter_block(self):
+        m = re.search(r"// charter:begin\n(.*?)// charter:end", self.js, re.S)
+        self.assertTrue(m, "charter:begin / charter:end markers")
+        return m.group(1)
+
+    def test_caretaker_inspector_is_wired(self):
+        for word in ("selectedCaretakerId", "caretakerTab", "loadCharter", "parseCharter", "'charter'", "'work'",
+                     "no charter issue linked", "charter unavailable"):
+            self.assertIn(word, self.js, word)
+        self.assertRegex(self._fn("backButton"), r"\[<- Grid\]")
+        self.assertIn("backButton", self._fn("caretakerInspector"))
+        self.assertIn("keySquare", self._fn("caretakerInspector"))
+        row = self._fn("caretakerRow")
+        click = re.search(r"\.on_click\(\(_e, cx\) => (\{[^\n]*\})", row)
+        self.assertTrue(click, "the Caretaker row is clickable")
+        self.assertRegex(click.group(1), r"selectedCaretakerId = c\.name")
+        self.assertRegex(click.group(1), r"selectedTileId = null")
+
+    def test_charter_issue_is_fetched_lazily_inside_spawn(self):
+        method = self._fn_method("loadCharter")
+        self.assertRegex(method, r"if \(checking\(\)\) return;")
+        self.assertLess(method.index("checking()"), method.index("cx.spawn(async"))
+        spawn = method[method.index("cx.spawn(async"):]
+        self.assertRegex(spawn, r"await exec\('gh', \['issue', 'view', String\(c\.issue\), '--repo', c\.repo, '--json', 'title,body,url'\]\)")
+        self.assertIn("!c.issue || !c.repo", method)
+
+    def test_charter_parser_is_structurally_sound(self):
+        block = self._charter_block()
+        for name in ("parseCharter", "sections", "bullets", "clean", "firstParagraph"):
+            self.assertRegex(block, r"(?m)^function %s\(" % name, name)
+        self.assertNotRegex(block, r"\bimport\b")
+        parse = re.search(r"^function parseCharter\(.*?^}", block, re.M | re.S).group(0)
+        self.assertIn("try {", parse)
+        self.assertIn("catch", parse)
+        self.assertIn("typeof body !== 'string'", parse)
+
+    def test_charter_parser_matches_the_fixtures(self):
+        node = shutil.which("node")
+        if not node:
+            self.fail("node is required to evaluate parseCharter")
+        cases = json.loads((Path(__file__).parent / "fixtures" / "charter_cases.json").read_text())
+        self.assertTrue(cases)
+        code = self._charter_block() + "\nconst c = JSON.parse(process.argv[1]);\nconsole.log(JSON.stringify(c.map((x) => parseCharter(x.body))));"
+        out = subprocess.run([node, "-e", code, json.dumps(cases)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr[:300])
+        for case, got in zip(cases, json.loads(out.stdout)):
+            self.assertEqual(got, case["expected"], case["name"])
+        for junk in ("null", "undefined", "42", "{}"):
+            out = subprocess.run([node, "-e", self._charter_block() + "\nconsole.log(JSON.stringify(parseCharter(%s)))" % junk],
+                                 capture_output=True, text=True, timeout=30)
+            self.assertEqual(json.loads(out.stdout), {"purpose": "", "success": [], "asks": [], "titleHint": ""}, junk)
+
+
 if __name__ == "__main__":
     unittest.main()

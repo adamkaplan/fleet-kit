@@ -9,6 +9,7 @@ const HOVER_H = 80;
 
 const EMPTY = { caretakers: [], tiles: [], velocity: {}, need_you: 0 };
 const TABS = ['summary', 'findings', 'console'];
+const CARETAKER_TABS = ['charter', 'work'];
 
 // The one place the mod knows where the CLI writes the HUD file (docs/fleet-hud.md).
 const HUD_PATH = '/.local/state/fleet-switchboard/hud.json';
@@ -29,6 +30,124 @@ function parseHud(raw) {
 function text(s, size, color) {
   return div().min_w(0).overflow_hidden().text_size(size).text_color(color).truncate().child(String(s));
 }
+
+// charter:begin
+// A pure charter parser: no imports, never throws. Result: {purpose, success, asks, titleHint}.
+const CHARTER_MAX = 20000;
+const RE_PURPOSE = /purpose|scope|mission|owns|intent/i;
+const RE_SUCCESS = /success|okr|done when|\bgoals?\b|definition of done|acceptance/i;
+const RE_ASKS = /\basks?\b|backlog|open (items|work)|todo|roadmap/i;
+const RE_FENCE = /^\s*(```|~~~)/;
+const RE_BULLET = /^\s*(?:[-*]|\d+[.\x29])\s+(.*)$/;
+const RE_KEY = /^\s*[\w.-]+:(\s|$)/;
+
+// Plain text: HTML comments, links, emphasis and backticks removed, spaces collapsed, cut to `limit`.
+function clean(text, limit) {
+  let s = String(text === null || text === undefined ? '' : text);
+  s = s.replace(/<!--[\s\S]*?-->/g, '').replace(/!?\[([^\x5d]*)\]\([^\x29]*\)/g, '$1');
+  s = s.replace(/`+/g, '').replace(/(\*\*|__)(.*?)\1/g, '$2').replace(/\*+/g, '').replace(/\s+/g, ' ').trim();
+  return s.length > limit ? s.slice(0, limit - 1).trimEnd() + '\u2026' : s;
+}
+
+// The body split at markdown headings (outside code fences): [{level, heading, lines}], the first has no heading.
+function sections(body) {
+  const out = [{ level: 0, heading: '', lines: [] }];
+  let fence = false;
+  for (const line of String(body).split('\n')) {
+    if (RE_FENCE.test(line)) fence = !fence;
+    const m = fence ? null : /^(#{1,6})\s+(.*?)\s*#*\s*$/.exec(line);
+    if (m) out.push({ level: m[1].length, heading: m[2], lines: [] });
+    else out[out.length - 1].lines.push(line);
+  }
+  return out;
+}
+
+// Bullet items (-, *, 1.) of some lines, cleaned, at most `limit`.
+function bullets(lines, limit) {
+  const out = [];
+  for (const l of lines) {
+    const m = RE_BULLET.exec(l);
+    const item = m ? clean(m[1], 160) : '';
+    if (item) out.push(item);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+// Paragraphs of some lines: code fences and `---` lines end one, a fence's content is dropped.
+function paragraphs(lines) {
+  const out = [];
+  let cur = [];
+  let fence = false;
+  const flush = () => { if (cur.length) out.push(cur); cur = []; };
+  for (const l of lines) {
+    if (RE_FENCE.test(l)) { fence = !fence; flush(); continue; }
+    if (fence) continue;
+    if (/^\s*$/.test(l) || /^-{3,}\s*$/.test(l)) flush();
+    else cur.push(l);
+  }
+  flush();
+  return out;
+}
+
+// A block that is only `key: value` lines (YAML or front matter).
+function yamlLike(p) {
+  return RE_KEY.test(p[0]) && p.every((l) => RE_KEY.test(l) || /^\s+\S/.test(l) || /^\s*-\s/.test(l));
+}
+
+// The first paragraph that is prose: no heading line, no YAML block.
+function firstParagraph(lines) {
+  const prose = paragraphs(lines.filter((l) => !/^#{1,6}\s/.test(l) && !/^\s*(\*\*)?done when/i.test(l))
+    .map((l) => l.replace(/^\s*(?:[-*]|\d+[.\x29])\s+/, '')));
+  const p = prose.find((x) => !yamlLike(x));
+  return p ? clean(p.join(' '), 400) : '';
+}
+
+function purposeItem(lines) {
+  for (const l of lines) {
+    const m = /^\s*(?:[-*]|\d+[.\x29])\s+\*\*([^*]+)\*\*\s*:?\s*(.*)$/.exec(l);
+    if (m && /scope|intent|purpose/i.test(m[1])) {
+      const t = clean(m[2], 400);
+      if (t) return t;
+    }
+  }
+  return '';
+}
+
+function doneWhen(lines) {
+  const out = [];
+  let fence = false;
+  for (const l of lines) {
+    if (RE_FENCE.test(l)) fence = !fence;
+    const m = fence ? null : /^\s*(?:\*\*)?done when:?(?:\*\*)?:?\s*(.+)$/i.exec(l);
+    if (m && clean(m[1], 160)) out.push(clean(m[1], 160));
+  }
+  return out;
+}
+
+function pick(secs, re) {
+  return secs.find((s) => s.heading && re.test(s.heading)) || null;
+}
+
+function parseCharter(body) {
+  const none = { purpose: '', success: [], asks: [], titleHint: '' };
+  try {
+    if (typeof body !== 'string' || !body) return none;
+    const text = body.slice(0, CHARTER_MAX).replace(/<!--[\s\S]*?-->/g, '').replace(/\r/g, '');
+    const secs = sections(text);
+    const all = secs.reduce((a, s) => a.concat(s.lines), []);
+    const pur = pick(secs, RE_PURPOSE);
+    const suc = pick(secs, RE_SUCCESS);
+    const ask = pick(secs, RE_ASKS);
+    const h1 = secs.find((s) => s.level === 1);
+    const purpose = (pur && firstParagraph(pur.lines)) || purposeItem(all) || firstParagraph(all);
+    const success = (suc ? bullets(suc.lines, 8) : []).concat(doneWhen(all)).slice(0, 8);
+    return { purpose, success, asks: ask ? bullets(ask.lines, 8) : [], titleHint: h1 ? clean(h1.heading, 160) : '' };
+  } catch (e) {
+    return { ...none, error: String((e && e.name) || 'error').slice(0, 100) };
+  }
+}
+// charter:end
 
 // Free text shown on the hover card is cut so the card never outgrows the WORK card.
 function truncate(s, max = 72) {
@@ -61,23 +180,24 @@ function ownerOf(tile, list) {
   return (list || []).find((c) => c && tile.owner && c.name === tile.owner) || null;
 }
 
-function caretakerRow(c, owner) {
+function caretakerRow(c, owner, view) {
   const t = theme();
   const highlighted = c === owner;
   const accent = c.accent;
   // Same box on every row: only colours change on hover, so nothing reflows.
-  return h_flex().border(1).rounded(4).px(6).py(2).gap(6).items_center().w(166)
+  return h_flex().id('ct-' + c.name).border(1).rounded(4).px(6).py(2).gap(6).items_center().w(166)
     .border_color(highlighted ? accent : t.surface)
     .bg(highlighted ? t.background : t.surface)
     .child(keySquare(c.key, accent))
-    .child(text(c.name || '', FS.primary, t.foreground));
+    .child(text(c.name || '', FS.primary, t.foreground))
+    .on_click((_e, cx) => { view.selectedCaretakerId = c.name; view.selectedTileId = null; view.loadCharter(c, cx); cx.notify(); });
 }
 
 function caretakerStrip(data, view) {
   const list = (data.caretakers || []).slice(0, 12);
   const owner = ownerOf(view && view.hoveredTile, list);
   return panel('CARETAKERS', h_flex().flex_wrap().gap(2).flex_1().content_start()
-    .children(list.map((c) => caretakerRow(c, owner)))).w(364);
+    .children(list.map((c) => caretakerRow(c, owner, view)))).w(364);
 }
 
 function tileBox(t, view) {
@@ -260,8 +380,7 @@ function inspector(data, view) {
   const tile = onPrior || primary;
   const insp = inspectorFor(data, tile.id);
   const head = h_flex().gap(6).items_center()
-    .child(div().id('back').px(6).py(1).rounded(4).border(1).border_color(theme().border)
-      .child(text('<- Grid', FS.secondary, theme().foreground)).on_click((_e, cx) => { view.select(null, cx); cx.notify(); }))
+    .child(backButton(view))
     .child(stageTimeline(insp))
     .children(TABS.map((t) => tabButton(t, view)));
   return v_flex().size_full().gap(2).p(2).child(head)
@@ -269,6 +388,59 @@ function inspector(data, view) {
       .child(text('prior attempt \u00b7 back to latest', FS.secondary, theme().muted))))
     .child(tabBody(tile, insp, view))
     .when(!onPrior && prior.length > 0, (d) => d.child(priorList(prior, primary, view)));
+}
+
+function backButton(view) {
+  return div().id('back').px(6).py(1).rounded(4).border(1).border_color(theme().border)
+    .child(text('[<- Grid]', FS.secondary, theme().foreground))
+    .on_click((_e, cx) => { view.back(cx); cx.notify(); });
+}
+
+function caretakerTab(name, view) {
+  const on = view.caretakerTab === name;
+  return div().id('ctab-' + name).px(6).py(1).rounded(4).bg(on ? theme().accent : theme().surface)
+    .child(text(name, FS.title, theme().foreground)).on_click((_e, cx) => { view.caretakerTab = name; cx.notify(); });
+}
+
+function charterBody(c, state) {
+  const th = theme();
+  if (!c.issue || !c.repo) return text('no charter issue linked', FS.primary, th.muted);
+  if (state === undefined || state === 'loading') return text('loading charter\u2026', FS.primary, th.muted);
+  if (typeof state === 'string') return text(state, FS.primary, th.muted);
+  const p = state.parsed || {};
+  if (p.error) return text('charter unavailable (parse error: ' + p.error + ')', FS.primary, th.muted);
+  const more = p.success.length > 4 ? [text('+' + (p.success.length - 4) + ' more', FS.secondary, th.muted)] : [];
+  return v_flex().gap(1)
+    .child(div().h(48).overflow_hidden().text_size(FS.primary).text_color(th.foreground).child(p.purpose || state.title || '\u2014'))
+    .children(p.success.slice(0, 4).map((s) => text('\u2022 ' + s, FS.secondary, th.foreground)))
+    .children(more)
+    .child(text('open asks: ' + p.asks.length + ' \u00b7 state: ' + (c.state || '?') + ' \u00b7 rounds: ' + (c.rounds === null || c.rounds === undefined ? '?' : c.rounds), FS.secondary, th.muted));
+}
+
+// The work tiles of one Caretaker: the tile's owner is its name (the one owner rule, see ownerOf).
+function workOf(c, data) {
+  return (data.tiles || []).filter((t) => t && t.owner === c.name);
+}
+
+function workBody(c, data, view) {
+  const th = theme();
+  const tiles = workOf(c, data).slice(0, 6);
+  if (!tiles.length) return text('no work tiles', FS.primary, th.muted);
+  return v_flex().gap(1).children(tiles.map((t) => h_flex().id('cw-' + t.id).gap(6).items_center().px(6).py(1).rounded(4).border(1).border_color(th.dim)
+    .on_click((_e, cx) => { view.select(t.id, cx); cx.notify(); })
+    .child(text(truncate(task_name(t.id), 40), FS.secondary, th.foreground))
+    .child(div().px(6).rounded(8).border(1).border_color(th.dim).child(text(t.status || '?', FS.label, th.muted)))));
+}
+
+function caretakerInspector(data, view) {
+  const c = (data.caretakers || []).find((x) => x.name === view.selectedCaretakerId) || { name: view.selectedCaretakerId };
+  const ref = c.repo ? c.repo + (c.issue ? '#' + c.issue : '') : '';
+  const head = h_flex().gap(6).items_center().child(backButton(view)).child(keySquare(c.key, c.accent))
+    .child(text(c.name || '', FS.primary, theme().foreground))
+    .child(text(ref, FS.secondary, theme().muted))
+    .children(CARETAKER_TABS.map((t) => caretakerTab(t, view)));
+  const body = view.caretakerTab === 'work' ? workBody(c, data, view) : charterBody(c, (view.charters || {})[c.name]);
+  return v_flex().size_full().gap(2).p(2).child(head).child(body);
 }
 
 function dashboard(data, view) {
@@ -282,6 +454,9 @@ export default class FleetHud extends View {
     this.selectedTileId = null;
     this.selectedPrimaryId = null; // the grid tile; selectedTileId may point at one of its prior attempts
     this.activeTab = 'summary';
+    this.selectedCaretakerId = null;
+    this.caretakerTab = 'charter';
+    this.charters = {}; // per Caretaker: 'loading', {title, url, parsed} or 'charter unavailable (...)'
     this.findings = {};
     this.consoles = {};
     this.hoveredTile = null;
@@ -315,6 +490,43 @@ export default class FleetHud extends View {
     this.selectedPrimaryId = id;
     this.activeTab = 'summary';
     if (id) this.loadTab('findings', id, cx); // the Summary reason reads it; the console loads on its tab
+  }
+
+  // Back: from a Work Inspector opened from a Caretaker to that Caretaker Inspector, else to the grid.
+  back(cx) {
+    if (this.selectedCaretakerId && this.selectedTileId) {
+      this.selectedTileId = null;
+      this.selectedPrimaryId = null;
+    } else {
+      this.selectedCaretakerId = null;
+      this.select(null, cx);
+    }
+  }
+
+  // The charter issue, fetched once per Caretaker; a failed fetch is retried on the next click.
+  loadCharter(c, cx) {
+    if (checking()) return;
+    if (!c || !c.issue || !c.repo) return;
+    const have = this.charters[c.name];
+    if (have === 'loading' || (have !== undefined && !String(have).startsWith('charter unavailable'))) return;
+    this.charters[c.name] = 'loading';
+    cx.spawn(async (cx) => {
+      let out;
+      try {
+        const res = await exec('gh', ['issue', 'view', String(c.issue), '--repo', c.repo, '--json', 'title,body,url']);
+        if (res && res.code) {
+          const line = String(res.stderr || '').split('\n')[0].trim().slice(0, 100);
+          out = 'charter unavailable (' + (line || 'exit ' + res.code) + ')';
+        } else {
+          const j = JSON.parse(String((res && res.stdout) || ''));
+          out = { title: truncate(String(j.title || ''), 100), url: String(j.url || ''), parsed: parseCharter(j.body) };
+        }
+      } catch (e) {
+        out = 'charter unavailable (' + String((e && e.name) || 'error').slice(0, 100) + ')';
+      }
+      this.charters[c.name] = out;
+      cx.notify();
+    });
   }
 
   setTab(name, cx) {
@@ -354,7 +566,9 @@ export default class FleetHud extends View {
   }
 
   render(_cx) {
-    const body = this.selectedTileId ? inspector(this.data, this) : dashboard(this.data, this);
+    let body = dashboard(this.data, this);
+    if (this.selectedTileId) body = inspector(this.data, this);
+    else if (this.selectedCaretakerId) body = caretakerInspector(this.data, this);
     const err = this.data.error;
     return v_flex().size_full().pt(26).px(12).pb(10).bg(theme().background).border_color(theme().border)
       .when(!!err, (d) => d.child(text(err, FS.secondary, theme().foreground)))

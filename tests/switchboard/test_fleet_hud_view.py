@@ -33,6 +33,13 @@ class TestFleetHudView(unittest.TestCase):
         self.assertEqual(set(v), CONTRACT)
         json.dumps(v)
 
+    def test_caretaker_entry_carries_the_issue(self):
+        ct = {"name": "ct-widget", "repo": "acme/api", "state": "running", "issue": 2}
+        self.assertEqual(fv.build_view([ct], {}, NOW)["caretakers"][0]["issue"], 2)
+        for bad in (None, "2", True):
+            self.assertIsNone(fv.build_view([dict(ct, issue=bad)], {}, NOW)["caretakers"][0]["issue"])
+        self.assertIsNone(fv.build_view([{"name": "ct-w", "state": "running"}], {}, NOW)["caretakers"][0]["issue"])
+
     def test_controller_rows_read_too(self):
         rows = [{"session_id": "ct-1", "repo": "acme/api", "mode": "orchestrator", "state": "running"},
                 {"session_id": "ses_example1", "repo": "acme/api", "mode": "author", "state": "running", "round_num": 3}]
