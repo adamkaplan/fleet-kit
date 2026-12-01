@@ -1,0 +1,4 @@
+{
+ "command": "hud",
+ "help": "usage: fleet-switchboard hud [-h] [--json] [--write] options: -h, --help show this help message and exit --json Print the view-model as JSON --write Write state/hud.json (0600) and print nothing"
+}

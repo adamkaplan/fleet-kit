@@ -6828,6 +6828,29 @@ def floor_live_sessions():
     return load_module("floor_status").live_sessions(floor_get)
 
 
+def cmd_hud(args, runner, now):
+    """`hud [--json] [--write]`: the Fleet HUD view-model (tools/fleet_hud_view.py) from floor-live.json."""
+    spec = importlib.util.spec_from_file_location("fleet_hud_view", os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "tools", "fleet_hud_view.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    try:
+        text = mod.run(state_dir_path(), now(), args.json, args.write, _write_private)
+    except Exception as err:   # a failed build or write is an exit 1 with the cause, never an empty hud.json
+        print("%s: hud: %s: %s" % (PROG, type(err).__name__, _one_line(str(err), 160)), file=sys.stderr)
+        return 1
+    print(text) if text else None
+
+
+cmd_hud.direct = True   # reads one state file, writes one: no daemon start
+
+
+def add_hud_parsers(sub):
+    """`hud [--json] [--write]`: the Fleet HUD view-model, as an ASCII preview, JSON, or state/hud.json."""
+    hud = sub.add_parser("hud", allow_abbrev=False, help="The Fleet HUD view-model from floor-live.json: ASCII preview, --json, or --write state/hud.json")
+    hud.add_argument("--json", action="store_true", help="Print the view-model as JSON")
+    hud.add_argument("--write", action="store_true", help="Write state/hud.json (0600) and print nothing")
+
+
 def cmd_floor(args, runner, now, get=None):
     mod = load_module("floor_status")
     out = lambda text, err=False: print(text, file=sys.stderr if err else sys.stdout)
