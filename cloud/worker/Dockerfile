@@ -19,6 +19,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       > /etc/apt/sources.list.d/docker.list \
  && apt-get update && apt-get install -y --no-install-recommends \
       docker-ce docker-ce-cli containerd.io docker-compose-plugin docker-buildx-plugin \
+ && git lfs install --system \
  && rm -rf /var/lib/apt/lists/*
 
 # issue #34: git-lfs is in the first install list above (repositories that exercise git-lfs hooks failed without it).

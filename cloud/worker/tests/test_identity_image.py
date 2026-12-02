@@ -1,5 +1,5 @@
-"""Ask #1165: the image installs make (one new apt package) and carries ONE system-level git file written at build with a
-default identity (one named pair in the Dockerfile); the entrypoint exports no identity variable and writes nothing; a
+"""Ask #1165: the image installs make (one new apt package) and carries ONE system-level identity file written at build (one named
+pair in the Dockerfile; the git-lfs filter registration is a separate system git config write); the entrypoint exports no identity variable and writes nothing; a
 repository's own identity and a local `git config user.name` still win. Offline; temp dirs only."""
 import os
 import re
@@ -68,6 +68,22 @@ class Identity(unittest.TestCase):
 
     def test_git_lfs_is_installed_in_the_image(self):
         self.assertIn("git-lfs", apt_packages(read(DOCKERFILE)))
+
+    def test_git_lfs_is_registered_system_wide_in_the_same_run(self):
+        runs = re.split(r"\n(?=[A-Z]+ )", read(DOCKERFILE))
+        run = [r for r in runs if "git-lfs" in r and r.startswith("RUN")]
+        self.assertEqual(len(run), 1)
+        self.assertIn("git lfs install --system", run[0])
+        self.assertLess(run[0].index("git lfs install --system"), run[0].index("rm -rf /var/lib/apt/lists"))
+
+    @unittest.skipUnless(shutil.which("git-lfs"), "git-lfs not installed here")
+    def test_git_lfs_install_system_writes_the_filter_keys(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = os.path.join(d, "gitconfig")
+            env = dict(os.environ, GIT_CONFIG_SYSTEM=cfg, GIT_CONFIG_NOSYSTEM="", HOME=d)
+            r = subprocess.run(["git", "lfs", "install", "--system"], env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("[filter \"lfs\"]", read(cfg))
 
     def test_s2_the_pin_fails_for_a_package_outside_make_and_the_tuple(self):
         text = read(DOCKERFILE)
