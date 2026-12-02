@@ -1248,9 +1248,33 @@ class HerdrClient:
         self.timeout = timeout
         self.socket_call = socket_call or unix_socket_call
         self.socket_path = socket_path
+        self._cores = None
 
-    def _call(self, *args):
-        argv = [self.binary, *args]
+    def _core_binaries(self):
+        """herdr-app's core CLI `hc` first when the binary is the unset default and `hc` is on PATH (resolved once); a configured binary is used as given."""
+        if self._cores is None:
+            hc = shutil.which("hc") if self.binary == "herdr" else None
+            self._cores = [hc, self.binary] if hc else [self.binary]
+        return self._cores
+
+    def _each(self, args, field, kind):
+        """Yield the valid result of each CLI in turn, lazily (hc first); a CLI that fails is noted on stderr and skipped; none valid raises the last HerdrError."""
+        last, ok = None, False
+        for binary in self._core_binaries():
+            try:
+                value = self._result(self._call(*args, binary=binary), field, kind)
+            except HerdrError as err:
+                last = err
+                if len(self._core_binaries()) > 1:
+                    sys.stderr.write("%s: %s %s failed (%s): %s\n" % (PROG, binary, " ".join(args[:2]), err.reason, _one_line(err.detail or "", 120)))
+                continue
+            ok = True
+            yield value
+        if not ok:
+            raise last
+
+    def _call(self, *args, binary=None):
+        argv = [binary or self.binary, *args]
         extra = {}
         kept = self.socket_path or os.environ.get(KEPT_SOCKET_ENV)
         if kept and not os.environ.get("HERDR_SOCKET_PATH"):
@@ -1287,18 +1311,30 @@ class HerdrClient:
             raise HerdrError("bad_shape", "expected result.%s in herdr's reply" % field)
         return value
 
+    def _first(self, args, field, kind):
+        """The first CLI with a valid reply; the second is not called when it answers."""
+        return next(self._each(args, field, kind))
+
     def agent_list(self):
-        return self._result(self._call("agent", "list"), "agents", list)
+        """Agents from every answering CLI (hc first), merged without duplicates."""
+        merged, seen = [], set()
+        for found in self._each(("agent", "list"), "agents", list):
+            for agent in found:
+                key = json.dumps(agent, sort_keys=True, default=str) if not isinstance(agent, dict) else (agent.get("pane_id") or agent.get("pane") or agent.get("id") or json.dumps(agent, sort_keys=True, default=str))
+                if key not in seen:
+                    seen.add(key)
+                    merged.append(agent)
+        return merged
 
     def tab_list(self):
-        return self._result(self._call("tab", "list"), "tabs", list)
+        return self._first(("tab", "list"), "tabs", list)
 
     def agent_get(self, target):
-        return self._result(self._call("agent", "get", target), "agent", dict)
+        return self._first(("agent", "get", target), "agent", dict)
 
     def pane_process_info(self, pane):
         """The foreground processes of a pane: [{"cmdline": ..., "name": ...}, ...]."""
-        info = self._result(self._call("pane", "process-info", "--pane", pane), "process_info", dict)
+        info = self._first(("pane", "process-info", "--pane", pane), "process_info", dict)
         processes = info.get("foreground_processes")
         if not isinstance(processes, list):
             raise HerdrError("bad_shape", "expected foreground_processes in herdr's reply")

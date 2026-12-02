@@ -344,6 +344,8 @@ changes. It is never a delivery channel to an agent.
 | write | `notification show` | Toast for a held item, a blocked worker, an Intent change, or a switchboard fault |
 | never | `agent prompt`, `agent send-keys`, `pane send-text`, `pane send-keys`, `pane run`, any focus command but the one above | The switchboard never types and never moves your focus on its own |
 
+Inside herdr-app (#34), when the `herdr` setting is left at its default and `hc` (herdr-core's CLI) is on PATH, the reads above (`agent list`, `agent get`, `tab list`, `pane process-info`) go through `hc` first, resolved once per client; a failing `hc` falls back to `herdr` (noted on stderr), and `herdr` is not called when `hc` answers, except for `agent list`, where both answers are merged without duplicates. A configured binary is used as given.
+
 herdr's v2 status comes from the TUI plugin, so it covers agents running the
 full TUI. v2's Mini and headless clients report nothing; fleet agents always
 run the TUI.
