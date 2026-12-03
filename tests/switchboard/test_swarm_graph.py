@@ -17,13 +17,24 @@ DESC = {"seats": [{"id": "s1", "name": "widget-api", "nano_aiu": 120, "cost": 0.
         "btw": [{"from": "s1", "to": "s2", "note": "see acme/api#2"}, {"from": "s1", "to": "nobody"}]}
 
 
+OLD_RENDER = "\n".join(["[s1] widget-api  aiu=120 cost=0.5", "  +- (t1) add retry  aiu=80 cost=0.25", "  `-/btw-> [s2] see acme/api#2", "[s2] widget-ui  aiu=30 cost=0",
+                        "dropped: task t2: unknown seat gone", "dropped: btw s1 -> nobody: unknown seat", "seats=2 tasks=1 btw=1 aiu=230 cost=0.75"])
+
+
+def _d(**kw):
+    d = {"seats": [{"id": "s1"}, {"id": "s2"}], "tasks": [{"id": "t1", "seat": "s1"}]}
+    d.update(kw)
+    return d
+
+
 class TestSwarmGraph(unittest.TestCase):
     def test_json_graph(self):
         g = sg.build_graph(DESC)
         json.dumps(g)
         self.assertEqual({n["id"] for n in g["nodes"]}, {"s1", "s2", "t1"})
         self.assertIn({"from": "s1", "to": "t1", "kind": "assigned", "note": ""}, g["edges"])
-        self.assertEqual(g["totals"], {"seats": 2, "tasks": 1, "btw": 1, "nano_aiu": 230, "cost": 0.75})
+        self.assertEqual(g["totals"], {"seats": 2, "tasks": 1, "btw": 1, "nano_aiu": 230, "cost": 0.75, "execution_cost": None, "coordination_cost": None,
+                                       "cached_tokens": None, "prompt_tokens": None, "coordination_share": None, "cache_hit_ratio": None})
 
     def test_btw_edge_only_between_known_seats_and_drops_are_listed(self):
         g = sg.build_graph(DESC)
@@ -59,6 +70,62 @@ class TestSwarmGraph(unittest.TestCase):
                      {"seats": [{"id": "a"}, {"id": "a"}]}, {"seats": [{"id": "a"}], "tasks": [{"id": "a", "seat": "a"}]}, {"seats": [{"name": "no id"}]}):
             with self.assertRaises(ValueError):
                 sg.build_graph(desc)
+
+    def test_per_node_sums(self):
+        d = _d()
+        d["seats"][0].update(execution_cost=1, cached_tokens=10)
+        d["tasks"][0].update(execution_cost=2, coordination_cost=1, cached_tokens=20, prompt_tokens=60)
+        t = sg.build_graph(d)["totals"]
+        self.assertEqual((t["execution_cost"], t["coordination_cost"], t["cached_tokens"], t["prompt_tokens"]), (3, 1, 30, 60))
+        self.assertEqual((t["coordination_share"], t["cache_hit_ratio"]), (0.25, 0.5))
+
+    def test_aggregate_used_and_per_node_wins(self):
+        agg = dict(execution_cost=3, coordination_cost=1, cached_tokens=1, prompt_tokens=3)
+        t = sg.build_graph(_d(**agg))["totals"]
+        self.assertEqual((t["execution_cost"], t["cache_hit_ratio"]), (3, 0.3333))
+        d = _d(**agg)
+        d["tasks"][0].update(execution_cost=5)
+        t = sg.build_graph(d)["totals"]
+        self.assertEqual((t["execution_cost"], t["coordination_cost"]), (5, 1))
+
+    def test_float_sums_are_rounded(self):
+        d = _d()
+        d["seats"][0]["execution_cost"] = 0.1
+        d["tasks"][0]["execution_cost"] = 0.2
+        self.assertEqual(sg.build_graph(d)["totals"]["execution_cost"], 0.3)
+
+    def test_unknowns_and_zero_denominators(self):
+        t = sg.build_graph(_d())["totals"]
+        self.assertTrue(all(t[k] is None for k in ("execution_cost", "coordination_share", "cache_hit_ratio", "prompt_tokens")))
+        t = sg.build_graph(_d(execution_cost=0, coordination_cost=0, cached_tokens=0, prompt_tokens=0))["totals"]
+        self.assertIsNone(t["coordination_share"])
+        self.assertIsNone(t["cache_hit_ratio"])
+        self.assertIsNone(sg.build_graph(_d(execution_cost=1))["totals"]["coordination_share"])
+
+    def test_render(self):
+        out = sg.render_ascii(sg.build_graph(_d(execution_cost=3, coordination_cost=1, cached_tokens=5)))
+        self.assertIn("cost split: execution=3 coordination=1 (coordination 25%)", out)
+        self.assertTrue(out.endswith("prompt cache: 5/\u2014 tokens (hit \u2014)"))
+        out = sg.render_ascii(sg.build_graph(_d(cached_tokens=1, prompt_tokens=4)))
+        self.assertNotIn("cost split", out)
+        self.assertIn("prompt cache: 1/4 tokens (hit 25%)", out)
+        self.assertNotIn("cost split", sg.render_ascii(sg.build_graph(_d())))
+
+    def test_unchanged_without_new_fields(self):
+        self.assertEqual(sg.render_ascii(sg.build_graph(DESC)), OLD_RENDER)
+
+    def test_junk_raises_like_existing_fields(self):
+        for bad in ("x", True):
+            with self.assertRaises(ValueError):
+                sg.build_graph(_d(execution_cost=bad))
+        d = _d(execution_cost="x")
+        d["tasks"][0]["execution_cost"] = 1
+        with self.assertRaises(ValueError):
+            sg.build_graph(d)
+        d = _d()
+        d["tasks"][0]["prompt_tokens"] = "x"
+        with self.assertRaises(ValueError):
+            sg.build_graph(d)
 
 
 class TestSwarmCli(unittest.TestCase):
