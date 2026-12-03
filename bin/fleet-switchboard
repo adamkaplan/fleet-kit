@@ -1258,13 +1258,13 @@ class HerdrClient:
         return self._cores
 
     def _each(self, args, field, kind):
-        """Yield the valid result of each CLI in turn, lazily (hc first); a CLI that fails is noted on stderr and skipped; none valid raises the last HerdrError."""
+        """Yield the valid result of each CLI in turn, lazily (hc first); a CLI that fails is noted on stderr and skipped; none valid raises the first HerdrError."""
         last, ok = None, False
         for binary in self._core_binaries():
             try:
-                value = self._result(self._call(*args, binary=binary), field, kind)
+                value = self._hc_view(args) if binary != self.binary else self._result(self._call(*args, binary=binary), field, kind)
             except HerdrError as err:
-                last = err
+                last = last or err   # the first (hc's) says most
                 if len(self._core_binaries()) > 1:
                     sys.stderr.write("%s: %s %s failed (%s): %s\n" % (PROG, binary, " ".join(args[:2]), err.reason, _one_line(err.detail or "", 120)))
                 continue
@@ -1273,12 +1273,52 @@ class HerdrClient:
         if not ok:
             raise last
 
-    def _call(self, *args, binary=None):
+    def _hc_ls(self, hc):
+        """`hc ls --json` as a list of dicts, tolerant of the undocumented shape (a list, or a dict wrapping one); a row gains pane_id, cwd, labels (dict) and cmdline when it names them."""
+        body = self._call("ls", "--json", binary=hc)
+        for _ in range(3):
+            rows = next((body[k] for k in ("terminals", "agents", "items", "result") if isinstance(body, dict) and k in body), body)
+            if rows is body:
+                break
+            body = rows
+        if not isinstance(body, list):
+            raise HerdrError("bad_shape", "unexpected hc ls --json output: %s" % _one_line(json.dumps(body, default=str), 120))
+        out = []
+        for row in (r for r in body if isinstance(r, dict)):
+            row = dict(row)
+            for want, names in (("pane_id", ("id", "terminal", "name")), ("cwd", ("folder",)), ("cmdline", ("argv", "cmd", "command"))):
+                found = next((row[n] for n in names if row.get(n)), None)
+                if want not in row and found is not None:
+                    row[want] = " ".join(map(str, found)) if isinstance(found, list) else found
+            if isinstance(row.get("labels"), list):
+                row["labels"] = dict(str(x).split("=", 1) for x in row["labels"] if "=" in str(x))
+            out.append(row)
+        return out
+
+    def _hc_view(self, args):
+        """What the herdr CLI call `args` answers, from `hc ls --json` (agent list, agent get, pane process-info); tab list is herdr's alone. A row with no program names none: the caller's hold stands."""
+        hc = self._core_binaries()[0]
+        if tuple(args[:2]) not in (("agent", "list"), ("agent", "get"), ("pane", "process-info")):
+            raise HerdrError("unsupported", "hc has no %s" % " ".join(args[:2]))
+        rows = self._hc_ls(hc)
+        if args[:2] == ("agent", "list"):
+            return rows
+        target = args[-1]
+        row = next((r for r in rows if target in (r.get("pane_id"), r.get("id"), r.get("terminal"), r.get("name"))), None)
+        if row is None:
+            raise HerdrError("exit", "hc ls --json lists no %s" % target)
+        if args[0] == "agent":
+            return row
+        if not row.get("cmdline"):
+            raise HerdrError("bad_shape", "hc ls --json says nothing about what %s runs" % target)
+        return {"foreground_processes": [{"cmdline": row["cmdline"], "name": os.path.basename(str(row["cmdline"]).split(" ")[0])}]}
+
+    def _call(self, *args, binary=None, environ=None):
         argv = [binary or self.binary, *args]
-        extra = {}
+        extra = {"env": environ} if environ else {}
         kept = self.socket_path or os.environ.get(KEPT_SOCKET_ENV)
         if kept and not os.environ.get("HERDR_SOCKET_PATH"):
-            extra["env"] = {**os.environ, "HERDR_SOCKET_PATH": kept}   # #1066: the daemon's own env holds none; the CLI must still find the custom socket
+            extra["env"] = {**(environ or os.environ), "HERDR_SOCKET_PATH": kept}   # #1066: the daemon's own env holds none; the CLI must still find the custom socket
         try:
             result = self.runner(argv, capture_output=True, text=True, timeout=self.timeout,
                                  stdin=subprocess.DEVNULL, **extra)
@@ -1380,16 +1420,23 @@ class HerdrClient:
 
     def pane_read_visible(self, pane, lines=12):
         """The last `lines` rows of what the pane shows on screen, as text. Reads only: nothing is typed and no key is sent."""
-        argv = [self.binary, "pane", "read", pane, "--source", "visible", "--lines", str(int(lines))]
-        try:
-            result = self.runner(argv, capture_output=True, text=True, timeout=self.timeout, stdin=subprocess.DEVNULL)
-        except subprocess.TimeoutExpired:
-            raise HerdrError("timeout", "herdr did not answer within %ss" % self.timeout) from None
-        except OSError as err:
-            raise HerdrError("unavailable", "cannot run %s: %s" % (self.binary, err.strerror or err)) from None
-        if result.returncode != 0:
-            raise HerdrError("exit", _one_line(result.stderr) or _one_line(result.stdout) or "exit %d" % result.returncode)
-        return (result.stdout or "")[:PANE_READ_MAX]
+        last = None
+        for binary in self._core_binaries():
+            hc = binary != self.binary
+            argv = [binary, "read", pane, "--lines", str(int(lines))] if hc else [binary, "pane", "read", pane, "--source", "visible", "--lines", str(int(lines))]
+            try:
+                result = self.runner(argv, capture_output=True, text=True, timeout=self.timeout, stdin=subprocess.DEVNULL)
+            except subprocess.TimeoutExpired:
+                last = HerdrError("timeout", "herdr did not answer within %ss" % self.timeout)
+                continue
+            except OSError as err:
+                last = HerdrError("unavailable", "cannot run %s: %s" % (binary, err.strerror or err))
+                continue
+            if result.returncode != 0:
+                last = HerdrError("exit", _one_line(result.stderr) or _one_line(result.stdout) or "exit %d" % result.returncode)
+                continue
+            return (result.stdout or "")[:PANE_READ_MAX]
+        raise last
 
     def tab_get(self, tab):
         """One tab as herdr shows it: {"tab_id", "pane_count", ...}."""
@@ -1421,6 +1468,26 @@ class HerdrClient:
         # A pane is an AGENT's: the marker a switchboard process carries for its own gh calls must not reach it (the gh shim would then skip
         # the per-repo account), so it is named here with an empty value, which the shim does not read as set; an inherited one is overridden.
         pane_env = dict(env, **{OWN_GH_ENV: ""})
+        hc = self._core_binaries()[0] if self.binary == "herdr" else None
+        if hc and hc != self.binary:
+            # hc run takes the program as argv after `--`: no shell, nothing typed, no focus key. The environment goes in hc's own process
+            # environment, never into argv (it can hold tokens).
+            try:
+                body = self._call("run", "--json", "--cwd", cwd, "--label", "name=%s" % label, "--", *argv, binary=hc,
+                                  environ={**os.environ, **pane_env})
+            except HerdrError as err:   # hc did not start it: only now may the legacy socket
+                path = self.socket_path or herdr_socket_path()
+                if not os.path.exists(path):
+                    raise HerdrError(err.reason, "hc run: %s; legacy socket %s: not found" % (_one_line(err.detail or "", 120), path)) from None
+                sys.stderr.write("%s: hc run failed (%s): %s; trying the legacy socket\n" % (PROG, err.reason, _one_line(err.detail or "", 120)))
+                body = False
+            if body is not False:   # hc ran it: a reply without a terminal id is an error, never a second launch
+                seen = [body[0] if isinstance(body, list) and body else body]
+                seen += [v for v in (seen[0].values() if isinstance(seen[0], dict) else ()) if isinstance(v, dict)]
+                term = next((r[k] for r in seen if isinstance(r, dict) for k in ("id", "terminal", "name") if isinstance(r.get(k), str)), None)
+                if term is None:
+                    raise HerdrError("bad_shape", "no terminal id in hc run output: %s" % _one_line(json.dumps(body, default=str), 120))
+                return {"tab_id": term, "pane_id": term}
         reply = self._socket("layout.apply", {
             "workspace_id": workspace, "tab_label": label,
             "root": {"type": "pane", "label": label, "cwd": cwd, "command": list(argv), "env": pane_env}})
