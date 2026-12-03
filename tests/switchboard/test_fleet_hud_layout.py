@@ -9,6 +9,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2] / "herdr" / "layouts" / "fleet-hud"
 MOD = ROOT / "mods" / "fleet-hud"
 TYPES = {"row", "column", "block"}
+# Mods that ship with herdr-app, not mod folders of this repo. This test cannot
+# prove herdr-app ships them; `herdr-app check` does that.
+SHIPPED_MODS = ('tabs',)
 BANNED = ("require(", "document.", "window.", "setInterval", "innerHTML", "<div", "style=", ".css", "process.", "fs.")
 
 
@@ -42,6 +45,29 @@ class TestFleetHudLayout(unittest.TestCase):
         self.assertTrue(206 <= band["size"]["px"] <= 226)
         self.assertEqual(band["content"]["mod"], "fleet-hud")
         self.assertEqual(by["main"]["content"]["tab"], "active")
+
+    def test_every_mod_exists_or_ships_with_herdr(self):
+        mods = [n["content"]["mod"] for n in self.nodes if "mod" in n.get("content", {})]
+        self.assertIn("fleet-hud", mods)
+        for m in mods:
+            if m not in SHIPPED_MODS:
+                self.assertTrue((ROOT / "mods" / m / "mod.json").exists(), m)
+
+    def test_tabs_block_sits_between_band_and_main(self):
+        tabs = [n for n in self.nodes if n["id"] == "tabs"]
+        self.assertEqual(len(tabs), 1)
+        self.assertEqual(tabs[0]["size"]["px"], 30)
+        self.assertEqual(tabs[0]["content"]["mod"], "tabs")
+        order = [c["id"] for c in self.layout["children"]]
+        self.assertEqual(order, ["hud-band", "tabs", "main"])
+
+    def test_only_the_terminal_block_is_unsized(self):
+        main = next(n for n in self.nodes if n["id"] == "main")
+        self.assertEqual(main["content"]["tab"], "active")
+        self.assertNotIn("px", main.get("size", {}))
+        for n in self.nodes:
+            if n is not main and n["type"] == "block":
+                self.assertIn("px", n["size"])
 
     def test_mod_json_replaces_manifest(self):
         self.assertEqual(json.loads((MOD / "mod.json").read_text()), {"place": "none", "size": 216})

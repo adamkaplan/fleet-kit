@@ -4,6 +4,7 @@
   "divider": {"width": 1, "color": "border"},
   "children": [
     {"id": "hud-band", "type": "block", "size": {"px": 216}, "content": {"mod": "fleet-hud"}},
+    {"id": "tabs", "type": "block", "size": {"px": 30}, "content": {"mod": "tabs"}},
     {
       "id": "main",
       "type": "block",

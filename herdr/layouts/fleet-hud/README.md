@@ -1,6 +1,6 @@
 # fleet-hud layout
 
-A herdr layout: a fixed-height HUD band (set in `fleet-hud.json`) above one full-width terminal. The band is the `fleet-hud` mod.
+A herdr layout: a fixed-height HUD band (set in `fleet-hud.json`) above one full-width terminal; the root column also carries herdr-app's tab bar (see "Herdr layout" in `docs/fleet-hud.md`). The band is the `fleet-hud` mod.
 
 The data flow is in `docs/fleet-hud.md` ("Herdr layout"). Clicking a tile turns the band into the Work Inspector in place. Per-tile inspector data in `hud.json` is a follow-up: until then it shows the tile metadata and "no findings loaded".
 
