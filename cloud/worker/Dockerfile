@@ -10,6 +10,7 @@ ARG OPENCODE_VERSION=2.1.4
 ARG OPENCODE_SHA256=2edaf8cf96e81dec5ee996a3196b03345cf59e5a1673d83a4599bb4afc5c5f6d
 ENV DEBIAN_FRONTEND=noninteractive
 
+# git-lfs: the binary only, no system-wide LFS filter (a global LFS filter is required-mode and breaks clones made before lfs.url is set; repos register LFS locally).
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl gnupg git openssh-client python3 python3-pip python3-venv \
       xz-utils sudo iptables jq procps git-lfs \
@@ -19,10 +20,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       > /etc/apt/sources.list.d/docker.list \
  && apt-get update && apt-get install -y --no-install-recommends \
       docker-ce docker-ce-cli containerd.io docker-compose-plugin docker-buildx-plugin \
- && git lfs install --system \
  && rm -rf /var/lib/apt/lists/*
 
-# issue #34: git-lfs is in the first install list above (repositories that exercise git-lfs hooks failed without it).
+
 # ---- #1165: the build tool `make` (one package, no compiler toolchain: --no-install-recommends) ----
 RUN apt-get update && apt-get install -y --no-install-recommends make \
  && rm -rf /var/lib/apt/lists/*
