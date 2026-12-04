@@ -42,3 +42,7 @@ The WORK grid shows one tile per logical item (`tiles[]` is already grouped). Wh
 ## Grouped attempts
 
 A retried item is one tile, not two or three. `work_key`, `group_attempts` and `work_tiles` in `tools/fleet_hud_tiles.py` are the one definition (read their docstrings): the key, which attempt is newest, and the tile's `attempt` and `prior_attempts` fields. A consumer that does not know those fields ignores them. Grouping is display-only: the velocity numbers are computed from the raw rows.
+
+## Swarm panel
+
+The Swarm panel (not built yet) reads board and btw answers through `tools/swarm_contract.py`; the contract it assumes is in `docs/swarm.md`.
