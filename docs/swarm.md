@@ -2,8 +2,8 @@
 
 The Swarm v3 operator surface lets a person look at a swarm of agent seats working on one project, ask it a question, and launch one. It has three parts, built in slices:
 
-- `tools/swarm_contract.py` (slice A, this one): pure functions that turn floor-acp answers into normalised data and operator text, and build the launch body. No I/O.
-- Slice B (queued): the operator commands and a client. It is a consumer of `tools/swarm_contract.py`.
+- `tools/swarm_contract.py` (slice A): pure functions that turn floor-acp answers into normalised data and operator text, and build the launch body. No I/O.
+- `tools/swarm_cli.py` (slice B): the `fleet-switchboard swarm` commands and a urllib client. It is a consumer of `tools/swarm_contract.py`.
 - Slice C: the Fleet HUD Swarm panel. It is also a consumer of `tools/swarm_contract.py`.
 
 `tests/switchboard/mock_floor_acp.py` is a test double that serves the contract below, so the module and later slices can be checked without the live service.
@@ -24,14 +24,23 @@ The Swarm v3 operator surface lets a person look at a swarm of agent seats worki
 - How does a Mac reach an in-cluster floor-acp? Probably a switchboard proxy route like `floor status`; not decided.
 - What are the real paths and field names? Everything above is a guess until answered.
 
-## Planned commands and panel
+## Commands
 
-- `fleet-switchboard swarm board <project>` prints the board, newest first, with a count per kind.
-- `fleet-switchboard swarm btw <project> "<question>"` prints whether the swarm knows, its confidence, the answer and its citations.
-- `fleet-switchboard swarm launch --seats N` builds the launch body for N seats and sends it.
-- The Fleet HUD Swarm panel shows the same board and counts, read through the same module.
+`fleet-switchboard swarm ...` passes its arguments to `tools/swarm_cli.py`. No daemon is started.
 
-The panel's data file, its fields and its layout are specified once, in the Swarm panel section of docs/fleet-hud.md.
+- `swarm board <project> [--limit N] [--kind K]` sends `GET <base>/board/<project>?limit=N&kind=K` and prints the board, newest first, with a count per kind. It also writes the state file.
+- `swarm btw <project> "<question>"` sends `POST <base>/btw` with exactly `{project, question}` and prints whether the swarm knows, its confidence, the answer and its citations.
+- `swarm launch --seats N [--project P] [--role R]...` builds the body with `build_launch_spec` (seats `seat-1`..`seat-N`; the Nth `--role` is the role of seat N; the project defaults to `default`), sends `POST <base>/swarm`, prints `swarm_id: <id>` and one `seat: <id>` line per seat, and writes the state file.
+
+**Environment.** `FLOOR_ACP_URL` is required: an `http` or `https` URL with no user info, query or fragment; a trailing slash is dropped. `FLOOR_ACP_TOKEN` is optional; when set it is sent as `Authorization: Bearer <token>`. That header is **ASSUMED**, like the rest of the contract (see the open questions). The token is never printed, never put in an error message and never written to the state file. A request times out after 10 seconds and a response over 256 KiB is refused.
+
+**Exit codes.** `0` success. `2` a usage error, `FLOOR_ACP_URL` unset (one line: `swarm: FLOOR_ACP_URL is not set (see docs/swarm.md, open questions)`) or not an acceptable URL. `1` any other failure, as one line `swarm: <what failed> (<status or error type>)`: an HTTP error, no connection, a timeout, a body that is not JSON or not the expected shape, or bad launch arguments. A 404 prints `swarm: not available on this floor-acp`. There is never a traceback.
+
+**State file.** `board` and `launch` write `state/swarm.json` in the switchboard state directory (mode 0600, atomic). The Fleet HUD Swarm panel reads it. A failed write is one warning line on stderr and never fails the command.
+
+`board` replaces `board` and `counts` and keeps the `seats` of an earlier file for the same project. `launch` replaces `seats` and keeps `board` and `counts` of an earlier file for the same project.
+
+The fields of the file (project, fetched_at, seats, board, counts) and the panel layout are specified once, in the Swarm panel section of docs/fleet-hud.md.
 
 ## Changing the contract
 

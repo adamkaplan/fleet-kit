@@ -1,0 +1,4 @@
+{
+ "command": "swarm",
+ "help": "usage: fleet-switchboard swarm [-h] ... positional arguments: rest board <project> | btw <project> <question> | launch --seats N options: -h, --help show this help message and exit"
+}

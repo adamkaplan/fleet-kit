@@ -6977,6 +6977,21 @@ def add_waiting_on_parsers(sub):
     wo.add_argument("target", nargs="?", help="issue:<owner>/<repo>#<n> or platform:floor-controller")
 
 
+def cmd_swarm(args, runner, now):
+    """`swarm board|btw|launch ...`: the floor-acp client (tools/swarm_cli.py); writes state/swarm.json for the HUD."""
+    out = lambda text, err=False: print(text, file=sys.stderr if err else sys.stdout)
+    return load_module("swarm_cli").main(args.rest, os.environ, out, now=now, state_dir=state_dir_path())
+
+
+cmd_swarm.direct = True   # one HTTP client and one state file: no daemon start
+
+
+def add_swarm_parsers(sub):
+    """`swarm board <project>`, `swarm btw <project> <question>`, `swarm launch --seats N`."""
+    swarm = sub.add_parser("swarm", allow_abbrev=False, help="Swarm operator surface (floor-acp): board, btw, launch")
+    swarm.add_argument("rest", nargs=argparse.REMAINDER, help="board <project> | btw <project> <question> | launch --seats N")
+
+
 def cmd_floor(args, runner, now, get=None):
     mod = load_module("floor_status")
     out = lambda text, err=False: print(text, file=sys.stderr if err else sys.stdout)
