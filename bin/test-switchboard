@@ -174,7 +174,7 @@ _support_rigs = importlib.import_module("support.rigs")   # support import
 _artifact_zip, build_carry_repo = (_support_rigs._artifact_zip, _support_rigs.build_carry_repo)   # support import
 _support_test_cases_07 = importlib.import_module("test_cases_07")   # support import
 TestChiefOfStaffNativePermissions, TestCosTriageAllowRule, TestCosDelegatedClearPermission = (_support_test_cases_07.TestChiefOfStaffNativePermissions, _support_test_cases_07.TestCosTriageAllowRule, _support_test_cases_07.TestCosDelegatedClearPermission)   # support import
-_support_test_cos_sed = importlib.import_module("test_cos_sed"); TestChiefOfStaffSed = _support_test_cos_sed.TestChiefOfStaffSed   # support import
+_support_test_cos_sed = importlib.import_module("test_cos_sed"); TestChiefOfStaffSed = _support_test_cos_sed.TestChiefOfStaffSed; TestChiefOfStaffHerdrAppHc = _support_test_cos_sed.TestChiefOfStaffHerdrAppHc   # support import
 TestChatClearOffers, TestClearCarry, TestConflictCarry, TestRoutineLocal = (_support_test_cases_07.TestChatClearOffers, _support_test_cases_07.TestClearCarry, _support_test_cases_07.TestConflictCarry, _support_test_cases_07.TestRoutineLocal)   # support import
 TestPlanCheckCommand, TestPlanExplain, TestHeavySlots, TestHeavySlotsSlowStart = (_support_test_cases_07.TestPlanCheckCommand, _support_test_cases_07.TestPlanExplain, _support_test_cases_07.TestHeavySlots, _support_test_cases_07.TestHeavySlotsSlowStart)   # support import
 TestHeavyHolders = importlib.import_module("test_heavy_holders").TestHeavyHolders   # #1774
@@ -80328,7 +80328,7 @@ NOT_ISOLATED_BY_BASE = {
     "TestArchitectureDocument", "TestArchitectureDocumentFailurePaths", "TestArchitectureSafetyNet", "TestAskIssueSubject", "TestAskWaive",
     "TestAssembler", "TestAuditRotation", "TestAuthorityModulesGuard", "TestBatchingDocs", "TestBellMigration", "TestBigRegistrarFile", "TestBoxPrecheck", "TestFloorStatus", "TestFloorCommand", "TestFloorProxy", "TestSwitchboardHealth", "TestIdleCaretaker", "TestStatusRender", "TestStatusVerbose", "TestSwarmGraph", "TestSwarmCli", "TestFleetHudVelocity", "TestFleetHudTiles", "TestSwarmContract", "TestFleetHudInspector", "TestFleetHudLayout", "TestFleetHudView", "TestSwarmKey", "TestFleetHudViewCli", "TestFleetHudLiveData", "TestWaitingOn", "TestWaitingOnCli", "TestSwarmCliClient", "TestSwarmCliWiring",
     "TestBranches", "TestBriefParsing", "TestBuilderChecklist", "TestCallerWorkspace", "TestCapsAndScrub", "TestCensus", "TestCharterEditGuard",
-    "TestCharterNoParent", "TestChatClearJudge", "TestChatClearOffers", "TestChiefLanesRoleFilter", "TestChecklistAndFamilyTexts", "TestChiefOfStaffNativePermissions", "TestChiefOfStaffSed",
+    "TestCharterNoParent", "TestChatClearJudge", "TestChatClearOffers", "TestChiefLanesRoleFilter", "TestChecklistAndFamilyTexts", "TestChiefOfStaffNativePermissions", "TestChiefOfStaffSed", "TestChiefOfStaffHerdrAppHc",
     "TestCiOutsideBin", "TestCiTestFileList", "TestClaimMutants", "TestClaimPlacement", "TestClaimReaders", "TestClaimsNoteDocumentation",
     "TestClaimsNoteMutants", "TestClaimsNotePass", "TestClaimsNoteScan", "TestClaimsNoteSkips", "TestClaimsNoteText", "TestClassify",
     "TestClearCarry", "TestClearCodePathsAlwaysHeld", "TestClearNoticeOrderMutants", "TestClosedUnmergedAskClose", "TestClosedUnmergedDocs",

@@ -109,6 +109,13 @@ permissions:
   - {action: shell, resource: "herdr tab rename *", effect: allow}
   - {action: shell, resource: "herdr workspace focus *", effect: allow}
   - {action: shell, resource: "herdr tab focus *", effect: allow}
+  - {action: shell, resource: "herdr-app ls *", effect: allow}
+  - {action: shell, resource: "herdr-app status *", effect: allow}
+  - {action: shell, resource: "herdr-app commands *", effect: allow}
+  - {action: shell, resource: "herdr-app shot *", effect: allow}
+  - {action: shell, resource: "hc ls *", effect: allow}
+  - {action: shell, resource: "hc read *", effect: allow}
+  - {action: shell, resource: "hc machine ls *", effect: allow}
   # sed reads only: a line range, a pattern's lines or an s///p preview, of a file or of stdin; the denies below (last) refuse every writing form
   - {action: shell, resource: "sed -n '*,*p' *", effect: allow}
   - {action: shell, resource: "sed -n '/*/p' *", effect: allow}
@@ -244,6 +251,11 @@ permissions:
   - {action: shell, resource: "cat *.config/gh*", effect: deny}
   - {action: shell, resource: "cat *id_rsa*", effect: deny}
   - {action: shell, resource: "cat *auth.json*", effect: deny}
+  - {action: shell, resource: "herdr-app do*", effect: deny}
+  - {action: shell, resource: "hc send*", effect: deny}
+  - {action: shell, resource: "hc run*", effect: deny}
+  - {action: shell, resource: "hc exec*", effect: deny}
+  - {action: shell, resource: "hc kill*", effect: deny}
 ---
 
 # Chief of Staff

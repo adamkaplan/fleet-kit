@@ -11,6 +11,11 @@ PATH = REPO / "agents" / "opencode" / "chief-of-staff.md"
 BEFORE = REPO / "tests" / "switchboard" / "fixtures" / "chief-of-staff.before-sed.md"
 
 
+NEW_ALLOWS = ["herdr-app ls *", "herdr-app status *", "herdr-app commands *", "herdr-app shot *", "hc ls *", "hc read *", "hc machine ls *"]
+NEW_DENIES = ["herdr-app do*", "hc send*", "hc run*", "hc exec*", "hc kill*"]
+OWN_LINES = ['  - {action: shell, resource: "%s", effect: %s}\n' % (r, e) for rs, e in ((NEW_ALLOWS, "allow"), (NEW_DENIES, "deny")) for r in rs]   # the lines of the herdr-app/hc change: pinned exactly by TestChiefOfStaffHerdrAppHc
+
+
 def rules_of(text):
     lines = text.split("\n---\n", 1)[0].splitlines()
     out = []
@@ -99,13 +104,57 @@ class TestChiefOfStaffSed(unittest.TestCase):
 
     def test_nothing_else_in_the_definition_changes(self):
         now = PATH.read_text().splitlines(keepends=True)
-        kept = [l for l in now if "sed" not in l.split("resource:")[-1][:12] and not l.lstrip().startswith("# sed")]
+        kept = [l for l in now if l not in OWN_LINES and "sed" not in l.split("resource:")[-1][:12] and not l.lstrip().startswith("# sed")]
         self.assertEqual("".join(kept), BEFORE.read_text())
 
     def test_the_documentation_lists_the_forms_and_why_sed_n_alone_is_not_read_only(self):
         text = (REPO / "docs" / "switchboard.md").read_text()
         self.assertIn("sed -n '<first>,<last>p' <file>", text)
         self.assertIn("`sed -n` alone is not read-only", text)
+
+
+
+
+def last_match(rules, command):
+    import fnmatch
+    effect = "deny"
+    for a, pattern, e in rules:
+        if a in ("*", "shell") and fnmatch.fnmatchcase(command, pattern):
+            effect = e
+    return effect
+
+
+class TestChiefOfStaffHerdrAppHc(unittest.TestCase):
+    """Read-only herdr-app and hc allows; send, run, exec, kill and do denied. Both the Chief of Staff and its subagent carry them."""
+    PATHS = [PATH, REPO / "agents" / "opencode" / "cos-subagent.md"]
+
+    def test_new_allows_exist_once_and_new_denies_come_last(self):
+        for path in self.PATHS:
+            rules = rules_of(path.read_text())
+            for r in NEW_ALLOWS:
+                self.assertEqual(rules.count(("shell", r, "allow")), 1, (path.name, r))
+            for r in NEW_DENIES:
+                self.assertEqual(rules.count(("shell", r, "deny")), 1, (path.name, r))
+                i = rules.index(("shell", r, "deny"))
+                self.assertFalse(any(e == "allow" for a, p, e in rules[i:]), (path.name, r))
+
+    def test_the_chief_of_staff_lines_are_exactly_these(self):
+        text = PATH.read_text()
+        for line in OWN_LINES:
+            self.assertEqual(text.count(line), 1, line)
+
+    def test_earlier_denies_are_unchanged_and_in_order(self):
+        before = [r for r in rules_of(BEFORE.read_text()) if r[2] == "deny"]
+        now = [r for r in rules_of(PATH.read_text()) if r[2] == "deny" and r[1] not in NEW_DENIES and not r[1].startswith("sed")]
+        self.assertEqual(now, before)
+
+    def test_last_match_wins_verdicts(self):
+        for path in self.PATHS:
+            rules = rules_of(path.read_text())
+            for c in ("hc ls --json", "hc read t3 --lines 50", "hc machine ls", "herdr-app ls", "herdr-app status", "herdr-app commands", "herdr-app shot x.png"):
+                self.assertEqual(verdict(rules, c), "allow", c)
+            for c in ("herdr-app do tab.new", "hc send t3 x", "hc run -- ls", "hc kill t3", "hc exec --on m ls", "hc lsfoo", "hc readall", "herdr-app lsx"):
+                self.assertEqual(verdict(rules, c), "deny", c)
 
 
 if __name__ == "__main__":
