@@ -193,3 +193,70 @@ class TestHerdrCoreNative(Base):
         with mock.patch.object(sb.os.path, "exists", lambda p: True), mock.patch.object(sb.sys, "stderr", err):
             c.open_tab_running("w", "cos", "/d", ["x"], {})
         self.assertIn("hc run failed", err.getvalue())
+
+
+class TestHerdrCoreClose(Base):
+    def _client(self, listed, app="/usr/bin/herdr-app"):
+        calls = []
+
+        def run(argv, **kw):
+            calls.append(argv)
+            if argv[1:3] == ["ls", "--json"]:
+                return SimpleNamespace(returncode=0, stdout=json.dumps([{"id": t} for t in listed]), stderr="")
+            return SimpleNamespace(returncode=0, stdout="{}", stderr="")
+        which = {"hc": "/usr/bin/hc", "herdr-app": app}
+        with mock.patch.object(sb.shutil, "which", lambda n: which.get(n)):
+            c = sb.HerdrClient("herdr", runner=run)
+            c._core_binaries()
+            return c, calls, which
+
+    def test_retire_kills_only_the_recorded_hc_terminal(self):
+        c, calls, which = self._client(["t1", "t2"])
+        with mock.patch.object(sb.shutil, "which", lambda n: which.get(n)):
+            c.pane_close("t1")
+        kills = [a for a in calls if "terminal.kill" in a]
+        self.assertEqual(kills, [["/usr/bin/herdr-app", "do", "terminal.kill", "--terminal", "t1"]])
+        self.assertNotIn(["herdr", "pane", "close", "t1"], calls)
+
+    def test_no_herdr_app_reports_one_line_and_closes_nothing(self):
+        c, calls, which = self._client(["t1"], app=None)
+        with mock.patch.object(sb.shutil, "which", lambda n: which.get(n)):
+            with self.assertRaises(sb.HerdrError) as ctx:
+                c.pane_close("t1")
+        self.assertIn("retire: cannot close terminal t1: no herdr-app on PATH", str(ctx.exception.detail))
+        self.assertFalse([a for a in calls if a[1:2] == ["pane"] or "terminal.kill" in a])
+
+    def test_a_terminal_hc_does_not_list_uses_the_legacy_close(self):
+        c, calls, which = self._client(["other"])
+        with mock.patch.object(sb.shutil, "which", lambda n: which.get(n)):
+            c.pane_close("p9")
+        self.assertIn(["herdr", "pane", "close", "p9"], calls)
+        self.assertFalse([a for a in calls if "terminal.kill" in a])
+
+    def test_no_send_or_keys_anywhere(self):
+        c, calls, which = self._client(["t1"])
+        with mock.patch.object(sb.shutil, "which", lambda n: which.get(n)):
+            c.pane_close("t1")
+        self.assertFalse([a for a in calls if "send" in a or "keys" in a])
+
+    def test_hc_ls_failure_is_said_then_legacy_close(self):
+        calls = []
+
+        def run(argv, **kw):
+            calls.append(argv)
+            if argv[1:2] == ["ls"]:
+                return SimpleNamespace(returncode=1, stdout="", stderr="boom")
+            return SimpleNamespace(returncode=0, stdout="{}", stderr="")
+        which = {"hc": "/usr/bin/hc", "herdr-app": "/usr/bin/herdr-app"}
+        err = io.StringIO()
+        with mock.patch.object(sb.shutil, "which", lambda n: which.get(n)), mock.patch.object(sb.sys, "stderr", err):
+            sb.HerdrClient("herdr", runner=run).pane_close("t1")
+        self.assertIn("hc ls failed", err.getvalue())
+        self.assertIn(["herdr", "pane", "close", "t1"], calls)
+
+    def test_tab_close_stays_the_legacy_tab_close(self):
+        c, calls, which = self._client(["t1"])
+        with mock.patch.object(sb.shutil, "which", lambda n: which.get(n)):
+            c.tab_close("t1")
+        self.assertIn(["herdr", "tab", "close", "t1"], calls)
+        self.assertFalse([a for a in calls if "terminal.kill" in a])

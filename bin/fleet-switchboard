@@ -1407,8 +1407,25 @@ class HerdrClient:
         reason = body["result"].get("reason")
         return {"shown": shown, "reason": reason if isinstance(reason, str) else None}
 
+    def _hc_kill(self, terminal):
+        """Close a PANE (never a tab) `terminal` when hc owns it (hc ls --json lists it): herdr-app's documented `terminal.kill`, only ever the id the caller recorded. False when hc does not own it (the legacy CLI then closes it)."""
+        hc = self._core_binaries()[0] if self.binary == "herdr" else None
+        if not hc or hc == self.binary:
+            return False
+        try:
+            owned = any(terminal in (r.get("pane_id"), r.get("id"), r.get("terminal")) for r in self._hc_ls(hc))
+        except HerdrError as err:   # not proven hc's: the legacy close is tried, and said so
+            sys.stderr.write("%s: hc ls failed (%s): %s; closing %s through the legacy herdr CLI\n" % (PROG, err.reason, _one_line(err.detail or "", 120), terminal))
+            return False
+        if not owned:
+            return False
+        app = shutil.which("herdr-app")
+        if not app:
+            raise HerdrError("unavailable", "retire: cannot close terminal %s: no herdr-app on PATH" % terminal)
+        return self._call("do", "terminal.kill", "--terminal", terminal, binary=app) or True
+
     def pane_close(self, pane):
-        return self._call("pane", "close", pane)
+        return self._hc_kill(pane) or self._call("pane", "close", pane)
 
     def pane_list(self):
         """Every pane herdr has, agent or plain terminal: [{"pane_id", "cwd", "foreground_cwd", ...}] (one read)."""
