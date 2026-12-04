@@ -24,6 +24,9 @@ def _sibling(name, folder="."):
 
 _tiles, _velocity, _render, _health = (_sibling(n) for n in ("fleet_hud_tiles", "fleet_hud_velocity", "status_render", "switchboard_health"))
 LIMIT, TIMEOUT_S = 50, 5
+SWARM_FILE, SWARM_DESC_FILE = "swarm.json", "swarm-description.json"   # both in the state dir; the first is written by the `swarm` CLI
+COST_KEYS = ("execution_cost", "coordination_cost", "coordination_share", "cached_tokens", "prompt_tokens", "cache_hit_ratio")
+KINDS = ("obs", "ruled_out", "claim", "done")
 BOTH, LIVE_ONLY = "floor-controller+floor-live", "floor-live"
 
 
@@ -108,7 +111,68 @@ def _build(rows, caretakers, now, health, budget, source=LIVE_ONLY, error=None):
     tiles, status = _tiles_and_status(workers, owners, [c["name"] for c in cts if c.get("name")])
     return {"generated_at": epoch, "caretakers": [_caretaker(c, now, _tiles.accent_for(c.get("name")), status.get(c.get("name"), [])) for c in cts],
             "tiles": tiles, "velocity": vel, "need_you": vel["need_you"], "idle_caretakers": idle,
-            "sessions_source": source, "fetch_error": error}
+            "sessions_source": source, "fetch_error": error, "swarm": None}   # `run` fills swarm: build_view does no I/O
+
+
+def _read_json(path):
+    try:
+        with open(path) as fh:
+            return json.load(fh)
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
+def load_swarm(state_dir):
+    """The parsed state/swarm.json, or None when it is missing, corrupt or not the expected shape. Never raises."""
+    try:
+        data = _read_json(os.path.join(str(state_dir), SWARM_FILE))
+        ok = (isinstance(data, dict) and isinstance(data.get("project"), str) and isinstance(data.get("seats"), list)
+              and isinstance(data.get("board"), list) and isinstance(data.get("counts"), dict))
+        if not ok and os.path.exists(os.path.join(str(state_dir), SWARM_FILE)):
+            print("hud: %s is not a swarm file; showing no swarm panel" % SWARM_FILE, file=sys.stderr)
+        return data if ok else None
+    except Exception as err:
+        print("hud: swarm file unreadable (%s); showing no swarm panel" % type(err).__name__, file=sys.stderr)
+        return None
+
+
+def _cost(state_dir):
+    """The six cost totals of the swarm description in state/swarm-description.json (the same shape `status --swarm FILE` reads), or None."""
+    try:
+        desc = _read_json(os.path.join(str(state_dir), SWARM_DESC_FILE))
+        if not isinstance(desc, dict):
+            return None
+        totals = _sibling("swarm_graph", "../bin").build_graph(desc)["totals"]
+        return {k: totals.get(k) for k in COST_KEYS}
+    except Exception as err:
+        print("hud: swarm cost unavailable (%s); omitting the cost lines" % type(err).__name__, file=sys.stderr)
+        return None
+
+
+def _num(x):
+    return x if isinstance(x, (int, float)) and not isinstance(x, bool) else None
+
+
+def swarm_view(swarm, now, cost=None):
+    """The `swarm` key of the view: None without a swarm, else the panel data (at most 8 newest board entries, text clipped to 80). Never raises."""
+    try:
+        if not isinstance(swarm, dict):
+            return None
+        seats = [{"id": str(x.get("id")), "role": x.get("role") if isinstance(x.get("role"), str) else None,
+                  "task": x.get("task") if isinstance(x.get("task"), str) else None}
+                 for x in swarm.get("seats") or [] if isinstance(x, dict) and x.get("id") is not None]
+        board = [{"kind": str(e.get("kind")), "text": " ".join(str(e.get("text") or "").split())[:80],
+                  "author": e.get("author") if isinstance(e.get("author"), str) else None}
+                 for e in (swarm.get("board") or [])[:8] if isinstance(e, dict)]
+        counts = swarm.get("counts") if isinstance(swarm.get("counts"), dict) else {}
+        fetched = _num(swarm.get("fetched_at"))
+        epoch = _tiles._epoch(now)
+        return {"project": swarm.get("project"), "fetched_at": fetched,
+                "age_s": max(0, round(epoch - fetched)) if fetched is not None and epoch is not None else None,
+                "seats": seats, "board": board, "counts": {k: _num(counts.get(k)) or 0 for k in KINDS}, "cost": cost}
+    except Exception as err:
+        print("hud: swarm data unusable (%s); showing no swarm panel" % type(err).__name__, file=sys.stderr)
+        return None
 
 
 def build_view(rows, caretakers, now, health=None, budget=None, source=LIVE_ONLY, error=None):
@@ -116,7 +180,7 @@ def build_view(rows, caretakers, now, health=None, budget=None, source=LIVE_ONLY
         return _build(rows, caretakers, now, health, budget, source, error)
     except Exception:   # never raises: an unreadable input is an empty view
         return {"generated_at": None, "caretakers": [], "tiles": [], "velocity": _velocity.velocity([], None, budget),
-                "need_you": None, "idle_caretakers": [], "sessions_source": source, "fetch_error": error}
+                "need_you": None, "idle_caretakers": [], "sessions_source": source, "fetch_error": error, "swarm": None}
 
 
 def _scrub(err):
@@ -182,6 +246,8 @@ def run(state_dir, now, as_json, write, write_private, get=None):
     """Collect, build and print or write the view ('' after --write, which writes hud.json through `write_private`)."""
     rows, source, error = collect(state_dir, get)
     view = _build(rows, {}, now, None, None, source, error)   # not build_view: a fault here is raised to the command, never published as an empty HUD
+    swarm = load_swarm(state_dir)
+    view["swarm"] = swarm_view(swarm, now, _cost(state_dir) if swarm else None)
     text = json.dumps(view, indent=2, sort_keys=True)
     if write:
         write_private(os.path.join(str(state_dir), "hud.json"), text + "\n")

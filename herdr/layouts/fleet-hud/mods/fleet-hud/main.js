@@ -306,6 +306,42 @@ function fmt_money(cost, budget) {
   return (has(cost) ? '$' + Math.round(Number(cost)) : '—') + ' / $' + Math.round(Number(budget));
 }
 
+// Pure: the text the SWARM card shows, from hud.swarm (null -> null). Kind colours are chosen in swarmCard.
+function swarmLines(swarm) {
+  if (!swarm || typeof swarm !== 'object') return null;
+  const seats = Array.isArray(swarm.seats) ? swarm.seats : [];
+  const board = Array.isArray(swarm.board) ? swarm.board : [];
+  const c = swarm.cost;
+  const has = (x) => x !== null && x !== undefined && !Number.isNaN(Number(x));
+  const num = (x) => (has(x) ? String(Math.round(Number(x) * 100) / 100) : '\u2014');
+  return {
+    title: 'SWARM \u00b7 ' + truncate(String(swarm.project || ''), 24),
+    seats: seats.slice(0, 2).map((x) => ({ id: truncate(String(x.id), 20), role: truncate(String(x.role || ''), 20) })),
+    more: Math.max(0, seats.length - 2),
+    board: board.slice(0, 3).map((e) => ({ kind: String(e.kind), text: '[' + e.kind + '] ' + truncate(String(e.text || ''), 60) })),
+    cost: c ? ['exec ' + num(c.execution_cost) + ' \u00b7 coord ' + num(c.coordination_cost) + ' (' + fmt_pct(c.coordination_share) + ')',
+      'cache hit ' + fmt_pct(c.cache_hit_ratio)] : [],
+  };
+}
+
+function swarmCard(hud) {
+  const th = theme();
+  const L = swarmLines(hud.swarm);
+  const kindColour = { obs: th.muted, claim: th.accent, done: th.done, ruled_out: th.dim };
+  const block = (name) => text(name, FS.label, th.muted);
+  const body = v_flex().flex_1().min_w(0).overflow_hidden().gap(1)
+    .child(block('SEATS'));
+  for (const x of L.seats) {
+    body.child(h_flex().min_w(0).overflow_hidden().gap(4).child(keySquare(null, th.accent))
+      .child(text(x.id + (x.role ? ' ' + x.role : ''), FS.secondary, th.foreground)));
+  }
+  if (L.more) body.child(text('+' + L.more + ' more', FS.secondary, th.muted));
+  body.child(block('BOARD FEED'));
+  for (const e of L.board) body.child(text(e.text, FS.secondary, kindColour[e.kind] || th.muted));
+  for (const line of L.cost) body.child(text(line, FS.secondary, th.foreground));
+  return panel(L.title, body).w(280).min_w(0).overflow_hidden();
+}
+
 function pulseLine(label, value) {
   return h_flex().justify_between().gap(4)
     .child(text(label, FS.primary, theme().muted)).child(text(value, FS.primary, theme().foreground));
@@ -461,8 +497,9 @@ function caretakerInspector(data, view) {
 }
 
 function dashboard(data, view) {
-  return h_flex().flex_1().gap(6)
-    .child(caretakerStrip(data, view)).child(tileGrid(data, view)).child(velocityPanel(data));
+  const row = h_flex().flex_1().gap(6).child(caretakerStrip(data, view)).child(tileGrid(data, view));
+  if (data.swarm) row.child(swarmCard(data)); // not rendered at all without a swarm: the layout is then unchanged
+  return row.child(velocityPanel(data));
 }
 
 export default class FleetHud extends View {

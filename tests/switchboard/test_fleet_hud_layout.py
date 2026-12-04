@@ -410,5 +410,38 @@ console.log(JSON.stringify([tabState(v, 'console', 'a'), tabState(v, 'findings',
             self.assertEqual(json.loads(out.stdout), {"purpose": "", "success": [], "asks": [], "titleHint": ""}, junk)
 
 
+    def test_swarm_panel_structure(self):
+        card = self._fn("swarmCard")
+        self.assertIn("hud.swarm", card)
+        self.assertIn("SWARM", self._fn("swarmLines"))
+        self.assertRegex(card, r"\.w\(280\)")
+        lines = self._fn("swarmLines")
+        for piece in ("exec ", "coord ", "cache hit "):
+            self.assertIn(piece, lines)
+        self.assertRegex(self._fn("dashboard"), r"if \((data|hud)\.swarm\)[^\n]*swarmCard")
+        self.assertRegex(self._fn("tileGrid"), r"\.min_w\(0\)\.overflow_hidden\(\)\.flex_1\(\)")
+        for bad in ("blocked", "crimson", "red"):
+            self.assertNotRegex(card + lines, r"\b%s\b" % bad)
+        self.assertIn("min_w(0).overflow_hidden()", card + self._fn("text"))
+        self.assertNotIn("hover", card)
+
+    def test_swarm_lines_evaluate(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+        src = "\n".join(self._fn(n) for n in ("truncate", "fmt_pct", "swarmLines"))
+        swarm = {"project": "widget-api", "seats": [{"id": "seat-%d" % i, "role": "scout"} for i in range(10)],
+                 "board": [{"kind": "obs", "text": "t%d" % i} for i in range(8)],
+                 "cost": {"execution_cost": 3, "coordination_cost": 1, "coordination_share": 0.25, "cache_hit_ratio": None}}
+        code = src + "\nconst s = %s;\nconsole.log(JSON.stringify([swarmLines(s), swarmLines(null), swarmLines({...s, cost: null})]));" % json.dumps(swarm)
+        out = subprocess.run([node, "-e", code], capture_output=True, text=True, timeout=30)
+        full, none, nocost = json.loads(out.stdout)
+        self.assertEqual((len(full["seats"]), full["more"], len(full["board"])), (2, 8, 3))
+        self.assertEqual(full["title"], "SWARM \u00b7 widget-api")
+        self.assertEqual(full["cost"], ["exec 3 \u00b7 coord 1 (25%)", "cache hit \u2014"])
+        self.assertIsNone(none)
+        self.assertEqual(nocost["cost"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

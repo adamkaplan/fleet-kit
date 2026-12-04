@@ -4,7 +4,7 @@ The Swarm v3 operator surface lets a person look at a swarm of agent seats worki
 
 - `tools/swarm_contract.py` (slice A, this one): pure functions that turn floor-acp answers into normalised data and operator text, and build the launch body. No I/O.
 - Slice B (queued): the operator commands and a client. It is a consumer of `tools/swarm_contract.py`.
-- Slice C (queued): the Fleet HUD Swarm panel. It is also a consumer of `tools/swarm_contract.py`.
+- Slice C: the Fleet HUD Swarm panel. It is also a consumer of `tools/swarm_contract.py`.
 
 `tests/switchboard/mock_floor_acp.py` is a test double that serves the contract below, so the module and later slices can be checked without the live service.
 
@@ -30,6 +30,8 @@ The Swarm v3 operator surface lets a person look at a swarm of agent seats worki
 - `fleet-switchboard swarm btw <project> "<question>"` prints whether the swarm knows, its confidence, the answer and its citations.
 - `fleet-switchboard swarm launch --seats N` builds the launch body for N seats and sends it.
 - The Fleet HUD Swarm panel shows the same board and counts, read through the same module.
+
+The panel's data file, its fields and its layout are specified once, in the Swarm panel section of docs/fleet-hud.md.
 
 ## Changing the contract
 

@@ -17,7 +17,7 @@ fv = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(fv)
 
 NOW = 1_800_000_000
-CONTRACT = {"generated_at", "caretakers", "tiles", "velocity", "need_you", "idle_caretakers", "sessions_source", "fetch_error"}
+CONTRACT = {"generated_at", "caretakers", "tiles", "velocity", "need_you", "idle_caretakers", "sessions_source", "fetch_error", "swarm"}
 LIVE = [{"name": "ct-widget", "state": "running", "repo": "acme-org/widget-service", "mode": "orchestrator", "updated_at": NOW - 5},
         {"name": "w1", "state": "running", "repo": "acme-org/widget-service", "rounds": 2},
         {"name": "w2", "state": "needs_you", "repo": "acme-org/widget-service", "rounds": 1}]
@@ -275,6 +275,60 @@ class TestFleetHudViewCli(unittest.TestCase):
             self.assertEqual(out.returncode, 0, out.stderr)
             self.assertIn("VELOCITY", out.stdout)
             self.assertIn("tiles: 0", out.stdout)
+
+
+class TestSwarmKey(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+
+    def swarm(self, n=2):
+        return {"project": "widget-api", "fetched_at": NOW - 30, "seats": [{"id": "seat-1", "role": "scout", "task": None}],
+                "board": [{"kind": "obs", "text": "x" * 200, "author": "seat-1"} for _ in range(n)],
+                "counts": {"obs": n, "ruled_out": 0, "claim": 0, "done": 0}}
+
+    def view(self):
+        swarm = fv.load_swarm(self.d)
+        return fv.swarm_view(swarm, NOW, fv._cost(self.d) if swarm else None)
+
+    def test_none_without_a_file(self):
+        self.assertIsNone(self.view())
+
+    def test_populated_from_a_file(self):
+        (self.d / "swarm.json").write_text(json.dumps(self.swarm()))
+        v = self.view()
+        self.assertEqual((v["project"], v["age_s"], v["seats"][0]["id"]), ("widget-api", 30, "seat-1"))
+        self.assertEqual(len(v["board"][0]["text"]), 80)
+        self.assertIsNone(v["cost"])
+
+    def test_board_is_capped_at_eight(self):
+        (self.d / "swarm.json").write_text(json.dumps(self.swarm(20)))
+        self.assertEqual(len(self.view()["board"]), 8)
+
+    def test_cost_from_a_description(self):
+        (self.d / "swarm.json").write_text(json.dumps(self.swarm()))
+        desc = {"seats": [{"id": "s1", "name": "seat-1", "nano_aiu": 1, "cost": 1, "execution_cost": 3, "coordination_cost": 1,
+                           "cached_tokens": 50, "prompt_tokens": 100}], "tasks": []}
+        (self.d / "swarm-description.json").write_text(json.dumps(desc))
+        cost = self.view()["cost"]
+        self.assertEqual(set(cost), set(fv.COST_KEYS))
+        self.assertEqual((cost["coordination_share"], cost["cache_hit_ratio"]), (0.25, 0.5))
+
+    def test_corrupt_or_wrong_typed_file_is_no_swarm(self):
+        for text in ("{not json", "[]", '{"project": 3, "seats": [], "board": [], "counts": {}}'):
+            (self.d / "swarm.json").write_text(text)
+            self.assertIsNone(self.view())
+
+    def test_junk_entries_never_raise(self):
+        s = self.swarm()
+        s["seats"] = [None, 3, {"id": None}, {"id": "seat-2", "role": 5}]
+        s["board"] = [None, "x", {"kind": None, "text": None}, {"text": 7}]
+        s["counts"] = {"obs": "a"}
+        (self.d / "swarm.json").write_text(json.dumps(s))
+        v = self.view()
+        self.assertEqual([x["id"] for x in v["seats"]], ["seat-2"])
+        self.assertEqual(v["counts"]["obs"], 0)
 
 
 if __name__ == "__main__":
