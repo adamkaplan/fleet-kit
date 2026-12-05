@@ -337,6 +337,7 @@ fsm4 shadow (S3b): `fleetkit/fsm4/shadow.py` is the I/O-free shadow comparator; 
 decisions (S4a): `fleetkit/decisions/` is the typed ledger over fsm4 (enums, `DecisionLedger`, tier rules), checked against the 840 vectors in `tests/switchboard/test_fleetkit_decisions.py`; the slice plan stays in `fleetkit/decisions/__init__.py`.
 
 switchboard (S6a): `fleetkit/switchboard/reminders.py` is the pure reminder time grammar, extracted with parity tests against `bin/switchboard/reminders.py` in `tests/switchboard/test_fleetkit_reminders.py`; the duplicate ends when the wiring slice (S6b) points the daemon at it and deletes the daemon's copies; the status is kept in the module docstring.
+switchboard (S6b): `fleetkit/switchboard/reminders_store.py` is the reminders.json store (lock, read, atomic write, add, remove, cancel, drop), extracted with parity tests in `tests/switchboard/test_fleetkit_reminders_store.py`; the status is kept in the module docstring.
 
 floor (S5a): `fleetkit/floor/health.py` is the pure pane-liveness model of the heartbeat, extracted with parity tests against `bin/fleet-heartbeat` in `tests/switchboard/test_fleetkit_floor_health.py`; the copy ends when slice S5b points the heartbeat at it and deletes its own; the status is kept in the module docstring.
 
