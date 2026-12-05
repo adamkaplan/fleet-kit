@@ -47,7 +47,7 @@ Kinds (the number is exact, except `size`, a ceiling with headroom: see rule 7):
 
 | From | To | Kind | Count | Why it is allowed today |
 |---|---|---|---|---|
-| `bin/test-switchboard` | `-` | size | 79,000 | the one test file; whole classes have moved to `tests/switchboard/test_cases_NN.py` (T1, T1b; S7a moved five janitor and resource-guard classes to `test_cases_14.py`), and the lanes still add tests until the next split, so the row is the real count plus about 3,000 |
+| `bin/test-switchboard` | `-` | size | 77,500 | the one test file; whole classes have moved to `tests/switchboard/test_cases_NN.py` (T1, T1b; S7a moved five janitor and resource-guard classes to `test_cases_14.py`; S7b moved eleven daemon, pane, restart, render and v2-read classes to `test_cases_15.py`), and the lanes still add tests until the next split, so the row is the real count plus about 3,000 |
 | `switchboard/decisions_a.py switchboard/docker_reaper.py switchboard/handoff.py switchboard/job_runs.py switchboard/plan_notice.py switchboard/sweep.py` | `-` | cycle | 6 | moved from the entry unchanged: each part reads the other, one cycle to untangle |
 | `switchboard/alert_labels.py` | `switchboard/docker_reaper.py` | namespace | 1 | one namespace: the part reads a name another part defines; its rewiring gives it an import |
 | `switchboard/batch_decision.py` | `fleet-switchboard` | namespace | 8 | one namespace: the part was cut out of the entry unchanged and reads the entry's names; its rewiring gives it imports |
