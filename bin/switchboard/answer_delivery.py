@@ -671,6 +671,10 @@ def cmd_decision_write(args, action, runner, now):
             raise DecisionError("no decision %s is waiting%s (see `%s decisions --tier all`)" % (args.id, decision_miss_hint(decisions, args.id), PROG))
         refuse_human_tier(engine, decision, action, name, role)
         if action == "escalate":
+            veto = authoritative_veto(action, decision, "cos" if role == "chief-of-staff" else "person" if name is None else "other", os.environ, lambda r: engine.audit.append(engine.actor, "decisions.fsm4_authoritative", decision["id"], r))
+            if veto:   # S4b-2b: FLEET_FSM4_AUTHORITATIVE=1, the engine vetoes a non-executive escalation; it never grants
+                engine.audit.append(engine.actor, "decisions.refused", decision["id"], {"caller": name, "role": role, "action": action, "reason": veto})
+                raise DecisionError("%s: %s may not escalate %s" % (veto, name or "this caller", decision["id"]))
             line = escalate_decision(engine, runner, decision, args.reason, name)
         elif action == "resolve":
             line = resolve_decision(engine, runner, decision, args.note, name)

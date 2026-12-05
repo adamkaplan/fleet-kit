@@ -190,7 +190,7 @@ Because the mapping is partial, shadow comparison can only be honest for the ope
 * **Making the engine decide is an owner decision**, to be taken after the shadow and `authoritative_ignored` records show how
   the two diverge.
 
-## 9. The engine as a veto of `escalate` (S4b-2a): the function only
+## 9. The engine as a veto of `escalate` (S4b-2a the function, S4b-2b the call)
 
 * **What exists.** `authoritative_veto(action, decision, actor_kind, environ, audit)` in `bin/switchboard/fsm4_shadow_hook.py`
   is pure and never raises. With `FLEET_FSM4_AUTHORITATIVE` exactly `1` (read at every call), the action `escalate`, a tier
@@ -199,8 +199,13 @@ Because the mapping is partial, shadow comparison can only be honest for the ope
   an acceptance, an unmapped tier or any failure (import, step, derivation: fail-open by the owner's rule: one stderr line `fsm4 veto: failed` and a record with result `error`) returns `None`
   and the legacy path decides. One `fsm4.authoritative_checked` record (`accepted`, `vetoed`, `unmapped`, `deferred`, `error`) goes
   to the injected audit when the flag is on and the action is `escalate`.
-* **Not yet called.** In this slice the daemon does not call it: the call site in `cmd_decision_write` is slice S4b-2b. Until
-  then nothing changes for any caller, and `authoritative_ignored` still applies to every command.
+* **Called (S4b-2b).** `cmd_decision_write` calls it once, after the legacy refusals (`refuse_human_tier` and the role check
+  run first and stay first) and before the legacy escalate. A veto refuses with an audit record `decisions.refused` (reason
+  `fsm4: escalate by a non-executive actor`), the usage exit code, and writes nothing. Active only for `escalate`: for resolve,
+  supersede and answer `authoritative_ignored` still applies. For every caller the daemon accepts today (the Chief of Staff,
+  a person at a shell) the behaviour is identical with the flag unset and set to `1`, apart from one `fsm4.authoritative_checked`
+  record (audit event `decisions.fsm4_authoritative`); tests: `tests/switchboard/test_fleetkit_fsm4_veto_world.py`.
+  This touches the authority area (who may escalate).
 * **Inputs.** The conventions of section 7 (`_CONVENTION` in the part).
 * **Actor mapping (the author's interpretation, to be confirmed by the owner).** The Chief of Staff and a person at a shell
   both map to the executive actor (the owner must never be locked out; the engine's human actor has no counterpart in this

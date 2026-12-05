@@ -101,7 +101,7 @@ Kinds (the number is exact, except `size`, a ceiling with headroom: see rule 7):
 | `switchboard/alert_labels.py` | `fleet-switchboard` | entry-import | 5 | the part relies on a standard-library module the entry imported; it gets its own import line |
 | `switchboard/alert_labels.py` | `fleet-switchboard` | namespace | 11 | one namespace: the part was cut out of the entry unchanged and reads the entry's names; its rewiring gives it imports |
 | `switchboard/alert_labels.py` | `launch_testers.py` | import | 1 | a name the part reads from another unit without a declared edge |
-| `switchboard/answer_delivery.py` | `fleet-switchboard` | entry-import | 5 | the part relies on a standard-library module the entry imported; it gets its own import line |
+| `switchboard/answer_delivery.py` | `fleet-switchboard` | entry-import | 6 | the part relies on a standard-library module the entry imported; it gets its own import line; S4b-2b: the escalate veto call site uses `os` |
 | `switchboard/answer_delivery.py` | `fleet-switchboard` | namespace | 26 | one namespace: the part was cut out of the entry unchanged and reads the entry's names; its rewiring gives it imports |
 | `switchboard/audit.py` | `fleet-switchboard` | entry-import | 12 | the part relies on a standard-library module the entry imported; it gets its own import line |
 | `switchboard/audit.py` | `fleet-switchboard` | namespace | 4 | one namespace: the part was cut out of the entry unchanged and reads the entry's names; its rewiring gives it imports; one of them is `refuse_real_location`, the test-run guard of the audit path, which stays in the entry beside the state and config guards it shares its locations with |
@@ -351,6 +351,6 @@ fsm4 hook points (S4b-0): `docs/fsm4-hook-points.md` maps the engine's commands 
 
 fsm4 shadow wiring (S4b-1a): `bin/switchboard/fsm4_shadow_hook.py`, off unless `FLEET_FSM4_SHADOW=1`; the account (flag, call sites, what is mapped or skipped) is section 7 of `docs/fsm4-hook-points.md`.
 
-fsm4 authoritative flag (S4b-1b): `FLEET_FSM4_AUTHORITATIVE=1` is parsed and recorded (`fsm4.authoritative_ignored`) but never changes a decision: the legacy path always decides; section 8 of `docs/fsm4-hook-points.md`.
+fsm4 authoritative flag (S4b-1b): `FLEET_FSM4_AUTHORITATIVE=1` is parsed and recorded (`fsm4.authoritative_ignored`) but never changes a decision: the legacy path always decides, except that for `escalate` it is an engine veto of a non-executive actor (S4b-2b, section 9); section 8 of `docs/fsm4-hook-points.md`.
 
-fsm4 escalate veto (S4b-2a): `authoritative_veto` in the same part, a pure veto of a non-executive `escalate` under `FLEET_FSM4_AUTHORITATIVE=1`; added but not yet called by the daemon; section 9 of `docs/fsm4-hook-points.md`.
+fsm4 escalate veto (S4b-2a, called since S4b-2b): `authoritative_veto` in the same part, a pure veto of a non-executive `escalate` under `FLEET_FSM4_AUTHORITATIVE=1`; called by `cmd_decision_write` after the legacy refusals; section 9 of `docs/fsm4-hook-points.md`.
