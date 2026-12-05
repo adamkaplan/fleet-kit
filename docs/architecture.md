@@ -335,4 +335,6 @@ fsm4 shadow (S3b): `fleetkit/fsm4/shadow.py` is the I/O-free shadow comparator; 
 
 decisions (S4a): `fleetkit/decisions/` is the typed ledger over fsm4 (enums, `DecisionLedger`, tier rules), checked against the 840 vectors in `tests/switchboard/test_fleetkit_decisions.py`; the slice plan stays in `fleetkit/decisions/__init__.py`.
 
+switchboard (S6a): `fleetkit/switchboard/reminders.py` is the pure reminder time grammar, extracted with parity tests against `bin/switchboard/reminders.py` in `tests/switchboard/test_fleetkit_reminders.py`; the duplicate ends when the wiring slice (S6b) points the daemon at it and deletes the daemon's copies; the status is kept in the module docstring.
+
 fsm4 hook points (S4b-0): `docs/fsm4-hook-points.md` maps the engine's commands and kinds onto the daemon's real decision paths and briefs the wiring slice.
