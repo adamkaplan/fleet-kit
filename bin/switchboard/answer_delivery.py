@@ -588,6 +588,8 @@ def cmd_decision_supersede(args, engine, decisions, name, runner, role=None, now
                 raise DecisionError("no decision %s is waiting%s" % (ident, decision_miss_hint(decisions, ident)))
             refuse_human_tier(engine, decision, "supersede", name, role)
             line = supersede_decision(engine, runner, decision, shown, args.note, name)
+            try: observe_decision("supersede", decision, name, True, lambda r: engine.audit.append(engine.actor, "decisions.fsm4_shadow", ident, r))
+            except Exception as err: sys.stderr.write("fsm4 shadow: call failed: %s\n" % type(err).__name__)
             print("%s: %s" % (ident, line))
         except (DecisionError, IntentError) as err:
             failed += 1
@@ -688,6 +690,9 @@ def cmd_decision_write(args, action, runner, now):
     except (DecisionError, CallerError) as err:
         sys.stderr.write("%s: %s\n" % (PROG, _one_line(str(err), 400)))
         return EXIT_USAGE
+    if action in ("escalate", "resolve"):
+        try: observe_decision(action, decision, name, True, lambda r: engine.audit.append(engine.actor, "decisions.fsm4_shadow", decision["id"], r))
+        except Exception as err: sys.stderr.write("fsm4 shadow: call failed: %s\n" % type(err).__name__)
     print(line)
     finish_decision_write(action, [getattr(args, "id", None)])
     return EXIT_OK

@@ -259,6 +259,7 @@ A site is listed by the function it sits in and its kind, with a count: `import(
 | `external_adapter.py` | `_load_core:exec_module` | 1 | uses an identifier of the import machinery (exec_module) |
 | `external_adapter.py` | `_load_core:importlib` | 2 | uses the module object (a call, an attribute, an argument) |
 | `external_adapter.py` | `_load_core:sys.modules` | 3 | uses `sys` beyond its plain attributes |
+| `switchboard/fsm4_shadow_hook.py` | `observe:__import__(relative)` | 1 | the one guarded, flag-gated import of the engine's shadow comparator (`fleetkit.fsm4.shadow`), tried again once with the repository root on `sys.path` |
 | `fleet-switchboard` | `<module>:import(importlib)` | 1 | imports a module that can load code by name, or one of its identifiers |
 | `fleet-switchboard` | `installed_guard_module:exec_module` | 1 | uses an identifier of the import machinery (exec_module) |
 | `fleet-switchboard` | `installed_guard_module:import(importlib)` | 1 | imports a module that can load code by name, or one of its identifiers |
@@ -321,7 +322,7 @@ The record of which copies and legacy files were checked for removal, and why ea
 
 ## The fleetkit package (strangler target)
 
-`fleetkit/` is the package the owner-approved ground-up refactor builds, as independent strangler slices: each slice adds one layer with parity tests against the code it will replace, and only then moves the production path over. `bin/` is untouched and is still the only production path: nothing in `bin/` imports `fleetkit`, and nothing in `fleetkit` imports `bin/` or `tools/`. No `bin/` unit is changed to import `fleetkit` until its strangler slice lands with parity tests.
+`fleetkit/` is the package the owner-approved ground-up refactor builds, as independent strangler slices: each slice adds one layer with parity tests against the code it will replace, and only then moves the production path over. `bin/` is untouched and is still the only production path: nothing in `bin/` imports `fleetkit` except the guarded, flag-gated shadow hook below, and nothing in `fleetkit` imports `bin/` or `tools/`. No `bin/` unit is changed to import `fleetkit` until its strangler slice lands with parity tests.
 
 Layer map (a layer imports only layers to its right, or itself; siblings of one tier never import each other; `core` imports nothing else from `fleetkit`): `cli -> {switchboard, hud} -> {decisions, floor, swarm} -> fsm4 -> core`. `tests/switchboard/test_fleetkit_layers.py` enforces it from the syntax tree.
 
@@ -331,10 +332,12 @@ fsm4 (S3): the conformance vectors are pinned and the slice plan is in `fleetkit
 
 fsm4 engine (S3a): `fleetkit/fsm4/model.py` and `step.py` are the pure governance host engine, its 840 vectors are pinned and checked for parity in `tests/switchboard/test_fleetkit_fsm4.py`; the slice plan stays in `fleetkit/fsm4/__init__.py`.
 
-fsm4 shadow (S3b): `fleetkit/fsm4/shadow.py` is the I/O-free shadow comparator; `shadow_enabled` reads `FLEET_FSM4_SHADOW` from a mapping the caller passes, and no call site in `bin/` consumes it yet. It records divergences only and never acts on the engine output; the slice plan stays in `fleetkit/fsm4/__init__.py`.
+fsm4 shadow (S3b): `fleetkit/fsm4/shadow.py` is the I/O-free shadow comparator; `shadow_enabled` reads `FLEET_FSM4_SHADOW` from a mapping the caller passes, and the only call site in `bin/` is the flag-gated hook of S4b-1a (below). It records divergences only and never acts on the engine output; the slice plan stays in `fleetkit/fsm4/__init__.py`.
 
 decisions (S4a): `fleetkit/decisions/` is the typed ledger over fsm4 (enums, `DecisionLedger`, tier rules), checked against the 840 vectors in `tests/switchboard/test_fleetkit_decisions.py`; the slice plan stays in `fleetkit/decisions/__init__.py`.
 
 switchboard (S6a): `fleetkit/switchboard/reminders.py` is the pure reminder time grammar, extracted with parity tests against `bin/switchboard/reminders.py` in `tests/switchboard/test_fleetkit_reminders.py`; the duplicate ends when the wiring slice (S6b) points the daemon at it and deletes the daemon's copies; the status is kept in the module docstring.
 
 fsm4 hook points (S4b-0): `docs/fsm4-hook-points.md` maps the engine's commands and kinds onto the daemon's real decision paths and briefs the wiring slice.
+
+fsm4 shadow wiring (S4b-1a): `bin/switchboard/fsm4_shadow_hook.py`, off unless `FLEET_FSM4_SHADOW=1`; the account (flag, call sites, what is mapped or skipped) is section 7 of `docs/fsm4-hook-points.md`.

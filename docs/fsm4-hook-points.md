@@ -1,6 +1,6 @@
 # FSM 4 hook points in the daemon (slice S4b-0, discovery)
 
-This is a map, not a change. It locates where the existing governance decisions happen today, so the next slice (S4b-1:
+This began as a map (slice S4b-0, discovery; sections 1 to 6 are that record and were written before any wiring: "Nothing in `bin/` was changed" was true then). Section 7 records what slice S4b-1a wired. The map locates where the existing governance decisions happen today, so the wiring slices (S4b-1a, the record-only shadow, is section 7 and supersedes the plan in section 5; S4b-1b, the authoritative flag, is next; S4b-1:
 `FLEET_FSM4_SHADOW=1` shadow, opt-in `FLEET_FSM4_AUTHORITATIVE=1`, both default off, one flag back to the legacy path) can be
 briefed exactly. Nothing in `bin/` was changed. Line numbers are those of the commit this file was written on and drift;
 search by function name. Paths are relative to the repository root; `bin/switchboard/` holds parts of the daemon listed in
@@ -102,6 +102,8 @@ Some of these classes build a world and are heavy: on a small sandbox run one cl
 
 ## 5. Proposed minimal wiring for S4b-1
 
+(The plan as written for S4b-0. Section 7 records what S4b-1a actually wired; where they differ, section 7 is the account.)
+
 Because the mapping is partial, shadow comparison can only be honest for the operations that map: **`escalate`,
 `resolve`, `supersede`** (decisions) and **`escalate` / `grant-go`** (plan review). The rest has no `Observation` to build.
 
@@ -151,3 +153,22 @@ Because the mapping is partial, shadow comparison can only be honest for the ope
 9. Whether `escalated-requests.json` and the plan ledger are the only durable records of an escalation (no search of the
    merge-captain path beyond `escalate_decision`).
 10. Test class names above were taken from the file; their exact scope was not run (heavy on this sandbox).
+
+## 7. What S4b-1a wired (record-only shadow)
+
+* **Flag.** `FLEET_FSM4_SHADOW=1`, read from the process environment at the point of use. Unset (the default) the daemon behaves
+  byte for byte as before: the `fleetkit` import is not even attempted. The authoritative flag is the next slice and is not here.
+* **Part.** `bin/switchboard/fsm4_shadow_hook.py` (`observe`, `observe_decision` and the pure helpers `inputs_for_decision`,
+  `observed_for_legacy`). It uses no name of the entry: it imports `os` and `sys` itself and takes the audit function as a
+  parameter. The guarded import of `fleetkit.fsm4.shadow` happens only when the flag is on; an import error, an audit that
+  raises or any other failure is swallowed. Records go to the audit log as `decisions.fsm4_shadow`.
+* **Call sites.** `cmd_decision_write` (after an escalate or resolve went through, before its line is printed) and
+  `cmd_decision_supersede` (per id, after the legacy write), each one `try` / `except Exception: pass` line pair.
+* **Mapped.** Only escalate and resolve of a decision of tier `cos` or `human` that went through. `closed=0`, `go=1`,
+  `budget_left=1` and the kind of the one pending decision are conventions (the daemon stores none of them), never facts.
+  A person escalating is a deliberate divergence (the legacy allows it, the engine says out-of-scope).
+* **Recorded as unmapped.** Supersede (the kind of the superseding decision is not derived) and a tier the engine lacks
+  (`orchestrator`). A refused or failed write is NOT observed: both call sites run only after the legacy write went through.
+* **Shadow failures.** An import, audit or comparison failure leaves one line on stderr and, when the audit function is
+  known, an `fsm4_shadow_error` record; the legacy write is never affected.
+* **Skipped.** `review_decide` of the plan review (no certain derivation of `go` and `budget_left`), `answer` and `batch`.

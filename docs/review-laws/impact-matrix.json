@@ -381,7 +381,8 @@
         "bin/switchboard/labels_ensure.py",
         "bin/switchboard/land.py",
         "bin/switchboard/land_gate.py",
-        "bin/switchboard/caretaker.py"
+        "bin/switchboard/caretaker.py",
+        "bin/switchboard/fsm4_shadow_hook.py"
       ],
       "daemon_file": "bin/fleet-switchboard",
       "module_roots": {
@@ -845,6 +846,8 @@
           "validate_land_gate"
         ],
         "bin/switchboard/caretaker.py": [
+        ],
+        "bin/switchboard/fsm4_shadow_hook.py": [
         ]
       },
       "registrar_allow": {
