@@ -52,7 +52,7 @@ class CopyRun(unittest.TestCase):
                 os.symlink(os.path.join(ROOT, "bin", entry), os.path.join(tmp, "bin", entry))
         target = os.path.join(tmp, "bin", "test-switchboard")
         lines = text.splitlines()
-        i1 = next(i for i, l in enumerate(lines) if l.startswith("class TwoRepoGH:"))
+        # TwoRepoGH, TwoRepoCase and TestLaunchMemoryGate live in test_cases_26, bound by the head lines
         i2 = next(i for i, l in enumerate(lines) if l.startswith("class TestLaunchRefusedMessage("))
         i3 = next(i for i in range(i2 + 1, len(lines)) if lines[i].startswith("class "))
         i4 = next(i for i, l in enumerate(lines) if l.startswith("def main(argv):"))
@@ -62,7 +62,7 @@ class CopyRun(unittest.TestCase):
         tail = "\n".join(lines[i4:i5] + lines[i6:]).replace(
             "    suite = loader.loadTestsFromModule(sys.modules[__name__])",
             "    suite = unittest.TestSuite([loader.loadTestsFromTestCase(TestLaunchRefusedMessage)])")
-        body = "\n".join(head + ["SCENARIO_REPORTS = []"] + lines[i1:i3]) + "\n" + tail + "\n"
+        body = "\n".join(head + ["SCENARIO_REPORTS = []"] + lines[i2:i3]) + "\n" + tail + "\n"
         body = body.replace(
             'mock.patch.object(sb.V2Client, "session_get", lambda self, sid:',
             'mock.patch.object(sb.V2Client, "session_get", lambda v2_self, sid, _real=sb.V2Client.session_get: _real(v2_self, sid) if sid != "ses_x" else'
