@@ -1,4 +1,4 @@
-"""swarm_cli: board, btw and launch against the mock floor-acp over real localhost HTTP, the state file, and failures."""
+"""swarm_cli: board, btw (and the removed launch) against the mock floor-acp over real localhost HTTP, the state file, and failures."""
 import contextlib
 import http.server
 import importlib.util
@@ -17,7 +17,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "tests" / "switchboard"))
-from mock_floor_acp import mock_floor_acp  # noqa: E402
+from mock_floor_acp import MOCK_TOKEN, mock_floor_acp  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location("swarm_cli", REPO / "tools" / "swarm_cli.py")
 cli = importlib.util.module_from_spec(_spec)
@@ -70,7 +70,7 @@ class TestSwarmCliClient(unittest.TestCase):
         self.state = Path(self._tmp.name) / "state"
         self.lines, self.errs = [], []
 
-    def run_cli(self, argv, url, token=None, opener=urllib.request.urlopen, state_dir="default"):
+    def run_cli(self, argv, url, token=MOCK_TOKEN, opener=urllib.request.urlopen, state_dir="default"):
         env = {k: v for k, v in (("FLOOR_ACP_URL", url), ("FLOOR_ACP_TOKEN", token)) if v is not None}
         def out(text, err=False):
             (self.errs if err else self.lines).append(text)
@@ -109,7 +109,7 @@ class TestSwarmCliClient(unittest.TestCase):
 
     def test_bad_project_is_refused_before_any_request(self):
         for project in ("a/b", "a b", "..", "x" * 65):
-            for cmd in (["board", project], ["btw", project, "q"], ["launch", "--seats", "1", "--project", project]):
+            for cmd in (["board", project], ["btw", project, "q"]):
                 with mock_floor_acp() as mock:
                     self.assertEqual(self.run_cli(cmd, mock.url, opener=self.fail), 2, project)
                     self.assertEqual(mock.requests, [])
@@ -117,7 +117,7 @@ class TestSwarmCliClient(unittest.TestCase):
     def test_btw_prints_answer_and_sends_exact_body(self):
         with mock_floor_acp(btw=BTW) as mock:
             self.assertEqual(self.run_cli(["btw", "widget-api", "is it cached?"], mock.url), 0)
-            self.assertEqual(mock.requests[0], ("POST", "/v1/btw", {"project": "widget-api", "question": "is it cached?"}))
+            self.assertEqual(mock.requests[0], ("POST", "/btw", {"project": "widget-api", "question": "is it cached?"}))
         text = "\n".join(self.lines)
         self.assertIn("known: yes", text)
         self.assertIn("confidence: 80%", text)
@@ -128,33 +128,19 @@ class TestSwarmCliClient(unittest.TestCase):
             self.assertEqual(self.run_cli(["btw", "widget-api", "q"], mock.url), 0)
         self.assertEqual(self.lines[0], "known: no")
 
-    def test_launch_three_seats(self):
+    def test_launch_is_removed(self):
         with mock_floor_acp() as mock:
-            argv = ["launch", "--seats", "3", "--project", "widget-api", "--role", "scout"]
-            self.assertEqual(self.run_cli(argv, mock.url), 0)
-            method, path, body = mock.requests[0]
-        self.assertEqual((method, path, body["project"], [s["id"] for s in body["seats"]]), ("POST", "/swarm", "widget-api", ["seat-1", "seat-2", "seat-3"]))
-        self.assertEqual(body["seats"][0]["role"], "scout")
-        self.assertEqual(self.lines[0], "swarm_id: swarm-1")
-        self.assertEqual(self.lines[1:], ["seat: seat-1", "seat: seat-2", "seat: seat-3"])
-        doc = self.saved()
-        self.assertEqual([s["id"] for s in doc["seats"]], ["seat-1", "seat-2", "seat-3"])
-        self.assertEqual(doc["seats"][0]["role"], "scout")
-        self.assertEqual(doc["project"], "widget-api")
-
-    def test_launch_keeps_the_board_of_the_same_project(self):
-        with mock_floor_acp(board=BOARD) as mock:
-            self.run_cli(["board", "widget-api"], mock.url)
-            self.run_cli(["launch", "--seats", "1", "--project", "widget-api"], mock.url)
-        doc = self.saved()
-        self.assertEqual(len(doc["board"]), 3)
-        self.assertEqual(doc["counts"]["done"], 1)
-
-    def test_invalid_launch_is_one_line(self):
-        with mock_floor_acp() as mock:
-            self.assertEqual(self.run_cli(["launch", "--seats", "0"], mock.url), 1)
+            self.assertEqual(self.run_cli(["launch", "--seats", "3"], mock.url, opener=self.fail), 2)
             self.assertEqual(mock.requests, [])
-        self.assertEqual(len(self.lines), 1)
+        self.assertEqual(self.lines, ["swarm launch: not available (the floor-acp 0.1.4 contract has no launch route)"])
+        self.assertFalse((self.state / "swarm.json").exists())
+
+    def test_board_keeps_the_seats_of_the_same_project(self):
+        self.state.mkdir()
+        (self.state / "swarm.json").write_text(json.dumps({"project": "widget-api", "seats": [{"id": "seat-1"}], "board": [], "counts": {}}))
+        with mock_floor_acp(board=BOARD) as mock:
+            self.assertEqual(self.run_cli(["board", "widget-api"], mock.url), 0)
+        self.assertEqual(self.saved()["seats"], [{"id": "seat-1"}])
 
     def test_missing_url_exits_2_with_one_line(self):
         self.assertEqual(self.run_cli(["board", "widget-api"], None), 2)
@@ -172,10 +158,11 @@ class TestSwarmCliClient(unittest.TestCase):
             self.assertEqual(self.run_cli(["board", "widget-api"], mock.url + "/"), 0)
             self.assertEqual(mock.requests[0][1], "/v1/board/widget-api/read")
 
-    def test_token_is_sent_as_bearer_and_never_printed(self):
+    def test_token_is_sent_in_the_auth_header_and_never_printed(self):
         with raw_server(reply(200, b'{"entries": []}')) as (url, seen):
             self.assertEqual(self.run_cli(["board", "widget-api"], url, token=TOKEN), 0)
-            self.assertEqual(seen[0][1].get("Authorization"), "Bearer " + TOKEN)
+            self.assertEqual(seen[0][1].get("X-Switchboard-Auth"), TOKEN)
+            self.assertNotIn("Authorization", seen[0][1])
         with raw_server(reply(500)) as (url, seen):
             self.assertEqual(self.run_cli(["board", "widget-api"], url, token=TOKEN), 1)
         self.assertEqual(self.run_cli(["board", "widget-api"], "http://127.0.0.1:1", token=TOKEN), 1)
@@ -183,10 +170,10 @@ class TestSwarmCliClient(unittest.TestCase):
         self.assertNotIn(TOKEN, json.dumps([self.lines, self.errs]))
         self.assertNotIn(TOKEN, (self.state / "swarm.json").read_text())
 
-    def test_no_token_sends_no_authorization(self):
+    def test_no_token_sends_no_auth_header(self):
         with raw_server(reply(200, b"[]")) as (url, seen):
-            self.run_cli(["board", "widget-api"], url)
-            self.assertNotIn("Authorization", seen[0][1])
+            self.run_cli(["board", "widget-api"], url, token=None)
+            self.assertNotIn("X-Switchboard-Auth", seen[0][1])
 
     def test_http_errors_are_one_line_exit_1(self):
         for code, body, text in ((404, b"{}", "swarm: not available on this floor-acp (GET /v1/board/widget-api/read)"), (500, b"{}", "(HTTP 500)")):
@@ -261,7 +248,7 @@ class TestSwarmCliWiring(unittest.TestCase):
 
     def test_the_entry_talks_to_the_mock_and_writes_the_state_file(self):
         with tempfile.TemporaryDirectory() as home, mock_floor_acp(board=BOARD) as mock:
-            env = {"PATH": "/usr/bin:/bin", "HOME": home, "FLOOR_ACP_URL": mock.url}
+            env = {"PATH": "/usr/bin:/bin", "HOME": home, "FLOOR_ACP_URL": mock.url, "FLOOR_ACP_TOKEN": MOCK_TOKEN}
             out = subprocess.run([sys.executable, str(REPO / "bin" / "fleet-switchboard"), "swarm", "board", "widget-api", "--limit", "2"],
                                  capture_output=True, text=True, timeout=120, env=env)
             self.assertEqual(out.returncode, 0, out.stderr)

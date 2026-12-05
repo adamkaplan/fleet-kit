@@ -1,51 +1,35 @@
-"""swarm_cli: the `fleet-switchboard swarm board|btw|launch` commands, a urllib client of floor-acp (docs/swarm.md).
+"""swarm_cli: the `fleet-switchboard swarm board|btw` commands, a THIN SHIM over fleetkit.swarm (docs/swarm.md).
 
-The contract is ASSUMED (see docs/swarm.md). `board` and `launch` also write state/swarm.json (0600), which the
-Fleet HUD Swarm panel reads. The token (FLOOR_ACP_TOKEN) is sent as a Bearer header and is never printed.
+The contract is pinned to floor-acp 0.1.4 (FLOOR_ACP_PIN = "0.1.4"); the client is fleetkit/swarm/client.py and the
+parsers are fleetkit/swarm/contract.py. `board` also writes state/swarm.json (0600), which the Fleet HUD Swarm panel
+reads. The token (FLOOR_ACP_TOKEN) is sent as `X-Switchboard-Auth` and is never printed. `launch` is gone: the pinned
+contract has no launch route. The entry loads this file by path, so the repo root is not on sys.path: one bounded
+insertion of the root, derived from __file__, makes `fleetkit` importable.
 """
 import argparse
-import importlib.util
 import json
 import os
-import re
+import sys
 import time
-import urllib.error
-import urllib.parse
 import urllib.request
 
-TIMEOUT_S, CAP_BYTES, STATE_FILE, STATE_BOARD = 10, 256 * 1024, "swarm.json", 20
-# Every floor-acp path, in one place: a correction is a one-line change here. board_read and btw are confirmed by a
-# live cluster proof; their HTTP method and parameters are UNVERIFIED. launch is UNVERIFIED against the live service.
-ROUTES = {
-    "board_read": "/v1/board/{project}/read",
-    "btw": "/v1/btw",
-    "launch": "/swarm",   # UNVERIFIED: the real launch route is not known yet
-}
-PROJECT_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
-NOT_SET = "swarm: FLOOR_ACP_URL is not set (see docs/swarm.md, open questions)"
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
 
+from fleetkit.core.clock import Clock  # noqa: E402
+from fleetkit.core.config import ConfigError, Settings  # noqa: E402
+from fleetkit.swarm import client as _client  # noqa: E402
+from fleetkit.swarm import contract as _contract  # noqa: E402
 
-def _sibling(name):
-    spec = importlib.util.spec_from_file_location(name, os.path.join(os.path.dirname(os.path.abspath(__file__)), name + ".py"))
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-_contract = _sibling("swarm_contract")
-
-
-class Fail(Exception):
-    """A one-line failure; the message is the whole line."""
-
-
-def _route(name, project=None):
-    """The path of a route, with the project URL-quoted."""
-    return ROUTES[name].format(project=urllib.parse.quote(project or "", safe=""))
+CAP_BYTES, STATE_FILE, STATE_BOARD = _client.CAP_BYTES, "swarm.json", 20
+NOT_SET = _client.NOT_SET
+LAUNCH_GONE = "swarm launch: not available (the floor-acp 0.1.4 contract has no launch route)"
+Fail = _client.SwarmError
 
 
 def _project(text):
-    if not PROJECT_RE.fullmatch(text) or text in (".", ".."):
+    if not _client.PROJECT_RE.fullmatch(text) or text in (".", ".."):
         raise argparse.ArgumentTypeError("must be 1-64 characters of letters, digits, '_', '.' or '-'")
     return text
 
@@ -66,61 +50,15 @@ def _parser():
     btw = sub.add_parser("btw", allow_abbrev=False, help="Ask the swarm a question")
     btw.add_argument("project", type=_project)
     btw.add_argument("question")
-    launch = sub.add_parser("launch", allow_abbrev=False, help="Launch a swarm of N seats")
-    launch.add_argument("--seats", type=int, required=True)
-    launch.add_argument("--project", type=_project, default="default")
-    launch.add_argument("--role", action="append", default=[], help="Role of the next seat (repeatable)")
     return top
 
 
-def _base(env):
-    """The floor-acp base URL from the environment; Fail when unset or not a plain http(s) URL."""
-    raw = (env.get("FLOOR_ACP_URL") or "").strip()
-    if not raw:
-        raise Fail(NOT_SET)
-    parts = urllib.parse.urlsplit(raw)
-    if parts.scheme not in ("http", "https") or not parts.hostname or "@" in parts.netloc or parts.query or parts.fragment:
-        raise Fail("swarm: FLOOR_ACP_URL must be an http(s) URL without credentials, query or fragment")
-    return raw.rstrip("/")
+class _FnClock(Clock):
+    def __init__(self, fn):
+        self._fn = fn
 
-
-def _request(url, token, body):
-    data = None if body is None else json.dumps(body).encode()
-    req = urllib.request.Request(url, data=data, method="GET" if body is None else "POST")
-    req.add_header("Accept", "application/json")
-    if data is not None:
-        req.add_header("Content-Type", "application/json")
-    if token:   # unredirected: a redirect to another host never carries it
-        req.add_unredirected_header("Authorization", "Bearer " + token)
-    return req
-
-
-def _fetch(req, opener):
-    """The parsed JSON answer; Fail with one line on any HTTP, connection, size or JSON problem."""
-    try:
-        with opener(req, timeout=TIMEOUT_S) as resp:
-            raw = resp.read(CAP_BYTES + 1)
-    except urllib.error.HTTPError as err:
-        if err.code == 404:
-            raise Fail("swarm: not available on this floor-acp (%s %s)" % (req.get_method(), urllib.parse.urlsplit(req.full_url).path))
-        raise Fail("swarm: floor-acp answered with an error (HTTP %d)" % err.code)
-    except urllib.error.URLError as err:
-        raise Fail("swarm: cannot reach floor-acp (%s)" % type(err.reason).__name__)
-    except OSError as err:
-        raise Fail("swarm: request failed (%s)" % type(err).__name__)
-    if len(raw) > CAP_BYTES:
-        raise Fail("swarm: response too large (over %d bytes)" % CAP_BYTES)
-    try:
-        return json.loads(raw)
-    except ValueError as err:
-        raise Fail("swarm: response is not valid JSON (%s)" % type(err).__name__)
-
-
-def _parse(parser, body):
-    try:
-        return parser(body)
-    except ValueError as err:
-        raise Fail("swarm: unexpected response shape (%s)" % type(err).__name__)
+    def now(self):
+        return self._fn()
 
 
 def _prior(state_dir, project, out):
@@ -155,10 +93,8 @@ def _write_state(state_dir, project, now, parts, out):
         out("swarm: warning: could not write %s (%s)" % (STATE_FILE, type(err).__name__), True)
 
 
-def _board(args, call, ctx):
-    query = {k: v for k, v in (("limit", args.limit), ("kind", args.kind)) if v is not None}
-    path = _route("board_read", args.project) + ("?" + urllib.parse.urlencode(query) if query else "")
-    entries = _parse(_contract.parse_board, call(path))
+def _board(args, client, ctx):
+    entries = client.board(args.project, limit=args.limit, kind=args.kind)
     for line in _contract.format_board(entries, args.limit or 20):
         ctx["out"](line)
     counts = {k: sum(1 for e in entries if e["kind"] == k) for k in ("obs", "ruled_out", "claim", "done")}
@@ -166,46 +102,32 @@ def _board(args, call, ctx):
     _write_state(ctx["state_dir"], args.project, ctx["now"], parts, ctx["out"])
 
 
-def _btw(args, call, ctx):
-    answer = _parse(_contract.parse_btw, call(_route("btw"), {"project": args.project, "question": args.question}))
-    for line in _contract.format_btw(answer):
+def _btw(args, client, ctx):
+    for line in _contract.format_btw(client.btw(args.project, args.question)):
         ctx["out"](line)
-
-
-def _launch(args, call, ctx):
-    try:
-        spec = _contract.build_launch_spec(args.project, args.seats, args.role)
-    except ValueError as err:
-        raise Fail("swarm: invalid launch arguments (%s)" % err)
-    body = call(_route("launch"), spec)
-    seats = body.get("seats") if isinstance(body, dict) else None
-    if not isinstance(body, dict) or not isinstance(seats, list) or not all(isinstance(s, dict) for s in seats):
-        raise Fail("swarm: unexpected response shape (ValueError)")
-    ctx["out"]("swarm_id: %s" % body.get("swarm_id"))
-    rows = [{"id": str(s.get("id")), "role": s.get("role"), "task": s.get("task")} for s in seats]
-    for row in rows:
-        ctx["out"]("seat: %s" % row["id"])
-    old = _prior(ctx["state_dir"], args.project, ctx["out"])
-    parts = {"seats": rows, "board": old["board"], "counts": old["counts"]}
-    _write_state(ctx["state_dir"], args.project, ctx["now"], parts, ctx["out"])
 
 
 def main(argv, env, out, opener=urllib.request.urlopen, now=time.time, state_dir=None):
     """Run one swarm command; `out(text, err=False)` prints a line. Returns the exit code (0, 1 failure, 2 usage)."""
+    if argv and argv[0] == "launch":
+        out(LAUNCH_GONE)
+        return 2
     try:
         args = _parser().parse_args(argv)
     except SystemExit as stop:
         return stop.code if isinstance(stop.code, int) else 2
     try:
-        base = _base(env)
-    except Fail as err:
-        out(str(err))
+        settings = Settings.from_env(env)
+    except ConfigError as err:
+        out("swarm: %s" % err)
         return 2
-    token = env.get("FLOOR_ACP_TOKEN") or None
-    call = lambda path, body=None: _fetch(_request(base + path, token, body), opener)
-    ctx = {"out": out, "now": now, "state_dir": state_dir}
+    if not settings.floor_acp_url:
+        out(NOT_SET)
+        return 2
+    client = _client.SwarmClient(settings, opener=opener, clock=_FnClock(now))
+    ctx = {"out": out, "now": client.clock.now, "state_dir": state_dir}
     try:
-        {"board": _board, "btw": _btw, "launch": _launch}[args.cmd](args, call, ctx)
+        {"board": _board, "btw": _btw}[args.cmd](args, client, ctx)
     except Fail as err:
         out(str(err))
         return 1

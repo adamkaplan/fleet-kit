@@ -1,11 +1,14 @@
-"""Swarm v3 operator contract: floor-acp answers in, normalised data and operator text out; builds the launch body.
+"""Swarm contract, pinned to floor-acp 0.1.4: FLOOR_ACP_PIN = "0.1.4".
 
-Pure: no I/O. The assumed HTTP contract is in docs/swarm.md; consumers are the swarm commands and the HUD Swarm panel.
-Public functions: parse_board, format_board, parse_btw, format_btw, build_launch_spec.
+Pure functions (no I/O): floor-acp answers in, normalised data and operator text out. Public functions: parse_board,
+format_board, parse_btw, format_btw (moved unchanged from the old tools/swarm_contract.py, now removed), plus
+parse_append and parse_inspect for the two routes of the pin. FLOOR_ACP_PIN and PROJECT_RE are defined here once. The HTTP contract is in docs/swarm.md; consumers are
+fleetkit/swarm/client.py, tools/swarm_cli.py and the HUD Swarm panel. The 0.1.4 contract has no launch route.
 """
 import re
 
-_PROJECT = re.compile(r"[A-Za-z0-9_.-]{1,64}")  # a project name: letters, digits, underscore, dot, dash
+FLOOR_ACP_PIN = "0.1.4"
+PROJECT_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")  # a project name: letters, digits, underscore, dot, dash
 _KINDS = ("obs", "ruled_out", "claim", "done")
 _WIDTH = 100
 
@@ -122,18 +125,23 @@ def format_btw(answer):
     return lines
 
 
-def build_launch_spec(project, seats, roles=None):
-    """The POST /swarm body for `seats` seats named seat-1..seat-N; ValueError on bad input."""
-    if not isinstance(project, str) or not _PROJECT.fullmatch(project):
-        raise ValueError("project must match [A-Za-z0-9_.-]{1,64}")
-    if isinstance(seats, bool) or not isinstance(seats, int) or not 1 <= seats <= 32:
-        raise ValueError("seats must be an integer from 1 to 32")
-    roles = roles or []
-    return {"project": project, "seats": [_seat(i, roles) for i in range(1, seats + 1)]}
+def parse_append(body):
+    """The acknowledgement of an append: {id, ok}; ValueError when the body is not a JSON object."""
+    if not isinstance(body, dict):
+        raise ValueError("append answer must be a JSON object")
+    ident = body.get("id")
+    return {"id": ident if isinstance(ident, (str, int)) and not isinstance(ident, bool) else None, "ok": body.get("ok") is not False}
 
 
-def _seat(number, roles):
-    seat = {"id": "seat-%d" % number}
-    if number <= len(roles) and roles[number - 1]:
-        seat["role"] = str(roles[number - 1])
-    return seat
+def parse_inspect(body):
+    """A board inspection, normalised: {total, counts, latest_at}; ValueError when the body is not a JSON object.
+
+    `counts` maps each known kind to a non-negative int (0 when absent); `total` is an int or None.
+    """
+    if not isinstance(body, dict):
+        raise ValueError("inspect answer must be a JSON object")
+    raw = body.get("counts") if isinstance(body.get("counts"), dict) else {}
+    counts = {k: raw[k] if isinstance(raw.get(k), int) and not isinstance(raw.get(k), bool) and raw[k] >= 0 else 0 for k in _KINDS}
+    total = body.get("total")
+    return {"total": total if isinstance(total, int) and not isinstance(total, bool) and total >= 0 else None,
+            "counts": counts, "latest_at": body.get("latest_at")}
