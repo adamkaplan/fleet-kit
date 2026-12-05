@@ -78,7 +78,7 @@ TEXT_FILE_MAX = 100000  # characters of a `--text-file`: about 30 parts, well in
 REMINDER_TTL_MAX = 86400   # #1563: the longest ttl `remind --ttl` takes
 
 
-def parse_ttl(text):
+def _legacy_parse_ttl(text):
     """`--ttl 30m` (seconds, minutes, hours, days) as whole seconds, 1 to 24 hours; ReminderError otherwise (one line)."""
     match = re.fullmatch(r"([0-9]{1,9})([smhd])", str(text).strip())
     seconds = int(match.group(1)) * REMINDER_UNITS[match.group(2)] if match else 0
@@ -87,13 +87,70 @@ def parse_ttl(text):
     return seconds
 
 
-def ttl_text(seconds):
+def _legacy_ttl_text(seconds):
     """1800 as `30m`: the largest unit that divides it exactly."""
     seconds = int(seconds)
     for unit, size in (("h", 3600), ("m", 60)):
         if seconds % size == 0:
             return "%d%s" % (seconds // size, unit)
     return "%ds" % seconds
+
+
+_FLEETKIT_REMINDERS = []   # S6f-1a: [module or None, then names already noted] once resolved (see docs/fleetkit-cutover.md); tests reset it with clear()
+
+
+def _fleetkit_reminders():
+    """fleetkit.switchboard.reminders, or None when it does not import. Resolved once, never raises (the fsm4 hook's idiom)."""
+    if _FLEETKIT_REMINDERS:
+        return _FLEETKIT_REMINDERS[0]
+    found = None
+    import sys as _s
+    try:
+        import os.path as _p
+        for attempt in (1, 2):
+            try:
+                found = __import__("fleetkit.switchboard.reminders", fromlist=["parse_ttl"])
+                break
+            except ImportError:
+                root = _p.dirname(_p.dirname(_p.abspath(__file__)))
+                if attempt == 2 or root in _s.path:
+                    raise
+                _s.path.insert(0, root)
+    except Exception as err:   # absent fleetkit is the documented legacy case; any other import failure is said once
+        found = None
+        if not (isinstance(err, ModuleNotFoundError) and str(getattr(err, "name", "")).startswith("fleetkit")):
+            _s.stderr.write("fleetkit.switchboard.reminders did not import (%s: %s); the legacy bodies answer\n" % (type(err).__name__, err))
+    _FLEETKIT_REMINDERS.append(found)
+    return found
+
+
+def _via_fleetkit(name, legacy, arg):
+    """The fleetkit function when there is one, else the legacy body. A fleetkit refusal becomes the daemon's ReminderError (same
+    message); any other fleetkit failure is noted once on standard error, then the legacy body answers."""
+    mod = _fleetkit_reminders()
+    fn = getattr(mod, name, None) if mod is not None else None
+    if fn is None:
+        return legacy(arg)
+    try:
+        return fn(arg)
+    except getattr(mod, "ReminderError", ()) as err:
+        raise ReminderError(str(err)) from None
+    except Exception as err:
+        if name not in _FLEETKIT_REMINDERS[1:]:
+            _FLEETKIT_REMINDERS.append(name)
+            import sys as _s
+            _s.stderr.write("fleetkit %s failed (%s: %s); the legacy body answered\n" % (name, type(err).__name__, err))
+        return legacy(arg)
+
+
+def parse_ttl(text):
+    """`--ttl 30m` as whole seconds, 1 to 24 hours; ReminderError otherwise (delegates to fleetkit when it imports)."""
+    return _via_fleetkit("parse_ttl", _legacy_parse_ttl, text)
+
+
+def ttl_text(seconds):
+    """1800 as `30m`: the largest unit that divides it exactly (delegates to fleetkit when it imports)."""
+    return _via_fleetkit("ttl_text", _legacy_ttl_text, seconds)
 
 
 def add_reminder(state_dir, to, at, created, text, issue=None, sender=None, repo=None, condition=None, key=None, wake_class=None, ttl=None, every=None, check_chain=False):
