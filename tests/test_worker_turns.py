@@ -63,3 +63,55 @@ class TestTurns(unittest.TestCase):
         line = wt.summary_line(messages, SCRUB)
         for part in ("turns=2", "tools=1", "last_tool=bash", "last_error=APIError/429", "last_activity=3"):
             self.assertIn(part, line)
+
+
+def _failed(**err):
+    return {"role": "assistant", "error": dict({"name": "APIError", "statusCode": 200}, **err)}
+
+
+class TestErrorDetail(unittest.TestCase):
+    def test_message(self):
+        self.assertEqual(wt.turn_text(_failed(message="model overloaded, retry later"), SCRUB), "error APIError 200: model overloaded, retry later")
+
+    def test_data_message_only(self):
+        self.assertEqual(wt.turn_text(_failed(data={"message": "from data"}), SCRUB), "error APIError 200: from data")
+
+    def test_message_wins(self):
+        self.assertIn(": top", wt.turn_text(_failed(message="top", data={"message": "deep"}), SCRUB))
+
+    def test_no_detail_is_the_old_line(self):
+        self.assertEqual(wt.turn_text(_failed(), SCRUB), "error APIError 200")
+
+    def test_long_detail_is_one_bounded_line(self):
+        out = wt.turn_text(_failed(message=("word\n\t" * 100)), SCRUB)
+        self.assertEqual(len(out.splitlines()), 1)
+        self.assertNotIn("\t", out)
+        detail = out.split(": ", 1)[1]
+        self.assertLessEqual(len(detail), wt.ERROR_DETAIL_MAX)
+        self.assertGreater(len(detail), 100)
+
+    def test_secret_is_scrubbed(self):
+        out = wt.turn_text(_failed(message="bad token " + CANARY), SCRUB)
+        self.assertNotIn(CANARY, out)
+
+    def test_odd_shapes_never_raise(self):
+        for msg in ({"error": {"name": "E", "message": 5}}, {"error": {"message": ["x"], "data": "s"}},
+                    {"error": "boom"}, {"error": {"data": {"message": None}}}, {"error": {}}, {}):
+            self.assertEqual(wt.error_detail(msg, SCRUB), "")
+            self.assertNotIn(":", wt.turn_text(msg, SCRUB))
+
+    def test_response_body_not_read(self):
+        out = wt.turn_text(_failed(responseBody="secret body"), SCRUB)
+        self.assertNotIn("secret body", out)
+        self.assertEqual(out, "error APIError 200")
+
+    def test_summary_line_unchanged_by_detail(self):
+        a = wt.summary_line([_failed()], SCRUB)
+        b = wt.summary_line([_failed(message="why")], SCRUB)
+        self.assertEqual(a, b)
+        self.assertIn("last_error=APIError/200", a)
+
+    def test_text_turn_has_no_error_line(self):
+        m = _failed(message="why")
+        m["text"] = "hello"
+        self.assertEqual(wt.turn_text(m, SCRUB), "hello")

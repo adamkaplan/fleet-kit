@@ -852,10 +852,11 @@ def post_end(engine, state, record, name, reason, body, post, note, audit=None):
 
 
 # ---------------------------------------------------------------- how a worker's turns are read (#1102)
-# A tool-only turn shows its tool names and a short scrubbed summary, a failed turn its error; `summary_line` is the one signal of a working worker.
+# A tool-only turn shows its tool names and a short scrubbed summary, a failed turn its error and a scrubbed bounded reason; `summary_line` is the one signal of a working worker.
 # `scrub(text, known, limit)` is the launcher's one scrubber.
 
 TURN_SUMMARY_MAX = 80   # the bound of one tool's argument summary and of an error's text
+ERROR_DETAIL_MAX = 160   # the bound of a failed turn's reason
 
 
 def _clean(value, scrub, limit=TURN_SUMMARY_MAX):
@@ -889,6 +890,18 @@ def error_of(message):
     return str(err.get("name") or "error")[:40], str(status)[:10]
 
 
+def error_detail(message, scrub):
+    """A scrubbed, bounded, one-line reason of a failed turn, or ''."""
+    err = message.get("error") if isinstance(message, dict) else None
+    if not isinstance(err, dict):
+        return ""
+    data = err.get("data")
+    for value in (err.get("message"), data.get("message") if isinstance(data, dict) else None):
+        if isinstance(value, str) and value.strip():
+            return _clean(value, scrub, ERROR_DETAIL_MAX)
+    return ""
+
+
 def _tool_line(part, scrub):
     state = part.get("state") if isinstance(part.get("state"), dict) else {}
     args = state.get("input", part.get("input", part.get("arguments")))
@@ -905,7 +918,9 @@ def turn_text(message, scrub):
     lines = [_tool_line(p, scrub) for p in tool_parts(message)]
     failed = error_of(message)
     if failed:
-        lines.append(("error %s %s" % (_clean(failed[0], scrub, 40), _clean(failed[1], scrub, 10))).rstrip())
+        line = ("error %s %s" % (_clean(failed[0], scrub, 40), _clean(failed[1], scrub, 10))).rstrip()
+        detail = error_detail(message, scrub)
+        lines.append(line + (": " + detail if detail else ""))
     return "\n".join(lines)
 
 
