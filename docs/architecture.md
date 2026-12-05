@@ -330,3 +330,5 @@ Who consumes each core module, and when: `fleetkit/core/clock.py` (`Clock`, `Sys
 fsm4 (S3): the conformance vectors are pinned and the slice plan is in `fleetkit/fsm4/__init__.py`; the vectors' checks are in `tests/switchboard/test_fleetkit_fsm4_data.py`.
 
 fsm4 engine (S3a): `fleetkit/fsm4/model.py` and `step.py` are the pure governance host engine, its 840 vectors are pinned and checked for parity in `tests/switchboard/test_fleetkit_fsm4.py`; the slice plan stays in `fleetkit/fsm4/__init__.py`.
+
+fsm4 shadow (S3b): `fleetkit/fsm4/shadow.py` is the I/O-free shadow comparator; `shadow_enabled` reads `FLEET_FSM4_SHADOW` from a mapping the caller passes, and no call site in `bin/` consumes it yet. It records divergences only and never acts on the engine output; the slice plan stays in `fleetkit/fsm4/__init__.py`.
