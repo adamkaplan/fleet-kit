@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fleetkit"
+version = "0.0.0"
+description = "The strangler target of fleet-kit: the layered package that replaces bin/ one slice at a time."
+requires-python = ">=3.9"
+dependencies = []
+
+[tool.setuptools.packages.find]
+include = ["fleetkit*"]

@@ -318,3 +318,11 @@ A site is listed by the function it sits in and its kind, with a count: `import(
 `herdr/layouts/fleet-hud` (JS and JSON, no Python) is a consumer of `tools/fleet_hud_view.py` output (data flow in `docs/fleet-hud.md`); it imports nothing and owns no state.
 
 The record of which copies and legacy files were checked for removal, and why each stays, is `docs/hygiene-audit.md`.
+
+## The fleetkit package (strangler target)
+
+`fleetkit/` is the package the owner-approved ground-up refactor builds, as independent strangler slices: each slice adds one layer with parity tests against the code it will replace, and only then moves the production path over. `bin/` is untouched and is still the only production path: nothing in `bin/` imports `fleetkit`, and nothing in `fleetkit` imports `bin/` or `tools/`. No `bin/` unit is changed to import `fleetkit` until its strangler slice lands with parity tests.
+
+Layer map (a layer imports only layers to its right, or itself; siblings of one tier never import each other; `core` imports nothing else from `fleetkit`): `cli -> {switchboard, hud} -> {decisions, floor, swarm} -> fsm4 -> core`. `tests/switchboard/test_fleetkit_layers.py` enforces it from the syntax tree.
+
+Who consumes each core module, and when: `fleetkit/core/clock.py` (`Clock`, `SystemClock`, `FakeClock`) and `fleetkit/core/safe_io.py` (bounded reads, atomic private writes) are consumed first by S1b (config and state) and then by S2 (`fleetkit/swarm`); the later slices consume the rest. `safe_io` will replace the private-file helpers of `bin/cloud_worker.py`, which keep working until that slice; `tests/switchboard/test_fleetkit_core.py` compares the writer's output with them.
