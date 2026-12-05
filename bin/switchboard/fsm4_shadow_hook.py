@@ -15,6 +15,7 @@ plan review is not wired.
 import sys
 
 _FLAG = "FLEET_FSM4_SHADOW"
+_AUTH_FLAG = "FLEET_FSM4_AUTHORITATIVE"             # in this slice parsed and observable, NEVER changes a decision
 _ESCALATE, _RESOLVE = 6, 5                          # the engine's command numbers (a test pins every number below to the engine)
 _CONVENTION = (0, 1, 1)                             # closed, go, budget_left: conventions, not facts
 _LEDGER_OF_TIER = {"cos": 4, "human": 2}            # one pending decision owned by the tier (its kind is a convention)
@@ -62,7 +63,7 @@ def _note(where, err):
         sys.stderr.write("fsm4 shadow: %s failed: %s\n" % (where, type(err).__name__))
     except Exception:
         pass
-    if where != "audit":
+    if where not in ("audit", "flag"):
         try:
             _runner["sink"]({"kind": "fsm4_shadow_error", "where": where, "error": type(err).__name__, "at": None})
         except Exception:
@@ -72,16 +73,62 @@ def _note(where, err):
 def _sink(record):
     """The runner's sink: the injected audit; its failure is noted on stderr and then re-raised for the runner to count."""
     try:
+        _runner.get("seen", []).append(record)
         _runner["sink"](record)
     except Exception as err:
         _note("audit", err)
         raise
 
 
-def observe(label, inputs, observed, environ, audit):
-    """Record one comparison. Returns None at once unless the flag is '1'; never raises; returns nothing to act on."""
+def _flag_on(environ, name):
+    """True only when the mapping has `name` == '1'. Read afresh on every call (no latch, no cache); never raises. An
+    object without `get` is simply off; a mapping whose `get` raises is off AND leaves one line on stderr."""
     try:
-        if environ.get(_FLAG) != "1":
+        get = getattr(environ, "get", None)
+        if get is None:
+            return False
+        return get(name) == "1"
+    except Exception as err:
+        _note("flag", err)
+        return False
+
+
+def shadow_enabled(environ):
+    return _flag_on(environ, _FLAG)
+
+
+def authoritative_enabled(environ):
+    """True only for the exact string '1' in FLEET_FSM4_AUTHORITATIVE; never raises; a non-mapping is False."""
+    return _flag_on(environ, _AUTH_FLAG)
+
+
+def _agreed(records):
+    """From the records the runner handed to the sink for this one observation: none means the engine agreed (True), a
+    divergence False, anything else (unmapped, error) None. The runner's own comparison is the only one."""
+    if not records:
+        return True
+    return False if records[0].get("kind") == "fsm4_divergence" else None
+
+
+def _flags_on(environ):
+    """(authoritative, shadow) from ONE read of the mapping: a broken mapping leaves one stderr line, not two."""
+    try:
+        get = getattr(environ, "get", None)
+        if get is None:
+            return False, False
+        return get(_AUTH_FLAG) == "1", get(_FLAG) == "1"
+    except Exception as err:
+        _note("flag", err)
+        return False, False
+
+
+def observe(label, inputs, observed, environ, audit):
+    """Record one comparison. Returns None at once unless a flag is '1'; never raises; returns nothing to act on. With
+    FLEET_FSM4_AUTHORITATIVE=1 the comparison is on too and one `fsm4.authoritative_ignored` record says the legacy path
+    decided (it always does in this slice) and whether the engine agreed."""
+    try:
+        authoritative, shadow_on = _flags_on(environ)
+        if not (authoritative or shadow_on):
             return None
         try:
             import os.path as _p
@@ -100,7 +147,14 @@ def observe(label, inputs, observed, environ, audit):
         _runner["sink"] = audit
         if "run" not in _runner:
             _runner["run"] = shadow.ShadowRunner(True, _sink)
+        _runner["seen"] = seen = []
         _runner["run"].run(shadow.Observation(str(label), inputs, observed))
+        if authoritative:
+            try:
+                audit({"kind": "fsm4.authoritative_ignored", "label": str(label), "decided_by": "legacy",
+                       "agreed": _agreed(seen), "at": None})
+            except Exception as err:
+                _note("audit", err)
     except Exception as err:
         _note("observe", err)
     return None

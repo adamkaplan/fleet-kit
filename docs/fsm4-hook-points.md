@@ -1,6 +1,6 @@
 # FSM 4 hook points in the daemon (slice S4b-0, discovery)
 
-This began as a map (slice S4b-0, discovery; sections 1 to 6 are that record and were written before any wiring: "Nothing in `bin/` was changed" was true then). Section 7 records what slice S4b-1a wired. The map locates where the existing governance decisions happen today, so the wiring slices (S4b-1a, the record-only shadow, is section 7 and supersedes the plan in section 5; S4b-1b, the authoritative flag, is next; S4b-1:
+This began as a map (slice S4b-0, discovery; sections 1 to 6 are that record and were written before any wiring: "Nothing in `bin/` was changed" was true then). Section 7 records what slice S4b-1a wired and section 8 what S4b-1b wired. The map locates where the existing governance decisions happen today, so the wiring slices (S4b-1a, the record-only shadow, is section 7 and supersedes the plan in section 5; S4b-1b, the inert authoritative flag, is section 8; S4b-1:
 `FLEET_FSM4_SHADOW=1` shadow, opt-in `FLEET_FSM4_AUTHORITATIVE=1`, both default off, one flag back to the legacy path) can be
 briefed exactly. Nothing in `bin/` was changed. Line numbers are those of the commit this file was written on and drift;
 search by function name. Paths are relative to the repository root; `bin/switchboard/` holds parts of the daemon listed in
@@ -157,7 +157,7 @@ Because the mapping is partial, shadow comparison can only be honest for the ope
 ## 7. What S4b-1a wired (record-only shadow)
 
 * **Flag.** `FLEET_FSM4_SHADOW=1`, read from the process environment at the point of use. Unset (the default) the daemon behaves
-  byte for byte as before: the `fleetkit` import is not even attempted. The authoritative flag is the next slice and is not here.
+  byte for byte as before: the `fleetkit` import is not even attempted. The authoritative flag is section 8.
 * **Part.** `bin/switchboard/fsm4_shadow_hook.py` (`observe`, `observe_decision` and the pure helpers `inputs_for_decision`,
   `observed_for_legacy`). It uses no name of the entry: it imports `os` and `sys` itself and takes the audit function as a
   parameter. The guarded import of `fleetkit.fsm4.shadow` happens only when the flag is on; an import error, an audit that
@@ -172,3 +172,20 @@ Because the mapping is partial, shadow comparison can only be honest for the ope
 * **Shadow failures.** An import, audit or comparison failure leaves one line on stderr and, when the audit function is
   known, an `fsm4_shadow_error` record; the legacy write is never affected.
 * **Skipped.** `review_decide` of the plan review (no certain derivation of `go` and `budget_left`), `answer` and `batch`.
+
+## 8. What S4b-1b wired (the authoritative flag, inert)
+
+* **Flag.** `FLEET_FSM4_AUTHORITATIVE=1` (only the exact string `1`), read on every call from the same environment as the
+  shadow flag; there is no latch and no cache keyed on it. `authoritative_enabled(environ)` never raises and a non-mapping is
+  off. A mapping whose `get` raises reads as off and leaves one `fsm4 shadow: flag failed` line on stderr, so an unreadable
+  flag is visible.
+* **What "authoritative" means in this slice: nothing is decided by the engine.** The daemon's governance is not the engine's
+  shape (section 2: only escalate, resolve and supersede map, the refusal kinds differ, `closed`, `go` and `budget_left` are
+  not stored), so letting the engine decide would change behaviour nobody has specified. With the flag on the legacy path
+  STILL decides every command: results, exit codes and files are byte-identical. The flag only turns the shadow comparison on
+  as well and adds one `fsm4.authoritative_ignored` record per observed decision command through the same injected audit and
+  guarded `observe` path: `{"decided_by": "legacy", "agreed": true | false | null}` (`null` when the case is unmapped). When the `fleetkit` import fails no record is written, only the stderr line.
+* **Fallback.** Unset the flag, or set it to anything but `1`, and the previous behaviour returns with nothing left behind.
+  With both flags unset nothing is imported and nothing is recorded.
+* **Making the engine decide is an owner decision**, to be taken after the shadow and `authoritative_ignored` records show how
+  the two diverge.

@@ -21,6 +21,7 @@ def _load_hook():
 COS = {"id": "api-1", "tier": "cos", "kind": "issue"}
 HUMAN = {"id": "api-2", "tier": "human", "kind": "issue"}
 ON = {"FLEET_FSM4_SHADOW": "1"}
+AUTH = {"FLEET_FSM4_AUTHORITATIVE": "1"}
 
 
 class TestFleetkitFsm4WiringOff(unittest.TestCase):
@@ -157,6 +158,7 @@ class TestFleetkitFsm4WiringCallSites(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         old = dict(os.environ)
         os.environ.pop("FLEET_FSM4_SHADOW", None)
+        os.environ.pop("FLEET_FSM4_AUTHORITATIVE", None)
         os.environ.update(env)
         try:
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -212,6 +214,143 @@ class TestFleetkitFsm4WiringCallSites(unittest.TestCase):
         self.assertEqual(results[1][:3], results[0][:3])
         self.assertEqual(results[2][:2], results[0][:2])
         self.assertIn("fsm4 shadow", results[2][2])
+
+    def run_write(self, env, action):
+        import contextlib
+        import io
+        import os
+        hook, audit = _load_hook(), _Audit()
+        engine = type("E", (), {"audit": audit, "actor": "me"})()
+        ns = {"EXIT_OK": 0, "EXIT_USAGE": 2, "EXIT_ERROR": 1, "PROG": "fleet-switchboard", "sys": sys, "DecisionError": ValueError,
+              "CallerError": KeyError, "DecisionReadError": OSError, "_one_line": lambda t, n: t,
+              "fresh_engine_decisions": lambda *a, **k: (engine, [], None), "decision_actor": lambda e, a: (None, None),
+              "decision_or_persisted": lambda *a: dict(COS), "refuse_human_tier": lambda *a: None,
+              "escalate_decision": lambda *a: "escalated", "resolve_decision": lambda *a: "resolved",
+              "finish_decision_write": lambda *a: None, "observe_decision": hook.observe_decision,
+              "decision_miss_hint": lambda *a: "", "cmd_decision_batch": None, "cmd_decision_supersede": None}
+        fn = _function("cmd_decision_write", ns)
+        args = type("A", (), {"id": "api-1", "reason": None, "note": None, "ids": ["api-1"]})()
+        out, err = io.StringIO(), io.StringIO()
+        old = dict(os.environ)
+        for n in ("FLEET_FSM4_SHADOW", "FLEET_FSM4_AUTHORITATIVE"):
+            os.environ.pop(n, None)
+        os.environ.update(env)
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = fn(args, action, None, None)
+        finally:
+            os.environ.clear()
+            os.environ.update(old)
+        return code, out.getvalue(), err.getvalue(), audit.records
+
+    def test_the_three_commands_are_identical_with_no_flag_shadow_and_authoritative(self):
+        runs = {"supersede": self.run_supersede,
+                "escalate": lambda env: self.run_write(env, "escalate"),
+                "resolve": lambda env: self.run_write(env, "resolve")}
+        for name, run in runs.items():
+            base = run({})
+            self.assertEqual(base[3], [], name)
+            for env in (ON, AUTH):
+                got = run(env)
+                self.assertEqual(got[:3], base[:3], name)
+            self.assertEqual([r[3]["kind"] for r in run(AUTH)[3]].count("fsm4.authoritative_ignored"), 1, name)
+
+
+class TestFleetkitFsm4Authoritative(unittest.TestCase):
+    """FLEET_FSM4_AUTHORITATIVE=1 is parsed and observable and never decides: the legacy path always does."""
+
+    def test_flag_truth_table(self):
+        mod = _load_hook()
+        for value, want in (("1", True), ("0", False), ("", False), ("true", False), ("yes", False), (" 1", False), ("11", False)):
+            self.assertIs(mod.authoritative_enabled({"FLEET_FSM4_AUTHORITATIVE": value}), want, value)
+        self.assertIs(mod.authoritative_enabled({}), False)
+        for junk in (None, 1, "FLEET_FSM4_AUTHORITATIVE=1", ["1"]):
+            self.assertIs(mod.authoritative_enabled(junk), False)
+        self.assertIs(mod.authoritative_enabled({"FLEET_FSM4_SHADOW": "1"}), False)
+
+    def test_a_certain_case_is_one_record_and_agreed(self):
+        mod, seen = _load_hook(), []
+        self.assertIsNone(mod.observe_decision("escalate", COS, "cos", True, seen.append, AUTH))
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0]["kind"], "fsm4.authoritative_ignored")
+        self.assertEqual(seen[0]["decided_by"], "legacy")
+        self.assertIs(seen[0]["agreed"], True)
+
+    def test_unmapped_is_agreed_null(self):
+        mod, seen = _load_hook(), []
+        mod.observe_decision("supersede", COS, None, True, seen.append, AUTH)
+        mine = [r for r in seen if r["kind"] == "fsm4.authoritative_ignored"]
+        self.assertEqual(len(mine), 1)
+        self.assertIsNone(mine[0]["agreed"])
+
+    def test_a_divergent_observation_is_agreed_false(self):
+        mod, seen = _load_hook(), []
+        # a person escalating: the legacy allows it, the engine calls it out of scope
+        self.assertIsNone(mod.observe_decision("escalate", COS, None, True, seen.append, AUTH))
+        mine = [r for r in seen if r["kind"] == "fsm4.authoritative_ignored"]
+        self.assertEqual(len(mine), 1)
+        self.assertIs(mine[0]["agreed"], False)
+        self.assertEqual(mine[0]["decided_by"], "legacy")
+
+    def test_toggling_on_then_off_leaves_no_state(self):
+        mod, never, toggled = _load_hook(), [], []
+        mod.observe_decision("escalate", COS, "cos", True, toggled.append, AUTH)
+        self.assertEqual(len(toggled), 1)
+        del toggled[:]
+        for env in ({}, {"FLEET_FSM4_AUTHORITATIVE": "0"}, {"FLEET_FSM4_AUTHORITATIVE": "true"}):
+            mod.observe_decision("escalate", COS, None, True, toggled.append, env)
+            self.assertEqual(toggled, [])
+        fresh = _load_hook()
+        fresh.observe_decision("escalate", COS, None, True, never.append, {})
+        self.assertEqual(never, toggled)
+
+    def test_both_unset_is_no_record_and_no_import(self):
+        mod, seen = _load_hook(), []
+        for name in [n for n in sys.modules if n.startswith("fleetkit.fsm4")]:
+            del sys.modules[name]
+        mod.observe_decision("escalate", COS, None, True, seen.append, {})
+        self.assertEqual(seen, [])
+        self.assertFalse([n for n in sys.modules if n.startswith("fleetkit.fsm4")])
+
+    def test_an_audit_that_raises_is_swallowed(self):
+        import contextlib
+        import io
+        mod, err = _load_hook(), io.StringIO()
+
+        def boom(record):
+            raise OSError("full")
+        with contextlib.redirect_stderr(err):
+            self.assertIsNone(mod.observe_decision("escalate", COS, "cos", True, boom, AUTH))
+        self.assertIn("fsm4 shadow", err.getvalue())
+
+    def test_a_mapping_whose_get_raises_is_off_with_one_stderr_line(self):
+        import contextlib
+        import io
+
+        class Broken(dict):
+            def get(self, *a):
+                raise RuntimeError("unreadable")
+        mod = _load_hook()
+        for reader in (mod.authoritative_enabled, mod.shadow_enabled):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertIs(reader(Broken()), False)
+            self.assertEqual(len(err.getvalue().splitlines()), 1)
+            self.assertIn("flag", err.getvalue())
+        seen, err = [], io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertIsNone(mod.observe_decision("escalate", COS, "cos", True, seen.append, Broken()))
+        self.assertEqual(seen, [])
+        self.assertEqual(len(err.getvalue().splitlines()), 1)
+
+    def test_healthy_mapping_with_flags_unset_writes_nothing(self):
+        import contextlib
+        import io
+        mod, err, out = _load_hook(), io.StringIO(), io.StringIO()
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(out):
+            mod.observe_decision("escalate", COS, "cos", True, lambda r: None, {})
+            mod.authoritative_enabled({}), mod.shadow_enabled({})
+        self.assertEqual((err.getvalue(), out.getvalue()), ("", ""))
 
 
 if __name__ == "__main__":
