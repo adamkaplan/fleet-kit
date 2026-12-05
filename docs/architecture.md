@@ -316,3 +316,5 @@ A site is listed by the function it sits in and its kind, with a count: `import(
 | `heavy_slots.py` | `_load_part:importlib` | 2 | uses the module object (a call, an attribute, an argument) |
 
 `herdr/layouts/fleet-hud` (JS and JSON, no Python) is a consumer of `tools/fleet_hud_view.py` output (data flow in `docs/fleet-hud.md`); it imports nothing and owns no state.
+
+The record of which copies and legacy files were checked for removal, and why each stays, is `docs/hygiene-audit.md`.
