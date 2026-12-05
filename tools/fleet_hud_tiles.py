@@ -89,7 +89,7 @@ def _epoch(value):
     return None
 
 
-def tile_status(row):
+def _legacy_tile_status(row):
     """One of queued, working, validating, revising, landed, stuck (mapping in the module docstring)."""
     if not isinstance(row, dict):
         return "working"
@@ -108,13 +108,13 @@ def tile_status(row):
     return "working"
 
 
-def accent_for(name):
+def _legacy_accent_for(name):
     """A stable colour of the 12-colour palette for a name (zlib.crc32, never Python's hash())."""
     text = name if isinstance(name, str) else ""
     return PALETTE[zlib.crc32(text.encode("utf-8", "replace")) % len(PALETTE)]
 
 
-def caretaker_key(name, statuses):
+def _legacy_caretaker_key(name, statuses):
     """The one definition of a Caretaker's key, no text: colour is always accent_for(name); `statuses` are the tile statuses of its sessions.
     Behaviour change on purpose: the key follows the Caretaker's work (its sessions' statuses), not how long ago it last updated, so a silent Caretaker with running work stays solid.
     stuck work -> ring (+ ring_colour crimson, border = accent); queued/working/validating/revising -> solid + pulse; else hollow (border = accent)."""
@@ -153,7 +153,7 @@ def _normalised(row):
     return name, retry
 
 
-def work_key(row):
+def _legacy_work_key(row):
     """The identity of a task across retries: `<repo>|<normalised name>` (name lowercased, `ses_` and trailing timestamp blocks removed, non-alphanumerics removed, trailing r<N>/v<N> retry suffixes stripped). "" for a row with no name."""
     if not isinstance(row, dict):
         return ""
@@ -210,3 +210,64 @@ def work_tiles(rows, caretakers):
             tile["prior_attempts"].append({"id": p["id"], "status": p["status"], "tooltip": p["tooltip"], "updated_at": r.get("updated_at")})
         out.append(tile)
     return sorted(out, key=lambda t: t["id"])
+
+
+_FLEETKIT_HUD_TILES = []   # S6f-2a: [module or None] once resolved (docs/fleetkit-cutover.md); tests reset it by slice assignment
+
+
+def _fleetkit_hud_tiles():
+    """fleetkit.hud.tiles, or None when it does not import. Resolved once, never raises (the fsm4 hook's idiom)."""
+    if _FLEETKIT_HUD_TILES:
+        return _FLEETKIT_HUD_TILES[0]
+    import sys as _s
+    found = None
+    try:
+        for attempt in (1, 2):
+            try:
+                found = __import__("fleetkit.hud.tiles", fromlist=["tile_status"])
+                break
+            except ImportError:
+                root = str(Path(__file__).resolve().parent.parent)
+                if attempt == 2 or root in _s.path:
+                    raise
+                _s.path.insert(0, root)
+    except Exception as err:   # an absent package is the documented legacy case; any other import failure is said once
+        found = None
+        if not (isinstance(err, ModuleNotFoundError) and str(getattr(err, "name", "")).startswith("fleetkit")):
+            _s.stderr.write("fleetkit.hud.tiles did not import (%s: %s); the legacy bodies answer\n" % (type(err).__name__, err))
+    _FLEETKIT_HUD_TILES.append(found)
+    return found
+
+
+def _via_fleetkit(name, legacy, *args):
+    """The fleetkit function when there is one, else the legacy body; every fleetkit failure is noted on stderr, then the legacy body answers."""
+    mod = _fleetkit_hud_tiles()
+    fn = getattr(mod, name, None) if mod is not None else None
+    if fn is None:
+        return legacy(*args)
+    try:
+        return fn(*args)
+    except Exception as err:
+        import sys as _s
+        _s.stderr.write("fleetkit %s failed (%s: %s); the legacy body answered\n" % (name, type(err).__name__, err))
+        return legacy(*args)
+
+
+def tile_status(row):
+    """One of queued, working, validating, revising, landed, stuck (delegates to fleetkit when it imports)."""
+    return _via_fleetkit("tile_status", _legacy_tile_status, row)
+
+
+def accent_for(name):
+    """A stable colour of the 12-colour palette for a name (delegates to fleetkit when it imports)."""
+    return _via_fleetkit("accent_for", _legacy_accent_for, name)
+
+
+def caretaker_key(name, statuses):
+    """The one definition of a Caretaker's key (delegates to fleetkit when it imports)."""
+    return _via_fleetkit("caretaker_key", _legacy_caretaker_key, name, statuses)
+
+
+def work_key(row):
+    """The identity of a task across retries (delegates to fleetkit when it imports)."""
+    return _via_fleetkit("work_key", _legacy_work_key, row)

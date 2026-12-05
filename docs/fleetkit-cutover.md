@@ -7,6 +7,7 @@ the parity-proven `fleetkit/` package. This file is the state of that move.
 
 - S6f-1a: `parse_ttl` and `ttl_text` in `bin/switchboard/reminders.py` (the other grammar functions follow later).
 - S6f-1b: `read_reminders` and `write_reminders` delegate to `fleetkit.switchboard.reminders_store` (resolved by `_fleetkit_reminders_store`, cached in `_FLEETKIT_REMINDERS_STORE`). The read passes the daemon's own `parse_bounded`, so the bound is identical. A failed write has not replaced the file (one `os.replace`, last), so the legacy retry is safe.
+- S6f-2a: `tile_status`, `accent_for`, `caretaker_key` and `work_key` in `tools/fleet_hud_tiles.py` delegate to `fleetkit.hud.tiles` (resolved by `_fleetkit_hud_tiles`, cached in `_FLEETKIT_HUD_TILES`; every fleetkit failure writes one stderr line before the legacy body answers). The other functions of the file (`_tile`, `work_tiles`, `group_attempts`) are untouched and call the public names, which return the same values.
 
 ## The fallback design
 
@@ -36,3 +37,5 @@ Every fleetkit failure (not only the first) of `read_reminders`, `write_reminder
 The record-json reader table in `TestRecordJsonReaders` (a security guard) now names `_legacy_read_reminders`: that body is the function that reads and calls `parse_bounded`; the public `read_reminders` only passes it on.
 
 The store module `fleetkit/switchboard/reminders_store.py` still carries its own `parse_bounded` and store copies (S6b); the daemon passes its own parser, and the parity test `test_fleetkit_reminders_store.py` is the only thing holding the copies in step. No third copy is added; the copies go with the `_legacy_` bodies.
+
+`tools/` ships with the repository checkout, next to `fleetkit/`, so the root lookup (the parent of `tools/`) finds the package. The HUD is a consumer of `tools/fleet_hud_view.py` output: `herdr/layouts/fleet-hud` is JS and JSON and names no Python file (`grep -rn fleet_hud herdr/layouts` finds only the README's own prose), so the layout does not launch `fleet_hud_tiles.py` itself; the tool runs from the checkout wherever the view is run.
