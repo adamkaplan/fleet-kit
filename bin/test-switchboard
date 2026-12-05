@@ -80322,7 +80322,7 @@ TestBriefPiecesPure, TestBriefPiecesFloor, TestBriefPiecesRecord = _ibp.TestBrie
 # A class in the first group that builds a World or a rig fails the test below: it must derive from Base.
 NOT_ISOLATED_BY_BASE = {
     "builds no World, rig or state path: it reads source text, parses strings or runs pure functions": (
-    "TestCaretaker2573", "TestForeignPrefixParkedLabel", "TestOwnerlessOtherOwner", "TestIntentToastOnce", "TestPublicNamesGuard", "AnswerBase", "BotDocumentation", "BotLines", "BotMutants", "BotSize", "BotVerdict", "BotWake", "Cases", "ClaimsNoteBase", "ExternalAdapterCase",
+    "TestCaretaker2573", "TestFleetkitFsm4Data", "TestForeignPrefixParkedLabel", "TestOwnerlessOtherOwner", "TestIntentToastOnce", "TestPublicNamesGuard", "AnswerBase", "BotDocumentation", "BotLines", "BotMutants", "BotSize", "BotVerdict", "BotWake", "Cases", "ClaimsNoteBase", "ExternalAdapterCase",
     "Fixture", "HubFilesUnchanged", "JanitorIdentity", "Launcher", "OneWorkerAndCancel", "PendingJobs", "RelayLoopCadence", "RelayObeysTheTreeGuard",
     "ReviewCommentIsolationTests", "Rig", "TestReminderGridAndRecurring", "TestAgentCredentialsDoc", "TestAgentDefinitions", "TestAgentRegistry", "TestAgentRegistryInventory",
     "TestAgentsVerify", "TestAges", "TestAlertConfig", "TestApprovalExemptionGuard", "TestApprovalReadsFresh", "TestArchTools",
@@ -80395,7 +80395,7 @@ NOT_ISOLATED_BY_BASE = {
     "TestReviewerBlockLines", "TestReviewerBlockLinesControl",   # (#2512) read text files of the repository and strings in memory: no World, rig or state path
     ),
     "makes its own temporary directory or state (a tempfile.mkdtemp, a patched environment or its own isolating setUp) and never reads the real one": (
-    "TestApplyEvent", "TestWaitingOnRoute", "TestFleetkitCore", "TestFleetkitLayers", "TestFleetkitFsm4Data", "TestFleetkitSwarmContract", "TestFleetkitSwarmClient", "TestEveryTestClassIsolates", "TestClassLabels", "TestGatedDaemonSends", "TestJobsActiveFor", "BodyRig", "TestDirectReads", "TestGateProbeReads", "TestGhBodyGuard", "TestGhBodyMutants", "TestGhBodyRefusalIsPure",
+    "TestApplyEvent", "TestWaitingOnRoute", "TestFleetkitCore", "TestFleetkitLayers", "TestFleetkitSwarmContract", "TestFleetkitSwarmClient", "TestEveryTestClassIsolates", "TestClassLabels", "TestGatedDaemonSends", "TestJobsActiveFor", "BodyRig", "TestDirectReads", "TestGateProbeReads", "TestGhBodyGuard", "TestGhBodyMutants", "TestGhBodyRefusalIsPure",
     "TestImpactEntriesLoader", "TestImpactEntriesMerge", "TestImpactEntriesMissing",   # (#2247) each makes its own private directory (a mkdtemp or a TemporaryDirectory); the files came with #2215, #2219, #2220
     "Case", "HeaderCacheBase", "TestCloudWatchBounds", "TestCloudWatchTick", "TestGatePass", "TestHostDisk", "TestIsolation", "TestSafety",
     "TestBatchCarry", "TestGhBodyReadHasItsOwnClock", "TestEndNoticeLastHead", "TestReadOfAnEndedWorker", "TestRunRecordKeepsTheResultsFile", "TestTheProductionWiring",   # (#2247, #2392) each makes its own TemporaryDirectory or mkdtemp (removed by addCleanup; TestReadOfAnEndedWorker also patches CW_RUN_RECORD_DIR to it) and reads no real state; TestBatchCarry and TestGhBodyReadHasItsOwnClock came with #1028 and #2257, the last three with #2392
