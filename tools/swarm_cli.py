@@ -7,12 +7,21 @@ import argparse
 import importlib.util
 import json
 import os
+import re
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
 TIMEOUT_S, CAP_BYTES, STATE_FILE, STATE_BOARD = 10, 256 * 1024, "swarm.json", 20
+# Every floor-acp path, in one place: a correction is a one-line change here. board_read and btw are confirmed by a
+# live cluster proof; their HTTP method and parameters are UNVERIFIED. launch is UNVERIFIED against the live service.
+ROUTES = {
+    "board_read": "/v1/board/{project}/read",
+    "btw": "/v1/btw",
+    "launch": "/swarm",   # UNVERIFIED: the real launch route is not known yet
+}
+PROJECT_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 NOT_SET = "swarm: FLOOR_ACP_URL is not set (see docs/swarm.md, open questions)"
 
 
@@ -30,6 +39,17 @@ class Fail(Exception):
     """A one-line failure; the message is the whole line."""
 
 
+def _route(name, project=None):
+    """The path of a route, with the project URL-quoted."""
+    return ROUTES[name].format(project=urllib.parse.quote(project or "", safe=""))
+
+
+def _project(text):
+    if not PROJECT_RE.fullmatch(text) or text in (".", ".."):
+        raise argparse.ArgumentTypeError("must be 1-64 characters of letters, digits, '_', '.' or '-'")
+    return text
+
+
 def _positive(text):
     if not text.isdigit() or int(text) < 1:
         raise argparse.ArgumentTypeError("must be a whole number of at least 1")
@@ -40,15 +60,15 @@ def _parser():
     top = argparse.ArgumentParser(prog="fleet-switchboard swarm", allow_abbrev=False)
     sub = top.add_subparsers(dest="cmd", required=True)
     board = sub.add_parser("board", allow_abbrev=False, help="Print the board of a project, newest first")
-    board.add_argument("project")
+    board.add_argument("project", type=_project)
     board.add_argument("--limit", type=_positive, help="At most N entries")
     board.add_argument("--kind", help="Only entries of this kind")
     btw = sub.add_parser("btw", allow_abbrev=False, help="Ask the swarm a question")
-    btw.add_argument("project")
+    btw.add_argument("project", type=_project)
     btw.add_argument("question")
     launch = sub.add_parser("launch", allow_abbrev=False, help="Launch a swarm of N seats")
     launch.add_argument("--seats", type=int, required=True)
-    launch.add_argument("--project", default="default")
+    launch.add_argument("--project", type=_project, default="default")
     launch.add_argument("--role", action="append", default=[], help="Role of the next seat (repeatable)")
     return top
 
@@ -82,7 +102,7 @@ def _fetch(req, opener):
             raw = resp.read(CAP_BYTES + 1)
     except urllib.error.HTTPError as err:
         if err.code == 404:
-            raise Fail("swarm: not available on this floor-acp")
+            raise Fail("swarm: not available on this floor-acp (%s %s)" % (req.get_method(), urllib.parse.urlsplit(req.full_url).path))
         raise Fail("swarm: floor-acp answered with an error (HTTP %d)" % err.code)
     except urllib.error.URLError as err:
         raise Fail("swarm: cannot reach floor-acp (%s)" % type(err.reason).__name__)
@@ -137,7 +157,7 @@ def _write_state(state_dir, project, now, parts, out):
 
 def _board(args, call, ctx):
     query = {k: v for k, v in (("limit", args.limit), ("kind", args.kind)) if v is not None}
-    path = "/board/" + urllib.parse.quote(args.project, safe="") + ("?" + urllib.parse.urlencode(query) if query else "")
+    path = _route("board_read", args.project) + ("?" + urllib.parse.urlencode(query) if query else "")
     entries = _parse(_contract.parse_board, call(path))
     for line in _contract.format_board(entries, args.limit or 20):
         ctx["out"](line)
@@ -147,7 +167,7 @@ def _board(args, call, ctx):
 
 
 def _btw(args, call, ctx):
-    answer = _parse(_contract.parse_btw, call("/btw", {"project": args.project, "question": args.question}))
+    answer = _parse(_contract.parse_btw, call(_route("btw"), {"project": args.project, "question": args.question}))
     for line in _contract.format_btw(answer):
         ctx["out"](line)
 
@@ -157,7 +177,7 @@ def _launch(args, call, ctx):
         spec = _contract.build_launch_spec(args.project, args.seats, args.role)
     except ValueError as err:
         raise Fail("swarm: invalid launch arguments (%s)" % err)
-    body = call("/swarm", spec)
+    body = call(_route("launch"), spec)
     seats = body.get("seats") if isinstance(body, dict) else None
     if not isinstance(body, dict) or not isinstance(seats, list) or not all(isinstance(s, dict) for s in seats):
         raise Fail("swarm: unexpected response shape (ValueError)")

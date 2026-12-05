@@ -86,18 +86,18 @@ class TestSwarmContract(unittest.TestCase):
         board = {"widget-api": [entry("obs", "a"), entry("claim", "b"), entry("done", "c")]}
         btw = {"known": True, "domain_confidence": 0.5, "answer": "yes", "citations": [{"source": "docs"}]}
         with mock_floor_acp(board, btw) as mock:
-            got = swarm_contract.parse_board(http_json(mock.url + "/board/widget-api?limit=2&kind=claim"))
+            got = swarm_contract.parse_board(http_json(mock.url + "/v1/board/widget-api/read?limit=2&kind=claim"))
             self.assertEqual([e["text"] for e in got], ["b"])
-            self.assertEqual(len(swarm_contract.parse_board(http_json(mock.url + "/board/widget-api"))), 3)
-            asked = http_json(mock.url + "/btw", {"project": "widget-api", "question": "why?"})
+            self.assertEqual(len(swarm_contract.parse_board(http_json(mock.url + "/v1/board/widget-api/read"))), 3)
+            asked = http_json(mock.url + "/v1/btw", {"project": "widget-api", "question": "why?"})
             self.assertEqual(swarm_contract.parse_btw(asked)["answer"], "yes")
             spec = swarm_contract.build_launch_spec("widget-api", 2)
             launched = http_json(mock.url + "/swarm", spec)
             self.assertEqual([s["id"] for s in launched["seats"]], ["seat-1", "seat-2"])
             self.assertIn("swarm_id", launched)
             seen = mock.requests
-        self.assertEqual(seen[0][:2], ("GET", "/board/widget-api?limit=2&kind=claim"))
-        self.assertEqual(seen[2], ("POST", "/btw", {"project": "widget-api", "question": "why?"}))
+        self.assertEqual(seen[0][:2], ("GET", "/v1/board/widget-api/read?limit=2&kind=claim"))
+        self.assertEqual(seen[2], ("POST", "/v1/btw", {"project": "widget-api", "question": "why?"}))
         self.assertEqual(seen[3], ("POST", "/swarm", spec))
 
 

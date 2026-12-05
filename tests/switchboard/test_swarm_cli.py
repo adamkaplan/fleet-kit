@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -82,7 +83,7 @@ class TestSwarmCliClient(unittest.TestCase):
     def test_board_default_writes_state(self):
         with mock_floor_acp(board=BOARD) as mock:
             self.assertEqual(self.run_cli(["board", "widget-api"], mock.url), 0)
-            self.assertEqual(mock.requests[0][:2], ("GET", "/board/widget-api"))
+            self.assertEqual(mock.requests[0][:2], ("GET", "/v1/board/widget-api/read"))
         self.assertEqual(self.lines[0], "obs=1 ruled_out=0 claim=1 done=1")
         self.assertIn("cache warmed", self.lines[1])
         doc = self.saved()
@@ -99,10 +100,24 @@ class TestSwarmCliClient(unittest.TestCase):
         self.assertEqual(len(self.lines), 2)
         self.assertEqual([e["id"] for e in self.saved()["board"]], ["3"])
 
+    def test_exact_paths_and_old_route_is_404(self):
+        with mock_floor_acp(board=BOARD, btw=BTW) as mock:
+            self.assertEqual(self.run_cli(["board", "widget-api", "--limit", "5", "--kind", "claim"], mock.url), 0)
+            self.assertEqual(mock.requests[0][:2], ("GET", "/v1/board/widget-api/read?limit=5&kind=claim"))
+            with self.assertRaises(urllib.error.HTTPError):
+                urllib.request.urlopen(mock.url + "/board/widget-api")
+
+    def test_bad_project_is_refused_before_any_request(self):
+        for project in ("a/b", "a b", "..", "x" * 65):
+            for cmd in (["board", project], ["btw", project, "q"], ["launch", "--seats", "1", "--project", project]):
+                with mock_floor_acp() as mock:
+                    self.assertEqual(self.run_cli(cmd, mock.url, opener=self.fail), 2, project)
+                    self.assertEqual(mock.requests, [])
+
     def test_btw_prints_answer_and_sends_exact_body(self):
         with mock_floor_acp(btw=BTW) as mock:
             self.assertEqual(self.run_cli(["btw", "widget-api", "is it cached?"], mock.url), 0)
-            self.assertEqual(mock.requests[0], ("POST", "/btw", {"project": "widget-api", "question": "is it cached?"}))
+            self.assertEqual(mock.requests[0], ("POST", "/v1/btw", {"project": "widget-api", "question": "is it cached?"}))
         text = "\n".join(self.lines)
         self.assertIn("known: yes", text)
         self.assertIn("confidence: 80%", text)
@@ -155,7 +170,7 @@ class TestSwarmCliClient(unittest.TestCase):
     def test_trailing_slash_is_stripped(self):
         with mock_floor_acp(board=BOARD) as mock:
             self.assertEqual(self.run_cli(["board", "widget-api"], mock.url + "/"), 0)
-            self.assertEqual(mock.requests[0][1], "/board/widget-api")
+            self.assertEqual(mock.requests[0][1], "/v1/board/widget-api/read")
 
     def test_token_is_sent_as_bearer_and_never_printed(self):
         with raw_server(reply(200, b'{"entries": []}')) as (url, seen):
@@ -174,7 +189,7 @@ class TestSwarmCliClient(unittest.TestCase):
             self.assertNotIn("Authorization", seen[0][1])
 
     def test_http_errors_are_one_line_exit_1(self):
-        for code, body, text in ((404, b"{}", "swarm: not available on this floor-acp"), (500, b"{}", "(HTTP 500)")):
+        for code, body, text in ((404, b"{}", "swarm: not available on this floor-acp (GET /v1/board/widget-api/read)"), (500, b"{}", "(HTTP 500)")):
             self.lines.clear()
             with raw_server(reply(code, body)) as (url, _):
                 self.assertEqual(self.run_cli(["board", "widget-api"], url), 1)

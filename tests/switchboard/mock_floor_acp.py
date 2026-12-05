@@ -1,6 +1,6 @@
 """A test double for floor-acp. It implements the ASSUMED contract of docs/swarm.md and nothing more.
 
-Serves GET /board/<project>[?limit=N&kind=K], POST /btw and POST /swarm on 127.0.0.1 from in-memory fixtures and
+Serves GET /v1/board/<project>/read[?limit=N&kind=K], POST /v1/btw and POST /swarm (launch: UNVERIFIED) on 127.0.0.1 from in-memory fixtures and
 records each request it received as (method, path, body).
 """
 import contextlib
@@ -27,10 +27,10 @@ def _handler(state):
             state["requests"].append(("GET", self.path, None))
             url = urllib.parse.urlparse(self.path)
             parts = url.path.strip("/").split("/")
-            if len(parts) != 2 or parts[0] != "board":
+            if len(parts) != 4 or parts[:2] != ["v1", "board"] or parts[3] != "read":
                 return self._send(404, {})
             query = urllib.parse.parse_qs(url.query)
-            entries = state["board"].get(parts[1], [])
+            entries = state["board"].get(parts[2], [])
             if "kind" in query:
                 entries = [e for e in entries if e.get("kind") == query["kind"][0]]
             if "limit" in query:
@@ -40,7 +40,7 @@ def _handler(state):
         def do_POST(self):
             body = self._body()
             state["requests"].append(("POST", self.path, body))
-            if self.path == "/btw":
+            if self.path == "/v1/btw":
                 self._send(200, state["btw"])
             elif self.path == "/swarm":
                 seats = [dict(s, state="starting") for s in body.get("seats", [])]
