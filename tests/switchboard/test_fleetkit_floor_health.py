@@ -33,7 +33,9 @@ def load_real(patch=None):
         src = src.replace(*patch)
     keep = []
     for node in ast.parse(src).body:
-        if isinstance(node, ast.FunctionDef) and node.name in FUNCS:
+        if isinstance(node, ast.FunctionDef) and node.name.replace("_legacy_", "", 1) in FUNCS \
+                and node.name.startswith("_legacy_"):
+            node.name = node.name[len("_legacy_"):]   # S6f-3a: the legacy bodies are the parity reference
             keep.append(node)
         elif isinstance(node, ast.Assign) and len(node.targets) == 1 \
                 and isinstance(node.targets[0], ast.Name) and node.targets[0].id in CONSTS:

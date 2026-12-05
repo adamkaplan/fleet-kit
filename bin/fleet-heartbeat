@@ -385,7 +385,49 @@ def ack_command():
     return str(ACK_PATH)
 
 
-def format_ago(seconds):
+_FLEETKIT_HEALTH = []   # S6f-3a: [module or None] once resolved (docs/fleetkit-cutover.md); tests reset it by slice assignment
+
+
+def _fleetkit_health():
+    """fleetkit.floor.health, or None when it does not import. Resolved once, never raises (the fsm4 hook's idiom)."""
+    if _FLEETKIT_HEALTH:
+        return _FLEETKIT_HEALTH[0]
+    found = None
+    try:
+        for attempt in (1, 2):
+            try:
+                found = __import__("fleetkit.floor.health", fromlist=["format_ago"])
+                break
+            except ImportError:
+                root = str(Path(__file__).resolve().parent.parent)
+                if attempt == 2 or root in sys.path:
+                    raise
+                sys.path.insert(0, root)
+    except Exception as err:   # an absent package is the documented legacy case; any other import failure is said once
+        found = None
+        if not (isinstance(err, ModuleNotFoundError) and str(getattr(err, "name", "")).startswith("fleetkit")):
+            sys.stderr.write("fleetkit.floor.health did not import (%s: %s); the legacy bodies answer\n" % (type(err).__name__, err))
+    _FLEETKIT_HEALTH.append(found)
+    return found
+
+
+def _health_via_fleetkit(name, legacy, *args):
+    """The fleetkit function when there is one, else the legacy body; every fleetkit failure is noted on stderr, then the legacy body answers."""
+    mod = _FLEETKIT_HEALTH[0] if _FLEETKIT_HEALTH else _fleetkit_health()
+    fn = getattr(mod, name, None) if mod is not None else None
+    if fn is None:
+        return legacy(*args)
+    try:
+        return fn(*args)
+    except Exception as err:
+        try:
+            sys.stderr.write("fleetkit %s failed (%s: %s); the legacy body answered\n" % (name, type(err).__name__, err))
+        except Exception:
+            pass
+        return legacy(*args)
+
+
+def _legacy_format_ago(seconds):
     seconds = int(seconds)
     if seconds < 0:
         return "just now"
@@ -396,7 +438,12 @@ def format_ago(seconds):
     return "%dh ago" % (seconds // 3600)
 
 
-def last_accepted_ts(pane_state):
+def format_ago(seconds):
+    """Seconds as a short age (delegates to fleetkit when it imports)."""
+    return _health_via_fleetkit("format_ago", _legacy_format_ago, seconds)
+
+
+def _legacy_last_accepted_ts(pane_state):
     stamp = pane_state.get("last_accepted")
     if not stamp:
         return None
@@ -404,6 +451,11 @@ def last_accepted_ts(pane_state):
         return datetime.fromisoformat(stamp).timestamp()
     except ValueError:
         return None
+
+
+def last_accepted_ts(pane_state):
+    """The last accepted wake as a timestamp, or None (delegates to fleetkit when it imports)."""
+    return _health_via_fleetkit("last_accepted_ts", _legacy_last_accepted_ts, pane_state)
 
 
 def build_wake_message(pane_id, now, pane_state, interval_m, command=None):
@@ -618,7 +670,7 @@ class Herdr:
 
 # --------------------------------------------------------------------- health
 
-def compute_pane_health(pane_state, interval_m, now_ts):
+def _legacy_compute_pane_health(pane_state, interval_m, now_ts):
     """Delivery statistics and chronic-failure judgement for one pane.
 
     Chronic failure used to flip the tab title to a warning glyph. It no longer
@@ -675,10 +727,20 @@ def compute_pane_health(pane_state, interval_m, now_ts):
     }
 
 
-def backoff_delay(consecutive_defers, interval_minutes):
+def compute_pane_health(pane_state, interval_m, now_ts):
+    """Delivery statistics and chronic-failure judgement for one pane (delegates to fleetkit when it imports)."""
+    return _health_via_fleetkit("compute_pane_health", _legacy_compute_pane_health, pane_state, interval_m, now_ts)
+
+
+def _legacy_backoff_delay(consecutive_defers, interval_minutes):
     """30s, 60s, then 120s, never longer than the pane's own interval."""
     step = max(0, min(consecutive_defers - 1, len(BACKOFF_STEPS) - 1))
     return min(BACKOFF_STEPS[step], interval_minutes * 60.0)
+
+
+def backoff_delay(consecutive_defers, interval_minutes):
+    """30s, 60s, then 120s, never longer than the pane's own interval (delegates to fleetkit when it imports)."""
+    return _health_via_fleetkit("backoff_delay", _legacy_backoff_delay, consecutive_defers, interval_minutes)
 
 
 # ----------------------------------------------------------------- the tick
