@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 CUT_ROOT = Path(__file__).resolve().parents[2]
 CUT_NAMES = ("_FLEETKIT_REMINDERS", "_fleetkit_reminders", "_via_fleetkit", "parse_ttl", "ttl_text", "_legacy_parse_ttl",
-             "_legacy_ttl_text", "REMINDER_TTL_MAX", "ReminderError")
+             "_legacy_ttl_text", "_fleetkit_import", "_fleetkit_note", "REMINDER_TTL_MAX", "ReminderError")
 CUT_TTLS = ("0s", "1s", "24h", "25h", "999999999d", 30, None, "30m", " 2h ", "1440m", "1441m", "x" * 60)
 CUT_SECONDS = (1, 59, 60, 1800, 3600, 5400, 7200, 86400, 0)
 
@@ -150,7 +150,24 @@ class CutoverFallsBack(unittest.TestCase):
         with contextlib.redirect_stderr(err):
             self.both()
         self.assertIn("fleetkit parse_ttl failed", err.getvalue())
-        self.assertEqual(err.getvalue().count("fleetkit parse_ttl failed"), 1)
+        self.assertEqual(err.getvalue().count("fleetkit parse_ttl failed"), len(CUT_TTLS))
+        self.assertEqual(err.getvalue().count("fleetkit ttl_text failed"), len(CUT_SECONDS))
+
+    def test_a_raising_function_twice_writes_two_lines_and_returns_legacy_twice(self):
+        class CutBroken:
+            ReminderError = ValueError
+
+            @staticmethod
+            def parse_ttl(text):
+                raise RuntimeError("boom")
+        self.ns["_FLEETKIT_REMINDERS"][:] = [CutBroken]
+        import contextlib
+        import io
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(self.ns["parse_ttl"]("30m"), 1800)
+            self.assertEqual(self.ns["parse_ttl"]("30m"), 1800)
+        self.assertEqual(err.getvalue().count("fleetkit parse_ttl failed (RuntimeError: boom)"), 2)
 
 
 if __name__ == "__main__":

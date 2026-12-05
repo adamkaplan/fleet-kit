@@ -28,8 +28,10 @@ def _pick(path, names):
     for node in ast.parse(text).body:
         name = node.name if isinstance(node, (ast.FunctionDef, ast.ClassDef)) else (
             node.targets[0].id if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name) else None)
-        if name in names:
+        if name in names and name not in found:
             found[name] = ast.get_source_segment(text, node)
+        if name and name.startswith("_legacy_") and name[len("_legacy_"):] in names:   # S6f-1a/b: the daemon's public name is a wrapper; the parity is against the legacy body
+            found[name[len("_legacy_"):]] = ast.get_source_segment(text, node).replace("def " + name + "(", "def " + name[len("_legacy_"):] + "(", 1)
     return found
 
 

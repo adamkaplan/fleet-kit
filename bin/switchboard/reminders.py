@@ -30,7 +30,7 @@ def reminders_lock(state_dir):
         os.close(fd)
 
 
-def read_reminders(state_dir):
+def _legacy_read_reminders(state_dir):
     path = Path(state_dir) / REMINDERS
     try:
         raw = load_module("record_json").parse_bounded(path.read_text())
@@ -50,7 +50,7 @@ def read_reminders(state_dir):
     return items
 
 
-def write_reminders(state_dir, items):
+def _legacy_write_reminders(state_dir, items):
     """Replace reminders.json atomically, mode 0600: a crash leaves the old file or the new one."""
     path = Path(state_dir) / REMINDERS
     temp = path.with_name("%s.%d.tmp" % (REMINDERS, os.getpid()))
@@ -99,17 +99,17 @@ def _legacy_ttl_text(seconds):
 _FLEETKIT_REMINDERS = []   # S6f-1a: [module or None, then names already noted] once resolved (see docs/fleetkit-cutover.md); tests reset it with clear()
 
 
-def _fleetkit_reminders():
-    """fleetkit.switchboard.reminders, or None when it does not import. Resolved once, never raises (the fsm4 hook's idiom)."""
-    if _FLEETKIT_REMINDERS:
-        return _FLEETKIT_REMINDERS[0]
+def _fleetkit_import(cache, modname, probe):
+    """The fleetkit module `modname`, or None when it does not import. Resolved once into `cache`, never raises (the fsm4 hook's idiom)."""
+    if cache:
+        return cache[0]
     found = None
     import sys as _s
     try:
         import os.path as _p
         for attempt in (1, 2):
             try:
-                found = __import__("fleetkit.switchboard.reminders", fromlist=["parse_ttl"])
+                found = __import__(modname, fromlist=[probe])
                 break
             except ImportError:
                 root = _p.dirname(_p.dirname(_p.abspath(__file__)))
@@ -119,14 +119,25 @@ def _fleetkit_reminders():
     except Exception as err:   # absent fleetkit is the documented legacy case; any other import failure is said once
         found = None
         if not (isinstance(err, ModuleNotFoundError) and str(getattr(err, "name", "")).startswith("fleetkit")):
-            _s.stderr.write("fleetkit.switchboard.reminders did not import (%s: %s); the legacy bodies answer\n" % (type(err).__name__, err))
-    _FLEETKIT_REMINDERS.append(found)
+            _s.stderr.write("%s did not import (%s: %s); the legacy bodies answer\n" % (modname, type(err).__name__, err))
+    cache.append(found)
     return found
+
+
+def _fleetkit_reminders():
+    """fleetkit.switchboard.reminders, or None when it does not import."""
+    return _fleetkit_import(_FLEETKIT_REMINDERS, "fleetkit.switchboard.reminders", "parse_ttl")
+
+
+def _fleetkit_note(name, err):
+    """One standard-error line per fleetkit failure (S6f-1b): a persistent fault is never masked by the fallback."""
+    import sys as _s
+    _s.stderr.write("fleetkit %s failed (%s: %s); the legacy body answered\n" % (name, type(err).__name__, err))
 
 
 def _via_fleetkit(name, legacy, arg):
     """The fleetkit function when there is one, else the legacy body. A fleetkit refusal becomes the daemon's ReminderError (same
-    message); any other fleetkit failure is noted once on standard error, then the legacy body answers."""
+    message); any other fleetkit failure is written to standard error (every time), then the legacy body answers."""
     mod = _fleetkit_reminders()
     fn = getattr(mod, name, None) if mod is not None else None
     if fn is None:
@@ -136,11 +147,42 @@ def _via_fleetkit(name, legacy, arg):
     except getattr(mod, "ReminderError", ()) as err:
         raise ReminderError(str(err)) from None
     except Exception as err:
-        if name not in _FLEETKIT_REMINDERS[1:]:
-            _FLEETKIT_REMINDERS.append(name)
-            import sys as _s
-            _s.stderr.write("fleetkit %s failed (%s: %s); the legacy body answered\n" % (name, type(err).__name__, err))
+        _fleetkit_note(name, err)
         return legacy(arg)
+
+
+_FLEETKIT_REMINDERS_STORE = []   # S6f-1b: [module or None] once resolved; tests reset it with clear()
+
+
+def _fleetkit_reminders_store():
+    """fleetkit.switchboard.reminders_store, or None when it does not import."""
+    return _fleetkit_import(_FLEETKIT_REMINDERS_STORE, "fleetkit.switchboard.reminders_store", "read_reminders")
+
+
+def _via_fleetkit_store(name, legacy, *args):
+    """As _via_fleetkit for the store. A write that failed inside fleetkit has not replaced reminders.json (the write is one
+    os.replace, last), so the legacy retry cannot leave two different contents; every failure is written to standard error."""
+    mod = _fleetkit_reminders_store()
+    fn = getattr(mod, name, None) if mod is not None else None
+    if fn is None:
+        return legacy(*args)
+    try:
+        return fn(*args, parse=load_module("record_json").parse_bounded) if name == "read_reminders" else fn(*args)
+    except getattr(mod, "ReminderError", ()) as err:
+        raise ReminderError(str(err)) from None
+    except Exception as err:
+        _fleetkit_note(name, err)
+        return legacy(*args)
+
+
+def read_reminders(state_dir):
+    """reminders.json as a list (delegates to fleetkit with the daemon's own bounded parse; the legacy body is the fallback)."""
+    return _via_fleetkit_store("read_reminders", _legacy_read_reminders, state_dir)
+
+
+def write_reminders(state_dir, items):
+    """Replace reminders.json atomically, mode 0600 (delegates to fleetkit; the legacy body is the fallback)."""
+    return _via_fleetkit_store("write_reminders", _legacy_write_reminders, state_dir, items)
 
 
 def parse_ttl(text):

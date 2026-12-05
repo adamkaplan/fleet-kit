@@ -438,7 +438,7 @@ class TestRecordJsonReaders(unittest.TestCase):
     """#1314: every reader of untrusted record JSON uses the shared bounded-depth parse (bin/record_json.py); the readers are DERIVED from the source."""
     BIN = REPO / "bin"
     # readers of record text and the shared helpers: each must call parse_bounded (the helpers ARE the parse)
-    READERS = {"agent_presence.py:read_record": "agent_presence", "switchboard/reminders.py:read_reminders": "reminders",
+    READERS = {"agent_presence.py:read_record": "agent_presence", "switchboard/reminders.py:_legacy_read_reminders": "reminders",
                "switchboard/reminders.py:read_record_file": "reminders", "registry.py:_parse": "registry", "registry.py:_old_retired": "registry",
                "switchboard/decisions_a.py:read_escalated_checked": "decisions_a"}
     HELPERS = {"record_json.py:parse_bounded", "cloud_worker.py:parse_bounded"}

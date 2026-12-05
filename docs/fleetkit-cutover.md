@@ -5,7 +5,8 @@ the parity-proven `fleetkit/` package. This file is the state of that move.
 
 ## Cut over so far
 
-- S6f-1a: `parse_ttl` and `ttl_text` in `bin/switchboard/reminders.py` (the other grammar functions follow in S6f-1b).
+- S6f-1a: `parse_ttl` and `ttl_text` in `bin/switchboard/reminders.py` (the other grammar functions follow later).
+- S6f-1b: `read_reminders` and `write_reminders` delegate to `fleetkit.switchboard.reminders_store` (resolved by `_fleetkit_reminders_store`, cached in `_FLEETKIT_REMINDERS_STORE`). The read passes the daemon's own `parse_bounded`, so the bound is identical. A failed write has not replaced the file (one `os.replace`, last), so the legacy retry is safe.
 
 ## The fallback design
 
@@ -28,5 +29,10 @@ This does not shrink the file yet. Follow-up: delete the `_legacy_` bodies once 
 
 Removal condition: the `_legacy_` bodies and the size row of `switchboard/reminders.py` in docs/architecture.md go in the first
 slice after the worker image and the installer ship `fleetkit/`; until then the parity tests (`test_fleetkit_reminders.py`) keep
-the two copies from drifting. An unexpected fleetkit failure is written once per function to standard error before the fallback.
+the two copies from drifting. An unexpected fleetkit failure is written to standard error every time before the fallback.
 An import of fleetkit that fails for any reason other than the package being absent is written once to standard error before the legacy bodies answer.
+
+Every fleetkit failure (not only the first) of `read_reminders`, `write_reminders`, `parse_ttl` and `ttl_text` writes one line to standard error before the legacy fallback; only the import failure is noted once.
+The record-json reader table in `TestRecordJsonReaders` (a security guard) now names `_legacy_read_reminders`: that body is the function that reads and calls `parse_bounded`; the public `read_reminders` only passes it on.
+
+The store module `fleetkit/switchboard/reminders_store.py` still carries its own `parse_bounded` and store copies (S6b); the daemon passes its own parser, and the parity test `test_fleetkit_reminders_store.py` is the only thing holding the copies in step. No third copy is added; the copies go with the `_legacy_` bodies.
