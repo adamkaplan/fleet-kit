@@ -1346,7 +1346,7 @@ def queue_append(path, record):
         os.close(fd)
 
 
-def queue_lines(path, keys, tail=None):
+def _legacy_queue_lines(path, keys, tail=None):
     """([(line number, record)], [bad line numbers]): a missing file is empty; a bad line is counted, never raised."""
     try:
         with open(str(path), "rb") as handle:
@@ -1376,17 +1376,17 @@ def queue_lines(path, keys, tail=None):
     return good, bad
 
 
-def queue_epoch(text):
+def _legacy_queue_epoch(text):
     try:
         return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
     except (ValueError, AttributeError):
         return None
 
 
-def queue_fold(state_dir):
+def _legacy_queue_fold(state_dir):
     """(entries by id in file order, last status by id, bad entry lines, bad status lines): the last line of an id decides."""
     entries, status = {}, {}
-    lines, bad = queue_lines(Path(state_dir) / QUEUE_FILE, ("id",))
+    lines, bad = _legacy_queue_lines(Path(state_dir) / QUEUE_FILE, ("id",))
     for number, rec in lines:
         key = rec["id"]
         if rec.get("op") is None:
@@ -1399,22 +1399,22 @@ def queue_fold(state_dir):
                 entries[key]["priority"] = rec["priority"]
             elif rec["op"] == "cancel":
                 entries[key]["cancelled"] = True
-    rows, bad_status = queue_lines(Path(state_dir) / QUEUE_STATUS_FILE, ("id", "state"))
+    rows, bad_status = _legacy_queue_lines(Path(state_dir) / QUEUE_STATUS_FILE, ("id", "state"))
     for _, rec in rows:
         status[rec["id"]] = rec
     return entries, status, sorted(bad), bad_status
 
 
-def queue_view(state_dir, moment):
+def _legacy_queue_view(state_dir, moment):
     """(live entries in launch order, each with age, state and stale; the unreadable line numbers)."""
-    entries, status, bad, bad_status = queue_fold(state_dir)
+    entries, status, bad, bad_status = _legacy_queue_fold(state_dir)
     view = []
     for key, entry in entries.items():
         last = status.get(key) or {}
         if entry.get("cancelled") or last.get("state") in QUEUE_GONE:
             continue
-        queued = queue_epoch(entry.get("enqueued") or "")
-        until = queue_epoch(entry["until"]) if isinstance(entry.get("until"), str) else None
+        queued = _legacy_queue_epoch(entry.get("enqueued") or "")
+        until = _legacy_queue_epoch(entry["until"]) if isinstance(entry.get("until"), str) else None
         age = moment - queued if queued is not None else QUEUE_STALE_SECONDS + 1
         stale = moment > until if until is not None else age > QUEUE_STALE_SECONDS
         refused = last.get("state") == "refused" and last.get("rev", 0) >= entry["line"]
@@ -1422,6 +1422,52 @@ def queue_view(state_dir, moment):
         view.append(dict(entry, age=age, state=last.get("state") or "queued", reason=last.get("reason"), stale=stale, skipped=refused, order=(priority, queued or 0, key)))
     view.sort(key=lambda item: item["order"])
     return view, bad + bad_status
+
+
+_FLEETKIT_LAUNCH_QUEUE = []   # S6f-4a: [module or None] once resolved; tests reset it with clear()
+
+
+def _fleetkit_launch_queue():
+    """fleetkit.switchboard.launch_queue, or None when it does not import."""
+    return _fleetkit_import(_FLEETKIT_LAUNCH_QUEUE, "fleetkit.switchboard.launch_queue", "queue_fold")
+
+
+def _via_fleetkit_queue(name, legacy, *args):
+    """The fleetkit read when there is one, else the legacy body. A QueueError becomes the daemon's FactError (same message); any
+    other fleetkit failure is written to standard error (every time), then the legacy body answers. Never raises on its own."""
+    mod = _fleetkit_launch_queue()
+    fn = getattr(mod, name, None) if mod is not None else None
+    if fn is None:
+        return legacy(*args)
+    try:
+        if name == "queue_lines":
+            return fn(*args, parse=load_module("record_json").parse_bounded)
+        return fn(*args)
+    except getattr(mod, "QueueError", ()) as err:
+        raise FactError(str(err)) from None
+    except Exception as err:
+        _fleetkit_note(name, err)
+        return legacy(*args)
+
+
+def queue_lines(path, keys, tail=None):
+    """([(line number, record)], [bad line numbers]): a missing file is empty; a bad line is counted, never raised (delegates to fleetkit)."""
+    return _via_fleetkit_queue("queue_lines", _legacy_queue_lines, path, keys, tail)
+
+
+def queue_epoch(text):
+    """Epoch seconds of an ISO time, or None (delegates to fleetkit when it imports)."""
+    return _via_fleetkit_queue("queue_epoch", _legacy_queue_epoch, text)
+
+
+def queue_fold(state_dir):
+    """(entries by id, last status by id, bad entry lines, bad status lines) (delegates to fleetkit when it imports)."""
+    return _via_fleetkit_queue("queue_fold", _legacy_queue_fold, state_dir)
+
+
+def queue_view(state_dir, moment):
+    """(live entries in launch order; the unreadable line numbers) (delegates to fleetkit when it imports)."""
+    return _via_fleetkit_queue("queue_view", _legacy_queue_view, state_dir, moment)
 
 
 def queue_age(seconds):
