@@ -1360,7 +1360,7 @@ QUEUE_STATES = ("queued", "waiting", "launched", "refused", "stale", "superseded
 QUEUE_GONE = ("launched", "finished", "superseded")
 
 
-def queue_append(path, record):
+def _legacy_queue_append(path, record):
     data = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
     if len(data) > QUEUE_LINE_MAX + 1:
         raise FactError("a queue line is at most %d bytes" % QUEUE_LINE_MAX)
@@ -1495,6 +1495,24 @@ def queue_view(state_dir, moment):
     return _via_fleetkit_queue("queue_view", _legacy_queue_view, state_dir, moment)
 
 
+def queue_append(path, record):
+    """ONE O_APPEND write of one JSON line, mode 0600 (delegates to fleetkit when it imports). A function that appends must never append
+    twice, and a size probe cannot prove nothing was written under concurrent appenders, so a failure is never retried: the line cap
+    refuses before the file is opened (a QueueError, the daemon's FactError), and any other failure is noted on standard error and
+    re-raised as the daemon's FactError. The legacy body answers only when fleetkit is absent."""
+    mod = _fleetkit_launch_queue()
+    fn = getattr(mod, "queue_append", None) if mod is not None else None
+    if fn is None:
+        return _legacy_queue_append(path, record)
+    try:
+        return fn(path, record)
+    except getattr(mod, "QueueError", ()) as err:
+        raise FactError(str(err)) from None
+    except Exception as err:
+        _fleetkit_note("queue_append", err)
+        raise FactError("a queue line could not be appended: %s" % err) from None
+
+
 def _legacy_queue_age(seconds):
     return "%dm" % (max(seconds, 0) // 60) if seconds < 7200 else "%dh" % (seconds // 3600)
 
@@ -1566,10 +1584,15 @@ def queue_change(state_dir, lane, key, op, moment, audit, number=None):
     return note
 
 
-def queue_hash(value):
+def _legacy_queue_hash(value):
     """The 64 hex characters of a plan hash given as `sha256:<64 hex>` or as bare 64 hex; None for anything else."""
     text = value[7:] if isinstance(value, str) and value.startswith("sha256:") else value
     return text if isinstance(text, str) and re.fullmatch(r"[0-9a-f]{64}", text) else None
+
+
+def queue_hash(value):
+    """The 64 hex characters of a plan hash given as `sha256:<64 hex>` or as bare 64 hex; None for anything else (delegates to fleetkit)."""
+    return _via_fleetkit_queue("queue_hash", _legacy_queue_hash, value)
 
 
 def queue_next(state_dir, free, moment, live_hash, approvals):
