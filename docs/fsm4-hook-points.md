@@ -189,3 +189,22 @@ Because the mapping is partial, shadow comparison can only be honest for the ope
   With both flags unset nothing is imported and nothing is recorded.
 * **Making the engine decide is an owner decision**, to be taken after the shadow and `authoritative_ignored` records show how
   the two diverge.
+
+## 9. The engine as a veto of `escalate` (S4b-2a): the function only
+
+* **What exists.** `authoritative_veto(action, decision, actor_kind, environ, audit)` in `bin/switchboard/fsm4_shadow_hook.py`
+  is pure and never raises. With `FLEET_FSM4_AUTHORITATIVE` exactly `1` (read at every call), the action `escalate`, a tier
+  that maps (`cos`, `human`) and an actor that is not the executive, it asks `fleetkit.fsm4.step` and returns the refusal text
+  `fsm4: escalate by a non-executive actor` when the engine refuses; otherwise `None`. The engine only vetoes, never grants:
+  an acceptance, an unmapped tier or any failure (import, step, derivation: fail-open by the owner's rule: one stderr line `fsm4 veto: failed` and a record with result `error`) returns `None`
+  and the legacy path decides. One `fsm4.authoritative_checked` record (`accepted`, `vetoed`, `unmapped`, `deferred`, `error`) goes
+  to the injected audit when the flag is on and the action is `escalate`.
+* **Not yet called.** In this slice the daemon does not call it: the call site in `cmd_decision_write` is slice S4b-2b. Until
+  then nothing changes for any caller, and `authoritative_ignored` still applies to every command.
+* **Inputs.** The conventions of section 7 (`_CONVENTION` in the part).
+* **Actor mapping (the author's interpretation, to be confirmed by the owner).** The Chief of Staff and a person at a shell
+  both map to the executive actor (the owner must never be locked out; the engine's human actor has no counterpart in this
+  path). Every other role maps to the caretaker and is vetoed; the legacy role check refuses those first, so the veto is
+  defence in depth if that check is ever loosened. The engine refusing an executive (a human-tier decision) is left to the
+  legacy refusal (`deferred`): the veto never fires for an executive.
+* **Off.** Unset the flag.

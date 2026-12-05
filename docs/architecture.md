@@ -260,7 +260,7 @@ A site is listed by the function it sits in and its kind, with a count: `import(
 | `external_adapter.py` | `_load_core:importlib` | 2 | uses the module object (a call, an attribute, an argument) |
 | `external_adapter.py` | `_load_core:sys.modules` | 3 | uses `sys` beyond its plain attributes |
 | `switchboard/reminders.py` | `_fleetkit_import:__import__(non-constant)` | 1 | the one guarded import of the fleetkit modules the reminder wrappers use (`fleetkit.switchboard.reminders` and `reminders_store`), tried again once with the repository root on `sys.path`; a failure takes the legacy bodies |
-| `switchboard/fsm4_shadow_hook.py` | `observe:__import__(relative)` | 1 | the one guarded, flag-gated import of the engine's shadow comparator (`fleetkit.fsm4.shadow`), tried again once with the repository root on `sys.path` |
+| `switchboard/fsm4_shadow_hook.py` | `_engine:__import__(non-constant)` | 1 | the one guarded, flag-gated import of the engine (`fleetkit.fsm4` shadow, model, step) for the shadow comparison and the escalate veto, tried again once with the repository root on `sys.path` |
 | `fleet-switchboard` | `<module>:import(importlib)` | 1 | imports a module that can load code by name, or one of its identifiers |
 | `fleet-switchboard` | `installed_guard_module:exec_module` | 1 | uses an identifier of the import machinery (exec_module) |
 | `fleet-switchboard` | `installed_guard_module:import(importlib)` | 1 | imports a module that can load code by name, or one of its identifiers |
@@ -352,3 +352,5 @@ fsm4 hook points (S4b-0): `docs/fsm4-hook-points.md` maps the engine's commands 
 fsm4 shadow wiring (S4b-1a): `bin/switchboard/fsm4_shadow_hook.py`, off unless `FLEET_FSM4_SHADOW=1`; the account (flag, call sites, what is mapped or skipped) is section 7 of `docs/fsm4-hook-points.md`.
 
 fsm4 authoritative flag (S4b-1b): `FLEET_FSM4_AUTHORITATIVE=1` is parsed and recorded (`fsm4.authoritative_ignored`) but never changes a decision: the legacy path always decides; section 8 of `docs/fsm4-hook-points.md`.
+
+fsm4 escalate veto (S4b-2a): `authoritative_veto` in the same part, a pure veto of a non-executive `escalate` under `FLEET_FSM4_AUTHORITATIVE=1`; added but not yet called by the daemon; section 9 of `docs/fsm4-hook-points.md`.

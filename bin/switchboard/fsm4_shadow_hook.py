@@ -22,6 +22,7 @@ _LEDGER_OF_TIER = {"cos": 4, "human": 2}            # one pending decision owned
 _KIND_OF_TIER = {"cos": 7, "human": 0}              # the engine kind of that convention ledger
 _OWNER = {"cos": 0, "human": 1}
 _runner = {}
+_PKG = "fleetkit.fsm4."
 
 
 def inputs_for_decision(decision, action, name=None):
@@ -122,6 +123,19 @@ def _flags_on(environ):
         return False, False
 
 
+def _engine(*names):
+    """The engine modules `names` (under fleetkit.fsm4), imported once more with the repository root on sys.path if needed."""
+    import os.path as _p
+    for attempt in (1, 2):
+        try:
+            return [__import__(_PKG + n, fromlist=["x"]) for n in names]
+        except ImportError:
+            root = _p.dirname(_p.dirname(_p.dirname(_p.abspath(__file__))))
+            if attempt == 2 or root in sys.path:
+                raise
+            sys.path.insert(0, root)
+
+
 def observe(label, inputs, observed, environ, audit):
     """Record one comparison. Returns None at once unless a flag is '1'; never raises; returns nothing to act on. With
     FLEET_FSM4_AUTHORITATIVE=1 the comparison is on too and one `fsm4.authoritative_ignored` record says the legacy path
@@ -131,16 +145,7 @@ def observe(label, inputs, observed, environ, audit):
         if not (authoritative or shadow_on):
             return None
         try:
-            import os.path as _p
-            for attempt in (1, 2):
-                try:
-                    shadow = __import__("fleetkit.fsm4.shadow", fromlist=["ShadowRunner"])
-                    break
-                except ImportError:
-                    root = _p.dirname(_p.dirname(_p.dirname(_p.abspath(__file__))))
-                    if attempt == 2 or root in sys.path:
-                        raise
-                    sys.path.insert(0, root)
+            shadow = _engine("shadow")[0]
         except Exception as err:
             _note("import", err)
             return None
@@ -173,3 +178,51 @@ def observe_decision(action, decision, name, accepted, audit, environ=None):
     except Exception as err:
         _note("decision", err)
     return None
+
+
+def _veto_note(err):
+    try:
+        sys.stderr.write("fsm4 veto: failed: %s\n" % type(err).__name__)
+    except Exception:
+        pass
+
+
+def authoritative_veto(action, decision, actor_kind, environ, audit):
+    """The engine as a VETO of `escalate`, never a grant (S4b-2a; NOT YET CALLED by the daemon). Returns a refusal string
+    when the flag is exactly '1' (read now, no cache), `action` is 'escalate', the tier maps and the engine REFUSES the
+    actor; otherwise None (legacy decides: accepted, unmapped, flag off or ANY failure, which leaves one stderr line).
+    `actor_kind`: 'cos' or 'person' map to the executive actor, anything else to the caretaker. One
+    `fsm4.authoritative_checked` record (accepted, vetoed, unmapped, deferred, error) goes to `audit` when the flag is on. Never raises."""
+    try:
+        if action != "escalate" or not authoritative_enabled(environ):
+            return None
+        verdict, refusal = "unmapped", None
+        try:
+            inputs = inputs_for_decision(decision, action, None)
+            if inputs is not None:
+                model, step = _engine("model", "step")
+                actor = model.ACTOR_EXECUTIVE if actor_kind in ("cos", "person") else model.ACTOR_CARETAKER
+                closed, go, budget, ledger, cmd, _arg = inputs
+                state = model.State(closed, go, budget, model.ledger_from_code(ledger))
+                result, _new = step.step(state, cmd, actor)
+                if result.code == model.REFUSED and actor != model.ACTOR_EXECUTIVE:
+                    verdict, refusal = "vetoed", "fsm4: escalate by a non-executive actor"
+                else:   # an executive the engine refuses (a human-tier decision) is the legacy refusal's to make, first
+                    verdict = "accepted" if result.code == model.ACCEPTED else "deferred"
+        except Exception as err:
+            _veto_note(err)
+            try:
+                audit({"kind": "fsm4.authoritative_checked", "label": "decisions.escalate", "result": "error",
+                       "error": type(err).__name__, "at": None})
+            except Exception:
+                pass
+            return None    # fail-open by design: an engine error never blocks (the owner's rule), but it is recorded
+        try:
+            audit({"kind": "fsm4.authoritative_checked", "label": "decisions.escalate", "result": verdict, "at": None})
+        except Exception as err:
+            _veto_note(err)
+        return refusal
+    except Exception as err:
+        _veto_note(err)
+        return None
+
