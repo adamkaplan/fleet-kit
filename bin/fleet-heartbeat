@@ -458,7 +458,62 @@ def last_accepted_ts(pane_state):
     return _health_via_fleetkit("last_accepted_ts", _legacy_last_accepted_ts, pane_state)
 
 
-def build_wake_message(pane_id, now, pane_state, interval_m, command=None):
+_FLEETKIT_WAKE = []   # S6f-3b: [module or None] once resolved (docs/fleetkit-cutover.md); tests reset it by slice assignment
+
+
+def _fleetkit_wake():
+    """fleetkit.floor.wake, or None when it does not import. Resolved once, never raises (the same idiom as _fleetkit_health)."""
+    if _FLEETKIT_WAKE:
+        return _FLEETKIT_WAKE[0]
+    found = None
+    try:
+        for attempt in (1, 2):
+            try:
+                found = __import__("fleetkit.floor.wake", fromlist=["build_wake_message"])
+                break
+            except ImportError:
+                root = str(Path(__file__).resolve().parent.parent)
+                if attempt == 2 or root in sys.path:
+                    raise
+                sys.path.insert(0, root)
+    except Exception as err:   # an absent package is the documented legacy case; any other import failure is said once
+        found = None
+        if not (isinstance(err, ModuleNotFoundError) and str(getattr(err, "name", "")).startswith("fleetkit")):
+            sys.stderr.write("fleetkit.floor.wake did not import (%s: %s); the legacy bodies answer\n" % (type(err).__name__, err))
+    _FLEETKIT_WAKE.append(found)
+    return found
+
+
+_WAKE_NOTES = []   # the last notes whose stderr write itself failed (bounded), so a lost notice is still on record
+
+
+def _wake_note(text):
+    """One stderr line; if the write fails the line is kept in _WAKE_NOTES (bounded) and is written, oldest first, by the next note that goes through. Never raises (a dead heartbeat supervises nothing)."""
+    try:
+        sys.stderr.write("".join(_WAKE_NOTES) + text)
+        del _WAKE_NOTES[:]
+    except Exception:
+        del _WAKE_NOTES[:-19]
+        _WAKE_NOTES.append(text)
+
+
+def _wake_via_fleetkit(name, legacy, *args):
+    """The fleetkit function when there is one, else the legacy body; every fleetkit failure (a missing attribute included) is noted on stderr, then the legacy body answers."""
+    mod = _FLEETKIT_WAKE[0] if _FLEETKIT_WAKE else _fleetkit_wake()
+    if mod is None:
+        return legacy(*args)
+    fn = getattr(mod, name, None)
+    if fn is None:
+        _wake_note("fleetkit %s failed (AttributeError: no such function); the legacy body answered\n" % name)
+        return legacy(*args)
+    try:
+        return fn(*args)
+    except Exception as err:
+        _wake_note("fleetkit %s failed (%s: %s); the legacy body answered\n" % (name, type(err).__name__, err))
+        return legacy(*args)
+
+
+def _legacy_build_wake_message(pane_id, now, pane_state, interval_m, command=None):
     """One wake. Missed occurrences are coalesced into it, never stacked."""
     command = command or ack_command()
     interval_s = interval_m * 60.0
@@ -500,7 +555,13 @@ def build_wake_message(pane_id, now, pane_state, interval_m, command=None):
 
 # -------------------------------------------------------------------- the gate
 
-def opencode_empty_composer(screen):
+def build_wake_message(pane_id, now, pane_state, interval_m, command=None):
+    """One wake (delegates to fleetkit when it imports; the default command is resolved here)."""
+    command = command or ack_command()
+    return _wake_via_fleetkit("build_wake_message", _legacy_build_wake_message, pane_id, now, pane_state, interval_m, command)
+
+
+def _legacy_opencode_empty_composer(screen):
     """True only for a fully visible, empty, closed OpenCode input box.
 
     This is the draft guard, and it is deliberately the strictest thing here.
@@ -532,10 +593,15 @@ def opencode_empty_composer(screen):
     return all(re.fullmatch(r"\s*\u2503\s*", line[:width]) for line in lines[start + 1:end - 1])
 
 
+def opencode_empty_composer(screen):
+    """True only for a fully visible, empty, closed OpenCode input box (delegates to fleetkit when it imports)."""
+    return _wake_via_fleetkit("opencode_empty_composer", _legacy_opencode_empty_composer, screen)
+
+
 PI_FOOTER_MAX_LINES = 3
 
 
-def pi_empty_composer(screen):
+def _legacy_pi_empty_composer(screen):
     """True only for pi's input box, empty, directly above its footer.
 
     pi draws its editor between two full-width `─` rules, with a short footer
@@ -564,6 +630,11 @@ def pi_empty_composer(screen):
     if bottom - top != 2 or len(lines[top]) != len(lines[bottom]):
         return False
     return lines[top + 1] == ""
+
+
+def pi_empty_composer(screen):
+    """True only for pi's input box, empty, directly above its footer (delegates to fleetkit when it imports)."""
+    return _wake_via_fleetkit("pi_empty_composer", _legacy_pi_empty_composer, screen)
 
 # The draft guard, per herdr agent kind. A kind is wakeable only if it is listed
 # here, and it is listed only once its check has fixtures for an empty input box
