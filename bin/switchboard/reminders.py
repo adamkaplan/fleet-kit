@@ -1,6 +1,6 @@
 # ---- reminders
 
-def parse_when(text, now):
+def _legacy_parse_when(text, now):
     """`30m`, `+2h`, `1d` (from now), or an ISO-8601 time with an offset or `Z`. Epoch seconds."""
     match = re.fullmatch(r"\+?([0-9]+)([smhd])", text.strip())
     if match:
@@ -13,6 +13,11 @@ def parse_when(text, now):
     if moment.tzinfo is None:
         raise ReminderError("when %r has no time zone; add Z or an offset" % text)
     return moment.timestamp()
+
+
+def parse_when(text, now):
+    """Epoch seconds of `30m`, `+2h`, `1d` or an ISO time with a zone (delegates to fleetkit when it imports)."""
+    return _via_fleetkit("parse_when", _legacy_parse_when, text, now)
 
 
 class ReminderError(FactError):
@@ -135,20 +140,20 @@ def _fleetkit_note(name, err):
     _s.stderr.write("fleetkit %s failed (%s: %s); the legacy body answered\n" % (name, type(err).__name__, err))
 
 
-def _via_fleetkit(name, legacy, arg):
+def _via_fleetkit(name, legacy, *args):
     """The fleetkit function when there is one, else the legacy body. A fleetkit refusal becomes the daemon's ReminderError (same
     message); any other fleetkit failure is written to standard error (every time), then the legacy body answers."""
     mod = _fleetkit_reminders()
     fn = getattr(mod, name, None) if mod is not None else None
     if fn is None:
-        return legacy(arg)
+        return legacy(*args)
     try:
-        return fn(arg)
+        return fn(*args)
     except getattr(mod, "ReminderError", ()) as err:
         raise ReminderError(str(err)) from None
     except Exception as err:
         _fleetkit_note(name, err)
-        return legacy(arg)
+        return legacy(*args)
 
 
 _FLEETKIT_REMINDERS_STORE = []   # S6f-1b: [module or None] once resolved; tests reset it with clear()
@@ -400,9 +405,14 @@ def merge_wake_facts(recipient, facts, budget=None):
 DELAYED_MARK_SECONDS = 1800   # #1468: a reminder copy delivered later than this after it fired is marked "delayed: sent HH:MMZ"
 
 
-def delayed_text(text, sent_at):
+def _legacy_delayed_text(text, sent_at):
     """The reminder text with the first line "delayed: sent HH:MMZ" (UTC)."""
     return "delayed: sent %sZ\n%s" % (time.strftime("%H:%M", time.gmtime(sent_at)), text)
+
+
+def delayed_text(text, sent_at):
+    """The reminder text with the "delayed: sent HH:MMZ" first line (delegates to fleetkit when it imports)."""
+    return _via_fleetkit("delayed_text", _legacy_delayed_text, text, sent_at)
 
 
 def merge_reminder_copies(facts):
@@ -975,7 +985,7 @@ SELF_WAKE_FILE = "self-wakes.json"   # {name: {"at": when a self-set reminder wa
 PROTECTED_ROLES = ("chief-of-staff", "orchestrator")
 
 
-def grid_when(text, now):
+def _legacy_grid_when(text, now):
     """`--key` / `--every` time: a delay under 15m is refused, a longer one snaps UP onto :00/:15/:30/:45 UTC, an ISO time must be future and on the grid."""
     at = parse_when(text, now)
     if re.fullmatch(r"\+?[0-9]+[smhd]", text.strip()):
@@ -989,7 +999,12 @@ def grid_when(text, now):
     return at
 
 
-def parse_every(text):
+def grid_when(text, now):
+    """`--key` / `--every` time on the 15-minute grid (delegates to fleetkit when it imports)."""
+    return _via_fleetkit("grid_when", _legacy_grid_when, text, now)
+
+
+def _legacy_parse_every(text):
     """`--every 30m`: seconds, at least 15m and a multiple of 15m."""
     match = re.fullmatch(r"([0-9]{1,6})([mhd])", str(text).strip())
     seconds = int(match.group(1)) * REMINDER_UNITS[match.group(2)] if match else 0
@@ -998,9 +1013,19 @@ def parse_every(text):
     return seconds
 
 
-def next_tick(at, every, now):
+def parse_every(text):
+    """`--every 30m` as seconds (delegates to fleetkit when it imports)."""
+    return _via_fleetkit("parse_every", _legacy_parse_every, text)
+
+
+def _legacy_next_tick(at, every, now):
     """The first tick after `now` of the series at, at+every, ...: anchored to the schedule, so a late delivery never drifts."""
     return at + max(1, int((now - at) // every) + 1) * every
+
+
+def next_tick(at, every, now):
+    """The first tick after `now` of the series (delegates to fleetkit when it imports)."""
+    return _via_fleetkit("next_tick", _legacy_next_tick, at, every, now)
 
 
 def rearm_item(item, now):
@@ -1470,8 +1495,13 @@ def queue_view(state_dir, moment):
     return _via_fleetkit_queue("queue_view", _legacy_queue_view, state_dir, moment)
 
 
-def queue_age(seconds):
+def _legacy_queue_age(seconds):
     return "%dm" % (max(seconds, 0) // 60) if seconds < 7200 else "%dh" % (seconds // 3600)
+
+
+def queue_age(seconds):
+    """Age text of a queued launch (delegates to fleetkit when it imports)."""
+    return _via_fleetkit("queue_age", _legacy_queue_age, seconds)
 
 
 def queue_note(state_dir, key, state, moment, pod=None, reason=None):
