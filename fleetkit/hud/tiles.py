@@ -1,0 +1,211 @@
+"""fleetkit.hud.tiles: the pure Work Tile Grid and Caretaker key of the Fleet HUD (strangler slice S6c-1).
+
+Extracted from tools/fleet_hud_tiles.py (the tools keep their own copy until the wiring slice); parity is checked in
+tests/switchboard/test_fleetkit_hud_tiles.py. Status: the view builder (S6c-2) and the shim follow later. No I/O, no clock, nothing raises. The status mapping:
+  landed_sha set, or state landed/completed/merged/done -> landed; failed/cancelled/stuck/blocked/error/timeout -> stuck;
+  queued/pending/waiting -> queued; validating/verifying/checking/reviewing -> validating;
+  round > 1 or state revising/repairing -> revising; anything else -> working.
+The round is round_num, else rounds, else round.
+"""
+from __future__ import annotations
+
+import datetime
+import re
+import zlib
+
+
+def is_landing(row):
+    """Extracted from tools/fleet_hud_velocity.py (pure, small): `landed_sha` is a non-empty string."""
+    sha = row.get("landed_sha") if isinstance(row, dict) else None
+    return isinstance(sha, str) and bool(sha.strip())
+
+
+# Constants below: tools/fleet_hud_tiles.py, same values.
+PALETTE = ("#ffd8b1", "#3cb44b", "#4363d8", "#f58231", "#911eb4", "#42d4f4",
+           "#f032e6", "#bfef45", "#469990", "#9a6324", "#808000", "#000075")
+CRIMSON = "#dc143c"
+MUTED = "#6b7280"
+FILL = {"queued": "#374151", "working": "#2563eb", "validating": "#d97706",
+        "revising": "#9333ea", "landed": "#16a34a", "stuck": "#dc143c"}
+
+_LANDED = ("landed", "completed", "merged", "done")
+_STUCK = ("failed", "cancelled", "stuck", "blocked", "error", "timeout")
+_QUEUED = ("queued", "pending", "waiting")
+_VALIDATING = ("validating", "verifying", "checking", "reviewing")
+_REVISING = ("revising", "repairing")
+
+
+def _rows(rows):
+    return [r for r in rows if isinstance(r, dict)] if isinstance(rows, (list, tuple)) else []
+
+
+def _str(value):
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _state(row):
+    return _str(row.get("state")).lower()
+
+
+def _round(row):
+    for key in ("round_num", "rounds", "round"):
+        v = row.get(key)
+        if isinstance(v, int) and not isinstance(v, bool):
+            return v
+    return None
+
+
+def _pick(row, keys):
+    """The first non-empty text among `keys`: the one selector that names a row."""
+    for key in keys:
+        if _str(row.get(key)):
+            return _str(row.get(key))
+    return ""
+
+
+def _name(row):
+    """The tile id: the session id first."""
+    return _pick(row, ("session_id", "name", "id"))
+
+
+def _epoch(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        try:
+            number = float(value)
+        except OverflowError:
+            return None
+        return number if number == number and abs(number) != float("inf") else None
+    if isinstance(value, str) and value.strip():
+        try:
+            d = datetime.datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if d.tzinfo is None:
+            d = d.replace(tzinfo=datetime.timezone.utc)
+        return d.timestamp()
+    return None
+
+
+def tile_status(row):
+    """One of queued, working, validating, revising, landed, stuck (mapping in the module docstring)."""
+    if not isinstance(row, dict):
+        return "working"
+    state = _state(row)
+    if is_landing(row) or state in _LANDED:
+        return "landed"
+    if state in _STUCK:
+        return "stuck"
+    if state in _QUEUED:
+        return "queued"
+    if state in _VALIDATING:
+        return "validating"
+    rnd = _round(row)
+    if state in _REVISING or (rnd is not None and rnd > 1):
+        return "revising"
+    return "working"
+
+
+def accent_for(name):
+    """A stable colour of the 12-colour palette for a name (zlib.crc32, never Python's hash())."""
+    text = name if isinstance(name, str) else ""
+    return PALETTE[zlib.crc32(text.encode("utf-8", "replace")) % len(PALETTE)]
+
+
+def caretaker_key(name, statuses):
+    """A Caretaker's key, no text: colour is always accent_for(name); `statuses` are the tile statuses of its sessions.
+    The key follows the Caretaker's work (its sessions' statuses); this copy matches the tool's `caretaker_key` exactly (parity-tested).
+    stuck work -> ring (+ ring_colour crimson, border = accent); queued/working/validating/revising -> solid + pulse; else hollow (border = accent)."""
+    accent = accent_for(name)
+    statuses = [x for x in statuses if isinstance(x, str)] if isinstance(statuses, (list, tuple)) else []
+    if "stuck" in statuses:
+        return {"shape": "ring", "pulse": False, "colour": accent, "border": accent, "ring_colour": CRIMSON}
+    if any(x in ("queued", "working", "validating", "revising") for x in statuses):
+        return {"shape": "solid", "pulse": True, "colour": accent}
+    return {"shape": "hollow", "pulse": False, "colour": accent, "border": accent}
+
+
+_TS_TAIL = re.compile(r"_\d{10,}(_\d+)?$")
+_RETRY = re.compile(r"(r|v)(\d+)$")
+
+
+def _session_name(row):
+    """The task name for grouping: the human name or branch first, so retries that get new session ids still group."""
+    return _pick(row, ("name", "branch", "ref", "session_id", "session"))
+
+
+def _normalised(row):
+    """(normalised name, trailing retry number or None) of a row."""
+    name = _TS_TAIL.sub("", _session_name(row).lower())
+    if name.startswith("ses_"):
+        name = name[4:]
+    name = _TS_TAIL.sub("", name)
+    name = re.sub(r"[^a-z0-9]", "", name)
+    retry = None
+    while True:
+        m = _RETRY.search(name)
+        if not m or m.start() == 0:
+            break
+        retry = int(m.group(2)) if retry is None else retry
+        name = name[:m.start()]
+    return name, retry
+
+
+def work_key(row):
+    """The identity of a task across retries: `<repo>|<normalised name>` (name lowercased, `ses_` and trailing timestamp blocks removed, non-alphanumerics removed, trailing r<N>/v<N> retry suffixes stripped). "" for a row with no name."""
+    if not isinstance(row, dict):
+        return ""
+    name, _ = _normalised(row)
+    return "%s|%s" % (_str(row.get("repo")), name) if name else ""
+
+
+def group_attempts(rows):
+    """Groups [{key, attempts}] with the attempts of one task newest-first. Newest = greatest updated_at/started_at, else highest retry suffix, else later input position. Stable and deterministic; a row with no name is its own group."""
+    groups, order = {}, []
+    for pos, row in enumerate(_rows(rows)):
+        key = work_key(row) or "\0%d" % pos
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        t = None
+        for f in ("updated_at", "started_at"):
+            t = _epoch(row.get(f))
+            if t is not None:
+                break
+        retry = _normalised(row)[1]
+        groups[key].append(((t if t is not None else float("-inf"), retry if retry is not None else 0, pos), row))
+    return [{"key": k if not k.startswith("\0") else "", "attempts": [r for _, r in sorted(groups[k], key=lambda x: x[0], reverse=True)]}
+            for k in order]
+
+
+def _tile(row, owners):
+    ident, status = _name(row), tile_status(row)
+    repo = _str(row.get("repo"))
+    owner = owners.get(ident, owners.get(repo))
+    owner = owner if isinstance(owner, str) and owner else None
+    rnd = _round(row)
+    tip = "%s | %s | round %s | %s" % (ident or "?", _state(row) or "unknown", rnd if rnd is not None else "?", repo or "?")
+    return {"id": ident, "status": status, "fill": FILL[status], "border": accent_for(owner) if owner else MUTED, "tooltip": tip,
+            "title": ident, "round": rnd, "repo": repo, "owner": owner,
+            "branch": _str(row.get("ref")), "sha": _str(row.get("landed_sha")) or _str(row.get("candidate_sha")),
+            "exit_reason": _str(row.get("exit_reason"))}
+
+
+def work_tiles(rows, caretakers):
+    """ONE primary tile per task (group_attempts), sorted stably by id then input order: {id, status, fill, border, tooltip, title, round, repo, owner, branch, sha, exit_reason, attempt, prior_attempts}.
+    The tile is the latest attempt's; `attempt` is the number of attempts and `prior_attempts` the older ones newest-first as {id, status, tooltip, updated_at} ([] when single). The tooltip is display text only.
+    `caretakers` maps a repo (or session id) to the owning caretaker name; border is that caretaker's accent, neutral (MUTED) when no caretaker owns the row.
+    Grouping is display-only: fleet_hud_velocity is given the raw rows."""
+    owners = caretakers if isinstance(caretakers, dict) else {}
+    out = []
+    for g in group_attempts(rows):
+        latest, *older = g["attempts"]
+        tile = _tile(latest, owners)
+        tile["attempt"] = len(g["attempts"])
+        tile["prior_attempts"] = []
+        for r in older:
+            p = _tile(r, owners)
+            tile["prior_attempts"].append({"id": p["id"], "status": p["status"], "tooltip": p["tooltip"], "updated_at": r.get("updated_at")})
+        out.append(tile)
+    return sorted(out, key=lambda t: t["id"])
