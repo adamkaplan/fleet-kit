@@ -94,7 +94,7 @@ authoritative) must keep all of these green.
 | `TestEscalateANotice`, `TestEscalateALabelsOnlyHeldPullRequest` | `bin/test-switchboard` | escalate, other kinds |
 | `TestEscalateHeldPullRequestTier` | `tests/switchboard/test_escalate_human_tier.py` | tier read back after escalate |
 | `TestDecisionBaselineSources`, `...Ids`, `...Headlines`, `...Folding`, `...Answered`, `...Writes`, `...Batch`, `...Views`, `...Status`, `...Projection` | `bin/test-switchboard` | the decisions characterisation; expected output is in `scenarios/switchboard/decisions-baseline/` (adapters `tests/switchboard/support/orders_and_adapters.py`, `baseline_adapters.py`; refresh only for a meant change with `DECISIONS_BASELINE_UPDATE=1`) |
-| `TestPlanReviewCommands`, `TestPlanReviewCore` | `bin/test-switchboard` | rounds, escalation, decide, consensus |
+| `TestPlanReviewCommands`, `TestPlanReviewCore` | `bin/test-switchboard`, `tests/switchboard/test_cases_31.py` | rounds, escalation, decide, consensus |
 | `TestFleetkitDecisions` and the fsm4 classes | `tests/switchboard/test_fleetkit_decisions.py`, `test_fleetkit_fsm4.py` | the engine's own 840 vectors |
 | `TestAuthorityModulesGuard`, `TestImpactEntriesMissing` | `tests/switchboard/test_cases_03.py`, `test_impact_entries.py` | see section 5 |
 
