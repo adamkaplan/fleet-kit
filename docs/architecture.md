@@ -342,7 +342,8 @@ switchboard (S6b): `fleetkit/switchboard/reminders_store.py` is the reminders.js
 hud (S6c-1): `fleetkit/hud/tiles.py` is the pure HUD tile model, checked in `tests/switchboard/test_fleetkit_hud_tiles.py`; the status is kept in the module docstring.
 hud (S6c-2): `fleetkit/hud/view.py` is the pure HUD view builder, extracted with parity tests in `tests/switchboard/test_fleetkit_hud_view.py`; the tools still use their own copies; the plan for them is in the module docstring.
 
-floor (S5a): `fleetkit/floor/health.py` is the pure pane-liveness model of the heartbeat, extracted with parity tests against `bin/fleet-heartbeat` in `tests/switchboard/test_fleetkit_floor_health.py`; the copy ends when slice S5b points the heartbeat at it and deletes its own; the status is kept in the module docstring.
+floor (S5a): `fleetkit/floor/health.py` is the pure pane-liveness model of the heartbeat, extracted with parity tests against `bin/fleet-heartbeat` in `tests/switchboard/test_fleetkit_floor_health.py`; the copy ends when slice S5c points the heartbeat at it and deletes its own; the status is kept in the module docstring.
+floor (S5b): `fleetkit/floor/wake.py` is the pure wake message and composer detection of the heartbeat, extracted with parity tests against `bin/fleet-heartbeat` in `tests/switchboard/test_fleetkit_floor_wake.py`; the heartbeat keeps its own copy until the wiring slice, and the plan and status are kept in the module docstring.
 
 fsm4 hook points (S4b-0): `docs/fsm4-hook-points.md` maps the engine's commands and kinds onto the daemon's real decision paths and briefs the wiring slice.
 

@@ -2,7 +2,7 @@
 
 Extracted from bin/fleet-heartbeat, which still uses its own copies; parity is
 checked in tests/switchboard/test_fleetkit_floor_health.py. The wiring slice
-(S5b) points the daemon here and deletes the copies; the copy ends then.
+(S5c) points the daemon here and deletes the copies; the copy ends then.
 """
 from __future__ import annotations
 
