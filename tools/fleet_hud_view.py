@@ -41,7 +41,7 @@ def _derived_name(sid):
     return re.sub(r"-p[a-z]*\d[0-9a-z]*$", "", sid[3:] if sid.startswith("ct-") else sid) or sid
 
 
-def merge_caretakers(rows):
+def _legacy_merge_caretakers(rows):
     """One row per Caretaker, by session id (`session` on floor-live rows, `session_id` on controller rows). The floor-live row wins for
     name/repo/agent, the controller row for state/round_num/rounds/updated_at. A controller-only row is named by its id with the `ct-`
     prefix and the trailing `-p<suffix>` stripped (`ct-widget-api-p3ok` -> `widget-api`, the raw id if that is empty; a suffix is `p`
@@ -153,7 +153,7 @@ def _num(x):
     return x if isinstance(x, (int, float)) and not isinstance(x, bool) else None
 
 
-def swarm_view(swarm, now, cost=None):
+def _legacy_swarm_view(swarm, now, cost=None):
     """The `swarm` key of the view: None without a swarm, else the panel data (at most 8 newest board entries, text clipped to 80). Never raises."""
     try:
         if not isinstance(swarm, dict):
@@ -210,7 +210,7 @@ def _id(row):
     return row.get("session_id") or row.get("name") or row.get("id") if isinstance(row, dict) else None
 
 
-def merge(live, controller):
+def _legacy_merge(live, controller):
     """Worker sessions by id, once each: floor-live rows win for name/agent, controller rows for state/round_num/landed_sha/updated_at. Caretaker rows pass through for `merge_caretakers`, the one place that joins them."""
     out, cts = {}, []
     for row in _velocity._rows(live):
@@ -228,6 +228,63 @@ def merge(live, controller):
         merged.update({k: base[k] for k in ("name", "agent") if base.get(k) is not None})
         out[key] = merged
     return list(out.values()) + cts
+
+
+_FLEETKIT_HUD_VIEW = []   # S6f-2b: [module or None] once resolved (docs/fleetkit-cutover.md); tests reset it by slice assignment
+
+
+def _fleetkit_hud_view():
+    """fleetkit.hud.view, or None when it does not import. Resolved once, never raises (the fsm4 hook's idiom)."""
+    if _FLEETKIT_HUD_VIEW:
+        return _FLEETKIT_HUD_VIEW[0]
+    found = None
+    try:
+        for attempt in (1, 2):
+            try:
+                found = __import__("fleetkit.hud.view", fromlist=["merge"])
+                break
+            except ImportError:
+                root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+                if attempt == 2 or root in sys.path:
+                    raise
+                sys.path.insert(0, root)
+    except Exception as err:   # an absent package is the documented legacy case; any other import failure is said once
+        found = None
+        if not (isinstance(err, ModuleNotFoundError) and str(getattr(err, "name", "")).startswith("fleetkit")):
+            sys.stderr.write("fleetkit.hud.view did not import (%s: %s); the legacy bodies answer\n" % (type(err).__name__, err))
+    _FLEETKIT_HUD_VIEW.append(found)
+    return found
+
+
+def _stderr_line(text):
+    print(text, file=sys.stderr)
+
+
+def _via_fleetkit(name, legacy, args, kwargs=None):
+    """The fleetkit function when there is one, else the legacy body; every unexpected fleetkit failure is noted on stderr, then the legacy body answers."""
+    mod = _fleetkit_hud_view()
+    if mod is None:
+        return legacy(*args)
+    try:
+        return getattr(mod, name)(*args, **(kwargs or {}))
+    except Exception as err:
+        sys.stderr.write("fleetkit %s failed (%s: %s); the legacy body answered\n" % (name, type(err).__name__, err))
+        return legacy(*args)
+
+
+def merge_caretakers(rows):
+    """One row per Caretaker, by session id (delegates to fleetkit when it imports)."""
+    return _via_fleetkit("merge_caretakers", _legacy_merge_caretakers, (rows,))
+
+
+def swarm_view(swarm, now, cost=None):
+    """The `swarm` key of the view (delegates to fleetkit when it imports; its note goes to stderr as the legacy body does). Never raises."""
+    return _via_fleetkit("swarm_view", _legacy_swarm_view, (swarm, now, cost), {"note": _stderr_line})
+
+
+def merge(live, controller):
+    """Worker sessions by id, once each (delegates to fleetkit when it imports)."""
+    return _via_fleetkit("merge", _legacy_merge, (live, controller))
 
 
 def collect(state_dir, get):
