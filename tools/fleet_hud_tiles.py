@@ -161,11 +161,11 @@ def _legacy_work_key(row):
     return "%s|%s" % (_str(row.get("repo")), name) if name else ""
 
 
-def group_attempts(rows):
+def _legacy_group_attempts(rows):
     """Groups [{key, attempts}] with the attempts of one task newest-first. Newest = greatest updated_at/started_at, else highest retry suffix, else later input position. Stable and deterministic; a row with no name is its own group."""
     groups, order = {}, []
     for pos, row in enumerate(_rows(rows)):
-        key = work_key(row) or "\0%d" % pos
+        key = _legacy_work_key(row) or "\0%d" % pos
         if key not in groups:
             groups[key] = []
             order.append(key)
@@ -180,33 +180,33 @@ def group_attempts(rows):
             for k in order]
 
 
-def _tile(row, owners):
-    ident, status = _name(row), tile_status(row)
+def _legacy_tile(row, owners):
+    ident, status = _name(row), _legacy_tile_status(row)
     repo = _str(row.get("repo"))
     owner = owners.get(ident, owners.get(repo))
     owner = owner if isinstance(owner, str) and owner else None
     rnd = _round(row)
     tip = "%s | %s | round %s | %s" % (ident or "?", _state(row) or "unknown", rnd if rnd is not None else "?", repo or "?")
-    return {"id": ident, "status": status, "fill": FILL[status], "border": accent_for(owner) if owner else MUTED, "tooltip": tip,
+    return {"id": ident, "status": status, "fill": FILL[status], "border": _legacy_accent_for(owner) if owner else MUTED, "tooltip": tip,
             "title": ident, "round": rnd, "repo": repo, "owner": owner,
             "branch": _str(row.get("ref")), "sha": _str(row.get("landed_sha")) or _str(row.get("candidate_sha")),
             "exit_reason": _str(row.get("exit_reason"))}
 
 
-def work_tiles(rows, caretakers):
+def _legacy_work_tiles(rows, caretakers):
     """ONE primary tile per task (group_attempts), sorted stably by id then input order: {id, status, fill, border, tooltip, title, round, repo, owner, branch, sha, exit_reason, attempt, prior_attempts}.
     The tile is the latest attempt's; `attempt` is the number of attempts and `prior_attempts` the older ones newest-first as {id, status, tooltip, updated_at} ([] when single). The tooltip is display text only.
     `caretakers` maps a repo (or session id) to the owning caretaker name; border is that caretaker's accent, neutral (MUTED) when no caretaker owns the row.
     Grouping is display-only: fleet_hud_velocity is given the raw rows."""
     owners = caretakers if isinstance(caretakers, dict) else {}
     out = []
-    for g in group_attempts(rows):
+    for g in _legacy_group_attempts(rows):
         latest, *older = g["attempts"]
-        tile = _tile(latest, owners)
+        tile = _legacy_tile(latest, owners)
         tile["attempt"] = len(g["attempts"])
         tile["prior_attempts"] = []
         for r in older:
-            p = _tile(r, owners)
+            p = _legacy_tile(r, owners)
             tile["prior_attempts"].append({"id": p["id"], "status": p["status"], "tooltip": p["tooltip"], "updated_at": r.get("updated_at")})
         out.append(tile)
     return sorted(out, key=lambda t: t["id"])
@@ -271,3 +271,18 @@ def caretaker_key(name, statuses):
 def work_key(row):
     """The identity of a task across retries (delegates to fleetkit when it imports)."""
     return _via_fleetkit("work_key", _legacy_work_key, row)
+
+
+def group_attempts(rows):
+    """Groups [{key, attempts}] with the attempts of one task newest-first (delegates to fleetkit when it imports)."""
+    return _via_fleetkit("group_attempts", _legacy_group_attempts, rows)
+
+
+def _tile(row, owners):
+    """One tile of a row (delegates to fleetkit when it imports)."""
+    return _via_fleetkit("_tile", _legacy_tile, row, owners)
+
+
+def work_tiles(rows, caretakers):
+    """ONE primary tile per task, sorted stably by id (delegates to fleetkit when it imports; the full contract is in `_legacy_work_tiles`)."""
+    return _via_fleetkit("work_tiles", _legacy_work_tiles, rows, caretakers)

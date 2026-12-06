@@ -49,11 +49,20 @@ def hct_calls(mod, prefix):
     return out
 
 
+def hct_group_calls(mod, prefix):
+    rows = [r for r in HCT_ROWS if isinstance(r, dict)]
+    owners = {"widget-api-r2": "widget-api", "r": "acme"}
+    return [getattr(mod, prefix + "group_attempts")(rows), getattr(mod, prefix + "group_attempts")(None),
+            getattr(mod, prefix + "work_tiles")(rows, owners), getattr(mod, prefix + "work_tiles")(rows, None),
+            [getattr(mod, "_legacy_tile" if prefix else "_tile")(r, owners) for r in rows]]
+
+
 class HctDelegates(unittest.TestCase):
     def test_equal_to_legacy_and_uses_fleetkit(self):
         mod = hct_load()
         with hct_stderr() as err:
             self.assertEqual(hct_calls(mod, ""), hct_calls(mod, "_legacy_"))
+            self.assertEqual(hct_group_calls(mod, ""), hct_group_calls(mod, "_legacy_"))
         self.assertEqual(err.getvalue(), "")
         self.assertIsNotNone(mod._fleetkit_hud_tiles())
 
@@ -65,12 +74,18 @@ class HctDelegates(unittest.TestCase):
             accent_for = staticmethod(lambda name: "hct-sentinel-accent")
             caretaker_key = staticmethod(lambda name, statuses: {"hct": [name, statuses]})
             work_key = staticmethod(lambda row: "hct-sentinel-key")
+            group_attempts = staticmethod(lambda rows: "hct-sentinel-groups")
+            _tile = staticmethod(lambda row, owners: "hct-sentinel-tile")
+            work_tiles = staticmethod(lambda rows, caretakers: "hct-sentinel-tiles")
         mod._FLEETKIT_HUD_TILES[:] = [Stub()]
         with hct_stderr() as err:
             self.assertEqual(mod.tile_status({}), "hct-sentinel-status")
             self.assertEqual(mod.accent_for("a"), "hct-sentinel-accent")
             self.assertEqual(mod.caretaker_key("a", ["b"]), {"hct": ["a", ["b"]]})
             self.assertEqual(mod.work_key({}), "hct-sentinel-key")
+            self.assertEqual(mod.group_attempts([]), "hct-sentinel-groups")
+            self.assertEqual(mod._tile({}, {}), "hct-sentinel-tile")
+            self.assertEqual(mod.work_tiles([], {}), "hct-sentinel-tiles")
         self.assertEqual(err.getvalue(), "")
 
     def test_resolver_caches(self):
@@ -86,6 +101,7 @@ class HctFallsBack(unittest.TestCase):
         mod._FLEETKIT_HUD_TILES[:] = [None]
         with hct_stderr() as err:
             self.assertEqual(hct_calls(mod, ""), hct_calls(mod, "_legacy_"))
+            self.assertEqual(hct_group_calls(mod, ""), hct_group_calls(mod, "_legacy_"))
         self.assertEqual(err.getvalue(), "")
 
     def test_raising_function_writes_one_line_each_time(self):
@@ -104,6 +120,22 @@ class HctFallsBack(unittest.TestCase):
         lines = err.getvalue().splitlines()
         self.assertEqual(len(lines), 2)
         self.assertIn("tile_status", lines[0])
+        self.assertIn("RuntimeError: boom", lines[0])
+
+    def test_raising_function_writes_one_line_and_legacy_answers(self):
+        mod = hct_load()
+
+        class Boom:
+            def _tile(self, row, owners):
+                raise RuntimeError("boom")
+        mod._FLEETKIT_HUD_TILES[:] = [Boom()]
+        row = {"name": "widget-api", "repo": "acme-org/widget-service", "state": "running"}
+        with hct_stderr() as err:
+            got = mod._tile(row, {"acme-org/widget-service": "acme"})
+        self.assertEqual(got, mod._legacy_tile(row, {"acme-org/widget-service": "acme"}))
+        lines = err.getvalue().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("_tile", lines[0])
         self.assertIn("RuntimeError: boom", lines[0])
 
 
