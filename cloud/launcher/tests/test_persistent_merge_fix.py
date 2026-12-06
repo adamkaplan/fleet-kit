@@ -20,6 +20,7 @@ import test_persistent_orchestrator as po  # noqa: E402
 
 cw, mutant, ROOT = po.cw, po.mutant, po.ROOT
 BIN_SWITCHBOARD_TEST = os.path.join(ROOT, "bin", "test-switchboard")
+CASES_TEST = os.path.join(ROOT, "tests", "switchboard", "test_cases_50.py")   # where TestLaunchRefusedMessage lives (S7al)
 ROW_LINE = '''            ' > getattr(args, "persistent", Fa|return EXIT_USAGE': (B + ["--persistent"], []),'''   # the row alone: another row now follows it on the same line (#2365)
 RESULT = "refused before any pod exists: it says nothing was created"
 ENTRY_LINES = ["        '--persistent is only for --age': '%s',\n" % RESULT, "        '--persistent does not combine ': '%s',\n" % RESULT]
@@ -51,10 +52,14 @@ class CopyRun(unittest.TestCase):
             if entry != "test-switchboard":
                 os.symlink(os.path.join(ROOT, "bin", entry), os.path.join(tmp, "bin", entry))
         target = os.path.join(tmp, "bin", "test-switchboard")
-        lines = text.splitlines()
-        # TwoRepoGH, TwoRepoCase and TestLaunchMemoryGate live in test_cases_26, bound by the head lines
-        i2 = next(i for i, l in enumerate(lines) if l.startswith("class TestLaunchRefusedMessage("))
-        i3 = next(i for i in range(i2 + 1, len(lines)) if lines[i].startswith("class "))
+        # `text` is tests/switchboard/test_cases_50.py (the class under test, maybe mutated); the head and the tail come from bin/test-switchboard
+        cases = text.splitlines()
+        i2 = next(i for i, l in enumerate(cases) if l.startswith("class TestLaunchRefusedMessage("))
+        i3 = next(i for i in range(i2 + 1, len(cases)) if cases[i].startswith("class "))
+        first = next(i for i, l in enumerate(cases) if l.startswith("class "))
+        imports = [l for l in cases[1:first] if l.strip() and not l.startswith(("sys.path.insert(0, str(Path(__file__)", "__file__ ="))]
+        with open(BIN_SWITCHBOARD_TEST) as f:
+            lines = f.read().splitlines()
         i4 = next(i for i, l in enumerate(lines) if l.startswith("def main(argv):"))
         i5 = next(i for i in range(i4 + 1, len(lines)) if lines[i].startswith("class "))
         i6 = next(i for i, l in enumerate(lines) if l.startswith('if __name__ == "__main__":'))
@@ -62,7 +67,7 @@ class CopyRun(unittest.TestCase):
         tail = "\n".join(lines[i4:i5] + lines[i6:]).replace(
             "    suite = loader.loadTestsFromModule(sys.modules[__name__])",
             "    suite = unittest.TestSuite([loader.loadTestsFromTestCase(TestLaunchRefusedMessage)])")
-        body = "\n".join(head + ["SCENARIO_REPORTS = []"] + lines[i2:i3]) + "\n" + tail + "\n"
+        body = "\n".join(head + imports + ["SCENARIO_REPORTS = []"] + cases[i2:i3]) + "\n" + tail + "\n"
         body = body.replace(
             'mock.patch.object(sb.V2Client, "session_get", lambda self, sid:',
             'mock.patch.object(sb.V2Client, "session_get", lambda v2_self, sid, _real=sb.V2Client.session_get: _real(v2_self, sid) if sid != "ses_x" else'
@@ -81,7 +86,7 @@ class CopyRun(unittest.TestCase):
             return first.result(), second.result()
 
     def source(self):
-        with open(BIN_SWITCHBOARD_TEST) as f:
+        with open(CASES_TEST) as f:
             return f.read()
 
 
