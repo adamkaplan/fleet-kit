@@ -67,3 +67,4 @@ switchboard/land.py
 switchboard/land_gate.py
 switchboard/caretaker.py
 switchboard/fsm4_shadow_hook.py
+switchboard/launch_queue.py

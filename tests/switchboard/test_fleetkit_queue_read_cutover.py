@@ -27,7 +27,7 @@ def lqc_namespace():
     record_json = __import__("importlib.util").util.spec_from_file_location("lqc_record_json", str(LQC_ROOT / "bin" / "record_json.py"))
     mod = __import__("importlib.util").util.module_from_spec(record_json)
     record_json.loader.exec_module(mod)
-    src = (LQC_ROOT / "bin" / "switchboard" / "reminders.py").read_text()
+    src = (LQC_ROOT / "bin" / "switchboard" / "launch_queue.py").read_text() + "\n" + (LQC_ROOT / "bin" / "switchboard" / "reminders.py").read_text()   # _fleetkit_import and _fleetkit_note stay in reminders.py
 
     class LqcFactError(Exception):
         pass

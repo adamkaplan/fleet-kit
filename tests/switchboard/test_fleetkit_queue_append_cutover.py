@@ -24,7 +24,7 @@ LQW_HASH = "ab" * 32
 
 def lqw_namespace():
     import fleetkit.switchboard.launch_queue  # noqa: F401
-    src = (LQW_ROOT / "bin" / "switchboard" / "reminders.py").read_text()
+    src = (LQW_ROOT / "bin" / "switchboard" / "launch_queue.py").read_text() + "\n" + (LQW_ROOT / "bin" / "switchboard" / "reminders.py").read_text()   # _fleetkit_import and _fleetkit_note stay in reminders.py
 
     class LqwFactError(Exception):
         pass

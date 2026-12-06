@@ -1,4 +1,4 @@
-"""fleetkit.switchboard.launch_queue: parity with the real queue store in bin/switchboard/reminders.py (parsed with ast, never imported)."""
+"""fleetkit.switchboard.launch_queue: parity with the real queue store in bin/switchboard/launch_queue.py (parsed with ast, never imported)."""
 from __future__ import annotations
 
 import ast
@@ -56,7 +56,7 @@ def _lq_real():
     decision_core = _lq_load_path("decision_core_real", _LQ_BIN / "decision_core.py")
     ns = {"json": json, "os": os, "re": re, "datetime": _lq_datetime, "Path": Path, "FactError": QueueError,
           "load_module": lambda name: record_json, "iso": decision_core.iso}
-    sources = _lq_pick(_LQ_BIN / "switchboard" / "reminders.py", _LQ_CONSTS + _LQ_FUNCS)
+    sources = _lq_pick(_LQ_BIN / "switchboard" / "launch_queue.py", _LQ_CONSTS + _LQ_FUNCS)
     for name in _LQ_CONSTS + _LQ_FUNCS:
         assert name in sources, name
         exec(compile(sources[name], name, "exec"), ns)
