@@ -721,7 +721,7 @@ def _fleetkit_agents_verify():
                 found = __import__("fleetkit.switchboard.agents_verify", fromlist=["agent_body"])
                 break
             except ImportError:
-                root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+                root = next((d for d in (os.path.dirname(os.path.dirname(os.path.abspath(__file__))), os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))) if os.path.isdir(os.path.join(d, "fleetkit"))), os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
                 if attempt == 2 or root in _s.path:
                     raise
                 _s.path.insert(0, root)

@@ -95,7 +95,7 @@ def _fleetkit_v2_transport():
                 found = __import__("fleetkit.switchboard.v2_transport", fromlist=["without"])
                 break
             except ImportError:
-                root = _p.dirname(_p.dirname(_p.abspath(__file__)))
+                root = next((d for d in (_p.dirname(_p.dirname(_p.abspath(__file__))), _p.dirname(_p.dirname(_p.dirname(_p.abspath(__file__))))) if _p.isdir(_p.join(d, "fleetkit"))), _p.dirname(_p.dirname(_p.abspath(__file__))))
                 if attempt == 2 or root in _s.path:
                     raise
                 _s.path.insert(0, root)

@@ -1,0 +1,12 @@
+# Fleetkit resolver roots
+
+A guarded fleetkit resolver imports `fleetkit` from the repository root (where `fleetkit/` sits). A root one level off
+makes every call fall back silently to the legacy body.
+
+A part in `bin/switchboard/` runs in two places: standalone (its own `__file__`, three levels below the root) and exec'd
+inside the daemon entry `bin/fleet-switchboard` (its `__file__`, two levels below). Its resolver therefore tries both
+depths and takes the one that holds `fleetkit/`. Flat `bin/*.py`, `tools/*.py` and `bin/fleet-heartbeat` use two levels.
+
+`tests/switchboard/test_fleetkit_resolver_roots.py` finds every resolver by `ast`, evaluates it under each real
+`__file__` and imports `fleetkit` with only `bin/` on `sys.path`. It also pins that the two-dirname and three-dirname
+idioms are each wrong in one of the two contexts. That test is the list of files; this page does not repeat it.
