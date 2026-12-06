@@ -131,3 +131,7 @@ The merge gate (fk-t57): the pure gate predicates of `bin/merge_gate.py` are int
 
 **worker image content (fk-t66).** `cloud/worker/stage-fleetkit.sh -- <build command>` stages the repository's `fleetkit/` into `cloud/.stage/fleetkit` (untracked, git-ignored, removed by a trap on exit; it fails before the build when `fleetkit/` is missing) and the worker `Dockerfile` copies it to `/opt/fleetkit/fleetkit` with `PYTHONPATH=/opt/fleetkit`; no copy of `fleetkit/` is in git.
 The image content includes `fleetkit/` once the owner has built and rolled the image; the build, the publish and the roll are the owner's, and nothing here runs them.
+
+**bare install proof (fk-t68).** `tests/switchboard/test_fleetkit_cutover_bare_install.py` runs one wrapped function of every cut-over part or tool that has a guarded resolver (the files of `docs/fleetkit-resolver-audit.md`) over a temp tree twice, once with `fleetkit/` copied in and once without it, parts exec'd in the daemon entry's namespace as the assembler does.
+Outcome: in both runs the wrapper's answer is byte-identical to its `_legacy_*` body's, the run with `fleetkit/` absent writes nothing to standard error and loads no `fleetkit` module, and a resolver file with a legacy body and no case fails the test.
+This task changes no production file and installs or rolls nothing; the proof covers the absent-package case only, and a package that is present but fails to import keeps the stderr-then-fallback rule of the docker_reaper (fk-t82) paragraph.
