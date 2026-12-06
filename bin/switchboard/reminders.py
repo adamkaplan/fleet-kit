@@ -1028,24 +1028,24 @@ def next_tick(at, every, now):
     return _via_fleetkit("next_tick", _legacy_next_tick, at, every, now)
 
 
-def rearm_item(item, now):
+def _legacy_rearm_item(item, now):
     """The next tick of a delivered `--every` reminder, or None."""
     if not _is_number(item.get("every")) or item["every"] < GRID_SECONDS:
         return None
     return dict(item, id=uuid.uuid4().hex[:12], at=float(next_tick(item["at"], item["every"], now)), created=float(now))
 
 
-def note_self_wake(state_dir, name, now):
+def _legacy_note_self_wake(state_dir, name, now):
     """Remember that a self-set reminder reached `name` at `now` (read by `self_poll_chain`)."""
     with reminders_lock(state_dir):
         known = read_record_file(Path(state_dir) / SELF_WAKE_FILE)
         known = {k: v for k, v in (known if isinstance(known, dict) else {}).items()
                  if isinstance(v, dict) and _is_number(v.get("at")) and now - v["at"] < 2 * GRID_SECONDS}
         known[name] = {"at": float(now)}
-        write_text_atomic(Path(state_dir) / SELF_WAKE_FILE, json.dumps(known, sort_keys=True))
+        _legacy_write_text_atomic(Path(state_dir) / SELF_WAKE_FILE, json.dumps(known, sort_keys=True))
 
 
-def write_text_atomic(path, text):
+def _legacy_write_text_atomic(path, text):
     temp = path.with_name("%s.%d.tmp" % (path.name, os.getpid()))
     fd = os.open(str(temp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
     try:
@@ -1057,6 +1057,40 @@ def write_text_atomic(path, text):
     finally:
         if os.path.exists(str(temp)):
             os.unlink(str(temp))
+
+
+_FLEETKIT_REMINDERS_REARM = []   # fk-t02: [module or None] once resolved; tests reset it with clear()
+
+
+def _via_fleetkit_rearm(name, legacy, *args, **kwargs):
+    """The fleetkit function of fleetkit.switchboard.reminders_rearm when there is one, else the legacy body. A fleetkit refusal
+    becomes the daemon's ReminderError; any other failure writes one stderr line and the legacy body answers (owner decision
+    P15 of docs/fleetkit-cutover.md). Every function here is safe to repeat: the file write is one os.replace."""
+    mod = _fleetkit_import(_FLEETKIT_REMINDERS_REARM, "fleetkit.switchboard.reminders_rearm", "rearm_item")
+    fn = getattr(mod, name, None) if mod is not None else None
+    if fn is None:
+        return legacy(*args)
+    try:
+        return fn(*args, **kwargs)
+    except getattr(mod, "ReminderError", ()) as err:
+        raise ReminderError(str(err)) from None
+    except Exception as err:
+        _fleetkit_note(name, err)
+        return legacy(*args)
+
+
+def rearm_item(item, now):
+    """The next tick of a delivered `--every` reminder, or None (delegates to fleetkit when it imports)."""
+    return _via_fleetkit_rearm("rearm_item", _legacy_rearm_item, item, now, new_id=lambda: uuid.uuid4().hex[:12])
+
+
+def note_self_wake(state_dir, name, now):
+    """Remember that a self-set reminder reached `name` at `now` (read by `self_poll_chain`; delegates to fleetkit when it imports)."""
+    return _via_fleetkit_rearm("note_self_wake", _legacy_note_self_wake, state_dir, name, now, read_record=read_record_file, write=write_text_atomic)
+
+
+def write_text_atomic(path, text):
+    return _via_fleetkit_rearm("write_text_atomic", _legacy_write_text_atomic, path, text)
 
 
 def self_poll_chain(state_dir, sender, to, at, now, keyed):
