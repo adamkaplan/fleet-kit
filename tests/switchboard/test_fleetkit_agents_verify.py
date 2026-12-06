@@ -27,9 +27,13 @@ def av_real():
     for node in ast.parse(text).body:
         name = node.name if isinstance(node, (ast.FunctionDef, ast.ClassDef)) else (
             node.targets[0].id if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name) else None)
-        if name in AV_NAMES and name not in found:
+        legacy = name is not None and name.startswith("_legacy_") and name[len("_legacy_"):] in AV_NAMES   # fk-t81: the bodies are kept as _legacy_<name>
+        name = name[len("_legacy_"):] if legacy else name
+        if name in AV_NAMES and name not in found and (legacy or not isinstance(node, ast.FunctionDef)):
             found.add(name)
             exec(compile(ast.get_source_segment(text, node), name, "exec"), ns)
+            if legacy:
+                ns[name] = ns["_legacy_" + name]
     assert found == set(AV_NAMES), set(AV_NAMES) - found
     return ns
 

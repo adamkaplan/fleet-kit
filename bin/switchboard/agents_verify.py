@@ -86,7 +86,7 @@ def agents_found(runner, opencode, timeout):
         return "bad", "the service answered something that is not the agent list (%s)" % err
 
 
-def agent_body(text):
+def _legacy_agent_body(text):
     """The prose of an agent file: what follows its front matter (the model line, the permissions and the mode are in the front matter, so they are not compared)."""
     return text.split("\n---\n", 1)[1] if "\n---\n" in text else text
 
@@ -256,13 +256,13 @@ class CommentEditFailed(Exception):
         self.kind, self.detail = kind, detail
 
 
-def marked_name(body):
+def _legacy_marked_name(body):
     """The lane name of the first marker of the body (as the entry's signed_by_fleet reads it), or None."""
     found = MARKER.search(body) if isinstance(body, str) else None
     return found.group(1) if found else None
 
 
-def edit_one_line(text, limit=300):
+def _legacy_edit_one_line(text, limit=300):
     return " ".join(str(text or "").split())[:limit]
 
 
@@ -408,7 +408,7 @@ def merge_ref_base_head(runner, repo, number):
     return base, sha
 
 
-def merge_ref_line(base, parents, head, word_stale):
+def _legacy_merge_ref_line(base, parents, head, word_stale):
     first = parents[0]
     word = "fresh" if first == head else word_stale
     return "merge ref first parent %s, %s head %s: %s" % (first[:8], base, head[:8], word)
@@ -483,13 +483,13 @@ class RehearseError(ValueError):
     """A plan or report that cannot be read; the message is one plain line."""
 
 
-def rehearse_sentences_of(text):
+def _legacy_rehearse_sentences_of(text):
     """The sentences of `text` (whitespace folded) that are one of the rule's five, in the order they appear."""
     folded = " ".join(text.split())
     return [s for s in REHEARSE_RULE_SENTENCES if s in folded]
 
 
-def rehearse_section_of(text, heading=REHEARSE_HEADING):
+def _legacy_rehearse_section_of(text, heading=REHEARSE_HEADING):
     """The body of the markdown section whose heading line is `heading` (any level), up to the next heading; None when absent."""
     lines, body, inside = text.splitlines(), [], False
     for line in lines:
@@ -503,7 +503,7 @@ def rehearse_section_of(text, heading=REHEARSE_HEADING):
     return "\n".join(body) if inside else None
 
 
-def _rehearse_value(raw):
+def _legacy__rehearse_value(raw):
     raw = raw.strip()
     if len(raw) >= 2 and raw[0] == raw[-1] == '"':
         out = raw[1:-1].replace('\\"', '"').replace("\\\\", "\\").replace("\\n", "\n")
@@ -511,7 +511,7 @@ def _rehearse_value(raw):
     return raw
 
 
-def rehearse_find_block(plan_text):
+def _legacy_rehearse_find_block(plan_text):
     """The lines of the first fenced block of the plan whose first line is `rehearsal:`, or None."""
     if len(plan_text) > REHEARSE_MAX_PLAN_BYTES:
         raise RehearseError("the plan is larger than %d bytes" % REHEARSE_MAX_PLAN_BYTES)
@@ -529,11 +529,11 @@ def rehearse_find_block(plan_text):
     return None
 
 
-def rehearse_parse_plan(plan_text):
+def _legacy_rehearse_parse_plan(plan_text):
     """{"base": str, "pins": [{"file","old","new","why"}], "additions": [str], "tests": [str]} from the `rehearsal:` block of a plan.
     The subset: `key: value` lines, a list as `- item` lines, a pin as `- file: ...` followed by indented `old:`, `new:`, `why:` lines; a value may be a
     double-quoted string. Anything else is refused, naming the line."""
-    block = rehearse_find_block(plan_text)
+    block = _legacy_rehearse_find_block(plan_text)
     if block is None:
         raise RehearseError("the plan has no fenced block whose first line is `rehearsal:`")
     out, key, item = {"base": "", "pins": [], "additions": [], "tests": []}, None, None
@@ -545,7 +545,7 @@ def rehearse_parse_plan(plan_text):
         if match and not match.group(2) and len(match.group(1)) <= 2 and match.group(3) in out:
             key, item = match.group(3), None
             if key == "base":
-                out["base"] = _rehearse_value(match.group(4))
+                out["base"] = _legacy__rehearse_value(match.group(4))
             elif match.group(4):
                 raise RehearseError("rehearsal block line %d: `%s:` takes a list" % (number, key))
         elif key == "pins" and match:
@@ -555,9 +555,9 @@ def rehearse_parse_plan(plan_text):
                 out["pins"].append(item)
             if item is None or name not in ("file", "old", "new", "why"):
                 raise RehearseError("rehearsal block line %d: not a pin field" % number)
-            item[name] = _rehearse_value(match.group(4))
+            item[name] = _legacy__rehearse_value(match.group(4))
         elif key in ("additions", "tests") and bare:
-            out[key].append(_rehearse_value(bare.group(1)))
+            out[key].append(_legacy__rehearse_value(bare.group(1)))
         else:
             raise RehearseError("rehearsal block line %d: not in the documented subset" % number)
     if not out["base"]:
@@ -569,7 +569,7 @@ def rehearse_parse_plan(plan_text):
     return out
 
 
-def rehearse_kind_of(addition):
+def _legacy_rehearse_kind_of(addition):
     """The kind of change an addition is, one of REHEARSE_KINDS, or None. `command: x`, `fact key: x`, `test class: x`, a path under bin/ ending .py, a test file."""
     text = addition.strip()
     lowered = text.lower()
@@ -583,13 +583,13 @@ def rehearse_kind_of(addition):
     return None
 
 
-def rehearse_reached(guards, additions):
+def _legacy_rehearse_reached(guards, additions):
     """The entries of the guard list that the additions reach: an entry whose `reach` names the kind of at least one addition. Order of the list."""
-    kinds = {rehearse_kind_of(a) for a in additions} - {None}
+    kinds = {_legacy_rehearse_kind_of(a) for a in additions} - {None}
     return [g for g in guards if kinds & set(g.get("reach", ()))]
 
 
-def rehearse_check_guards(data):
+def _legacy_rehearse_check_guards(data):
     """The guard list as entries, or RehearseError for a list that is not a list of entries with a class, a file, a purpose, kinds and a one-process flag."""
     if not isinstance(data, list):
         raise RehearseError("the guard list is not a list")
@@ -601,10 +601,10 @@ def rehearse_check_guards(data):
     return data
 
 
-def rehearse_brief(plan_text, guards):
+def _legacy_rehearse_brief(plan_text, guards):
     """The rehearse_brief of a rehearsal pod, as text."""
-    plan = rehearse_parse_plan(plan_text)
-    reach = rehearse_reached(rehearse_check_guards(guards), plan["additions"])
+    plan = _legacy_rehearse_parse_plan(plan_text)
+    reach = _legacy_rehearse_reached(_legacy_rehearse_check_guards(guards), plan["additions"])
     lines = ["REHEARSAL BRIEF (no commit, no push)", "", "Base: %s" % plan["base"], "", "Pins to attempt (%d):" % len(plan["pins"])]
     lines += ["  %d. file: %s | old: %s | new: %s | why: %s" % (n, p["file"], p["old"], p["new"], p["why"]) for n, p in enumerate(plan["pins"], 1)]
     lines += ["", "Additions to attempt (%d):" % len(plan["additions"])] + ["  - %s" % a for a in plan["additions"]]
@@ -620,7 +620,7 @@ def rehearse_brief(plan_text, guards):
     return "\n".join(lines)
 
 
-def rehearse_read_report(text):
+def _legacy_rehearse_read_report(text):
     """(branch, rows) from a report: a line `branch: <name>`, then the table header and one row per line of 4 cells. Raises RehearseError (one line) for an
     empty report, no branch, no table or a row without its 4 cells. The text of a row is kept as text."""
     if not text.strip():
@@ -645,7 +645,7 @@ def rehearse_read_report(text):
     return branch, rows
 
 
-def rehearse_render_table(rows):
+def _legacy_rehearse_render_table(rows):
     """The table, one line per row."""
     return "\n".join([" | ".join(REHEARSE_TABLE_HEADER)] + [" | ".join(r) for r in rows])
 
@@ -704,3 +704,121 @@ def add_rehearse_parsers(sub):
     read.add_argument("report", help="The pod's report file")
     read.add_argument("--plan", required=True, help="The plan file")
     read.add_argument("--repo", default=".", help="The repository whose origin is asked (default: the current directory)")
+
+
+_FLEETKIT_AGENTS_VERIFY = []   # fk-t81: [module or None] once resolved (docs/fleetkit-cutover.md); tests reset it by slice assignment
+
+
+def _fleetkit_agents_verify():
+    """fleetkit.switchboard.agents_verify, or None when it does not import. Resolved once, never raises (the reminders idiom)."""
+    if _FLEETKIT_AGENTS_VERIFY:
+        return _FLEETKIT_AGENTS_VERIFY[0]
+    found = None
+    import sys as _s
+    try:
+        for attempt in (1, 2):
+            try:
+                found = __import__("fleetkit.switchboard.agents_verify", fromlist=["agent_body"])
+                break
+            except ImportError:
+                root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+                if attempt == 2 or root in _s.path:
+                    raise
+                _s.path.insert(0, root)
+    except Exception as err:   # absent fleetkit is the documented legacy case; any other import failure is said once
+        found = None
+        if not (isinstance(err, ModuleNotFoundError) and str(getattr(err, "name", "")).startswith("fleetkit")):
+            _s.stderr.write("fleetkit.switchboard.agents_verify did not import (%s: %s); the legacy bodies answer\n" % (type(err).__name__, err))
+    _FLEETKIT_AGENTS_VERIFY.append(found)
+    return found
+
+
+def _via_fleetkit_agents_verify(name, legacy, *args):
+    """The fleetkit function when there is one, else the legacy body. Every fleetkit failure is noted on standard error, then the legacy body answers
+    (and raises its own RehearseError with its own message: fleetkit's error class never reaches a caller). The functions are pure, so nothing was written."""
+    mod = _fleetkit_agents_verify()
+    fn = getattr(mod, name, None) if mod is not None else None
+    if fn is None:
+        return legacy(*args)
+    try:
+        return fn(*args)
+    except Exception as err:
+        answer = legacy(*args)   # a caller's bad argument fails here too, with the legacy error and no note: the fault is not fleetkit's
+        import sys as _s
+        _s.stderr.write("fleetkit %s failed (%s: %s); the legacy body answered\n" % (name, type(err).__name__, err))
+        return answer
+
+
+def agent_body(text):
+    """agent_body (delegates to fleetkit when it imports)."""
+    return _via_fleetkit_agents_verify("agent_body", _legacy_agent_body, text)
+
+
+def marked_name(body):
+    """marked_name (delegates to fleetkit when it imports)."""
+    return _via_fleetkit_agents_verify("marked_name", _legacy_marked_name, body)
+
+
+def edit_one_line(text, limit=300):
+    """edit_one_line (delegates to fleetkit when it imports)."""
+    return _via_fleetkit_agents_verify("edit_one_line", _legacy_edit_one_line, text, limit)
+
+
+def merge_ref_line(base, parents, head, word_stale):
+    """merge_ref_line (delegates to fleetkit when it imports)."""
+    return _via_fleetkit_agents_verify("merge_ref_line", _legacy_merge_ref_line, base, parents, head, word_stale)
+
+
+def rehearse_sentences_of(text):
+    """rehearse_sentences_of (delegates to fleetkit when it imports)."""
+    return _via_fleetkit_agents_verify("rehearse_sentences_of", _legacy_rehearse_sentences_of, text)
+
+
+def rehearse_section_of(text, heading=REHEARSE_HEADING):
+    """rehearse_section_of (delegates to fleetkit when it imports)."""
+    return _via_fleetkit_agents_verify("rehearse_section_of", _legacy_rehearse_section_of, text, heading)
+
+
+def _rehearse_value(raw):
+    """_rehearse_value (delegates to fleetkit when it imports)."""
+    return _via_fleetkit_agents_verify("_rehearse_value", _legacy__rehearse_value, raw)
+
+
+def rehearse_find_block(plan_text):
+    """rehearse_find_block (delegates to fleetkit when it imports)."""
+    return _via_fleetkit_agents_verify("rehearse_find_block", _legacy_rehearse_find_block, plan_text)
+
+
+def rehearse_parse_plan(plan_text):
+    """rehearse_parse_plan (delegates to fleetkit when it imports)."""
+    return _via_fleetkit_agents_verify("rehearse_parse_plan", _legacy_rehearse_parse_plan, plan_text)
+
+
+def rehearse_kind_of(addition):
+    """rehearse_kind_of (delegates to fleetkit when it imports)."""
+    return _via_fleetkit_agents_verify("rehearse_kind_of", _legacy_rehearse_kind_of, addition)
+
+
+def rehearse_reached(guards, additions):
+    """rehearse_reached (delegates to fleetkit when it imports)."""
+    return _via_fleetkit_agents_verify("rehearse_reached", _legacy_rehearse_reached, guards, additions)
+
+
+def rehearse_check_guards(data):
+    """rehearse_check_guards (delegates to fleetkit when it imports)."""
+    return _via_fleetkit_agents_verify("rehearse_check_guards", _legacy_rehearse_check_guards, data)
+
+
+def rehearse_brief(plan_text, guards):
+    """rehearse_brief (delegates to fleetkit when it imports)."""
+    return _via_fleetkit_agents_verify("rehearse_brief", _legacy_rehearse_brief, plan_text, guards)
+
+
+def rehearse_read_report(text):
+    """rehearse_read_report (delegates to fleetkit when it imports)."""
+    return _via_fleetkit_agents_verify("rehearse_read_report", _legacy_rehearse_read_report, text)
+
+
+def rehearse_render_table(rows):
+    """rehearse_render_table (delegates to fleetkit when it imports)."""
+    return _via_fleetkit_agents_verify("rehearse_render_table", _legacy_rehearse_render_table, rows)

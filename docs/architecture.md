@@ -273,6 +273,7 @@ A site is listed by the function it sits in and its kind, with a count: `import(
 | `fleet-switchboard` | `_brief_advisory:exec_module` | 1 | uses an identifier of the import machinery (exec_module) |
 | `fleet-switchboard` | `_brief_advisory:import(importlib)` | 1 | imports a module that can load code by name, or one of its identifiers |
 | `fleet-switchboard` | `_brief_advisory:importlib` | 2 | uses the module object (a call, an attribute, an argument) |
+| `switchboard/agents_verify.py` | `_fleetkit_agents_verify:__import__(relative)` | 1 | the one guarded import of the pure agents-verify functions (`fleetkit.switchboard.agents_verify`), tried again once with the repository root on `sys.path`; a failure takes the legacy bodies |
 | `switchboard/alert_labels.py` | `_fleetkit_alert_labels:__import__(relative)` | 1 | the one guarded import of the pure alert-line functions (`fleetkit.switchboard.alert_labels`), tried again once with the repository root on `sys.path`; a failure takes the legacy bodies |
 | `switchboard/facts.py` | `_fleetkit_facts:__import__(relative)` | 1 | the one guarded import of the pure disk-guard functions (`fleetkit.switchboard.facts`), tried again once with the repository root on `sys.path`; a failure takes the legacy bodies |
 | `switchboard/triage.py` | `_fleetkit_triage:__import__(relative)` | 1 | the one guarded import of the pure triage functions (`fleetkit.switchboard.triage`), tried again once with the repository root on `sys.path`; a failure takes the legacy bodies |
