@@ -917,7 +917,7 @@ class ReminderFacts:
         return facts
 
 
-def reminder_bound(config, item):
+def _legacy_reminder_bound(config, item):
     """#1728: the bound in SECONDS of a due reminder: `checkpoint_bound_minutes` (default 5) for one a launch checkpoint set (its condition names
     the worker, or the overdue one to its boss), else `reminder_bound_minutes` (default 10)."""
     condition = item.get("condition") if isinstance(item.get("condition"), dict) else {}
@@ -927,7 +927,7 @@ def reminder_bound(config, item):
     return (minutes if _is_number(minutes) and minutes >= 0 else default) * 60
 
 
-def late_reminder_counts(state_dir, config, now):
+def _legacy_late_reminder_counts(state_dir, config, now):
     """#1728: {lane: reminders delivered LATER than their bound in the last 24 hours}, from the audit lines. Each `reminder.add` (id, `at`, recipient)
     is paired with the FIRST `v2.synthetic` line whose keys hold `reminder:<id>`; delivery minus `at` is compared with `reminder_bound`."""
     from datetime import datetime
@@ -966,12 +966,12 @@ def late_reminder_counts(state_dir, config, now):
     for item_id, (lane, due, item) in added.items():
         counts.setdefault(lane, 0)
         sent = delivered.get(item_id)
-        if due is not None and sent is not None and sent >= now - 86400 and sent - due > reminder_bound(config, item):
+        if due is not None and sent is not None and sent >= now - 86400 and sent - due > _legacy_reminder_bound(config, item):
             counts[lane] += 1
     return counts
 
 
-def late_reminder_worst(state_dir, now):
+def _legacy_late_reminder_worst(state_dir, now):
     """{lane: worst lateness in seconds (0 when on time)} for reminders delivered in the last 24 hours, from the audit tail."""
     from datetime import datetime
     parse = load_module("record_json").parse_bounded
@@ -1013,11 +1013,11 @@ def late_reminder_worst(state_dir, now):
     return worst
 
 
-def late_reminder_lines(state_dir, config, now):
+def _legacy_late_reminder_lines(state_dir, config, now):
     """One `status` line per lane: how many reminders came later than their bound in the last 24 hours, and the worst lateness."""
-    worst = late_reminder_worst(state_dir, now)
+    worst = _legacy_late_reminder_worst(state_dir, now)
     return ["      reminders  %s: %d later than the bound in 24h, worst %dm" % (lane, n, int(worst.get(lane, 0) // 60))
-            for lane, n in sorted(late_reminder_counts(state_dir, config, now).items())]
+            for lane, n in sorted(_legacy_late_reminder_counts(state_dir, config, now).items())]
 
 
 # ---- #2544: recurring reminders sit on the 15-minute UTC grid; a one-off stays exact
@@ -1524,3 +1524,37 @@ def ci_queue_platform_paths(path):
 
 def ci_queue_workflow_jobs(directory):
     return _via_fleetkit_ci_queue("ci_queue_workflow_jobs", _legacy_ci_queue_workflow_jobs, directory)
+
+
+_FLEETKIT_REMINDERS_LATE = []   # fk-t08: [module or None] once resolved; tests reset it with clear()
+
+
+def _via_fleetkit_late(name, legacy, *args, parsed=False):
+    """The fleetkit function of fleetkit.switchboard.reminders_late when there is one, else the legacy body; any fleetkit failure writes one
+    stderr line and the legacy body answers (owner decision P15 of docs/fleetkit-cutover.md). The readers only read the audit tail, so a
+    fallback repeats no write."""
+    mod = _fleetkit_import(_FLEETKIT_REMINDERS_LATE, "fleetkit.switchboard.reminders_late", "late_reminder_lines")
+    fn = getattr(mod, name, None) if mod is not None else None
+    if fn is None:
+        return legacy(*args)
+    try:
+        return fn(*args, parse=load_module("record_json").parse_bounded) if parsed else fn(*args)   # the daemon's own bounded parser decides which audit lines count
+    except Exception as err:
+        _fleetkit_note(name, err)
+        return legacy(*args)
+
+
+def reminder_bound(config, item):
+    return _via_fleetkit_late("reminder_bound", _legacy_reminder_bound, config, item)
+
+
+def late_reminder_counts(state_dir, config, now):
+    return _via_fleetkit_late("late_reminder_counts", _legacy_late_reminder_counts, state_dir, config, now, parsed=True)
+
+
+def late_reminder_worst(state_dir, now):
+    return _via_fleetkit_late("late_reminder_worst", _legacy_late_reminder_worst, state_dir, now, parsed=True)
+
+
+def late_reminder_lines(state_dir, config, now):
+    return _via_fleetkit_late("late_reminder_lines", _legacy_late_reminder_lines, state_dir, config, now, parsed=True)
