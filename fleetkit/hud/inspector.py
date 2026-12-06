@@ -1,6 +1,6 @@
 """fleetkit.hud.inspector: the pure Work Inspector model of the Fleet HUD (extracted from tools/fleet_hud_inspector.py).
 
-The tools keep their own copy until the wiring slice; parity is checked in tests/switchboard/test_fleetkit_hud_inspector.py.
+The wiring state of the tool is in docs/fleetkit-cutover.md (S6f-2d); parity is checked in tests/switchboard/test_fleetkit_hud_inspector.py.
 No I/O, no clock, nothing raises. inspector(row, findings_text, wake_evidence) returns
 {id, title, metadata, exit_reason, artifacts, stages, tabs}; text is stripped of terminal escapes and clipped, never redacted."""
 from __future__ import annotations

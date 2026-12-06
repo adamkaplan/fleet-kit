@@ -20,11 +20,15 @@ def hi_real():
     keep = []
     for node in ast.parse(text).body:
         if isinstance(node, ast.FunctionDef):
+            if node.name in ("_fleetkit_hud_inspector", "_via_fleetkit", "adapt_findings", "exit_reason", "inspector"):
+                continue   # the cutover wrappers (S6f-2d): the parity is with the legacy bodies
             keep.append(ast.get_source_segment(text, node))
         elif isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name) and node.targets[0].id in ("STAGE_NAMES", "_ANSI", "_CTRL"):
             keep.append(ast.get_source_segment(text, node))
     ns = {"re": re, "_STUCK": hi_tiles._STUCK, "_LANDED": hi_tiles._LANDED, "_QUEUED": hi_tiles._QUEUED}
     exec("\n\n".join(keep), ns)
+    for name in [n for n in ns if n.startswith("_legacy_")]:
+        ns[name[len("_legacy_"):]] = ns[name]
     return ns
 
 

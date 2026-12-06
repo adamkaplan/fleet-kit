@@ -348,7 +348,7 @@ switchboard (fk-t49): `fleetkit/switchboard/v2_transport.py` holds the pure shap
 
 hud (S6c-1): `fleetkit/hud/tiles.py` is the pure HUD tile model, checked in `tests/switchboard/test_fleetkit_hud_tiles.py`; the status is kept in the module docstring.
 hud (S6c-2): `fleetkit/hud/view.py` is the pure HUD view builder, extracted with parity tests in `tests/switchboard/test_fleetkit_hud_view.py`; the tools still use their own copies; the plan for them is in the module docstring.
-hud (inspector): `fleetkit/hud/inspector.py` is the pure Work Inspector model, extracted with parity tests in `tests/switchboard/test_fleetkit_hud_inspector.py`; the tools still use their own copy.
+hud (inspector): `fleetkit/hud/inspector.py` is the pure Work Inspector model, extracted with parity tests in `tests/switchboard/test_fleetkit_hud_inspector.py`; the wiring state of the tool is in `docs/fleetkit-cutover.md` (S6f-2d).
 hud (velocity): `fleetkit/hud/velocity.py` is the pure Velocity panel model, extracted with parity tests in `tests/switchboard/test_fleetkit_hud_velocity.py`; `tools/fleet_hud_velocity.py` delegates to it (S6f-2c, `docs/fleetkit-cutover.md`) and keeps its `_legacy_` bodies until the removal slice.
 
 floor (S5a): `fleetkit/floor/health.py` is the pure pane-liveness model of the heartbeat, extracted with parity tests against `bin/fleet-heartbeat` in `tests/switchboard/test_fleetkit_floor_health.py`; the copy ends when slice S5c points the heartbeat at it and deletes its own; the status is kept in the module docstring.

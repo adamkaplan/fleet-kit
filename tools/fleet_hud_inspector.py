@@ -7,6 +7,7 @@ repair, landed), each {name, state: done|active|failed|pending, detail}, derived
 output text. Text is already redacted upstream: it is stripped of terminal escapes and clipped, never redacted."""
 import importlib.util
 import re
+import sys
 from pathlib import Path
 
 _spec = importlib.util.spec_from_file_location("fleet_hud_tiles", Path(__file__).with_name("fleet_hud_tiles.py"))
@@ -38,7 +39,7 @@ def _round(row):
     return None
 
 
-def adapt_findings(text, limit=2048):
+def _legacy_adapt_findings(text, limit=2048):
     """Strip ANSI escapes and control characters; clip to limit characters on a line boundary."""
     if not isinstance(text, str):
         return None
@@ -80,7 +81,7 @@ def _reason(line, key):
     return m.group(1).strip() if m else None
 
 
-def exit_reason(row, text=None):
+def _legacy_exit_reason(row, text=None):
     """One line saying why the work stopped, or None."""
     f = _facts(text)
     if f["terminal"]:
@@ -159,7 +160,7 @@ def _console(wake, n=20):
     return "\n".join(lines[-n:]) if lines else None
 
 
-def inspector(row, findings_text=None, wake_evidence=None):
+def _legacy_inspector(row, findings_text=None, wake_evidence=None):
     unreadable = not isinstance(row, dict)
     row = {} if unreadable else row
     sid = _get(row, "session_id", "name", "id")
@@ -177,12 +178,74 @@ def inspector(row, findings_text=None, wake_evidence=None):
     wake = _join(wake_evidence)
     both = "\n".join(x for x in (evidence, wake) if x)
     return {"id": sid, "title": " ".join(x for x in (meta["repo"], meta["ref"]) if x) or sid, "metadata": meta,
-            "exit_reason": exit_reason(row, both),
+            "exit_reason": _legacy_exit_reason(row, both),
             "artifacts": _artifacts(row), "stages": _stages(row, both),
-            "tabs": {"summary": "\n".join(summary), "findings": adapt_findings(evidence), "console": _console(wake)}}
+            "tabs": {"summary": "\n".join(summary), "findings": _legacy_adapt_findings(evidence), "console": _console(wake)}}
 
 
 def _join(w):
     if isinstance(w, (list, tuple)):
         return "\n".join(str(x) for x in w)
     return w if isinstance(w, str) else ""
+
+
+_FLEETKIT_HUD_INSPECTOR = []   # S6f-2d: [module or None] once resolved (docs/fleetkit-cutover.md); tests reset it by slice assignment
+
+
+def _fleetkit_hud_inspector():
+    """fleetkit.hud.inspector, or None when it does not import. Resolved once, never raises."""
+    if _FLEETKIT_HUD_INSPECTOR:
+        return _FLEETKIT_HUD_INSPECTOR[0]
+    found = None
+    try:
+        for attempt in (1, 2):
+            try:
+                found = __import__("fleetkit.hud.inspector", fromlist=["inspector"])
+                break
+            except ImportError:
+                root = str(Path(__file__).resolve().parent.parent)
+                if attempt == 2 or root in sys.path:
+                    raise
+                sys.path.insert(0, root)
+    except Exception as err:   # an absent package is the documented legacy case; any other import failure is said once
+        found = None
+        if not (isinstance(err, ModuleNotFoundError) and str(getattr(err, "name", "")).startswith("fleetkit")):
+            try:
+                sys.stderr.write("fleetkit.hud.inspector did not import (%s: %s); the legacy bodies answer\n" % (type(err).__name__, err))
+            except Exception:
+                pass
+    _FLEETKIT_HUD_INSPECTOR.append(found)
+    return found
+
+
+def _via_fleetkit(name, legacy, *args):
+    """The fleetkit function when there is one, else the legacy body; every fleetkit failure is noted on stderr, then the legacy body answers."""
+    mod = _fleetkit_hud_inspector()
+    fn = getattr(mod, name, None) if mod is not None else None
+    if fn is None:
+        return legacy(*args)
+    try:
+        return fn(*args)
+    except Exception as err:
+        try:
+            sys.stderr.write("fleetkit %s failed (%s: %s); the legacy body answered\n" % (name, type(err).__name__, err))
+        except Exception:
+            pass
+        return legacy(*args)
+
+
+def adapt_findings(text, limit=2048):
+    """Strip ANSI escapes and control characters; clip to limit characters on a line boundary (delegates to fleetkit when it imports)."""
+    return _via_fleetkit("adapt_findings", _legacy_adapt_findings, text, limit)
+
+
+def exit_reason(row, text=None):
+    """One line saying why the work stopped, or None (delegates to fleetkit when it imports)."""
+    return _via_fleetkit("exit_reason", _legacy_exit_reason, row, text)
+
+
+def inspector(row, findings_text=None, wake_evidence=None):
+    """The Work Inspector data of one session row (delegates to fleetkit when it imports; see the module docstring)."""
+    if not isinstance(row, dict):   # the legacy body answers an unreadable row with a warning, not an error: no fleetkit call, no stderr noise
+        return _legacy_inspector(row, findings_text, wake_evidence)
+    return _via_fleetkit("inspector", _legacy_inspector, row, findings_text, wake_evidence)
