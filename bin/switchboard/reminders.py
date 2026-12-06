@@ -1134,7 +1134,7 @@ def write_text_atomic(path, text):
     return _via_fleetkit_rearm("write_text_atomic", _legacy_write_text_atomic, path, text)
 
 
-def self_poll_chain(state_dir, sender, to, at, now, keyed):
+def _legacy_self_poll_chain(state_dir, sender, to, at, now, keyed):
     """The refusal text for an unkeyed self-reminder under 15m armed within 15m of waking from a self-reminder (a polling chain), else None.
     Upfront one-shots and launch checkpoint reminders (set by the boss) pass."""
     if keyed or not (isinstance(sender, str) and sender.strip() and sender == to) or at - now >= GRID_SECONDS:
@@ -1148,7 +1148,7 @@ def self_poll_chain(state_dir, sender, to, at, now, keyed):
     return None
 
 
-def remove_delivered(state_dir, ids, now, extra=()):
+def _legacy_remove_delivered(state_dir, ids, now, extra=()):
     """One locked step for delivered reminders (`ids`) and ones to drop (`extra`): an `--every` one still in the file arms its next tick first (a
     cancelled one is never brought back; a newer pending one of the same key and sender wins), a self-reminder is noted as a wake.
     Returns (delivered ids removed, extra ids removed, next-tick items armed)."""
@@ -1171,7 +1171,7 @@ def remove_delivered(state_dir, ids, now, extra=()):
     return gone, dropped, armed
 
 
-def retired_orphans(state_dir, discovery, items):
+def _legacy_retired_orphans(state_dir, discovery, items):
     """Ids of reminders for a retired worker (or its `--every` chain): never a registered, live or chartered name."""
     reg = load_module("registry").read(state_dir) if discovery is not None and not getattr(discovery, "problems", None) else {}
     if not reg.get("whole"):
@@ -1190,7 +1190,7 @@ def retired_orphans(state_dir, discovery, items):
     return gone
 
 
-def prune_delivered_reminders(engine, discovery):
+def _legacy_prune_delivered_reminders(engine, discovery):
     """Forget the due reminders whose key is already in their recipient's transcript or inbox."""
     source = next((s for s in engine.sources if isinstance(s, ReminderFacts)), None)
     if source is None:
@@ -1609,3 +1609,48 @@ def repeat_record(state_dir, to, kind, subject, state, now, window=None):
 def add_repeat_reminder(state_dir, to, at, created, text, kind, subject, state, first=False, answered_at=None, window=REPEAT_WINDOW, **more):
     return _via_fleetkit_repeat("add_repeat_reminder", _legacy_add_repeat_reminder, state_dir, to, at, created, text, kind, subject, state,
                                 first=first, answered_at=answered_at, window=window, **more)
+
+
+_FLEETKIT_REMINDERS_CHAIN = []   # fk-t14: [module or None] once resolved; tests reset it with clear()
+
+
+def _via_fleetkit_chain(name, legacy, *args):
+    """The fleetkit function of fleetkit.switchboard.reminders_chain when there is one, else the legacy body; a failure before any write
+    writes one stderr line and the legacy body answers (owner decision P15 of docs/fleetkit-cutover.md). LIVE STATE: a failure after a write
+    may have started (fleetkit raised ChainWriteError) is never retried: it is raised as the daemon's ReminderError (the daemon's own
+    ReminderError from a writer is raised as it was)."""
+    mod = _fleetkit_import(_FLEETKIT_REMINDERS_CHAIN, "fleetkit.switchboard.reminders_chain", "self_poll_chain")
+    fn = getattr(mod, name, None) if mod is not None else None
+    if fn is None:
+        return legacy(*args)
+    inject = {"self_poll_chain": lambda: {"read_record": read_record_file, "read_reminders": read_reminders},
+              "remove_delivered": lambda: {"read_reminders": read_reminders, "write_reminders": write_reminders,
+                                           "note_self_wake": note_self_wake, "rearm_item": rearm_item},
+              "retired_orphans": lambda: {"read_registry": load_module("registry").read},
+              "prune_delivered_reminders": lambda: {"facts_class": ReminderFacts, "v2_error": V2Error, "since_slack": SINCE_SLACK,   # the daemon's own look-back
+                                                    "read_reminders": read_reminders, "retired_orphans": retired_orphans, "remove_delivered": remove_delivered}}
+    try:
+        return fn(*args, **inject[name]())
+    except getattr(mod, "ChainWriteError", ()) as err:
+        cause = err.__cause__
+        _fleetkit_note(name, cause or err)
+        raise (cause if isinstance(cause, ReminderError) else ReminderError("%s: %s" % (name, err))) from None
+    except Exception as err:
+        _fleetkit_note(name, err)
+        return legacy(*args)
+
+
+def self_poll_chain(state_dir, sender, to, at, now, keyed):
+    return _via_fleetkit_chain("self_poll_chain", _legacy_self_poll_chain, state_dir, sender, to, at, now, keyed)
+
+
+def remove_delivered(state_dir, ids, now, extra=()):
+    return _via_fleetkit_chain("remove_delivered", _legacy_remove_delivered, state_dir, ids, now, extra)
+
+
+def retired_orphans(state_dir, discovery, items):
+    return _via_fleetkit_chain("retired_orphans", _legacy_retired_orphans, state_dir, discovery, items)
+
+
+def prune_delivered_reminders(engine, discovery):
+    return _via_fleetkit_chain("prune_delivered_reminders", _legacy_prune_delivered_reminders, engine, discovery)
