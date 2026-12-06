@@ -498,11 +498,11 @@ STANDING_ALERT_RE = re.compile(r"^alert-standing:([^#:\s]+/[^#:\s]+)#([0-9]+):")
 UNVERIFIED_MARK = "[unverified: its present state could not be read] "
 
 
-def is_digest(fact):
+def _legacy_is_digest(fact):
     return fact.kind == "triage" and bool(DIGEST_KEY_RE.match(fact.key))
 
 
-def alert_subject(fact):
+def _legacy_alert_subject(fact):
     """(kind, repo, number, expected) of what an alert says is true, or None when it names no subject:
     ("pull", repo, n, head) a red check on that head of an open pull request; ("issue", repo, n, label) an open issue carrying that label;
     ("standing", repo, n, None) an issue with no standing line yet. One table: every member has a reader in `alert_stale`."""
@@ -524,7 +524,7 @@ def alert_subject(fact):
 SUBJECT_ENDPOINT = {"pull": "pulls", "issue": "issues", "standing": "issues"}   # the present record each subject kind is read from
 
 
-def alert_stale(subject, record, fact, standing):
+def _legacy_alert_stale(subject, record, fact, standing):
     """Why the alert is no longer true against its present record, or "" when it still is. Pure."""
     kind, _repo, _number, expected = subject
     if kind == "pull":
@@ -552,17 +552,17 @@ SWEEP_KEY_RE = re.compile(r"^sweep:[0-9a-f]{10}:[0-9]+$")
 PLAN_KEY_RE = re.compile(r"^plan:([^#:\s]+/[^#:\s]+)#([0-9]+):(\S+):[^:\s]+$")
 
 
-def pass_subject(fact):
+def _legacy_pass_subject(fact):
     """(kind, repo, number, expected) of a sweep fact, a triage digest or a plan notice, or None; judged against the pass's present pairs or the newest plan hash."""
     if fact.kind == "sweep" and SWEEP_KEY_RE.match(fact.key):
         return ("sweep", "", 0, fact.key)
-    if is_digest(fact):
+    if _legacy_is_digest(fact):
         return ("triage", "", 0, fact.key)
     found = PLAN_KEY_RE.match(fact.key) if fact.kind == "plan" else None
     return ("plan", found.group(1), int(found.group(2)), found.group(3)) if found else None
 
 
-def pass_stale(subject, record):
+def _legacy_pass_stale(subject, record):
     """Why a sweep, triage or plan fact is no longer true against its pass's present state, or "" when it still is. One pair still present keeps the whole fact. Pure."""
     kind, _repo, _number, expected = subject
     if kind == "plan":
@@ -574,28 +574,28 @@ def pass_stale(subject, record):
     return "" if any(tuple(p) in {tuple(q) for q in present} for p in pairs) else "none of its %d finding%s is present any more" % (len(pairs), "" if len(pairs) == 1 else "s")
 
 
-def digest_replaced(facts, delivered):
+def _legacy_digest_replaced(facts, delivered):
     """{key: the current digest} for each digest older than DIGEST_REPLACE_AFTER that a newer digest for the same recipient replaces."""
     newest = {}
     for fact in facts:
-        if is_digest(fact):
+        if _legacy_is_digest(fact):
             top = newest.get(fact.recipient)
             if top is None or (fact.created, fact.key) > (top.created, top.key):
                 newest[fact.recipient] = fact
     return {f.key: newest[f.recipient] for f in facts
-            if is_digest(f) and newest[f.recipient] is not f and delivered - f.created > DIGEST_REPLACE_AFTER}
+            if _legacy_is_digest(f) and newest[f.recipient] is not f and delivered - f.created > DIGEST_REPLACE_AFTER}
 
 
-def judge_delivery(facts, delivered, read, standing):
+def _legacy_judge_delivery(facts, delivered, read, standing):
     """(kept, dropped [(fact, kind, why)]) for the facts about to be delivered. `read(subject)` is the present record of an alert's subject, None when
     unreadable (it is called at most once per subject by the caller's cache). A read that fails keeps the alert, marked unverified: never a silent drop."""
     kept, dropped, reads = [], [], 0
-    replaced = {} if fault("keep-old-digest") else digest_replaced(facts, delivered)
+    replaced = {} if fault("keep-old-digest") else _legacy_digest_replaced(facts, delivered)
     for fact in facts:
         if fact.key in replaced:
             dropped.append((fact, "digest", "replaced by the current digest %s" % replaced[fact.key].key))
             continue
-        subject = (pass_subject(fact) or alert_subject(fact)) if read is not None else None   # #1542: a sweep fact, a triage digest or a plan notice is judged by its own pass's present state
+        subject = (_legacy_pass_subject(fact) or _legacy_alert_subject(fact)) if read is not None else None   # #1542: a sweep fact, a triage digest or a plan notice is judged by its own pass's present state
         if subject is None:
             kept.append(fact)
             continue
@@ -608,7 +608,7 @@ def judge_delivery(facts, delivered, read, standing):
                              sender=fact.sender, rider=fact.rider, repo=fact.repo))
             continue
         mine = subject[0] in PASS_SUBJECTS
-        why = pass_stale(subject, record) if mine else alert_stale(subject, record, fact, standing)
+        why = _legacy_pass_stale(subject, record) if mine else _legacy_alert_stale(subject, record, fact, standing)
         if why and (mine or not fault("deliver-stale-alert")):
             dropped.append((fact, subject[0] if mine else "alert", why))
         else:
@@ -1418,3 +1418,67 @@ def cmd_ci_queue(args, runner, now):
 
 
 cmd_ci_queue.direct = True   # reads GitHub only; no daemon start
+
+
+_FLEETKIT_DELIVERY_JUDGE = []   # fk-t06: [module or None] once resolved; tests reset it with clear()
+
+
+def _via_fleetkit_judge(name, legacy, *args, **kwargs):
+    """The fleetkit function of fleetkit.switchboard.delivery_judge when there is one, else the legacy body; any fleetkit failure
+    writes one stderr line and the legacy body answers (owner decision P15 of docs/fleetkit-cutover.md). All of these are pure but `judge_delivery`, which reads through the caller's `read` (the wrapper caches those reads, so a fallback never repeats one)."""
+    mod = _fleetkit_import(_FLEETKIT_DELIVERY_JUDGE, "fleetkit.switchboard.delivery_judge", "judge_delivery")
+    fn = getattr(mod, name, None) if mod is not None else None
+    if fn is None:
+        return legacy(*args)
+    try:
+        return fn(*args, **kwargs)
+    except Exception as err:
+        _fleetkit_note(name, err)
+        return legacy(*args)
+
+
+def is_digest(fact):
+    return _via_fleetkit_judge("is_digest", _legacy_is_digest, fact)
+
+
+def alert_subject(fact):
+    return _via_fleetkit_judge("alert_subject", _legacy_alert_subject, fact)
+
+
+def alert_stale(subject, record, fact, standing):
+    return _via_fleetkit_judge("alert_stale", _legacy_alert_stale, subject, record, fact, standing)
+
+
+def pass_subject(fact):
+    return _via_fleetkit_judge("pass_subject", _legacy_pass_subject, fact)
+
+
+def pass_stale(subject, record):
+    return _via_fleetkit_judge("pass_stale", _legacy_pass_stale, subject, record)
+
+
+def digest_replaced(facts, delivered):
+    return _via_fleetkit_judge("digest_replaced", _legacy_digest_replaced, facts, delivered)
+
+
+def judge_delivery(facts, delivered, read, standing):
+    """(kept, dropped) for the facts about to be delivered (delegates to fleetkit when it imports; the fault switch and the
+    unverified copy stay the daemon's)."""
+    seen = {}
+
+    def read_once(subject):   # a fleetkit failure part-way must not make the legacy body read a subject again
+        if subject not in seen:
+            try:
+                seen[subject] = (True, read(subject))
+            except Exception as err:
+                seen[subject] = (False, err)
+        ok, got = seen[subject]
+        if not ok:
+            raise got
+        return got
+    cached = read_once if read is not None else None
+    return _via_fleetkit_judge("judge_delivery", _legacy_judge_delivery, facts, delivered, cached, standing, fault=fault,
+                               unverified=lambda f, summary: Fact(f.key, f.recipient, f.kind, summary, f.created, issue=f.issue, batch=f.batch,
+                                                                  sender=f.sender, rider=f.rider, repo=f.repo))
+
+
