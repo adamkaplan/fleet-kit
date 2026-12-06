@@ -357,4 +357,12 @@ fsm4 authoritative flag (S4b-1b): `FLEET_FSM4_AUTHORITATIVE=1` is parsed and rec
 
 fsm4 escalate veto (S4b-2a, called since S4b-2b): `authoritative_veto` in the same part, a pure veto of a non-executive `escalate` under `FLEET_FSM4_AUTHORITATIVE=1`; called by `cmd_decision_write` after the legacy refusals; section 9 of `docs/fsm4-hook-points.md`.
 
+### fleetkit inventory (the real state)
+
+The packages are `fleetkit/core`, `fsm4`, `decisions`, `swarm`, `switchboard`, `hud` and `floor`; the `cli` layer of the layer map has no package yet. The directory is the list of modules, and the slice paragraphs above name each one with its parity test.
+
+Parity-test method: each slice has a `tests/switchboard/test_fleetkit_<module>.py` that runs the same inputs through the `bin/` or `tools/` code and the fleetkit copy and compares them; nothing moves until it passes.
+
+Cutover pattern, what is cut over so far, the fallback design and the open items (including the removal condition of the `_legacy_` bodies): `docs/fleetkit-cutover.md` owns them.
+
 Swarm Triage backlog: `docs/swarm/fk-triage-summary.md` and `docs/swarm/fk-triage-manifest.json` hold the backlog of the remaining refactor.
