@@ -866,6 +866,12 @@
         "bin/switchboard/heavy_budget.py": [
           "SourceBudget",
           "_cloud_boss",
+          "_fleetkit_budget_note",
+          "_fleetkit_heavy_budget",
+          "_legacy_cloud_boss",
+          "_legacy_source_budget_seconds",
+          "_legacy_validate_source_budgets",
+          "_via_fleetkit_budget",
           "cloud_sender",
           "set_source_state",
           "source_budget_seconds",
