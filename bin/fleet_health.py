@@ -278,6 +278,79 @@ def _same_repo(want, have):
     return not have or not want or want == have or want.rpartition("/")[2] == have.rpartition("/")[2]
 
 
+_FLEETKIT_LOAD = []   # fk-t34: [module or None] once resolved (docs/fleetkit-cutover.md); tests reset it by slice assignment
+
+
+def _fleetkit_load():
+    """fleetkit.floor.load, or None when it does not import. Resolved once, never raises."""
+    if _FLEETKIT_LOAD:
+        return _FLEETKIT_LOAD[0]
+    found = None
+    import sys as _s
+    try:
+        for attempt in (1, 2):
+            try:
+                found = __import__("fleetkit.floor.load", fromlist=["figures"])
+                break
+            except ImportError:
+                root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+                if attempt == 2 or root in _s.path:
+                    raise
+                _s.path.insert(0, root)
+    except Exception as err:   # absent fleetkit is the documented legacy case; any other import failure is said once
+        found = None
+        if not (isinstance(err, ModuleNotFoundError) and str(getattr(err, "name", "")).startswith("fleetkit")):
+            _s.stderr.write("fleetkit.floor.load did not import (%s: %s); the legacy bodies answer\n" % (type(err).__name__, err))
+    _FLEETKIT_LOAD.append(found)
+    return found
+
+
+def _via_fleetkit_load(name, legacy, *args):
+    """The fleetkit function when there is one, else the legacy body. A fleetkit failure is noted on standard error and the legacy body answers
+    (a caller's bad argument fails in the legacy body too, with its own error). The functions are pure: nothing is written."""
+    mod = _fleetkit_load()
+    fn = getattr(mod, name, None) if mod is not None else None
+    if fn is None:
+        return legacy(*args)
+    try:
+        return fn(*args)
+    except Exception as err:
+        answer = legacy(*args)
+        import sys as _s
+        _s.stderr.write("fleetkit %s failed (%s: %s); the legacy body answered\n" % (name, type(err).__name__, err))
+        return answer
+
+
+def ask_wait(ask, now):
+    """What an ask is waiting on, by its labels (delegates to fleetkit when it imports)."""
+    return _via_fleetkit_load("ask_wait", _legacy_ask_wait, ask, now)
+
+
+def figures(name, info, rows, now, cfg):
+    """One orchestrator's figures (delegates to fleetkit when it imports)."""
+    return _via_fleetkit_load("figures", _legacy_figures, name, info, rows, now, cfg)
+
+
+def crossing(fig, cfg):
+    """(severity, reasons): 0 and [] when no threshold is crossed (delegates to fleetkit when it imports)."""
+    return _via_fleetkit_load("crossing", _legacy_crossing, fig, cfg)
+
+
+def waiting_phrase(fig):
+    """The not-stalled waiting phrase (delegates to fleetkit when it imports)."""
+    return _via_fleetkit_load("waiting_phrase", _legacy_waiting_phrase, fig)
+
+
+def wake_text(fig, reasons, cfg):
+    """The load alert text (delegates to fleetkit when it imports)."""
+    return _via_fleetkit_load("wake_text", _legacy_wake_text, fig, reasons, cfg)
+
+
+def judge(fig, cfg, previous, now=None):
+    """(wake text or None, the episode's new state) (delegates to fleetkit when it imports)."""
+    return _via_fleetkit_load("judge", _legacy_judge, fig, cfg, previous, now)
+
+
 # ---- the figures
 
 def last_moves(asks, rows):
@@ -293,7 +366,7 @@ WAIT_LABELS = ("awaiting-user", "awaiting-cos", "awaiting-live", "parked")   # m
 PARKED_MAX_DAYS = 366            # a park reaches at most this far ahead (the same bound as the switchboard's parked_until users)
 
 
-def ask_wait(ask, now):
+def _legacy_ask_wait(ask, now):
     """What an ask is waiting on, by its labels: "owner" (awaiting-user), "cos" (awaiting-cos), "live" (awaiting-live: it waits on a live event), "parked" (a parked label and a valid future date: the
     call site parsed the `Parked until:` line with the switchboard's own parser) or None. awaiting-user wins over awaiting-cos, awaiting-cos over awaiting-live, and all three over parked."""
     labels = [str(l) for l in (ask.get("labels") or [])]
@@ -388,7 +461,7 @@ def serving_waits(asks, held, links, reminders, names, now, stalled_hours):
     return out
 
 
-def figures(name, info, rows, now, cfg):
+def _legacy_figures(name, info, rows, now, cfg):
     """One orchestrator's figures. `info`: asks [{repo, number, first_seen}] or None (unreadable), busy, idle, messages, decisions."""
     out = {"name": name, "busy": info["busy"], "idle": info["idle"], "messages": info["messages"], "decisions": info["decisions"],
            "cloud": info.get("cloud") or 0, "open_asks": None, "active_asks": None, "stalled": None, "stalled_asks": [], "oldest_stall_hours": None, "moved_1h": None, "moved_backlog": None,
@@ -401,7 +474,7 @@ def figures(name, info, rows, now, cfg):
     out["open_asks"] = len(asks)
     ages, stalled, waits = [], [], {"owner": 0, "cos": 0, "live": 0, "parked": 0, "owner_pr": 0, "cos_pr": 0, "time": 0}
     for ask in asks:
-        wait = ask_wait(ask, now)
+        wait = _legacy_ask_wait(ask, now)
         if wait:
             waits[wait] += 1   # waiting on someone or deliberately parked: counted by itself, never as stalled
             continue
@@ -424,7 +497,7 @@ def figures(name, info, rows, now, cfg):
     return out
 
 
-def crossing(fig, cfg):
+def _legacy_crossing(fig, cfg):
     """(severity, reasons): 0 and [] when no threshold is crossed. Unreadable asks never cross."""
     if fig["open_asks"] is None:
         return 0, []
@@ -443,11 +516,11 @@ def crossing(fig, cfg):
     return severity, reasons
 
 
-def waiting_phrase(fig):
+def _legacy_waiting_phrase(fig):
     return "waiting on the owner: %d (via a held PR), on a set time: %d" % (fig.get("waiting_owner_pr") or 0, fig.get("waiting_time") or 0)
 
 
-def wake_text(fig, reasons, cfg):
+def _legacy_wake_text(fig, reasons, cfg):
     asks = ", ".join("#%d" % n for n in fig["stalled_asks"][:5])
     name = re.sub(r"[\x00-\x1f\x7f]+|\s+", " ", str(fig["name"]))[:60]
     text = ("Load alert: %s is overloaded. %d open ask(s); %d with no real movement in %g h%s; moved %d in the last hour and %d in %g h; "
@@ -462,19 +535,19 @@ def wake_text(fig, reasons, cfg):
     if "outnumbered" in reasons:
         actions.append("split a lane or add coders: all coders are busy, open asks are at least twice those moved in %g h and none moved in the last hour" % cfg["backlog_hours"])
     if fig.get("waiting_owner_pr") or fig.get("waiting_time"):
-        text += " Not stalled, waiting: %s." % waiting_phrase(fig)
+        text += " Not stalled, waiting: %s." % _legacy_waiting_phrase(fig)
     return text + " Recommended: " + "; or ".join(actions) + "."
 
 
-def judge(fig, cfg, previous, now=None):
+def _legacy_judge(fig, cfg, previous, now=None):
     """(wake text or None, the episode's new state). Once per episode: again only when worse, or after recovery and a new crossing."""
-    severity, reasons = crossing(fig, cfg)
+    severity, reasons = _legacy_crossing(fig, cfg)
     if fig["open_asks"] is None:
         return None, previous   # nothing believed: no change, no wake
     if not severity:
         return None, {"sent": 0}
     if severity > (previous or {}).get("sent", 0):
-        return wake_text(fig, reasons, cfg), {"sent": severity, "at": now}
+        return _legacy_wake_text(fig, reasons, cfg), {"sent": severity, "at": now}
     return None, previous   # an unchanged severity is not repeated; a repeat is never sooner than 14400 seconds (4 hours) after the last wake
 
 

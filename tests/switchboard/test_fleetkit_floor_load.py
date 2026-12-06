@@ -21,13 +21,16 @@ def fkl_real():
     """Exec only the named functions and constants of the real source, never the module."""
     keep = []
     for node in ast.parse(FKL_SRC.read_text(encoding="utf-8")).body:
-        if isinstance(node, ast.FunctionDef) and node.name in FKL_FUNCS:
-            keep.append(node)
+        if isinstance(node, ast.FunctionDef) and node.name.replace("_legacy_", "", 1) in FKL_FUNCS and node.name.startswith(("_legacy_", "_same_repo", "last_moves")):
+            keep.append(node)   # the cut-over bodies are kept as _legacy_<name>
         elif isinstance(node, ast.Assign) and len(node.targets) == 1 \
                 and isinstance(node.targets[0], ast.Name) and node.targets[0].id in FKL_CONSTS:
             keep.append(node)
     ns = {"re": re}
     exec(compile(ast.Module(body=keep, type_ignores=[]), str(FKL_SRC), "exec"), ns)
+    for name in FKL_FUNCS:
+        if "_legacy_" + name in ns:
+            ns[name] = ns["_legacy_" + name]   # the parity side reads the legacy bodies under the public names
     return ns
 
 
