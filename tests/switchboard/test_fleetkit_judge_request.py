@@ -36,7 +36,9 @@ def jr_real():
     jr_pick(JR_ROOT / "bin" / "decision_core.py", ns, ("one_line",))
     jr_pick(JR_ROOT / "bin" / "switchboard" / "jev.py", ns, ("_canonical",))
     ns["_one_line"] = ns["one_line"]
-    jr_pick(JR_ROOT / "bin" / "switchboard" / "judge_request.py", ns, JR_NAMES)
+    jr_pick(JR_ROOT / "bin" / "switchboard" / "judge_request.py", ns, ("POLICY_FIRED_TEXT",) + tuple("_legacy_" + n for n in JR_NAMES[:-1]))
+    for name in JR_NAMES[:-1]:   # the public names are cut-over wrappers (fk-t79): the legacy bodies are what is compared
+        ns[name] = ns["_legacy_" + name]
     return ns
 
 
