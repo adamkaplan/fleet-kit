@@ -374,6 +374,8 @@ switchboard (fk-t54): `fleetkit/switchboard/pr_explain.py` is the pure text arit
 
 decisions (fk-t38): `fleetkit/decisions/facts.py` is the pure fact readers of `bin/switchboard/decision.py` (`superseded_by`, `sent_at`, `in_late_scope`, `delayed_since`, `compose_order`, `fact_tier`), with parity and cutover tests in `tests/switchboard/test_fleetkit_decisions_facts.py`; the status is in `docs/fleetkit-cutover.md` (decision facts).
 
+decisions (fk-t39): `fleetkit/decisions/batch.py` is the injected-input shaping of `bin/switchboard/batch_decision.py` (`batch_body`, `github_gate`, `github_items`, `request_what`, `request_items`), extracted only, with parity tests in `tests/switchboard/test_fleetkit_decisions_batch.py`; the status is in `docs/fleetkit-cutover.md` (batch decisions).
+
 hud (S6c-1): `fleetkit/hud/tiles.py` is the pure HUD tile model, checked in `tests/switchboard/test_fleetkit_hud_tiles.py`; the status is kept in the module docstring.
 hud (S6c-2): `fleetkit/hud/view.py` is the pure HUD view builder, extracted with parity tests in `tests/switchboard/test_fleetkit_hud_view.py`; the tools still use their own copies; the plan for them is in the module docstring.
 hud (inspector): `fleetkit/hud/inspector.py` is the pure Work Inspector model, extracted with parity tests in `tests/switchboard/test_fleetkit_hud_inspector.py`; the wiring state of the tool is in `docs/fleetkit-cutover.md` (S6f-2d).
