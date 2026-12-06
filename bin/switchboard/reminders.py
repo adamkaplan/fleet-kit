@@ -237,7 +237,7 @@ REPEAT_FILE = "reminder-repeats.json"
 RECORD_CAP = 1000000   # bytes a state record may have before it is not read
 
 
-def read_record_file(path, cap=RECORD_CAP):
+def _legacy_read_record_file(path, cap=RECORD_CAP):
     """THE safe reader of a small JSON state record: never follows a symlink, never blocks on a FIFO or device, refuses a file that is not
     regular or is over `cap` bytes. Returns the parsed value or None (missing, unsafe, too big or damaged)."""
     try:
@@ -260,11 +260,11 @@ def read_record_file(path, cap=RECORD_CAP):
 
 
 def _repeat_read(state_dir):
-    raw = read_record_file(Path(state_dir) / REPEAT_FILE)
+    raw = read_record_file(Path(state_dir) / REPEAT_FILE)   # the PUBLIC reader: the repeat path goes through the fleetkit-backed wrapper
     return raw if isinstance(raw, dict) else {}
 
 
-def last_send_at(state_dir, sender, recipient):
+def _legacy_last_send_at(state_dir, sender, recipient):
     """When `sender` last sent to `recipient` (last-reports.json `send_to`), or None."""
     try:
         entry = _read_small(state_dir, LAST_REPORT_FILE).get(sender, {})
@@ -274,18 +274,18 @@ def last_send_at(state_dir, sender, recipient):
     return float(sent) if _is_number(sent) else None
 
 
-def repeat_key(kind, subject, to):
+def _legacy_repeat_key(kind, subject, to):
     return "%s|%s|%s" % (kind, subject, to)
 
 
-def repeat_held(state_dir, to, kind, subject, state, now, first=False, answered_at=None, window=None):
+def _legacy_repeat_held(state_dir, to, kind, subject, state, now, first=False, answered_at=None, window=None):
     """True when a reminder of this (kind, subject, state) for `to` is a repeat to hold back. Writes nothing.
     A first sight, a changed state and a `first` report are never held (an owner wait, a held PR and the FIRST report of a dead or blocked agent
     are not repeats). An unchanged state is held for `window` seconds (6 hours) after it was delivered. ANSWERED means `answered_at`: the
     recipient's own send to the item's subject since the finding; it silences an unchanged state for `window` after the answer, never longer.
     A clock that went backwards (now before the record) is no reason to hold: it is due."""
     window = REPEAT_WINDOW if window is None else window
-    before = _repeat_read(state_dir).get(repeat_key(kind, subject, to))
+    before = _repeat_read(state_dir).get(_legacy_repeat_key(kind, subject, to))
     if first or not (isinstance(before, dict) and before.get("state") == state and _is_number(before.get("at"))):
         return False
     if now < before["at"]:
@@ -295,12 +295,12 @@ def repeat_held(state_dir, to, kind, subject, state, now, first=False, answered_
     return now - before["at"] < window
 
 
-def repeat_record(state_dir, to, kind, subject, state, now, window=None):
+def _legacy_repeat_record(state_dir, to, kind, subject, state, now, window=None):
     """Remember that this (kind, subject, state) was delivered at `now`; forgets the keys older than twice the window."""
     window = REPEAT_WINDOW if window is None else window
     with reminders_lock(state_dir):
         known = _repeat_read(state_dir)
-        known[repeat_key(kind, subject, to)] = {"state": state, "at": float(now)}
+        known[_legacy_repeat_key(kind, subject, to)] = {"state": state, "at": float(now)}
         known = {k: v for k, v in known.items() if isinstance(v, dict) and _is_number(v.get("at")) and not now - v["at"] > 2 * window}
         path = Path(state_dir) / REPEAT_FILE
         temp = path.with_name("%s.%d.tmp" % (REPEAT_FILE, os.getpid()))
@@ -317,13 +317,13 @@ def repeat_record(state_dir, to, kind, subject, state, now, window=None):
             raise
 
 
-def add_repeat_reminder(state_dir, to, at, created, text, kind, subject, state, first=False, answered_at=None, window=REPEAT_WINDOW, **more):
+def _legacy_add_repeat_reminder(state_dir, to, at, created, text, kind, subject, state, first=False, answered_at=None, window=REPEAT_WINDOW, **more):
     """add_reminder behind the repeat rule: returns the item, or None when it is a repeat held back. The repeat is recorded only AFTER the
     reminder was stored: a failed add leaves nothing recorded, so the next tick delivers it."""
-    if repeat_held(state_dir, to, kind, subject, state, at, first=first, answered_at=answered_at, window=window):
+    if _legacy_repeat_held(state_dir, to, kind, subject, state, at, first=first, answered_at=answered_at, window=window):
         return None
     item = add_reminder(state_dir, to, at, created, text, **more)
-    repeat_record(state_dir, to, kind, subject, state, at, window=window)
+    _legacy_repeat_record(state_dir, to, kind, subject, state, at, window=window)
     return item
 
 
@@ -1558,3 +1558,54 @@ def late_reminder_worst(state_dir, now):
 
 def late_reminder_lines(state_dir, config, now):
     return _via_fleetkit_late("late_reminder_lines", _legacy_late_reminder_lines, state_dir, config, now, parsed=True)
+
+
+_FLEETKIT_REMINDERS_REPEAT = []   # fk-t12: [module or None] once resolved; tests reset it with clear()
+
+
+def _via_fleetkit_repeat(name, legacy, *args, **kwargs):
+    """The fleetkit function of fleetkit.switchboard.reminders_repeat when there is one, else the legacy body; a fleetkit failure writes one
+    stderr line and the legacy body answers (owner decision P15 of docs/fleetkit-cutover.md). LIVE STATE: a failure after a write may have
+    started (fleetkit raised RepeatWriteError) is never retried: it is raised as the daemon's ReminderError (an error of the daemon's own
+    `add_reminder` is raised as it was)."""
+    mod = _fleetkit_import(_FLEETKIT_REMINDERS_REPEAT, "fleetkit.switchboard.reminders_repeat", "repeat_held")
+    fn = getattr(mod, name, None) if mod is not None else None
+    if fn is None:
+        return legacy(*args, **kwargs)
+    try:
+        extra = {} if name == "repeat_key" else {"parse": load_module("record_json").parse_bounded}   # the daemon's own bounded parser
+        if name == "add_repeat_reminder":
+            extra["add"] = add_reminder   # the daemon's writer, with the self-poll chain check
+        return fn(*args, **extra, **kwargs)
+    except getattr(mod, "RepeatWriteError", ()) as err:
+        cause = err.__cause__
+        _fleetkit_note(name, cause or err)
+        raise (cause if isinstance(cause, ReminderError) else ReminderError("%s: %s" % (name, err))) from None
+    except Exception as err:
+        _fleetkit_note(name, err)
+        return legacy(*args, **kwargs)
+
+
+def read_record_file(path, cap=RECORD_CAP):
+    return _via_fleetkit_repeat("read_record_file", _legacy_read_record_file, path, cap)
+
+
+def last_send_at(state_dir, sender, recipient):
+    return _via_fleetkit_repeat("last_send_at", _legacy_last_send_at, state_dir, sender, recipient)
+
+
+def repeat_key(kind, subject, to):
+    return _via_fleetkit_repeat("repeat_key", _legacy_repeat_key, kind, subject, to)
+
+
+def repeat_held(state_dir, to, kind, subject, state, now, first=False, answered_at=None, window=None):
+    return _via_fleetkit_repeat("repeat_held", _legacy_repeat_held, state_dir, to, kind, subject, state, now, first=first, answered_at=answered_at, window=window)
+
+
+def repeat_record(state_dir, to, kind, subject, state, now, window=None):
+    return _via_fleetkit_repeat("repeat_record", _legacy_repeat_record, state_dir, to, kind, subject, state, now, window=window)
+
+
+def add_repeat_reminder(state_dir, to, at, created, text, kind, subject, state, first=False, answered_at=None, window=REPEAT_WINDOW, **more):
+    return _via_fleetkit_repeat("add_repeat_reminder", _legacy_add_repeat_reminder, state_dir, to, at, created, text, kind, subject, state,
+                                first=first, answered_at=answered_at, window=window, **more)
