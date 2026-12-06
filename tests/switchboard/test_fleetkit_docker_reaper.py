@@ -15,7 +15,7 @@ from fleetkit.switchboard import docker_reaper as dr_mine  # noqa: E402
 
 DR_ROOT = Path(__file__).resolve().parents[2]
 DR_NAMES = ("DOCKER_LABEL_OWNER", "DOCKER_LABEL_EXPIRES", "DOCKER_REAP_TIMEOUT", "DOCKER_REAP_FILE", "DOCKER_REAP_INTERVAL", "DOCKER_REAP_RETRY", "_DOCKER_LIST_IDS", "_DOCKER_RUNNING_IDS", "_DOCKER_REMOVE",
-            "_DOCKER_ID", "DOCKER_EPOCH_MIN", "DOCKER_INSPECT_CHUNK", "_docker_run", "_docker_inspect", "_docker_labelled", "docker_reap")
+            "_DOCKER_ID", "DOCKER_EPOCH_MIN", "DOCKER_INSPECT_CHUNK", "_legacy_docker_run", "_legacy_docker_inspect", "_legacy_docker_labelled", "_legacy_docker_reap")
 
 
 def dr_real():
@@ -29,6 +29,9 @@ def dr_real():
             found.add(name)
             exec(compile(ast.get_source_segment(text, node), name, "exec"), ns)
     assert found == set(DR_NAMES), set(DR_NAMES) - found
+    for name in ("_docker_run", "_docker_inspect", "_docker_labelled"):   # the legacy bodies call each other by the public names (fk-t82 wrappers): bind them to the bodies
+        ns[name] = ns["_legacy" + name]
+    ns["docker_reap"] = ns["_legacy_docker_reap"]
     return ns
 
 

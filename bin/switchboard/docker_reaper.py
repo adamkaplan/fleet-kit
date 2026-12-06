@@ -23,14 +23,14 @@ DOCKER_EPOCH_MIN = 10 ** 9      # an expiry before the year 2001 is not a plan, 
 DOCKER_INSPECT_CHUNK = 100
 
 
-def _docker_run(docker, runner, argv):
+def _legacy_docker_run(docker, runner, argv):
     done = runner([docker] + list(argv), capture_output=True, text=True, timeout=DOCKER_REAP_TIMEOUT, stdin=subprocess.DEVNULL)
     if done.returncode != 0:
         raise OSError("docker %s: exit %s: %s" % (" ".join(argv[:2]), done.returncode, _plain(done.stderr or done.stdout, 160)))
     return done.stdout or ""
 
 
-def _docker_inspect(docker, runner, kind, ids):
+def _legacy_docker_inspect(docker, runner, kind, ids):
     """The inspect records of `ids` (a list of dicts): the labels as docker says they are NOW."""
     found = []
     for start in range(0, len(ids), DOCKER_INSPECT_CHUNK):
@@ -42,7 +42,7 @@ def _docker_inspect(docker, runner, kind, ids):
     return found
 
 
-def _docker_labelled(kind, record):
+def _legacy_docker_labelled(kind, record):
     """(id, owner, expires) when the record carries BOTH labels with an owner and an epoch expiry, else None. The id is checked against the strict shape for its kind."""
     labels = ((record.get("Config") or {}).get("Labels") if kind == "container" else record.get("Labels")) or {}
     ident = record.get("Id") if kind != "volume" else record.get("Name")
@@ -53,7 +53,7 @@ def _docker_labelled(kind, record):
     return ident, owner.strip(), int(expires)
 
 
-def docker_reap(docker, runner, now, apply, audit=None, actor="daemon"):
+def _legacy_docker_reap(docker, runner, now, apply, audit=None, actor="daemon"):
     """Remove (apply) or list (dry run) the EXPIRED labelled docker objects. Returns {"removed": [...], "kept": [...], "errors": [...]}; each entry is
     (kind, id, owner, expires[, reason]). What is listed is only ids; each object's labels are read from `docker inspect` (not from a text line a label
     could forge), and an id must have docker's own shape. A listing that fails ends the run before anything is removed. The listing and the removal are
@@ -110,6 +110,99 @@ def docker_reap(docker, runner, now, apply, audit=None, actor="daemon"):
             else:
                 remove("volume", ident, owner, expires)
     return result
+
+
+_FLEETKIT_DOCKER_REAPER = []   # fk-t82: [module or None, then names already noted] once resolved (see docs/fleetkit-cutover.md); tests reset it by slice assignment
+
+
+def _fleetkit_docker_reaper():
+    """fleetkit.switchboard.docker_reaper, or None when it does not import. Resolved once, never raises (the reminders idiom)."""
+    if _FLEETKIT_DOCKER_REAPER:
+        return _FLEETKIT_DOCKER_REAPER[0]
+    found = None
+    import sys as _s
+    try:
+        import os.path as _p
+        for attempt in (1, 2):
+            try:
+                found = __import__("fleetkit.switchboard.docker_reaper", fromlist=["docker_reap"])
+                break
+            except ImportError:
+                root = _p.dirname(_p.dirname(_p.abspath(__file__)))
+                if attempt == 2 or root in _s.path:
+                    raise
+                _s.path.insert(0, root)
+    except Exception as err:   # absent fleetkit is the documented legacy case; any other import failure is said once
+        found = None
+        if not (isinstance(err, ModuleNotFoundError) and str(getattr(err, "name", "")).startswith("fleetkit")):
+            _s.stderr.write("fleetkit.switchboard.docker_reaper did not import (%s: %s); the legacy bodies answer\n" % (type(err).__name__, err))
+    _FLEETKIT_DOCKER_REAPER.append(found)
+    return found
+
+
+def _fleetkit_docker_note(name, err):
+    """One stderr line per function name, once."""
+    if name not in _FLEETKIT_DOCKER_REAPER[1:]:
+        _FLEETKIT_DOCKER_REAPER.append(name)
+        import sys as _s
+        _s.stderr.write("fleetkit %s failed (%s: %s); the legacy body answered\n" % (name, type(err).__name__, err))
+
+
+def _via_fleetkit_docker(name, legacy, *args, **kwargs):
+    """The fleetkit function when there is one, else the legacy body. A fleetkit failure is noted once on standard error, then the legacy body answers.
+    For the read-only functions only: the legacy body may run the process runner again."""
+    mod = _fleetkit_docker_reaper()
+    fn = getattr(mod, name, None) if mod is not None else None
+    if fn is None:
+        return legacy(*args, **kwargs)
+    try:
+        return fn(*args, **kwargs)
+    except Exception as err:
+        answer = legacy(*args, **kwargs)   # a caller's bad argument fails here too, with the legacy error and no note
+        _fleetkit_docker_note(name, err)
+        return answer
+
+
+def _docker_run(docker, runner, argv):
+    """Runs one docker command (delegates to fleetkit when it imports). OSError and SubprocessError are the daemon's own contract and pass through as they are;
+    any other fleetkit failure is noted and becomes the daemon's OSError. It never runs the command a second time: the command may be a removal."""
+    mod = _fleetkit_docker_reaper()
+    fn = getattr(mod, "_docker_run", None) if mod is not None else None
+    if fn is None:
+        return _legacy_docker_run(docker, runner, argv)
+    try:
+        return fn(docker, runner, argv)
+    except (OSError, subprocess.SubprocessError):
+        raise
+    except Exception as err:
+        _fleetkit_docker_note("_docker_run", err)
+        raise OSError("docker %s: fleetkit failed: %s" % (" ".join(list(argv)[:2]), _plain(err, 160)))
+
+
+def _docker_inspect(docker, runner, kind, ids):
+    """The inspect records of `ids` (delegates to fleetkit when it imports; a read, so a failure falls back to the legacy body)."""
+    return _via_fleetkit_docker("_docker_inspect", _legacy_docker_inspect, docker, runner, kind, ids)
+
+
+def _docker_labelled(kind, record):
+    """(id, owner, expires) or None (delegates to fleetkit when it imports)."""
+    return _via_fleetkit_docker("_docker_labelled", _legacy_docker_labelled, kind, record)
+
+
+def docker_reap(docker, runner, now, apply, audit=None, actor="daemon"):
+    """Remove (apply) or list (dry run) the expired labelled docker objects (delegates to fleetkit when it imports). A dry run falls back to the legacy body on a
+    fleetkit failure. An applying run never does: fleetkit may already have removed objects, so the failure is noted and returned as an error entry."""
+    mod = _fleetkit_docker_reaper()
+    fn = getattr(mod, "docker_reap", None) if mod is not None else None
+    if fn is None:
+        return _legacy_docker_reap(docker, runner, now, apply, audit, actor)
+    try:
+        return fn(docker, runner, now, apply, audit, actor)
+    except Exception as err:
+        _fleetkit_docker_note("docker_reap", err)
+        if not apply:
+            return _legacy_docker_reap(docker, runner, now, apply, audit, actor)
+        return {"removed": [], "kept": [], "errors": [_plain("fleetkit docker_reap failed after it may have removed objects: %s: %s" % (type(err).__name__, err), 200)]}
 
 
 def _docker_problem(name):

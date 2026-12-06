@@ -3,7 +3,7 @@
 Labels, the strict id shapes, `_docker_run`, `_docker_inspect`, `_docker_labelled` and `docker_reap`. The docker binary, the process runner (`runner`),
 `now` and the audit are all parameters: nothing here starts a process or reads a clock or a file. `_plain` and `_one_line` are copies of the
 daemon's helpers (the second is `decision_core.one_line`).
-Status: temporary; the copies of _docker_run, _docker_inspect, _docker_labelled, _plain and _one_line are deleted when fk-t82 lands.
+Status: temporary; the legacy file now delegates here (fk-t82) and keeps its old bodies as _legacy_*; the copies of _plain and _one_line go with those bodies (docs/fleetkit-cutover.md).
 Not here: _docker_problem, _docker_executable, _docker_message (they stat the filesystem and PATH), DockerReapFacts (thread, state file) and the temp janitor.
 """
 from __future__ import annotations
