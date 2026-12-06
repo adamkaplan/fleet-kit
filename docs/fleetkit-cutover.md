@@ -40,7 +40,10 @@ This does not shrink the file yet. Follow-up: delete the `_legacy_` bodies once 
 Removal condition: the `_legacy_` bodies in `bin/switchboard/reminders.py` and `bin/switchboard/launch_queue.py` go in the first
 slice after the worker image and the installer ship `fleetkit/`; until then the parity tests (`test_fleetkit_reminders.py`) keep
 the two copies from drifting. An unexpected fleetkit failure is written to standard error every time before the fallback.
+
 An import of fleetkit that fails for any reason other than the package being absent is written once to standard error before the legacy bodies answer.
+
+Removal condition for `fleetkit/switchboard/agents_verify.py`: the copy ends in the slice that points `bin/switchboard/agents_verify.py` at it (as above, after the image and the installer ship `fleetkit/`) and deletes the bin copies of the extracted names; until then `test_fleetkit_agents_verify.py` keeps the two from drifting.
 
 Every fleetkit failure (not only the first) of `read_reminders`, `write_reminders`, `parse_ttl` and `ttl_text` writes one line to standard error before the legacy fallback; only the import failure is noted once.
 The record-json reader table in `TestRecordJsonReaders` (a security guard) now names `_legacy_read_reminders`: that body is the function that reads and calls `parse_bounded`; the public `read_reminders` only passes it on.
