@@ -10,6 +10,8 @@ Floor-controller session rows (session_id, repo, ref, mode, state, round_num, ca
 also read: round_num replaces rounds.
 Every field that cannot be known is None."""
 import datetime
+import sys
+from pathlib import Path
 
 _FINISHED = ("completed", "failed", "cancelled")
 _ACTIVE = ("running", "working", "active")
@@ -46,7 +48,7 @@ def _landed(row):
     return isinstance(sha, str) and bool(sha.strip())
 
 
-def is_landing(row):
+def _legacy_is_landing(row):
     """The one definition of a landing for the HUD modules: `landed_sha` is a non-empty string."""
     return isinstance(row, dict) and _landed(row)
 
@@ -77,7 +79,7 @@ def _finished(row):
     return _landed(row) or row.get("state") in _FINISHED
 
 
-def velocity(rows, now, budget=None):
+def _legacy_velocity(rows, now, budget=None):
     """The panel's numbers. `now` is epoch seconds or ISO text. Keys: landings_24h, sparkline (24 hourly counts, oldest
     first, the last bucket being the hour ending at `now`), capacity_active, queue_depth, repair_rate (share of finished
     rows with rounds, or round_num on controller rows, > 1), cost_today (always None: no row carries cost), budget (as given), need_you (rows in state
@@ -104,7 +106,7 @@ def velocity(rows, now, budget=None):
     return out
 
 
-def sparkline_text(counts):
+def _legacy_sparkline_text(counts):
     """One block character per count, scaled to the largest; '' for no counts; a zero is the lowest block."""
     if not isinstance(counts, (list, tuple)):
         return ""
@@ -115,7 +117,7 @@ def sparkline_text(counts):
     return "".join(_BLOCKS[min(7, int(n / top * 7 + 0.5))] if n else _BLOCKS[0] for n in nums)
 
 
-def need_you_badge(n):
+def _legacy_need_you_badge(n):
     """'[N NEED YOU]' for a positive count, else ''."""
     return "[%d NEED YOU]" % n if isinstance(n, int) and not isinstance(n, bool) and n > 0 else ""
 
@@ -124,17 +126,84 @@ def _show(value, fmt="%s"):
     return "-" if value is None else fmt % (value,)
 
 
-def render_ascii(view):
+def _legacy_render_ascii(view):
     """A compact multi-line preview of a `velocity` result; an unknown field shows '-'."""
     view = view if isinstance(view, dict) else {}
     rate = view.get("repair_rate")
-    badge = need_you_badge(view.get("need_you"))
+    badge = _legacy_need_you_badge(view.get("need_you"))
     lines = [
         "VELOCITY" + ("  " + badge if badge else ""),
-        "landings 24h  %s  %s" % (_show(view.get("landings_24h")), sparkline_text(view.get("sparkline"))),
+        "landings 24h  %s  %s" % (_show(view.get("landings_24h")), _legacy_sparkline_text(view.get("sparkline"))),
         "active %s  queued %s" % (_show(view.get("capacity_active")), _show(view.get("queue_depth"))),
         "repair rate   %s" % ("-" if rate is None else "%d%%" % round(rate * 100)),
     ]
     if view.get("cost_today") is not None or view.get("budget") is not None:
         lines.append("cost today    %s  budget %s" % (_show(view.get("cost_today")), _show(view.get("budget"))))
     return "\n".join(lines)
+
+
+_FLEETKIT_HUD_VELOCITY = []   # S6f-2c: [module or None] once resolved (docs/fleetkit-cutover.md); tests reset it by slice assignment
+
+
+def _fleetkit_hud_velocity():
+    """fleetkit.hud.velocity, or None when it does not import. Resolved once, never raises (the fsm4 hook's idiom)."""
+    if _FLEETKIT_HUD_VELOCITY:
+        return _FLEETKIT_HUD_VELOCITY[0]
+    found = None
+    try:
+        for attempt in (1, 2):
+            try:
+                found = __import__("fleetkit.hud.velocity", fromlist=["velocity"])
+                break
+            except ImportError:
+                root = str(Path(__file__).resolve().parent.parent)
+                if attempt == 2 or root in sys.path:
+                    raise
+                sys.path.insert(0, root)
+    except Exception as err:   # an absent package is the documented legacy case; any other import failure is said once
+        found = None
+        if not (isinstance(err, ModuleNotFoundError) and str(getattr(err, "name", "")).startswith("fleetkit")):
+            sys.stderr.write("fleetkit.hud.velocity did not import (%s: %s); the legacy bodies answer\n" % (type(err).__name__, err))
+    _FLEETKIT_HUD_VELOCITY.append(found)
+    return found
+
+
+def _via_fleetkit(name, legacy, *args):
+    """The fleetkit function when there is one, else the legacy body; every fleetkit failure is noted on stderr, then the legacy body answers."""
+    mod = _fleetkit_hud_velocity()
+    fn = getattr(mod, name, None) if mod is not None else None
+    if fn is None:
+        return legacy(*args)
+    try:
+        return fn(*args)
+    except Exception as err:
+        try:
+            sys.stderr.write("fleetkit %s failed (%s: %s); the legacy body answered\n" % (name, type(err).__name__, err))
+        except Exception:
+            pass
+        return legacy(*args)
+
+
+def is_landing(row):
+    """The one definition of a landing for the HUD modules: `landed_sha` is a non-empty string."""
+    return _via_fleetkit("is_landing", _legacy_is_landing, row)
+
+
+def velocity(rows, now, budget=None):
+    """The panel's numbers (delegates to fleetkit when it imports; see _legacy_velocity for the keys)."""
+    return _via_fleetkit("velocity", _legacy_velocity, rows, now, budget)
+
+
+def sparkline_text(counts):
+    """One block character per count, scaled to the largest (delegates to fleetkit when it imports)."""
+    return _via_fleetkit("sparkline_text", _legacy_sparkline_text, counts)
+
+
+def need_you_badge(n):
+    """'[N NEED YOU]' for a positive count, else '' (delegates to fleetkit when it imports)."""
+    return _via_fleetkit("need_you_badge", _legacy_need_you_badge, n)
+
+
+def render_ascii(view):
+    """A compact multi-line preview of a `velocity` result (delegates to fleetkit when it imports)."""
+    return _via_fleetkit("render_ascii", _legacy_render_ascii, view)
