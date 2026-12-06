@@ -357,36 +357,36 @@ WAKE_LOAD = "load"
 _ESCAPES = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]|[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 
 
-def _clean_line(line):
+def _legacy_clean_line(line):
     return " ".join(_ESCAPES.sub("", str(line)).split())
 
 
-def merge_wake(items):
+def _legacy_merge_wake(items):
     """One message per wake: `items` is [(class, line)]; one line per item, one header with the count. Escape sequences are stripped."""
-    lines = ["- %s: %s" % (_clean_line(cls), _clean_line(line)) for cls, line in items]
+    lines = ["- %s: %s" % (_legacy_clean_line(cls), _legacy_clean_line(line)) for cls, line in items]
     return "%d item%s this wake\n%s" % (len(lines), "" if len(lines) == 1 else "s", "\n".join(lines))
 
 
-def wake_class_of(fact):
+def _legacy_wake_class_of(fact):
     return fact.kind if fact.kind in WAKE_KINDS else getattr(fact, "wake_class", None)
 
 
 WAKE_MERGE_BUDGET = 3000   # characters of merged text: the cap (4000) less compose's header, group lines and the "and N more" line
 
 
-def merge_wake_facts(recipient, facts, budget=None):
+def _legacy_merge_wake_facts(recipient, facts, budget=None):
     """The facts of ONE wake for `recipient` with the sweep, triage and load-alert items folded into one fact (one line per item, newest
     first). Only as many items as FIT in `budget` (header included) are merged; the REST stay separate pending facts for the next message, so
     every finding is delivered over successive messages and none is lost. Everything else (an owner wait, a held PR, a blocked agent's report,
     a send) is passed through untouched. The merged fact keeps `members` (keys) and `member_lines`; deliver acknowledges only the carried ones."""
     budget = WAKE_MERGE_BUDGET if budget is None else budget
-    mine = [f for f in facts if wake_class_of(f)]
+    mine = [f for f in facts if _legacy_wake_class_of(f)]
     if len(mine) < 2:
         return list(facts)
     mine.sort(key=lambda f: (-f.created, f.key))
     take = 0
     for count in range(1, len(mine) + 1):
-        if len(merge_wake([(wake_class_of(f), f.summary) for f in mine[:count]])) > budget:
+        if len(_legacy_merge_wake([(_legacy_wake_class_of(f), f.summary) for f in mine[:count]])) > budget:
             break
         take = count
     if take < 2:
@@ -394,12 +394,48 @@ def merge_wake_facts(recipient, facts, budget=None):
     group, rest = mine[:take], mine[take:]
     keys = [f.key for f in group]
     merged = Fact("wake:" + hashlib.sha256("|".join(keys).encode()).hexdigest()[:12], recipient, "wake",
-                  merge_wake([(wake_class_of(f), f.summary) for f in group]), max(f.created for f in group),
+                  _legacy_merge_wake([(_legacy_wake_class_of(f), f.summary) for f in group]), max(f.created for f in group),
                   batch=all(f.batch for f in group), sender="switchboard")
     merged.members = keys
     merged.sent_min = min(f.created for f in group)   # #1402: the oldest member, so an old digest does not look new
-    merged.member_lines = {f.key: "- %s: %s" % (_clean_line(wake_class_of(f)), _clean_line(f.summary)) for f in group}
-    return [f for f in facts if not wake_class_of(f)] + rest + [merged]
+    merged.member_lines = {f.key: "- %s: %s" % (_legacy_clean_line(_legacy_wake_class_of(f)), _legacy_clean_line(f.summary)) for f in group}
+    return [f for f in facts if not _legacy_wake_class_of(f)] + rest + [merged]
+
+
+_FLEETKIT_WAKE_MERGE = []   # fk-t04: [module or None] once resolved; tests reset it with clear()
+
+
+def _via_fleetkit_wake(name, legacy, *args, **kwargs):
+    """The fleetkit function of fleetkit.switchboard.wake_merge when there is one, else the legacy body (called with `args` only: `kwargs`
+    carry what fleetkit needs injected). Pure, so any fleetkit failure writes one stderr line and the legacy body answers (owner decision
+    P15 of docs/fleetkit-cutover.md)."""
+    mod = _fleetkit_import(_FLEETKIT_WAKE_MERGE, "fleetkit.switchboard.wake_merge", "merge_wake")
+    fn = getattr(mod, name, None) if mod is not None else None
+    if fn is None:
+        return legacy(*args)
+    try:
+        return fn(*args, **kwargs)
+    except Exception as err:
+        _fleetkit_note(name, err)
+        return legacy(*args)
+
+
+def _clean_line(line):
+    return _via_fleetkit_wake("clean_line", _legacy_clean_line, line)
+
+
+def merge_wake(items):
+    """One message per wake (delegates to fleetkit when it imports)."""
+    return _via_fleetkit_wake("merge_wake", _legacy_merge_wake, items)
+
+
+def wake_class_of(fact):
+    return _via_fleetkit_wake("wake_class_of", _legacy_wake_class_of, fact)
+
+
+def merge_wake_facts(recipient, facts, budget=None):
+    """The facts of ONE wake with the sweep, triage and load-alert items folded into one fact (delegates to fleetkit when it imports)."""
+    return _via_fleetkit_wake("merge_wake_facts", _legacy_merge_wake_facts, recipient, facts, budget, make_fact=Fact)
 
 
 DELAYED_MARK_SECONDS = 1800   # #1468: a reminder copy delivered later than this after it fired is marked "delayed: sent HH:MMZ"
@@ -415,7 +451,7 @@ def delayed_text(text, sent_at):
     return _via_fleetkit("delayed_text", _legacy_delayed_text, text, sent_at)
 
 
-def merge_reminder_copies(facts):
+def _legacy_merge_reminder_copies(facts):
     """#1468: queued reminder copies with the same sender, recipient and text (keyed or not) become ONE fact with the count and the newest
     sent time. The merged fact carries every copy's key in `members`, so all are acknowledged. Any other fact passes through untouched."""
     groups = {}
@@ -445,6 +481,11 @@ def merge_reminder_copies(facts):
             seen.add(id(merged))
             out.append(merged)
     return out
+
+
+def merge_reminder_copies(facts):
+    """Queued reminder copies with the same sender, recipient and text become ONE fact (delegates to fleetkit when it imports)."""
+    return _via_fleetkit_wake("merge_reminder_copies", _legacy_merge_reminder_copies, facts, make_fact=Fact)
 
 
 # ---- #1402: what is dropped at delivery
