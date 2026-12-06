@@ -4,7 +4,7 @@
   "generated_by": "fleet-kit caretaker",
   "generated_for": "the ground-up refactor charter issue (#34 of this repository), owner-approved Swarm Triage",
   "repo_base": "main at generation time (S8f, 78744eda0f3b; later commits only move test classes)",
-  "task_count": 91,
+  "task_count": 76,
   "protocol": {
    "branches": "Every task has an integration branch `swarm/fk-int-<domain>` (one per domain, rebased onto main by the integrator) and a per-task branch `swarm/fk-int-<domain>/<task id>` cut from it; a worker authors only on its per-task branch (like a worktree) and lands onto the domain integration branch; the domain integration branch lands on main through the normal land gate, one landing at a time per domain.",
    "coordination": "Workers coordinate through the shared board (`/v1/board/{path}/read|append|inspect`) and /btw, not by sharing a branch: claim a task id on the board before starting, append the spine paths touched, and read the board for dependency completion before starting a task that has deps.",
@@ -15,17 +15,17 @@
   "domains": {
    "decisions": 9,
    "docs": 4,
-   "flat": 10,
+   "flat": 5,
    "floor": 8,
    "hud": 8,
-   "parts": 22,
+   "parts": 11,
    "queue": 6,
    "reminders": 13,
    "ship": 6,
    "tests": 5
   },
   "recipes_used": {
-   "C": 32,
+   "C": 16,
    "D": 3,
    "DOC": 4,
    "I": 2,
@@ -37,7 +37,7 @@
   "critical_path_length": 15,
   "width_by_layer": {
    "1": 38,
-   "2": 30,
+   "2": 14,
    "3": 5,
    "4": 4,
    "5": 3,
@@ -1905,84 +1905,12 @@
    "spec": "Read-only: list the remaining functions of the entry (1.5 MB) by cohesion and propose the next part cuts with sizes, using tools/arch-count-movable and tools/arch-part-cut; ends in docs/architecture.md notes."
   },
   {
-   "id": "fk-t76",
-   "title": "Cut the functions extracted by fk-t45 over to fleetkit (triage.py)",
+   "id": "fk-t48-cutover",
+   "title": "Cut bin/switchboard/judge_request.py over to fleetkit.switchboard.judge_request and delete the legacy copies",
    "domain": "parts",
    "branch": "swarm/fk-int-parts",
-   "branch_task": "swarm/fk-int-parts/fk-t76",
-   "recipe": "C",
-   "size": "M",
-   "status": "waits-on-deps",
-   "deps": [
-    "fk-t45"
-   ],
-   "spine_exact": [
-    "bin/switchboard/triage.py",
-    "tests/switchboard/test_fleetkit_triage_cutover.py"
-   ],
-   "hot_paths": [],
-   "creates": [
-    "tests/switchboard/test_fleetkit_triage_cutover.py"
-   ],
-   "owner_hold": false,
-   "needs_owner": false,
-   "spec": "Delegate the functions that fk-t45 extracted into fleetkit/switchboard/triage.py from bin/switchboard/triage.py to the fleetkit module with the standard wrapper and legacy fallback (CUTOVER recipe); if the same name is defined twice in the legacy file, delete the shadowed earlier definition in this task and say so."
-  },
-  {
-   "id": "fk-t77",
-   "title": "Cut the functions extracted by fk-t46 over to fleetkit (sweep.py)",
-   "domain": "parts",
-   "branch": "swarm/fk-int-parts",
-   "branch_task": "swarm/fk-int-parts/fk-t77",
-   "recipe": "C",
-   "size": "M",
-   "status": "waits-on-deps",
-   "deps": [
-    "fk-t46"
-   ],
-   "spine_exact": [
-    "bin/switchboard/sweep.py",
-    "tests/switchboard/test_fleetkit_sweep_cutover.py"
-   ],
-   "hot_paths": [],
-   "creates": [
-    "tests/switchboard/test_fleetkit_sweep_cutover.py"
-   ],
-   "owner_hold": false,
-   "needs_owner": false,
-   "spec": "Delegate the functions that fk-t46 extracted into fleetkit/switchboard/sweep.py from bin/switchboard/sweep.py to the fleetkit module with the standard wrapper and legacy fallback (CUTOVER recipe); if the same name is defined twice in the legacy file, delete the shadowed earlier definition in this task and say so."
-  },
-  {
-   "id": "fk-t78",
-   "title": "Cut the functions extracted by fk-t47 over to fleetkit (handoff.py)",
-   "domain": "parts",
-   "branch": "swarm/fk-int-parts",
-   "branch_task": "swarm/fk-int-parts/fk-t78",
-   "recipe": "C",
-   "size": "M",
-   "status": "waits-on-deps",
-   "deps": [
-    "fk-t47"
-   ],
-   "spine_exact": [
-    "bin/switchboard/handoff.py",
-    "tests/switchboard/test_fleetkit_handoff_cutover.py"
-   ],
-   "hot_paths": [],
-   "creates": [
-    "tests/switchboard/test_fleetkit_handoff_cutover.py"
-   ],
-   "owner_hold": false,
-   "needs_owner": false,
-   "spec": "Delegate the functions that fk-t47 extracted into fleetkit/switchboard/handoff.py from bin/switchboard/handoff.py to the fleetkit module with the standard wrapper and legacy fallback (CUTOVER recipe); if the same name is defined twice in the legacy file, delete the shadowed earlier definition in this task and say so."
-  },
-  {
-   "id": "fk-t79",
-   "title": "Cut the functions extracted by fk-t48 over to fleetkit (judge_request.py)",
-   "domain": "parts",
-   "branch": "swarm/fk-int-parts",
-   "branch_task": "swarm/fk-int-parts/fk-t79",
-   "recipe": "C",
+   "branch_task": "swarm/fk-int-parts/fk-t48-cutover",
+   "recipe": "X",
    "size": "M",
    "status": "waits-on-deps",
    "deps": [
@@ -1990,303 +1918,14 @@
    ],
    "spine_exact": [
     "bin/switchboard/judge_request.py",
-    "tests/switchboard/test_fleetkit_judge_request_cutover.py"
+    "fleetkit/switchboard/judge_request.py",
+    "tests/switchboard/test_fleetkit_judge_request.py"
    ],
    "hot_paths": [],
-   "creates": [
-    "tests/switchboard/test_fleetkit_judge_request_cutover.py"
-   ],
+   "creates": [],
    "owner_hold": false,
    "needs_owner": false,
-   "spec": "Delegate the functions that fk-t48 extracted into fleetkit/switchboard/judge_request.py from bin/switchboard/judge_request.py to the fleetkit module with the standard wrapper and legacy fallback (CUTOVER recipe); if the same name is defined twice in the legacy file, delete the shadowed earlier definition in this task and say so."
-  },
-  {
-   "id": "fk-t80",
-   "title": "Cut the functions extracted by fk-t49 over to fleetkit (v2_transport.py)",
-   "domain": "parts",
-   "branch": "swarm/fk-int-parts",
-   "branch_task": "swarm/fk-int-parts/fk-t80",
-   "recipe": "C",
-   "size": "M",
-   "status": "waits-on-deps",
-   "deps": [
-    "fk-t49"
-   ],
-   "spine_exact": [
-    "bin/switchboard/v2_transport.py",
-    "tests/switchboard/test_fleetkit_v2_transport_cutover.py"
-   ],
-   "hot_paths": [],
-   "creates": [
-    "tests/switchboard/test_fleetkit_v2_transport_cutover.py"
-   ],
-   "owner_hold": false,
-   "needs_owner": false,
-   "spec": "Delegate the functions that fk-t49 extracted into fleetkit/switchboard/v2_transport.py from bin/switchboard/v2_transport.py to the fleetkit module with the standard wrapper and legacy fallback (CUTOVER recipe); if the same name is defined twice in the legacy file, delete the shadowed earlier definition in this task and say so."
-  },
-  {
-   "id": "fk-t81",
-   "title": "Cut the functions extracted by fk-t50 over to fleetkit (agents_verify.py)",
-   "domain": "parts",
-   "branch": "swarm/fk-int-parts",
-   "branch_task": "swarm/fk-int-parts/fk-t81",
-   "recipe": "C",
-   "size": "M",
-   "status": "waits-on-deps",
-   "deps": [
-    "fk-t50"
-   ],
-   "spine_exact": [
-    "bin/switchboard/agents_verify.py",
-    "tests/switchboard/test_fleetkit_agents_verify_cutover.py"
-   ],
-   "hot_paths": [],
-   "creates": [
-    "tests/switchboard/test_fleetkit_agents_verify_cutover.py"
-   ],
-   "owner_hold": false,
-   "needs_owner": false,
-   "spec": "Delegate the functions that fk-t50 extracted into fleetkit/switchboard/agents_verify.py from bin/switchboard/agents_verify.py to the fleetkit module with the standard wrapper and legacy fallback (CUTOVER recipe); if the same name is defined twice in the legacy file, delete the shadowed earlier definition in this task and say so."
-  },
-  {
-   "id": "fk-t82",
-   "title": "Cut the functions extracted by fk-t51 over to fleetkit (docker_reaper.py)",
-   "domain": "parts",
-   "branch": "swarm/fk-int-parts",
-   "branch_task": "swarm/fk-int-parts/fk-t82",
-   "recipe": "C",
-   "size": "M",
-   "status": "waits-on-deps",
-   "deps": [
-    "fk-t51"
-   ],
-   "spine_exact": [
-    "bin/switchboard/docker_reaper.py",
-    "tests/switchboard/test_fleetkit_docker_reaper_cutover.py"
-   ],
-   "hot_paths": [],
-   "creates": [
-    "tests/switchboard/test_fleetkit_docker_reaper_cutover.py"
-   ],
-   "owner_hold": false,
-   "needs_owner": false,
-   "spec": "Delegate the functions that fk-t51 extracted into fleetkit/switchboard/docker_reaper.py from bin/switchboard/docker_reaper.py to the fleetkit module with the standard wrapper and legacy fallback (CUTOVER recipe); if the same name is defined twice in the legacy file, delete the shadowed earlier definition in this task and say so."
-  },
-  {
-   "id": "fk-t83",
-   "title": "Cut the functions extracted by fk-t52 over to fleetkit (facts.py)",
-   "domain": "parts",
-   "branch": "swarm/fk-int-parts",
-   "branch_task": "swarm/fk-int-parts/fk-t83",
-   "recipe": "C",
-   "size": "M",
-   "status": "waits-on-deps",
-   "deps": [
-    "fk-t52"
-   ],
-   "spine_exact": [
-    "bin/switchboard/facts.py",
-    "tests/switchboard/test_fleetkit_facts_cutover.py"
-   ],
-   "hot_paths": [],
-   "creates": [
-    "tests/switchboard/test_fleetkit_facts_cutover.py"
-   ],
-   "owner_hold": false,
-   "needs_owner": false,
-   "spec": "Delegate the functions that fk-t52 extracted into fleetkit/switchboard/facts.py from bin/switchboard/facts.py to the fleetkit module with the standard wrapper and legacy fallback (CUTOVER recipe); if the same name is defined twice in the legacy file, delete the shadowed earlier definition in this task and say so."
-  },
-  {
-   "id": "fk-t84",
-   "title": "Cut the functions extracted by fk-t53 over to fleetkit (alert_labels.py)",
-   "domain": "parts",
-   "branch": "swarm/fk-int-parts",
-   "branch_task": "swarm/fk-int-parts/fk-t84",
-   "recipe": "C",
-   "size": "M",
-   "status": "waits-on-deps",
-   "deps": [
-    "fk-t53"
-   ],
-   "spine_exact": [
-    "bin/switchboard/alert_labels.py",
-    "tests/switchboard/test_fleetkit_alert_labels_cutover.py"
-   ],
-   "hot_paths": [],
-   "creates": [
-    "tests/switchboard/test_fleetkit_alert_labels_cutover.py"
-   ],
-   "owner_hold": false,
-   "needs_owner": false,
-   "spec": "Delegate the functions that fk-t53 extracted into fleetkit/switchboard/alert_labels.py from bin/switchboard/alert_labels.py to the fleetkit module with the standard wrapper and legacy fallback (CUTOVER recipe); if the same name is defined twice in the legacy file, delete the shadowed earlier definition in this task and say so."
-  },
-  {
-   "id": "fk-t85",
-   "title": "Cut the functions extracted by fk-t54 over to fleetkit (pr_explain.py)",
-   "domain": "parts",
-   "branch": "swarm/fk-int-parts",
-   "branch_task": "swarm/fk-int-parts/fk-t85",
-   "recipe": "C",
-   "size": "M",
-   "status": "waits-on-deps",
-   "deps": [
-    "fk-t54"
-   ],
-   "spine_exact": [
-    "bin/switchboard/pr_explain.py",
-    "tests/switchboard/test_fleetkit_pr_explain_cutover.py"
-   ],
-   "hot_paths": [],
-   "creates": [
-    "tests/switchboard/test_fleetkit_pr_explain_cutover.py"
-   ],
-   "owner_hold": false,
-   "needs_owner": false,
-   "spec": "Delegate the functions that fk-t54 extracted into fleetkit/switchboard/pr_explain.py from bin/switchboard/pr_explain.py to the fleetkit module with the standard wrapper and legacy fallback (CUTOVER recipe); if the same name is defined twice in the legacy file, delete the shadowed earlier definition in this task and say so."
-  },
-  {
-   "id": "fk-t86",
-   "title": "Cut the functions extracted by fk-t55 over to fleetkit (heavy_budget.py)",
-   "domain": "parts",
-   "branch": "swarm/fk-int-parts",
-   "branch_task": "swarm/fk-int-parts/fk-t86",
-   "recipe": "C",
-   "size": "M",
-   "status": "waits-on-deps",
-   "deps": [
-    "fk-t55"
-   ],
-   "spine_exact": [
-    "bin/switchboard/heavy_budget.py",
-    "tests/switchboard/test_fleetkit_heavy_budget_cutover.py"
-   ],
-   "hot_paths": [],
-   "creates": [
-    "tests/switchboard/test_fleetkit_heavy_budget_cutover.py"
-   ],
-   "owner_hold": false,
-   "needs_owner": false,
-   "spec": "Delegate the functions that fk-t55 extracted into fleetkit/switchboard/heavy_budget.py from bin/switchboard/heavy_budget.py to the fleetkit module with the standard wrapper and legacy fallback (CUTOVER recipe); if the same name is defined twice in the legacy file, delete the shadowed earlier definition in this task and say so."
-  },
-  {
-   "id": "fk-t87",
-   "title": "Cut the functions extracted by fk-t56 over to fleetkit (plan_ledger.py)",
-   "domain": "flat",
-   "branch": "swarm/fk-int-flat",
-   "branch_task": "swarm/fk-int-flat/fk-t87",
-   "recipe": "C",
-   "size": "M",
-   "status": "waits-on-deps",
-   "deps": [
-    "fk-t56"
-   ],
-   "spine_exact": [
-    "bin/plan_ledger.py",
-    "tests/switchboard/test_fleetkit_plan_ledger_cutover.py"
-   ],
-   "hot_paths": [],
-   "creates": [
-    "tests/switchboard/test_fleetkit_plan_ledger_cutover.py"
-   ],
-   "owner_hold": false,
-   "needs_owner": false,
-   "spec": "Delegate the functions that fk-t56 extracted into fleetkit/switchboard/plan_ledger.py from bin/plan_ledger.py to the fleetkit module with the standard wrapper and legacy fallback (CUTOVER recipe); if the same name is defined twice in the legacy file, delete the shadowed earlier definition in this task and say so."
-  },
-  {
-   "id": "fk-t88",
-   "title": "Cut the functions extracted by fk-t57 over to fleetkit (merge_gate.py)",
-   "domain": "flat",
-   "branch": "swarm/fk-int-flat",
-   "branch_task": "swarm/fk-int-flat/fk-t88",
-   "recipe": "C",
-   "size": "M",
-   "status": "waits-on-deps",
-   "deps": [
-    "fk-t57"
-   ],
-   "spine_exact": [
-    "bin/merge_gate.py",
-    "tests/switchboard/test_fleetkit_merge_gate_cutover.py"
-   ],
-   "hot_paths": [],
-   "creates": [
-    "tests/switchboard/test_fleetkit_merge_gate_cutover.py"
-   ],
-   "owner_hold": false,
-   "needs_owner": false,
-   "spec": "Delegate the functions that fk-t57 extracted into fleetkit/switchboard/merge_gate.py from bin/merge_gate.py to the fleetkit module with the standard wrapper and legacy fallback (CUTOVER recipe); if the same name is defined twice in the legacy file, delete the shadowed earlier definition in this task and say so."
-  },
-  {
-   "id": "fk-t89",
-   "title": "Cut the functions extracted by fk-t58 over to fleetkit (registry.py)",
-   "domain": "flat",
-   "branch": "swarm/fk-int-flat",
-   "branch_task": "swarm/fk-int-flat/fk-t89",
-   "recipe": "C",
-   "size": "M",
-   "status": "waits-on-deps",
-   "deps": [
-    "fk-t58"
-   ],
-   "spine_exact": [
-    "bin/registry.py",
-    "tests/switchboard/test_fleetkit_registry_cutover.py"
-   ],
-   "hot_paths": [],
-   "creates": [
-    "tests/switchboard/test_fleetkit_registry_cutover.py"
-   ],
-   "owner_hold": false,
-   "needs_owner": false,
-   "spec": "Delegate the functions that fk-t58 extracted into fleetkit/switchboard/registry.py from bin/registry.py to the fleetkit module with the standard wrapper and legacy fallback (CUTOVER recipe); if the same name is defined twice in the legacy file, delete the shadowed earlier definition in this task and say so."
-  },
-  {
-   "id": "fk-t90",
-   "title": "Cut the functions extracted by fk-t59 over to fleetkit (lost_worker.py)",
-   "domain": "flat",
-   "branch": "swarm/fk-int-flat",
-   "branch_task": "swarm/fk-int-flat/fk-t90",
-   "recipe": "C",
-   "size": "M",
-   "status": "waits-on-deps",
-   "deps": [
-    "fk-t59"
-   ],
-   "spine_exact": [
-    "bin/lost_worker.py",
-    "tests/switchboard/test_fleetkit_lost_worker_cutover.py"
-   ],
-   "hot_paths": [],
-   "creates": [
-    "tests/switchboard/test_fleetkit_lost_worker_cutover.py"
-   ],
-   "owner_hold": false,
-   "needs_owner": false,
-   "spec": "Delegate the functions that fk-t59 extracted into fleetkit/switchboard/lost_worker.py from bin/lost_worker.py to the fleetkit module with the standard wrapper and legacy fallback (CUTOVER recipe); if the same name is defined twice in the legacy file, delete the shadowed earlier definition in this task and say so."
-  },
-  {
-   "id": "fk-t91",
-   "title": "Cut the functions extracted by fk-t60 over to fleetkit (push_watch.py)",
-   "domain": "flat",
-   "branch": "swarm/fk-int-flat",
-   "branch_task": "swarm/fk-int-flat/fk-t91",
-   "recipe": "C",
-   "size": "M",
-   "status": "waits-on-deps",
-   "deps": [
-    "fk-t60"
-   ],
-   "spine_exact": [
-    "bin/push_watch.py",
-    "tests/switchboard/test_fleetkit_push_watch_cutover.py"
-   ],
-   "hot_paths": [],
-   "creates": [
-    "tests/switchboard/test_fleetkit_push_watch_cutover.py"
-   ],
-   "owner_hold": false,
-   "needs_owner": false,
-   "spec": "Delegate the functions that fk-t60 extracted into fleetkit/switchboard/push_watch.py from bin/push_watch.py to the fleetkit module with the standard wrapper and legacy fallback (CUTOVER recipe); if the same name is defined twice in the legacy file, delete the shadowed earlier definition in this task and say so."
+   "spec": "Point policy_reply, _what_text, escalation_reason, tightened_reason, policy_verdict_key and _valid_session_fleet of bin/switchboard/judge_request.py at fleetkit.switchboard.judge_request (guarded wrapper with a legacy fallback, as the other cutovers), then delete the legacy bodies and the local _one_line/_canonical copies when the strangler condition of docs/fleetkit-cutover.md holds."
   }
  ]
 }

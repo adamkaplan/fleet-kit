@@ -346,7 +346,6 @@ switchboard (fk-t55): `fleetkit/switchboard/heavy_budget.py` is the pure budget 
 switchboard (fk-t50): `fleetkit/switchboard/agents_verify.py` is the pure part of `bin/switchboard/agents_verify.py` (the expected agents, the comment-marker and merge-ref grammar, the rehearsal plan, brief and report text functions), extracted with parity tests in `tests/switchboard/test_fleetkit_agents_verify.py`; the end condition of the copy is in `docs/fleetkit-cutover.md`.
 switchboard (fk-t57): `fleetkit/switchboard/merge_gate.py` is the pure gate predicates of `bin/merge_gate.py`, extracted with parity tests in `tests/switchboard/test_fleetkit_merge_gate.py`; the duplicate and its end condition are recorded in `docs/fleetkit-cutover.md`.
 switchboard (fk-t49): `fleetkit/switchboard/v2_transport.py` holds the pure shaping of `bin/switchboard/v2_transport.py` (`V2Error`, `_without` as `without`, `valid_description`), extracted with parity tests in `tests/switchboard/test_fleetkit_v2_transport.py`; the status and the end of the copy are in `docs/fleetkit-cutover.md` (v2_transport).
-switchboard (fk-t60): `fleetkit/switchboard/push_watch.py` is the pure part of `bin/push_watch.py`, with parity tests in `tests/switchboard/test_fleetkit_push_watch.py`; the status is in the module docstring and the end of the copy in `docs/fleetkit-cutover.md` (push_watch).
 
 hud (S6c-1): `fleetkit/hud/tiles.py` is the pure HUD tile model, checked in `tests/switchboard/test_fleetkit_hud_tiles.py`; the status is kept in the module docstring.
 hud (S6c-2): `fleetkit/hud/view.py` is the pure HUD view builder, extracted with parity tests in `tests/switchboard/test_fleetkit_hud_view.py`; the tools still use their own copies; the plan for them is in the module docstring.
@@ -355,6 +354,7 @@ hud (velocity): `fleetkit/hud/velocity.py` is the pure Velocity panel model, ext
 
 floor (S5a): `fleetkit/floor/health.py` is the pure pane-liveness model of the heartbeat, extracted with parity tests against `bin/fleet-heartbeat` in `tests/switchboard/test_fleetkit_floor_health.py`; the copy ends when slice S5c points the heartbeat at it and deletes its own; the status is kept in the module docstring.
 floor (fk-t33): `fleetkit/floor/load.py` is the pure load and backlog figures model of `bin/fleet_health.py`; the parity tests and the cutover status are kept in `docs/fleetkit-cutover.md`.
+floor (fk-t30): `fleetkit/floor/status.py` is the pure status model of `bin/floor_status.py`; the parity tests and the cutover status are kept in `docs/fleetkit-cutover.md`.
 floor (S5b): `fleetkit/floor/wake.py` is the pure wake message and composer detection of the heartbeat, extracted with parity tests against `bin/fleet-heartbeat` in `tests/switchboard/test_fleetkit_floor_wake.py`; the heartbeat keeps its own copy until the wiring slice, and the plan and status are kept in the module docstring.
 
 fsm4 hook points (S4b-0): `docs/fsm4-hook-points.md` maps the engine's commands and kinds onto the daemon's real decision paths and briefs the wiring slice.
