@@ -420,6 +420,69 @@ def queue_approvals(state_dir):
     return found
 
 
+_FLEETKIT_LAUNCH_QUEUE_CLI = []   # fk-t19: [module or None] once resolved; tests reset it with clear()
+
+
+def _legacy_queue_add_lines(key, wake_failed):
+    return [str(key)] + (["queue: the wake failed; the entry %s is written" % key] if wake_failed else [])
+
+
+def _legacy_queue_change_lines(action, key, note):
+    return ["%s: %s" % (action, key)] + ([note] if note else [])
+
+
+def _legacy_queue_join(lines):
+    return "\n".join(lines) if lines else None
+
+
+def _legacy_queue_status_line(key, state):
+    return "status: %s %s" % (key, state)
+
+
+def _legacy_queue_refusal_line(err):
+    return "queue: %s" % err
+
+
+_LEGACY_QUEUE_HELP = {
+    "queue": "The standing launch queue: add, change, list; the cloud lane reads it at a free slot",
+    "add": "Queue one pod to launch",
+    "list": "The queue in launch order",
+    "next": "The entries to launch at FREE free slots",
+    "status": "The cloud lane's answer for an entry",
+    "add-repo": "owner/repo for a bare --plan-issue number",
+}
+
+
+def _legacy_queue_help(name):
+    if name in ("priority", "cancel"):
+        return "%s an entry you queued" % name.capitalize()
+    return _LEGACY_QUEUE_HELP[name]
+
+
+def _queue_cli(name, legacy, *args):
+    """The text of the queue command from fleetkit.switchboard.launch_queue_cli when it answers, else the legacy body. A fleetkit
+    failure writes one stderr line and the legacy body answers (the owner decision P15 of docs/fleetkit-cutover.md); the text is
+    pure, so the fallback never repeats a write."""
+    mod = _fleetkit_import(_FLEETKIT_LAUNCH_QUEUE_CLI, "fleetkit.switchboard.launch_queue_cli", "queue_join")
+    fn = getattr(mod, name, None) if mod is not None else None
+    if fn is None:
+        return legacy(*args)
+    try:
+        return fn(*args)
+    except Exception as err:
+        _fleetkit_note(name, err)
+        return legacy(*args)
+
+
+def _queue_help(name):
+    return _queue_cli("queue_help", _legacy_queue_help, name)
+
+
+def _queue_print(text):
+    if text is not None:
+        print("\n".join(text) if isinstance(text, list) else text)
+
+
 def cmd_queue(args, runner, now):
     engine, _, _ = build_engine(runner, now, "cli")
     caller = identify_caller(engine.herdr, engine.v2, os.environ)
@@ -429,24 +492,20 @@ def cmd_queue(args, runner, now):
             fields = {k: getattr(args, k) for k in QUEUE_KEYS if hasattr(args, k)}
             fields["repo"] = args.repo
             key = queue_add(state_dir, caller, fields, moment)
-            print(key)
+            wake_failed = False
             try:
                 engine.send(caller, QUEUE_CLOUD_LANE, "entry %s queued" % key)
             except Exception:   # the entry is written: a failed wake never fails the add
-                print("queue: the wake failed; the entry %s is written" % key)
+                wake_failed = True
+            _queue_print(_queue_cli("queue_add_lines", _legacy_queue_add_lines, key, wake_failed))
         elif action in ("priority", "cancel"):
             note = queue_change(state_dir, caller, args.id, action, moment, engine.audit, getattr(args, "number", None))
-            print("%s: %s" % (action, args.id))
-            if note:
-                print(note)
+            _queue_print(_queue_cli("queue_change_lines", _legacy_queue_change_lines, action, args.id, note))
         elif action == "list":
-            lines = queue_list_lines(state_dir, moment)
-            if lines:
-                print("\n".join(lines))
+            _queue_print(_queue_cli("queue_join", _legacy_queue_join, queue_list_lines(state_dir, moment)))
         elif action == "next":
             out, _ = queue_next(state_dir, args.free, moment, lambda issue: queue_live_hash(runner, issue), queue_approvals(state_dir))
-            if out:
-                print("\n".join(out))
+            _queue_print(_queue_cli("queue_join", _legacy_queue_join, out))
         elif action == "status":
             if caller != QUEUE_CLOUD_LANE:
                 raise FactError("a status line is appended by %s" % QUEUE_CLOUD_LANE)
@@ -455,30 +514,30 @@ def cmd_queue(args, runner, now):
             if args.id not in queue_fold(state_dir)[0]:
                 raise FactError("no queued entry %s" % args.id)
             queue_note(state_dir, args.id, args.state, moment, pod=args.pod, reason=args.reason)
-            print("status: %s %s" % (args.id, args.state))
+            print(_queue_cli("queue_status_line", _legacy_queue_status_line, args.id, args.state))
     except FactError as err:
-        print("queue: %s" % err)
+        print(_queue_cli("queue_refusal_line", _legacy_queue_refusal_line, err))
         return QUEUE_REFUSED
     return EXIT_OK
 
 
 def add_queue_parsers(sub):
-    queue = sub.add_parser("queue", help="The standing launch queue: add, change, list; the cloud lane reads it at a free slot")
+    queue = sub.add_parser("queue", help=_queue_help("queue"))
     actions = queue.add_subparsers(dest="queue_action", required=True)
-    add = actions.add_parser("add", help="Queue one pod to launch")
+    add = actions.add_parser("add", help=_queue_help("add"))
     for flag in QUEUE_KEYS:
         if flag not in ("id", "enqueued", "lane"):
             add.add_argument("--" + flag.replace("_", "-"), dest=flag, default=None, type=int if flag in ("ask", "priority", "idle", "hard") else str)
-    add.add_argument("--repo", default=None, help="owner/repo for a bare --plan-issue number")
+    add.add_argument("--repo", default=None, help=_queue_help("add-repo"))
     for action in ("priority", "cancel"):
-        one = actions.add_parser(action, help="%s an entry you queued" % action.capitalize())
+        one = actions.add_parser(action, help=_queue_help(action))
         one.add_argument("id")
         if action == "priority":
             one.add_argument("number", type=int)
-    actions.add_parser("list", help="The queue in launch order")
-    nxt = actions.add_parser("next", help="The entries to launch at FREE free slots")
+    actions.add_parser("list", help=_queue_help("list"))
+    nxt = actions.add_parser("next", help=_queue_help("next"))
     nxt.add_argument("--free", type=int, required=True)
-    status = actions.add_parser("status", help="The cloud lane's answer for an entry")
+    status = actions.add_parser("status", help=_queue_help("status"))
     status.add_argument("id")
     status.add_argument("state")
     status.add_argument("--pod")
