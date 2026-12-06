@@ -59,7 +59,7 @@ def summary_flowchart_defects(body):
         return ["the body could not be scanned for the summary flowchart (%s)" % _one_line(str(err), 100)]
 
 
-def explainer_text(text):
+def _legacy_explainer_text(text):
     """A before or after line made safe for the block: one line, and never a marker comment, a comment close or a code fence (any of them would
     end the block early, add a second marker or break the fenced why part)."""
     plain = " ".join(str(text or "").split())
@@ -68,9 +68,9 @@ def explainer_text(text):
     return " ".join(plain.split())
 
 
-def explainer_block(why_before, why_after):
+def _legacy_explainer_block(why_before, why_after):
     """The ONE block of a PR description: the why part (every PR), between two marker comments. Never a diagram."""
-    why_before, why_after = explainer_text(why_before), explainer_text(why_after)
+    why_before, why_after = _legacy_explainer_text(why_before), _legacy_explainer_text(why_after)
     parts = [EXPLAINER_BEGIN, ""]
     parts += ["**Why (before and after)**", "", "```text", "before: %s" % why_before, "after:  %s" % why_after, "```", "", EXPLAINER_END]
     return "\n".join(parts)
@@ -120,7 +120,7 @@ HELD_TABLE = "## What changes for you"
 HELD_EXAMPLE = "## Example"
 HELD_QUESTIONS = "## Questions for you"
 HELD_PARTS = (HELD_WHY, HELD_TABLE, HELD_EXAMPLE, HELD_QUESTIONS)
-def _held_none(line):
+def _legacy_held_none(line):
     """True for the line `Questions: none`, then an optional one-line parenthetical (and an optional final dot). Plain string tests: no backtracking."""
     line = line.strip()
     if not line.startswith("Questions: none"):
@@ -157,6 +157,63 @@ def _held_spend(budget):
     budget[0] -= 1
     if budget[0] < 0:
         raise ValueError("the scan did not finish within its step budget")
+
+
+_FLEETKIT_PR_EXPLAIN = []   # fk-t54: [module or None, then names already noted] once resolved (see docs/fleetkit-cutover.md); tests reset it by slice assignment
+
+
+def _fleetkit_pr_explain():
+    """fleetkit.switchboard.pr_explain, or None when it does not import. Resolved once, never raises (the alert_labels idiom)."""
+    if _FLEETKIT_PR_EXPLAIN:
+        return _FLEETKIT_PR_EXPLAIN[0]
+    found = None
+    import sys as _s
+    try:
+        import os.path as _p
+        for attempt in (1, 2):
+            try:
+                found = __import__("fleetkit.switchboard.pr_explain", fromlist=["explainer_text"])
+                break
+            except ImportError:
+                root = _p.dirname(_p.dirname(_p.abspath(__file__)))
+                if attempt == 2 or root in _s.path:
+                    raise
+                _s.path.insert(0, root)
+    except Exception as err:   # absent fleetkit is the documented legacy case; any other import failure is said once
+        found = None
+        if not (isinstance(err, ModuleNotFoundError) and str(getattr(err, "name", "")).startswith("fleetkit")):
+            _s.stderr.write("fleetkit.switchboard.pr_explain did not import (%s: %s); the legacy bodies answer\n" % (type(err).__name__, err))
+    _FLEETKIT_PR_EXPLAIN.append(found)
+    return found
+
+
+def _via_fleetkit_pr_explain(name, legacy, *args):
+    """The fleetkit function when there is one, else the legacy body. Any fleetkit failure is noted once on standard error, then the legacy body answers."""
+    mod = _fleetkit_pr_explain()
+    fn = getattr(mod, name, None) if mod is not None else None
+    if fn is None:
+        return legacy(*args)
+    try:
+        return fn(*args)
+    except Exception as err:
+        answer = legacy(*args)   # a caller's bad argument fails here too, with the legacy error and no note
+        if name not in _FLEETKIT_PR_EXPLAIN[1:]:
+            _FLEETKIT_PR_EXPLAIN.append(name)
+            import sys as _s
+            _s.stderr.write("fleetkit %s failed (%s: %s); the legacy body answered\n" % (name, type(err).__name__, err))
+        return answer
+
+
+def explainer_text(text):
+    return _via_fleetkit_pr_explain("explainer_text", _legacy_explainer_text, text)
+
+
+def explainer_block(why_before, why_after):
+    return _via_fleetkit_pr_explain("explainer_block", _legacy_explainer_block, why_before, why_after)
+
+
+def _held_none(line):
+    return _via_fleetkit_pr_explain("held_none", _legacy_held_none, line)
 
 
 _HTML_SPACE = " \t\n\f\r"   # HTML whitespace: space, tab, LF, FF, CR (not NBSP, not a vertical tab)
