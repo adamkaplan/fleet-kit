@@ -4,7 +4,7 @@
   "generated_by": "fleet-kit caretaker",
   "generated_for": "the ground-up refactor charter issue (#34 of this repository), owner-approved Swarm Triage",
   "repo_base": "main at generation time (S8f, 78744eda0f3b; later commits only move test classes)",
-  "task_count": 75,
+  "task_count": 76,
   "protocol": {
    "branches": "Every task has an integration branch `swarm/fk-int-<domain>` (one per domain, rebased onto main by the integrator) and a per-task branch `swarm/fk-int-<domain>/<task id>` cut from it; a worker authors only on its per-task branch (like a worktree) and lands onto the domain integration branch; the domain integration branch lands on main through the normal land gate, one landing at a time per domain.",
    "coordination": "Workers coordinate through the shared board (`/v1/board/{path}/read|append|inspect`) and /btw, not by sharing a branch: claim a task id on the board before starting, append the spine paths touched, and read the board for dependency completion before starting a task that has deps.",
@@ -1903,6 +1903,29 @@
    "owner_hold": false,
    "needs_owner": false,
    "spec": "Read-only: list the remaining functions of the entry (1.5 MB) by cohesion and propose the next part cuts with sizes, using tools/arch-count-movable and tools/arch-part-cut; ends in docs/architecture.md notes."
+  },
+  {
+   "id": "fk-t48-cutover",
+   "title": "Cut bin/switchboard/judge_request.py over to fleetkit.switchboard.judge_request and delete the legacy copies",
+   "domain": "parts",
+   "branch": "swarm/fk-int-parts",
+   "branch_task": "swarm/fk-int-parts/fk-t48-cutover",
+   "recipe": "X",
+   "size": "M",
+   "status": "waits-on-deps",
+   "deps": [
+    "fk-t48"
+   ],
+   "spine_exact": [
+    "bin/switchboard/judge_request.py",
+    "fleetkit/switchboard/judge_request.py",
+    "tests/switchboard/test_fleetkit_judge_request.py"
+   ],
+   "hot_paths": [],
+   "creates": [],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Point policy_reply, _what_text, escalation_reason, tightened_reason, policy_verdict_key and _valid_session_fleet of bin/switchboard/judge_request.py at fleetkit.switchboard.judge_request (guarded wrapper with a legacy fallback, as the other cutovers), then delete the legacy bodies and the local _one_line/_canonical copies when the strangler condition of docs/fleetkit-cutover.md holds."
   }
  ]
 }
