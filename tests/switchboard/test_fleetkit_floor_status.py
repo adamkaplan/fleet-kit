@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from fleetkit.floor import status as fks_mod  # noqa: E402
 
 FKS_SRC = Path(__file__).resolve().parents[2] / "bin" / "floor_status.py"
-FKS_FUNCS = ("_text", "_fields", "session_rows", "format_status_rows", "format_findings", "format_console", "session_path")
+FKS_FUNCS = ("_text", "_fields", "_legacy_session_rows", "_legacy_format_status_rows", "_legacy_format_findings", "_legacy_format_console", "_legacy_session_path")
 
 
 def fks_real():
@@ -21,6 +21,9 @@ def fks_real():
             if (isinstance(n, ast.FunctionDef) and n.name in FKS_FUNCS) or (isinstance(n, ast.ClassDef) and n.name == "FloorStatusError")]
     ns = {"urllib": urllib}
     exec(compile(ast.Module(body=keep, type_ignores=[]), str(FKS_SRC), "exec"), ns)
+    for name in FKS_FUNCS:
+        if name.startswith("_legacy_"):
+            ns[name[len("_legacy_"):]] = ns[name]   # the parity test reads the legacy bodies under their plain names
     return ns
 
 
