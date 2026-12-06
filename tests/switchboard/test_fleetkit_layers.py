@@ -1,4 +1,4 @@
-"""Layer guard for the fleetkit package: cli -> {switchboard, hud} -> {decisions, floor, swarm} -> fsm4 -> core (AST only)."""
+"""Layer guard for the fleetkit package: cli -> {switchboard, hud} -> {decisions, floor, swarm} -> fsm4 -> fsm -> core (AST only)."""
 from __future__ import annotations
 
 import ast
@@ -11,9 +11,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 REPO = Path(__file__).resolve().parents[2]
-_LOW = {"fsm4": {"core"}, "core": set()}
-_MID = {name: {"fsm4", "core"} for name in ("decisions", "floor", "swarm")}
-_TOP = {name: {"decisions", "floor", "swarm", "fsm4", "core"} for name in ("switchboard", "hud")}
+_LOW = {"fsm4": {"fsm", "core"}, "fsm": {"core"}, "core": set()}
+_MID = {name: {"fsm4", "fsm", "core"} for name in ("decisions", "floor", "swarm")}
+_TOP = {name: {"decisions", "floor", "swarm", "fsm4", "fsm", "core"} for name in ("switchboard", "hud")}
 # The ONE constant: layer -> the other layers it may import (itself is always allowed).
 ALLOWED = dict(_LOW)
 ALLOWED.update(_MID)
