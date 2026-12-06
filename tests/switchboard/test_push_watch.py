@@ -345,6 +345,7 @@ class TestPushWatch(Case):
         assert old in text, old
         module = types.ModuleType("push_watch_mutant")
         exec(compile(text.replace(old, new, 1), "push_watch.py", "exec"), module.__dict__)
+        module._FLEETKIT_PUSH_WATCH[:] = [None]   # the mutant is of the legacy body: fleetkit must not answer in its place
         return module
 
     def test_high2_cw_1_does_not_take_the_branches_of_cw_10(self):
