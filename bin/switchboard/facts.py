@@ -14,7 +14,7 @@ DISK_PRUNE_INFO_TIMEOUT = 10            # seconds for `docker info`, asked only 
 DISK_PRUNE_MIN_GAP = 3600               # never two prunes within an hour of each other
 
 
-def validate_disk_guard(raw, source):
+def _legacy_validate_disk_guard(raw, source):
     """`disk_guard`: absent or null = the defaults; false = off; else {"min_free_gb", "hard_free_gb"} (numbers, hard at most min) and "prune" (a boolean: absent = on only for Docker Desktop)."""
     if raw is None or raw is False:
         return
@@ -35,7 +35,7 @@ def validate_disk_guard(raw, source):
         raise ConfigError("%s: 'disk_guard.hard_free_gb' (%r) must not be more than 'min_free_gb' (%r)" % (source, merged["hard_free_gb"], merged["min_free_gb"]))
 
 
-def disk_guard_settings(config):
+def _legacy_disk_guard_settings(config):
     """{"min_free_gb", "hard_free_gb"}, or None when the guard is off."""
     raw = config.get("disk_guard")
     if raw is False:
@@ -52,7 +52,7 @@ def disk_free(path):
     return usage.free, usage.total
 
 
-def disk_status_line(config, state_dir):
+def _legacy_disk_status_line(config, state_dir):
     """`238 GB free (24%)`, with LOW and the thresholds when below the guard; None when the volume cannot be read."""
     found = disk_free(state_dir)
     if found is None:
@@ -64,6 +64,71 @@ def disk_status_line(config, state_dir):
     if guard is not None and gb < guard["min_free_gb"]:
         line += ": %s (below %g GB; hard line %g GB)" % ("VERY LOW" if gb < guard["hard_free_gb"] else "LOW", guard["min_free_gb"], guard["hard_free_gb"])
     return line
+
+
+_FLEETKIT_FACTS = []   # fk-t52: [module or None] once resolved (see docs/fleetkit-cutover.md); tests reset it by slice assignment
+
+
+def _fleetkit_facts():
+    """fleetkit.switchboard.facts, or None when it does not import. Resolved once, never raises (the reminders idiom)."""
+    if _FLEETKIT_FACTS:
+        return _FLEETKIT_FACTS[0]
+    found = None
+    import sys as _s
+    try:
+        import os.path as _p
+        for attempt in (1, 2):
+            try:
+                found = __import__("fleetkit.switchboard.facts", fromlist=["disk_guard_settings"])
+                break
+            except ImportError:
+                root = _p.dirname(_p.dirname(_p.abspath(__file__)))
+                if attempt == 2 or root in _s.path:
+                    raise
+                _s.path.insert(0, root)
+    except Exception as err:   # absent fleetkit is the documented legacy case; any other import failure is said once
+        found = None
+        if not (isinstance(err, ModuleNotFoundError) and str(getattr(err, "name", "")).startswith("fleetkit")):
+            _s.stderr.write("fleetkit.switchboard.facts did not import (%s: %s); the legacy bodies answer\n" % (type(err).__name__, err))
+    _FLEETKIT_FACTS.append(found)
+    return found
+
+
+def _via_fleetkit_facts(name, legacy, *args):
+    """The fleetkit function when there is one, else the legacy body. A fleetkit DiskGuardError becomes the daemon's ConfigError with the same message;
+    every other fleetkit failure is noted on standard error (every time), then the legacy body answers."""
+    mod = _fleetkit_facts()
+    fn = getattr(mod, name, None) if mod is not None else None
+    if fn is None:
+        return legacy(*args)
+    try:
+        return fn(*args)
+    except Exception as err:
+        if isinstance(err, getattr(mod, "DiskGuardError", ())):
+            raise ConfigError(str(err))
+        answer = legacy(*args)   # a caller's bad argument fails here too, with the legacy error and no note
+        import sys as _s
+        _s.stderr.write("fleetkit %s failed (%s: %s); the legacy body answered\n" % (name, type(err).__name__, err))
+        return answer
+
+
+def validate_disk_guard(raw, source):
+    return _via_fleetkit_facts("validate_disk_guard", _legacy_validate_disk_guard, raw, source)
+
+
+def disk_guard_settings(config):
+    return _via_fleetkit_facts("disk_guard_settings", _legacy_disk_guard_settings, config)
+
+
+def disk_status_line(config, state_dir):
+    """`238 GB free (24%)` (delegates the text to fleetkit when it imports; the volume is read here)."""
+    found = disk_free(state_dir)
+    if found is None:
+        return None
+    mod = _fleetkit_facts()
+    if getattr(mod, "disk_status_line", None) is None:
+        return _legacy_disk_status_line(config, state_dir)
+    return _via_fleetkit_facts("disk_status_line", lambda c, f: _legacy_disk_status_line(c, state_dir), config, found)
 
 
 class DiskFacts:

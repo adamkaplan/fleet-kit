@@ -522,6 +522,10 @@
           "DiskFacts",
           "FactError",
           "SpotlightFacts",
+          "_fleetkit_facts",
+          "_legacy_disk_guard_settings",
+          "_legacy_validate_disk_guard",
+          "_via_fleetkit_facts",
           "disk_free",
           "disk_guard_settings",
           "validate_disk_guard"
