@@ -417,6 +417,7 @@ Lane sums after ask #1695 (31 Oct 2026, computed from the macOS seconds above, n
 | `cloud/launcher/tests/test_reaper_row.py` | 1 | parallel |
 | `cloud/launcher/tests/test_secret_dir.py` | 1 | parallel |
 | `cloud/launcher/tests/test_secret_dir_publish.py` | 1 | parallel |
+| `cloud/launcher/tests/test_fleetkit_staging.py` | 5 | parallel |
 | `cloud/launcher/tests/test_stall_watch.py` | 1 | parallel |
 | `cloud/worker/tests/test_base_merge_base.py` | 1 | parallel |
 | `cloud/worker/tests/test_dockerfile_pg_bundle.py` | 1 | parallel |
@@ -598,6 +599,7 @@ Lane sums after ask #1695 (31 Oct 2026, computed from the macOS seconds above, n
 | `cloud/launcher/tests/test_reaper_row.py` | 1 | parallel |
 | `cloud/launcher/tests/test_secret_dir.py` | 1 | parallel |
 | `cloud/launcher/tests/test_secret_dir_publish.py` | 1 | parallel |
+| `cloud/launcher/tests/test_fleetkit_staging.py` | 5 | parallel |
 | `cloud/launcher/tests/test_stall_watch.py` | 1 | parallel |
 | `cloud/worker/tests/test_base_merge_base.py` | 1 | parallel |
 | `cloud/worker/tests/test_dockerfile_pg_bundle.py` | 1 | parallel |

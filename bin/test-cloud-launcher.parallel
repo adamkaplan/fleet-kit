@@ -137,6 +137,7 @@ cloud/launcher/tests/test_model_credential.py
 bin/test-cloud-cost-report
 cloud/worker/tests/test_identity_image.py
 cloud/launcher/tests/test_secret_dir_publish.py
+cloud/launcher/tests/test_fleetkit_staging.py
 cloud/worker/tests/test_scan_allowlist_node.py
 cloud/worker/tests/test_stack_pull.py
 cloud/launcher/tests/test_cloud_allowlist.py

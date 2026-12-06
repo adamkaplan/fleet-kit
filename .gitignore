@@ -10,3 +10,6 @@ scenario-runs/
 # Real Bicep parameter files stay out of the repo
 infra/*.bicepparam
 !infra/example.bicepparam
+
+# build-time staging of fleetkit/ into the worker image context (cloud/worker/stage-fleetkit.sh)
+cloud/.stage/

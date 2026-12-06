@@ -158,6 +158,11 @@ RUN chmod 0755 /usr/local/bin/cw-stack-up && chown root:root /usr/local/bin/cw-s
 COPY launcher/token_service.py launcher/app_token.py launcher/token_mint.py launcher/cloud_worker.py launcher/run_record.py launcher/wip_save.py launcher/path_walk.py /opt/cloud/launcher/
 RUN chown -R root:root /opt/cloud && chmod 0755 /opt/cloud /opt/cloud/launcher && chmod 0644 /opt/cloud/launcher/*.py
 
+# fleetkit/ is staged into the context at build time by worker/stage-fleetkit.sh (untracked; the build fails without it).
+COPY .stage/fleetkit /opt/fleetkit/fleetkit
+RUN chown -R root:root /opt/fleetkit && chmod -R go-w,a+rX /opt/fleetkit
+ENV PYTHONPATH=/opt/fleetkit
+
 # Python 3.11 preinstalled for the run user (mise); the stdlib test suites hold sample PEM keys, so they are removed for the secret scan.
 USER worker
 WORKDIR /home/worker

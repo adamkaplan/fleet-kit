@@ -9402,6 +9402,7 @@
   "cloud/launcher/tests/test_scrub_pieces.py": 0,
   "cloud/launcher/tests/test_secret_dir.py": 1,
   "cloud/launcher/tests/test_secret_dir_publish.py": 0,
+  "cloud/launcher/tests/test_fleetkit_staging.py": 0,
   "cloud/launcher/tests/test_stack_model_key.py": 5,
   "cloud/launcher/tests/test_stack_registry_check.py": 1,
   "cloud/launcher/tests/test_stack_registry_pod.py": 1,

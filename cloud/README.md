@@ -488,9 +488,10 @@ The proof command launches its pod with the switchboard's `launch --cloud` (the 
 
 ```sh
 # the real build: the working directory must be cloud/ (the build context). It fails when the scan finds a secret.
-(cd cloud && az acr build --registry acme-registry --image cw-worker:<tag> --platform linux/amd64 -f worker/Dockerfile .)
+# fleetkit/ is staged into the context for the build only (untracked, removed after): wrap every build in cloud/worker/stage-fleetkit.sh
+cloud/worker/stage-fleetkit.sh -- az acr build --registry acme-registry --image cw-worker:<tag> --platform linux/amd64 -f worker/Dockerfile .
 # the same build on a workstation (BuildKit; pass the platform on an arm64 machine)
-docker build --platform linux/amd64 -t cw-worker:dev -f cloud/worker/Dockerfile cloud
+cloud/worker/stage-fleetkit.sh -- docker build --platform linux/amd64 -t cw-worker:dev -f worker/Dockerfile .
 # the configuration and history ONLY, with the same patterns, on any workstation, after a pull or a local build
 docker pull acme-registry.azurecr.io/cw-worker:<tag>
 cloud/worker/scan-secrets.sh --meta acme-registry.azurecr.io/cw-worker:<tag>   # prints "0 hits (META SCAN ONLY: ... layer FILES NOT SCANNED)", exit 0
@@ -556,7 +557,7 @@ image store: it writes only the index, and the scanner then exits 2 for the miss
 
 ```sh
 # 1. a local, registry-free export that holds the amd64 layers (tested)
-docker buildx build --platform linux/amd64 --output type=oci,dest=/tmp/worker.tar -f cloud/worker/Dockerfile cloud
+cloud/worker/stage-fleetkit.sh -- docker buildx build --platform linux/amd64 --output type=oci,dest=/tmp/worker.tar -f worker/Dockerfile .
 cloud/worker/scan-secrets.sh --archive /tmp/worker.tar
 # 2. an image in the registry, without a docker daemon (command shapes; NOT tested here)
 crane pull --platform linux/amd64 --format oci acme-registry.azurecr.io/cw/worker-candidate:<sha> /tmp/worker-oci   # an OCI layout directory: tar it (tar -C /tmp/worker-oci -cf /tmp/worker.tar .)
@@ -569,7 +570,7 @@ Publishing is ONE command, `worker/publish-image.sh`. Build to a STAGING tag fir
 name), then:
 
 ```sh
-(cd cloud && az acr build --registry acme-registry -t cw/worker-candidate:<sha> --platform linux/amd64 -f worker/Dockerfile .)
+cloud/worker/stage-fleetkit.sh -- az acr build --registry acme-registry -t cw/worker-candidate:<sha> --platform linux/amd64 -f worker/Dockerfile .
 cloud/worker/publish-image.sh --tool crane \
   --staging acme-registry.example/cw/worker-candidate:<sha> --release acme-registry.example/cw/worker:<tag>
 ```
