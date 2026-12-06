@@ -109,13 +109,62 @@ def tiered_fact(item, fact_class, hub):
     return fact
 
 
-def fact_tier(fact):
+def _legacy_fact_tier(fact):
     """0, 1, 2 or 3 for a fact bound for an orchestrator, or None for a kind this rule does not tier (it keeps `batch_seconds`)."""
     if not fact.batch or fact.kind in ("send", "report", "reminder", "intent.edit"):
         return 0
     if fact.rider:
         return 3
     return getattr(fact, "tier", None)
+
+
+_FLEETKIT_DECISION_FACTS = []   # fk-t38: [module or None, then names already noted] once resolved (see docs/fleetkit-cutover.md); tests reset it by slice assignment
+
+
+def _fleetkit_decision_facts():
+    """fleetkit.decisions.facts, or None when it does not import. Resolved once, never raises (the reminders idiom)."""
+    if _FLEETKIT_DECISION_FACTS:
+        return _FLEETKIT_DECISION_FACTS[0]
+    found = None
+    import sys as _s
+    try:
+        import os.path as _p
+        for attempt in (1, 2):
+            try:
+                found = __import__("fleetkit.decisions.facts", fromlist=["superseded_by"])
+                break
+            except ImportError:
+                root = _p.dirname(_p.dirname(_p.abspath(__file__)))
+                if attempt == 2 or root in _s.path:
+                    raise
+                _s.path.insert(0, root)
+    except Exception as err:   # absent fleetkit is the documented legacy case; any other import failure is said once
+        found = None
+        if not (isinstance(err, ModuleNotFoundError) and str(getattr(err, "name", "")).startswith("fleetkit")):
+            _s.stderr.write("fleetkit.decisions.facts did not import (%s: %s); the legacy bodies answer\n" % (type(err).__name__, err))
+    _FLEETKIT_DECISION_FACTS.append(found)
+    return found
+
+
+def _via_fleetkit_decision_facts(name, legacy, *args):
+    """The fleetkit function when there is one, else the legacy body. A fleetkit failure is noted on standard error, then the legacy body answers
+    (and raises what it always raised: none of these functions has an error class of its own)."""
+    mod = _fleetkit_decision_facts()
+    fn = getattr(mod, name, None) if mod is not None else None
+    if fn is None:
+        return legacy(*args)
+    try:
+        return fn(*args)
+    except Exception as err:
+        answer = legacy(*args)   # a caller's bad argument fails here too, with the legacy error and no note: the fault is not fleetkit's
+        import sys as _s
+        _s.stderr.write("fleetkit %s failed (%s); the legacy body answered\n" % (name, type(err).__name__))   # every failure is said; the type only, never fact text
+        return answer
+
+
+def fact_tier(fact):
+    """0, 1, 2 or 3 for a fact bound for an orchestrator, or None for a kind this rule does not tier (delegates to fleetkit when it imports)."""
+    return _via_fleetkit_decision_facts("fact_tier", _legacy_fact_tier, fact)
 
 
 def is_orchestrator(observation):
@@ -252,7 +301,7 @@ def clock_day(epoch, delivered):
     return clock_utc(epoch)
 
 
-def superseded_by(facts):
+def _legacy_superseded_by(facts):
     """{key of an older undelivered `send`: the newer `send` that replaces it}: the same sender, about the same issue (repo and number), to the same
     recipient. Never across senders or issues, and a send with no issue is never superseded. The older text is KEPT (the caller marks it, never drops it)."""
     newest = {}
@@ -270,6 +319,11 @@ def superseded_by(facts):
     return found
 
 
+def superseded_by(facts):
+    """superseded_by (delegates to fleetkit when it imports; the legacy body is _legacy_superseded_by)."""
+    return _via_fleetkit_decision_facts("superseded_by", _legacy_superseded_by, facts)
+
+
 # ---- #1402: a fact is made at one time and delivered at another. At delivery each alert or digest shows its sent time and is marked delayed when it is old
 # (what is dropped as stale lives in reminders.py: judge_delivery).
 DELAYED_AFTER = 1800                 # seconds: an alert or digest older than this at delivery is marked "delayed: sent HH:MMZ"
@@ -278,31 +332,51 @@ DELAYED_AFTER = 1800                 # seconds: an alert or digest older than th
 OWN_LATE_MARK_KINDS = ("reminder",)   # #1564: the kinds whose text already says how late they are (#1285); a queued copy (#1468) joins when it exists
 
 
-def sent_at(fact):
+def _legacy_sent_at(fact):
     """When the fact was made: a merged wake fact keeps the oldest of its members (`created` is the newest, so an old digest must not look new)."""
     return getattr(fact, "sent_min", fact.created)
 
 
-def in_late_scope(fact):
+def sent_at(fact):
+    """sent_at (delegates to fleetkit when it imports; the legacy body is _legacy_sent_at)."""
+    return _via_fleetkit_decision_facts("sent_at", _legacy_sent_at, fact)
+
+
+def _legacy_in_late_scope(fact):
     """#1564: every delivered kind but the ones that carry their own mark (a plain reminder says "late by N min" itself): what the delayed mark is about.
     The digests (merged or not) and the load alerts that ride with them stay in scope as before."""
     return (fact.kind not in OWN_LATE_MARK_KINDS or bool(getattr(fact, "members", None)) or bool(getattr(fact, "wake_class", None)) or fact.kind in ("triage", "sweep"))
 
 
-def delayed_since(facts, delivered):
+def in_late_scope(fact):
+    """in_late_scope (delegates to fleetkit when it imports; the legacy body is _legacy_in_late_scope)."""
+    return _via_fleetkit_decision_facts("in_late_scope", _legacy_in_late_scope, fact)
+
+
+def _legacy_delayed_since(facts, delivered):
     """The oldest sent time among the alerts and digests older than DELAYED_AFTER at `delivered`, or None."""
     late = [sent_at(f) for f in facts if in_late_scope(f) and delivered - (getattr(f, "bucket_target", None) or sent_at(f)) > DELAYED_AFTER]   # #2545: a fact held to its bucket is late from the bucket target
     return min(late) if late else None
 
 
+def delayed_since(facts, delivered):
+    """delayed_since (delegates to fleetkit when it imports; the legacy body is _legacy_delayed_since)."""
+    return _via_fleetkit_decision_facts("delayed_since", _legacy_delayed_since, facts, delivered)
+
+
 NEWEST_FIRST_MARK = " [newest first]"
 
 
-def compose_order(fact):
+def _legacy_compose_order(fact):
     """#1275 ordering rule: every pass-through fact (owner wait, held PR, first report, send) sorts BEFORE the merged wake fact whatever its age,
     newest first among themselves; the merged fact (the reminders) is LAST."""
     reminder = bool(getattr(fact, "members", None)) or fact.kind in ("sweep", "triage") or bool(getattr(fact, "wake_class", None))   # the merged fact and the sweep/triage/load items left over
     return (reminder, -fact.created, fact.key)
+
+
+def compose_order(fact):
+    """compose_order (delegates to fleetkit when it imports; the legacy body is _legacy_compose_order)."""
+    return _via_fleetkit_decision_facts("compose_order", _legacy_compose_order, fact)
 
 
 def compose(recipient, facts, cap=MESSAGE_CAP, section=None, repos=None, delivered=None, resume=None, in_turn=False, delivery=None):
