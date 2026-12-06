@@ -177,20 +177,50 @@ def queue_age(seconds):
     return _via_fleetkit("queue_age", _legacy_queue_age, seconds)
 
 
-def queue_note(state_dir, key, state, moment, pod=None, reason=None):
+def _via_fleetkit_queue_write(name, legacy, files, *args):
+    """A composite that appends: the fleetkit one when there is one, else the legacy body. A QueueError becomes the daemon's FactError
+    (same message). On any other fleetkit failure one line goes to standard error; the legacy body then answers only when no byte
+    was appended to `files` (their sizes are as before the call), else the call raises FactError and is never retried: a concurrent
+    appender can make a failed write report may have appended although this call wrote no line (the size check cannot tell them
+    apart)."""
+    mod = _fleetkit_launch_queue()
+    fn = getattr(mod, name, None) if mod is not None else None
+    if fn is None:
+        return legacy(*args)
+    before = [_queue_size(f) for f in files]
+    try:
+        return fn(*args)
+    except getattr(mod, "QueueError", ()) as err:
+        raise FactError(str(err)) from None
+    except Exception as err:
+        _fleetkit_note(name, err)
+        if [_queue_size(f) for f in files] != before:
+            raise FactError("%s failed after a queue line may have been appended: %s" % (name, err)) from None
+        # fallback only while nothing was appended (owner confirmation of P15 pending)
+        return legacy(*args)
+
+
+def _queue_size(path):
+    try:
+        return Path(path).stat().st_size
+    except OSError:
+        return None
+
+
+def _legacy_queue_note(state_dir, key, state, moment, pod=None, reason=None):
     """One status line of the cloud lane's answers; `rev` is how many lines of the queue it has seen."""
-    seen = max([n for n, _ in queue_lines(Path(state_dir) / QUEUE_FILE, ("id",))[0]] or [0])
+    seen = max([n for n, _ in _legacy_queue_lines(Path(state_dir) / QUEUE_FILE, ("id",))[0]] or [0])
     rec = {"id": key, "state": state, "at": iso(moment), "rev": seen}
     if pod:
         rec["pod"] = pod
     if reason:
         rec["reason"] = reason
-    queue_append(Path(state_dir) / QUEUE_STATUS_FILE, rec)
+    _legacy_queue_append(Path(state_dir) / QUEUE_STATUS_FILE, rec)
 
 
-def queue_add(state_dir, lane, fields, moment):
+def _legacy_queue_add(state_dir, lane, fields, moment):
     """The id of the new entry, or a FactError with the one line of the refusal."""
-    view, _ = queue_view(state_dir, moment)
+    view, _ = _legacy_queue_view(state_dir, moment)
     if any(item["name"] == fields.get("name") for item in view):
         raise FactError("%s is already queued" % fields.get("name"))
     if not isinstance(fields.get("ask"), int):
@@ -213,13 +243,13 @@ def queue_add(state_dir, lane, fields, moment):
     key = "q-%s-%s-%s" % (digits[:8], digits[8:14], fields.get("ask"))
     entry = {k: v for k, v in fields.items() if k in QUEUE_KEYS and v is not None}
     entry.update(id=key, enqueued=iso(moment), lane=lane)
-    queue_append(Path(state_dir) / QUEUE_FILE, entry)
+    _legacy_queue_append(Path(state_dir) / QUEUE_FILE, entry)
     return key
 
 
-def queue_change(state_dir, lane, key, op, moment, audit, number=None):
+def _legacy_queue_change(state_dir, lane, key, op, moment, audit, number=None):
     """Priority or cancel by the lane that queued the entry: one line appended, one audit line."""
-    entries, _, _, _ = queue_fold(state_dir)
+    entries, _, _, _ = _legacy_queue_fold(state_dir)
     entry = entries.get(key)
     if entry is None or entry.get("cancelled"):
         raise FactError("no queued entry %s" % key)
@@ -227,16 +257,36 @@ def queue_change(state_dir, lane, key, op, moment, audit, number=None):
         raise FactError("%s was queued by %s, not by %s: refused" % (key, entry["lane"], lane))
     if op == "priority" and not (isinstance(number, int) and 0 <= number <= 100):
         raise FactError("priority is a whole number from 0 to 100 (the plan gives no range): %r" % (number,))
-    last = queue_fold(state_dir)[1].get(key) or {}
+    last = _legacy_queue_fold(state_dir)[1].get(key) or {}
     note = "note: %s is refused (%s); it stays skipped until its lane appends a replacement line" % (key, last.get("reason")) if last.get("state") == "refused" else None
     rec = {"id": key, "op": op, "lane": lane, "at": iso(moment)}
     old = entry.get("priority")
     if op == "priority":
         rec["priority"] = number
-    queue_append(Path(state_dir) / QUEUE_FILE, rec)
+    _legacy_queue_append(Path(state_dir) / QUEUE_FILE, rec)
     if audit is not None:
         audit.append("cli", "queue." + op, entry["name"], {"lane": lane, "id": key, "name": entry["name"], "old": old, "new": number})
     return note
+
+
+def queue_note(state_dir, key, state, moment, pod=None, reason=None):
+    """One status line of the cloud lane's answers (delegates to fleetkit; the write rule is _via_fleetkit_queue_write's)."""
+    return _via_fleetkit_queue_write("queue_note", _legacy_queue_note, [Path(state_dir) / QUEUE_STATUS_FILE], state_dir, key, state, moment, pod, reason)
+
+
+def queue_add(state_dir, lane, fields, moment):
+    """The id of the new entry, or a FactError with the one line of the refusal (delegates to fleetkit)."""
+    return _via_fleetkit_queue_write("queue_add", _legacy_queue_add, [Path(state_dir) / QUEUE_FILE], state_dir, lane, fields, moment)
+
+
+def queue_change(state_dir, lane, key, op, moment, audit, number=None):
+    """Priority or cancel by the lane that queued the entry (delegates to fleetkit; the audit line follows the append)."""
+    return _via_fleetkit_queue_write("queue_change", _legacy_queue_change, [Path(state_dir) / QUEUE_FILE], state_dir, lane, key, op, moment, audit, number)
+
+
+def queue_list_lines(state_dir, moment):
+    """One line per live entry, after the unreadable ones (delegates to fleetkit when it imports)."""
+    return _via_fleetkit_queue("queue_list_lines", _legacy_queue_list_lines, state_dir, moment)
 
 
 def _legacy_queue_hash(value):
@@ -294,11 +344,11 @@ def queue_next(state_dir, free, moment, live_hash, approvals):
     return out, picked
 
 
-def queue_list_lines(state_dir, moment):
-    view, bad = queue_view(state_dir, moment)
+def _legacy_queue_list_lines(state_dir, moment):
+    view, bad = _legacy_queue_view(state_dir, moment)
     lines = ["unreadable: line %d" % number for number in bad]
     for item in view:
-        lines.append("%s %s p%s age %s %s%s" % (item["id"], item["name"], item.get("priority"), queue_age(item["age"]), item["state"],
+        lines.append("%s %s p%s age %s %s%s" % (item["id"], item["name"], item.get("priority"), _legacy_queue_age(item["age"]), item["state"],
                                                 " stale" if item["stale"] else ""))
     return lines
 
