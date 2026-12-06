@@ -29,6 +29,10 @@ Size rows are ceilings, not targets; exact-count rows (such as the one a dynamic
 what the test computes. `docs/architecture.md` states the rules. Mechanical impact-matrix names are derived, never
 hand-written: `tools/derive-closure --check` reports a mismatch.
 
+## Precheck
+
+`tools/fleetkit-precheck` is a quick first run before `tools/guard-set --run`; the land step stays the authority. Its docstring describes it.
+
 ## Hot files
 
 Many changes touch the architecture rows, the registration lines, the parts list and the CI test file list. Make a

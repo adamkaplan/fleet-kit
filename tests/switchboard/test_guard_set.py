@@ -227,6 +227,31 @@ class TestGuardSetRun(unittest.TestCase):
             self.assertIn("RESULT: FAIL, failed: FxSlow (timed out)", r.stdout)
             self.assertIn("FxNext: tests run 1, failed 0", r.stdout)   # the class after the timed-out one ran
 
+    def test_the_precheck_plan_is_read_from_the_guard_set_list(self):
+        loader = importlib.machinery.SourceFileLoader("fleetkit_precheck_under_test", str(REPO / "tools" / "fleetkit-precheck"))
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(mod)
+        names = [n for n, _ in mod.steps("origin/main")]
+        self.assertEqual(names[0], "size ceilings")
+        data = json.loads(LIST.read_text())
+        for entry in data["classes"]:
+            if "timeout" not in entry:
+                self.assertIn(entry["class"], names)
+        for extra in data.get("extras", []):
+            self.assertIn(extra, names)
+
+    def test_the_precheck_reports_a_failing_step_and_exits_one(self):
+        with tempfile.TemporaryDirectory() as d:
+            lst = Path(d) / "list.json"
+            lst.write_text(json.dumps({"classes": [], "extras": ["true", "sh -c 'echo AssertionError: boom; exit 1'"]}))
+            r = subprocess.run([sys.executable, str(REPO / "tools" / "fleetkit-precheck"), "--base", "HEAD", "--guard-list", str(lst)],
+                               capture_output=True, text=True, cwd=REPO)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("ok    true", r.stdout)
+        self.assertIn("FAIL  sh -c", r.stdout)
+        self.assertIn("AssertionError: boom", r.stdout)
+        self.assertIn("RESULT: FAIL", r.stdout)
+
     def test_documents_say_run_the_tool_and_no_longer_one_by_one(self):
         for f in ("docs/plan-template.md", "skills/fleet-coordination/SKILL.md", "skills/fleet-planning/SKILL.md"):
             t = (REPO / f).read_text()

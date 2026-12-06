@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""fleetkit-precheck: run the cheap pre-offer checks in order, with FLEET_HEAVY=off, and print the failing assertion.
+
+    tools/fleetkit-precheck [--base REF] [--list]
+
+Lists the files the branch touched (diff against REF, default origin/main, else main), then runs the size-ceilings
+step of .spire/land.json and every light class and extra command of docs/guard-set.json, in that file's order.
+Run it first, for a quick answer; `tools/guard-set --run` is the full guard set and the land step is the authority.
+`--list` prints the steps and runs none. `--guard-list FILE` uses another list and skips the size step (for tests).
+Each step prints one line (ok / FAIL), with a timeout of 600 s. On failure the failing test
+and its assertion message are printed. Exit 1 if any step failed. Standard library only.
+"""
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+SB = ["python3", "bin/test-switchboard"]
+
+
+def git(*args):
+    p = subprocess.run(["git", *args], cwd=REPO, capture_output=True, text=True)
+    return p.returncode, p.stdout
+
+
+def touched(base):
+    rc, _ = git("rev-parse", "--verify", "-q", base)
+    if rc:
+        return None
+    names = set()
+    for args in (["diff", "--name-only", base + "...HEAD"], ["diff", "--name-only", "HEAD"]):
+        names.update(git(*args)[1].split())
+    return sorted(names)
+
+
+def land_size_step(base):
+    """The size-ceilings command, read from .spire/land.json (the owner of it), with {base} filled in."""
+    data = json.loads((REPO / ".spire" / "land.json").read_text())
+    for area in data["areas"]:
+        for step in area.get("steps", []):
+            if step.get("id") == "size-and-role-ceilings":
+                return ("size ceilings", [a.replace("{base}", base) for a in step["cmd"]])
+    raise SystemExit("fleetkit-precheck: no size-and-role-ceilings step in .spire/land.json")
+
+
+def steps(base, guard_list=None):
+    """The size step, then every class and extra command of the guard-set list, one command each (a failure names its class).
+
+    A class with a "timeout" is a heavy one: it is left to the land step. The list is read, never copied."""
+    data = json.loads(Path(guard_list or REPO / "docs" / "guard-set.json").read_text())
+    skipped = [e["class"] for e in data["classes"] if "timeout" in e]
+    if skipped:
+        print("skipped (heavy, left to the land step): " + ", ".join(skipped))
+    out = [] if guard_list else [land_size_step(base)]
+    for entry in data["classes"]:
+        if "timeout" not in entry:
+            out.append((entry["class"], SB + [entry["class"]]))
+    for extra in data.get("extras", []):
+        out.append((extra, shlex.split(extra)))
+    return out
+
+
+def failing(out):
+    keep = []
+    for ln in out.splitlines():
+        if re.match(r"^(FAIL|ERROR)\b", ln) or re.search(r"(AssertionError|Error:|mismatch)", ln):
+            keep.append(ln)
+    return keep or out.splitlines()[-15:]
+
+
+def main(argv):
+    base = "origin/main"
+    if "--base" in argv:
+        base = argv[argv.index("--base") + 1]
+    elif touched(base) is None:
+        base = "main"
+    guard_list = argv[argv.index("--guard-list") + 1] if "--guard-list" in argv else None
+    files = touched(base)
+    if files is None:
+        print("fleetkit-precheck: base %s not found; running every step on the whole tree" % base)
+    else:
+        print("touched files (%d):" % len(files))
+        for f in files:
+            print("  " + f)
+    if "--list" in argv:
+        for name, cmd in steps(base, guard_list):
+            print("step  %s: %s" % (name, " ".join(cmd)))
+        return 0   # a listing only: no check ran, and the exit status says nothing about the checks
+    env = dict(os.environ, FLEET_HEAVY="off")
+    bad = []
+    for name, cmd in steps(base, guard_list):
+        try:
+            p = subprocess.run(cmd, cwd=REPO, env=env, capture_output=True, text=True, timeout=600)
+        except subprocess.TimeoutExpired:
+            bad.append(name)
+            print("FAIL  %s: timed out after 600 s" % name)
+            continue
+        if p.returncode == 0:
+            print("ok    %s" % name)
+            continue
+        bad.append(name)
+        print("FAIL  %s: %s" % (name, " ".join(cmd)))
+        if p.returncode < 0:
+            print("      killed by signal %d (out of memory or time?); the last test started is below" % -p.returncode)
+        for ln in failing(p.stdout + p.stderr)[:30]:
+            print("      " + ln)
+    print("RESULT: %s" % ("FAIL (" + ", ".join(bad) + ")" if bad else "PASS (light steps only; not a landing verdict)"))
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
