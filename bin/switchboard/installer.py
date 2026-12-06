@@ -393,6 +393,20 @@ class Installer:
         for step, status, detail in steps:
             self.say(step, ("would be " + status) if self.dry and status == "done" else status, detail)
 
+    def step_fleetkit_package(self):
+        """fk-t67: say whether the cutover wrappers can import fleetkit from this kit root (docs/fleetkit-resolver-audit.md).
+        It asks the wrappers' own question, an import of fleetkit.floor.health with the root on the path, in a clean interpreter,
+        so a fleetkit/ directory that does not import is reported as missing too. Without it the wrappers fall back to legacy."""
+        code = "import sys; sys.path.insert(0, sys.argv[1]); import fleetkit.floor.health"
+        try:
+            found = subprocess.run([sys.executable, "-I", "-c", code, str(self.kit_root)], cwd="/", capture_output=True,
+                                   timeout=30).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            found = False
+        if found:
+            return self.say("fleetkit package", "present", "%s imports from %s" % ("fleetkit", self.kit_root))
+        self.say("fleetkit package", "MISSING", "fleetkit does not import from %s: the cutover wrappers fall back to the legacy bodies" % self.kit_root)
+
     def step_cli_link(self):
         target = self.cli_target()
         candidates = self.cli_candidates()
@@ -676,6 +690,7 @@ class Installer:
             self.say("herdr plugin", "skipped (--no-herdr-link)")
         self.step_cli_link()
         self.step_installed_tree()
+        self.step_fleetkit_package()
         if not with_service:
             self.say("service", "skipped (--no-service)")
         elif self.kind is None:

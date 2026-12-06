@@ -461,6 +461,12 @@ PROVES:  every step says "already done" on this second run (the first one says
          "done" or "already done"), and no step says FAILED.
 ```
 
+The install prints a `fleetkit package` line: `present` when `fleetkit` imports from the kit
+root (where `fleetkit/` sits next to `bin/`), `MISSING` when it does not. Without it the cutover
+wrappers fall back to their legacy bodies, so the daemon still runs, but a missing package is
+silent there and this line is the report; copy the whole kit, `fleetkit/` included, to get the
+shared code. The install only reports this and never creates the directory.
+
 `install` is safe to repeat. It finds the v2 binary (it refuses OpenCode v1 and
 says how to get v2), writes the config keys that are missing and never touches
 the ones the person edited, except the two that say what a pane runs

@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import ast
+import io
 import os
+import shutil
+import tempfile
 import subprocess
 import sys
 import unittest
@@ -99,6 +102,55 @@ class FrrRootsImport(unittest.TestCase):
                     done = subprocess.run([sys.executable, "-I", "-c", code, str(frr_ROOT / "bin"), root],
                                           cwd="/", env=env, capture_output=True, text=True, timeout=60)
                     self.assertEqual(done.returncode, 0, done.stderr[-300:])
+
+
+class FrrInstallerAgreesWithHeartbeat(unittest.TestCase):
+    """fk-t67: the installer's `fleetkit package` line and bin/fleet-heartbeat's import agree on a tree with and without fleetkit/."""
+
+    def frr_tree(self, with_fleetkit):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, str(tmp), True)
+        (tmp / "bin").mkdir()
+        for name in ("fleet-heartbeat", "heartbeat-ack"):
+            shutil.copy(str(frr_ROOT / "bin" / name), str(tmp / "bin" / name))
+        if with_fleetkit:
+            (tmp / "fleetkit" / "floor").mkdir(parents=True)
+            (tmp / "fleetkit" / "__init__.py").write_text("")
+            (tmp / "fleetkit" / "floor" / "__init__.py").write_text("")
+            shutil.copy(str(frr_ROOT / "fleetkit" / "floor" / "health.py"), str(tmp / "fleetkit" / "floor" / "health.py"))
+        return tmp
+
+    def frr_heartbeat_imports(self, tmp):
+        code = ("import importlib.machinery, importlib.util, sys\n"
+                "l = importlib.machinery.SourceFileLoader('frr_hb', sys.argv[1])\n"
+                "m = importlib.util.module_from_spec(importlib.util.spec_from_loader('frr_hb', l)); l.exec_module(m)\n"
+                "print('yes' if m._fleetkit_health() is not None else 'no')\n")
+        done = subprocess.run([sys.executable, "-I", "-c", code, str(tmp / "bin" / "fleet-heartbeat")], cwd="/",
+                              capture_output=True, text=True, timeout=60)
+        return done.stdout.strip() == "yes"
+
+    def frr_installer_line(self, tmp):
+        from support.loader import sb as frr_sb
+        out = io.StringIO()
+        frr_sb.Installer(kit_root=tmp, dry_run=True, out=out).step_fleetkit_package()
+        return out.getvalue()
+
+    def test_a_fleetkit_directory_that_does_not_import_is_missing_for_both(self):
+        tmp = self.frr_tree(False)
+        (tmp / "fleetkit").mkdir()
+        self.assertFalse(self.frr_heartbeat_imports(tmp))
+        self.assertIn("MISSING", self.frr_installer_line(tmp))
+
+    def test_present_and_missing_agree_with_the_heartbeat(self):
+        for with_fleetkit in (True, False):
+            tmp = self.frr_tree(with_fleetkit)
+            line = self.frr_installer_line(tmp)
+            self.assertEqual(self.frr_heartbeat_imports(tmp), with_fleetkit)
+            self.assertIn("fleetkit package", line)
+            self.assertEqual("MISSING" not in line, with_fleetkit, line)
+            self.assertEqual(" present " in line, with_fleetkit, line)
+            if not with_fleetkit:
+                self.assertIn("legacy", line)
 
 
 if __name__ == "__main__":
