@@ -1226,14 +1226,14 @@ CI_QUEUE_PAGES = 10                 # pages of 100 read for one run's jobs (boun
 CI_QUEUE_RUN_PAGES = 40             # pages of 100 read for the run list (bounded)
 
 
-def _ci_time(text):
+def _legacy_ci_time(text):
     """Epoch seconds of an Actions timestamp, or None when it is absent."""
     if not isinstance(text, str) or not text:
         return None
     return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
 
 
-def _ci_peak(spans, now):
+def _legacy_ci_peak(spans, now):
     """The most intervals open at one instant. `spans` are (start, end or None); None runs to now. At one instant an end is counted before a start."""
     events = []
     for start, end in spans:
@@ -1246,26 +1246,26 @@ def _ci_peak(spans, now):
     return peak
 
 
-def ci_queue_measure(runs, jobs_by_run, now, hours=24, gate_names=(), docs_only=()):
+def _legacy_ci_queue_measure(runs, jobs_by_run, now, hours=24, gate_names=(), docs_only=()):
     """The counts of the window: per run the queue wait (run created to first job started; an unstarted run waits until `now`), the run time and the jobs
     by name; the job-minutes by workflow; the peak of jobs queued at once and the observed ceiling of jobs running at once; the cut, dedupe and move
     candidates with job-minutes per day. `runs` and `jobs_by_run` are the Actions API objects (`created_at`, `started_at`, `completed_at`)."""
     since = now - hours * 3600
     per_run, minutes, queued, running, job_minutes = [], {}, [], [], {}
     seen_heads, repeat_runs, repeat_minutes, move_minutes = set(), 0, 0.0, 0.0
-    for run in sorted((r for r in runs if (_ci_time(r.get("created_at")) or 0) >= since), key=lambda r: _ci_time(r["created_at"])):
-        created, jobs = _ci_time(run["created_at"]), jobs_by_run.get(run["id"]) or []
-        starts = [t for t in (_ci_time(j.get("started_at")) for j in jobs) if t is not None]
+    for run in sorted((r for r in runs if (_legacy_ci_time(r.get("created_at")) or 0) >= since), key=lambda r: _legacy_ci_time(r["created_at"])):
+        created, jobs = _legacy_ci_time(run["created_at"]), jobs_by_run.get(run["id"]) or []
+        starts = [t for t in (_legacy_ci_time(j.get("started_at")) for j in jobs) if t is not None]
         first = min(starts) if starts else None
         wait = (first if first is not None else now) - created
         done = bool(jobs) and all(j.get("completed_at") for j in jobs)
-        end = max(_ci_time(j["completed_at"]) for j in jobs) if done else now
+        end = max(_legacy_ci_time(j["completed_at"]) for j in jobs) if done else now
         names = {}
         run_minutes = macos_minutes = 0.0
         for job in jobs:
             names[job["name"]] = names.get(job["name"], 0) + 1
-            job_start, job_end = _ci_time(job.get("started_at")), _ci_time(job.get("completed_at"))
-            queued.append((_ci_time(job.get("created_at")) or created, job_start))
+            job_start, job_end = _legacy_ci_time(job.get("started_at")), _legacy_ci_time(job.get("completed_at"))
+            queued.append((_legacy_ci_time(job.get("created_at")) or created, job_start))
             if job_start is not None:
                 running.append((job_start, job_end))
                 spent = ((now if job_end is None else job_end) - job_start) / 60.0
@@ -1293,11 +1293,11 @@ def ci_queue_measure(runs, jobs_by_run, now, hours=24, gate_names=(), docs_only=
         {"kind": "dedupe", "what": "%d run(s) on a head that already had a run" % repeat_runs, "job_minutes_per_day": int(round(repeat_minutes * scale))},
         {"kind": "move", "what": "macOS legs of %d run(s) whose change touches no platform path" % len(set(docs_only)), "job_minutes_per_day": int(round(move_minutes * scale))}]
     return {"window_hours": hours, "runs": per_run, "job_minutes_by_workflow": {k: int(round(v)) for k, v in sorted(minutes.items())},
-            "peak_queued": _ci_peak(queued, now), "observed_ceiling": _ci_peak(running, now), "published_limit": "not readable by a lane",
+            "peak_queued": _legacy_ci_peak(queued, now), "observed_ceiling": _legacy_ci_peak(running, now), "published_limit": "not readable by a lane",
             "repeat_runs": repeat_runs, "draft_push_runs": sum(1 for r in runs if r.get("draft") is True), "candidates": candidates}
 
 
-def ci_queue_lines(report):
+def _legacy_ci_queue_lines(report):
     out = ["%-12s %-18s %-14s %8s %8s %5s" % ("run", "workflow", "event", "wait s", "run s", "jobs")]
     for run in report["runs"]:
         out.append("%-12s %-18s %-14s %8d %8d %5d" % (run["id"], run["workflow"], run["event"], run["wait_seconds"], run["run_seconds"], run["jobs"]))
@@ -1351,7 +1351,7 @@ def ci_queue_fetch(runner, gh, repo, since, patterns=(), timeout=60):
             docs_only.update(ids)
     return runs, jobs_by_run, docs_only
 
-def ci_queue_platform_paths(path):
+def _legacy_ci_queue_platform_paths(path):
     """The globs of a macos-platform-paths.txt file (`*` crosses a `/`); [] when the file cannot be read (then no run is a `move` candidate)."""
     try:
         text = Path(path).read_text()
@@ -1359,7 +1359,7 @@ def ci_queue_platform_paths(path):
         return []
     return [line.strip() for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
 
-def ci_queue_workflow_jobs(directory):
+def _legacy_ci_queue_workflow_jobs(directory):
     """The job names the workflow files in `directory` give their checks, a literal matrix list (`key: [1, 2]`) expanded one name per value (#2197: a gate
     reads them by name). A name that stays a `${{ ... }}` placeholder (a matrix built at run time) is not returned. [] when the files cannot be read."""
     names = []
@@ -1482,3 +1482,45 @@ def judge_delivery(facts, delivered, read, standing):
                                                                   sender=f.sender, rider=f.rider, repo=f.repo))
 
 
+
+
+_FLEETKIT_CI_QUEUE = []   # fk-t10: [module or None] once resolved; tests reset it with clear()
+
+
+def _via_fleetkit_ci_queue(name, legacy, *args):
+    """The fleetkit function of fleetkit.switchboard.ci_queue when there is one, else the legacy body; any fleetkit failure writes one
+    stderr line and the legacy body answers (owner decision P15 of docs/fleetkit-cutover.md). All of these are pure but the two path readers,
+    which only read a file and so repeat nothing on a fallback."""
+    mod = _fleetkit_import(_FLEETKIT_CI_QUEUE, "fleetkit.switchboard.ci_queue", "ci_queue_measure")
+    fn = getattr(mod, name.lstrip("_"), None) if mod is not None else None
+    if fn is None:
+        return legacy(*args)
+    try:
+        return fn(*args)
+    except Exception as err:
+        _fleetkit_note(name, err)
+        return legacy(*args)
+
+
+def _ci_time(text):
+    return _via_fleetkit_ci_queue("_ci_time", _legacy_ci_time, text)
+
+
+def _ci_peak(spans, now):
+    return _via_fleetkit_ci_queue("_ci_peak", _legacy_ci_peak, spans, now)
+
+
+def ci_queue_measure(runs, jobs_by_run, now, hours=24, gate_names=(), docs_only=()):
+    return _via_fleetkit_ci_queue("ci_queue_measure", _legacy_ci_queue_measure, runs, jobs_by_run, now, hours, gate_names, docs_only)
+
+
+def ci_queue_lines(report):
+    return _via_fleetkit_ci_queue("ci_queue_lines", _legacy_ci_queue_lines, report)
+
+
+def ci_queue_platform_paths(path):
+    return _via_fleetkit_ci_queue("ci_queue_platform_paths", _legacy_ci_queue_platform_paths, path)
+
+
+def ci_queue_workflow_jobs(directory):
+    return _via_fleetkit_ci_queue("ci_queue_workflow_jobs", _legacy_ci_queue_workflow_jobs, directory)
