@@ -316,7 +316,7 @@ def get_retired(state_dir, name):
     return entry if isinstance(entry, dict) else None
 
 
-def covers(entry, session):
+def _legacy_covers(entry, session):
     """True when the retirement `entry` is for THIS session (#870: no session on the record covers nothing)."""
     return isinstance(entry, dict) and entry.get("session") is not None and entry.get("session") == session
 
@@ -391,7 +391,7 @@ def unretire(state_dir, name):
 _SECRET_QUERY = ("token", "access_token", "auth", "key", "apikey", "api_key", "secret", "password", "passwd", "sig", "signature", "credential")
 
 
-def endpoint_problem(fields):
+def _legacy_endpoint_problem(fields):
     """Why a row may not be written for its endpoint, or None. An endpoint is an address only (PC-4): a URL with a userinfo part or a credential-shaped
     query is refused; a row with an endpoint holds no pane (PC-7)."""
     if not isinstance(fields, dict) or fields.get("endpoint") is None:
@@ -415,7 +415,7 @@ def endpoint_problem(fields):
 NO_PANE_KINDS = ("cloud", "orchestrator")
 
 
-def no_pane_to_judge(row):
+def _legacy_no_pane_to_judge(row):
     """THE predicate (#1181): this row has no pane to judge. A row of kind `cloud` or `orchestrator` (with or without an endpoint), or a row that holds an
     endpoint and no pane. Every supervising reader of the dead verdict or the missing count asks it; none reads such a row as dead (PC-1)."""
     if not isinstance(row, dict):
@@ -425,7 +425,7 @@ def no_pane_to_judge(row):
     return row.get("endpoint") is not None and not row.get("pane")
 
 
-def route_for(row):
+def _legacy_route_for(row):
     """Where a message to this agent WOULD go (a function only: send does not call it yet): its pane when it has one (as before), else its registry endpoint; None when neither."""
     if not isinstance(row, dict):
         return None
@@ -519,7 +519,7 @@ def set_charter(state_dir, name, charter, by, now=None, check=None):
     return got
 
 
-def bell_of(agent):
+def _legacy_bell_of(agent):
     """The heartbeat's opt-in of an Agent: its `bell` field when it is a bool, else BELL_DEFAULT. Supervision POLICY: it says who is nudged, never who exists."""
     value = agent.get("bell") if isinstance(agent, dict) else None
     return value if isinstance(value, bool) else BELL_DEFAULT
@@ -574,7 +574,7 @@ def no_pane_by_both_rules(row):
     return no_pane_to_judge(row) and row.get("pane") is None and row.get("endpoint") is not None
 
 
-def evidence_shows_absent(evidence):
+def _legacy_evidence_shows_absent(evidence):
     """THE one test of the evidence for death (#1884): the pane was READ (listed or not: pane_listed is not None) AND the process of the agent was checked and not found.
     An unchecked part (None) is not absence. Called by shows_dead and by the daemon's pane pass."""
     return isinstance(evidence, dict) and evidence.get("pane_listed") is not None and evidence.get("process_found") is False
@@ -614,3 +614,77 @@ def reconcile_remove(state_dir, name, evidence, whole):
         _audit(state_dir, [{"event": "reconcile_refused", "name": name, "evidence": evidence if isinstance(evidence, dict) else None, "why": why}])
         return {"changed": False, "problem": why}
     return _mutate(state_dir, change)
+
+
+_FLEETKIT_REGISTRY = []   # fk-t58: [module or None, then names already noted] once resolved (see docs/fleetkit-cutover.md); tests reset it by slice assignment
+
+
+def _fleetkit_registry():
+    """fleetkit.switchboard.registry, or None when it does not import. Resolved once, never raises."""
+    if _FLEETKIT_REGISTRY:
+        return _FLEETKIT_REGISTRY[0]
+    found = None
+    import sys as _s
+    try:
+        for attempt in (1, 2):
+            try:
+                found = __import__("fleetkit.switchboard.registry", fromlist=["covers"])
+                break
+            except ImportError:
+                root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+                if attempt == 2 or root in _s.path:
+                    raise
+                _s.path.insert(0, root)
+    except Exception as err:   # absent fleetkit is the documented legacy case; any other import failure is said once
+        found = None
+        if not (isinstance(err, ModuleNotFoundError) and str(getattr(err, "name", "")).startswith("fleetkit")):
+            _s.stderr.write("fleetkit.switchboard.registry did not import (%s: %s); the legacy bodies answer\n" % (type(err).__name__, err))
+    _FLEETKIT_REGISTRY.append(found)
+    return found
+
+
+def _via_fleetkit_registry(name, legacy, *args):
+    """The fleetkit function when there is one, else the legacy body. A fleetkit failure is noted once on standard error, then the legacy body answers."""
+    mod = _fleetkit_registry()
+    fn = getattr(mod, name, None) if mod is not None else None
+    if fn is None:
+        return legacy(*args)
+    try:
+        return fn(*args)
+    except Exception as err:
+        answer = legacy(*args)
+        if name not in _FLEETKIT_REGISTRY[1:]:
+            _FLEETKIT_REGISTRY.append(name)
+            import sys as _s
+            _s.stderr.write("fleetkit %s failed (%s: %s); the legacy body answered\n" % (name, type(err).__name__, err))
+        return answer
+
+
+def covers(entry, session):
+    """True when the retirement `entry` is for THIS session (delegates to fleetkit when it imports)."""
+    return _via_fleetkit_registry("covers", _legacy_covers, entry, session)
+
+
+def endpoint_problem(fields):
+    """Why a row may not be written for its endpoint, or None (delegates to fleetkit when it imports)."""
+    return _via_fleetkit_registry("endpoint_problem", _legacy_endpoint_problem, fields)
+
+
+def no_pane_to_judge(row):
+    """THE predicate (#1181): this row has no pane to judge (delegates to fleetkit when it imports)."""
+    return _via_fleetkit_registry("no_pane_to_judge", _legacy_no_pane_to_judge, row)
+
+
+def route_for(row):
+    """Where a message to this agent would go, or None (delegates to fleetkit when it imports)."""
+    return _via_fleetkit_registry("route_for", _legacy_route_for, row)
+
+
+def bell_of(agent):
+    """The heartbeat's opt-in of an Agent (delegates to fleetkit when it imports)."""
+    return _via_fleetkit_registry("bell_of", _legacy_bell_of, agent)
+
+
+def evidence_shows_absent(evidence):
+    """THE one test of the evidence for death (#1884) (delegates to fleetkit when it imports)."""
+    return _via_fleetkit_registry("evidence_shows_absent", _legacy_evidence_shows_absent, evidence)
