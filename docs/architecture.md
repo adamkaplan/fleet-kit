@@ -351,6 +351,7 @@ hud (inspector): `fleetkit/hud/inspector.py` is the pure Work Inspector model, e
 hud (velocity): `fleetkit/hud/velocity.py` is the pure Velocity panel model, extracted with parity tests in `tests/switchboard/test_fleetkit_hud_velocity.py`; `tools/fleet_hud_velocity.py` delegates to it (S6f-2c, `docs/fleetkit-cutover.md`) and keeps its `_legacy_` bodies until the removal slice.
 
 floor (S5a): `fleetkit/floor/health.py` is the pure pane-liveness model of the heartbeat, extracted with parity tests against `bin/fleet-heartbeat` in `tests/switchboard/test_fleetkit_floor_health.py`; the copy ends when slice S5c points the heartbeat at it and deletes its own; the status is kept in the module docstring.
+floor (fk-t33): `fleetkit/floor/load.py` is the pure load and backlog figures model of `bin/fleet_health.py`; the parity tests and the cutover status are kept in `docs/fleetkit-cutover.md`.
 floor (S5b): `fleetkit/floor/wake.py` is the pure wake message and composer detection of the heartbeat, extracted with parity tests against `bin/fleet-heartbeat` in `tests/switchboard/test_fleetkit_floor_wake.py`; the heartbeat keeps its own copy until the wiring slice, and the plan and status are kept in the module docstring.
 
 fsm4 hook points (S4b-0): `docs/fsm4-hook-points.md` maps the engine's commands and kinds onto the daemon's real decision paths and briefs the wiring slice.

@@ -8,7 +8,9 @@ a landing without any of these is counted in no hour bucket and not in landings_
 or its state is completed, failed or cancelled. Times are epoch seconds or ISO-8601 text; an unreadable time is unknown.
 Floor-controller session rows (session_id, repo, ref, mode, state, round_num, candidate_sha, landed_sha, updated_at) are
 also read: round_num replaces rounds.
-Every field that cannot be known is None."""
+Every field that cannot be known is None.
+
+The `_legacy_*` bodies and the resolver are removed as docs/fleetkit-cutover.md states."""
 import datetime
 import sys
 from pathlib import Path

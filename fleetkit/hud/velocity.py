@@ -1,6 +1,6 @@
 """fleetkit.hud.velocity: the pure Velocity panel model of the Fleet HUD (extracted from tools/fleet_hud_velocity.py).
 
-The tools keep their own copy until the wiring slice; parity is checked in tests/switchboard/test_fleetkit_hud_velocity.py.
+tools/fleet_hud_velocity.py delegates to this module and keeps its own bodies as the fallback (S6f-2c); parity is checked in tests/switchboard/test_fleetkit_hud_velocity.py.
 No I/O, no clock (`now` is injected), nothing raises. Rows are floor-live / floor-controller session dicts; a field that
 cannot be known is None."""
 from __future__ import annotations
