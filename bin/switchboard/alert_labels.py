@@ -46,7 +46,7 @@ def alert_wake_state(engine):
     return state
 
 
-def alert_line(repo, number, title, label):
+def _legacy_alert_line(repo, number, title, label):
     """The one line the orchestrator reads. The title is the issue author's text: one line, bounded, quoted, and data (never an instruction)."""
     return "alert issue %s#%d \"%s\" carries label %s" % (repo, number, _one_line(ALERT_CONTROL_RE.sub(" ", title), ALERT_TITLE_CHARS).replace('"', "'"), label)
 
@@ -200,8 +200,63 @@ def red_ci_tell(engine, state, key, repo, text, names, now, capped=True):
     return True
 
 
-def k_unowned(key):
+def _legacy_k_unowned(key):
     return key.startswith("pr-unowned:")
+
+
+_FLEETKIT_ALERT_LABELS = []   # fk-t53: [module or None, then names already noted] once resolved (see docs/fleetkit-cutover.md); tests reset it by slice assignment
+
+
+def _fleetkit_alert_labels():
+    """fleetkit.switchboard.alert_labels, or None when it does not import. Resolved once, never raises (the reminders idiom)."""
+    if _FLEETKIT_ALERT_LABELS:
+        return _FLEETKIT_ALERT_LABELS[0]
+    found = None
+    import sys as _s
+    try:
+        import os.path as _p
+        for attempt in (1, 2):
+            try:
+                found = __import__("fleetkit.switchboard.alert_labels", fromlist=["alert_line"])
+                break
+            except ImportError:
+                root = _p.dirname(_p.dirname(_p.abspath(__file__)))
+                if attempt == 2 or root in _s.path:
+                    raise
+                _s.path.insert(0, root)
+    except Exception as err:   # absent fleetkit is the documented legacy case; any other import failure is said once
+        found = None
+        if not (isinstance(err, ModuleNotFoundError) and str(getattr(err, "name", "")).startswith("fleetkit")):
+            _s.stderr.write("fleetkit.switchboard.alert_labels did not import (%s: %s); the legacy bodies answer\n" % (type(err).__name__, err))
+    _FLEETKIT_ALERT_LABELS.append(found)
+    return found
+
+
+def _via_fleetkit_alert(name, legacy, *args):
+    """The fleetkit function when there is one, else the legacy body. Any fleetkit failure is noted once on standard error, then the legacy body answers
+    (and raises what it always raised: neither function has an error class of its own)."""
+    mod = _fleetkit_alert_labels()
+    fn = getattr(mod, name, None) if mod is not None else None
+    if fn is None:
+        return legacy(*args)
+    try:
+        return fn(*args)
+    except Exception as err:
+        answer = legacy(*args)   # a caller's bad argument fails here too, with the legacy error and no note: the fault is not fleetkit's
+        if name not in _FLEETKIT_ALERT_LABELS[1:]:
+            _FLEETKIT_ALERT_LABELS.append(name)
+            import sys as _s
+            _s.stderr.write("fleetkit %s failed (%s: %s); the legacy body answered\n" % (name, type(err).__name__, err))
+        return answer
+
+
+def alert_line(repo, number, title, label):
+    """The one line the orchestrator reads (delegates to fleetkit when it imports)."""
+    return _via_fleetkit_alert("alert_line", _legacy_alert_line, repo, number, title, label)
+
+
+def k_unowned(key):
+    return _via_fleetkit_alert("k_unowned", _legacy_k_unowned, key)
 
 
 def red_ci_save(engine, state, now):

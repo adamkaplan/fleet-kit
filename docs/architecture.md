@@ -269,6 +269,7 @@ A site is listed by the function it sits in and its kind, with a count: `import(
 | `fleet-switchboard` | `_brief_advisory:exec_module` | 1 | uses an identifier of the import machinery (exec_module) |
 | `fleet-switchboard` | `_brief_advisory:import(importlib)` | 1 | imports a module that can load code by name, or one of its identifiers |
 | `fleet-switchboard` | `_brief_advisory:importlib` | 2 | uses the module object (a call, an attribute, an argument) |
+| `switchboard/alert_labels.py` | `_fleetkit_alert_labels:__import__(relative)` | 1 | the one guarded import of the pure alert-line functions (`fleetkit.switchboard.alert_labels`), tried again once with the repository root on `sys.path`; a failure takes the legacy bodies |
 | `switchboard/installer.py` | `Installer.reaper_command_problem:exec_module` | 1 | uses an identifier of the import machinery (exec_module) |
 | `switchboard/installer.py` | `Installer.reaper_command_problem:import(importlib)` | 1 | imports a module that can load code by name, or one of its identifiers |
 | `switchboard/installer.py` | `Installer.reaper_command_problem:importlib` | 2 | uses the module object (a call, an attribute, an argument) |
@@ -349,6 +350,7 @@ switchboard (fk-t57): `fleetkit/switchboard/merge_gate.py` is the pure gate pred
 switchboard (fk-t49): `fleetkit/switchboard/v2_transport.py` holds the pure shaping of `bin/switchboard/v2_transport.py` (`V2Error`, `_without` as `without`, `valid_description`), extracted with parity tests in `tests/switchboard/test_fleetkit_v2_transport.py`; the status and the end of the copy are in `docs/fleetkit-cutover.md` (v2_transport).
 switchboard (fk-t60): `fleetkit/switchboard/push_watch.py` is the pure part of `bin/push_watch.py`, with parity tests in `tests/switchboard/test_fleetkit_push_watch.py`; the status is in the module docstring and the end of the copy in `docs/fleetkit-cutover.md` (push_watch).
 switchboard (fk-t59): `fleetkit/switchboard/lost_worker.py` is the pure part of `bin/lost_worker.py`, proven by `tests/switchboard/test_fleetkit_lost_worker.py`; its end is in `docs/fleetkit-cutover.md`.
+switchboard (fk-t53): `fleetkit/switchboard/alert_labels.py` is the pure alert-line arithmetic of `bin/switchboard/alert_labels.py` (`alert_line`, `k_unowned`, `one_line`, the ALERT_* and RED_CI_* constants), with parity and cutover tests in `tests/switchboard/test_fleetkit_alert_labels.py`; the legacy functions delegate to it and keep their bodies as `_legacy_*` (docs/fleetkit-cutover.md).
 
 hud (S6c-1): `fleetkit/hud/tiles.py` is the pure HUD tile model, checked in `tests/switchboard/test_fleetkit_hud_tiles.py`; the status is kept in the module docstring.
 hud (S6c-2): `fleetkit/hud/view.py` is the pure HUD view builder, extracted with parity tests in `tests/switchboard/test_fleetkit_hud_view.py`; the tools still use their own copies; the plan for them is in the module docstring.
