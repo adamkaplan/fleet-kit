@@ -175,7 +175,7 @@ def _legacy_swarm_view(swarm, now, cost=None):
         return None
 
 
-def build_view(rows, caretakers, now, health=None, budget=None, source=LIVE_ONLY, error=None):
+def _legacy_build_view(rows, caretakers, now, health=None, budget=None, source=LIVE_ONLY, error=None):
     try:
         return _build(rows, caretakers, now, health, budget, source, error)
     except Exception:   # never raises: an unreadable input is an empty view
@@ -285,6 +285,12 @@ def swarm_view(swarm, now, cost=None):
 def merge(live, controller):
     """Worker sessions by id, once each (delegates to fleetkit when it imports)."""
     return _via_fleetkit("merge", _legacy_merge, (live, controller))
+
+
+def build_view(rows, caretakers, now, health=None, budget=None, source=LIVE_ONLY, error=None):
+    """The view-model (delegates to fleetkit when it imports, given the sibling `velocity` and `check_idle_caretakers`; its fault note goes to stderr). Never raises."""
+    return _via_fleetkit("build_view", _legacy_build_view, (rows, caretakers, now, health, budget, source, error),
+                         {"velocity": _velocity.velocity, "idle": _health.check_idle_caretakers, "note": _stderr_line})
 
 
 def collect(state_dir, get):
