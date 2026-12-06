@@ -366,6 +366,8 @@ floor (fk-t33): `fleetkit/floor/load.py` is the pure load and backlog figures mo
 floor (fk-t30): `fleetkit/floor/status.py` is the pure status model of `bin/floor_status.py`; the parity tests and the cutover status are kept in `docs/fleetkit-cutover.md`.
 floor (S5b): `fleetkit/floor/wake.py` is the pure wake message and composer detection of the heartbeat, extracted with parity tests against `bin/fleet-heartbeat` in `tests/switchboard/test_fleetkit_floor_wake.py`; the heartbeat keeps its own copy until the wiring slice, and the plan and status are kept in the module docstring.
 
+floor (fk-t28): `fleetkit/floor/tick.py` is the pure decision logic of the heartbeat pane tick (`tick_pane` of `bin/fleet-heartbeat`), with transport and clock injected; the parity test and the cutover status are kept in `docs/fleetkit-cutover.md`.
+
 fsm4 hook points (S4b-0): `docs/fsm4-hook-points.md` maps the engine's commands and kinds onto the daemon's real decision paths and briefs the wiring slice.
 
 fsm4 shadow wiring (S4b-1a): `bin/switchboard/fsm4_shadow_hook.py`, off unless `FLEET_FSM4_SHADOW=1`; the account (flag, call sites, what is mapped or skipped) is section 7 of `docs/fsm4-hook-points.md`.
