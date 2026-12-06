@@ -354,3 +354,5 @@ fsm4 shadow wiring (S4b-1a): `bin/switchboard/fsm4_shadow_hook.py`, off unless `
 fsm4 authoritative flag (S4b-1b): `FLEET_FSM4_AUTHORITATIVE=1` is parsed and recorded (`fsm4.authoritative_ignored`) but never changes a decision: the legacy path always decides, except that for `escalate` it is an engine veto of a non-executive actor (S4b-2b, section 9); section 8 of `docs/fsm4-hook-points.md`.
 
 fsm4 escalate veto (S4b-2a, called since S4b-2b): `authoritative_veto` in the same part, a pure veto of a non-executive `escalate` under `FLEET_FSM4_AUTHORITATIVE=1`; called by `cmd_decision_write` after the legacy refusals; section 9 of `docs/fsm4-hook-points.md`.
+
+Swarm Triage backlog: `docs/swarm/fk-triage-summary.md` and `docs/swarm/fk-triage-manifest.json` hold the backlog of the remaining refactor.

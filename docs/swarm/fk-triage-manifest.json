@@ -1,0 +1,1908 @@
+{
+ "meta": {
+  "format": "fleet-kit-swarm-triage-1",
+  "generated_by": "fleet-kit caretaker",
+  "generated_for": "the ground-up refactor charter issue (#34 of this repository), owner-approved Swarm Triage",
+  "repo_base": "main at generation time (S8f, 78744eda0f3b; later commits only move test classes)",
+  "task_count": 75,
+  "protocol": {
+   "branches": "Every task has an integration branch `swarm/fk-int-<domain>` (one per domain, rebased onto main by the integrator) and a per-task branch `swarm/fk-int-<domain>/<task id>` cut from it; a worker authors only on its per-task branch (like a worktree) and lands onto the domain integration branch; the domain integration branch lands on main through the normal land gate, one landing at a time per domain.",
+   "coordination": "Workers coordinate through the shared board (`/v1/board/{path}/read|append|inspect`) and /btw, not by sharing a branch: claim a task id on the board before starting, append the spine paths touched, and read the board for dependency completion before starting a task that has deps.",
+   "spine_rule": "`spine_exact` lists every path a task writes (files that exist today, or files it creates: see `creates`). No two tasks that share a spine_exact path are unordered: dependency edges serialise them (verified by the generator). `hot_paths` are append-style shared files every task may touch in small ways (`docs/architecture.md` rows, `docs/fleetkit-cutover.md` lines, the registration inside an EXISTING line of `bin/test-switchboard`, mechanical impact-matrix names, `bin/fleet-switchboard.parts`, `tests/ci-test-files.txt`): conflicts there are resolved by rebasing on the domain branch, never by hand-merging semantics.",
+   "statuses": "ready = no dependencies and no owner input; waits-on-deps = needs its dependency ids landed on the domain branch; blocked-on-owner = needs an owner decision or action (image roll, install, authority diff review) before or after the worker's part.",
+   "never": "Never git pull or touch the owner's machine; every commit passes bin/check-public-names; no task edits bin/fleet-switchboard (no headroom); fk-t75 only reads it."
+  },
+  "domains": {
+   "decisions": 9,
+   "docs": 4,
+   "flat": 5,
+   "floor": 8,
+   "hud": 8,
+   "parts": 11,
+   "queue": 6,
+   "reminders": 13,
+   "ship": 6,
+   "tests": 5
+  },
+  "recipes_used": {
+   "C": 16,
+   "D": 3,
+   "DOC": 4,
+   "I": 2,
+   "P": 1,
+   "S": 3,
+   "T": 5,
+   "X": 41
+  },
+  "critical_path_length": 15,
+  "width_by_layer": {
+   "1": 38,
+   "2": 14,
+   "3": 5,
+   "4": 4,
+   "5": 3,
+   "6": 2,
+   "7": 1,
+   "8": 1,
+   "9": 1,
+   "10": 1,
+   "11": 1,
+   "12": 1,
+   "13": 1,
+   "14": 1,
+   "15": 1
+  },
+  "owner_hold": [
+   "fk-t36",
+   "fk-t37",
+   "fk-t40",
+   "fk-t41",
+   "fk-t44"
+  ],
+  "needs_owner": [
+   "fk-t42",
+   "fk-t44",
+   "fk-t66",
+   "fk-t67",
+   "fk-t69",
+   "fk-t70",
+   "fk-t71"
+  ],
+  "ready_now": [
+   "fk-t01",
+   "fk-t20",
+   "fk-t22",
+   "fk-t24",
+   "fk-t28",
+   "fk-t30",
+   "fk-t32",
+   "fk-t33",
+   "fk-t35",
+   "fk-t36",
+   "fk-t38",
+   "fk-t39",
+   "fk-t40",
+   "fk-t41",
+   "fk-t45",
+   "fk-t46",
+   "fk-t47",
+   "fk-t48",
+   "fk-t49",
+   "fk-t50",
+   "fk-t51",
+   "fk-t52",
+   "fk-t53",
+   "fk-t54",
+   "fk-t55",
+   "fk-t56",
+   "fk-t57",
+   "fk-t58",
+   "fk-t59",
+   "fk-t60",
+   "fk-t61",
+   "fk-t72",
+   "fk-t73",
+   "fk-t75"
+  ]
+ },
+ "recipes": {
+  "X": "EXTRACT (additive): move the named pure functions into the named fleetkit module (stdlib + fleetkit.core only, layer DAG respected, no I/O except the filesystem the legacy code already touches, `now`/ids injected), reproduce every message and structure byte for byte, and prove parity with an AST-extraction test of the real source over generated input tables (see tests/switchboard/test_fleetkit_reminders.py and test_fleetkit_floor_health.py). bin/ and tools/ stay untouched except the one registration of the new test classes inside an EXISTING line of bin/test-switchboard (NO new lines in it).",
+  "C": "CUTOVER: each named function keeps its old body renamed `_legacy_<name>` unchanged; the public name becomes a thin wrapper that calls the fleetkit function when it imports (resolved once, cached, never raises) and otherwise the legacy body; the daemon's own error class and messages are preserved; every unexpected fleetkit failure writes one stderr line and the legacy result stands; a write path never retries after fleetkit may have written. Follow docs/fleetkit-cutover.md and the S6f commits (284653769c71, 5ee7439b6b63, d326219563d5, 7ad62de8a4f9). Update the part's size-row CEILING and the exact-count `Dynamic imports not followed` row as TestArchitectureDocument asks; matrix: only mechanical name entries from `tools/derive-closure --write`, else stop and report.",
+  "T": "TEST SPLIT: move whole self-contained TestCase classes verbatim out of bin/test-switchboard into the next free tests/switchboard/test_cases_NN.py with a script (single ast.parse, line ranges, removals only), follow the S7/S8 commits (e.g. 78744eda0f3b), lower the bin/test-switchboard size row. Exclusive on bin/test-switchboard among the T tasks.",
+  "D": "DELETE LEGACY: after fleetkit is shown to ship with every install (tasks fk-t66..fk-t68), delete the `_legacy_` bodies and fallbacks of the named functions, point the wrappers' callers at fleetkit directly (or keep thin aliases), rewrite the parity tests that extracted the legacy bodies so they pin fleetkit against recorded golden tables instead, and lower the size rows. Stop and report if any install target lacks fleetkit/.",
+  "S": "SHIP: make fleetkit/ part of what each install target ships (and prove it with a test), additive and reversible; image rolls and installer runs are owner actions, NOT done by the worker.",
+  "P": "PARTITION: cut a section of a part into its own part with tools/arch-part-cut, adding the Units row, bin/fleet-switchboard.parts entry and closure names mechanically; behaviour byte-identical.",
+  "DOC": "DOCS: documentation or tooling only (docs/, tools/), no daemon behaviour change; public-names clean.",
+  "I": "INVESTIGATE: read-only discovery that ends in a committed doc naming the functions, their callers, the guards an edit trips and a proposed task split; no code change."
+ },
+ "standing_guards": "Every task runs, before commit and after the last change, the standing guard-set command (export FLEET_HEAVY=off && python3 bin/test-switchboard TestSupportRebinding TestEveryTestFileIsWired TestArchitectureDocument TestTheBinSetClassesAreAllInTheTable TestV2LightGuards TestHygiene TestOwnMarkerNotHonoured TestTheEntryGuard TestAuthorityModulesGuard TestImpactEntriesMissing TestRecordJsonReaders TestSelfRegisteringCli TestCiOutsideBin TestEveryTestClassIsolates TestBlockedMutants && python3 tools/derive-closure --check), the doc-consistency classes, bin/size_ceilings.py check and bin/check-public-names; new test-file module-level names carry a unique prefix (never names the support modules define); bin/test-switchboard must not grow.",
+ "tasks": [
+  {
+   "id": "fk-t01",
+   "title": "Cut the launch-queue section out of bin/switchboard/reminders.py into its own part",
+   "domain": "queue",
+   "branch": "swarm/fk-int-queue",
+   "branch_task": "swarm/fk-int-queue/fk-t01",
+   "recipe": "P",
+   "size": "L",
+   "status": "ready",
+   "deps": [],
+   "spine_exact": [
+    "bin/switchboard/reminders.py",
+    "bin/switchboard/launch_queue.py",
+    "docs/architecture/units/switchboard/launch_queue.py.row"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "bin/switchboard/launch_queue.py",
+    "docs/architecture/units/switchboard/launch_queue.py.row"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Move QUEUE_* constants and queue_append/queue_lines/queue_epoch/queue_fold/queue_view/queue_note/queue_add/queue_change/queue_hash/queue_next/queue_list_lines/queue_live_hash/queue_approvals/cmd_queue/add_queue_parsers (everything from the `QUEUE_FILE` section to the end of the file) into the new part bin/switchboard/launch_queue.py with tools/arch-part-cut, keeping the already-landed fleetkit wrappers (S6f-4a/4b) and their tests passing."
+  },
+  {
+   "id": "fk-t02",
+   "title": "Extract rearm_item and the self-wake helpers",
+   "domain": "reminders",
+   "branch": "swarm/fk-int-reminders",
+   "branch_task": "swarm/fk-int-reminders/fk-t02",
+   "recipe": "X",
+   "size": "M",
+   "status": "waits-on-deps",
+   "deps": [
+    "fk-t01"
+   ],
+   "spine_exact": [
+    "bin/switchboard/reminders.py",
+    "fleetkit/switchboard/reminders_rearm.py",
+    "tests/switchboard/test_fleetkit_reminders_rearm.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "fleetkit/switchboard/reminders_rearm.py",
+    "tests/switchboard/test_fleetkit_reminders_rearm.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Extract `rearm_item`, `note_self_wake`, `write_text_atomic` and `self_poll_chain`-free helpers of the recurring-reminder rearm path into fleetkit/switchboard/reminders_rearm.py (uuid and clock injected)."
+  },
+  {
+   "id": "fk-t03",
+   "title": "Cut rearm_item over to fleetkit",
+   "domain": "reminders",
+   "branch": "swarm/fk-int-reminders",
+   "branch_task": "swarm/fk-int-reminders/fk-t03",
+   "recipe": "C",
+   "size": "M",
+   "status": "waits-on-deps",
+   "deps": [
+    "fk-t02"
+   ],
+   "spine_exact": [
+    "bin/switchboard/reminders.py",
+    "tests/switchboard/test_fleetkit_rearm_cutover.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "tests/switchboard/test_fleetkit_rearm_cutover.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Delegate `rearm_item` and `note_self_wake` to fleetkit.switchboard.reminders_rearm."
+  },
+  {
+   "id": "fk-t04",
+   "title": "Extract the wake-merge functions",
+   "domain": "reminders",
+   "branch": "swarm/fk-int-reminders",
+   "branch_task": "swarm/fk-int-reminders/fk-t04",
+   "recipe": "X",
+   "size": "M",
+   "status": "waits-on-deps",
+   "deps": [
+    "fk-t03"
+   ],
+   "spine_exact": [
+    "bin/switchboard/reminders.py",
+    "fleetkit/switchboard/wake_merge.py",
+    "tests/switchboard/test_fleetkit_wake_merge.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "fleetkit/switchboard/wake_merge.py",
+    "tests/switchboard/test_fleetkit_wake_merge.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Extract `merge_wake`, `wake_class_of`, `merge_wake_facts`, `_clean_line`, `delayed_text`-adjacent `merge_reminder_copies` into fleetkit/switchboard/wake_merge.py."
+  },
+  {
+   "id": "fk-t05",
+   "title": "Cut the wake-merge functions over",
+   "domain": "reminders",
+   "branch": "swarm/fk-int-reminders",
+   "branch_task": "swarm/fk-int-reminders/fk-t05",
+   "recipe": "C",
+   "size": "M",
+   "status": "waits-on-deps",
+   "deps": [
+    "fk-t04"
+   ],
+   "spine_exact": [
+    "bin/switchboard/reminders.py",
+    "tests/switchboard/test_fleetkit_wake_merge_cutover.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "tests/switchboard/test_fleetkit_wake_merge_cutover.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Delegate the wake-merge functions to fleetkit.switchboard.wake_merge."
+  },
+  {
+   "id": "fk-t06",
+   "title": "Extract the delivery-judging functions",
+   "domain": "reminders",
+   "branch": "swarm/fk-int-reminders",
+   "branch_task": "swarm/fk-int-reminders/fk-t06",
+   "recipe": "X",
+   "size": "M",
+   "status": "waits-on-deps",
+   "deps": [
+    "fk-t05"
+   ],
+   "spine_exact": [
+    "bin/switchboard/reminders.py",
+    "fleetkit/switchboard/delivery_judge.py",
+    "tests/switchboard/test_fleetkit_delivery_judge.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "fleetkit/switchboard/delivery_judge.py",
+    "tests/switchboard/test_fleetkit_delivery_judge.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Extract `is_digest`, `alert_subject`, `alert_stale`, `pass_subject`, `pass_stale`, `digest_replaced`, `judge_delivery` and their regexes/tables into fleetkit/switchboard/delivery_judge.py."
+  },
+  {
+   "id": "fk-t07",
+   "title": "Cut the delivery-judging functions over",
+   "domain": "reminders",
+   "branch": "swarm/fk-int-reminders",
+   "branch_task": "swarm/fk-int-reminders/fk-t07",
+   "recipe": "C",
+   "size": "M",
+   "status": "waits-on-deps",
+   "deps": [
+    "fk-t06"
+   ],
+   "spine_exact": [
+    "bin/switchboard/reminders.py",
+    "tests/switchboard/test_fleetkit_delivery_judge_cutover.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "tests/switchboard/test_fleetkit_delivery_judge_cutover.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Delegate the delivery-judging functions to fleetkit.switchboard.delivery_judge."
+  },
+  {
+   "id": "fk-t08",
+   "title": "Extract the late-reminder readers",
+   "domain": "reminders",
+   "branch": "swarm/fk-int-reminders",
+   "branch_task": "swarm/fk-int-reminders/fk-t08",
+   "recipe": "X",
+   "size": "M",
+   "status": "waits-on-deps",
+   "deps": [
+    "fk-t07"
+   ],
+   "spine_exact": [
+    "bin/switchboard/reminders.py",
+    "fleetkit/switchboard/reminders_late.py",
+    "tests/switchboard/test_fleetkit_reminders_late.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "fleetkit/switchboard/reminders_late.py",
+    "tests/switchboard/test_fleetkit_reminders_late.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Extract `reminder_bound`, `late_reminder_counts`, `late_reminder_worst`, `late_reminder_lines` into fleetkit/switchboard/reminders_late.py."
+  },
+  {
+   "id": "fk-t09",
+   "title": "Cut the late-reminder readers over",
+   "domain": "reminders",
+   "branch": "swarm/fk-int-reminders",
+   "branch_task": "swarm/fk-int-reminders/fk-t09",
+   "recipe": "C",
+   "size": "M",
+   "status": "waits-on-deps",
+   "deps": [
+    "fk-t08"
+   ],
+   "spine_exact": [
+    "bin/switchboard/reminders.py",
+    "tests/switchboard/test_fleetkit_reminders_late_cutover.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "tests/switchboard/test_fleetkit_reminders_late_cutover.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Delegate the late-reminder readers to fleetkit.switchboard.reminders_late."
+  },
+  {
+   "id": "fk-t10",
+   "title": "Extract the CI-queue measurement",
+   "domain": "reminders",
+   "branch": "swarm/fk-int-reminders",
+   "branch_task": "swarm/fk-int-reminders/fk-t10",
+   "recipe": "X",
+   "size": "M",
+   "status": "waits-on-deps",
+   "deps": [
+    "fk-t09"
+   ],
+   "spine_exact": [
+    "bin/switchboard/reminders.py",
+    "fleetkit/switchboard/ci_queue.py",
+    "tests/switchboard/test_fleetkit_ci_queue.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "fleetkit/switchboard/ci_queue.py",
+    "tests/switchboard/test_fleetkit_ci_queue.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Extract `_ci_time`, `_ci_peak`, `ci_queue_measure`, `ci_queue_lines`, `ci_queue_platform_paths`, `ci_queue_workflow_jobs` into fleetkit/switchboard/ci_queue.py (network fetch functions stay)."
+  },
+  {
+   "id": "fk-t11",
+   "title": "Cut the CI-queue measurement over",
+   "domain": "reminders",
+   "branch": "swarm/fk-int-reminders",
+   "branch_task": "swarm/fk-int-reminders/fk-t11",
+   "recipe": "C",
+   "size": "M",
+   "status": "waits-on-deps",
+   "deps": [
+    "fk-t10"
+   ],
+   "spine_exact": [
+    "bin/switchboard/reminders.py",
+    "tests/switchboard/test_fleetkit_ci_queue_cutover.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "tests/switchboard/test_fleetkit_ci_queue_cutover.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Delegate the CI-queue measurement functions to fleetkit.switchboard.ci_queue."
+  },
+  {
+   "id": "fk-t12",
+   "title": "Extract the repeat-suppression store",
+   "domain": "reminders",
+   "branch": "swarm/fk-int-reminders",
+   "branch_task": "swarm/fk-int-reminders/fk-t12",
+   "recipe": "X",
+   "size": "M",
+   "status": "waits-on-deps",
+   "deps": [
+    "fk-t11"
+   ],
+   "spine_exact": [
+    "bin/switchboard/reminders.py",
+    "fleetkit/switchboard/reminders_repeat.py",
+    "tests/switchboard/test_fleetkit_reminders_repeat.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "fleetkit/switchboard/reminders_repeat.py",
+    "tests/switchboard/test_fleetkit_reminders_repeat.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Extract `read_record_file`, `repeat_key`, `last_send_at`, `repeat_held`, `repeat_record`, `add_repeat_reminder` into fleetkit/switchboard/reminders_repeat.py (file I/O under state_dir, byte-identical files)."
+  },
+  {
+   "id": "fk-t13",
+   "title": "Cut the repeat-suppression store over",
+   "domain": "reminders",
+   "branch": "swarm/fk-int-reminders",
+   "branch_task": "swarm/fk-int-reminders/fk-t13",
+   "recipe": "C",
+   "size": "M",
+   "status": "waits-on-deps",
+   "deps": [
+    "fk-t12"
+   ],
+   "spine_exact": [
+    "bin/switchboard/reminders.py",
+    "tests/switchboard/test_fleetkit_reminders_repeat_cutover.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "tests/switchboard/test_fleetkit_reminders_repeat_cutover.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Delegate the repeat-suppression functions to fleetkit.switchboard.reminders_repeat (write path: no retry after fleetkit may have written)."
+  },
+  {
+   "id": "fk-t14",
+   "title": "Extract the delivered-reminder pruning and chain check",
+   "domain": "reminders",
+   "branch": "swarm/fk-int-reminders",
+   "branch_task": "swarm/fk-int-reminders/fk-t14",
+   "recipe": "X",
+   "size": "L",
+   "status": "waits-on-deps",
+   "deps": [
+    "fk-t13"
+   ],
+   "spine_exact": [
+    "bin/switchboard/reminders.py",
+    "fleetkit/switchboard/reminders_chain.py",
+    "tests/switchboard/test_fleetkit_reminders_chain.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "fleetkit/switchboard/reminders_chain.py",
+    "tests/switchboard/test_fleetkit_reminders_chain.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Extract `self_poll_chain`, `remove_delivered`, `retired_orphans`, `prune_delivered_reminders` (and the chain refusal of `add_reminder`) into fleetkit/switchboard/reminders_chain.py."
+  },
+  {
+   "id": "fk-t15",
+   "title": "Extract the queue composites",
+   "domain": "queue",
+   "branch": "swarm/fk-int-queue",
+   "branch_task": "swarm/fk-int-queue/fk-t15",
+   "recipe": "X",
+   "size": "M",
+   "status": "waits-on-deps",
+   "deps": [
+    "fk-t01"
+   ],
+   "spine_exact": [
+    "bin/switchboard/launch_queue.py",
+    "tests/switchboard/test_fleetkit_launch_queue_composites.py",
+    "fleetkit/switchboard/launch_queue.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "tests/switchboard/test_fleetkit_launch_queue_composites.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Extract `queue_note`, `queue_add`, `queue_change`, `queue_list_lines` into fleetkit/switchboard/launch_queue.py (they call the primitive append: preserve single-write semantics)."
+  },
+  {
+   "id": "fk-t16",
+   "title": "Cut the queue composites over",
+   "domain": "queue",
+   "branch": "swarm/fk-int-queue",
+   "branch_task": "swarm/fk-int-queue/fk-t16",
+   "recipe": "C",
+   "size": "M",
+   "status": "waits-on-deps",
+   "deps": [
+    "fk-t15"
+   ],
+   "spine_exact": [
+    "bin/switchboard/launch_queue.py",
+    "tests/switchboard/test_fleetkit_queue_composites_cutover.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "tests/switchboard/test_fleetkit_queue_composites_cutover.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Delegate `queue_note`, `queue_add`, `queue_change`, `queue_list_lines`: the fallback to legacy is allowed only if fleetkit raised before any append; test it."
+  },
+  {
+   "id": "fk-t17",
+   "title": "Extract the pure selection of queue_next",
+   "domain": "queue",
+   "branch": "swarm/fk-int-queue",
+   "branch_task": "swarm/fk-int-queue/fk-t17",
+   "recipe": "X",
+   "size": "M",
+   "status": "waits-on-deps",
+   "deps": [
+    "fk-t16"
+   ],
+   "spine_exact": [
+    "bin/switchboard/launch_queue.py",
+    "tests/switchboard/test_fleetkit_queue_next.py",
+    "fleetkit/switchboard/launch_queue.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "tests/switchboard/test_fleetkit_queue_next.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Extract the selection logic of `queue_next` (given free slots, approvals and live hashes as parameters) into fleetkit/switchboard/launch_queue.py."
+  },
+  {
+   "id": "fk-t18",
+   "title": "Cut queue_next's selection over",
+   "domain": "queue",
+   "branch": "swarm/fk-int-queue",
+   "branch_task": "swarm/fk-int-queue/fk-t18",
+   "recipe": "C",
+   "size": "M",
+   "status": "waits-on-deps",
+   "deps": [
+    "fk-t17"
+   ],
+   "spine_exact": [
+    "bin/switchboard/launch_queue.py",
+    "tests/switchboard/test_fleetkit_queue_next_cutover.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "tests/switchboard/test_fleetkit_queue_next_cutover.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Delegate the selection of `queue_next` (the GitHub/approval reads stay in the part)."
+  },
+  {
+   "id": "fk-t19",
+   "title": "Extract the queue CLI formatting",
+   "domain": "queue",
+   "branch": "swarm/fk-int-queue",
+   "branch_task": "swarm/fk-int-queue/fk-t19",
+   "recipe": "X",
+   "size": "M",
+   "status": "waits-on-deps",
+   "deps": [
+    "fk-t18"
+   ],
+   "spine_exact": [
+    "bin/switchboard/launch_queue.py",
+    "tests/switchboard/test_fleetkit_queue_cli.py",
+    "fleetkit/switchboard/launch_queue_cli.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "tests/switchboard/test_fleetkit_queue_cli.py",
+    "fleetkit/switchboard/launch_queue_cli.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Extract the pure text/JSON formatting of `cmd_queue` and `add_queue_parsers`' help text into fleetkit/switchboard/launch_queue_cli.py."
+  },
+  {
+   "id": "fk-t20",
+   "title": "Extract the rest of the tile model",
+   "domain": "hud",
+   "branch": "swarm/fk-int-hud",
+   "branch_task": "swarm/fk-int-hud/fk-t20",
+   "recipe": "X",
+   "size": "M",
+   "status": "ready",
+   "deps": [],
+   "spine_exact": [
+    "tools/fleet_hud_tiles.py",
+    "fleetkit/hud/tiles.py",
+    "tests/switchboard/test_fleetkit_hud_tiles_rest.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "tests/switchboard/test_fleetkit_hud_tiles_rest.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Extract `_tile`, `work_tiles`, `group_attempts` (and `_normalised`/`_pick` helpers still in the tool) into fleetkit/hud/tiles.py."
+  },
+  {
+   "id": "fk-t21",
+   "title": "Cut the rest of the tile model over",
+   "domain": "hud",
+   "branch": "swarm/fk-int-hud",
+   "branch_task": "swarm/fk-int-hud/fk-t21",
+   "recipe": "C",
+   "size": "M",
+   "status": "waits-on-deps",
+   "deps": [
+    "fk-t20"
+   ],
+   "spine_exact": [
+    "tools/fleet_hud_tiles.py",
+    "tests/switchboard/test_fleetkit_hud_tiles_rest_cutover.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "tests/switchboard/test_fleetkit_hud_tiles_rest_cutover.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Delegate `_tile`, `work_tiles`, `group_attempts` to fleetkit.hud.tiles."
+  },
+  {
+   "id": "fk-t22",
+   "title": "Extract the velocity model",
+   "domain": "hud",
+   "branch": "swarm/fk-int-hud",
+   "branch_task": "swarm/fk-int-hud/fk-t22",
+   "recipe": "X",
+   "size": "M",
+   "status": "ready",
+   "deps": [],
+   "spine_exact": [
+    "tools/fleet_hud_velocity.py",
+    "fleetkit/hud/velocity.py",
+    "tests/switchboard/test_fleetkit_hud_velocity.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "fleetkit/hud/velocity.py",
+    "tests/switchboard/test_fleetkit_hud_velocity.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Extract the pure functions of tools/fleet_hud_velocity.py into fleetkit/hud/velocity.py."
+  },
+  {
+   "id": "fk-t23",
+   "title": "Cut the velocity model over",
+   "domain": "hud",
+   "branch": "swarm/fk-int-hud",
+   "branch_task": "swarm/fk-int-hud/fk-t23",
+   "recipe": "C",
+   "size": "M",
+   "status": "waits-on-deps",
+   "deps": [
+    "fk-t22"
+   ],
+   "spine_exact": [
+    "tools/fleet_hud_velocity.py",
+    "tests/switchboard/test_fleetkit_hud_velocity_cutover.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "tests/switchboard/test_fleetkit_hud_velocity_cutover.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Delegate the velocity functions to fleetkit.hud.velocity."
+  },
+  {
+   "id": "fk-t24",
+   "title": "Extract the inspector model",
+   "domain": "hud",
+   "branch": "swarm/fk-int-hud",
+   "branch_task": "swarm/fk-int-hud/fk-t24",
+   "recipe": "X",
+   "size": "M",
+   "status": "ready",
+   "deps": [],
+   "spine_exact": [
+    "tools/fleet_hud_inspector.py",
+    "fleetkit/hud/inspector.py",
+    "tests/switchboard/test_fleetkit_hud_inspector.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "fleetkit/hud/inspector.py",
+    "tests/switchboard/test_fleetkit_hud_inspector.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Extract the pure functions of tools/fleet_hud_inspector.py into fleetkit/hud/inspector.py."
+  },
+  {
+   "id": "fk-t25",
+   "title": "Cut the inspector model over",
+   "domain": "hud",
+   "branch": "swarm/fk-int-hud",
+   "branch_task": "swarm/fk-int-hud/fk-t25",
+   "recipe": "C",
+   "size": "M",
+   "status": "waits-on-deps",
+   "deps": [
+    "fk-t24"
+   ],
+   "spine_exact": [
+    "tools/fleet_hud_inspector.py",
+    "tests/switchboard/test_fleetkit_hud_inspector_cutover.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "tests/switchboard/test_fleetkit_hud_inspector_cutover.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Delegate the inspector functions to fleetkit.hud.inspector."
+  },
+  {
+   "id": "fk-t26",
+   "title": "Extract build_view's core with injected collaborators",
+   "domain": "hud",
+   "branch": "swarm/fk-int-hud",
+   "branch_task": "swarm/fk-int-hud/fk-t26",
+   "recipe": "X",
+   "size": "M",
+   "status": "waits-on-deps",
+   "deps": [
+    "fk-t22"
+   ],
+   "spine_exact": [
+    "tools/fleet_hud_view.py",
+    "tools/status_render.py",
+    "tools/switchboard_health.py",
+    "fleetkit/hud/view.py",
+    "tests/switchboard/test_fleetkit_hud_build_view.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "tests/switchboard/test_fleetkit_hud_build_view.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Extract `build_view`, `_build`, `_tiles_and_status`, `_idle`, `_caretaker`, `_owner` into fleetkit/hud/view.py taking the velocity, render and health results as parameters."
+  },
+  {
+   "id": "fk-t27",
+   "title": "Cut build_view over",
+   "domain": "hud",
+   "branch": "swarm/fk-int-hud",
+   "branch_task": "swarm/fk-int-hud/fk-t27",
+   "recipe": "C",
+   "size": "M",
+   "status": "waits-on-deps",
+   "deps": [
+    "fk-t26"
+   ],
+   "spine_exact": [
+    "tools/fleet_hud_view.py",
+    "tests/switchboard/test_fleetkit_hud_build_view_cutover.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "tests/switchboard/test_fleetkit_hud_build_view_cutover.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Delegate `build_view` and its helpers in tools/fleet_hud_view.py to fleetkit.hud.view."
+  },
+  {
+   "id": "fk-t28",
+   "title": "Extract the heartbeat pane tick",
+   "domain": "floor",
+   "branch": "swarm/fk-int-floor",
+   "branch_task": "swarm/fk-int-floor/fk-t28",
+   "recipe": "X",
+   "size": "M",
+   "status": "ready",
+   "deps": [],
+   "spine_exact": [
+    "bin/fleet-heartbeat",
+    "fleetkit/floor/tick.py",
+    "tests/switchboard/test_fleetkit_floor_tick.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "fleetkit/floor/tick.py",
+    "tests/switchboard/test_fleetkit_floor_tick.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Extract the pure decision logic of `tick_pane` (transport and clock injected) into fleetkit/floor/tick.py."
+  },
+  {
+   "id": "fk-t29",
+   "title": "Cut the heartbeat pane tick over",
+   "domain": "floor",
+   "branch": "swarm/fk-int-floor",
+   "branch_task": "swarm/fk-int-floor/fk-t29",
+   "recipe": "C",
+   "size": "M",
+   "status": "waits-on-deps",
+   "deps": [
+    "fk-t28"
+   ],
+   "spine_exact": [
+    "bin/fleet-heartbeat",
+    "tests/switchboard/test_fleetkit_floor_tick_cutover.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "tests/switchboard/test_fleetkit_floor_tick_cutover.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Delegate the decision logic of `tick_pane`; the loop and herdr calls stay; a heartbeat that dies stops supervising every pane, so the wrapper never raises."
+  },
+  {
+   "id": "fk-t30",
+   "title": "Extract the Floor status model",
+   "domain": "floor",
+   "branch": "swarm/fk-int-floor",
+   "branch_task": "swarm/fk-int-floor/fk-t30",
+   "recipe": "X",
+   "size": "M",
+   "status": "ready",
+   "deps": [],
+   "spine_exact": [
+    "bin/floor_status.py",
+    "fleetkit/floor/status.py",
+    "tests/switchboard/test_fleetkit_floor_status.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "fleetkit/floor/status.py",
+    "tests/switchboard/test_fleetkit_floor_status.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Extract the pure functions of bin/floor_status.py into fleetkit/floor/status.py."
+  },
+  {
+   "id": "fk-t31",
+   "title": "Cut the Floor status model over",
+   "domain": "floor",
+   "branch": "swarm/fk-int-floor",
+   "branch_task": "swarm/fk-int-floor/fk-t31",
+   "recipe": "C",
+   "size": "M",
+   "status": "waits-on-deps",
+   "deps": [
+    "fk-t30"
+   ],
+   "spine_exact": [
+    "bin/floor_status.py",
+    "tests/switchboard/test_fleetkit_floor_status_cutover.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "tests/switchboard/test_fleetkit_floor_status_cutover.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Delegate the pure functions of bin/floor_status.py to fleetkit.floor.status."
+  },
+  {
+   "id": "fk-t32",
+   "title": "Extract the health-record readers",
+   "domain": "floor",
+   "branch": "swarm/fk-int-floor",
+   "branch_task": "swarm/fk-int-floor/fk-t32",
+   "recipe": "X",
+   "size": "M",
+   "status": "ready",
+   "deps": [],
+   "spine_exact": [
+    "bin/health_records.py",
+    "fleetkit/floor/records.py",
+    "tests/switchboard/test_fleetkit_floor_records.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "fleetkit/floor/records.py",
+    "tests/switchboard/test_fleetkit_floor_records.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Extract the pure functions of bin/health_records.py into fleetkit/floor/records.py."
+  },
+  {
+   "id": "fk-t33",
+   "title": "Extract the load and backlog figures",
+   "domain": "floor",
+   "branch": "swarm/fk-int-floor",
+   "branch_task": "swarm/fk-int-floor/fk-t33",
+   "recipe": "X",
+   "size": "M",
+   "status": "ready",
+   "deps": [],
+   "spine_exact": [
+    "bin/fleet_health.py",
+    "fleetkit/floor/load.py",
+    "tests/switchboard/test_fleetkit_floor_load.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "fleetkit/floor/load.py",
+    "tests/switchboard/test_fleetkit_floor_load.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Extract `figures`, `crossing`, `waiting_phrase`, `wake_text`, `judge`, `ask_wait` of bin/fleet_health.py into fleetkit/floor/load.py."
+  },
+  {
+   "id": "fk-t34",
+   "title": "Cut the load and backlog figures over",
+   "domain": "floor",
+   "branch": "swarm/fk-int-floor",
+   "branch_task": "swarm/fk-int-floor/fk-t34",
+   "recipe": "C",
+   "size": "M",
+   "status": "waits-on-deps",
+   "deps": [
+    "fk-t33"
+   ],
+   "spine_exact": [
+    "bin/fleet_health.py",
+    "tests/switchboard/test_fleetkit_floor_load_cutover.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "tests/switchboard/test_fleetkit_floor_load_cutover.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Delegate the functions extracted by the previous task."
+  },
+  {
+   "id": "fk-t35",
+   "title": "Extract the liveness readers",
+   "domain": "floor",
+   "branch": "swarm/fk-int-floor",
+   "branch_task": "swarm/fk-int-floor/fk-t35",
+   "recipe": "X",
+   "size": "M",
+   "status": "ready",
+   "deps": [],
+   "spine_exact": [
+    "bin/host_liveness.py",
+    "bin/endpoint_liveness.py",
+    "fleetkit/floor/liveness.py",
+    "tests/switchboard/test_fleetkit_floor_liveness.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "fleetkit/floor/liveness.py",
+    "tests/switchboard/test_fleetkit_floor_liveness.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Extract the pure functions of bin/host_liveness.py and bin/endpoint_liveness.py into fleetkit/floor/liveness.py."
+  },
+  {
+   "id": "fk-t36",
+   "title": "Extract the report-tier and decision-core derivations",
+   "domain": "decisions",
+   "branch": "swarm/fk-int-decisions",
+   "branch_task": "swarm/fk-int-decisions/fk-t36",
+   "recipe": "X",
+   "size": "L",
+   "status": "ready",
+   "deps": [],
+   "spine_exact": [
+    "bin/decision_core.py",
+    "fleetkit/decisions/core.py",
+    "tests/switchboard/test_fleetkit_decisions_core.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "fleetkit/decisions/core.py",
+    "tests/switchboard/test_fleetkit_decisions_core.py"
+   ],
+   "owner_hold": true,
+   "needs_owner": false,
+   "spec": "Extract the pure functions of bin/decision_core.py (tier derivation such as `report_tier`, fact folding) into fleetkit/decisions/core.py. AUTHORITY AREA: owner review of the diff."
+  },
+  {
+   "id": "fk-t37",
+   "title": "Cut the decision-core derivations over",
+   "domain": "decisions",
+   "branch": "swarm/fk-int-decisions",
+   "branch_task": "swarm/fk-int-decisions/fk-t37",
+   "recipe": "C",
+   "size": "M",
+   "status": "waits-on-deps",
+   "deps": [
+    "fk-t36"
+   ],
+   "spine_exact": [
+    "bin/decision_core.py",
+    "tests/switchboard/test_fleetkit_decisions_core_cutover.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "tests/switchboard/test_fleetkit_decisions_core_cutover.py"
+   ],
+   "owner_hold": true,
+   "needs_owner": false,
+   "spec": "Delegate the functions extracted by the previous task from bin/decision_core.py. AUTHORITY AREA: owner review."
+  },
+  {
+   "id": "fk-t38",
+   "title": "Extract the decision fact readers",
+   "domain": "decisions",
+   "branch": "swarm/fk-int-decisions",
+   "branch_task": "swarm/fk-int-decisions/fk-t38",
+   "recipe": "X",
+   "size": "M",
+   "status": "ready",
+   "deps": [],
+   "spine_exact": [
+    "bin/switchboard/decision.py",
+    "fleetkit/decisions/facts.py",
+    "tests/switchboard/test_fleetkit_decisions_facts.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "fleetkit/decisions/facts.py",
+    "tests/switchboard/test_fleetkit_decisions_facts.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Extract `superseded_by` and the pure readers of bin/switchboard/decision.py into fleetkit/decisions/facts.py."
+  },
+  {
+   "id": "fk-t39",
+   "title": "Extract the batch decision functions",
+   "domain": "decisions",
+   "branch": "swarm/fk-int-decisions",
+   "branch_task": "swarm/fk-int-decisions/fk-t39",
+   "recipe": "X",
+   "size": "M",
+   "status": "ready",
+   "deps": [],
+   "spine_exact": [
+    "bin/switchboard/batch_decision.py",
+    "fleetkit/decisions/batch.py",
+    "tests/switchboard/test_fleetkit_decisions_batch.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "fleetkit/decisions/batch.py",
+    "tests/switchboard/test_fleetkit_decisions_batch.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Extract the pure functions of bin/switchboard/batch_decision.py (`decisions_from_github`, `decisions_from_requests` shaping) into fleetkit/decisions/batch.py."
+  },
+  {
+   "id": "fk-t40",
+   "title": "Extract the report-derived decisions",
+   "domain": "decisions",
+   "branch": "swarm/fk-int-decisions",
+   "branch_task": "swarm/fk-int-decisions/fk-t40",
+   "recipe": "X",
+   "size": "M",
+   "status": "ready",
+   "deps": [],
+   "spine_exact": [
+    "bin/switchboard/decisions_a.py",
+    "fleetkit/decisions/derive_a.py",
+    "tests/switchboard/test_fleetkit_decisions_derive_a.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "fleetkit/decisions/derive_a.py",
+    "tests/switchboard/test_fleetkit_decisions_derive_a.py"
+   ],
+   "owner_hold": true,
+   "needs_owner": false,
+   "spec": "Extract `decisions_from_reports`, `decisions_from_notices` of bin/switchboard/decisions_a.py into fleetkit/decisions/derive_a.py."
+  },
+  {
+   "id": "fk-t41",
+   "title": "Extract the order-derived decisions and derive_decisions",
+   "domain": "decisions",
+   "branch": "swarm/fk-int-decisions",
+   "branch_task": "swarm/fk-int-decisions/fk-t41",
+   "recipe": "X",
+   "size": "M",
+   "status": "ready",
+   "deps": [],
+   "spine_exact": [
+    "bin/switchboard/decisions_b.py",
+    "fleetkit/decisions/derive_b.py",
+    "tests/switchboard/test_fleetkit_decisions_derive_b.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "fleetkit/decisions/derive_b.py",
+    "tests/switchboard/test_fleetkit_decisions_derive_b.py"
+   ],
+   "owner_hold": true,
+   "needs_owner": false,
+   "spec": "Extract `decisions_from_order_notices`, `derive_decisions` of bin/switchboard/decisions_b.py into fleetkit/decisions/derive_b.py."
+  },
+  {
+   "id": "fk-t42",
+   "title": "Plan-review hook points for the FSM 4 shadow",
+   "domain": "decisions",
+   "branch": "swarm/fk-int-decisions",
+   "branch_task": "swarm/fk-int-decisions/fk-t42",
+   "recipe": "I",
+   "size": "M",
+   "status": "blocked-on-owner",
+   "deps": [],
+   "spine_exact": [
+    "bin/switchboard/plan_review.py",
+    "bin/plan_review.py",
+    "docs/fsm4-hook-points.md"
+   ],
+   "hot_paths": [],
+   "creates": [],
+   "owner_hold": false,
+   "needs_owner": true,
+   "spec": "Document, from bin/switchboard/plan_review.py and bin/plan_review.py, how `go` and `budget_left` could be derived with certainty for `review_decide`; ends in an update of docs/fsm4-hook-points.md section 6 and a go/no-go for a shadow call site. Needs owner input on open questions 1-5."
+  },
+  {
+   "id": "fk-t43",
+   "title": "Record the escalate veto semantics and the executive-actor mapping",
+   "domain": "decisions",
+   "branch": "swarm/fk-int-decisions",
+   "branch_task": "swarm/fk-int-decisions/fk-t43",
+   "recipe": "DOC",
+   "size": "M",
+   "status": "waits-on-deps",
+   "deps": [
+    "fk-t42"
+   ],
+   "spine_exact": [
+    "docs/fsm4-hook-points.md",
+    "docs/switchboard.md"
+   ],
+   "hot_paths": [],
+   "creates": [],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Write the operator-facing description of FLEET_FSM4_AUTHORITATIVE (veto only, executive = Chief of Staff and a person at a shell, off by default, how to turn it off) and the shadow records' schema in docs/fsm4-hook-points.md and docs/switchboard.md."
+  },
+  {
+   "id": "fk-t44",
+   "title": "Extract the answer/resolve command argument checks",
+   "domain": "decisions",
+   "branch": "swarm/fk-int-decisions",
+   "branch_task": "swarm/fk-int-decisions/fk-t44",
+   "recipe": "X",
+   "size": "M",
+   "status": "blocked-on-owner",
+   "deps": [],
+   "spine_exact": [
+    "bin/switchboard/answer_delivery.py",
+    "fleetkit/decisions/commands.py",
+    "tests/switchboard/test_fleetkit_decisions_commands.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "fleetkit/decisions/commands.py",
+    "tests/switchboard/test_fleetkit_decisions_commands.py"
+   ],
+   "owner_hold": true,
+   "needs_owner": true,
+   "spec": "Extract the pure argument and tier checks of `cmd_decision_write` that precede the legacy action (not the veto call) into fleetkit/decisions/commands.py with parity over the refusals' messages. AUTHORITY AREA: owner review."
+  },
+  {
+   "id": "fk-t45",
+   "title": "Extract the pure functions of bin/switchboard/triage.py",
+   "domain": "parts",
+   "branch": "swarm/fk-int-parts",
+   "branch_task": "swarm/fk-int-parts/fk-t45",
+   "recipe": "X",
+   "size": "L",
+   "status": "ready",
+   "deps": [],
+   "spine_exact": [
+    "bin/switchboard/triage.py",
+    "fleetkit/switchboard/triage.py",
+    "tests/switchboard/test_fleetkit_triage.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "fleetkit/switchboard/triage.py",
+    "tests/switchboard/test_fleetkit_triage.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Discover the pure functions of bin/switchboard/triage.py with windowed grep (the triage fact derivations and digest text), extract them into fleetkit/switchboard/triage.py, and prove parity."
+  },
+  {
+   "id": "fk-t46",
+   "title": "Extract the pure functions of bin/switchboard/sweep.py",
+   "domain": "parts",
+   "branch": "swarm/fk-int-parts",
+   "branch_task": "swarm/fk-int-parts/fk-t46",
+   "recipe": "X",
+   "size": "L",
+   "status": "ready",
+   "deps": [],
+   "spine_exact": [
+    "bin/switchboard/sweep.py",
+    "fleetkit/switchboard/sweep.py",
+    "tests/switchboard/test_fleetkit_sweep.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "fleetkit/switchboard/sweep.py",
+    "tests/switchboard/test_fleetkit_sweep.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Discover the pure functions of bin/switchboard/sweep.py with windowed grep (the sweep fact derivations), extract them into fleetkit/switchboard/sweep.py, and prove parity."
+  },
+  {
+   "id": "fk-t47",
+   "title": "Extract the pure functions of bin/switchboard/handoff.py",
+   "domain": "parts",
+   "branch": "swarm/fk-int-parts",
+   "branch_task": "swarm/fk-int-parts/fk-t47",
+   "recipe": "X",
+   "size": "L",
+   "status": "ready",
+   "deps": [],
+   "spine_exact": [
+    "bin/switchboard/handoff.py",
+    "fleetkit/switchboard/handoff.py",
+    "tests/switchboard/test_fleetkit_handoff.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "fleetkit/switchboard/handoff.py",
+    "tests/switchboard/test_fleetkit_handoff.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Discover the pure functions of bin/switchboard/handoff.py with windowed grep (the handoff record shaping), extract them into fleetkit/switchboard/handoff.py, and prove parity."
+  },
+  {
+   "id": "fk-t48",
+   "title": "Extract the pure functions of bin/switchboard/judge_request.py",
+   "domain": "parts",
+   "branch": "swarm/fk-int-parts",
+   "branch_task": "swarm/fk-int-parts/fk-t48",
+   "recipe": "X",
+   "size": "L",
+   "status": "ready",
+   "deps": [],
+   "spine_exact": [
+    "bin/switchboard/judge_request.py",
+    "fleetkit/switchboard/judge_request.py",
+    "tests/switchboard/test_fleetkit_judge_request.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "fleetkit/switchboard/judge_request.py",
+    "tests/switchboard/test_fleetkit_judge_request.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Discover the pure functions of bin/switchboard/judge_request.py with windowed grep (the judge request builders), extract them into fleetkit/switchboard/judge_request.py, and prove parity."
+  },
+  {
+   "id": "fk-t49",
+   "title": "Extract the pure functions of bin/switchboard/v2_transport.py",
+   "domain": "parts",
+   "branch": "swarm/fk-int-parts",
+   "branch_task": "swarm/fk-int-parts/fk-t49",
+   "recipe": "X",
+   "size": "L",
+   "status": "ready",
+   "deps": [],
+   "spine_exact": [
+    "bin/switchboard/v2_transport.py",
+    "fleetkit/switchboard/v2_transport.py",
+    "tests/switchboard/test_fleetkit_v2_transport.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "fleetkit/switchboard/v2_transport.py",
+    "tests/switchboard/test_fleetkit_v2_transport.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Discover the pure functions of bin/switchboard/v2_transport.py with windowed grep (the pure request/response shaping), extract them into fleetkit/switchboard/v2_transport.py, and prove parity."
+  },
+  {
+   "id": "fk-t50",
+   "title": "Extract the pure functions of bin/switchboard/agents_verify.py",
+   "domain": "parts",
+   "branch": "swarm/fk-int-parts",
+   "branch_task": "swarm/fk-int-parts/fk-t50",
+   "recipe": "X",
+   "size": "L",
+   "status": "ready",
+   "deps": [],
+   "spine_exact": [
+    "bin/switchboard/agents_verify.py",
+    "fleetkit/switchboard/agents_verify.py",
+    "tests/switchboard/test_fleetkit_agents_verify.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "fleetkit/switchboard/agents_verify.py",
+    "tests/switchboard/test_fleetkit_agents_verify.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Discover the pure functions of bin/switchboard/agents_verify.py with windowed grep (the agent verification checks), extract them into fleetkit/switchboard/agents_verify.py, and prove parity."
+  },
+  {
+   "id": "fk-t51",
+   "title": "Extract the pure functions of bin/switchboard/docker_reaper.py",
+   "domain": "parts",
+   "branch": "swarm/fk-int-parts",
+   "branch_task": "swarm/fk-int-parts/fk-t51",
+   "recipe": "X",
+   "size": "L",
+   "status": "ready",
+   "deps": [],
+   "spine_exact": [
+    "bin/switchboard/docker_reaper.py",
+    "fleetkit/switchboard/docker_reaper.py",
+    "tests/switchboard/test_fleetkit_docker_reaper.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "fleetkit/switchboard/docker_reaper.py",
+    "tests/switchboard/test_fleetkit_docker_reaper.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Discover the pure functions of bin/switchboard/docker_reaper.py with windowed grep (the reaper's pure selection), extract them into fleetkit/switchboard/docker_reaper.py, and prove parity."
+  },
+  {
+   "id": "fk-t52",
+   "title": "Extract the pure functions of bin/switchboard/facts.py",
+   "domain": "parts",
+   "branch": "swarm/fk-int-parts",
+   "branch_task": "swarm/fk-int-parts/fk-t52",
+   "recipe": "X",
+   "size": "L",
+   "status": "ready",
+   "deps": [],
+   "spine_exact": [
+    "bin/switchboard/facts.py",
+    "fleetkit/switchboard/facts.py",
+    "tests/switchboard/test_fleetkit_facts.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "fleetkit/switchboard/facts.py",
+    "tests/switchboard/test_fleetkit_facts.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Discover the pure functions of bin/switchboard/facts.py with windowed grep (the fact record helpers), extract them into fleetkit/switchboard/facts.py, and prove parity."
+  },
+  {
+   "id": "fk-t53",
+   "title": "Extract the pure functions of bin/switchboard/alert_labels.py",
+   "domain": "parts",
+   "branch": "swarm/fk-int-parts",
+   "branch_task": "swarm/fk-int-parts/fk-t53",
+   "recipe": "X",
+   "size": "L",
+   "status": "ready",
+   "deps": [],
+   "spine_exact": [
+    "bin/switchboard/alert_labels.py",
+    "fleetkit/switchboard/alert_labels.py",
+    "tests/switchboard/test_fleetkit_alert_labels.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "fleetkit/switchboard/alert_labels.py",
+    "tests/switchboard/test_fleetkit_alert_labels.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Discover the pure functions of bin/switchboard/alert_labels.py with windowed grep (the label arithmetic), extract them into fleetkit/switchboard/alert_labels.py, and prove parity."
+  },
+  {
+   "id": "fk-t54",
+   "title": "Extract the pure functions of bin/switchboard/pr_explain.py",
+   "domain": "parts",
+   "branch": "swarm/fk-int-parts",
+   "branch_task": "swarm/fk-int-parts/fk-t54",
+   "recipe": "X",
+   "size": "L",
+   "status": "ready",
+   "deps": [],
+   "spine_exact": [
+    "bin/switchboard/pr_explain.py",
+    "fleetkit/switchboard/pr_explain.py",
+    "tests/switchboard/test_fleetkit_pr_explain.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "fleetkit/switchboard/pr_explain.py",
+    "tests/switchboard/test_fleetkit_pr_explain.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Discover the pure functions of bin/switchboard/pr_explain.py with windowed grep (the PR explanation text), extract them into fleetkit/switchboard/pr_explain.py, and prove parity."
+  },
+  {
+   "id": "fk-t55",
+   "title": "Extract the pure functions of bin/switchboard/heavy_budget.py",
+   "domain": "parts",
+   "branch": "swarm/fk-int-parts",
+   "branch_task": "swarm/fk-int-parts/fk-t55",
+   "recipe": "X",
+   "size": "L",
+   "status": "ready",
+   "deps": [],
+   "spine_exact": [
+    "bin/switchboard/heavy_budget.py",
+    "fleetkit/switchboard/heavy_budget.py",
+    "tests/switchboard/test_fleetkit_heavy_budget.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "fleetkit/switchboard/heavy_budget.py",
+    "tests/switchboard/test_fleetkit_heavy_budget.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Discover the pure functions of bin/switchboard/heavy_budget.py with windowed grep (the budget arithmetic), extract them into fleetkit/switchboard/heavy_budget.py, and prove parity."
+  },
+  {
+   "id": "fk-t56",
+   "title": "Extract the pure functions of bin/plan_ledger.py",
+   "domain": "flat",
+   "branch": "swarm/fk-int-flat",
+   "branch_task": "swarm/fk-int-flat/fk-t56",
+   "recipe": "X",
+   "size": "M",
+   "status": "ready",
+   "deps": [],
+   "spine_exact": [
+    "bin/plan_ledger.py",
+    "fleetkit/switchboard/plan_ledger.py",
+    "tests/switchboard/test_fleetkit_plan_ledger.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "fleetkit/switchboard/plan_ledger.py",
+    "tests/switchboard/test_fleetkit_plan_ledger.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Discover the pure functions of bin/plan_ledger.py (the ledger fold and the round arithmetic) with windowed grep, extract them into fleetkit/switchboard/plan_ledger.py, and prove parity."
+  },
+  {
+   "id": "fk-t57",
+   "title": "Extract the pure functions of bin/merge_gate.py",
+   "domain": "flat",
+   "branch": "swarm/fk-int-flat",
+   "branch_task": "swarm/fk-int-flat/fk-t57",
+   "recipe": "X",
+   "size": "M",
+   "status": "ready",
+   "deps": [],
+   "spine_exact": [
+    "bin/merge_gate.py",
+    "fleetkit/switchboard/merge_gate.py",
+    "tests/switchboard/test_fleetkit_merge_gate.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "fleetkit/switchboard/merge_gate.py",
+    "tests/switchboard/test_fleetkit_merge_gate.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Discover the pure functions of bin/merge_gate.py (the gate predicates) with windowed grep, extract them into fleetkit/switchboard/merge_gate.py, and prove parity."
+  },
+  {
+   "id": "fk-t58",
+   "title": "Extract the pure functions of bin/registry.py",
+   "domain": "flat",
+   "branch": "swarm/fk-int-flat",
+   "branch_task": "swarm/fk-int-flat/fk-t58",
+   "recipe": "X",
+   "size": "M",
+   "status": "ready",
+   "deps": [],
+   "spine_exact": [
+    "bin/registry.py",
+    "fleetkit/switchboard/registry.py",
+    "tests/switchboard/test_fleetkit_registry.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "fleetkit/switchboard/registry.py",
+    "tests/switchboard/test_fleetkit_registry.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Discover the pure functions of bin/registry.py (the registry record readers) with windowed grep, extract them into fleetkit/switchboard/registry.py, and prove parity."
+  },
+  {
+   "id": "fk-t59",
+   "title": "Extract the pure functions of bin/lost_worker.py",
+   "domain": "flat",
+   "branch": "swarm/fk-int-flat",
+   "branch_task": "swarm/fk-int-flat/fk-t59",
+   "recipe": "X",
+   "size": "M",
+   "status": "ready",
+   "deps": [],
+   "spine_exact": [
+    "bin/lost_worker.py",
+    "fleetkit/switchboard/lost_worker.py",
+    "tests/switchboard/test_fleetkit_lost_worker.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "fleetkit/switchboard/lost_worker.py",
+    "tests/switchboard/test_fleetkit_lost_worker.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Discover the pure functions of bin/lost_worker.py (the lost-worker classification) with windowed grep, extract them into fleetkit/switchboard/lost_worker.py, and prove parity."
+  },
+  {
+   "id": "fk-t60",
+   "title": "Extract the pure functions of bin/push_watch.py",
+   "domain": "flat",
+   "branch": "swarm/fk-int-flat",
+   "branch_task": "swarm/fk-int-flat/fk-t60",
+   "recipe": "X",
+   "size": "M",
+   "status": "ready",
+   "deps": [],
+   "spine_exact": [
+    "bin/push_watch.py",
+    "fleetkit/switchboard/push_watch.py",
+    "tests/switchboard/test_fleetkit_push_watch.py"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "fleetkit/switchboard/push_watch.py",
+    "tests/switchboard/test_fleetkit_push_watch.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Discover the pure functions of bin/push_watch.py (the push event classification) with windowed grep, extract them into fleetkit/switchboard/push_watch.py, and prove parity."
+  },
+  {
+   "id": "fk-t61",
+   "title": "Test split: next self-contained batch (A)",
+   "domain": "tests",
+   "branch": "swarm/fk-int-tests",
+   "branch_task": "swarm/fk-int-tests/fk-t61",
+   "recipe": "T",
+   "size": "L",
+   "status": "ready",
+   "deps": [],
+   "spine_exact": [],
+   "hot_paths": [
+    "bin/test-switchboard"
+   ],
+   "creates": [],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Continue the S8 series: the next batch of self-contained classes into the next free tests/switchboard/test_cases_NN.py."
+  },
+  {
+   "id": "fk-t62",
+   "title": "Test split: next self-contained batch (B)",
+   "domain": "tests",
+   "branch": "swarm/fk-int-tests",
+   "branch_task": "swarm/fk-int-tests/fk-t62",
+   "recipe": "T",
+   "size": "L",
+   "status": "waits-on-deps",
+   "deps": [
+    "fk-t61"
+   ],
+   "spine_exact": [],
+   "hot_paths": [
+    "bin/test-switchboard"
+   ],
+   "creates": [],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Same, next batch."
+  },
+  {
+   "id": "fk-t63",
+   "title": "Test split: next self-contained batch (C)",
+   "domain": "tests",
+   "branch": "swarm/fk-int-tests",
+   "branch_task": "swarm/fk-int-tests/fk-t63",
+   "recipe": "T",
+   "size": "L",
+   "status": "waits-on-deps",
+   "deps": [
+    "fk-t62"
+   ],
+   "spine_exact": [],
+   "hot_paths": [
+    "bin/test-switchboard"
+   ],
+   "creates": [],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Same, next batch."
+  },
+  {
+   "id": "fk-t64",
+   "title": "Test split: classes that share module-level helpers (with their helpers)",
+   "domain": "tests",
+   "branch": "swarm/fk-int-tests",
+   "branch_task": "swarm/fk-int-tests/fk-t64",
+   "recipe": "T",
+   "size": "L",
+   "status": "waits-on-deps",
+   "deps": [
+    "fk-t63"
+   ],
+   "spine_exact": [],
+   "hot_paths": [
+    "bin/test-switchboard"
+   ],
+   "creates": [],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Move classes together with the small module-level helpers only they use (compute free names with ast; helpers move with them; names must not collide with support-module names)."
+  },
+  {
+   "id": "fk-t65",
+   "title": "Test split: lower the bin/test-switchboard ceiling to the measured size",
+   "domain": "tests",
+   "branch": "swarm/fk-int-tests",
+   "branch_task": "swarm/fk-int-tests/fk-t65",
+   "recipe": "T",
+   "size": "L",
+   "status": "waits-on-deps",
+   "deps": [
+    "fk-t64"
+   ],
+   "spine_exact": [],
+   "hot_paths": [
+    "bin/test-switchboard"
+   ],
+   "creates": [],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "After the batches above, set the size row to the smallest formula-allowed ceiling and write the remaining-classes inventory into docs/architecture.md (which classes cannot move and why)."
+  },
+  {
+   "id": "fk-t66",
+   "title": "Ship fleetkit/ in the worker image",
+   "domain": "ship",
+   "branch": "swarm/fk-int-ship",
+   "branch_task": "swarm/fk-int-ship/fk-t66",
+   "recipe": "S",
+   "size": "M",
+   "status": "blocked-on-owner",
+   "deps": [],
+   "spine_exact": [
+    "cloud/worker/Dockerfile",
+    "cloud/worker/copies.tsv",
+    "tools/make-worker-copies"
+   ],
+   "hot_paths": [],
+   "creates": [],
+   "owner_hold": false,
+   "needs_owner": true,
+   "spec": "Add fleetkit/ to the worker image build (cloud/worker/Dockerfile COPY, cloud/worker/copies.tsv via tools/make-worker-copies if the table applies) with a test that the file list is complete; the image build/roll is an owner action."
+  },
+  {
+   "id": "fk-t67",
+   "title": "Ship fleetkit/ with the daemon install",
+   "domain": "ship",
+   "branch": "swarm/fk-int-ship",
+   "branch_task": "swarm/fk-int-ship/fk-t67",
+   "recipe": "S",
+   "size": "M",
+   "status": "blocked-on-owner",
+   "deps": [],
+   "spine_exact": [
+    "INSTALL.md",
+    "bin/switchboard/installer.py"
+   ],
+   "hot_paths": [],
+   "creates": [],
+   "owner_hold": false,
+   "needs_owner": true,
+   "spec": "Make INSTALL.md and the installer (bin/switchboard/installer.py) state and verify that fleetkit/ is present next to bin/ (a check in `install --dry-run`), with a test."
+  },
+  {
+   "id": "fk-t68",
+   "title": "Prove the cutover wrappers under a bare install",
+   "domain": "ship",
+   "branch": "swarm/fk-int-ship",
+   "branch_task": "swarm/fk-int-ship/fk-t68",
+   "recipe": "S",
+   "size": "M",
+   "status": "waits-on-deps",
+   "deps": [
+    "fk-t66",
+    "fk-t67"
+   ],
+   "spine_exact": [
+    "tests/switchboard/test_fleetkit_cutover_bare_install.py"
+   ],
+   "hot_paths": [
+    "docs/fleetkit-cutover.md"
+   ],
+   "creates": [
+    "tests/switchboard/test_fleetkit_cutover_bare_install.py"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "A test that runs the cut-over wrappers (reminders, queue, HUD, heartbeat) with fleetkit/ absent and present, byte-identical results, no stderr when absent; records the result in docs/fleetkit-cutover.md."
+  },
+  {
+   "id": "fk-t69",
+   "title": "Delete the legacy reminders and queue bodies",
+   "domain": "ship",
+   "branch": "swarm/fk-int-ship",
+   "branch_task": "swarm/fk-int-ship/fk-t69",
+   "recipe": "D",
+   "size": "L",
+   "status": "blocked-on-owner",
+   "deps": [
+    "fk-t68",
+    "fk-t14",
+    "fk-t19"
+   ],
+   "spine_exact": [
+    "bin/switchboard/reminders.py",
+    "bin/switchboard/launch_queue.py"
+   ],
+   "hot_paths": [],
+   "creates": [],
+   "owner_hold": false,
+   "needs_owner": true,
+   "spec": "Delete `_legacy_*` bodies and fallbacks in bin/switchboard/reminders.py and bin/switchboard/launch_queue.py once ship proof is merged."
+  },
+  {
+   "id": "fk-t70",
+   "title": "Delete the legacy HUD bodies",
+   "domain": "ship",
+   "branch": "swarm/fk-int-ship",
+   "branch_task": "swarm/fk-int-ship/fk-t70",
+   "recipe": "D",
+   "size": "M",
+   "status": "blocked-on-owner",
+   "deps": [
+    "fk-t68",
+    "fk-t20",
+    "fk-t21",
+    "fk-t22",
+    "fk-t23",
+    "fk-t24",
+    "fk-t25",
+    "fk-t26",
+    "fk-t27"
+   ],
+   "spine_exact": [
+    "tools/fleet_hud_tiles.py",
+    "tools/fleet_hud_view.py"
+   ],
+   "hot_paths": [],
+   "creates": [],
+   "owner_hold": false,
+   "needs_owner": true,
+   "spec": "Delete `_legacy_*` bodies in tools/fleet_hud_tiles.py and tools/fleet_hud_view.py once ship proof is merged."
+  },
+  {
+   "id": "fk-t71",
+   "title": "Delete the legacy heartbeat bodies",
+   "domain": "ship",
+   "branch": "swarm/fk-int-ship",
+   "branch_task": "swarm/fk-int-ship/fk-t71",
+   "recipe": "D",
+   "size": "M",
+   "status": "blocked-on-owner",
+   "deps": [
+    "fk-t68",
+    "fk-t28",
+    "fk-t29"
+   ],
+   "spine_exact": [
+    "bin/fleet-heartbeat"
+   ],
+   "hot_paths": [],
+   "creates": [],
+   "owner_hold": false,
+   "needs_owner": true,
+   "spec": "Delete `_legacy_*` bodies in bin/fleet-heartbeat once ship proof is merged and the service restarted on the new tree (owner action)."
+  },
+  {
+   "id": "fk-t72",
+   "title": "Rewrite the fleetkit section of docs/architecture.md to the real state",
+   "domain": "docs",
+   "branch": "swarm/fk-int-docs",
+   "branch_task": "swarm/fk-int-docs/fk-t72",
+   "recipe": "DOC",
+   "size": "M",
+   "status": "ready",
+   "deps": [],
+   "spine_exact": [],
+   "hot_paths": [
+    "docs/architecture.md"
+   ],
+   "creates": [],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Make the fleetkit section list every package, layer and module that exists, the parity-test method, the cutover pattern and the open items."
+  },
+  {
+   "id": "fk-t73",
+   "title": "Write docs/commissioning-recipe.md",
+   "domain": "docs",
+   "branch": "swarm/fk-int-docs",
+   "branch_task": "swarm/fk-int-docs/fk-t73",
+   "recipe": "DOC",
+   "size": "M",
+   "status": "ready",
+   "deps": [],
+   "spine_exact": [
+    "docs/commissioning-recipe.md"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "docs/commissioning-recipe.md"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Capture the worker pitfalls found in Phase 2: moved names (TestSupportRebinding), class registration (TestEveryTestClassIsolates), size rows as ceilings, exact-count dynamic-import rows, mechanical matrix names, no growth of bin/test-switchboard, FLEET_HEAVY=off, one-class-at-a-time runs."
+  },
+  {
+   "id": "fk-t74",
+   "title": "Add tools/fleetkit-precheck",
+   "domain": "docs",
+   "branch": "swarm/fk-int-docs",
+   "branch_task": "swarm/fk-int-docs/fk-t74",
+   "recipe": "DOC",
+   "size": "M",
+   "status": "waits-on-deps",
+   "deps": [
+    "fk-t73"
+   ],
+   "spine_exact": [
+    "tools/fleetkit-precheck"
+   ],
+   "hot_paths": [],
+   "creates": [
+    "tools/fleetkit-precheck"
+   ],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "A script that runs, in the right order and with FLEET_HEAVY=off, the architecture/size/support-rebinding/isolation/closure checks for the files a branch touched and prints the failing assertion; wired in docs/commissioning-recipe.md."
+  },
+  {
+   "id": "fk-t75",
+   "title": "Inventory what is left of bin/fleet-switchboard after the cutovers",
+   "domain": "docs",
+   "branch": "swarm/fk-int-docs",
+   "branch_task": "swarm/fk-int-docs/fk-t75",
+   "recipe": "I",
+   "size": "M",
+   "status": "ready",
+   "deps": [],
+   "spine_exact": [
+    "bin/fleet-switchboard"
+   ],
+   "hot_paths": [
+    "docs/architecture.md"
+   ],
+   "creates": [],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "Read-only: list the remaining functions of the entry (1.5 MB) by cohesion and propose the next part cuts with sizes, using tools/arch-count-movable and tools/arch-part-cut; ends in docs/architecture.md notes."
+  }
+ ]
+}
