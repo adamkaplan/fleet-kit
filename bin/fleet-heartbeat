@@ -21,6 +21,7 @@ Three rules shape everything below.
 Python 3.9+, standard library only.
 """
 import argparse
+import copy
 from contextlib import contextmanager
 from datetime import datetime
 import fcntl
@@ -823,7 +824,7 @@ def new_pane(target):
     return pane
 
 
-def tick_pane(state_dir, transport, target, now=None):
+def _legacy_tick_pane(state_dir, transport, target, now=None):
     """One scheduling slot for one pane. Returns the resulting status string."""
     now = time.time() if now is None else now
     pane_id = target["pane_id"]
@@ -925,6 +926,108 @@ def tick_pane(state_dir, transport, target, now=None):
     logging.info("pane=%s status=%s interval=%.1fm defers=%d next_due=%s",
                  pane_id, status, interval_m, pane.get("consecutive_defers", 0),
                  utc(pane["next_due"]))
+    return status
+
+
+_FLEETKIT_TICK = []   # fk-t29: [module or None] once resolved (docs/fleetkit-cutover.md); tests reset it by slice assignment
+
+
+def _fleetkit_tick():
+    """fleetkit.floor.tick, or None when it does not import. Resolved once, never raises (the same idiom as _fleetkit_wake)."""
+    if _FLEETKIT_TICK:
+        return _FLEETKIT_TICK[0]
+    found = None
+    try:
+        for attempt in (1, 2):
+            try:
+                found = __import__("fleetkit.floor.tick", fromlist=["claim_slot"])
+                break
+            except ImportError:
+                root = str(Path(__file__).resolve().parent.parent)
+                if attempt == 2 or root in sys.path:
+                    raise
+                sys.path.insert(0, root)
+    except Exception as err:   # an absent package is the documented legacy case; any other import failure is said once
+        found = None
+        if not (isinstance(err, ModuleNotFoundError) and str(getattr(err, "name", "")).startswith("fleetkit")):
+            _wake_note("fleetkit.floor.tick did not import (%s: %s); the legacy body answers\n" % (type(err).__name__, err))
+    _FLEETKIT_TICK.append(found)
+    return found
+
+
+def _tick_functions():
+    """The fleetkit tick functions as a tuple, or None (an absent module is silent; a missing function is said once)."""
+    mod = _FLEETKIT_TICK[0] if _FLEETKIT_TICK else _fleetkit_tick()
+    if mod is None:
+        return None
+    try:
+        return tuple(getattr(mod, n) for n in ("gate", "claim_slot", "run_transport", "finish_attempt", "settle_pane"))
+    except Exception as err:
+        _wake_note("fleetkit tick failed (%s: %s); the legacy body answered\n" % (type(err).__name__, err))
+        return None
+
+
+def _tick_log(level, text):
+    getattr(logging, level)("%s", text)
+
+
+def tick_pane(state_dir, transport, target, now=None):
+    """One scheduling slot for one pane (delegates the decisions to fleetkit when it imports; the lock, the state file, the pause sentinel, the transport and the clock stay here). A fleetkit failure before any I/O is answered by the legacy body; after the send it is never repeated: the outcome is recorded without fleetkit. Never raises what fleetkit raises."""
+    fns = _tick_functions()
+    if fns is None:
+        return _legacy_tick_pane(state_dir, transport, target, now)
+    gate, claim_slot, run_transport, finish_attempt, settle_pane = fns
+    now = time.time() if now is None else now
+    pane_id = target["pane_id"]
+
+    failed = False
+    with state_lock(state_dir):
+        state = read_state(state_dir)
+        pane_state = state["panes"].setdefault(pane_id, new_pane(target))
+        is_paused = paused(state_dir)
+        try:
+            early = gate(pane_state, now, is_paused)
+            if early is None:
+                attempt, interval_m = claim_slot(pane_id, pane_state, now, calculate_next_due)
+        except Exception as err:
+            _wake_note("fleetkit tick failed (%s: %s); the legacy body answered\n" % (type(err).__name__, err))
+            failed = True
+        else:
+            if early is not None:
+                return early
+            write_state(state_dir, state)
+    if failed:   # nothing was written and nothing was sent: the legacy body starts afresh
+        return _legacy_tick_pane(state_dir, transport, target, now)
+
+    status, observed, delivered = run_transport(
+        pane_id, transport, lambda: build_wake_message(pane_id, now, pane_state, interval_m),
+        lambda: paused(state_dir), Unavailable, lambda pid: logging.exception("pane %s inspection failed", pid))
+
+    try:
+        finish_attempt(attempt, status, observed, time.time())
+    except Exception as err:
+        _wake_note("fleetkit tick finish_attempt failed (%s: %s); the outcome is recorded without it\n" % (type(err).__name__, err))
+        attempt.update(status=status)
+
+    with state_lock(state_dir):
+        state = read_state(state_dir)
+        pane = state["panes"].setdefault(pane_id, pane_state)
+        try:
+            work = copy.deepcopy(pane)
+            interval_m, logs = settle_pane(pane_id, work, attempt, status, observed, delivered, now, calculate_next_due)
+            pane.clear()
+            pane.update(work)
+            for level, text in logs:
+                _tick_log(level, text)
+        except Exception as err:   # the send happened: record the attempt only, never repeat the tick
+            _wake_note("fleetkit tick settle_pane failed (%s: %s); only the attempt is recorded\n" % (type(err).__name__, err))
+            pane["attempts"] = (pane.get("attempts", [])[:-1] + [attempt])[-ATTEMPT_HISTORY:]
+            pane["last_due"] = now
+        write_state(state_dir, state)
+
+    logging.info("pane=%s status=%s interval=%.1fm defers=%d next_due=%s",
+                 pane_id, status, interval_m, pane.get("consecutive_defers", 0),
+                 utc(pane.get("next_due", now)))
     return status
 
 

@@ -29,7 +29,7 @@ def ftk_source_nodes():
     tree = ast.parse(FTK_HEARTBEAT.read_text(encoding="utf-8"))
     out = {}
     for node in tree.body:
-        if isinstance(node, ast.FunctionDef) and node.name == "tick_pane":
+        if isinstance(node, ast.FunctionDef) and node.name == "_legacy_tick_pane":
             out["tick_pane"] = node
         elif isinstance(node, ast.Assign) and len(node.targets) == 1 \
                 and isinstance(node.targets[0], ast.Name):
@@ -107,6 +107,7 @@ def ftk_real_ns(env):
         "logging": Log,
     }
     exec(compile(ast.Module(body=keep, type_ignores=[]), str(FTK_HEARTBEAT), "exec"), ns)
+    ns["tick_pane"] = ns["_legacy_tick_pane"]   # the legacy body, since the public name became the wrapper (fk-t29)
     return ns
 
 
