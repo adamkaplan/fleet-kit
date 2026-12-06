@@ -300,44 +300,82 @@ def queue_hash(value):
     return _via_fleetkit_queue("queue_hash", _legacy_queue_hash, value)
 
 
+def _queue_next_notes(state_dir, moment, notes):
+    for key, state, reason in notes:
+        queue_note(state_dir, key, state, moment, reason=reason) if reason else queue_note(state_dir, key, state, moment)
+
+
 def queue_next(state_dir, free, moment, live_hash, approvals):
+    """(lines to print, entries to launch): the selection is fleetkit's `queue_next_plan`; the view is read and the notes are appended here.
+    A fleetkit failure writes one stderr line and the legacy body answers; no note is appended before the selection is whole, so the
+    fallback never repeats a write. An error of `live_hash` other than FactError is the caller's and is raised as it came."""
+    mod = _fleetkit_launch_queue()
+    fn = getattr(mod, "queue_next_plan", None) if mod is not None else None
+    if fn is None:
+        return _legacy_queue_next(state_dir, free, moment, live_hash, approvals)
+    if free <= 0:
+        return [], []
+    seen, notes = [], []
+
+    def read(issue):
+        try:
+            return live_hash(issue)
+        except FactError:
+            raise
+        except Exception as err:
+            seen.append(err)
+            raise
+    try:
+        view, _ = queue_view(state_dir, moment)
+        out, picked, _ = fn(view, free, read, approvals, FactError, notes)
+    except Exception as err:
+        if seen:   # the legacy body had appended the notes due before the failing read: so does this path
+            _queue_next_notes(state_dir, moment, notes)
+            raise seen[0]
+        _fleetkit_note("queue_next", err)
+        return _legacy_queue_next(state_dir, free, moment, live_hash, approvals)
+    _queue_next_notes(state_dir, moment, notes)
+    return out, picked
+
+
+def _legacy_queue_next(state_dir, free, moment, live_hash, approvals):
     """(lines to print, entries to launch): `live_hash(issue)` is the live plan hash or None; `approvals` is a set of (issue, plan_hash)."""
     out, picked = [], []
     if free <= 0:
         return out, picked
-    view, _ = queue_view(state_dir, moment)
+    view, _ = _legacy_queue_view(state_dir, moment)
     for item in view:
         if len(picked) >= free:
             break
         key, name = item["id"], item["name"]
         if item["stale"]:
             if item["state"] != "stale":
-                queue_note(state_dir, key, "stale", moment)
-            out.append("stale: %s, queued %s ago" % (name, queue_age(item["age"])))
+                _legacy_queue_note(state_dir, key, "stale", moment)
+            out.append("stale: %s, queued %s ago" % (name, _legacy_queue_age(item["age"])))
             continue
         if item["skipped"]:
             continue
         if item["kind"] == "builder":
-            full = queue_hash(item.get("plan_hash_full"))
+            full = _legacy_queue_hash(item.get("plan_hash_full"))
             if full is None:
-                queue_note(state_dir, key, "refused", moment, reason="no-plan-hash")
+                _legacy_queue_note(state_dir, key, "refused", moment, reason="no-plan-hash")
                 continue
             try:
-                live = queue_hash(live_hash(item.get("plan_issue")))
+                live = _legacy_queue_hash(live_hash(item.get("plan_issue")))
                 if live is None:
                     raise FactError("no 64-hex plan hash")
             except FactError as err:
                 why = "hash-unread: %s" % err   # waiting, not refused: a read that failed may succeed at the next slot
                 if item["state"] != "waiting" or item.get("reason") != why:
-                    queue_note(state_dir, key, "waiting", moment, reason=why)
+                    _legacy_queue_note(state_dir, key, "waiting", moment, reason=why)
                 out.append("not launched: %s: the live plan hash could not be read: %s" % (name, err))
                 continue
             if live != full:
-                queue_note(state_dir, key, "refused", moment, reason="hash-mismatch %s" % live[:8])
+                _legacy_queue_note(state_dir, key, "refused", moment, reason="hash-mismatch %s" % live[:8])
                 out.append("not launched: %s: the live plan hash %s is not the one the entry needs %s" % (name, live[:8], full[:8]))
                 continue
             if (item.get("plan_issue"), full) not in approvals:   # approvals hold normalised hashes
-                queue_note(state_dir, key, "refused", moment, reason="no-approval")
+                _legacy_queue_note(state_dir, key, "refused", moment, reason="no-approval")
                 continue
         picked.append(item)
         out.append(json.dumps({k: v for k, v in item.items() if k in QUEUE_KEYS}, sort_keys=True))

@@ -6,7 +6,7 @@ tests in tests/switchboard/test_fleetkit_launch_queue.py keep the two from drift
 Not built on `fleetkit.core.state.StateStore`: that reads and writes whole JSON documents, which does not fit an append-only
 JSONL file with one O_APPEND write per line. The stdlib is used directly.
 
-Not in this slice: `queue_next`, `queue_live_hash`, `queue_approvals`, `cmd_queue`, `add_queue_parsers` and anything that
+Not in this slice: the reads and writes of `queue_next` (only its selection is here, as `queue_next_plan`), `queue_live_hash`, `queue_approvals`, `cmd_queue`, `add_queue_parsers` and anything that
 reads GitHub or the daemon's approvals.
 
 Differences from the real code: refusals raise `QueueError` (a ValueError, same message); JSON is read through the `parse`
@@ -39,7 +39,7 @@ QUEUE_GONE = ("launched", "finished", "superseded")
 __all__ = ["QueueError", "QUEUE_FILE", "QUEUE_STATUS_FILE", "QUEUE_LINE_MAX", "QUEUE_STALE_SECONDS", "QUEUE_CLOUD_LANE",
            "QUEUE_REFUSED", "QUEUE_KINDS", "QUEUE_KEYS", "QUEUE_STATES", "QUEUE_GONE", "queue_append", "queue_lines",
            "queue_epoch", "queue_fold", "queue_view", "queue_note", "queue_add", "queue_change", "queue_hash",
-           "queue_list_lines", "queue_age", "parse_bounded"]
+           "queue_list_lines", "queue_next_plan", "queue_age", "parse_bounded"]
 
 
 class QueueError(ValueError):
@@ -220,3 +220,52 @@ def queue_list_lines(state_dir, moment):
         lines.append("%s %s p%s age %s %s%s" % (item["id"], item["name"], item.get("priority"), queue_age(item["age"]), item["state"],
                                                 " stale" if item["stale"] else ""))
     return lines
+
+
+def queue_next_plan(view, free, live_hash, approvals, read_error=Exception, notes=None):
+    """The selection of the daemon's `queue_next`, pure: (lines to print, entries to launch, status notes to append).
+
+    `view` is the `queue_view` list, `live_hash(issue)` the live plan hash or None, `approvals` a set of (issue, plan_hash) and `read_error`
+    the class `live_hash` raises when it cannot read. A note is (id, state, reason or None): the caller appends it with `queue_note`.
+    Nothing is written here. A caller may pass its own `notes` list: it is filled as the selection goes, so a failing `live_hash` leaves
+    the notes due before it in the caller's hands."""
+    out, picked = [], []
+    notes = [] if notes is None else notes
+    if free <= 0:
+        return out, picked, notes
+    for item in view:
+        if len(picked) >= free:
+            break
+        key, name = item["id"], item["name"]
+        if item["stale"]:
+            if item["state"] != "stale":
+                notes.append((key, "stale", None))
+            out.append("stale: %s, queued %s ago" % (name, queue_age(item["age"])))
+            continue
+        if item["skipped"]:
+            continue
+        if item["kind"] == "builder":
+            full = queue_hash(item.get("plan_hash_full"))
+            if full is None:
+                notes.append((key, "refused", "no-plan-hash"))
+                continue
+            try:
+                live = queue_hash(live_hash(item.get("plan_issue")))
+                if live is None:
+                    raise read_error("no 64-hex plan hash")
+            except read_error as err:
+                why = "hash-unread: %s" % err   # waiting, not refused: a read that failed may succeed at the next slot
+                if item["state"] != "waiting" or item.get("reason") != why:
+                    notes.append((key, "waiting", why))
+                out.append("not launched: %s: the live plan hash could not be read: %s" % (name, err))
+                continue
+            if live != full:
+                notes.append((key, "refused", "hash-mismatch %s" % live[:8]))
+                out.append("not launched: %s: the live plan hash %s is not the one the entry needs %s" % (name, live[:8], full[:8]))
+                continue
+            if (item.get("plan_issue"), full) not in approvals:   # approvals hold normalised hashes
+                notes.append((key, "refused", "no-approval"))
+                continue
+        picked.append(item)
+        out.append(json.dumps({k: v for k, v in item.items() if k in QUEUE_KEYS}, sort_keys=True))
+    return out, picked, notes
