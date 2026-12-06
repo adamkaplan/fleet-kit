@@ -28,11 +28,14 @@ def lw_real():
     for node in ast.parse(text).body:   # Python runs the last definition of a name: that one is compared
         name = node.name if isinstance(node, (ast.FunctionDef, ast.ClassDef)) else (
             node.targets[0].id if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name) else None)
-        if name in LW_NAMES:
+        if name and name.startswith("_legacy_") and name[len("_legacy_"):] in LW_NAMES:   # fk-t90: the legacy bodies are the parity reference
+            node.name = name = name[len("_legacy_"):]
+            last[name] = node
+        elif name in LW_NAMES and not isinstance(node, ast.FunctionDef):
             last[name] = node
     for name, node in last.items():
         found.add(name)
-        src = ast.get_source_segment(text, node)
+        src = ast.get_source_segment(text, node).replace("def _legacy_", "def ", 1)
         if name == "_iso":   # the legacy body imports datetime inside; the copy imports it once at the top
             src = src.replace("    import datetime\n", "")
             ns["datetime"] = datetime

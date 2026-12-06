@@ -3,7 +3,7 @@
 Text cleaning, the memory-record checks (`_sanitize` and its cleaners), the reaper settling (`_reaper`, `_note_slow`), the slow-pass window,
 the ask of a record, the message text and the clean-stop test. `now` is always a parameter; no file, process or clock is touched. The bodies are
 the legacy ones, byte for byte.
-Status: this copy is temporary; it ends with the cutover task fk-t90, which points `bin/lost_worker.py` at this module and deletes the legacy bodies.
+Status and removal: see the lost_worker cutover (fk-t90) paragraph of docs/fleetkit-cutover.md.
 cutover: fk-t90 (docs/swarm/fk-triage-manifest.json revision 2)
 Not here: launcher_audit_path (reads the process settings and the home directory), _load, _save, _read_new, _fold, _losses, run_pass,
 _deliver, engine_retired (files, audits, the engine).

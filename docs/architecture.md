@@ -260,6 +260,7 @@ A site is listed by the function it sits in and its kind, with a count: `import(
 | `external_adapter.py` | `_load_core:exec_module` | 1 | uses an identifier of the import machinery (exec_module) |
 | `external_adapter.py` | `_load_core:importlib` | 2 | uses the module object (a call, an attribute, an argument) |
 | `external_adapter.py` | `_load_core:sys.modules` | 3 | uses `sys` beyond its plain attributes |
+| `lost_worker.py` | `_fleetkit_lost_worker:__import__(relative)` | 1 | the one guarded import of the pure lost-worker functions (`fleetkit.switchboard.lost_worker`), tried again once with the repository root on `sys.path`; a failure takes the legacy bodies |
 | `switchboard/reminders.py` | `_fleetkit_import:__import__(non-constant)` | 1 | the one guarded import of the fleetkit modules the reminder wrappers use (`fleetkit.switchboard.reminders` and `reminders_store`), tried again once with the repository root on `sys.path`; a failure takes the legacy bodies |
 | `switchboard/fsm4_shadow_hook.py` | `_engine:__import__(non-constant)` | 1 | the one guarded, flag-gated import of the engine (`fleetkit.fsm4` shadow, model, step) for the shadow comparison and the escalate veto, tried again once with the repository root on `sys.path` |
 | `fleet-switchboard` | `<module>:import(importlib)` | 1 | imports a module that can load code by name, or one of its identifiers |
