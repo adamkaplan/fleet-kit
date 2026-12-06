@@ -4,7 +4,7 @@
   "generated_by": "fleet-kit caretaker",
   "generated_for": "the ground-up refactor charter issue (#34 of this repository), owner-approved Swarm Triage",
   "repo_base": "main at generation time (S8f, 78744eda0f3b; later commits only move test classes)",
-  "task_count": 95,
+  "task_count": 96,
   "protocol": {
    "branches": "Every task has an integration branch `swarm/fk-int-<domain>` (one per domain, rebased onto main by the integrator) and a per-task branch `swarm/fk-int-<domain>/<task id>` cut from it; a worker authors only on its per-task branch (like a worktree) and lands onto the domain integration branch; the domain integration branch lands on main through the normal land gate, one landing at a time per domain.",
    "coordination": "Workers coordinate through the shared board (`/v1/board/{path}/read|append|inspect`) and /btw, not by sharing a branch: claim a task id on the board before starting, append the spine paths touched, and read the board for dependency completion before starting a task that has deps.",
@@ -15,7 +15,7 @@
   "domains": {
    "decisions": 9,
    "docs": 4,
-   "flat": 10,
+   "flat": 11,
    "floor": 8,
    "hud": 8,
    "parts": 22,
@@ -32,7 +32,7 @@
    "P": 1,
    "S": 4,
    "T": 5,
-   "X": 41
+   "X": 42
   },
   "critical_path_length": 17,
   "width_by_layer": {
@@ -2545,6 +2545,29 @@
    "owner_hold": true,
    "needs_owner": true,
    "spec": "Same for bin/switchboard/decision.py and bin/switchboard/batch_decision.py (authority neighbour: owner review of the diff)."
+  },
+  {
+   "id": "fk-t56-cutover",
+   "title": "Cut bin/plan_ledger.py over to fleetkit.switchboard.plan_ledger and delete the legacy copies",
+   "domain": "flat",
+   "branch": "swarm/fk-int-flat",
+   "branch_task": "swarm/fk-int-flat/fk-t56-cutover",
+   "recipe": "X",
+   "size": "M",
+   "status": "waits-on-deps",
+   "deps": [
+    "fk-t56"
+   ],
+   "spine_exact": [
+    "bin/plan_ledger.py",
+    "fleetkit/switchboard/plan_ledger.py",
+    "tests/switchboard/test_fleetkit_plan_ledger.py"
+   ],
+   "hot_paths": [],
+   "creates": [],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "fk-t56 extracted the pure ledger fold of bin/plan_ledger.py; point record_identity, stale_pass, already_recorded, as_current, authors_of, known_writers, may_record_verdict, review_blocks, review_records_at, proof_of, evaluator_of, claim_of and ask_head at fleetkit.switchboard.plan_ledger (guarded wrapper with a legacy fallback), then delete the legacy bodies and the parity test when the strangler condition of docs/fleetkit-cutover.md holds."
   }
  ]
 }
