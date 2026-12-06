@@ -51,14 +51,14 @@ PARKED_UNTIL_RE = re.compile(r"^[ \t]*Parked until:[ \t]*([0-9]{4}-[0-9]{2}-[0-9
 PARKED_MAX_DAYS = 366   # a park reaches at most this far ahead of the moment it is judged: `9999-12-31` does not park forever
 
 
-def parked_line_count(body, labels):
+def _legacy_parked_line_count(body, labels):
     """How many `Parked until:` lines an item states (outside quotes and code); 0 without the `<user>:parked` label."""
     if not any(isinstance(l, str) and l.endswith(":parked") for l in labels or ()) or not isinstance(body, str):
         return 0
     return len(PARKED_UNTIL_RE.findall(SWEEP_QUOTED_RE.sub(" ", body)))
 
 
-def parked_until(body, labels):
+def _legacy_parked_until(body, labels):
     """The epoch second a `<user>:parked` item is parked until, or None. It counts ONLY with the label AND one line
     `Parked until: YYYY-MM-DD` in the body (outside quotes and code); a missing, malformed or impossible date is None, and the day
     is parked through its end (UTC). Strict by design: a deferral that cannot be read is not a deferral."""
@@ -169,13 +169,13 @@ def triage_standing_silent(item, comments, now, merged_batch=False, trusted=froz
 TRIAGE_REVIEW_RE = re.compile(r"\b(?:review of [0-9a-f]{7}|approved?|changes requested|lgtm)\b", re.I)
 
 
-def triage_says_reviewed(text):
+def _legacy_triage_says_reviewed(text):
     """A comment that reads as an approving review: it says review/approved/lgtm and does not say `not approved`, `changes
     requested` or `needs changes`. (A review that asks for changes is not a reason to call the PR reviewed.)"""
     return bool(isinstance(text, str) and TRIAGE_REVIEW_RE.search(text) and not TRIAGE_NOT_APPROVING_RE.search(text))
 
 
-def triage_names_owner(body):
+def _legacy_triage_names_owner(body):
     """True when a line of the body (outside code and quotes) says `Owner: <name>` or `owned by <name>` with a real name: a
     placeholder (TBD, none, n/a, unknown, ?) is not an owner."""
     if not isinstance(body, str):
@@ -183,7 +183,7 @@ def triage_names_owner(body):
     return any(not TRIAGE_OWNER_PLACEHOLDER_RE.match(m.group(1)) for m in TRIAGE_OWNER_RE.finditer(SWEEP_QUOTED_RE.sub(" ", body)))
 
 
-def triage_owner_name(body):
+def _legacy_triage_owner_name(body):
     """The name on the FIRST `Owner:` line of the body (outside code and quotes): its first word, or None. Only that one word is kept."""
     if not isinstance(body, str):
         return None
@@ -1285,7 +1285,7 @@ def triage_digest_commit(engine, state, shown, invalid, now):
     triage_digest.write_seen(engine.state_dir, state.seen, state.meta)
 
 
-def triage_digest_text(state, total, shown, kinds, other_owner, invalid):
+def _legacy_triage_digest_text(state, total, shown, kinds, other_owner, invalid):
     if not shown:   # only the once-only flag of an invalid park: one message, and nothing else in it
         return "triage: no stale item to show; parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): %s." % ", ".join(invalid)
     summary = "triage: %d finding%s: %s%s. %s. Resolve, route or escalate each; the triage changes nothing on GitHub." % (
@@ -1400,3 +1400,72 @@ def triage_summary(state_dir):
         return None
     raw["cost"] = triage_digest.cost_read(str(state_dir))   # #349: None means no figure was recorded
     return raw
+
+
+_FLEETKIT_TRIAGE = []   # fk-t45: [module or None, then names already noted] once resolved (see docs/fleetkit-cutover.md); tests reset it by slice assignment
+
+
+def _fleetkit_triage():
+    """fleetkit.switchboard.triage, or None when it does not import. Resolved once, never raises (the reminders idiom)."""
+    if _FLEETKIT_TRIAGE:
+        return _FLEETKIT_TRIAGE[0]
+    found = None
+    import sys as _s
+    try:
+        import os.path as _p
+        for attempt in (1, 2):
+            try:
+                found = __import__("fleetkit.switchboard.triage", fromlist=["triage_says_reviewed"])
+                break
+            except ImportError:
+                root = _p.dirname(_p.dirname(_p.abspath(__file__)))
+                if attempt == 2 or root in _s.path:
+                    raise
+                _s.path.insert(0, root)
+    except Exception as err:   # absent fleetkit is the documented legacy case; any other import failure is said once
+        found = None
+        if not (isinstance(err, ModuleNotFoundError) and str(getattr(err, "name", "")).startswith("fleetkit")):
+            _s.stderr.write("fleetkit.switchboard.triage did not import (%s: %s); the legacy bodies answer\n" % (type(err).__name__, err))
+    _FLEETKIT_TRIAGE.append(found)
+    return found
+
+
+def _via_fleetkit_triage(name, legacy, *args):
+    """The fleetkit function when there is one, else the legacy body. A fleetkit failure is noted on standard error (one line per failure), then the legacy body answers
+    (and raises what it always raised: none of these functions has an error class of its own)."""
+    mod = _fleetkit_triage()
+    fn = getattr(mod, name, None) if mod is not None else None
+    if fn is None:
+        return legacy(*args)
+    try:
+        return fn(*args)
+    except Exception as err:
+        answer = legacy(*args)   # a caller's bad argument fails here too, with the legacy error and no note: the fault is not fleetkit's
+        import sys as _s
+        _s.stderr.write("fleetkit %s failed (%s: %s); the legacy body answered\n" % (name, type(err).__name__, err))
+        return answer
+
+
+def parked_line_count(body, labels):
+    return _via_fleetkit_triage("parked_line_count", _legacy_parked_line_count, body, labels)
+
+
+def parked_until(body, labels):
+    """The epoch second a `<user>:parked` item is parked until, or None (delegates to fleetkit when it imports)."""
+    return _via_fleetkit_triage("parked_until", _legacy_parked_until, body, labels)
+
+
+def triage_says_reviewed(text):
+    return _via_fleetkit_triage("triage_says_reviewed", _legacy_triage_says_reviewed, text)
+
+
+def triage_names_owner(body):
+    return _via_fleetkit_triage("triage_names_owner", _legacy_triage_names_owner, body)
+
+
+def triage_owner_name(body):
+    return _via_fleetkit_triage("triage_owner_name", _legacy_triage_owner_name, body)
+
+
+def triage_digest_text(state, total, shown, kinds, other_owner, invalid):
+    return _via_fleetkit_triage("triage_digest_text", _legacy_triage_digest_text, state, total, shown, kinds, other_owner, invalid)

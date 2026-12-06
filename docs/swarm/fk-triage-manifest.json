@@ -1926,6 +1926,29 @@
    "owner_hold": false,
    "needs_owner": false,
    "spec": "Point policy_reply, _what_text, escalation_reason, tightened_reason, policy_verdict_key and _valid_session_fleet of bin/switchboard/judge_request.py at fleetkit.switchboard.judge_request (guarded wrapper with a legacy fallback, as the other cutovers), then delete the legacy bodies and the local _one_line/_canonical copies when the strangler condition of docs/fleetkit-cutover.md holds."
+  },
+  {
+   "id": "fk-t45-cutover",
+   "title": "Delete the legacy _legacy_* triage bodies and the duplicated constants of bin/switchboard/triage.py",
+   "domain": "parts",
+   "branch": "swarm/fk-int-parts",
+   "branch_task": "swarm/fk-int-parts/fk-t45-cutover",
+   "recipe": "X",
+   "size": "M",
+   "status": "waits-on-deps",
+   "deps": [
+    "fk-t45"
+   ],
+   "spine_exact": [
+    "bin/switchboard/triage.py",
+    "fleetkit/switchboard/triage.py",
+    "tests/switchboard/test_fleetkit_triage.py"
+   ],
+   "hot_paths": [],
+   "creates": [],
+   "owner_hold": false,
+   "needs_owner": false,
+   "spec": "fk-t45 extracted parked_line_count, parked_until, triage_says_reviewed, triage_names_owner, triage_owner_name and triage_digest_text and wrapped the legacy functions with a fallback; delete the _legacy_<name> bodies, the duplicated regexes and kind table, the resolver and the parity and cutover tests together when the strangler condition of docs/fleetkit-cutover.md holds."
   }
  ]
 }
