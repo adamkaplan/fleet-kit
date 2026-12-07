@@ -1,0 +1,5489 @@
+{
+ "generated_by": "tests/switchboard/test_fleetkit_lost_worker.py lwh2_generate() on the _legacy_ bodies of bin/lost_worker.py, at commit 29065717",
+ "cases": [
+  [
+   "_c_gap",
+   [
+    null
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     null
+    ]
+   ]
+  ],
+  [
+   "_c_num",
+   [
+    null
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     null
+    ]
+   ]
+  ],
+  [
+   "_c_flag",
+   [
+    null
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     null
+    ]
+   ]
+  ],
+  [
+   "_c_never",
+   [
+    null
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     null
+    ]
+   ]
+  ],
+  [
+   "_c_gap",
+   [
+    true
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     true
+    ]
+   ]
+  ],
+  [
+   "_c_num",
+   [
+    true
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     true
+    ]
+   ]
+  ],
+  [
+   "_c_flag",
+   [
+    true
+   ],
+   [
+    [
+     "ok",
+     true
+    ],
+    [
+     true
+    ]
+   ]
+  ],
+  [
+   "_c_never",
+   [
+    true
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     true
+    ]
+   ]
+  ],
+  [
+   "_c_gap",
+   [
+    false
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     false
+    ]
+   ]
+  ],
+  [
+   "_c_num",
+   [
+    false
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     false
+    ]
+   ]
+  ],
+  [
+   "_c_flag",
+   [
+    false
+   ],
+   [
+    [
+     "ok",
+     false
+    ],
+    [
+     false
+    ]
+   ]
+  ],
+  [
+   "_c_never",
+   [
+    false
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     false
+    ]
+   ]
+  ],
+  [
+   "_c_gap",
+   [
+    0
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     0
+    ]
+   ]
+  ],
+  [
+   "_c_num",
+   [
+    0
+   ],
+   [
+    [
+     "ok",
+     0
+    ],
+    [
+     0
+    ]
+   ]
+  ],
+  [
+   "_c_flag",
+   [
+    0
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     0
+    ]
+   ]
+  ],
+  [
+   "_c_never",
+   [
+    0
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     0
+    ]
+   ]
+  ],
+  [
+   "_c_gap",
+   [
+    1
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     1
+    ]
+   ]
+  ],
+  [
+   "_c_num",
+   [
+    1
+   ],
+   [
+    [
+     "ok",
+     1
+    ],
+    [
+     1
+    ]
+   ]
+  ],
+  [
+   "_c_flag",
+   [
+    1
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     1
+    ]
+   ]
+  ],
+  [
+   "_c_never",
+   [
+    1
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     1
+    ]
+   ]
+  ],
+  [
+   "_c_gap",
+   [
+    -1
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     -1
+    ]
+   ]
+  ],
+  [
+   "_c_num",
+   [
+    -1
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     -1
+    ]
+   ]
+  ],
+  [
+   "_c_flag",
+   [
+    -1
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     -1
+    ]
+   ]
+  ],
+  [
+   "_c_never",
+   [
+    -1
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     -1
+    ]
+   ]
+  ],
+  [
+   "_c_gap",
+   [
+    5
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     5
+    ]
+   ]
+  ],
+  [
+   "_c_num",
+   [
+    5
+   ],
+   [
+    [
+     "ok",
+     5
+    ],
+    [
+     5
+    ]
+   ]
+  ],
+  [
+   "_c_flag",
+   [
+    5
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     5
+    ]
+   ]
+  ],
+  [
+   "_c_never",
+   [
+    5
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     5
+    ]
+   ]
+  ],
+  [
+   "_c_gap",
+   [
+    1.5
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     1.5
+    ]
+   ]
+  ],
+  [
+   "_c_num",
+   [
+    1.5
+   ],
+   [
+    [
+     "ok",
+     1.5
+    ],
+    [
+     1.5
+    ]
+   ]
+  ],
+  [
+   "_c_flag",
+   [
+    1.5
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     1.5
+    ]
+   ]
+  ],
+  [
+   "_c_never",
+   [
+    1.5
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     1.5
+    ]
+   ]
+  ],
+  [
+   "_c_gap",
+   [
+    NaN
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     NaN
+    ]
+   ]
+  ],
+  [
+   "_c_num",
+   [
+    NaN
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     NaN
+    ]
+   ]
+  ],
+  [
+   "_c_flag",
+   [
+    NaN
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     NaN
+    ]
+   ]
+  ],
+  [
+   "_c_never",
+   [
+    NaN
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     NaN
+    ]
+   ]
+  ],
+  [
+   "_c_gap",
+   [
+    4102444800
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     4102444800
+    ]
+   ]
+  ],
+  [
+   "_c_num",
+   [
+    4102444800
+   ],
+   [
+    [
+     "ok",
+     4102444800
+    ],
+    [
+     4102444800
+    ]
+   ]
+  ],
+  [
+   "_c_flag",
+   [
+    4102444800
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     4102444800
+    ]
+   ]
+  ],
+  [
+   "_c_never",
+   [
+    4102444800
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     4102444800
+    ]
+   ]
+  ],
+  [
+   "_c_gap",
+   [
+    4102444801
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     4102444801
+    ]
+   ]
+  ],
+  [
+   "_c_num",
+   [
+    4102444801
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     4102444801
+    ]
+   ]
+  ],
+  [
+   "_c_flag",
+   [
+    4102444801
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     4102444801
+    ]
+   ]
+  ],
+  [
+   "_c_never",
+   [
+    4102444801
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     4102444801
+    ]
+   ]
+  ],
+  [
+   "_c_gap",
+   [
+    ""
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     ""
+    ]
+   ]
+  ],
+  [
+   "_c_num",
+   [
+    ""
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     ""
+    ]
+   ]
+  ],
+  [
+   "_c_flag",
+   [
+    ""
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     ""
+    ]
+   ]
+  ],
+  [
+   "_c_never",
+   [
+    ""
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     ""
+    ]
+   ]
+  ],
+  [
+   "_c_gap",
+   [
+    "x"
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     "x"
+    ]
+   ]
+  ],
+  [
+   "_c_num",
+   [
+    "x"
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     "x"
+    ]
+   ]
+  ],
+  [
+   "_c_flag",
+   [
+    "x"
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     "x"
+    ]
+   ]
+  ],
+  [
+   "_c_never",
+   [
+    "x"
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     "x"
+    ]
+   ]
+  ],
+  [
+   "_c_gap",
+   [
+    "a\u0000b\u001f\u007fc\u009fdzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     "a\u0000b\u001f\u007fc\u009fdzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+    ]
+   ]
+  ],
+  [
+   "_c_num",
+   [
+    "a\u0000b\u001f\u007fc\u009fdzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     "a\u0000b\u001f\u007fc\u009fdzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+    ]
+   ]
+  ],
+  [
+   "_c_flag",
+   [
+    "a\u0000b\u001f\u007fc\u009fdzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     "a\u0000b\u001f\u007fc\u009fdzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+    ]
+   ]
+  ],
+  [
+   "_c_never",
+   [
+    "a\u0000b\u001f\u007fc\u009fdzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     "a\u0000b\u001f\u007fc\u009fdzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+    ]
+   ]
+  ],
+  [
+   "_c_gap",
+   [
+    []
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     []
+    ]
+   ]
+  ],
+  [
+   "_c_num",
+   [
+    []
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     []
+    ]
+   ]
+  ],
+  [
+   "_c_flag",
+   [
+    []
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     []
+    ]
+   ]
+  ],
+  [
+   "_c_never",
+   [
+    []
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     []
+    ]
+   ]
+  ],
+  [
+   "_c_gap",
+   [
+    {}
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {}
+    ]
+   ]
+  ],
+  [
+   "_c_num",
+   [
+    {}
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {}
+    ]
+   ]
+  ],
+  [
+   "_c_flag",
+   [
+    {}
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {}
+    ]
+   ]
+  ],
+  [
+   "_c_never",
+   [
+    {}
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {}
+    ]
+   ]
+  ],
+  [
+   "_c_gap",
+   [
+    [
+     1
+    ]
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     [
+      1
+     ]
+    ]
+   ]
+  ],
+  [
+   "_c_num",
+   [
+    [
+     1
+    ]
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     [
+      1
+     ]
+    ]
+   ]
+  ],
+  [
+   "_c_flag",
+   [
+    [
+     1
+    ]
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     [
+      1
+     ]
+    ]
+   ]
+  ],
+  [
+   "_c_never",
+   [
+    [
+     1
+    ]
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     [
+      1
+     ]
+    ]
+   ]
+  ],
+  [
+   "_c_gap",
+   [
+    [
+     "a",
+     true,
+     "t"
+    ]
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     [
+      "a",
+      true,
+      "t"
+     ]
+    ]
+   ]
+  ],
+  [
+   "_c_num",
+   [
+    [
+     "a",
+     true,
+     "t"
+    ]
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     [
+      "a",
+      true,
+      "t"
+     ]
+    ]
+   ]
+  ],
+  [
+   "_c_flag",
+   [
+    [
+     "a",
+     true,
+     "t"
+    ]
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     [
+      "a",
+      true,
+      "t"
+     ]
+    ]
+   ]
+  ],
+  [
+   "_c_never",
+   [
+    [
+     "a",
+     true,
+     "t"
+    ]
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     [
+      "a",
+      true,
+      "t"
+     ]
+    ]
+   ]
+  ],
+  [
+   "_c_gap",
+   [
+    {
+     "first": 1,
+     "latest": 2,
+     "count": 3,
+     "reason": "r\u0001s",
+     "sent": true,
+     "closed_by": 5
+    }
+   ],
+   [
+    [
+     "ok",
+     {
+      "first": 1,
+      "latest": 2,
+      "count": 3,
+      "reason": "r s"
+     }
+    ],
+    [
+     {
+      "first": 1,
+      "latest": 2,
+      "count": 3,
+      "reason": "r\u0001s",
+      "sent": true,
+      "closed_by": 5
+     }
+    ]
+   ]
+  ],
+  [
+   "_c_num",
+   [
+    {
+     "first": 1,
+     "latest": 2,
+     "count": 3,
+     "reason": "r\u0001s",
+     "sent": true,
+     "closed_by": 5
+    }
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "first": 1,
+      "latest": 2,
+      "count": 3,
+      "reason": "r\u0001s",
+      "sent": true,
+      "closed_by": 5
+     }
+    ]
+   ]
+  ],
+  [
+   "_c_flag",
+   [
+    {
+     "first": 1,
+     "latest": 2,
+     "count": 3,
+     "reason": "r\u0001s",
+     "sent": true,
+     "closed_by": 5
+    }
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "first": 1,
+      "latest": 2,
+      "count": 3,
+      "reason": "r\u0001s",
+      "sent": true,
+      "closed_by": 5
+     }
+    ]
+   ]
+  ],
+  [
+   "_c_never",
+   [
+    {
+     "first": 1,
+     "latest": 2,
+     "count": 3,
+     "reason": "r\u0001s",
+     "sent": true,
+     "closed_by": 5
+    }
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "first": 1,
+      "latest": 2,
+      "count": 3,
+      "reason": "r\u0001s",
+      "sent": true,
+      "closed_by": 5
+     }
+    ]
+   ]
+  ],
+  [
+   "_c_gap",
+   [
+    {
+     "first": 1,
+     "latest": 2,
+     "count": 0,
+     "reason": "r"
+    }
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "first": 1,
+      "latest": 2,
+      "count": 0,
+      "reason": "r"
+     }
+    ]
+   ]
+  ],
+  [
+   "_c_num",
+   [
+    {
+     "first": 1,
+     "latest": 2,
+     "count": 0,
+     "reason": "r"
+    }
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "first": 1,
+      "latest": 2,
+      "count": 0,
+      "reason": "r"
+     }
+    ]
+   ]
+  ],
+  [
+   "_c_flag",
+   [
+    {
+     "first": 1,
+     "latest": 2,
+     "count": 0,
+     "reason": "r"
+    }
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "first": 1,
+      "latest": 2,
+      "count": 0,
+      "reason": "r"
+     }
+    ]
+   ]
+  ],
+  [
+   "_c_never",
+   [
+    {
+     "first": 1,
+     "latest": 2,
+     "count": 0,
+     "reason": "r"
+    }
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "first": 1,
+      "latest": 2,
+      "count": 0,
+      "reason": "r"
+     }
+    ]
+   ]
+  ],
+  [
+   "_c_gap",
+   [
+    {
+     "first": 1,
+     "latest": 2,
+     "count": 3,
+     "reason": 4
+    }
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "first": 1,
+      "latest": 2,
+      "count": 3,
+      "reason": 4
+     }
+    ]
+   ]
+  ],
+  [
+   "_c_num",
+   [
+    {
+     "first": 1,
+     "latest": 2,
+     "count": 3,
+     "reason": 4
+    }
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "first": 1,
+      "latest": 2,
+      "count": 3,
+      "reason": 4
+     }
+    ]
+   ]
+  ],
+  [
+   "_c_flag",
+   [
+    {
+     "first": 1,
+     "latest": 2,
+     "count": 3,
+     "reason": 4
+    }
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "first": 1,
+      "latest": 2,
+      "count": 3,
+      "reason": 4
+     }
+    ]
+   ]
+  ],
+  [
+   "_c_never",
+   [
+    {
+     "first": 1,
+     "latest": 2,
+     "count": 3,
+     "reason": 4
+    }
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "first": 1,
+      "latest": 2,
+      "count": 3,
+      "reason": 4
+     }
+    ]
+   ]
+  ],
+  [
+   "_c_gap",
+   [
+    {
+     "first": 1,
+     "latest": 2,
+     "count": 3,
+     "reason": "r",
+     "sent": "yes"
+    }
+   ],
+   [
+    [
+     "ok",
+     {
+      "first": 1,
+      "latest": 2,
+      "count": 3,
+      "reason": "r"
+     }
+    ],
+    [
+     {
+      "first": 1,
+      "latest": 2,
+      "count": 3,
+      "reason": "r",
+      "sent": "yes"
+     }
+    ]
+   ]
+  ],
+  [
+   "_c_num",
+   [
+    {
+     "first": 1,
+     "latest": 2,
+     "count": 3,
+     "reason": "r",
+     "sent": "yes"
+    }
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "first": 1,
+      "latest": 2,
+      "count": 3,
+      "reason": "r",
+      "sent": "yes"
+     }
+    ]
+   ]
+  ],
+  [
+   "_c_flag",
+   [
+    {
+     "first": 1,
+     "latest": 2,
+     "count": 3,
+     "reason": "r",
+     "sent": "yes"
+    }
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "first": 1,
+      "latest": 2,
+      "count": 3,
+      "reason": "r",
+      "sent": "yes"
+     }
+    ]
+   ]
+  ],
+  [
+   "_c_never",
+   [
+    {
+     "first": 1,
+     "latest": 2,
+     "count": 3,
+     "reason": "r",
+     "sent": "yes"
+    }
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "first": 1,
+      "latest": 2,
+      "count": 3,
+      "reason": "r",
+      "sent": "yes"
+     }
+    ]
+   ]
+  ],
+  [
+   "_sanitize",
+   [
+    {}
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {}
+    ]
+   ]
+  ],
+  [
+   "_sanitize",
+   [
+    {
+     "offsets": {
+      "switchboard": 3,
+      "launcher": true,
+      "x": 1
+     },
+     "alerted": {
+      "k": {
+       "at": 1,
+       "ask": "a"
+      },
+      "j": 1
+     },
+     "junk": 1
+    }
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "offsets": {
+       "switchboard": 3
+      },
+      "alerted": {
+       "k": {
+        "at": 1,
+        "ask": "a"
+       }
+      }
+     }
+    ]
+   ]
+  ],
+  [
+   "_sanitize",
+   [
+    {
+     "slow": [
+      [
+       1,
+       2
+      ],
+      [
+       1
+      ],
+      "x"
+     ],
+     "slow_bad": "no",
+     "catchup": true,
+     "reaper": {
+      "a": 1
+     },
+     "_gap_ready": 5
+    }
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "slow": [
+       [
+        1,
+        2
+       ]
+      ],
+      "catchup": true,
+      "_gap_ready": 5
+     }
+    ]
+   ]
+  ],
+  [
+   "_sanitize",
+   [
+    {
+     "reaper_new": [
+      [
+       1,
+       true,
+       "x"
+      ],
+      [
+       2,
+       1,
+       "y"
+      ]
+     ],
+     "reaper_outage": {
+      "first": 1,
+      "latest": 2,
+      "count": 1,
+      "reason": "r",
+      "sent": false
+     }
+    }
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "reaper_new": [
+       [
+        1,
+        true,
+        "x"
+       ]
+      ],
+      "reaper_outage": {
+       "first": 1,
+       "latest": 2,
+       "count": 1,
+       "reason": "r",
+       "sent": false,
+       "closed_by": null
+      }
+     }
+    ]
+   ]
+  ],
+  [
+   "_sanitize",
+   [
+    {
+     "seen": {
+      "w": {
+       "at": 1,
+       "ask": "a",
+       "lane": null
+      },
+      "v": {
+       "at": 1,
+       "ask": "a",
+       "lane": 3
+      }
+     },
+     "stop": {
+      "w": 3,
+      "v": "x"
+     }
+    }
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "seen": {
+       "w": {
+        "at": 1,
+        "ask": "a",
+        "lane": null
+       }
+      },
+      "stop": {
+       "w": 3
+      }
+     }
+    ]
+   ]
+  ],
+  [
+   "_recent",
+   [
+    null,
+    10000
+   ],
+   [
+    [
+     "ok",
+     false
+    ],
+    [
+     null,
+     10000
+    ]
+   ]
+  ],
+  [
+   "_recent",
+   [
+    "x",
+    10000
+   ],
+   [
+    [
+     "ok",
+     false
+    ],
+    [
+     "x",
+     10000
+    ]
+   ]
+  ],
+  [
+   "_recent",
+   [
+    true,
+    10000
+   ],
+   [
+    [
+     "ok",
+     false
+    ],
+    [
+     true,
+     10000
+    ]
+   ]
+  ],
+  [
+   "_recent",
+   [
+    0,
+    10000
+   ],
+   [
+    [
+     "ok",
+     false
+    ],
+    [
+     0,
+     10000
+    ]
+   ]
+  ],
+  [
+   "_recent",
+   [
+    100,
+    10000
+   ],
+   [
+    [
+     "ok",
+     false
+    ],
+    [
+     100,
+     10000
+    ]
+   ]
+  ],
+  [
+   "_recent",
+   [
+    3000,
+    10000
+   ],
+   [
+    [
+     "ok",
+     true
+    ],
+    [
+     3000,
+     10000
+    ]
+   ]
+  ],
+  [
+   "_recent",
+   [
+    9000,
+    10000
+   ],
+   [
+    [
+     "ok",
+     true
+    ],
+    [
+     9000,
+     10000
+    ]
+   ]
+  ],
+  [
+   "_recent",
+   [
+    20000,
+    10000
+   ],
+   [
+    [
+     "ok",
+     true
+    ],
+    [
+     20000,
+     10000
+    ]
+   ]
+  ],
+  [
+   "_longest_slow",
+   [
+    {},
+    0
+   ],
+   [
+    [
+     "ok",
+     0
+    ],
+    [
+     {},
+     0
+    ]
+   ]
+  ],
+  [
+   "_longest_slow",
+   [
+    {},
+    9000
+   ],
+   [
+    [
+     "ok",
+     0
+    ],
+    [
+     {},
+     9000
+    ]
+   ]
+  ],
+  [
+   "_longest_slow",
+   [
+    {},
+    10000
+   ],
+   [
+    [
+     "ok",
+     0
+    ],
+    [
+     {},
+     10000
+    ]
+   ]
+  ],
+  [
+   "_longest_slow",
+   [
+    {},
+    20000
+   ],
+   [
+    [
+     "ok",
+     0
+    ],
+    [
+     {},
+     20000
+    ]
+   ]
+  ],
+  [
+   "_longest_slow",
+   [
+    {
+     "slow": [
+      [
+       9000,
+       5
+      ],
+      [
+       100,
+       99
+      ]
+     ]
+    },
+    0
+   ],
+   [
+    [
+     "ok",
+     99
+    ],
+    [
+     {
+      "slow": [
+       [
+        9000,
+        5
+       ],
+       [
+        100,
+        99
+       ]
+      ]
+     },
+     0
+    ]
+   ]
+  ],
+  [
+   "_longest_slow",
+   [
+    {
+     "slow": [
+      [
+       9000,
+       5
+      ],
+      [
+       100,
+       99
+      ]
+     ]
+    },
+    9000
+   ],
+   [
+    [
+     "ok",
+     5
+    ],
+    [
+     {
+      "slow": [
+       [
+        9000,
+        5
+       ],
+       [
+        100,
+        99
+       ]
+      ]
+     },
+     9000
+    ]
+   ]
+  ],
+  [
+   "_longest_slow",
+   [
+    {
+     "slow": [
+      [
+       9000,
+       5
+      ],
+      [
+       100,
+       99
+      ]
+     ]
+    },
+    10000
+   ],
+   [
+    [
+     "ok",
+     5
+    ],
+    [
+     {
+      "slow": [
+       [
+        9000,
+        5
+       ],
+       [
+        100,
+        99
+       ]
+      ]
+     },
+     10000
+    ]
+   ]
+  ],
+  [
+   "_longest_slow",
+   [
+    {
+     "slow": [
+      [
+       9000,
+       5
+      ],
+      [
+       100,
+       99
+      ]
+     ]
+    },
+    20000
+   ],
+   [
+    [
+     "ok",
+     0
+    ],
+    [
+     {
+      "slow": [
+       [
+        9000,
+        5
+       ],
+       [
+        100,
+        99
+       ]
+      ]
+     },
+     20000
+    ]
+   ]
+  ],
+  [
+   "_longest_slow",
+   [
+    {
+     "slow": [
+      [
+       9000,
+       5
+      ]
+     ],
+     "slow_bad": 9500
+    },
+    0
+   ],
+   [
+    [
+     "ok",
+     0
+    ],
+    [
+     {
+      "slow": [
+       [
+        9000,
+        5
+       ]
+      ],
+      "slow_bad": 9500
+     },
+     0
+    ]
+   ]
+  ],
+  [
+   "_longest_slow",
+   [
+    {
+     "slow": [
+      [
+       9000,
+       5
+      ]
+     ],
+     "slow_bad": 9500
+    },
+    9000
+   ],
+   [
+    [
+     "ok",
+     0
+    ],
+    [
+     {
+      "slow": [
+       [
+        9000,
+        5
+       ]
+      ],
+      "slow_bad": 9500
+     },
+     9000
+    ]
+   ]
+  ],
+  [
+   "_longest_slow",
+   [
+    {
+     "slow": [
+      [
+       9000,
+       5
+      ]
+     ],
+     "slow_bad": 9500
+    },
+    10000
+   ],
+   [
+    [
+     "ok",
+     0
+    ],
+    [
+     {
+      "slow": [
+       [
+        9000,
+        5
+       ]
+      ],
+      "slow_bad": 9500
+     },
+     10000
+    ]
+   ]
+  ],
+  [
+   "_longest_slow",
+   [
+    {
+     "slow": [
+      [
+       9000,
+       5
+      ]
+     ],
+     "slow_bad": 9500
+    },
+    20000
+   ],
+   [
+    [
+     "ok",
+     0
+    ],
+    [
+     {
+      "slow": [
+       [
+        9000,
+        5
+       ]
+      ],
+      "slow_bad": 9500
+     },
+     20000
+    ]
+   ]
+  ],
+  [
+   "_longest_slow",
+   [
+    {
+     "slow": [
+      [
+       9000,
+       5
+      ]
+     ],
+     "slow_bad": 1
+    },
+    0
+   ],
+   [
+    [
+     "ok",
+     0
+    ],
+    [
+     {
+      "slow": [
+       [
+        9000,
+        5
+       ]
+      ],
+      "slow_bad": 1
+     },
+     0
+    ]
+   ]
+  ],
+  [
+   "_longest_slow",
+   [
+    {
+     "slow": [
+      [
+       9000,
+       5
+      ]
+     ],
+     "slow_bad": 1
+    },
+    9000
+   ],
+   [
+    [
+     "ok",
+     5
+    ],
+    [
+     {
+      "slow": [
+       [
+        9000,
+        5
+       ]
+      ],
+      "slow_bad": 1
+     },
+     9000
+    ]
+   ]
+  ],
+  [
+   "_longest_slow",
+   [
+    {
+     "slow": [
+      [
+       9000,
+       5
+      ]
+     ],
+     "slow_bad": 1
+    },
+    10000
+   ],
+   [
+    [
+     "ok",
+     5
+    ],
+    [
+     {
+      "slow": [
+       [
+        9000,
+        5
+       ]
+      ],
+      "slow_bad": 1
+     },
+     10000
+    ]
+   ]
+  ],
+  [
+   "_longest_slow",
+   [
+    {
+     "slow": [
+      [
+       9000,
+       5
+      ]
+     ],
+     "slow_bad": 1
+    },
+    20000
+   ],
+   [
+    [
+     "ok",
+     0
+    ],
+    [
+     {
+      "slow": [
+       [
+        9000,
+        5
+       ]
+      ],
+      "slow_bad": 1
+     },
+     20000
+    ]
+   ]
+  ],
+  [
+   "_reaper",
+   [
+    {
+     "reaper_new": [
+      [
+       99990,
+       false,
+       "login failed"
+      ]
+     ]
+    },
+    100000
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "reaper_outage": {
+       "first": 99990,
+       "latest": 99990,
+       "count": 1,
+       "reason": "login failed",
+       "sent": false,
+       "closed_by": null
+      }
+     },
+     100000
+    ]
+   ]
+  ],
+  [
+   "_reaper",
+   [
+    {
+     "reaper_new": [
+      [
+       99990,
+       true,
+       "ok"
+      ]
+     ]
+    },
+    100000
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "reaper_ok": 99990
+     },
+     100000
+    ]
+   ]
+  ],
+  [
+   "_reaper",
+   [
+    {
+     "reaper_new": [
+      [
+       91000,
+       false,
+       "old"
+      ]
+     ]
+    },
+    100000
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "reaper_gap": {
+       "count": 1,
+       "first": 91000,
+       "latest": 91000,
+       "reason": "old"
+      }
+     },
+     100000
+    ]
+   ]
+  ],
+  [
+   "_reaper",
+   [
+    {
+     "reaper_new": [
+      [
+       99995,
+       false,
+       "a"
+      ],
+      [
+       99996,
+       false,
+       "b"
+      ]
+     ]
+    },
+    100000
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "reaper_outage": {
+       "first": 99995,
+       "latest": 99996,
+       "count": 2,
+       "reason": "b",
+       "sent": false,
+       "closed_by": null
+      }
+     },
+     100000
+    ]
+   ]
+  ],
+  [
+   "_reaper",
+   [
+    {
+     "reaper_new": [
+      [
+       99995,
+       false,
+       "a"
+      ],
+      [
+       99996,
+       true,
+       ""
+      ],
+      [
+       99997,
+       false,
+       "c"
+      ]
+     ]
+    },
+    100000
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "reaper_outage": {
+       "first": 99997,
+       "latest": 99997,
+       "count": 1,
+       "reason": "c",
+       "sent": false,
+       "closed_by": null
+      },
+      "reaper_ok": 99996
+     },
+     100000
+    ]
+   ]
+  ],
+  [
+   "_reaper",
+   [
+    {
+     "reaper_new": [
+      [
+       "x"
+      ],
+      [
+       100000,
+       false,
+       "z"
+      ]
+     ]
+    },
+    100000
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "reaper_outage": {
+       "first": 100000,
+       "latest": 100000,
+       "count": 1,
+       "reason": "z",
+       "sent": false,
+       "closed_by": null
+      }
+     },
+     100000
+    ]
+   ]
+  ],
+  [
+   "_reaper",
+   [
+    {
+     "reaper_new": [
+      [
+       91000,
+       false,
+       "o1"
+      ],
+      [
+       90500,
+       false,
+       "o2"
+      ]
+     ]
+    },
+    100000
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "reaper_gap": {
+       "count": 2,
+       "first": 90500,
+       "latest": 91000,
+       "reason": "o1"
+      }
+     },
+     100000
+    ]
+   ]
+  ],
+  [
+   "_reaper",
+   [
+    {
+     "reaper_outage": {
+      "first": 99900,
+      "latest": 99950,
+      "count": 2,
+      "reason": "r",
+      "sent": true,
+      "closed_by": null
+     },
+     "reaper_new": [
+      [
+       99990,
+       false,
+       "login failed"
+      ]
+     ]
+    },
+    100000
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "reaper_outage": {
+       "first": 99900,
+       "latest": 99990,
+       "count": 3,
+       "reason": "login failed",
+       "sent": true,
+       "closed_by": null
+      }
+     },
+     100000
+    ]
+   ]
+  ],
+  [
+   "_reaper",
+   [
+    {
+     "reaper_outage": {
+      "first": 99900,
+      "latest": 99950,
+      "count": 2,
+      "reason": "r",
+      "sent": true,
+      "closed_by": null
+     },
+     "reaper_new": [
+      [
+       99990,
+       true,
+       "ok"
+      ]
+     ]
+    },
+    100000
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "reaper_outage": {
+       "first": 99900,
+       "latest": 99950,
+       "count": 2,
+       "reason": "r",
+       "sent": true,
+       "closed_by": 99990
+      },
+      "reaper_ok": 99990
+     },
+     100000
+    ]
+   ]
+  ],
+  [
+   "_reaper",
+   [
+    {
+     "reaper_outage": {
+      "first": 99900,
+      "latest": 99950,
+      "count": 2,
+      "reason": "r",
+      "sent": true,
+      "closed_by": null
+     },
+     "reaper_new": [
+      [
+       91000,
+       false,
+       "old"
+      ]
+     ]
+    },
+    100000
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "reaper_outage": {
+       "first": 99900,
+       "latest": 99950,
+       "count": 2,
+       "reason": "r",
+       "sent": true,
+       "closed_by": null
+      },
+      "reaper_gap": {
+       "count": 1,
+       "first": 91000,
+       "latest": 91000,
+       "reason": "old"
+      }
+     },
+     100000
+    ]
+   ]
+  ],
+  [
+   "_reaper",
+   [
+    {
+     "reaper_outage": {
+      "first": 99900,
+      "latest": 99950,
+      "count": 2,
+      "reason": "r",
+      "sent": true,
+      "closed_by": null
+     },
+     "reaper_new": [
+      [
+       99995,
+       false,
+       "a"
+      ],
+      [
+       99996,
+       false,
+       "b"
+      ]
+     ]
+    },
+    100000
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "reaper_outage": {
+       "first": 99900,
+       "latest": 99996,
+       "count": 4,
+       "reason": "b",
+       "sent": true,
+       "closed_by": null
+      }
+     },
+     100000
+    ]
+   ]
+  ],
+  [
+   "_reaper",
+   [
+    {
+     "reaper_outage": {
+      "first": 99900,
+      "latest": 99950,
+      "count": 2,
+      "reason": "r",
+      "sent": true,
+      "closed_by": null
+     },
+     "reaper_new": [
+      [
+       99995,
+       false,
+       "a"
+      ],
+      [
+       99996,
+       true,
+       ""
+      ],
+      [
+       99997,
+       false,
+       "c"
+      ]
+     ]
+    },
+    100000
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "reaper_outage": {
+       "first": 99997,
+       "latest": 99997,
+       "count": 1,
+       "reason": "c",
+       "sent": false,
+       "closed_by": null
+      },
+      "reaper_ok": 99996
+     },
+     100000
+    ]
+   ]
+  ],
+  [
+   "_reaper",
+   [
+    {
+     "reaper_outage": {
+      "first": 99900,
+      "latest": 99950,
+      "count": 2,
+      "reason": "r",
+      "sent": true,
+      "closed_by": null
+     },
+     "reaper_new": [
+      [
+       "x"
+      ],
+      [
+       100000,
+       false,
+       "z"
+      ]
+     ]
+    },
+    100000
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "reaper_outage": {
+       "first": 99900,
+       "latest": 100000,
+       "count": 3,
+       "reason": "z",
+       "sent": true,
+       "closed_by": null
+      }
+     },
+     100000
+    ]
+   ]
+  ],
+  [
+   "_reaper",
+   [
+    {
+     "reaper_outage": {
+      "first": 99900,
+      "latest": 99950,
+      "count": 2,
+      "reason": "r",
+      "sent": true,
+      "closed_by": null
+     },
+     "reaper_new": [
+      [
+       91000,
+       false,
+       "o1"
+      ],
+      [
+       90500,
+       false,
+       "o2"
+      ]
+     ]
+    },
+    100000
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "reaper_outage": {
+       "first": 99900,
+       "latest": 99950,
+       "count": 2,
+       "reason": "r",
+       "sent": true,
+       "closed_by": null
+      },
+      "reaper_gap": {
+       "count": 2,
+       "first": 90500,
+       "latest": 91000,
+       "reason": "o1"
+      }
+     },
+     100000
+    ]
+   ]
+  ],
+  [
+   "_reaper",
+   [
+    {
+     "reaper_outage": {
+      "first": 1,
+      "latest": 2,
+      "count": 2,
+      "reason": "r",
+      "sent": true,
+      "closed_by": 3
+     },
+     "reaper_new": [
+      [
+       99990,
+       false,
+       "login failed"
+      ]
+     ]
+    },
+    100000
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "reaper_outage": {
+       "first": 99990,
+       "latest": 99990,
+       "count": 1,
+       "reason": "login failed",
+       "sent": false,
+       "closed_by": null
+      }
+     },
+     100000
+    ]
+   ]
+  ],
+  [
+   "_reaper",
+   [
+    {
+     "reaper_outage": {
+      "first": 1,
+      "latest": 2,
+      "count": 2,
+      "reason": "r",
+      "sent": true,
+      "closed_by": 3
+     },
+     "reaper_new": [
+      [
+       99990,
+       true,
+       "ok"
+      ]
+     ]
+    },
+    100000
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "reaper_outage": {
+       "first": 1,
+       "latest": 2,
+       "count": 2,
+       "reason": "r",
+       "sent": true,
+       "closed_by": 3
+      },
+      "reaper_ok": 99990
+     },
+     100000
+    ]
+   ]
+  ],
+  [
+   "_reaper",
+   [
+    {
+     "reaper_outage": {
+      "first": 1,
+      "latest": 2,
+      "count": 2,
+      "reason": "r",
+      "sent": true,
+      "closed_by": 3
+     },
+     "reaper_new": [
+      [
+       91000,
+       false,
+       "old"
+      ]
+     ]
+    },
+    100000
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "reaper_outage": {
+       "first": 1,
+       "latest": 2,
+       "count": 2,
+       "reason": "r",
+       "sent": true,
+       "closed_by": 3
+      },
+      "reaper_gap": {
+       "count": 1,
+       "first": 91000,
+       "latest": 91000,
+       "reason": "old"
+      }
+     },
+     100000
+    ]
+   ]
+  ],
+  [
+   "_reaper",
+   [
+    {
+     "reaper_outage": {
+      "first": 1,
+      "latest": 2,
+      "count": 2,
+      "reason": "r",
+      "sent": true,
+      "closed_by": 3
+     },
+     "reaper_new": [
+      [
+       99995,
+       false,
+       "a"
+      ],
+      [
+       99996,
+       false,
+       "b"
+      ]
+     ]
+    },
+    100000
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "reaper_outage": {
+       "first": 99995,
+       "latest": 99996,
+       "count": 2,
+       "reason": "b",
+       "sent": false,
+       "closed_by": null
+      }
+     },
+     100000
+    ]
+   ]
+  ],
+  [
+   "_reaper",
+   [
+    {
+     "reaper_outage": {
+      "first": 1,
+      "latest": 2,
+      "count": 2,
+      "reason": "r",
+      "sent": true,
+      "closed_by": 3
+     },
+     "reaper_new": [
+      [
+       99995,
+       false,
+       "a"
+      ],
+      [
+       99996,
+       true,
+       ""
+      ],
+      [
+       99997,
+       false,
+       "c"
+      ]
+     ]
+    },
+    100000
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "reaper_outage": {
+       "first": 99997,
+       "latest": 99997,
+       "count": 1,
+       "reason": "c",
+       "sent": false,
+       "closed_by": null
+      },
+      "reaper_ok": 99996
+     },
+     100000
+    ]
+   ]
+  ],
+  [
+   "_reaper",
+   [
+    {
+     "reaper_outage": {
+      "first": 1,
+      "latest": 2,
+      "count": 2,
+      "reason": "r",
+      "sent": true,
+      "closed_by": 3
+     },
+     "reaper_new": [
+      [
+       "x"
+      ],
+      [
+       100000,
+       false,
+       "z"
+      ]
+     ]
+    },
+    100000
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "reaper_outage": {
+       "first": 100000,
+       "latest": 100000,
+       "count": 1,
+       "reason": "z",
+       "sent": false,
+       "closed_by": null
+      }
+     },
+     100000
+    ]
+   ]
+  ],
+  [
+   "_reaper",
+   [
+    {
+     "reaper_outage": {
+      "first": 1,
+      "latest": 2,
+      "count": 2,
+      "reason": "r",
+      "sent": true,
+      "closed_by": 3
+     },
+     "reaper_new": [
+      [
+       91000,
+       false,
+       "o1"
+      ],
+      [
+       90500,
+       false,
+       "o2"
+      ]
+     ]
+    },
+    100000
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "reaper_outage": {
+       "first": 1,
+       "latest": 2,
+       "count": 2,
+       "reason": "r",
+       "sent": true,
+       "closed_by": 3
+      },
+      "reaper_gap": {
+       "count": 2,
+       "first": 90500,
+       "latest": 91000,
+       "reason": "o1"
+      }
+     },
+     100000
+    ]
+   ]
+  ],
+  [
+   "_reaper",
+   [
+    {
+     "reaper_gap": {
+      "first": 1,
+      "latest": 2,
+      "count": 2,
+      "reason": "r"
+     },
+     "reaper_new": [
+      [
+       99990,
+       false,
+       "login failed"
+      ]
+     ]
+    },
+    100000
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "reaper_gap": {
+       "first": 1,
+       "latest": 2,
+       "count": 2,
+       "reason": "r"
+      },
+      "reaper_outage": {
+       "first": 99990,
+       "latest": 99990,
+       "count": 1,
+       "reason": "login failed",
+       "sent": false,
+       "closed_by": null
+      }
+     },
+     100000
+    ]
+   ]
+  ],
+  [
+   "_reaper",
+   [
+    {
+     "reaper_gap": {
+      "first": 1,
+      "latest": 2,
+      "count": 2,
+      "reason": "r"
+     },
+     "reaper_new": [
+      [
+       99990,
+       true,
+       "ok"
+      ]
+     ]
+    },
+    100000
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "reaper_gap": {
+       "first": 1,
+       "latest": 2,
+       "count": 2,
+       "reason": "r"
+      },
+      "reaper_ok": 99990
+     },
+     100000
+    ]
+   ]
+  ],
+  [
+   "_reaper",
+   [
+    {
+     "reaper_gap": {
+      "first": 1,
+      "latest": 2,
+      "count": 2,
+      "reason": "r"
+     },
+     "reaper_new": [
+      [
+       91000,
+       false,
+       "old"
+      ]
+     ]
+    },
+    100000
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "reaper_gap": {
+       "first": 1,
+       "latest": 91000,
+       "count": 3,
+       "reason": "old"
+      }
+     },
+     100000
+    ]
+   ]
+  ],
+  [
+   "_reaper",
+   [
+    {
+     "reaper_gap": {
+      "first": 1,
+      "latest": 2,
+      "count": 2,
+      "reason": "r"
+     },
+     "reaper_new": [
+      [
+       99995,
+       false,
+       "a"
+      ],
+      [
+       99996,
+       false,
+       "b"
+      ]
+     ]
+    },
+    100000
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "reaper_gap": {
+       "first": 1,
+       "latest": 2,
+       "count": 2,
+       "reason": "r"
+      },
+      "reaper_outage": {
+       "first": 99995,
+       "latest": 99996,
+       "count": 2,
+       "reason": "b",
+       "sent": false,
+       "closed_by": null
+      }
+     },
+     100000
+    ]
+   ]
+  ],
+  [
+   "_reaper",
+   [
+    {
+     "reaper_gap": {
+      "first": 1,
+      "latest": 2,
+      "count": 2,
+      "reason": "r"
+     },
+     "reaper_new": [
+      [
+       99995,
+       false,
+       "a"
+      ],
+      [
+       99996,
+       true,
+       ""
+      ],
+      [
+       99997,
+       false,
+       "c"
+      ]
+     ]
+    },
+    100000
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "reaper_gap": {
+       "first": 1,
+       "latest": 2,
+       "count": 2,
+       "reason": "r"
+      },
+      "reaper_outage": {
+       "first": 99997,
+       "latest": 99997,
+       "count": 1,
+       "reason": "c",
+       "sent": false,
+       "closed_by": null
+      },
+      "reaper_ok": 99996
+     },
+     100000
+    ]
+   ]
+  ],
+  [
+   "_reaper",
+   [
+    {
+     "reaper_gap": {
+      "first": 1,
+      "latest": 2,
+      "count": 2,
+      "reason": "r"
+     },
+     "reaper_new": [
+      [
+       "x"
+      ],
+      [
+       100000,
+       false,
+       "z"
+      ]
+     ]
+    },
+    100000
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "reaper_gap": {
+       "first": 1,
+       "latest": 2,
+       "count": 2,
+       "reason": "r"
+      },
+      "reaper_outage": {
+       "first": 100000,
+       "latest": 100000,
+       "count": 1,
+       "reason": "z",
+       "sent": false,
+       "closed_by": null
+      }
+     },
+     100000
+    ]
+   ]
+  ],
+  [
+   "_reaper",
+   [
+    {
+     "reaper_gap": {
+      "first": 1,
+      "latest": 2,
+      "count": 2,
+      "reason": "r"
+     },
+     "reaper_new": [
+      [
+       91000,
+       false,
+       "o1"
+      ],
+      [
+       90500,
+       false,
+       "o2"
+      ]
+     ]
+    },
+    100000
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "reaper_gap": {
+       "first": 1,
+       "latest": 91000,
+       "count": 4,
+       "reason": "o1"
+      }
+     },
+     100000
+    ]
+   ]
+  ],
+  [
+   "_reaper",
+   [
+    {
+     "reaper_ok": 5,
+     "junk": 1,
+     "reaper_new": [
+      [
+       99990,
+       false,
+       "login failed"
+      ]
+     ]
+    },
+    100000
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "reaper_ok": 5,
+      "reaper_outage": {
+       "first": 99990,
+       "latest": 99990,
+       "count": 1,
+       "reason": "login failed",
+       "sent": false,
+       "closed_by": null
+      }
+     },
+     100000
+    ]
+   ]
+  ],
+  [
+   "_reaper",
+   [
+    {
+     "reaper_ok": 5,
+     "junk": 1,
+     "reaper_new": [
+      [
+       99990,
+       true,
+       "ok"
+      ]
+     ]
+    },
+    100000
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "reaper_ok": 99990
+     },
+     100000
+    ]
+   ]
+  ],
+  [
+   "_reaper",
+   [
+    {
+     "reaper_ok": 5,
+     "junk": 1,
+     "reaper_new": [
+      [
+       91000,
+       false,
+       "old"
+      ]
+     ]
+    },
+    100000
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "reaper_ok": 5,
+      "reaper_gap": {
+       "count": 1,
+       "first": 91000,
+       "latest": 91000,
+       "reason": "old"
+      }
+     },
+     100000
+    ]
+   ]
+  ],
+  [
+   "_reaper",
+   [
+    {
+     "reaper_ok": 5,
+     "junk": 1,
+     "reaper_new": [
+      [
+       99995,
+       false,
+       "a"
+      ],
+      [
+       99996,
+       false,
+       "b"
+      ]
+     ]
+    },
+    100000
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "reaper_ok": 5,
+      "reaper_outage": {
+       "first": 99995,
+       "latest": 99996,
+       "count": 2,
+       "reason": "b",
+       "sent": false,
+       "closed_by": null
+      }
+     },
+     100000
+    ]
+   ]
+  ],
+  [
+   "_reaper",
+   [
+    {
+     "reaper_ok": 5,
+     "junk": 1,
+     "reaper_new": [
+      [
+       99995,
+       false,
+       "a"
+      ],
+      [
+       99996,
+       true,
+       ""
+      ],
+      [
+       99997,
+       false,
+       "c"
+      ]
+     ]
+    },
+    100000
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "reaper_ok": 99996,
+      "reaper_outage": {
+       "first": 99997,
+       "latest": 99997,
+       "count": 1,
+       "reason": "c",
+       "sent": false,
+       "closed_by": null
+      }
+     },
+     100000
+    ]
+   ]
+  ],
+  [
+   "_reaper",
+   [
+    {
+     "reaper_ok": 5,
+     "junk": 1,
+     "reaper_new": [
+      [
+       "x"
+      ],
+      [
+       100000,
+       false,
+       "z"
+      ]
+     ]
+    },
+    100000
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "reaper_ok": 5,
+      "reaper_outage": {
+       "first": 100000,
+       "latest": 100000,
+       "count": 1,
+       "reason": "z",
+       "sent": false,
+       "closed_by": null
+      }
+     },
+     100000
+    ]
+   ]
+  ],
+  [
+   "_reaper",
+   [
+    {
+     "reaper_ok": 5,
+     "junk": 1,
+     "reaper_new": [
+      [
+       91000,
+       false,
+       "o1"
+      ],
+      [
+       90500,
+       false,
+       "o2"
+      ]
+     ]
+    },
+    100000
+   ],
+   [
+    [
+     "ok",
+     null
+    ],
+    [
+     {
+      "reaper_ok": 5,
+      "reaper_gap": {
+       "count": 2,
+       "first": 90500,
+       "latest": 91000,
+       "reason": "o1"
+      }
+     },
+     100000
+    ]
+   ]
+  ],
+  [
+   "_ask_of",
+   [
+    "worker-1",
+    {}
+   ],
+   [
+    [
+     "ok",
+     "worker-1"
+    ],
+    [
+     "worker-1",
+     {}
+    ]
+   ]
+  ],
+  [
+   "_ask_of",
+   [
+    "worker-1",
+    {
+     "issue": 5
+    }
+   ],
+   [
+    [
+     "ok",
+     "#5"
+    ],
+    [
+     "worker-1",
+     {
+      "issue": 5
+     }
+    ]
+   ]
+  ],
+  [
+   "_ask_of",
+   [
+    "worker-1",
+    {
+     "issue": "12"
+    }
+   ],
+   [
+    [
+     "ok",
+     "#12"
+    ],
+    [
+     "worker-1",
+     {
+      "issue": "12"
+     }
+    ]
+   ]
+  ],
+  [
+   "_ask_of",
+   [
+    "worker-1",
+    {
+     "issue": "0"
+    }
+   ],
+   [
+    [
+     "ok",
+     "worker-1"
+    ],
+    [
+     "worker-1",
+     {
+      "issue": "0"
+     }
+    ]
+   ]
+  ],
+  [
+   "_ask_of",
+   [
+    "worker-1",
+    {
+     "issue": true
+    }
+   ],
+   [
+    [
+     "ok",
+     "worker-1"
+    ],
+    [
+     "worker-1",
+     {
+      "issue": true
+     }
+    ]
+   ]
+  ],
+  [
+   "_ask_of",
+   [
+    "worker-1",
+    {
+     "issue": 12345678901
+    }
+   ],
+   [
+    [
+     "ok",
+     "worker-1"
+    ],
+    [
+     "worker-1",
+     {
+      "issue": 12345678901
+     }
+    ]
+   ]
+  ],
+  [
+   "_ask_of",
+   [
+    "worker-1",
+    {
+     "branch": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+   ],
+   [
+    [
+     "ok",
+     "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    ],
+    [
+     "worker-1",
+     {
+      "branch": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+     }
+    ]
+   ]
+  ],
+  [
+   "_ask_of",
+   [
+    "worker-1",
+    {
+     "ask": "a\u0000b"
+    }
+   ],
+   [
+    [
+     "ok",
+     "a b"
+    ],
+    [
+     "worker-1",
+     {
+      "ask": "a\u0000b"
+     }
+    ]
+   ]
+  ],
+  [
+   "_ask_of",
+   [
+    "worker-1",
+    {
+     "issue": "x",
+     "branch": "",
+     "ask": "q"
+    }
+   ],
+   [
+    [
+     "ok",
+     "q"
+    ],
+    [
+     "worker-1",
+     {
+      "issue": "x",
+      "branch": "",
+      "ask": "q"
+     }
+    ]
+   ]
+  ],
+  [
+   "_ask_of",
+   [
+    "worker-1",
+    {
+     "branch": 4
+    }
+   ],
+   [
+    [
+     "ok",
+     "worker-1"
+    ],
+    [
+     "worker-1",
+     {
+      "branch": 4
+     }
+    ]
+   ]
+  ],
+  [
+   "text_of",
+   [
+    {
+     "kind": "pod_no_stop",
+     "name": "w\u0000nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+     "ask": "#7",
+     "at": 1893456000,
+     "line": "e\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nv"
+    },
+    0
+   ],
+   [
+    [
+     "ok",
+     "[lost worker] wnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn (ask #7) kind=pod_no_stop, last event 2030-01-01T00:00:00Z. Evidence: e ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve . first loss of this ask."
+    ],
+    [
+     {
+      "kind": "pod_no_stop",
+      "name": "w\u0000nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+      "ask": "#7",
+      "at": 1893456000,
+      "line": "e\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nv"
+     },
+     0
+    ]
+   ]
+  ],
+  [
+   "text_of",
+   [
+    {
+     "kind": "pod_no_stop",
+     "name": "w\u0000nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+     "ask": "#7",
+     "at": 1893456000,
+     "line": "e\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nv"
+    },
+    2
+   ],
+   [
+    [
+     "ok",
+     "[lost worker] wnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn (ask #7) kind=pod_no_stop, last event 2030-01-01T00:00:00Z. Evidence: e ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve . repeat: 2 earlier lost worker(s) of this ask."
+    ],
+    [
+     {
+      "kind": "pod_no_stop",
+      "name": "w\u0000nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+      "ask": "#7",
+      "at": 1893456000,
+      "line": "e\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nv"
+     },
+     2
+    ]
+   ]
+  ],
+  [
+   "text_of",
+   [
+    {
+     "kind": "pod_no_stop",
+     "name": "w\u0000nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+     "ask": "#7",
+     "at": 1893456000,
+     "line": "e\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nv",
+     "lane": ""
+    },
+    0
+   ],
+   [
+    [
+     "ok",
+     "[lost worker] wnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn (ask #7) kind=pod_no_stop, last event 2030-01-01T00:00:00Z. Evidence: e ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve . first loss of this ask."
+    ],
+    [
+     {
+      "kind": "pod_no_stop",
+      "name": "w\u0000nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+      "ask": "#7",
+      "at": 1893456000,
+      "line": "e\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nv",
+      "lane": ""
+     },
+     0
+    ]
+   ]
+  ],
+  [
+   "text_of",
+   [
+    {
+     "kind": "pod_no_stop",
+     "name": "w\u0000nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+     "ask": "#7",
+     "at": 1893456000,
+     "line": "e\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nv",
+     "lane": ""
+    },
+    2
+   ],
+   [
+    [
+     "ok",
+     "[lost worker] wnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn (ask #7) kind=pod_no_stop, last event 2030-01-01T00:00:00Z. Evidence: e ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve . repeat: 2 earlier lost worker(s) of this ask."
+    ],
+    [
+     {
+      "kind": "pod_no_stop",
+      "name": "w\u0000nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+      "ask": "#7",
+      "at": 1893456000,
+      "line": "e\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nv",
+      "lane": ""
+     },
+     2
+    ]
+   ]
+  ],
+  [
+   "text_of",
+   [
+    {
+     "kind": "pod_no_stop",
+     "name": "w\u0000nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+     "ask": "#7",
+     "at": 1893456000,
+     "line": "e\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nv",
+     "lane": "lane-a"
+    },
+    0
+   ],
+   [
+    [
+     "ok",
+     "[lost worker] wnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn (ask #7) kind=pod_no_stop, last event 2030-01-01T00:00:00Z. Evidence: e ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve . first loss of this ask."
+    ],
+    [
+     {
+      "kind": "pod_no_stop",
+      "name": "w\u0000nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+      "ask": "#7",
+      "at": 1893456000,
+      "line": "e\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nv",
+      "lane": "lane-a"
+     },
+     0
+    ]
+   ]
+  ],
+  [
+   "text_of",
+   [
+    {
+     "kind": "pod_no_stop",
+     "name": "w\u0000nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+     "ask": "#7",
+     "at": 1893456000,
+     "line": "e\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nv",
+     "lane": "lane-a"
+    },
+    2
+   ],
+   [
+    [
+     "ok",
+     "[lost worker] wnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn (ask #7) kind=pod_no_stop, last event 2030-01-01T00:00:00Z. Evidence: e ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve . repeat: 2 earlier lost worker(s) of this ask."
+    ],
+    [
+     {
+      "kind": "pod_no_stop",
+      "name": "w\u0000nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+      "ask": "#7",
+      "at": 1893456000,
+      "line": "e\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nv",
+      "lane": "lane-a"
+     },
+     2
+    ]
+   ]
+  ],
+  [
+   "text_of",
+   [
+    {
+     "kind": "local_worker",
+     "name": "w\u0000nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+     "ask": "#7",
+     "at": 1893456000,
+     "line": "e\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nv"
+    },
+    0
+   ],
+   [
+    [
+     "ok",
+     "[lost worker] wnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn (ask #7) kind=local_worker (possibly lost: absent from discovery, not known to be dead), last event 2030-01-01T00:00:00Z. Evidence: e ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve . first loss of this ask."
+    ],
+    [
+     {
+      "kind": "local_worker",
+      "name": "w\u0000nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+      "ask": "#7",
+      "at": 1893456000,
+      "line": "e\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nv"
+     },
+     0
+    ]
+   ]
+  ],
+  [
+   "text_of",
+   [
+    {
+     "kind": "local_worker",
+     "name": "w\u0000nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+     "ask": "#7",
+     "at": 1893456000,
+     "line": "e\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nv"
+    },
+    2
+   ],
+   [
+    [
+     "ok",
+     "[lost worker] wnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn (ask #7) kind=local_worker (possibly lost: absent from discovery, not known to be dead), last event 2030-01-01T00:00:00Z. Evidence: e ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve . repeat: 2 earlier lost worker(s) of this ask."
+    ],
+    [
+     {
+      "kind": "local_worker",
+      "name": "w\u0000nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+      "ask": "#7",
+      "at": 1893456000,
+      "line": "e\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nv"
+     },
+     2
+    ]
+   ]
+  ],
+  [
+   "text_of",
+   [
+    {
+     "kind": "local_worker",
+     "name": "w\u0000nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+     "ask": "#7",
+     "at": 1893456000,
+     "line": "e\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nv",
+     "lane": ""
+    },
+    0
+   ],
+   [
+    [
+     "ok",
+     "[lost worker] wnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn (ask #7) kind=local_worker (possibly lost: absent from discovery, not known to be dead), last event 2030-01-01T00:00:00Z. Evidence: e ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve . first loss of this ask."
+    ],
+    [
+     {
+      "kind": "local_worker",
+      "name": "w\u0000nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+      "ask": "#7",
+      "at": 1893456000,
+      "line": "e\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nv",
+      "lane": ""
+     },
+     0
+    ]
+   ]
+  ],
+  [
+   "text_of",
+   [
+    {
+     "kind": "local_worker",
+     "name": "w\u0000nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+     "ask": "#7",
+     "at": 1893456000,
+     "line": "e\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nv",
+     "lane": ""
+    },
+    2
+   ],
+   [
+    [
+     "ok",
+     "[lost worker] wnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn (ask #7) kind=local_worker (possibly lost: absent from discovery, not known to be dead), last event 2030-01-01T00:00:00Z. Evidence: e ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve . repeat: 2 earlier lost worker(s) of this ask."
+    ],
+    [
+     {
+      "kind": "local_worker",
+      "name": "w\u0000nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+      "ask": "#7",
+      "at": 1893456000,
+      "line": "e\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nv",
+      "lane": ""
+     },
+     2
+    ]
+   ]
+  ],
+  [
+   "text_of",
+   [
+    {
+     "kind": "local_worker",
+     "name": "w\u0000nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+     "ask": "#7",
+     "at": 1893456000,
+     "line": "e\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nv",
+     "lane": "lane-a"
+    },
+    0
+   ],
+   [
+    [
+     "ok",
+     "[lost worker] wnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn (ask #7) kind=local_worker (possibly lost: absent from discovery, not known to be dead), last event 2030-01-01T00:00:00Z. Evidence: e ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve . first loss of this ask."
+    ],
+    [
+     {
+      "kind": "local_worker",
+      "name": "w\u0000nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+      "ask": "#7",
+      "at": 1893456000,
+      "line": "e\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nv",
+      "lane": "lane-a"
+     },
+     0
+    ]
+   ]
+  ],
+  [
+   "text_of",
+   [
+    {
+     "kind": "local_worker",
+     "name": "w\u0000nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+     "ask": "#7",
+     "at": 1893456000,
+     "line": "e\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nv",
+     "lane": "lane-a"
+    },
+    2
+   ],
+   [
+    [
+     "ok",
+     "[lost worker] wnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn (ask #7) kind=local_worker (possibly lost: absent from discovery, not known to be dead), last event 2030-01-01T00:00:00Z. Evidence: e ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve . repeat: 2 earlier lost worker(s) of this ask."
+    ],
+    [
+     {
+      "kind": "local_worker",
+      "name": "w\u0000nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+      "ask": "#7",
+      "at": 1893456000,
+      "line": "e\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nv",
+      "lane": "lane-a"
+     },
+     2
+    ]
+   ]
+  ],
+  [
+   "text_of",
+   [
+    {
+     "kind": "refused_launch",
+     "name": "w\u0000nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+     "ask": "#7",
+     "at": 1893456000,
+     "line": "e\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nv"
+    },
+    0
+   ],
+   [
+    [
+     "ok",
+     "[lost worker] wnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn (ask #7) kind=refused_launch, last event 2030-01-01T00:00:00Z. Evidence: e ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve . first loss of this ask."
+    ],
+    [
+     {
+      "kind": "refused_launch",
+      "name": "w\u0000nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+      "ask": "#7",
+      "at": 1893456000,
+      "line": "e\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nv"
+     },
+     0
+    ]
+   ]
+  ],
+  [
+   "text_of",
+   [
+    {
+     "kind": "refused_launch",
+     "name": "w\u0000nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+     "ask": "#7",
+     "at": 1893456000,
+     "line": "e\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nv"
+    },
+    2
+   ],
+   [
+    [
+     "ok",
+     "[lost worker] wnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn (ask #7) kind=refused_launch, last event 2030-01-01T00:00:00Z. Evidence: e ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve . repeat: 2 earlier lost worker(s) of this ask."
+    ],
+    [
+     {
+      "kind": "refused_launch",
+      "name": "w\u0000nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+      "ask": "#7",
+      "at": 1893456000,
+      "line": "e\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nv"
+     },
+     2
+    ]
+   ]
+  ],
+  [
+   "text_of",
+   [
+    {
+     "kind": "refused_launch",
+     "name": "w\u0000nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+     "ask": "#7",
+     "at": 1893456000,
+     "line": "e\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nv",
+     "lane": ""
+    },
+    0
+   ],
+   [
+    [
+     "ok",
+     "[lost worker] wnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn (ask #7) kind=refused_launch, last event 2030-01-01T00:00:00Z. Evidence: e ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve . first loss of this ask."
+    ],
+    [
+     {
+      "kind": "refused_launch",
+      "name": "w\u0000nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+      "ask": "#7",
+      "at": 1893456000,
+      "line": "e\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nv",
+      "lane": ""
+     },
+     0
+    ]
+   ]
+  ],
+  [
+   "text_of",
+   [
+    {
+     "kind": "refused_launch",
+     "name": "w\u0000nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+     "ask": "#7",
+     "at": 1893456000,
+     "line": "e\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nv",
+     "lane": ""
+    },
+    2
+   ],
+   [
+    [
+     "ok",
+     "[lost worker] wnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn (ask #7) kind=refused_launch, last event 2030-01-01T00:00:00Z. Evidence: e ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve . repeat: 2 earlier lost worker(s) of this ask."
+    ],
+    [
+     {
+      "kind": "refused_launch",
+      "name": "w\u0000nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+      "ask": "#7",
+      "at": 1893456000,
+      "line": "e\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nv",
+      "lane": ""
+     },
+     2
+    ]
+   ]
+  ],
+  [
+   "text_of",
+   [
+    {
+     "kind": "refused_launch",
+     "name": "w\u0000nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+     "ask": "#7",
+     "at": 1893456000,
+     "line": "e\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nv",
+     "lane": "lane-a"
+    },
+    0
+   ],
+   [
+    [
+     "ok",
+     "[lost worker] wnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn (ask #7) kind=refused_launch, lane=lane-a, last event 2030-01-01T00:00:00Z. Evidence: e ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve . first loss of this ask."
+    ],
+    [
+     {
+      "kind": "refused_launch",
+      "name": "w\u0000nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+      "ask": "#7",
+      "at": 1893456000,
+      "line": "e\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nv",
+      "lane": "lane-a"
+     },
+     0
+    ]
+   ]
+  ],
+  [
+   "text_of",
+   [
+    {
+     "kind": "refused_launch",
+     "name": "w\u0000nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+     "ask": "#7",
+     "at": 1893456000,
+     "line": "e\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nv",
+     "lane": "lane-a"
+    },
+    2
+   ],
+   [
+    [
+     "ok",
+     "[lost worker] wnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn (ask #7) kind=refused_launch, lane=lane-a, last event 2030-01-01T00:00:00Z. Evidence: e ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve . repeat: 2 earlier lost worker(s) of this ask."
+    ],
+    [
+     {
+      "kind": "refused_launch",
+      "name": "w\u0000nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+      "ask": "#7",
+      "at": 1893456000,
+      "line": "e\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nv",
+      "lane": "lane-a"
+     },
+     2
+    ]
+   ]
+  ],
+  [
+   "text_of",
+   [
+    {
+     "kind": "reaper_missed",
+     "name": "w\u0000nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+     "ask": "#7",
+     "at": 1893456000,
+     "line": "e\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nv"
+    },
+    0
+   ],
+   [
+    [
+     "ok",
+     "[lost worker] wnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn (ask #7) kind=reaper_missed, last event 2030-01-01T00:00:00Z. Evidence: e ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve . first loss of this ask."
+    ],
+    [
+     {
+      "kind": "reaper_missed",
+      "name": "w\u0000nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+      "ask": "#7",
+      "at": 1893456000,
+      "line": "e\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nv"
+     },
+     0
+    ]
+   ]
+  ],
+  [
+   "text_of",
+   [
+    {
+     "kind": "reaper_missed",
+     "name": "w\u0000nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+     "ask": "#7",
+     "at": 1893456000,
+     "line": "e\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nv"
+    },
+    2
+   ],
+   [
+    [
+     "ok",
+     "[lost worker] wnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn (ask #7) kind=reaper_missed, last event 2030-01-01T00:00:00Z. Evidence: e ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve . repeat: 2 earlier lost worker(s) of this ask."
+    ],
+    [
+     {
+      "kind": "reaper_missed",
+      "name": "w\u0000nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+      "ask": "#7",
+      "at": 1893456000,
+      "line": "e\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nv"
+     },
+     2
+    ]
+   ]
+  ],
+  [
+   "text_of",
+   [
+    {
+     "kind": "reaper_missed",
+     "name": "w\u0000nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+     "ask": "#7",
+     "at": 1893456000,
+     "line": "e\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nv",
+     "lane": ""
+    },
+    0
+   ],
+   [
+    [
+     "ok",
+     "[lost worker] wnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn (ask #7) kind=reaper_missed, last event 2030-01-01T00:00:00Z. Evidence: e ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve . first loss of this ask."
+    ],
+    [
+     {
+      "kind": "reaper_missed",
+      "name": "w\u0000nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+      "ask": "#7",
+      "at": 1893456000,
+      "line": "e\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nv",
+      "lane": ""
+     },
+     0
+    ]
+   ]
+  ],
+  [
+   "text_of",
+   [
+    {
+     "kind": "reaper_missed",
+     "name": "w\u0000nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+     "ask": "#7",
+     "at": 1893456000,
+     "line": "e\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nv",
+     "lane": ""
+    },
+    2
+   ],
+   [
+    [
+     "ok",
+     "[lost worker] wnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn (ask #7) kind=reaper_missed, last event 2030-01-01T00:00:00Z. Evidence: e ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve . repeat: 2 earlier lost worker(s) of this ask."
+    ],
+    [
+     {
+      "kind": "reaper_missed",
+      "name": "w\u0000nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+      "ask": "#7",
+      "at": 1893456000,
+      "line": "e\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nv",
+      "lane": ""
+     },
+     2
+    ]
+   ]
+  ],
+  [
+   "text_of",
+   [
+    {
+     "kind": "reaper_missed",
+     "name": "w\u0000nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+     "ask": "#7",
+     "at": 1893456000,
+     "line": "e\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nv",
+     "lane": "lane-a"
+    },
+    0
+   ],
+   [
+    [
+     "ok",
+     "[lost worker] wnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn (ask #7) kind=reaper_missed, last event 2030-01-01T00:00:00Z. Evidence: e ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve . first loss of this ask."
+    ],
+    [
+     {
+      "kind": "reaper_missed",
+      "name": "w\u0000nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+      "ask": "#7",
+      "at": 1893456000,
+      "line": "e\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nv",
+      "lane": "lane-a"
+     },
+     0
+    ]
+   ]
+  ],
+  [
+   "text_of",
+   [
+    {
+     "kind": "reaper_missed",
+     "name": "w\u0000nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+     "ask": "#7",
+     "at": 1893456000,
+     "line": "e\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nv",
+     "lane": "lane-a"
+    },
+    2
+   ],
+   [
+    [
+     "ok",
+     "[lost worker] wnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn (ask #7) kind=reaper_missed, last event 2030-01-01T00:00:00Z. Evidence: e ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve ve . repeat: 2 earlier lost worker(s) of this ask."
+    ],
+    [
+     {
+      "kind": "reaper_missed",
+      "name": "w\u0000nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn",
+      "ask": "#7",
+      "at": 1893456000,
+      "line": "e\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nve\nv",
+      "lane": "lane-a"
+     },
+     2
+    ]
+   ]
+  ],
+  [
+   "_iso",
+   [
+    0
+   ],
+   [
+    [
+     "ok",
+     "1970-01-01T00:00:00Z"
+    ],
+    [
+     0
+    ]
+   ]
+  ],
+  [
+   "_iso",
+   [
+    1
+   ],
+   [
+    [
+     "ok",
+     "1970-01-01T00:00:01Z"
+    ],
+    [
+     1
+    ]
+   ]
+  ],
+  [
+   "_iso",
+   [
+    1893456000.5
+   ],
+   [
+    [
+     "ok",
+     "2030-01-01T00:00:00Z"
+    ],
+    [
+     1893456000.5
+    ]
+   ]
+  ],
+  [
+   "stopped_cleanly",
+   [
+    {},
+    {}
+   ],
+   [
+    [
+     "ok",
+     false
+    ],
+    [
+     {},
+     {}
+    ]
+   ]
+  ],
+  [
+   "stopped_cleanly",
+   [
+    {},
+    {
+     "kind": "reaper_missed",
+     "lane": "a",
+     "name": "w",
+     "at": 5
+    }
+   ],
+   [
+    [
+     "ok",
+     false
+    ],
+    [
+     {},
+     {
+      "kind": "reaper_missed",
+      "lane": "a",
+      "name": "w",
+      "at": 5
+     }
+    ]
+   ]
+  ],
+  [
+   "stopped_cleanly",
+   [
+    {},
+    {
+     "kind": "pod_no_stop",
+     "lane": "",
+     "name": "w",
+     "at": 5
+    }
+   ],
+   [
+    [
+     "ok",
+     false
+    ],
+    [
+     {},
+     {
+      "kind": "pod_no_stop",
+      "lane": "",
+      "name": "w",
+      "at": 5
+     }
+    ]
+   ]
+  ],
+  [
+   "stopped_cleanly",
+   [
+    {},
+    {
+     "kind": "pod_no_stop",
+     "lane": "a",
+     "name": "w",
+     "at": 5
+    }
+   ],
+   [
+    [
+     "ok",
+     false
+    ],
+    [
+     {},
+     {
+      "kind": "pod_no_stop",
+      "lane": "a",
+      "name": "w",
+      "at": 5
+     }
+    ]
+   ]
+  ],
+  [
+   "stopped_cleanly",
+   [
+    {},
+    {
+     "kind": "pod_no_stop",
+     "lane": "a",
+     "name": "w",
+     "at": 9
+    }
+   ],
+   [
+    [
+     "ok",
+     false
+    ],
+    [
+     {},
+     {
+      "kind": "pod_no_stop",
+      "lane": "a",
+      "name": "w",
+      "at": 9
+     }
+    ]
+   ]
+  ],
+  [
+   "stopped_cleanly",
+   [
+    {
+     "stop": {
+      "w": 5
+     }
+    },
+    {}
+   ],
+   [
+    [
+     "ok",
+     false
+    ],
+    [
+     {
+      "stop": {
+       "w": 5
+      }
+     },
+     {}
+    ]
+   ]
+  ],
+  [
+   "stopped_cleanly",
+   [
+    {
+     "stop": {
+      "w": 5
+     }
+    },
+    {
+     "kind": "reaper_missed",
+     "lane": "a",
+     "name": "w",
+     "at": 5
+    }
+   ],
+   [
+    [
+     "ok",
+     false
+    ],
+    [
+     {
+      "stop": {
+       "w": 5
+      }
+     },
+     {
+      "kind": "reaper_missed",
+      "lane": "a",
+      "name": "w",
+      "at": 5
+     }
+    ]
+   ]
+  ],
+  [
+   "stopped_cleanly",
+   [
+    {
+     "stop": {
+      "w": 5
+     }
+    },
+    {
+     "kind": "pod_no_stop",
+     "lane": "",
+     "name": "w",
+     "at": 5
+    }
+   ],
+   [
+    [
+     "ok",
+     false
+    ],
+    [
+     {
+      "stop": {
+       "w": 5
+      }
+     },
+     {
+      "kind": "pod_no_stop",
+      "lane": "",
+      "name": "w",
+      "at": 5
+     }
+    ]
+   ]
+  ],
+  [
+   "stopped_cleanly",
+   [
+    {
+     "stop": {
+      "w": 5
+     }
+    },
+    {
+     "kind": "pod_no_stop",
+     "lane": "a",
+     "name": "w",
+     "at": 5
+    }
+   ],
+   [
+    [
+     "ok",
+     true
+    ],
+    [
+     {
+      "stop": {
+       "w": 5
+      }
+     },
+     {
+      "kind": "pod_no_stop",
+      "lane": "a",
+      "name": "w",
+      "at": 5
+     }
+    ]
+   ]
+  ],
+  [
+   "stopped_cleanly",
+   [
+    {
+     "stop": {
+      "w": 5
+     }
+    },
+    {
+     "kind": "pod_no_stop",
+     "lane": "a",
+     "name": "w",
+     "at": 9
+    }
+   ],
+   [
+    [
+     "ok",
+     false
+    ],
+    [
+     {
+      "stop": {
+       "w": 5
+      }
+     },
+     {
+      "kind": "pod_no_stop",
+      "lane": "a",
+      "name": "w",
+      "at": 9
+     }
+    ]
+   ]
+  ],
+  [
+   "stopped_cleanly",
+   [
+    {
+     "stop": {
+      "w": "5"
+     }
+    },
+    {}
+   ],
+   [
+    [
+     "ok",
+     false
+    ],
+    [
+     {
+      "stop": {
+       "w": "5"
+      }
+     },
+     {}
+    ]
+   ]
+  ],
+  [
+   "stopped_cleanly",
+   [
+    {
+     "stop": {
+      "w": "5"
+     }
+    },
+    {
+     "kind": "reaper_missed",
+     "lane": "a",
+     "name": "w",
+     "at": 5
+    }
+   ],
+   [
+    [
+     "ok",
+     false
+    ],
+    [
+     {
+      "stop": {
+       "w": "5"
+      }
+     },
+     {
+      "kind": "reaper_missed",
+      "lane": "a",
+      "name": "w",
+      "at": 5
+     }
+    ]
+   ]
+  ],
+  [
+   "stopped_cleanly",
+   [
+    {
+     "stop": {
+      "w": "5"
+     }
+    },
+    {
+     "kind": "pod_no_stop",
+     "lane": "",
+     "name": "w",
+     "at": 5
+    }
+   ],
+   [
+    [
+     "ok",
+     false
+    ],
+    [
+     {
+      "stop": {
+       "w": "5"
+      }
+     },
+     {
+      "kind": "pod_no_stop",
+      "lane": "",
+      "name": "w",
+      "at": 5
+     }
+    ]
+   ]
+  ],
+  [
+   "stopped_cleanly",
+   [
+    {
+     "stop": {
+      "w": "5"
+     }
+    },
+    {
+     "kind": "pod_no_stop",
+     "lane": "a",
+     "name": "w",
+     "at": 5
+    }
+   ],
+   [
+    [
+     "ok",
+     false
+    ],
+    [
+     {
+      "stop": {
+       "w": "5"
+      }
+     },
+     {
+      "kind": "pod_no_stop",
+      "lane": "a",
+      "name": "w",
+      "at": 5
+     }
+    ]
+   ]
+  ],
+  [
+   "stopped_cleanly",
+   [
+    {
+     "stop": {
+      "w": "5"
+     }
+    },
+    {
+     "kind": "pod_no_stop",
+     "lane": "a",
+     "name": "w",
+     "at": 9
+    }
+   ],
+   [
+    [
+     "ok",
+     false
+    ],
+    [
+     {
+      "stop": {
+       "w": "5"
+      }
+     },
+     {
+      "kind": "pod_no_stop",
+      "lane": "a",
+      "name": "w",
+      "at": 9
+     }
+    ]
+   ]
+  ],
+  [
+   "stopped_cleanly",
+   [
+    {
+     "stop": {
+      "x": 9
+     }
+    },
+    {}
+   ],
+   [
+    [
+     "ok",
+     false
+    ],
+    [
+     {
+      "stop": {
+       "x": 9
+      }
+     },
+     {}
+    ]
+   ]
+  ],
+  [
+   "stopped_cleanly",
+   [
+    {
+     "stop": {
+      "x": 9
+     }
+    },
+    {
+     "kind": "reaper_missed",
+     "lane": "a",
+     "name": "w",
+     "at": 5
+    }
+   ],
+   [
+    [
+     "ok",
+     false
+    ],
+    [
+     {
+      "stop": {
+       "x": 9
+      }
+     },
+     {
+      "kind": "reaper_missed",
+      "lane": "a",
+      "name": "w",
+      "at": 5
+     }
+    ]
+   ]
+  ],
+  [
+   "stopped_cleanly",
+   [
+    {
+     "stop": {
+      "x": 9
+     }
+    },
+    {
+     "kind": "pod_no_stop",
+     "lane": "",
+     "name": "w",
+     "at": 5
+    }
+   ],
+   [
+    [
+     "ok",
+     false
+    ],
+    [
+     {
+      "stop": {
+       "x": 9
+      }
+     },
+     {
+      "kind": "pod_no_stop",
+      "lane": "",
+      "name": "w",
+      "at": 5
+     }
+    ]
+   ]
+  ],
+  [
+   "stopped_cleanly",
+   [
+    {
+     "stop": {
+      "x": 9
+     }
+    },
+    {
+     "kind": "pod_no_stop",
+     "lane": "a",
+     "name": "w",
+     "at": 5
+    }
+   ],
+   [
+    [
+     "ok",
+     false
+    ],
+    [
+     {
+      "stop": {
+       "x": 9
+      }
+     },
+     {
+      "kind": "pod_no_stop",
+      "lane": "a",
+      "name": "w",
+      "at": 5
+     }
+    ]
+   ]
+  ],
+  [
+   "stopped_cleanly",
+   [
+    {
+     "stop": {
+      "x": 9
+     }
+    },
+    {
+     "kind": "pod_no_stop",
+     "lane": "a",
+     "name": "w",
+     "at": 9
+    }
+   ],
+   [
+    [
+     "ok",
+     false
+    ],
+    [
+     {
+      "stop": {
+       "x": 9
+      }
+     },
+     {
+      "kind": "pod_no_stop",
+      "lane": "a",
+      "name": "w",
+      "at": 9
+     }
+    ]
+   ]
+  ]
+ ]
+}

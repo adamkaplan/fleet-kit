@@ -49,7 +49,7 @@ NEEDS = ("parse_iso", "_one_line", "parse_bounded")
 
 
 _FLEETKIT_LOST_WORKER = []   # fk-t90: [module or None] once resolved (docs/fleetkit-cutover.md); tests reset it by slice assignment
-_MUTATES_STATE = ("_note_slow", "_sanitize", "_reaper")   # the functions that change their `state` argument in place
+_MUTATES_STATE = ("_note_slow",)   # the functions that change their `state` argument in place
 
 
 def _fleetkit_lost_worker():
@@ -162,64 +162,79 @@ def _c_outage(value):
     return _via_fleetkit_lost_worker("_c_outage", _legacy__c_outage, value)
 
 
+def _direct_fleetkit_lost_worker(name, *args):
+    """The fleetkit function `name` called with `args` (Phase 3: no legacy body is left for it). A fleetkit that does not import fails loudly; a failure in
+    the call raises RuntimeError whose message keeps the original exception type. The function changes a `state` argument in place, as it always did."""
+    mod = _fleetkit_lost_worker()
+    if mod is None:
+        raise RuntimeError("fleetkit.switchboard.lost_worker is not importable: %s has no legacy body any more" % name)
+    fn = getattr(mod, name, None)
+    if fn is None:
+        raise RuntimeError("fleetkit.switchboard.lost_worker has no function %s" % name)
+    try:
+        return fn(*args)
+    except Exception as err:
+        raise RuntimeError("fleetkit %s failed (%s: %s)" % (name, type(err).__name__, err)) from err
+
+
 def _c_gap(value):
-    """_c_gap (delegates to fleetkit when it imports)."""
-    return _via_fleetkit_lost_worker("_c_gap", _legacy__c_gap, value)
+    """The cleaner of a gap summary (fleetkit.switchboard.lost_worker)."""
+    return _direct_fleetkit_lost_worker("_c_gap", value)
 
 
 def _c_num(value):
-    """_c_num (delegates to fleetkit when it imports)."""
-    return _via_fleetkit_lost_worker("_c_num", _legacy__c_num, value)
+    """The cleaner of a number (fleetkit.switchboard.lost_worker)."""
+    return _direct_fleetkit_lost_worker("_c_num", value)
 
 
 def _c_flag(value):
-    """_c_flag (delegates to fleetkit when it imports)."""
-    return _via_fleetkit_lost_worker("_c_flag", _legacy__c_flag, value)
+    """The cleaner of a flag (fleetkit.switchboard.lost_worker)."""
+    return _direct_fleetkit_lost_worker("_c_flag", value)
 
 
 def _c_never(value):
-    """_c_never (delegates to fleetkit when it imports)."""
-    return _via_fleetkit_lost_worker("_c_never", _legacy__c_never, value)
+    """The cleaner of a dropped legacy key (fleetkit.switchboard.lost_worker)."""
+    return _direct_fleetkit_lost_worker("_c_never", value)
 
 
 def _sanitize(state):
-    """Malformed memory fails closed: every key is cleaned by its cleaner (a wrong type is dropped, a table is cleaned entry by entry) and the pass goes (delegates to fleetkit when it imports)."""
-    return _via_fleetkit_lost_worker("_sanitize", _legacy__sanitize, state)
+    """Malformed memory fails closed: every key is cleaned by its cleaner and an unknown key is dropped (fleetkit.switchboard.lost_worker)."""
+    return _direct_fleetkit_lost_worker("_sanitize", state)
 
 
 def _reaper(state, now):
-    """Settle the reaper lines read this pass (closed rule: a failed line younger than RECENT_SECONDS joins the outage; an older one joins the gap (delegates to fleetkit when it imports)."""
-    return _via_fleetkit_lost_worker("_reaper", _legacy__reaper, state, now)
+    """Settle the reaper lines read this pass: outage, gap summary and ok line (fleetkit.switchboard.lost_worker)."""
+    return _direct_fleetkit_lost_worker("_reaper", state, now)
 
 
 def _recent(stamp, now):
-    """_recent (delegates to fleetkit when it imports)."""
-    return _via_fleetkit_lost_worker("_recent", _legacy__recent, stamp, now)
+    """True when the stamp is a number inside the slow window (fleetkit.switchboard.lost_worker)."""
+    return _direct_fleetkit_lost_worker("_recent", stamp, now)
 
 
 def _longest_slow(state, now):
-    """The longest slow reaper pass of the window, or 0 when there is none or something was unreadable (delegates to fleetkit when it imports)."""
-    return _via_fleetkit_lost_worker("_longest_slow", _legacy__longest_slow, state, now)
+    """The longest slow reaper pass of the window, or 0 when there is none or something was unreadable (fleetkit.switchboard.lost_worker)."""
+    return _direct_fleetkit_lost_worker("_longest_slow", state, now)
 
 
 def _ask_of(name, record):
-    """_ask_of (delegates to fleetkit when it imports)."""
-    return _via_fleetkit_lost_worker("_ask_of", _legacy__ask_of, name, record)
+    """The ask a launch record names (fleetkit.switchboard.lost_worker)."""
+    return _direct_fleetkit_lost_worker("_ask_of", name, record)
 
 
 def _iso(epoch):
-    """_iso (delegates to fleetkit when it imports)."""
-    return _via_fleetkit_lost_worker("_iso", _legacy__iso, epoch)
+    """An epoch as an ISO UTC time (fleetkit.switchboard.lost_worker)."""
+    return _direct_fleetkit_lost_worker("_iso", epoch)
 
 
 def text_of(loss, earlier):
-    """text_of (delegates to fleetkit when it imports)."""
-    return _via_fleetkit_lost_worker("text_of", _legacy_text_of, loss, earlier)
+    """The message told for a loss (fleetkit.switchboard.lost_worker)."""
+    return _direct_fleetkit_lost_worker("text_of", loss, earlier)
 
 
 def stopped_cleanly(state, loss):
-    """#2202: True when the launcher audit or run record (folded into `stop`) shows an ok stop at or after the loss's last event (delegates to fleetkit when it imports)."""
-    return _via_fleetkit_lost_worker("stopped_cleanly", _legacy_stopped_cleanly, state, loss)
+    """#2202: True when the launcher audit or run record (folded into `stop`) shows an ok stop at or after the loss's last event (fleetkit.switchboard.lost_worker)."""
+    return _direct_fleetkit_lost_worker("stopped_cleanly", state, loss)
 
 
 def launcher_audit_path(env=None):
@@ -412,22 +427,6 @@ def _legacy__c_outage(value):
     return _valid_record(value, True)
 
 
-def _legacy__c_gap(value):
-    return _valid_record(value, False)
-
-
-def _legacy__c_num(value):
-    return value if _num(value) else None
-
-
-def _legacy__c_flag(value):
-    return value if isinstance(value, bool) else None
-
-
-def _legacy__c_never(value):
-    return None   # a legacy key (the old per-failure `reaper` table): nothing reads it, so it is dropped
-
-
 # EVERY key of the memory the code reads or writes has its cleaner here, the one place a loaded memory is checked (a key not listed is dropped).
 # The test derives the keys the module reads from the code and fails for one that is not listed.
 _CLEANERS = {
@@ -451,49 +450,6 @@ _CLEANERS = {
 }
 
 
-def _legacy__sanitize(state):
-    """Malformed memory fails closed: every key is cleaned by its cleaner (a wrong type is dropped, a table is cleaned entry by entry) and the pass goes
-    on (it never raises, so the detector is never wedged by one file). An unknown key is dropped."""
-    for key in list(state):
-        if key == "_gap_ready":
-            continue
-        cleaner = _CLEANERS.get(key)
-        value = cleaner(state[key]) if cleaner else None
-        if value is None:
-            state.pop(key)
-        else:
-            state[key] = value
-
-
-def _legacy__reaper(state, now):
-    """Settle the reaper lines read this pass (closed rule: a failed line younger than RECENT_SECONDS joins the outage; an older one joins the gap
-    summary and is never an alert of its own; an ok line closes the outage). Limits: a late line older than the window is summed, not alerted. A malformed
-    record is dropped (fails closed: no alert from it)."""
-    _sanitize(state)
-    events = sorted((e for e in state.pop("reaper_new", []) if isinstance(e, list) and len(e) == 3 and _num(e[0])), key=lambda e: e[0])
-    for ts, ok, reason in events:
-        outage = state.get("reaper_outage")
-        if ok:
-            state["reaper_ok"] = max(ts, state.get("reaper_ok", 0))
-            if isinstance(outage, dict) and outage.get("closed_by") is None and ts >= outage.get("latest", 0):
-                outage["closed_by"] = ts
-        elif ts < now - RECENT_SECONDS:
-            gap = state.get("reaper_gap")
-            if not isinstance(gap, dict):
-                gap = state["reaper_gap"] = {"count": 0, "first": ts, "latest": ts, "reason": reason}
-            gap["count"] += 1
-            gap["first"] = min(gap["first"], ts)
-            if ts >= gap["latest"]:
-                gap["latest"], gap["reason"] = ts, reason
-        elif isinstance(outage, dict) and (outage.get("closed_by") is None or ts <= outage["closed_by"]):
-            outage["count"] += 1
-            outage["first"] = min(outage["first"], ts)
-            if ts >= outage["latest"]:
-                outage["latest"], outage["reason"] = ts, reason
-        else:
-            state["reaper_outage"] = {"first": ts, "latest": ts, "count": 1, "reason": reason, "sent": False, "closed_by": None}
-
-
 def _at_end(state, path, key):
     if not os.path.lexists(path):
         return True   # a missing file has nothing to read
@@ -505,27 +461,6 @@ def _at_end(state, path, key):
 
 def _slow_readable(path):
     return not os.path.lexists(path) or (os.path.isfile(path) and os.access(path, os.R_OK))
-
-
-def _legacy__recent(stamp, now):
-    return _num(stamp) and stamp >= now - SLOW_WINDOW
-
-
-def _legacy__longest_slow(state, now):
-    """The longest slow reaper pass of the window, or 0 when there is none or something was unreadable."""
-    if _recent(state.get("slow_bad"), now):
-        return 0
-    return max([e[1] for e in state.get("slow", []) if e[0] >= now - SLOW_WINDOW] or [0])
-
-
-def _legacy__ask_of(name, record):
-    issue = record.get("issue")
-    if isinstance(issue, (int, str)) and not isinstance(issue, bool) and re.fullmatch(r"[1-9][0-9]{0,9}", str(issue)):
-        return "#" + str(issue)   # the issue the launch named, when the record keeps it
-    for field in ("branch", "ask"):
-        if isinstance(record.get(field), str) and record[field]:
-            return _clean(record[field], 80)
-    return name   # the worker's own full name: never stripped, so pods of one prefix are never one ask
 
 
 def _load_unseen_record(sb, state_dir, name, engine=None):
@@ -621,21 +556,8 @@ def engine_retired(engine, sb, name):
         return False
 
 
-def _legacy__iso(epoch):
-    import datetime
-    return datetime.datetime.fromtimestamp(epoch, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _legacy_text_of(loss, earlier):
-    repeat = ("repeat: %d earlier lost worker(s) of this ask" % earlier) if earlier else "first loss of this ask"
-    kind = loss["kind"] + (" (possibly lost: absent from discovery, not known to be dead)" if loss["kind"] == "local_worker" else "")
-    lane = (" lane=%s," % loss["lane"]) if loss["kind"] == "refused_launch" and loss.get("lane") else ""
-    return "[lost worker] %s (ask %s) kind=%s,%s last event %s. Evidence: %s. %s." % (
-        _name(loss["name"]), loss["ask"], kind, lane, _iso(loss["at"]), _clean(loss["line"]), repeat)
-
-
 def run_pass(sb, engine, now, alive=None, launcher_audit=None):
-    """One pass. Never raises into the caller. Returns the alerts raised this pass (a list of dicts)."""
+    """One pass. It does not let an error of its own work out (a failure of the memory or the audit is noted and the pass goes on), but a missing or failing fleetkit.switchboard.lost_worker raises RuntimeError (Phase 3). Returns the alerts raised this pass (a list of dicts)."""
     if getattr(engine.audit, "path", None) is None:
         return []   # no audit file to read (a stub, or none): nothing to do, nothing created
     state_dir = os.path.dirname(str(engine.audit.path))
@@ -731,14 +653,6 @@ def run_pass(sb, engine, now, alive=None, launcher_audit=None):
         except OSError as err:
             engine.audit.append(engine.actor, "lost_worker.state_not_saved", None, {"why": sb._one_line(str(err), 160)})
     return raised
-
-
-def _legacy_stopped_cleanly(state, loss):
-    """#2202: True when the launcher audit or run record (folded into `stop`) shows an ok stop at or after the loss's last event."""
-    if loss.get("kind") == "reaper_missed" or not isinstance(loss.get("lane"), str) or not loss["lane"]:
-        return False
-    name = loss.get("name")
-    return any(isinstance(t.get(name), (int, float)) and t[name] >= loss["at"] for t in (state.get("stop", {}),))
 
 
 def _deliver(engine, sb, loss, recipients, text):
