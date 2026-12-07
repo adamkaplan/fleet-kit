@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""Record the golden answers of the legacy `_legacy_*` bodies of tools/fleet_hud_view.py into tests/switchboard/golden/fleet_hud_view.json.
+
+The bodies were deleted in the change that added the golden (p3-delete-hud-view), so this runs only against the parent commit
+cd5f2d42 (check it out, apply the three rewritten test modules, run `python3 tools/golden-hud-view`). The input tables live in the tests
+(tests/switchboard/test_fleetkit_hud_view.py, test_fleetkit_hud_view_cutover.py, test_fleetkit_hud_build_view_cutover.py); this script only
+runs the legacy bodies over them and stores a sha256 of each answer's repr."""
+import contextlib
+import hashlib
+import importlib.util
+import io
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+TESTS = ROOT / "tests" / "switchboard"
+COMMIT = "cd5f2d42"
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def dig(obj):
+    return hashlib.sha256(repr(obj).encode()).hexdigest()
+
+
+def quiet(fn, *a):
+    buf = io.StringIO()
+    with contextlib.redirect_stderr(buf):
+        out = fn(*a)
+    return out, buf.getvalue()
+
+
+def main():
+    sys.path.insert(0, str(ROOT))
+    t = load("hvv_gen", TESTS / "test_fleetkit_hud_view.py")
+    c = load("hvc_gen", TESTS / "test_fleetkit_hud_view_cutover.py")
+    b = load("bvc_gen", TESTS / "test_fleetkit_hud_build_view_cutover.py")
+    tool = t.hvv_tool
+    if not hasattr(tool, "_legacy_build_view"):
+        sys.exit("the _legacy_ bodies are gone: run this at commit " + COMMIT)
+    out = {"generated_at_commit": COMMIT, "generator": "tools/golden-hud-view"}
+    out["build_view"] = [dig(tool._legacy_build_view(*case)) for case in t.hvv_view_inputs()]
+    out["swarm_view"] = [dig(quiet(tool._legacy_swarm_view, s, n, cs)[0]) for s, n, cs in t.hvv_swarms()]
+    out["swarm_view_no_cost"] = [dig(quiet(tool._legacy_swarm_view, s, n)[0]) for s, n, cs in t.hvv_swarms()]
+    out["swarm_notes"] = [quiet(tool._legacy_swarm_view, s, n, cs)[1] for s, n, cs in t.hvv_swarms()]
+    out["merge_caretakers"] = [dig(tool._legacy_merge_caretakers(__import__("copy").deepcopy(r))) for r in t.hvv_ct_inputs()]
+    out["merge"] = [dig(tool._legacy_merge(live, ctl)) for live, ctl in t.hvv_merge_pairs()]
+    out["merge_fixed"] = dig(tool._legacy_merge(*t.hvv_merge_fixed()))
+    errs = [e for *_, e in t.hvv_view_inputs()] + list(t.HVV_SCRUB_EXTRA)
+    out["scrub"] = [dig(tool._scrub(e)) for e in errs]
+    out["num"] = [dig(tool._num(x)) for x in t.HVV_NUMS]
+    out["derived_name"] = [dig(tool._derived_name(s)) for s in t.HVV_SIDS]
+    out["id"] = [dig(tool._id(r)) for r in t.HVV_ROWS_FOR_ID]
+    out["constants"] = [tool.LIVE_ONLY, tool.BOTH, list(tool.KINDS)]
+    mod = c.hvc_load()
+    res, err = quiet(lambda: c.hvc_calls(lambda n: getattr(mod, "_legacy_" + n)))
+    out["cutover"] = {"calls": [dig(x) for x in res], "stderr": err}
+    mod = b.bvc_load()
+    out["build_cutover"] = {"calls": [dig(x) for x in b.bvc_calls(mod._legacy_build_view)],
+                            "fault_view": dig(mod._legacy_build_view([{"session_id": "a"}], {}, 1, [object()]))}
+    (TESTS / "golden" / "fleet_hud_view.json").write_text(json.dumps(out, indent=1, sort_keys=True) + "\n")
+
+
+main()

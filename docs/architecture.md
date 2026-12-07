@@ -395,7 +395,7 @@ decisions (fk-t38): `fleetkit/decisions/facts.py` is the pure fact readers of `b
 decisions (fk-t39): `fleetkit/decisions/batch.py` is the injected-input shaping of `bin/switchboard/batch_decision.py` (`batch_body`, `github_gate`, `github_items`, `request_what`, `request_items`), extracted only, with parity tests in `tests/switchboard/test_fleetkit_decisions_batch.py`; the status is in `docs/fleetkit-cutover.md` (batch decisions).
 
 hud (S6c-1): `fleetkit/hud/tiles.py` is the pure HUD tile model, checked in `tests/switchboard/test_fleetkit_hud_tiles.py`; the status is kept in the module docstring.
-hud (S6c-2): `fleetkit/hud/view.py` is the pure HUD view builder, extracted with parity tests in `tests/switchboard/test_fleetkit_hud_view.py`; the tools still use their own copies; the plan for them is in the module docstring.
+hud (S6c-2): `fleetkit/hud/view.py` is the pure HUD view builder, extracted with parity tests in `tests/switchboard/test_fleetkit_hud_view.py`; `tools/fleet_hud_view.py` delegates to it (S6f-2b, `docs/fleetkit-cutover.md`); its legacy bodies are deleted (Phase 3).
 hud (inspector): `fleetkit/hud/inspector.py` is the pure Work Inspector model, extracted with parity tests in `tests/switchboard/test_fleetkit_hud_inspector.py`; the wiring state of the tool is in `docs/fleetkit-cutover.md` (S6f-2d).
 hud (velocity): `fleetkit/hud/velocity.py` is the pure Velocity panel model, extracted with parity tests in `tests/switchboard/test_fleetkit_hud_velocity.py`; `tools/fleet_hud_velocity.py` delegates to it (S6f-2c, `docs/fleetkit-cutover.md`); its legacy bodies are deleted (Phase 3).
 

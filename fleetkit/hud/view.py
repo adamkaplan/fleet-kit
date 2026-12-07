@@ -1,13 +1,12 @@
 """fleetkit.hud.view: the pure Fleet HUD view builder (strangler slice S6c-2).
 
-Extracted from tools/fleet_hud_view.py (the tools keep their own copies until the wiring slice); parity is checked in
-tests/switchboard/test_fleetkit_hud_view.py. Status: the shim follows later. Pure: no I/O, no clock (`now` is a parameter).
-NOT extracted (I/O or process state, left in the tool): _sibling, _read_json, load_swarm, _cost, _fetch, collect, run.
-Siblings the real code calls: fleetkit.hud.tiles (used directly), status_render.is_caretaker (small, copied here as
+The one copy of the model: tools/fleet_hud_view.py delegates to it directly (its legacy bodies were deleted, Phase 3, docs/fleetkit-cutover.md);
+the tests compare it with tests/switchboard/golden/fleet_hud_view.json. Pure: no I/O, no clock (`now` is a parameter).
+Left in the tool (I/O or process state): _sibling, _read_json, load_swarm, _cost, _fetch, collect, run.
+Siblings the tool owns: fleetkit.hud.tiles (used directly), status_render.is_caretaker (small, copied here as
 `_is_caretaker`), and two larger ones taken as keyword parameters of `build_view`: `velocity` (fleet_hud_velocity.velocity,
 called as velocity(workers, now, budget)) and `idle` (switchboard_health.check_idle_caretakers, called as idle(now, cts, workers)).
-swarm_view does not print its stderr note itself: it passes the same line to the optional `note` callable (the caller prints it).
-The tools' copies end in the wiring slice S6c-3, which points tools/fleet_hud_view.py and tools/status_render.py users at this module and deletes the duplicates.
+swarm_view does not print its stderr note itself: it passes the line to the optional `note` callable (the tool prints it).
 """
 from __future__ import annotations
 
@@ -15,7 +14,7 @@ import re
 
 from fleetkit.hud import tiles as _tiles
 
-# Constants below: tools/fleet_hud_view.py, same values.
+# The tool reads LIVE_ONLY and BOTH from here.
 KINDS = ("obs", "ruled_out", "claim", "done")
 BOTH, LIVE_ONLY = "floor-controller+floor-live", "floor-live"
 
