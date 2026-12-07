@@ -1,0 +1,1009 @@
+{
+"explainer_block": [
+[
+"None",
+"None",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: \nafter:  \n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"None",
+"''",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: \nafter:  \n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"None",
+"'plain'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: \nafter:  plain\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"None",
+"'a\\nb\\tc'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: \nafter:  a b c\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"None",
+"'x <!-- pr-explainer:begin --> y'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: \nafter:  x y\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"None",
+"'a --> b <!-- c'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: \nafter:  a b c\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"None",
+"'``` fence ```'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: \nafter:  fence\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"None",
+"'  spaced   out  '",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: \nafter:  spaced out\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"''",
+"None",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: \nafter:  \n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"''",
+"''",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: \nafter:  \n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"''",
+"'plain'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: \nafter:  plain\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"''",
+"'a\\nb\\tc'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: \nafter:  a b c\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"''",
+"'x <!-- pr-explainer:begin --> y'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: \nafter:  x y\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"''",
+"'a --> b <!-- c'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: \nafter:  a b c\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"''",
+"'``` fence ```'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: \nafter:  fence\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"''",
+"'  spaced   out  '",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: \nafter:  spaced out\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'plain'",
+"None",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: plain\nafter:  \n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'plain'",
+"''",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: plain\nafter:  \n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'plain'",
+"'plain'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: plain\nafter:  plain\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'plain'",
+"'a\\nb\\tc'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: plain\nafter:  a b c\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'plain'",
+"'x <!-- pr-explainer:begin --> y'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: plain\nafter:  x y\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'plain'",
+"'a --> b <!-- c'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: plain\nafter:  a b c\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'plain'",
+"'``` fence ```'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: plain\nafter:  fence\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'plain'",
+"'  spaced   out  '",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: plain\nafter:  spaced out\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'a\\nb\\tc'",
+"None",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: a b c\nafter:  \n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'a\\nb\\tc'",
+"''",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: a b c\nafter:  \n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'a\\nb\\tc'",
+"'plain'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: a b c\nafter:  plain\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'a\\nb\\tc'",
+"'a\\nb\\tc'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: a b c\nafter:  a b c\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'a\\nb\\tc'",
+"'x <!-- pr-explainer:begin --> y'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: a b c\nafter:  x y\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'a\\nb\\tc'",
+"'a --> b <!-- c'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: a b c\nafter:  a b c\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'a\\nb\\tc'",
+"'``` fence ```'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: a b c\nafter:  fence\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'a\\nb\\tc'",
+"'  spaced   out  '",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: a b c\nafter:  spaced out\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'x <!-- pr-explainer:begin --> y'",
+"None",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: x y\nafter:  \n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'x <!-- pr-explainer:begin --> y'",
+"''",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: x y\nafter:  \n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'x <!-- pr-explainer:begin --> y'",
+"'plain'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: x y\nafter:  plain\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'x <!-- pr-explainer:begin --> y'",
+"'a\\nb\\tc'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: x y\nafter:  a b c\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'x <!-- pr-explainer:begin --> y'",
+"'x <!-- pr-explainer:begin --> y'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: x y\nafter:  x y\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'x <!-- pr-explainer:begin --> y'",
+"'a --> b <!-- c'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: x y\nafter:  a b c\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'x <!-- pr-explainer:begin --> y'",
+"'``` fence ```'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: x y\nafter:  fence\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'x <!-- pr-explainer:begin --> y'",
+"'  spaced   out  '",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: x y\nafter:  spaced out\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'a --> b <!-- c'",
+"None",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: a b c\nafter:  \n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'a --> b <!-- c'",
+"''",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: a b c\nafter:  \n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'a --> b <!-- c'",
+"'plain'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: a b c\nafter:  plain\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'a --> b <!-- c'",
+"'a\\nb\\tc'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: a b c\nafter:  a b c\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'a --> b <!-- c'",
+"'x <!-- pr-explainer:begin --> y'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: a b c\nafter:  x y\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'a --> b <!-- c'",
+"'a --> b <!-- c'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: a b c\nafter:  a b c\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'a --> b <!-- c'",
+"'``` fence ```'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: a b c\nafter:  fence\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'a --> b <!-- c'",
+"'  spaced   out  '",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: a b c\nafter:  spaced out\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'``` fence ```'",
+"None",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: fence\nafter:  \n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'``` fence ```'",
+"''",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: fence\nafter:  \n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'``` fence ```'",
+"'plain'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: fence\nafter:  plain\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'``` fence ```'",
+"'a\\nb\\tc'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: fence\nafter:  a b c\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'``` fence ```'",
+"'x <!-- pr-explainer:begin --> y'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: fence\nafter:  x y\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'``` fence ```'",
+"'a --> b <!-- c'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: fence\nafter:  a b c\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'``` fence ```'",
+"'``` fence ```'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: fence\nafter:  fence\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'``` fence ```'",
+"'  spaced   out  '",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: fence\nafter:  spaced out\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'  spaced   out  '",
+"None",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: spaced out\nafter:  \n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'  spaced   out  '",
+"''",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: spaced out\nafter:  \n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'  spaced   out  '",
+"'plain'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: spaced out\nafter:  plain\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'  spaced   out  '",
+"'a\\nb\\tc'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: spaced out\nafter:  a b c\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'  spaced   out  '",
+"'x <!-- pr-explainer:begin --> y'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: spaced out\nafter:  x y\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'  spaced   out  '",
+"'a --> b <!-- c'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: spaced out\nafter:  a b c\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'  spaced   out  '",
+"'``` fence ```'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: spaced out\nafter:  fence\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'  spaced   out  '",
+"'  spaced   out  '",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: spaced out\nafter:  spaced out\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'\u0130 ASCII \u00e9'",
+"None",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: \u0130 ASCII \u00e9\nafter:  \n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'\u0130 ASCII \u00e9'",
+"''",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: \u0130 ASCII \u00e9\nafter:  \n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'\u0130 ASCII \u00e9'",
+"'plain'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: \u0130 ASCII \u00e9\nafter:  plain\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'\u0130 ASCII \u00e9'",
+"'a\\nb\\tc'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: \u0130 ASCII \u00e9\nafter:  a b c\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'\u0130 ASCII \u00e9'",
+"'x <!-- pr-explainer:begin --> y'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: \u0130 ASCII \u00e9\nafter:  x y\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'\u0130 ASCII \u00e9'",
+"'a --> b <!-- c'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: \u0130 ASCII \u00e9\nafter:  a b c\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'\u0130 ASCII \u00e9'",
+"'``` fence ```'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: \u0130 ASCII \u00e9\nafter:  fence\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'\u0130 ASCII \u00e9'",
+"'  spaced   out  '",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: \u0130 ASCII \u00e9\nafter:  spaced out\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'<!-- pr-explainer:end -->'",
+"None",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: \nafter:  \n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'<!-- pr-explainer:end -->'",
+"''",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: \nafter:  \n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'<!-- pr-explainer:end -->'",
+"'plain'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: \nafter:  plain\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'<!-- pr-explainer:end -->'",
+"'a\\nb\\tc'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: \nafter:  a b c\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'<!-- pr-explainer:end -->'",
+"'x <!-- pr-explainer:begin --> y'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: \nafter:  x y\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'<!-- pr-explainer:end -->'",
+"'a --> b <!-- c'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: \nafter:  a b c\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'<!-- pr-explainer:end -->'",
+"'``` fence ```'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: \nafter:  fence\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'<!-- pr-explainer:end -->'",
+"'  spaced   out  '",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: \nafter:  spaced out\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"5",
+"None",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: 5\nafter:  \n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"5",
+"''",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: 5\nafter:  \n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"5",
+"'plain'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: 5\nafter:  plain\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"5",
+"'a\\nb\\tc'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: 5\nafter:  a b c\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"5",
+"'x <!-- pr-explainer:begin --> y'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: 5\nafter:  x y\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"5",
+"'a --> b <!-- c'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: 5\nafter:  a b c\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"5",
+"'``` fence ```'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: 5\nafter:  fence\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"5",
+"'  spaced   out  '",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: 5\nafter:  spaced out\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"0",
+"None",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: \nafter:  \n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"0",
+"''",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: \nafter:  \n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"0",
+"'plain'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: \nafter:  plain\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"0",
+"'a\\nb\\tc'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: \nafter:  a b c\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"0",
+"'x <!-- pr-explainer:begin --> y'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: \nafter:  x y\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"0",
+"'a --> b <!-- c'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: \nafter:  a b c\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"0",
+"'``` fence ```'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: \nafter:  fence\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"0",
+"'  spaced   out  '",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: \nafter:  spaced out\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz'",
+"None",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\nafter:  \n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz'",
+"''",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\nafter:  \n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz'",
+"'plain'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\nafter:  plain\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz'",
+"'a\\nb\\tc'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\nafter:  a b c\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz'",
+"'x <!-- pr-explainer:begin --> y'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\nafter:  x y\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz'",
+"'a --> b <!-- c'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\nafter:  a b c\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz'",
+"'``` fence ```'",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\nafter:  fence\n```\n\n<!-- pr-explainer:end -->"
+]
+],
+[
+"'zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz'",
+"'  spaced   out  '",
+[
+"ok",
+"<!-- pr-explainer:begin -->\n\n**Why (before and after)**\n\n```text\nbefore: zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\nafter:  spaced out\n```\n\n<!-- pr-explainer:end -->"
+]
+]
+],
+"explainer_text": [
+[
+"None",
+[
+"ok",
+""
+]
+],
+[
+"''",
+[
+"ok",
+""
+]
+],
+[
+"'plain'",
+[
+"ok",
+"plain"
+]
+],
+[
+"'a\\nb\\tc'",
+[
+"ok",
+"a b c"
+]
+],
+[
+"'x <!-- pr-explainer:begin --> y'",
+[
+"ok",
+"x y"
+]
+],
+[
+"'a --> b <!-- c'",
+[
+"ok",
+"a b c"
+]
+],
+[
+"'``` fence ```'",
+[
+"ok",
+"fence"
+]
+],
+[
+"'  spaced   out  '",
+[
+"ok",
+"spaced out"
+]
+],
+[
+"'\u0130 ASCII \u00e9'",
+[
+"ok",
+"\u0130 ASCII \u00e9"
+]
+],
+[
+"'<!-- pr-explainer:end -->'",
+[
+"ok",
+""
+]
+],
+[
+"5",
+[
+"ok",
+"5"
+]
+],
+[
+"0",
+[
+"ok",
+""
+]
+],
+[
+"'zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz'",
+[
+"ok",
+"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+]
+]
+],
+"held_none": [
+[
+"'Questions: none'",
+[
+"ok",
+true
+]
+],
+[
+"'Questions: none.'",
+[
+"ok",
+true
+]
+],
+[
+"'  Questions: none (nothing to ask)  '",
+[
+"ok",
+true
+]
+],
+[
+"'Questions: none (a).'",
+[
+"ok",
+true
+]
+],
+[
+"'Questions: none (open'",
+[
+"ok",
+false
+]
+],
+[
+"'Questions: none x'",
+[
+"ok",
+false
+]
+],
+[
+"'questions: none'",
+[
+"ok",
+false
+]
+],
+[
+"''",
+[
+"ok",
+false
+]
+],
+[
+"'Questions: some'",
+[
+"ok",
+false
+]
+],
+[
+"'Questions: none ()'",
+[
+"ok",
+true
+]
+],
+[
+"None",
+[
+"raise",
+"AttributeError",
+"'NoneType' object has no attribute 'strip'"
+]
+]
+]
+}

@@ -59,23 +59,6 @@ def summary_flowchart_defects(body):
         return ["the body could not be scanned for the summary flowchart (%s)" % _one_line(str(err), 100)]
 
 
-def _legacy_explainer_text(text):
-    """A before or after line made safe for the block: one line, and never a marker comment, a comment close or a code fence (any of them would
-    end the block early, add a second marker or break the fenced why part)."""
-    plain = " ".join(str(text or "").split())
-    for bad in (EXPLAINER_BEGIN, EXPLAINER_END, "<!--", "-->", "```"):
-        plain = plain.replace(bad, " ")
-    return " ".join(plain.split())
-
-
-def _legacy_explainer_block(why_before, why_after):
-    """The ONE block of a PR description: the why part (every PR), between two marker comments. Never a diagram."""
-    why_before, why_after = _legacy_explainer_text(why_before), _legacy_explainer_text(why_after)
-    parts = [EXPLAINER_BEGIN, ""]
-    parts += ["**Why (before and after)**", "", "```text", "before: %s" % why_before, "after:  %s" % why_after, "```", "", EXPLAINER_END]
-    return "\n".join(parts)
-
-
 def explainer_insert(body, block):
     """`body` with `block` in it ONCE: any block already there (between the markers) is removed first, and the new one goes right after the lines the
     body opens with (`PLAN:`, `MERGE:`, `canon:`), so a gate that reads the first line still sees it."""
@@ -120,13 +103,6 @@ HELD_TABLE = "## What changes for you"
 HELD_EXAMPLE = "## Example"
 HELD_QUESTIONS = "## Questions for you"
 HELD_PARTS = (HELD_WHY, HELD_TABLE, HELD_EXAMPLE, HELD_QUESTIONS)
-def _legacy_held_none(line):
-    """True for the line `Questions: none`, then an optional one-line parenthetical (and an optional final dot). Plain string tests: no backtracking."""
-    line = line.strip()
-    if not line.startswith("Questions: none"):
-        return False
-    tail = line[len("Questions: none"):].strip()
-    return tail in ("", ".") or (tail.startswith("(") and (tail.endswith(")") or tail.endswith(").")))
 
 
 def pr_is_held(labels, body):
@@ -159,17 +135,17 @@ def _held_spend(budget):
         raise ValueError("the scan did not finish within its step budget")
 
 
-_FLEETKIT_PR_EXPLAIN = []   # fk-t54: [module or None, then names already noted] once resolved (see docs/fleetkit-cutover.md); tests reset it by slice assignment
+_FLEETKIT_PR_EXPLAIN = []   # fk-t54: [module] once resolved (see docs/fleetkit-cutover.md); tests reset it by slice assignment
 
 
 def _fleetkit_pr_explain():
-    """fleetkit.switchboard.pr_explain, or None when it does not import. Resolved once, never raises (the alert_labels idiom)."""
+    """fleetkit.switchboard.pr_explain, resolved once. An import failure raises ImportError naming the real cause (the fleetkit/ directory is named missing
+    ONLY when the `fleetkit` package itself is absent); there is no legacy body to fall back to."""
     if _FLEETKIT_PR_EXPLAIN:
         return _FLEETKIT_PR_EXPLAIN[0]
-    found = None
     import sys as _s
+    import os.path as _p
     try:
-        import os.path as _p
         for attempt in (1, 2):
             try:
                 found = __import__("fleetkit.switchboard.pr_explain", fromlist=["explainer_text"])
@@ -179,41 +155,26 @@ def _fleetkit_pr_explain():
                 if attempt == 2 or root in _s.path:
                     raise
                 _s.path.insert(0, root)
-    except Exception as err:   # absent fleetkit is the documented legacy case; any other import failure is said once
-        found = None
-        if not (isinstance(err, ModuleNotFoundError) and str(getattr(err, "name", "")).startswith("fleetkit")):
-            _s.stderr.write("fleetkit.switchboard.pr_explain did not import (%s: %s); the legacy bodies answer\n" % (type(err).__name__, err))
+    except Exception as exc:
+        if isinstance(exc, ModuleNotFoundError) and str(getattr(exc, "name", "") or "").startswith("fleetkit"):
+            msg = "fleetkit/ directory missing: fleetkit.switchboard.pr_explain cannot be imported (%s: %s)" % (type(exc).__name__, exc)
+        else:
+            msg = "fleetkit.switchboard.pr_explain failed to import (%s: %s)" % (type(exc).__name__, exc)
+        raise ImportError(msg) from exc
     _FLEETKIT_PR_EXPLAIN.append(found)
     return found
 
 
-def _via_fleetkit_pr_explain(name, legacy, *args):
-    """The fleetkit function when there is one, else the legacy body. Any fleetkit failure is noted once on standard error, then the legacy body answers."""
-    mod = _fleetkit_pr_explain()
-    fn = getattr(mod, name, None) if mod is not None else None
-    if fn is None:
-        return legacy(*args)
-    try:
-        return fn(*args)
-    except Exception as err:
-        answer = legacy(*args)   # a caller's bad argument fails here too, with the legacy error and no note
-        if name not in _FLEETKIT_PR_EXPLAIN[1:]:
-            _FLEETKIT_PR_EXPLAIN.append(name)
-            import sys as _s
-            _s.stderr.write("fleetkit %s failed (%s: %s); the legacy body answered\n" % (name, type(err).__name__, err))
-        return answer
-
-
 def explainer_text(text):
-    return _via_fleetkit_pr_explain("explainer_text", _legacy_explainer_text, text)
+    return _fleetkit_pr_explain().explainer_text(text)
 
 
 def explainer_block(why_before, why_after):
-    return _via_fleetkit_pr_explain("explainer_block", _legacy_explainer_block, why_before, why_after)
+    return _fleetkit_pr_explain().explainer_block(why_before, why_after)
 
 
 def _held_none(line):
-    return _via_fleetkit_pr_explain("held_none", _legacy_held_none, line)
+    return _fleetkit_pr_explain().held_none(line)
 
 
 _HTML_SPACE = " \t\n\f\r"   # HTML whitespace: space, tab, LF, FF, CR (not NBSP, not a vertical tab)
@@ -350,11 +311,13 @@ def held_top_end(rest):
 
 
 def held_defects(body):
-    """The ONE check of a held PR's top (see `_held_defects`); anything it cannot read is a defect, never a pass."""
+    """The ONE check of a held PR's top (see `_held_defects`); anything it cannot read is a defect, never a pass. A fleetkit import failure is not a defect of the body: it raises ImportError."""
     try:
         if len(body or "") > HELD_BODY_MAX:
             return ["the held PR's top is unreadable: the body is longer than %d characters" % HELD_BODY_MAX]
         return _held_defects(body)
+    except ImportError:   # a missing or broken fleetkit is the loud failure, never a defect of the PR
+        raise
     except Exception as err:   # a body it cannot parse fails: unreadable, never ok
         return ["the held PR's top is unreadable (%s)" % _one_line("%s: %s" % (type(err).__name__, err), 100)]
 
