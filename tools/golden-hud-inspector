@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""Record the golden answers of the legacy `_legacy_*` bodies of tools/fleet_hud_inspector.py into tests/switchboard/golden/fleet_hud_inspector.json.
+
+The bodies were deleted in the change that added the golden (p3-delete-hud-inspector), so this runs only against the parent commit
+COMMIT below (check it out, then run `python3 tools/golden-hud-inspector`). The input tables live in the tests
+(tests/switchboard/test_fleetkit_hud_inspector.py and test_fleetkit_hud_inspector_cutover.py); this script only runs the legacy
+bodies over them and stores a short sha256 of each answer's repr."""
+import hashlib
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+TESTS = ROOT / "tests" / "switchboard"
+COMMIT = "6d07e3da"
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def dig(obj):
+    return hashlib.sha256(repr(obj).encode()).hexdigest()[:20]
+
+
+def run(fn, *args):
+    try:
+        return ("ok", fn(*args))
+    except Exception as err:
+        return ("raised", type(err).__name__)
+
+
+def main():
+    sys.path.insert(0, str(ROOT))
+    t = load("hi_gen", TESTS / "test_fleetkit_hud_inspector.py")
+    c = load("hic_gen", TESTS / "test_fleetkit_hud_inspector_cutover.py")
+    tool = load("hit_gen_tool", ROOT / "tools" / "fleet_hud_inspector.py")
+    if not hasattr(tool, "_legacy_inspector"):
+        sys.exit("the _legacy_ bodies are gone: run this at commit " + COMMIT)
+    out = {"generated_at_commit": COMMIT, "generator": "tools/golden-hud-inspector"}
+    out["stage_names"] = list(tool.STAGE_NAMES)
+    out["inspector"] = [dig(tool._legacy_inspector(row, tx, t.HI_WAKES[i % len(t.HI_WAKES)]))
+                        for row in t.hi_rows() for i, tx in enumerate(t.HI_TEXTS)]
+    out["adapt_findings"] = [dig(tool._legacy_adapt_findings(tx, lim)) for tx in t.HI_TEXTS for lim in (1, 10, 2048, 0, None, True)]
+    out["exit_reason"] = [dig(tool._legacy_exit_reason(row if isinstance(row, dict) else {}, tx))
+                          for tx in t.HI_TEXTS for row in t.hi_rows()]
+    cal = []
+    for row in c.HIC_ROWS:
+        for text in c.HIC_TEXTS:
+            if isinstance(row, dict):
+                cal.append(run(tool._legacy_exit_reason, row, text))
+            for wake in c.HIC_WAKES:
+                cal.append(run(tool._legacy_inspector, row, text, wake))
+    cal += [run(tool._legacy_adapt_findings, x, n) for x in c.HIC_TEXTS + [7] for n in (2048, 10, 0, None)]
+    out["cutover"] = [dig(x) for x in cal]
+    out["unreadable_row"] = [dig(tool._legacy_inspector(r, "t", None)) for r in ("x", None)]
+    (TESTS / "golden" / "fleet_hud_inspector.json").write_text(json.dumps(out, indent=1, sort_keys=True) + "\n")
+
+
+main()

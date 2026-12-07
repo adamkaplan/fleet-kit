@@ -398,7 +398,7 @@ decisions (fk-t39): `fleetkit/decisions/batch.py` is the injected-input shaping 
 
 hud (S6c-1): `fleetkit/hud/tiles.py` is the pure HUD tile model, checked in `tests/switchboard/test_fleetkit_hud_tiles.py`; the status is kept in the module docstring.
 hud (S6c-2): `fleetkit/hud/view.py` is the pure HUD view builder, extracted with parity tests in `tests/switchboard/test_fleetkit_hud_view.py`; `tools/fleet_hud_view.py` delegates to it (S6f-2b, `docs/fleetkit-cutover.md`); its legacy bodies are deleted (Phase 3).
-hud (inspector): `fleetkit/hud/inspector.py` is the pure Work Inspector model, extracted with parity tests in `tests/switchboard/test_fleetkit_hud_inspector.py`; the wiring state of the tool is in `docs/fleetkit-cutover.md` (S6f-2d).
+hud (inspector): `fleetkit/hud/inspector.py` is the pure Work Inspector model, extracted with parity tests in `tests/switchboard/test_fleetkit_hud_inspector.py`; `tools/fleet_hud_inspector.py` delegates to it (S6f-2d, `docs/fleetkit-cutover.md`); its legacy bodies are deleted (Phase 3).
 hud (velocity): `fleetkit/hud/velocity.py` is the pure Velocity panel model, extracted with parity tests in `tests/switchboard/test_fleetkit_hud_velocity.py`; `tools/fleet_hud_velocity.py` delegates to it (S6f-2c, `docs/fleetkit-cutover.md`); its legacy bodies are deleted (Phase 3).
 
 floor (fk-t35): `fleetkit/floor/liveness.py` is the pure-by-injection liveness readers of `bin/host_liveness.py` and `bin/endpoint_liveness.py` (`remote_names`, `default_ask`, `check_host`, `has_cloud_record`, `check`, `check_all`), with golden-fixture tests in `tests/switchboard/test_fleetkit_floor_liveness.py`; both bin files are thin wrappers over it; the status is in `docs/fleetkit-cutover.md` (liveness readers).

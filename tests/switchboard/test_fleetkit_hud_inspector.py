@@ -1,7 +1,13 @@
-"""fleetkit.hud.inspector: parity with the real tools/fleet_hud_inspector.py (functions taken by ast, never imported)."""
+"""fleetkit.hud.inspector and the public names of tools/fleet_hud_inspector.py against golden answers.
+
+The golden (tests/switchboard/golden/fleet_hud_inspector.json) was recorded from the legacy `_legacy_*` bodies at commit 6d07e3da by
+`python3 tools/golden-hud-inspector` (it runs only at that commit: the bodies are deleted since). Each entry is a short sha256 of the
+answer's repr, in the order of the input tables below."""
 from __future__ import annotations
 
-import ast
+import hashlib
+import importlib.util
+import json
 import re
 import sys
 import unittest
@@ -10,29 +16,27 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from fleetkit.hud import inspector as hi_mine  # noqa: E402
-from fleetkit.hud import tiles as hi_tiles  # noqa: E402
 
 HI_ROOT = Path(__file__).resolve().parents[2]
 
 
-def hi_real():
-    text = (HI_ROOT / "tools" / "fleet_hud_inspector.py").read_text()
-    keep = []
-    for node in ast.parse(text).body:
-        if isinstance(node, ast.FunctionDef):
-            if node.name in ("_fleetkit_hud_inspector", "_via_fleetkit", "adapt_findings", "exit_reason", "inspector"):
-                continue   # the cutover wrappers (S6f-2d): the parity is with the legacy bodies
-            keep.append(ast.get_source_segment(text, node))
-        elif isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name) and node.targets[0].id in ("STAGE_NAMES", "_ANSI", "_CTRL"):
-            keep.append(ast.get_source_segment(text, node))
-    ns = {"re": re, "_STUCK": hi_tiles._STUCK, "_LANDED": hi_tiles._LANDED, "_QUEUED": hi_tiles._QUEUED}
-    exec("\n\n".join(keep), ns)
-    for name in [n for n in ns if n.startswith("_legacy_")]:
-        ns[name[len("_legacy_"):]] = ns[name]
-    return ns
+def hi_golden():
+    return json.loads((HI_ROOT / "tests" / "switchboard" / "golden" / "fleet_hud_inspector.json").read_text())
 
 
-HI_REAL = hi_real()
+def hi_dig(obj):
+    return hashlib.sha256(repr(obj).encode()).hexdigest()[:20]
+
+
+def hi_tool():
+    spec = importlib.util.spec_from_file_location("hi_fleet_hud_inspector", HI_ROOT / "tools" / "fleet_hud_inspector.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+HI_GOLDEN = hi_golden()
+
 
 HI_STATES = ("", "landed", "done", "failed", "stuck", "queued", "pending", "validating", "verifying", "reviewing",
              "revising", "repairing", "running", None, 5, " Landed ")
@@ -57,25 +61,28 @@ def hi_rows():
 class TestFleetkitHudInspectorParity(unittest.TestCase):
     def test_enough_inputs(self):
         self.assertGreater(len(hi_rows()) * len(HI_TEXTS), 100)
+        self.assertEqual(len(HI_GOLDEN["inspector"]), len(hi_rows()) * len(HI_TEXTS))
 
     def test_constants(self):
-        self.assertEqual(hi_mine.STAGE_NAMES, HI_REAL["STAGE_NAMES"])
-        self.assertEqual(hi_mine._ANSI.pattern, HI_REAL["_ANSI"].pattern)
-        self.assertEqual(hi_mine._CTRL.pattern, HI_REAL["_CTRL"].pattern)
+        self.assertEqual(list(hi_mine.STAGE_NAMES), HI_GOLDEN["stage_names"])
+        self.assertEqual(list(hi_tool().STAGE_NAMES), HI_GOLDEN["stage_names"])
 
     def test_inspector(self):
-        for row in hi_rows():
-            for i, t in enumerate(HI_TEXTS):
-                w = HI_WAKES[i % len(HI_WAKES)]
-                self.assertEqual(hi_mine.inspector(row, t, w), HI_REAL["inspector"](row, t, w), (row, t))
+        tool = hi_tool()
+        got = [(hi_dig(hi_mine.inspector(row, t, HI_WAKES[i % len(HI_WAKES)])), hi_dig(tool.inspector(row, t, HI_WAKES[i % len(HI_WAKES)])))
+               for row in hi_rows() for i, t in enumerate(HI_TEXTS)]
+        self.assertEqual([g[0] for g in got], HI_GOLDEN["inspector"])
+        self.assertEqual([g[1] for g in got], HI_GOLDEN["inspector"])
 
     def test_parts(self):
-        for t in HI_TEXTS:
-            for lim in (1, 10, 2048, 0, None, True):
-                self.assertEqual(hi_mine.adapt_findings(t, lim), HI_REAL["adapt_findings"](t, lim))
-            for row in hi_rows():
-                self.assertEqual(hi_mine.exit_reason(row if isinstance(row, dict) else {}, t),
-                                 HI_REAL["exit_reason"](row if isinstance(row, dict) else {}, t))
+        tool = hi_tool()
+        self.assertEqual([hi_dig(f(t, lim)) for t in HI_TEXTS for lim in (1, 10, 2048, 0, None, True) for f in (hi_mine.adapt_findings,)],
+                         HI_GOLDEN["adapt_findings"])
+        self.assertEqual([hi_dig(tool.adapt_findings(t, lim)) for t in HI_TEXTS for lim in (1, 10, 2048, 0, None, True)],
+                         HI_GOLDEN["adapt_findings"])
+        for f in (hi_mine.exit_reason, tool.exit_reason):
+            self.assertEqual([hi_dig(f(row if isinstance(row, dict) else {}, t)) for t in HI_TEXTS for row in hi_rows()],
+                             HI_GOLDEN["exit_reason"])
 
     def test_deterministic(self):
         r = {"session_id": "ses_example_1", "state": "reviewing", "round_num": 2}
