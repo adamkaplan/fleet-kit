@@ -52,124 +52,47 @@ def _hour(now):
     return int(now // 3600) * 3600
 
 
-def _legacy_message_tokens(message):
-    """Tokens of the message's prompt and answer (input + output + reasoning + cache read and write), or None."""
-    tokens = message.get("tokens") if isinstance(message, dict) else None
-    if not isinstance(tokens, dict):
-        return None
-    cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
-    parts = [tokens.get("input"), tokens.get("output"), tokens.get("reasoning"), cache.get("read"), cache.get("write")]
-    if not any(_num(p) for p in parts):
-        return None
-    return sum(p for p in parts if _num(p))
-
-
-def _legacy_context_limit(message):
-    """The model's context window where the message's own model info names it, else None (not recorded). Never guessed."""
-    model = message.get("model") if isinstance(message, dict) else None
-    if not isinstance(model, dict):
-        return None
-    for key in ("contextLimit", "context", "contextWindow"):
-        if _num(model.get(key)) and model[key] > 0:
-            return model[key]
-    limit = model.get("limit")
-    if isinstance(limit, dict) and _num(limit.get("context")) and limit["context"] > 0:
-        return limit["context"]
-    return None
-
-
-def _legacy_tool_series(body, now):
-    """{session: [TOOL_WINDOW ints]} from the plugin's counter file body, or {} when it is missing, malformed or stale (not recorded)."""
-    if not isinstance(body, dict) or not _num(body.get("written_at")) or now - body["written_at"] > TOOL_STALE:
-        return {}
-    sessions = body.get("sessions")
-    if not isinstance(sessions, dict):
-        return {}
-    end = int(now // 60)
-    out = {}
-    for session, minutes in list(sessions.items())[:MAX_AGENTS]:
-        name = _name(session)
-        if name is None or not isinstance(minutes, dict):
-            continue
-        series = [0] * TOOL_WINDOW
-        for key, count in minutes.items():
-            try:
-                age = end - int(key)
-            except (TypeError, ValueError):
-                continue
-            if 0 <= age < TOOL_WINDOW and _num(count) and count >= 0:
-                series[TOOL_WINDOW - 1 - age] = int(count)
-        out[name] = series
-    return out
-
-
-def _legacy_tool_state(body, now):
-    """Why the tool-call series is what it is: "ok" (a fresh counter file), "stale" (the plugin left one, but it is old: not running) or
-    "missing" (no readable file: the plugin that counts is not installed in the agents' profile)."""
-    if not isinstance(body, dict):
-        return "missing"
-    return "ok" if _num(body.get("written_at")) and now - body["written_at"] <= TOOL_STALE else "stale"
-
-
-_FLEETKIT_RECORDS = []   # fk-t32: [module or None, then names already noted] once resolved (see docs/fleetkit-cutover.md); tests reset it by slice assignment
+_FLEETKIT_RECORDS = []   # [fleetkit.floor.records] once resolved; tests reset it by slice assignment
 
 
 def _fleetkit_records():
-    """fleetkit.floor.records, or None when it does not import. Resolved once, never raises."""
+    """fleetkit.floor.records. Resolved once. A missing or broken fleetkit/ directory is an ImportError that says so: never silent."""
     if _FLEETKIT_RECORDS:
         return _FLEETKIT_RECORDS[0]
-    found = None
     import sys as _s
+    import os.path as _p
+    root = _p.dirname(_p.dirname(_p.abspath(__file__)))
     try:
-        import os.path as _p
         for attempt in (1, 2):
             try:
                 found = __import__("fleetkit.floor.records", fromlist=["tool_state"])
                 break
             except ImportError:
-                root = _p.dirname(_p.dirname(_p.abspath(__file__)))
                 if attempt == 2 or root in _s.path:
                     raise
                 _s.path.insert(0, root)
-    except Exception as err:   # absent fleetkit is the documented legacy case; any other import failure is said once
-        found = None
-        if not (isinstance(err, ModuleNotFoundError) and str(getattr(err, "name", "")).startswith("fleetkit")):
-            _s.stderr.write("fleetkit.floor.records did not import (%s: %s); the legacy bodies answer\n" % (type(err).__name__, err))
+    except ImportError as err:
+        if getattr(err, "name", None) not in ("fleetkit", "fleetkit.floor", "fleetkit.floor.records"):
+            raise   # fleetkit/ is there but broken inside: its own error says so
+        raise ImportError("fleetkit.floor.records cannot be imported (%s): the fleetkit/ directory must sit next to bin/ (looked in %s)" % (err, _p.join(root, "fleetkit"))) from err
     _FLEETKIT_RECORDS.append(found)
     return found
 
 
-def _via_fleetkit_records(name, legacy, *args):
-    """The fleetkit function when there is one, else the legacy body. A fleetkit failure is noted once on standard error, then the legacy body answers."""
-    mod = _fleetkit_records()
-    fn = getattr(mod, name, None) if mod is not None else None
-    if fn is None:
-        return legacy(*args)
-    try:
-        return fn(*args)
-    except Exception as err:
-        answer = legacy(*args)   # a caller's bad argument fails here too, with the legacy error and no note: the fault is not fleetkit's
-        if name not in _FLEETKIT_RECORDS[1:]:
-            _FLEETKIT_RECORDS.append(name)
-            import sys as _s
-            _s.stderr.write("fleetkit %s failed (%s: %s); the legacy body answered\n" % (name, type(err).__name__, err))
-        return answer
-
-
 def message_tokens(message):
-    return _via_fleetkit_records("message_tokens", _legacy_message_tokens, message)
+    return _fleetkit_records().message_tokens(message)
 
 
 def context_limit(message):
-    return _via_fleetkit_records("context_limit", _legacy_context_limit, message)
+    return _fleetkit_records().context_limit(message)
 
 
 def tool_series(body, now):
-    return _via_fleetkit_records("tool_series", _legacy_tool_series, body, now)
+    return _fleetkit_records().tool_series(body, now)
 
 
 def tool_state(body, now):
-    return _via_fleetkit_records("tool_state", _legacy_tool_state, body, now)
+    return _fleetkit_records().tool_state(body, now)
 
 
 def read_tool_file(state_dir):

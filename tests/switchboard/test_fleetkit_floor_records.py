@@ -1,8 +1,9 @@
-"""fleetkit.floor.records: parity with bin/health_records.py (parsed with ast, never imported), and the cutover wrappers."""
+"""fleetkit.floor.records against golden/health_records.json (generated from the deleted legacy bodies), and the direct delegation of bin/health_records.py."""
 from __future__ import annotations
 
 import ast
 import io
+import json
 import sys
 import unittest
 from contextlib import redirect_stderr
@@ -15,9 +16,11 @@ from fleetkit.floor import records as hrx_mine  # noqa: E402
 HRX_ROOT = Path(__file__).resolve().parents[2]
 HRX_SRC = HRX_ROOT / "bin" / "health_records.py"
 HRX_CONSTS = ("TOOL_STALE", "TOOL_WINDOW", "MAX_AGENTS", "NAME_MAX")
-HRX_PURE = ("_num", "_name", "_legacy_message_tokens", "_legacy_context_limit", "_legacy_tool_series", "_legacy_tool_state")
-HRX_WRAP = ("_FLEETKIT_RECORDS", "_fleetkit_records", "_via_fleetkit_records", "message_tokens", "context_limit", "tool_series", "tool_state")
+HRX_WRAP = ("_FLEETKIT_RECORDS", "_fleetkit_records", "message_tokens", "context_limit", "tool_series", "tool_state")
+HRX_GOLDEN = json.loads((Path(__file__).resolve().parent / "golden" / "health_records.json").read_text())
+HRX_NUMS = (0, 1, -1, 2.5, True, None, "1", float("nan"), float("inf"), float("-inf"), [], {})
 HRX_NOW = 1_800_000_000.0
+HRX_NOWS = (HRX_NOW, HRX_NOW + 60, HRX_NOW + 179, HRX_NOW - 3600)
 HRX_MESSAGES = (
     None, "x", [], {}, {"tokens": None}, {"tokens": {}}, {"tokens": {"input": 1}}, {"tokens": {"input": 1, "output": 2, "reasoning": 3, "cache": {"read": 4, "write": 5}}},
     {"tokens": {"input": True, "output": float("nan")}}, {"tokens": {"input": float("inf"), "output": 2.5}}, {"tokens": {"cache": {"read": 7}}},
@@ -52,40 +55,42 @@ def hrx_namespace(names):
 
 def hrx_outcome(fn, *args):
     try:
-        return ("ok", fn(*args))
+        out = ("ok", fn(*args))
     except Exception as exc:
-        return ("raise", type(exc).__name__, str(exc))
+        out = ("raise", type(exc).__name__, str(exc))
+    return json.loads(json.dumps(out))
 
 
 class TestFleetkitFloorRecords(unittest.TestCase):
-    def setUp(self):
-        self.ns = hrx_namespace(HRX_CONSTS + HRX_PURE)
+    def test_constants_equal_the_golden(self):
+        for label, value in HRX_GOLDEN["constants"].items():
+            self.assertEqual(value, getattr(hrx_mine, label), label)
 
-    def test_constants_equal_the_legacy(self):
-        for label in HRX_CONSTS:
-            self.assertEqual(self.ns[label], getattr(hrx_mine, label), label)
+    def test_num_and_name_equal_golden(self):
+        for value, want in zip(HRX_NUMS, HRX_GOLDEN["num"]):
+            self.assertEqual(want, hrx_outcome(hrx_mine.num, value), repr(value))
+        for value, want in zip(HRX_NAMES, HRX_GOLDEN["name"]):
+            self.assertEqual(want, hrx_outcome(hrx_mine.name, value), repr(value))
+        self.assertEqual(len(HRX_NUMS), len(HRX_GOLDEN["num"]))
+        self.assertEqual(len(HRX_NAMES), len(HRX_GOLDEN["name"]))
 
-    def test_num_and_name_equal_legacy(self):
-        for value in (0, 1, -1, 2.5, True, None, "1", float("nan"), float("inf"), float("-inf"), [], {}):
-            self.assertEqual(hrx_outcome(self.ns["_num"], value), hrx_outcome(hrx_mine.num, value), repr(value))
-        for value in HRX_NAMES:
-            self.assertEqual(hrx_outcome(self.ns["_name"], value), hrx_outcome(hrx_mine.name, value), repr(value))
+    def test_message_readers_equal_golden(self):
+        for label in ("message_tokens", "context_limit"):
+            self.assertEqual(len(HRX_MESSAGES), len(HRX_GOLDEN["message"][label]))
+            for message, want in zip(HRX_MESSAGES, HRX_GOLDEN["message"][label]):
+                self.assertEqual(want, hrx_outcome(getattr(hrx_mine, label), message), (label, message))
 
-    def test_message_readers_equal_legacy(self):
-        for message in HRX_MESSAGES:
-            for label in ("message_tokens", "context_limit"):
-                self.assertEqual(hrx_outcome(self.ns["_legacy_" + label], message), hrx_outcome(getattr(hrx_mine, label), message), (label, message))
+    def test_tool_readers_equal_golden(self):
+        for label in ("tool_series", "tool_state"):
+            self.assertEqual(len(HRX_BODIES), len(HRX_GOLDEN["tool"][label]))
+            for body, wants in zip(HRX_BODIES, HRX_GOLDEN["tool"][label]):
+                for now, want in zip(HRX_NOWS, wants):
+                    self.assertEqual(want, hrx_outcome(getattr(hrx_mine, label), body, now), (label, now))
 
-    def test_tool_readers_equal_legacy(self):
-        for body in HRX_BODIES:
-            for now in (HRX_NOW, HRX_NOW + 60, HRX_NOW + 179, HRX_NOW - 3600):
-                for label in ("tool_series", "tool_state"):
-                    self.assertEqual(hrx_outcome(self.ns["_legacy_" + label], body, now), hrx_outcome(getattr(hrx_mine, label), body, now), (label, now))
-
-    def test_failures_are_the_same(self):
-        for args in (({"written_at": 1}, None), ({"written_at": 1}, "x"), (None, None)):
-            for label in ("tool_series", "tool_state"):
-                self.assertEqual(hrx_outcome(self.ns["_legacy_" + label], *args), hrx_outcome(getattr(hrx_mine, label), *args), (label, args))
+    def test_failures_are_the_golden(self):
+        for label in ("tool_series", "tool_state"):
+            for args, want in zip((({"written_at": 1}, None), ({"written_at": 1}, "x"), (None, None)), HRX_GOLDEN["failures"][label]):
+                self.assertEqual(want, hrx_outcome(getattr(hrx_mine, label), *args), (label, args))
 
     def test_series_is_bounded_and_oldest_first(self):
         out = hrx_mine.tool_series(HRX_BODIES[8], HRX_NOW)
@@ -102,16 +107,18 @@ class TestFleetkitFloorRecords(unittest.TestCase):
 
 class TestFleetkitFloorRecordsCutover(unittest.TestCase):
     def setUp(self):
-        self.ns = hrx_namespace(HRX_CONSTS + HRX_PURE + HRX_WRAP)
+        self.ns = hrx_namespace(HRX_CONSTS + HRX_WRAP)
 
-    def test_delegates_and_equals_legacy_when_fleetkit_imports(self):
+    def test_public_names_equal_golden_through_the_real_import(self):
         self.assertEqual(self.ns["_fleetkit_records"]().__name__, "fleetkit.floor.records")
-        for message in HRX_MESSAGES:
-            self.assertEqual(hrx_outcome(self.ns["_legacy_message_tokens"], message), hrx_outcome(self.ns["message_tokens"], message))
-            self.assertEqual(hrx_outcome(self.ns["_legacy_context_limit"], message), hrx_outcome(self.ns["context_limit"], message))
-        for body in HRX_BODIES:
-            self.assertEqual(hrx_outcome(self.ns["_legacy_tool_series"], body, HRX_NOW), hrx_outcome(self.ns["tool_series"], body, HRX_NOW))
-            self.assertEqual(hrx_outcome(self.ns["_legacy_tool_state"], body, HRX_NOW), hrx_outcome(self.ns["tool_state"], body, HRX_NOW))
+        for message, want in zip(HRX_MESSAGES, HRX_GOLDEN["message"]["message_tokens"]):
+            self.assertEqual(want, hrx_outcome(self.ns["message_tokens"], message))
+        for message, want in zip(HRX_MESSAGES, HRX_GOLDEN["message"]["context_limit"]):
+            self.assertEqual(want, hrx_outcome(self.ns["context_limit"], message))
+        for body, wants in zip(HRX_BODIES, HRX_GOLDEN["tool"]["tool_series"]):
+            self.assertEqual(wants[0], hrx_outcome(self.ns["tool_series"], body, HRX_NOW))
+        for body, wants in zip(HRX_BODIES, HRX_GOLDEN["tool"]["tool_state"]):
+            self.assertEqual(wants[0], hrx_outcome(self.ns["tool_state"], body, HRX_NOW))
 
     def test_the_wrappers_call_fleetkit(self):
         seen = []
@@ -125,39 +132,44 @@ class TestFleetkitFloorRecordsCutover(unittest.TestCase):
         self.assertEqual(self.ns["tool_state"]({}, 5), "from fleetkit")
         self.assertEqual(seen, [({}, 5)])
 
-    def test_absent_fleetkit_answers_from_legacy_silently(self):
-        self.ns["_FLEETKIT_RECORDS"][:] = [None]
-        err = io.StringIO()
-        with redirect_stderr(err):
-            self.assertEqual(self.ns["tool_state"](None, 1), "missing")
-            self.assertEqual(self.ns["message_tokens"]({"tokens": {"input": 2}}), 2)
-        self.assertEqual(err.getvalue(), "")
-
-    def test_a_fleetkit_failure_is_said_once_and_legacy_answers(self):
+    def test_a_fleetkit_failure_propagates_with_its_message_and_no_fallback(self):
         class Broken:
             @staticmethod
             def tool_state(*args):
                 raise RuntimeError("boom")
         self.ns["_FLEETKIT_RECORDS"][:] = [Broken]
         err = io.StringIO()
-        with redirect_stderr(err):
-            for _ in range(3):
-                self.assertEqual(self.ns["tool_state"](None, 1), "missing")
-        lines = err.getvalue().splitlines()
-        self.assertEqual(len(lines), 1)
-        self.assertIn("tool_state failed", lines[0])
-        self.assertIn("boom", lines[0])
+        with redirect_stderr(err), self.assertRaises(RuntimeError) as ctx:
+            self.ns["tool_state"](None, 1)
+        self.assertEqual(str(ctx.exception), "boom")
+        self.assertEqual(err.getvalue(), "")
 
-    def test_a_bad_argument_raises_what_the_legacy_raises(self):
-        err = io.StringIO()
-        with redirect_stderr(err):
-            got = hrx_outcome(self.ns["tool_state"], {"written_at": 1}, None)
-        self.assertEqual(got[:2], ("raise", "TypeError"))
-        self.assertEqual(got, hrx_outcome(self.ns["_legacy_tool_state"], {"written_at": 1}, None))
+    def test_an_absent_fleetkit_fails_loudly_naming_the_directory(self):
+        saved = {k: v for k, v in sys.modules.items() if k == "fleetkit" or k.startswith("fleetkit.")}
+        for k in saved:
+            del sys.modules[k]
+        saved_path = list(sys.path)
+        sys.path[:] = [p for p in sys.path if p != str(HRX_ROOT)]
+        ns = hrx_namespace(HRX_CONSTS + HRX_WRAP)
+        ns["__file__"] = "/nonexistent-root/bin/health_records.py"
+        try:
+            with self.assertRaises(ImportError) as ctx:
+                ns["tool_state"](None, 1)
+            self.assertIn("fleetkit/", str(ctx.exception))
+            self.assertEqual(ns["_FLEETKIT_RECORDS"], [])
+        finally:
+            sys.path[:] = saved_path
+            sys.modules.update(saved)
 
-    def test_the_real_part_keeps_the_legacy_bodies_and_the_wrappers(self):
+    def test_a_bad_argument_raises_what_fleetkit_raises(self):
+        got = hrx_outcome(self.ns["tool_state"], {"written_at": 1}, None)
+        self.assertEqual(got, HRX_GOLDEN["failures"]["tool_state"][0])
+        self.assertEqual(got[:2], ["raise", "TypeError"])
+
+    def test_the_real_part_has_no_legacy_bodies(self):
         text = HRX_SRC.read_text()
-        for label in ("_legacy_message_tokens", "_legacy_context_limit", "_legacy_tool_series", "_legacy_tool_state", "message_tokens", "context_limit", "tool_series", "tool_state"):
+        self.assertNotIn("_legacy_", text)
+        for label in ("message_tokens", "context_limit", "tool_series", "tool_state"):
             self.assertRegex(text, r"(?m)^def %s\(" % label)
         self.assertIn("fleetkit.floor.records", text)
 

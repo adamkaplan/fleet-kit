@@ -2,7 +2,7 @@
 
 Here: `num`, `name`, `message_tokens`, `context_limit`, `tool_series` and `tool_state`, with the constants they read. No file, process,
 network or clock is touched: `now` is a parameter. Status: the legacy functions `message_tokens`, `context_limit`, `tool_series` and
-`tool_state` delegate here with a fallback; see docs/fleetkit-cutover.md (health_records).
+`tool_state` delegate here directly, with no fallback; see docs/fleetkit-cutover.md (health_records).
 Not here: `read_tool_file` (a file), `Recorder` (a lock and a clock) and `_hour`.
 """
 from __future__ import annotations

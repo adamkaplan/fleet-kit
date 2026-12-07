@@ -21,7 +21,6 @@ fbi_CASES = [
     ("bin/fleet_health.py", "ask_wait", "({'labels': ['awaiting-cos']}, 100.0)"),
     ("bin/fleet-heartbeat", "format_ago", "(125,)"),
     ("bin/floor_status.py", "format_findings", "({'findings': ['a', 'b']},)"),
-    ("bin/health_records.py", "message_tokens", "({'tokens': {'input': 3}},)"),
     ("bin/lost_worker.py", "_clean", "('  worker   one @x ', 20)"),
     ("bin/push_watch.py", "_clean", "('hi @bob \"q\"', 20)"),
     ("bin/registry.py", "no_pane_to_judge", "({'kind': 'cloud'},)"),
