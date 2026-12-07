@@ -1,9 +1,8 @@
-"""The pure shaping of a handoff record (strangler copy of bin/switchboard/handoff.py).
+"""The pure shaping of a handoff record (bin/switchboard/handoff.py delegates here).
 
 Holds `HandoffRefused`, `BRIEF_LIMIT`, `BRIEF_LABELS`, `parse_brief`, `goal_line`, `handoff_markdown`,
-`subagent_prompt` and `reply_text`. This copy is temporary: parity tests in
-tests/switchboard/test_fleetkit_handoff.py keep it from drifting from the real bodies until the cutover
-(docs/fleetkit-cutover.md, fk-t47 section).
+`subagent_prompt` and `reply_text`. The bin module delegates here with no fallback (docs/fleetkit-cutover.md, fk-t47 section); tests in
+tests/switchboard/test_fleetkit_handoff.py hold it to golden answers recorded from the former bodies.
 
 Differences from the real code: `_one_line` is a local copy of `decision_core.one_line` and `NO_INTENT` a constant
 here. No I/O, no clock, no process settings.

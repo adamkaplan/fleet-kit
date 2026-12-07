@@ -6,51 +6,54 @@ class HandoffRefused(Exception):
 
 BRIEF_LIMIT = 20000  # characters; a GitHub comment holds 65536
 BRIEF_LABELS = ("goal", "done so far", "next steps", "watch out for")
-_BRIEF_INLINE = re.compile(r"^\s{0,3}(?:#{1,6}\s+)?(?:[-*]\s+)?\**(%s)\**\s*:\**\s*(.*?)\s*$"
-                           % "|".join(BRIEF_LABELS), re.IGNORECASE)
-_BRIEF_HEADING = re.compile(r"^\s{0,3}#{1,6}\s+(%s)\s*#*\s*$" % "|".join(BRIEF_LABELS), re.IGNORECASE)
-_BRIEF_TITLE = re.compile(r"^\s{0,3}#{1,6}\s+handoff\b", re.IGNORECASE)
+_FLEETKIT_HANDOFF = []   # fk-t47 (Phase 3): [module] once resolved; there is no legacy body, a missing fleetkit/ fails loudly
+
+
+def _fleetkit_handoff():
+    """fleetkit.switchboard.handoff. Resolved once. A missing fleetkit/ directory raises ImportError naming it; no legacy answer exists."""
+    if _FLEETKIT_HANDOFF:
+        return _FLEETKIT_HANDOFF[0]
+    import sys as _s
+    import os.path as _p
+    here = _p.dirname(_p.dirname(_p.abspath(__file__)))
+    roots = [d for d in (here, _p.dirname(here)) if _p.isdir(_p.join(d, "fleetkit"))]
+    if not roots:
+        raise ImportError("fleetkit/ is missing: no fleetkit directory next to bin/ (looked in %s and %s); the handoff functions need it" % (here, _p.dirname(here)))
+    found = None
+    for attempt in (1, 2):
+        try:
+            found = __import__("fleetkit.switchboard.handoff", fromlist=["parse_brief"])
+            break
+        except ImportError:
+            if attempt == 2 or roots[0] in _s.path:
+                raise
+            _s.path.insert(0, roots[0])
+    _FLEETKIT_HANDOFF.append(found)
+    return found
+
+
+def _fleetkit_refusal(call, *args):
+    """Call a fleetkit function; its refusal is re-raised as this module's HandoffRefused with the same message."""
+    mod = _fleetkit_handoff()
+    try:
+        return getattr(mod, call)(*args)
+    except mod.HandoffRefused as err:
+        raise HandoffRefused(str(err)) from None
 
 
 def parse_brief(text):
-    """{label: text} from a Chief of Staff's brief: sections named `Done so far:`, `Next steps:`,
-    `Watch out for:` (and a `Goal:`, which the switchboard replaces). Anything else is refused,
-    so no written word is silently dropped. Raises HandoffRefused."""
-    if len(text) > BRIEF_LIMIT:
-        raise HandoffRefused("the brief is %d characters; the limit is %d: say less, link more" % (len(text), BRIEF_LIMIT))
-    sections, label, stray = {}, None, []
-    for line in text.splitlines():
-        found = _BRIEF_INLINE.match(line) or _BRIEF_HEADING.match(line)
-        if found:
-            label = found.group(1).lower()
-            sections[label] = [found.group(2)] if found.lastindex == 2 and found.group(2) else []
-        elif label is not None:
-            sections[label].append(line)
-        elif line.strip() and not _BRIEF_TITLE.match(line):
-            stray.append(line.strip())
-    if stray:
-        raise HandoffRefused("the brief has text outside its sections (%s): put it under Done so far, Next steps "
-                             "or Watch out for" % _one_line(stray[0], 80))
-    parsed = {name: "\n".join(lines).strip() for name, lines in sections.items()}
-    missing = [name.capitalize() for name in ("done so far", "next steps") if not parsed.get(name)]
-    if missing:
-        raise HandoffRefused("the brief has no %s: a subagent cannot continue from a brief without them"
-                             % " and no ".join(missing))
-    return parsed
+    """{label: text} from a Chief of Staff's brief (fleetkit.switchboard.handoff.parse_brief). Raises HandoffRefused."""
+    return _fleetkit_refusal("parse_brief", text)
 
 
 def goal_line(issue):
     """Goal, from the ask's own Intent and Done-when: never retyped by the Chief of Staff."""
-    line = issue.intent or NO_INTENT
-    return "%s (Done when: %s)" % (line, issue.done_when) if issue.done_when else line
+    return _fleetkit_handoff().goal_line(issue)
 
 
 def handoff_markdown(issue, parsed):
     """The doc's handoff markdown for ask `issue` (an IssueIntent) and a parsed brief."""
-    lines = ["## Handoff: ask %d" % issue.number, "Goal: %s" % goal_line(issue),
-             "Done so far: %s" % parsed["done so far"], "Next steps: %s" % parsed["next steps"],
-             "Watch out for: %s" % (parsed.get("watch out for") or "nothing noted")]
-    return "\n".join(lines)
+    return _fleetkit_handoff().handoff_markdown(issue, parsed)
 
 
 @github_audited(lambda engine, issue, body, author=None, repo=None: (engine.audit, engine.actor, "POST", "repos/%s/issues/%d/comments" % (repo or engine.intents.repo, issue), repo or engine.intents.repo, int(issue)))
@@ -108,8 +111,7 @@ def handoff_refusals(engine, issue, name, directory, workspace, agent, repo=None
 
 
 def subagent_prompt(caller, issue, markdown):
-    return ("%s\n\nYou are a background subagent for %s. Report with: fleet-switchboard send %s --issue %d \"...\" "
-            "when you reach the ask's Done when, or when you are stuck." % (markdown, caller, caller, issue))
+    return _fleetkit_handoff().subagent_prompt(caller, issue, markdown)
 
 
 def handoff_ask(engine, caller, issue, brief, name=None, directory=None, workspace=None, agent=SUBAGENT_AGENT,
@@ -548,14 +550,7 @@ def worker_horizon(config, now):
 
 def reply_text(message):
     """The text of one v2 assistant message: `text`, or its text parts."""
-    if not isinstance(message, dict):
-        return ""
-    text = message.get("text")
-    if not isinstance(text, str):
-        parts = message.get("content") if isinstance(message.get("content"), list) else []
-        text = " ".join(part.get("text", "") for part in parts
-                        if isinstance(part, dict) and isinstance(part.get("text"), str))
-    return text
+    return _fleetkit_handoff().reply_text(message)
 
 
 def _issue_of(fleet):

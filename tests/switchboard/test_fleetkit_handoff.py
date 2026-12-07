@@ -1,9 +1,8 @@
-"""fleetkit.switchboard.handoff: parity with bin/switchboard/handoff.py (parsed with ast, never imported)."""
+"""fleetkit.switchboard.handoff: golden answers of the bodies it replaced, and the thin wrappers in bin/switchboard/handoff.py (parsed with ast, never imported)."""
 from __future__ import annotations
 
 import ast
-import itertools
-import re
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -14,19 +13,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from fleetkit.switchboard import handoff as hf_mine  # noqa: E402
 
 HF_ROOT = Path(__file__).resolve().parents[2]
-HF_NAMES = ("HandoffRefused", "BRIEF_LIMIT", "BRIEF_LABELS", "_BRIEF_INLINE", "_BRIEF_HEADING", "_BRIEF_TITLE",
+HF_GOLDEN = json.loads((HF_ROOT / "tests" / "switchboard" / "golden" / "handoff.json").read_text())
+HF_NAMES = ("HandoffRefused", "BRIEF_LIMIT", "BRIEF_LABELS", "_FLEETKIT_HANDOFF", "_fleetkit_handoff", "_fleetkit_refusal",
             "parse_brief", "goal_line", "handoff_markdown", "subagent_prompt", "reply_text")
 
 
 def hf_real():
+    """The public functions of bin/switchboard/handoff.py (parsed with ast, never imported): thin wrappers over fleetkit."""
     path = HF_ROOT / "bin" / "switchboard" / "handoff.py"
     text = path.read_text()
-    ns = {"re": re, "NO_INTENT": "no intent recorded"}
-    dc_text = (HF_ROOT / "bin" / "decision_core.py").read_text()
-    dc = [n for n in ast.parse(dc_text).body if isinstance(n, ast.FunctionDef) and n.name == "one_line"]
-    assert len(dc) == 1
-    exec(compile(ast.get_source_segment(dc_text, dc[0]), "one_line", "exec"), ns)   # the real one_line the daemon's _one_line calls
-    ns["_one_line"] = ns["one_line"]
+    ns = {"__file__": str(path)}
     seen = set()
     for node in ast.parse(text).body:
         name = node.name if isinstance(node, (ast.FunctionDef, ast.ClassDef)) else (
@@ -40,68 +36,75 @@ def hf_real():
 
 def hf_outcome(fn, *args):
     try:
-        return ("ok", fn(*args))
-    except Exception as exc:   # the two refusal classes are compared by name and text
-        return ("raise", type(exc).__name__, str(exc))
+        return ["ok", fn(*args)]
+    except Exception as exc:   # the refusal classes are compared by name and text
+        return ["raise", type(exc).__name__, str(exc)]
 
 
-HF_LINES = ["", "Goal: ship it", "## Done so far", "Done so far: a", "- **Next steps**: b", "### Next steps ##",
-            "Watch out for:", "stray words", "# Handoff: ask 3", "body line", "   Next steps:   c  ", "other: x",
-            "x" * 90]
+def hf_long_text(case):
+    return "".join(piece * count for piece, count in case["parts"])
+
+
+def hf_shrink(out):
+    if out[0] == "ok":
+        return ["ok", {k: [len(v), v[:20]] for k, v in out[1].items()}]
+    return out
 
 
 class TestFleetkitHandoffParity(unittest.TestCase):
+    """Both the fleetkit functions and the bin wrappers answer as the recorded bodies did (tests/switchboard/golden/handoff.json)."""
+
     @classmethod
     def setUpClass(cls):
         cls.real = hf_real()
 
+    def each(self):
+        return (("wrapper", self.real), ("fleetkit", vars(hf_mine)))
+
     def test_parse_brief_over_generated_briefs(self):
-        count = 0
-        for size in range(0, 4):
-            for combo in itertools.product(HF_LINES, repeat=size):
-                text = "\n".join(combo)
-                self.assertEqual(hf_outcome(self.real["parse_brief"], text), hf_outcome(hf_mine.parse_brief, text), text)
-                count += 1
-        self.assertGreater(count, 100)
+        self.assertGreater(len(HF_GOLDEN["parse_brief"]), 100)
+        for label, ns in self.each():
+            for case in HF_GOLDEN["parse_brief"]:
+                self.assertEqual(hf_outcome(ns["parse_brief"], "\n".join(case["lines"])), case["out"], (label, case["lines"]))
 
     def test_parse_brief_over_the_limit_and_a_valid_brief(self):
-        for text in ("a" * 20001, "Done so far: x\nNext steps: y\nWatch out for: z\nmore",
-                     "Done so far:\n" + "w" * 19000 + "\nNext steps: y"):
-            self.assertEqual(hf_outcome(self.real["parse_brief"], text), hf_outcome(hf_mine.parse_brief, text))
+        for label, ns in self.each():
+            for case in HF_GOLDEN["parse_brief_long"]:
+                self.assertEqual(hf_shrink(hf_outcome(ns["parse_brief"], hf_long_text(case))), case["out"], label)
 
-    def test_the_refusal_is_the_modules_own_class(self):
+    def test_the_refusal_is_the_callers_class(self):
+        with self.assertRaises(self.real["HandoffRefused"]):
+            self.real["parse_brief"]("")
         with self.assertRaises(hf_mine.HandoffRefused):
             hf_mine.parse_brief("")
 
-    def test_the_local_one_line_equals_the_real_one(self):
-        for text in (None, "", "a  b\n c", "x" * 300, "x" * 301, "y " * 400):
-            for limit in (None, 1, 80):
-                args = (text,) if limit is None else (text, limit)
-                self.assertEqual(self.real["_one_line"](*args), hf_mine._one_line(*args))
-
-    def test_constants_equal(self):
+    def test_constants_agree(self):
         self.assertEqual(self.real["BRIEF_LIMIT"], hf_mine.BRIEF_LIMIT)
         self.assertEqual(self.real["BRIEF_LABELS"], hf_mine.BRIEF_LABELS)
 
     def test_goal_and_markdown(self):
-        for intent, done_when, parsed in itertools.product(
-                (None, "", "Fix it"), (None, "", "tests pass"),
-                ({"done so far": "a", "next steps": "b"}, {"done so far": "a", "next steps": "b", "watch out for": "c"},
-                 {"done so far": "a", "next steps": "b", "watch out for": ""}, {})):
-            issue = SimpleNamespace(number=7, intent=intent, done_when=done_when)
-            self.assertEqual(self.real["goal_line"](issue), hf_mine.goal_line(issue))
-            self.assertEqual(hf_outcome(self.real["handoff_markdown"], issue, parsed),
-                             hf_outcome(hf_mine.handoff_markdown, issue, parsed))
+        for label, ns in self.each():
+            for case in HF_GOLDEN["goal_markdown"]:
+                issue = SimpleNamespace(number=7, intent=case["intent"], done_when=case["done_when"])
+                self.assertEqual(ns["goal_line"](issue), case["goal"], label)
+                self.assertEqual(hf_outcome(ns["handoff_markdown"], issue, case["parsed"]), case["markdown"], label)
 
     def test_subagent_prompt(self):
-        self.assertEqual(self.real["subagent_prompt"]("chief", 12, "## md\nbody"),
-                         hf_mine.subagent_prompt("chief", 12, "## md\nbody"))
+        for label, ns in self.each():
+            for case in HF_GOLDEN["subagent_prompt"]:
+                self.assertEqual(ns["subagent_prompt"](*case["args"]), case["out"], label)
 
     def test_reply_text(self):
-        cases = [None, "x", 3, {}, {"text": "hi"}, {"text": 4}, {"content": "no"},
-                 {"content": [{"text": "a"}, {"text": 2}, "s", {"type": "x"}, {"text": "b"}]}, {"text": None, "content": []}]
-        for case in cases:
-            self.assertEqual(self.real["reply_text"](case), hf_mine.reply_text(case), case)
+        for label, ns in self.each():
+            for case in HF_GOLDEN["reply_text"]:
+                self.assertEqual(ns["reply_text"](case["message"]), case["out"], (label, case["message"]))
+
+    def test_a_missing_fleetkit_fails_loudly_and_names_the_directory(self):
+        ns = hf_real()
+        ns["__file__"] = "/nonexistent-hf-root/bin/switchboard/handoff.py"
+        with self.assertRaises(ImportError) as caught:
+            ns["parse_brief"]("Done so far: a\nNext steps: b")
+        self.assertIn("fleetkit", str(caught.exception))
 
 
 class TestFleetkitHandoffHygiene(unittest.TestCase):
