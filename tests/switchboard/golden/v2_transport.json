@@ -1,0 +1,225 @@
+{
+ "description_max": 200,
+ "valid_description": [
+  {
+   "answer": false,
+   "value": null
+  },
+  {
+   "answer": false,
+   "value": 5
+  },
+  {
+   "answer": false,
+   "value": ""
+  },
+  {
+   "answer": false,
+   "value": "  "
+  },
+  {
+   "answer": true,
+   "value": "ok"
+  },
+  {
+   "answer": true,
+   "value": "fine"
+  },
+  {
+   "answer": false,
+   "value": "a\nb"
+  },
+  {
+   "answer": false,
+   "value": "a\rb"
+  },
+  {
+   "answer": true,
+   "value": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  },
+  {
+   "answer": false,
+   "value": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  },
+  {
+   "answer": true,
+   "value": " x "
+  },
+  {
+   "answer": true,
+   "value": "tab\tx"
+  },
+  {
+   "answer": false,
+   "value": [
+    "a"
+   ]
+  }
+ ],
+ "without": [
+  {
+   "answer": "{}",
+   "body": {},
+   "names": []
+  },
+  {
+   "answer": "{}",
+   "body": {},
+   "names": [
+    "a"
+   ]
+  },
+  {
+   "answer": "{}",
+   "body": {},
+   "names": [
+    "at",
+    "b"
+   ]
+  },
+  {
+   "answer": "{}",
+   "body": {},
+   "names": [
+    "missing"
+   ]
+  },
+  {
+   "answer": "{\"a\": 1}",
+   "body": {
+    "a": 1
+   },
+   "names": []
+  },
+  {
+   "answer": "{}",
+   "body": {
+    "a": 1
+   },
+   "names": [
+    "a"
+   ]
+  },
+  {
+   "answer": "{\"a\": 1}",
+   "body": {
+    "a": 1
+   },
+   "names": [
+    "at",
+    "b"
+   ]
+  },
+  {
+   "answer": "{\"a\": 1}",
+   "body": {
+    "a": 1
+   },
+   "names": [
+    "missing"
+   ]
+  },
+  {
+   "answer": "{\"a\": {\"y\": null, \"z\": 1}, \"at\": \"t\", \"b\": [1, 2]}",
+   "body": {
+    "a": {
+     "y": null,
+     "z": 1
+    },
+    "at": "t",
+    "b": [
+     1,
+     2
+    ]
+   },
+   "names": []
+  },
+  {
+   "answer": "{\"at\": \"t\", \"b\": [1, 2]}",
+   "body": {
+    "a": {
+     "y": null,
+     "z": 1
+    },
+    "at": "t",
+    "b": [
+     1,
+     2
+    ]
+   },
+   "names": [
+    "a"
+   ]
+  },
+  {
+   "answer": "{\"a\": {\"y\": null, \"z\": 1}}",
+   "body": {
+    "a": {
+     "y": null,
+     "z": 1
+    },
+    "at": "t",
+    "b": [
+     1,
+     2
+    ]
+   },
+   "names": [
+    "at",
+    "b"
+   ]
+  },
+  {
+   "answer": "{\"a\": {\"y\": null, \"z\": 1}, \"at\": \"t\", \"b\": [1, 2]}",
+   "body": {
+    "a": {
+     "y": null,
+     "z": 1
+    },
+    "at": "t",
+    "b": [
+     1,
+     2
+    ]
+   },
+   "names": [
+    "missing"
+   ]
+  },
+  {
+   "answer": "{\"\\u00e9\": \"\\u00fc\"}",
+   "body": {
+    "é": "ü"
+   },
+   "names": []
+  },
+  {
+   "answer": "{\"\\u00e9\": \"\\u00fc\"}",
+   "body": {
+    "é": "ü"
+   },
+   "names": [
+    "a"
+   ]
+  },
+  {
+   "answer": "{\"\\u00e9\": \"\\u00fc\"}",
+   "body": {
+    "é": "ü"
+   },
+   "names": [
+    "at",
+    "b"
+   ]
+  },
+  {
+   "answer": "{\"\\u00e9\": \"\\u00fc\"}",
+   "body": {
+    "é": "ü"
+   },
+   "names": [
+    "missing"
+   ]
+  }
+ ]
+}

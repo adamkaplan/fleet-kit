@@ -511,8 +511,6 @@
           "V2Unreachable",
           "_V2Unauthorized",
           "_fleetkit_v2_transport",
-          "_legacy_valid_description",
-          "_legacy_without",
           "_one_line",
           "_via_fleetkit_v2_transport",
           "_without",

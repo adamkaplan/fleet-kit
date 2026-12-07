@@ -79,58 +79,43 @@ def state_write(path, text, stable=None, heartbeat=None, fsync=False, nofollow=F
     return True
 
 
-_FLEETKIT_V2_TRANSPORT = []   # fk-t80: [module or None] once resolved (see docs/fleetkit-cutover.md); tests reset it by slice assignment
+_FLEETKIT_V2_TRANSPORT = []   # [module] once resolved (docs/fleetkit-cutover.md, Phase 3: no legacy bodies); tests reset it by slice assignment
 
 
 def _fleetkit_v2_transport():
-    """fleetkit.switchboard.v2_transport, or None when it does not import. Resolved once, never raises (the reminders idiom)."""
+    """fleetkit.switchboard.v2_transport. Resolved once; an import failure is loud and names its real cause (ImportError)."""
     if _FLEETKIT_V2_TRANSPORT:
         return _FLEETKIT_V2_TRANSPORT[0]
-    found = None
     import sys as _s
+    import os.path as _p
+    here = _p.dirname(_p.dirname(_p.abspath(__file__)))
+    found = None
     try:
-        import os.path as _p
         for attempt in (1, 2):
             try:
                 found = __import__("fleetkit.switchboard.v2_transport", fromlist=["without"])
                 break
             except ImportError:
-                root = next((d for d in (_p.dirname(_p.dirname(_p.abspath(__file__))), _p.dirname(_p.dirname(_p.dirname(_p.abspath(__file__))))) if _p.isdir(_p.join(d, "fleetkit"))), _p.dirname(_p.dirname(_p.abspath(__file__))))
+                root = next((d for d in (here, _p.dirname(here)) if _p.isdir(_p.join(d, "fleetkit"))), here)
                 if attempt == 2 or root in _s.path:
                     raise
                 _s.path.insert(0, root)
-    except Exception as err:   # absent fleetkit is the documented legacy case; any other import failure is said once
-        found = None
-        if not (isinstance(err, ModuleNotFoundError) and str(getattr(err, "name", "")).startswith("fleetkit")):
-            _s.stderr.write("fleetkit.switchboard.v2_transport did not import (%s: %s); the legacy bodies answer\n" % (type(err).__name__, err))
+    except Exception as err:
+        if isinstance(err, ModuleNotFoundError) and getattr(err, "name", None) == "fleetkit":
+            raise ImportError("fleetkit.switchboard.v2_transport cannot be imported (%s: %s): the fleetkit/ directory is missing; it must sit next to bin/ (reinstall the kit with fleetkit/ beside bin/)" % (type(err).__name__, err)) from err
+        raise ImportError("fleetkit.switchboard.v2_transport cannot be imported (%s: %s)" % (type(err).__name__, err)) from err
     _FLEETKIT_V2_TRANSPORT.append(found)
     return found
 
 
-def _via_fleetkit_v2_transport(name, legacy, *args):
-    """The fleetkit function when there is one, else the legacy body. Every fleetkit failure is noted on standard error, then the legacy body answers
-    (a caller's bad argument fails there too, with the legacy error). Both functions are pure, so running the legacy body after a failure is safe."""
-    mod = _fleetkit_v2_transport()
-    fn = getattr(mod, name, None) if mod is not None else None
-    if fn is None:
-        return legacy(*args)
-    try:
-        return fn(*args)
-    except Exception as err:
-        answer = legacy(*args)
-        import sys as _s
-        _s.stderr.write("fleetkit %s failed (%s: %s); the legacy body answered\n" % (name, type(err).__name__, err))
-        return answer
-
-
-def _legacy_without(body, *names):
-    """`body` (a dict) as sorted JSON without the top-level `names`: the stable part of a status."""
-    return json.dumps({k: v for k, v in body.items() if k not in names}, sort_keys=True)
+def _via_fleetkit_v2_transport(name, *args):
+    """Call the fleetkit function of that name. A failure propagates unchanged."""
+    return getattr(_fleetkit_v2_transport(), name)(*args)
 
 
 def _without(body, *names):
-    """`body` (a dict) as sorted JSON without the top-level `names` (delegates to fleetkit `without` when it imports)."""
-    return _via_fleetkit_v2_transport("without", _legacy_without, body, *names)
+    """`body` (a dict) as sorted JSON without the top-level `names` (delegates to fleetkit.switchboard.v2_transport)."""
+    return _via_fleetkit_v2_transport("without", body, *names)
 
 
 CURSOR_LIMIT = 2000  # characters of one v2 cursor token we will pass back on an argv
@@ -139,14 +124,9 @@ SYNTHETIC_PAGE = 50   # messages of one such read: a long history never answers 
 DESCRIPTION_MAX = 200  # characters of the one line v2's TUI shows for a synthetic message (PR 13)
 
 
-def _legacy_valid_description(text):
-    return isinstance(text, str) and bool(text.strip()) and len(text) <= DESCRIPTION_MAX \
-        and "\n" not in text and "\r" not in text
-
-
 def valid_description(text):
-    """The one-line rule for a synthetic message (delegates to fleetkit when it imports)."""
-    return _via_fleetkit_v2_transport("valid_description", _legacy_valid_description, text)
+    """The one-line rule for a synthetic message (delegates to fleetkit.switchboard.v2_transport)."""
+    return _via_fleetkit_v2_transport("valid_description", text)
 
 
 V2_CALLS_KEEP_SECONDS = 600   # how long a call is remembered, for the calls-per-minute figures

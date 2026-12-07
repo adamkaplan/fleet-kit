@@ -15,20 +15,26 @@ V2T_ROOT = Path(__file__).resolve().parents[2]
 V2T_SRC = V2T_ROOT / "bin" / "switchboard" / "v2_transport.py"
 
 
+V2T_GOLDEN = V2T_ROOT / "tests" / "switchboard" / "golden" / "v2_transport.json"   # generated from the legacy bodies before deletion (Phase 3); see tools/golden-v2-transport
+
+
 def v2t_load_real():
+    """The daemon's public names, loaded from the part without running the rest of the entry."""
     keep = []
     for node in ast.parse(V2T_SRC.read_text(encoding="utf-8")).body:
-        if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in ("V2Error", "_without", "valid_description"):
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in (
+                "V2Error", "_without", "valid_description", "_fleetkit_v2_transport", "_via_fleetkit_v2_transport"):
             keep.append(node)
-        elif isinstance(node, ast.Assign) and any(getattr(t, "id", "") == "DESCRIPTION_MAX" for t in node.targets):
+        elif isinstance(node, ast.Assign) and any(getattr(t, "id", "") in ("DESCRIPTION_MAX", "_FLEETKIT_V2_TRANSPORT") for t in node.targets):
             keep.append(node)
-    ns = {"json": json}
+    ns = {"json": json, "__file__": str(V2T_SRC)}
     exec(compile(ast.Module(body=keep, type_ignores=[]), str(V2T_SRC), "exec"), ns)
     return ns
 
 
 class TestFleetkitV2Transport(unittest.TestCase):
     real = v2t_load_real()
+    golden = json.loads(V2T_GOLDEN.read_text(encoding="utf-8"))
 
     def test_error_message_and_fields(self):
         for reason in ("http", "exit", "timeout"):
@@ -37,17 +43,19 @@ class TestFleetkitV2Transport(unittest.TestCase):
                     a, b = self.real["V2Error"](reason, status, detail), v2t_mine.V2Error(reason, status, detail)
                     self.assertEqual((str(a), a.reason, a.status, a.detail), (str(b), b.reason, b.status, b.detail))
 
-    def test_without(self):
-        bodies = [{}, {"a": 1}, {"b": [1, 2], "a": {"z": 1, "y": None}, "at": "t"}, {"é": "ü"}]
-        for body in bodies:
-            for names in ((), ("a",), ("at", "b"), ("missing",)):
-                self.assertEqual(self.real["_without"](body, *names), v2t_mine.without(body, *names))
+    def test_without_matches_golden(self):
+        self.assertTrue(self.golden["without"])
+        for row in self.golden["without"]:
+            self.assertEqual(self.real["_without"](row["body"], *row["names"]), row["answer"])
+            self.assertEqual(v2t_mine.without(row["body"], *row["names"]), row["answer"])
 
-    def test_valid_description(self):
-        values = [None, 5, "", "  ", "ok", "a\nb", "a\rb", "x" * 200, "x" * 201, " x ", "tab\tx", ["a"]]
-        for value in values:
-            self.assertEqual(self.real["valid_description"](value), v2t_mine.valid_description(value), repr(value))
-        self.assertEqual(self.real["DESCRIPTION_MAX"], v2t_mine.DESCRIPTION_MAX)
+    def test_valid_description_matches_golden(self):
+        self.assertTrue(self.golden["valid_description"])
+        for row in self.golden["valid_description"]:
+            self.assertEqual(self.real["valid_description"](row["value"]), row["answer"], repr(row["value"]))
+            self.assertEqual(v2t_mine.valid_description(row["value"]), row["answer"], repr(row["value"]))
+        self.assertEqual(self.golden["description_max"], v2t_mine.DESCRIPTION_MAX)
+        self.assertEqual(self.golden["description_max"], self.real["DESCRIPTION_MAX"])
 
 
 class TestFleetkitV2TransportHygiene(unittest.TestCase):

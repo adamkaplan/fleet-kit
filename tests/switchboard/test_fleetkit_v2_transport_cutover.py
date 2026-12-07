@@ -1,26 +1,25 @@
-"""Cutover of bin/switchboard/v2_transport.py to fleetkit.switchboard.v2_transport (fk-t80): wrappers, legacy fallback, the daemon's V2Error."""
+"""Cutover of bin/switchboard/v2_transport.py to fleetkit.switchboard.v2_transport (fk-t80; Phase 3: legacy bodies deleted, no fallback)."""
 from __future__ import annotations
 
 import ast
-import io
 import json
 import re
 import sys
 import unittest
-from contextlib import redirect_stderr
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 VTC_ROOT = Path(__file__).resolve().parents[2]
 VTC_PART = VTC_ROOT / "bin" / "switchboard" / "v2_transport.py"
+VTC_GOLDEN = VTC_ROOT / "tests" / "switchboard" / "golden" / "v2_transport.json"
 VTC_NAMES = ("DESCRIPTION_MAX", "V2Error", "_FLEETKIT_V2_TRANSPORT", "_fleetkit_v2_transport", "_via_fleetkit_v2_transport",
-             "_legacy_without", "_without", "_legacy_valid_description", "valid_description")
+             "_without", "valid_description")
 
 
-def vtc_namespace():
+def vtc_namespace(file_path=None):
     text = VTC_PART.read_text()
-    ns = {"json": json, "__file__": str(VTC_ROOT / "bin" / "fleet-switchboard")}
+    ns = {"json": json, "__file__": str(file_path or VTC_ROOT / "bin" / "fleet-switchboard")}
     for node in ast.parse(text).body:
         name = node.name if isinstance(node, (ast.FunctionDef, ast.ClassDef)) else (
             node.targets[0].id if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name) else None)
@@ -29,25 +28,17 @@ def vtc_namespace():
     return ns
 
 
-class VtcBroken:
-    """A fleetkit stand-in whose every function raises."""
-    def __getattr__(self, name):
-        def boom(*args):
-            raise RuntimeError("boom")
-        return boom
-
-
 class VtcDelegates(unittest.TestCase):
     def setUp(self):
         self.ns = vtc_namespace()
+        self.golden = json.loads(VTC_GOLDEN.read_text(encoding="utf-8"))
 
-    def test_the_real_module_is_used_and_agrees_with_legacy(self):
+    def test_the_real_module_is_used_and_agrees_with_the_golden(self):
         self.assertEqual(self.ns["_fleetkit_v2_transport"]().__name__, "fleetkit.switchboard.v2_transport")
-        body = {"b": 1, "a": [2], "skip": 3}
-        self.assertEqual(self.ns["_without"](body, "skip"), self.ns["_legacy_without"](body, "skip"))
-        self.assertEqual(self.ns["_without"]({}), "{}")
-        for text in ("fine", "", "  ", "a\nb", "a\rb", "x" * 200, "x" * 201, None, 5):
-            self.assertEqual(self.ns["valid_description"](text), self.ns["_legacy_valid_description"](text), repr(text))
+        for row in self.golden["without"]:
+            self.assertEqual(self.ns["_without"](row["body"], *row["names"]), row["answer"])
+        for row in self.golden["valid_description"]:
+            self.assertEqual(self.ns["valid_description"](row["value"]), row["answer"], repr(row["value"]))
 
     def test_every_wrapper_reaches_fleetkit(self):
         seen = []
@@ -71,42 +62,99 @@ class VtcDelegates(unittest.TestCase):
         self.assertEqual((err.reason, err.status, err.detail), ("http", 404, "gone"))
         self.assertEqual(len(re.findall(r"(?m)^class V2Error\(", VTC_PART.read_text())), 1)
 
-    def test_each_name_is_defined_once_in_the_part(self):
+    def test_no_legacy_body_or_fallback_is_left(self):
         text = VTC_PART.read_text()
-        for name in ("_legacy_without", "_without", "_legacy_valid_description", "valid_description"):
+        self.assertNotIn("_legacy_", text)
+        self.assertNotIn("legacy body", text)
+        for name in ("_without", "valid_description"):
             self.assertEqual(len(re.findall(r"(?m)^def %s\(" % name, text)), 1, name)
 
 
-class VtcFallsBack(unittest.TestCase):
-    def setUp(self):
-        self.ns = vtc_namespace()
+class VtcFailsLoudly(unittest.TestCase):
+    def test_a_call_time_failure_propagates(self):
+        ns = vtc_namespace()
 
-    def test_absent_fleetkit_answers_from_legacy_silently(self):
-        self.ns["_FLEETKIT_V2_TRANSPORT"][:] = [None]
-        err = io.StringIO()
-        with redirect_stderr(err):
-            self.assertEqual(self.ns["_without"]({"a": 1, "b": 2}, "a"), '{"b": 2}')
-            self.assertTrue(self.ns["valid_description"]("ok"))
-        self.assertEqual(err.getvalue(), "")
+        class Broken:
+            def __getattr__(self, name):
+                def boom(*args):
+                    raise RuntimeError("boom")
+                return boom
+        ns["_FLEETKIT_V2_TRANSPORT"][:] = [Broken()]
+        with self.assertRaisesRegex(RuntimeError, "boom"):
+            ns["_without"]({"a": 1})
+        with self.assertRaisesRegex(RuntimeError, "boom"):
+            ns["valid_description"]("ok")
 
-    def test_a_failure_is_said_every_time_and_legacy_answers(self):
-        self.ns["_FLEETKIT_V2_TRANSPORT"][:] = [VtcBroken()]
-        err = io.StringIO()
-        with redirect_stderr(err):
-            for _ in range(3):
-                self.assertEqual(self.ns["_without"]({"a": 1}), '{"a": 1}')
-                self.assertTrue(self.ns["valid_description"]("ok"))
-        lines = err.getvalue().splitlines()
-        self.assertEqual(len(lines), 6)
-        self.assertTrue(all("legacy body answered" in line for line in lines))
-
-    def test_a_bad_argument_fails_with_the_legacy_error(self):
-        err = io.StringIO()
-        with redirect_stderr(err), self.assertRaises(AttributeError):
-            self.ns["_without"](None)
-        self.assertEqual(err.getvalue(), "")   # no line claims an answer that never came
+    def test_a_bad_argument_fails_with_fleetkits_error(self):
         with self.assertRaises(AttributeError):
-            self.ns["_legacy_without"](None)
+            vtc_namespace()["_without"](None)
+
+    def test_a_missing_fleetkit_directory_is_named(self):
+        import tempfile
+        saved = {k: v for k, v in sys.modules.items() if k == "fleetkit" or k.startswith("fleetkit.")}
+        saved_path = list(sys.path)
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "bin" / "switchboard").mkdir(parents=True)
+            ns = vtc_namespace(Path(tmp) / "bin" / "switchboard" / "v2_transport.py")
+            for k in saved:
+                del sys.modules[k]
+            sys.path[:] = [p for p in sys.path if not (Path(p) / "fleetkit").is_dir()]
+            try:
+                with self.assertRaises(ImportError) as ctx:
+                    ns["_fleetkit_v2_transport"]()
+            finally:
+                sys.modules.pop("fleetkit", None)
+                sys.modules.update(saved)
+                sys.path[:] = saved_path
+        self.assertIn("fleetkit/ directory", str(ctx.exception))
+        self.assertIsNotNone(ctx.exception.__cause__)
+
+    def test_another_import_failure_is_not_called_a_missing_directory(self):
+        import tempfile
+        saved = {k: v for k, v in sys.modules.items() if k == "fleetkit" or k.startswith("fleetkit.")}
+        saved_path = list(sys.path)
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp) / "fleetkit" / "switchboard"
+            pkg.mkdir(parents=True)
+            (Path(tmp) / "fleetkit" / "__init__.py").write_text("")
+            (pkg / "__init__.py").write_text("")
+            (pkg / "v2_transport.py").write_text("def broken(:\n")
+            ns = vtc_namespace(Path(tmp) / "bin" / "switchboard" / "v2_transport.py")
+            for k in saved:
+                del sys.modules[k]
+            sys.path[:] = [tmp] + [p for p in sys.path if not (Path(p) / "fleetkit").is_dir()]
+            try:
+                with self.assertRaises(ImportError) as ctx:
+                    ns["_fleetkit_v2_transport"]()
+            finally:
+                for k in [k for k in sys.modules if k == "fleetkit" or k.startswith("fleetkit.")]:
+                    del sys.modules[k]
+                sys.modules.update(saved)
+                sys.path[:] = saved_path
+        self.assertIn("SyntaxError", str(ctx.exception))
+        self.assertNotIn("directory is missing", str(ctx.exception))
+
+    def test_a_missing_submodule_is_not_called_a_missing_directory(self):
+        import tempfile
+        saved = {k: v for k, v in sys.modules.items() if k == "fleetkit" or k.startswith("fleetkit.")}
+        saved_path = list(sys.path)
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "fleetkit").mkdir()
+            (Path(tmp) / "fleetkit" / "__init__.py").write_text("")
+            ns = vtc_namespace(Path(tmp) / "bin" / "switchboard" / "v2_transport.py")
+            for k in saved:
+                del sys.modules[k]
+            sys.path[:] = [tmp] + [p for p in sys.path if not (Path(p) / "fleetkit").is_dir()]
+            try:
+                with self.assertRaises(ImportError) as ctx:
+                    ns["_fleetkit_v2_transport"]()
+            finally:
+                for k in [k for k in sys.modules if k == "fleetkit" or k.startswith("fleetkit.")]:
+                    del sys.modules[k]
+                sys.modules.update(saved)
+                sys.path[:] = saved_path
+        self.assertIn("fleetkit.switchboard", str(ctx.exception))
+        self.assertNotIn("directory is missing", str(ctx.exception))
 
 
 if __name__ == "__main__":
