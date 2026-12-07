@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import ast
+import builtins
 import io
+import json
 import sys
 import unittest
 from contextlib import redirect_stderr
@@ -15,7 +17,6 @@ from fleetkit.switchboard import facts as fa_mine  # noqa: E402
 FA_ROOT = Path(__file__).resolve().parents[2]
 FA_CONSTS = ("DISK_GUARD_DEFAULTS", "DISK_GUARD_KEYS")
 FA_WRAP = ("_FLEETKIT_FACTS", "_fleetkit_facts", "_via_fleetkit_facts", "validate_disk_guard", "disk_guard_settings", "disk_status_line")
-FA_LEGACY = ("_legacy_validate_disk_guard", "_legacy_disk_guard_settings", "_legacy_disk_status_line")
 FA_RAWS = (None, False, True, {}, [], "x", 5, {"min_free_gb": 20, "hard_free_gb": 5}, {"min_free_gb": 5, "hard_free_gb": 20},
            {"hard_free_gb": 60}, {"min_free_gb": -1}, {"min_free_gb": True}, {"min_free_gb": "5"}, {"prune": True}, {"prune": "yes"},
            {"prune": False, "min_free_gb": 1.5}, {"bogus": 1, "alpha": 2}, {"min_free_gb": 0, "hard_free_gb": 0})
@@ -54,36 +55,40 @@ def fa_outcome(fn, *args):
         return ("raise", str(exc))
 
 
+FA_GOLDEN = json.loads((Path(__file__).resolve().parent / "golden" / "facts_disk_guard.json").read_text())
+
+
 class FactsParity(unittest.TestCase):
-    def setUp(self):
-        self.ns = fa_namespace(FA_CONSTS + FA_LEGACY)
-        self.ns["disk_guard_settings"] = self.ns["_legacy_disk_guard_settings"]   # the legacy line calls the public name
+    """The fleetkit functions against the answers the daemon's own legacy bodies gave (golden/facts_disk_guard.json, generated before they were deleted)."""
 
     def test_constants_equal_the_daemons(self):
+        ns = fa_namespace(FA_CONSTS)
         for name in FA_CONSTS:
-            self.assertEqual(self.ns[name], getattr(fa_mine, name), name)
+            self.assertEqual(ns[name], getattr(fa_mine, name), name)
 
-    def test_validate_equals_legacy(self):
-        for raw in FA_RAWS:
-            want = fa_outcome(self.ns["_legacy_validate_disk_guard"], raw, "cfg.json")
-            got = fa_outcome(fa_mine.validate_disk_guard, raw, "cfg.json")
-            self.assertEqual(want, got, raw)
+    def test_validate_equals_golden(self):
+        for raw, want in FA_GOLDEN["validate"]:
+            got = fa_outcome(lambda r, s: self._validate_as_daemon(r, s), raw, "cfg.json")
+            self.assertEqual(want, list(got), raw)
+
+    def _validate_as_daemon(self, raw, source):
+        try:
+            return fa_mine.validate_disk_guard(raw, source)
+        except fa_mine.DiskGuardError as err:
+            raise FaConfigError(str(err))
 
     def test_validate_raises_its_own_error_class(self):
         with self.assertRaises(fa_mine.DiskGuardError):
             fa_mine.validate_disk_guard({"min_free_gb": -1}, "cfg.json")
         self.assertTrue(issubclass(fa_mine.DiskGuardError, ValueError))
 
-    def test_settings_equal_legacy(self):
-        for config in FA_CONFIGS:
-            self.assertEqual(self.ns["_legacy_disk_guard_settings"](config), fa_mine.disk_guard_settings(config), config)
-        self.assertEqual(fa_outcome(self.ns["_legacy_disk_guard_settings"], None), fa_outcome(fa_mine.disk_guard_settings, None))
+    def test_settings_equal_golden(self):
+        for config, want in FA_GOLDEN["settings"]:
+            self.assertEqual(want, list(fa_outcome(fa_mine.disk_guard_settings, config)), config)
 
-    def test_status_line_equals_legacy(self):
-        for config in FA_CONFIGS:
-            for found in FA_FOUNDS:
-                FA_STATE["found"] = found
-                self.assertEqual(self.ns["_legacy_disk_status_line"](config, "/home/user/state"), fa_mine.disk_status_line(config, found), (config, found))
+    def test_status_line_equals_golden(self):
+        for config, found, want in FA_GOLDEN["status"]:
+            self.assertEqual(want, list(fa_outcome(fa_mine.disk_status_line, config, tuple(found) if found else None)), (config, found))
 
     def test_no_io_or_clock_in_the_module(self):
         text = (FA_ROOT / "fleetkit" / "switchboard" / "facts.py").read_text()
@@ -93,17 +98,17 @@ class FactsParity(unittest.TestCase):
 
 class FactsCutover(unittest.TestCase):
     def setUp(self):
-        self.ns = fa_namespace(FA_CONSTS + FA_LEGACY + FA_WRAP)
+        self.ns = fa_namespace(FA_CONSTS + FA_WRAP)
 
-    def test_delegates_and_equals_legacy_when_fleetkit_imports(self):
+    def test_delegates_and_equals_golden(self):
         self.assertEqual(self.ns["_fleetkit_facts"]().__name__, "fleetkit.switchboard.facts")
-        for raw in FA_RAWS:
-            self.assertEqual(fa_outcome(self.ns["_legacy_validate_disk_guard"], raw, "c"), fa_outcome(self.ns["validate_disk_guard"], raw, "c"), raw)
-        for config in FA_CONFIGS:
-            self.assertEqual(self.ns["_legacy_disk_guard_settings"](config), self.ns["disk_guard_settings"](config))
-            for found in FA_FOUNDS:
-                FA_STATE["found"] = found
-                self.assertEqual(self.ns["_legacy_disk_status_line"](config, "/s"), self.ns["disk_status_line"](config, "/s"), (config, found))
+        for raw, want in FA_GOLDEN["validate"]:
+            self.assertEqual(want, list(fa_outcome(self.ns["validate_disk_guard"], raw, "cfg.json")), raw)
+        for config, want in FA_GOLDEN["settings"]:
+            self.assertEqual(want, list(fa_outcome(self.ns["disk_guard_settings"], config)), config)
+        for config, found, want in FA_GOLDEN["status"]:
+            FA_STATE["found"] = tuple(found) if found else None
+            self.assertEqual(want, list(fa_outcome(self.ns["disk_status_line"], config, "/home/user/state")), (config, found))
 
     def test_a_config_error_is_the_daemons_with_the_same_message(self):
         with self.assertRaises(FaConfigError) as ctx:
@@ -114,6 +119,8 @@ class FactsCutover(unittest.TestCase):
         seen = []
 
         class Fake:
+            DiskGuardError = ValueError
+
             @staticmethod
             def disk_guard_settings(config):
                 seen.append(config)
@@ -122,45 +129,51 @@ class FactsCutover(unittest.TestCase):
         self.assertEqual(self.ns["disk_guard_settings"]({"a": 1}), "from fleetkit")
         self.assertEqual(seen, [{"a": 1}])
 
-    def test_absent_fleetkit_answers_from_legacy_silently(self):
-        self.ns["_FLEETKIT_FACTS"][:] = [None]
-        FA_STATE["found"] = (30 * 10**9, 100 * 10**9)
-        err = io.StringIO()
-        with redirect_stderr(err):
-            self.assertEqual(self.ns["disk_guard_settings"]({}), {"min_free_gb": 50, "hard_free_gb": 10})
-            self.assertIn("LOW", self.ns["disk_status_line"]({}, "/s"))
-            self.assertIsNone(self.ns["validate_disk_guard"](None, "c"))
-        self.assertEqual(err.getvalue(), "")
-
-    def test_every_fleetkit_failure_is_said_and_legacy_answers(self):
+    def test_a_fleetkit_failure_propagates_with_its_message(self):
         class Broken:
+            class DiskGuardError(ValueError):
+                pass
+
             @staticmethod
             def disk_guard_settings(config):
                 raise RuntimeError("boom")
         self.ns["_FLEETKIT_FACTS"][:] = [Broken]
         err = io.StringIO()
         with redirect_stderr(err):
-            for _ in range(3):
-                self.assertEqual(self.ns["disk_guard_settings"]({}), {"min_free_gb": 50, "hard_free_gb": 10})
-        lines = err.getvalue().splitlines()
-        self.assertEqual(len(lines), 3)
-        self.assertIn("disk_guard_settings failed", lines[0])
-        self.assertIn("boom", lines[0])
+            with self.assertRaises(RuntimeError) as ctx:
+                self.ns["disk_guard_settings"]({})
+        self.assertEqual(str(ctx.exception), "boom")
+        self.assertEqual(err.getvalue(), "")
 
-    def test_a_bad_argument_raises_what_the_legacy_raises(self):
-        err = io.StringIO()
-        with redirect_stderr(err):
-            got = fa_outcome(self.ns["disk_guard_settings"], None)
-        self.assertEqual(got, fa_outcome(self.ns["_legacy_disk_guard_settings"], None))
-        self.assertEqual(got[0], "raise")
+    def test_an_absent_fleetkit_fails_loudly_naming_the_directory(self):
+        self.ns["_FLEETKIT_FACTS"][:] = []
+        saved = {k: v for k, v in sys.modules.items() if k == "fleetkit" or k.startswith("fleetkit.")}
+        for k in saved:
+            del sys.modules[k]
+        real_import = builtins.__import__
+
+        def refuse(name, *a, **kw):
+            if name.startswith("fleetkit"):
+                raise ModuleNotFoundError("No module named 'fleetkit'", name="fleetkit")
+            return real_import(name, *a, **kw)
+        try:
+            builtins.__import__ = refuse
+            with self.assertRaises(ImportError) as ctx:
+                self.ns["disk_guard_settings"]({})
+        finally:
+            builtins.__import__ = real_import
+            sys.modules.update(saved)
+        self.assertIn("fleetkit/", str(ctx.exception))
+        self.assertEqual(self.ns["_FLEETKIT_FACTS"], [])
 
     def test_an_unreadable_volume_answers_none(self):
         FA_STATE["found"] = None
         self.assertIsNone(self.ns["disk_status_line"]({}, "/s"))
 
-    def test_the_real_part_keeps_the_legacy_bodies_and_the_wrappers(self):
+    def test_the_real_part_has_no_legacy_bodies(self):
         text = (FA_ROOT / "bin" / "switchboard" / "facts.py").read_text()
-        for name in FA_LEGACY + ("validate_disk_guard", "disk_guard_settings", "disk_status_line"):
+        self.assertNotIn("_legacy_", text)
+        for name in ("validate_disk_guard", "disk_guard_settings", "disk_status_line"):
             self.assertRegex(text, r"(?m)^def %s\(" % name)
         self.assertIn("fleetkit.switchboard.facts", text)
 

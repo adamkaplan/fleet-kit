@@ -1,0 +1,690 @@
+{
+ "settings": [
+  [
+   {},
+   [
+    "ok",
+    {
+     "hard_free_gb": 10,
+     "min_free_gb": 50
+    }
+   ]
+  ],
+  [
+   {
+    "disk_guard": false
+   },
+   [
+    "ok",
+    null
+   ]
+  ],
+  [
+   {
+    "disk_guard": null
+   },
+   [
+    "ok",
+    {
+     "hard_free_gb": 10,
+     "min_free_gb": 50
+    }
+   ]
+  ],
+  [
+   {
+    "disk_guard": {
+     "min_free_gb": 20
+    }
+   },
+   [
+    "ok",
+    {
+     "hard_free_gb": 10,
+     "min_free_gb": 20
+    }
+   ]
+  ],
+  [
+   {
+    "disk_guard": {
+     "hard_free_gb": 3,
+     "prune": true
+    }
+   },
+   [
+    "ok",
+    {
+     "hard_free_gb": 3,
+     "min_free_gb": 50,
+     "prune": true
+    }
+   ]
+  ],
+  [
+   null,
+   [
+    "raise",
+    "'NoneType' object has no attribute 'get'"
+   ]
+  ]
+ ],
+ "status": [
+  [
+   {},
+   null,
+   [
+    "ok",
+    null
+   ]
+  ],
+  [
+   {},
+   [
+    238000000000,
+    1000000000000
+   ],
+   [
+    "ok",
+    "238 GB free (24%)"
+   ]
+  ],
+  [
+   {},
+   [
+    30000000000,
+    100000000000
+   ],
+   [
+    "ok",
+    "30 GB free (30%): LOW (below 50 GB; hard line 10 GB)"
+   ]
+  ],
+  [
+   {},
+   [
+    5000000000,
+    100000000000
+   ],
+   [
+    "ok",
+    "5 GB free (5%): VERY LOW (below 50 GB; hard line 10 GB)"
+   ]
+  ],
+  [
+   {},
+   [
+    0,
+    0
+   ],
+   [
+    "ok",
+    "0 GB free: VERY LOW (below 50 GB; hard line 10 GB)"
+   ]
+  ],
+  [
+   {},
+   [
+    1000000000,
+    0
+   ],
+   [
+    "ok",
+    "1 GB free: VERY LOW (below 50 GB; hard line 10 GB)"
+   ]
+  ],
+  [
+   {},
+   [
+    49999999999,
+    1000000000000
+   ],
+   [
+    "ok",
+    "49 GB free (5%): LOW (below 50 GB; hard line 10 GB)"
+   ]
+  ],
+  [
+   {
+    "disk_guard": false
+   },
+   null,
+   [
+    "ok",
+    null
+   ]
+  ],
+  [
+   {
+    "disk_guard": false
+   },
+   [
+    238000000000,
+    1000000000000
+   ],
+   [
+    "ok",
+    "238 GB free (24%)"
+   ]
+  ],
+  [
+   {
+    "disk_guard": false
+   },
+   [
+    30000000000,
+    100000000000
+   ],
+   [
+    "ok",
+    "30 GB free (30%)"
+   ]
+  ],
+  [
+   {
+    "disk_guard": false
+   },
+   [
+    5000000000,
+    100000000000
+   ],
+   [
+    "ok",
+    "5 GB free (5%)"
+   ]
+  ],
+  [
+   {
+    "disk_guard": false
+   },
+   [
+    0,
+    0
+   ],
+   [
+    "ok",
+    "0 GB free"
+   ]
+  ],
+  [
+   {
+    "disk_guard": false
+   },
+   [
+    1000000000,
+    0
+   ],
+   [
+    "ok",
+    "1 GB free"
+   ]
+  ],
+  [
+   {
+    "disk_guard": false
+   },
+   [
+    49999999999,
+    1000000000000
+   ],
+   [
+    "ok",
+    "49 GB free (5%)"
+   ]
+  ],
+  [
+   {
+    "disk_guard": null
+   },
+   null,
+   [
+    "ok",
+    null
+   ]
+  ],
+  [
+   {
+    "disk_guard": null
+   },
+   [
+    238000000000,
+    1000000000000
+   ],
+   [
+    "ok",
+    "238 GB free (24%)"
+   ]
+  ],
+  [
+   {
+    "disk_guard": null
+   },
+   [
+    30000000000,
+    100000000000
+   ],
+   [
+    "ok",
+    "30 GB free (30%): LOW (below 50 GB; hard line 10 GB)"
+   ]
+  ],
+  [
+   {
+    "disk_guard": null
+   },
+   [
+    5000000000,
+    100000000000
+   ],
+   [
+    "ok",
+    "5 GB free (5%): VERY LOW (below 50 GB; hard line 10 GB)"
+   ]
+  ],
+  [
+   {
+    "disk_guard": null
+   },
+   [
+    0,
+    0
+   ],
+   [
+    "ok",
+    "0 GB free: VERY LOW (below 50 GB; hard line 10 GB)"
+   ]
+  ],
+  [
+   {
+    "disk_guard": null
+   },
+   [
+    1000000000,
+    0
+   ],
+   [
+    "ok",
+    "1 GB free: VERY LOW (below 50 GB; hard line 10 GB)"
+   ]
+  ],
+  [
+   {
+    "disk_guard": null
+   },
+   [
+    49999999999,
+    1000000000000
+   ],
+   [
+    "ok",
+    "49 GB free (5%): LOW (below 50 GB; hard line 10 GB)"
+   ]
+  ],
+  [
+   {
+    "disk_guard": {
+     "min_free_gb": 20
+    }
+   },
+   null,
+   [
+    "ok",
+    null
+   ]
+  ],
+  [
+   {
+    "disk_guard": {
+     "min_free_gb": 20
+    }
+   },
+   [
+    238000000000,
+    1000000000000
+   ],
+   [
+    "ok",
+    "238 GB free (24%)"
+   ]
+  ],
+  [
+   {
+    "disk_guard": {
+     "min_free_gb": 20
+    }
+   },
+   [
+    30000000000,
+    100000000000
+   ],
+   [
+    "ok",
+    "30 GB free (30%)"
+   ]
+  ],
+  [
+   {
+    "disk_guard": {
+     "min_free_gb": 20
+    }
+   },
+   [
+    5000000000,
+    100000000000
+   ],
+   [
+    "ok",
+    "5 GB free (5%): VERY LOW (below 20 GB; hard line 10 GB)"
+   ]
+  ],
+  [
+   {
+    "disk_guard": {
+     "min_free_gb": 20
+    }
+   },
+   [
+    0,
+    0
+   ],
+   [
+    "ok",
+    "0 GB free: VERY LOW (below 20 GB; hard line 10 GB)"
+   ]
+  ],
+  [
+   {
+    "disk_guard": {
+     "min_free_gb": 20
+    }
+   },
+   [
+    1000000000,
+    0
+   ],
+   [
+    "ok",
+    "1 GB free: VERY LOW (below 20 GB; hard line 10 GB)"
+   ]
+  ],
+  [
+   {
+    "disk_guard": {
+     "min_free_gb": 20
+    }
+   },
+   [
+    49999999999,
+    1000000000000
+   ],
+   [
+    "ok",
+    "49 GB free (5%)"
+   ]
+  ],
+  [
+   {
+    "disk_guard": {
+     "hard_free_gb": 3,
+     "prune": true
+    }
+   },
+   null,
+   [
+    "ok",
+    null
+   ]
+  ],
+  [
+   {
+    "disk_guard": {
+     "hard_free_gb": 3,
+     "prune": true
+    }
+   },
+   [
+    238000000000,
+    1000000000000
+   ],
+   [
+    "ok",
+    "238 GB free (24%)"
+   ]
+  ],
+  [
+   {
+    "disk_guard": {
+     "hard_free_gb": 3,
+     "prune": true
+    }
+   },
+   [
+    30000000000,
+    100000000000
+   ],
+   [
+    "ok",
+    "30 GB free (30%): LOW (below 50 GB; hard line 3 GB)"
+   ]
+  ],
+  [
+   {
+    "disk_guard": {
+     "hard_free_gb": 3,
+     "prune": true
+    }
+   },
+   [
+    5000000000,
+    100000000000
+   ],
+   [
+    "ok",
+    "5 GB free (5%): LOW (below 50 GB; hard line 3 GB)"
+   ]
+  ],
+  [
+   {
+    "disk_guard": {
+     "hard_free_gb": 3,
+     "prune": true
+    }
+   },
+   [
+    0,
+    0
+   ],
+   [
+    "ok",
+    "0 GB free: VERY LOW (below 50 GB; hard line 3 GB)"
+   ]
+  ],
+  [
+   {
+    "disk_guard": {
+     "hard_free_gb": 3,
+     "prune": true
+    }
+   },
+   [
+    1000000000,
+    0
+   ],
+   [
+    "ok",
+    "1 GB free: VERY LOW (below 50 GB; hard line 3 GB)"
+   ]
+  ],
+  [
+   {
+    "disk_guard": {
+     "hard_free_gb": 3,
+     "prune": true
+    }
+   },
+   [
+    49999999999,
+    1000000000000
+   ],
+   [
+    "ok",
+    "49 GB free (5%): LOW (below 50 GB; hard line 3 GB)"
+   ]
+  ]
+ ],
+ "validate": [
+  [
+   null,
+   [
+    "ok",
+    null
+   ]
+  ],
+  [
+   false,
+   [
+    "ok",
+    null
+   ]
+  ],
+  [
+   true,
+   [
+    "raise",
+    "cfg.json: 'disk_guard' must be false, null or an object, got True"
+   ]
+  ],
+  [
+   {},
+   [
+    "ok",
+    null
+   ]
+  ],
+  [
+   [],
+   [
+    "raise",
+    "cfg.json: 'disk_guard' must be false, null or an object, got []"
+   ]
+  ],
+  [
+   "x",
+   [
+    "raise",
+    "cfg.json: 'disk_guard' must be false, null or an object, got 'x'"
+   ]
+  ],
+  [
+   5,
+   [
+    "raise",
+    "cfg.json: 'disk_guard' must be false, null or an object, got 5"
+   ]
+  ],
+  [
+   {
+    "hard_free_gb": 5,
+    "min_free_gb": 20
+   },
+   [
+    "ok",
+    null
+   ]
+  ],
+  [
+   {
+    "hard_free_gb": 20,
+    "min_free_gb": 5
+   },
+   [
+    "raise",
+    "cfg.json: 'disk_guard.hard_free_gb' (20) must not be more than 'min_free_gb' (5)"
+   ]
+  ],
+  [
+   {
+    "hard_free_gb": 60
+   },
+   [
+    "raise",
+    "cfg.json: 'disk_guard.hard_free_gb' (60) must not be more than 'min_free_gb' (50)"
+   ]
+  ],
+  [
+   {
+    "min_free_gb": -1
+   },
+   [
+    "raise",
+    "cfg.json: 'disk_guard.min_free_gb' must be a number of gigabytes of at least 0, got -1"
+   ]
+  ],
+  [
+   {
+    "min_free_gb": true
+   },
+   [
+    "raise",
+    "cfg.json: 'disk_guard.min_free_gb' must be a number of gigabytes of at least 0, got True"
+   ]
+  ],
+  [
+   {
+    "min_free_gb": "5"
+   },
+   [
+    "raise",
+    "cfg.json: 'disk_guard.min_free_gb' must be a number of gigabytes of at least 0, got '5'"
+   ]
+  ],
+  [
+   {
+    "prune": true
+   },
+   [
+    "ok",
+    null
+   ]
+  ],
+  [
+   {
+    "prune": "yes"
+   },
+   [
+    "raise",
+    "cfg.json: 'disk_guard.prune' must be true or false, got 'yes'"
+   ]
+  ],
+  [
+   {
+    "min_free_gb": 1.5,
+    "prune": false
+   },
+   [
+    "raise",
+    "cfg.json: 'disk_guard.hard_free_gb' (10) must not be more than 'min_free_gb' (1.5)"
+   ]
+  ],
+  [
+   {
+    "alpha": 2,
+    "bogus": 1
+   },
+   [
+    "raise",
+    "cfg.json: 'disk_guard' has unknown key(s) alpha, bogus (it takes min_free_gb, hard_free_gb, prune)"
+   ]
+  ],
+  [
+   {
+    "hard_free_gb": 0,
+    "min_free_gb": 0
+   },
+   [
+    "ok",
+    null
+   ]
+  ]
+ ]
+}
