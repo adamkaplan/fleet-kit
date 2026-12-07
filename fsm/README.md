@@ -27,7 +27,9 @@ Python engine in `fleetkit/fsm/` reads tables from `fleetkit/fsm/tables/`.
 `tools/fsm_table_decisions.py --write` generates `fleetkit/fsm/tables/decisions.py` (`--check` fails on drift): one row
 `(state, event, next_state, output)` per input of the python machine, sorted, with `SPEC_SHA256` the sha256 of the
 text of the row lines. Each name is the lowerCamelCase values of the fields joined with `.` in declared order, equal
-to the Lean constructor name:
+to the Lean constructor name. `--assemble` (rows on stdin, canonical module on stdout) is the path the Lean exporter will use:
+it only frames and hashes rows that match the four-field ASCII shape and never compares them with the python machine;
+`--check`, run afterwards, is what compares the committed file with the machine.
 
 - event: the command, then its argument if it takes one (`dispatch`, `grantGo.cos`, `supersede.noGo`).
 - state: `closed.go.budgetLeft.ledger`, each flag `false` or `true`; the ledger is `empty` or its decisions

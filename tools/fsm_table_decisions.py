@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate (--write) or check (--check) fleetkit/fsm/tables/decisions.py from the python governance machine.
+"""Generate (--write), check (--check) or assemble from Lean rows on stdin (--assemble) fleetkit/fsm/tables/decisions.py from the python governance machine.
 
 The table is every (state, event) of the machine's real input space (40 states x 21 events = 840 rows), each run
 through fleetkit.fsm4 step. The flattening rule for state, event and output names (the contract for the Lean
@@ -7,6 +7,7 @@ exporter) lives in one place: the "Table names" section of fsm/README.md.
 Rows are sorted; the file is ASCII with a final newline. Stdlib only.
 """
 import hashlib
+import re
 import sys
 from pathlib import Path
 
@@ -71,16 +72,39 @@ def rows_text(table):
     return "".join("    (%s),\n" % ", ".join('"%s"' % c for c in r) for r in table)
 
 
-def render():
-    body = rows_text(rows())
+def render_module(text):
+    """The one place that frames the canonical file: banner, SPEC, SPEC_SHA256 over the ROWS text, ROWS."""
+    body = "".join("    %s\n" % line.strip() for line in text.splitlines() if line.strip())
     sha = hashlib.sha256(body.encode("ascii")).hexdigest()
     return '%sSPEC = "decisions"\nSPEC_SHA256 = "%s"\nROWS = (\n%s)\n' % (BANNER, sha, body)
 
 
+def render():
+    return render_module(rows_text(rows()))
+
+
+ROW_SHAPE = re.compile(r'\("[^",]+"(, "[^",]+"){3}\),')
+
+
+def assemble():
+    text = sys.stdin.read()
+    if not text.strip():
+        print("assemble: no rows on stdin", file=sys.stderr)
+        return 1
+    for line in text.splitlines():
+        if line.strip() and not (line.strip().isascii() and ROW_SHAPE.fullmatch(line.strip())):
+            print("assemble: not an ASCII four-field row: %s" % ascii(line.strip())[1:-1], file=sys.stderr)
+            return 1
+    sys.stdout.write(render_module(text))
+    return 0
+
+
 def main(argv):
-    if argv not in (["--write"], ["--check"]):
-        print("usage: fsm_table_decisions.py --write | --check", file=sys.stderr)
+    if argv not in (["--write"], ["--check"], ["--assemble"]):
+        print("usage: fsm_table_decisions.py --write | --check | --assemble (rows on stdin)", file=sys.stderr)
         return 2
+    if argv == ["--assemble"]:
+        return assemble()
     text = render()
     if argv == ["--write"]:
         TARGET.write_text(text, encoding="ascii")
