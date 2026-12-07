@@ -72,11 +72,12 @@ def rows_text(table):
     return "".join("    (%s),\n" % ", ".join('"%s"' % c for c in r) for r in table)
 
 
-def render_module(text):
-    """The one place that frames the canonical file: banner, SPEC, SPEC_SHA256 over the ROWS text, ROWS."""
+def render_module(text, spec="decisions", banner=BANNER):
+    """The one place that frames the canonical file: banner, SPEC, SPEC_SHA256 over the ROWS text, ROWS.
+    Another generated table passes its own `spec` and `banner`; the framing and the hash stay here."""
     body = "".join("    %s\n" % line.strip() for line in text.splitlines() if line.strip())
     sha = hashlib.sha256(body.encode("ascii")).hexdigest()
-    return '%sSPEC = "decisions"\nSPEC_SHA256 = "%s"\nROWS = (\n%s)\n' % (BANNER, sha, body)
+    return '%sSPEC = "%s"\nSPEC_SHA256 = "%s"\nROWS = (\n%s)\n' % (banner, spec, sha, body)
 
 
 def render():
