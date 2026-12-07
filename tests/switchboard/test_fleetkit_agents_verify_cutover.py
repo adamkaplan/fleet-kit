@@ -1,4 +1,4 @@
-"""bin/switchboard/agents_verify.py: the functions fk-t50 extracted delegate to fleetkit.switchboard.agents_verify and fall back to their `_legacy_` bodies."""
+"""bin/switchboard/agents_verify.py: the functions fk-t50 extracted delegate to fleetkit.switchboard.agents_verify and answer with no legacy fallback: an import failure is an ImportError naming fleetkit/ (Phase 3)."""
 from __future__ import annotations
 
 import ast
@@ -28,7 +28,7 @@ def avc_module():
     for node in ast.parse(text).body:
         name = getattr(node, "name", None)
         if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and name is not None and (
-                name in AVC_PURE or name.startswith(("_legacy_", "_fleetkit", "_via_fleetkit")) or name == "RehearseError"):
+                name in AVC_PURE or name.startswith(("_fleetkit", "_via_fleetkit")) or name == "RehearseError"):
             exec(compile(ast.get_source_segment(text, node), name, "exec"), ns)
         elif isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name) and (
                 node.targets[0].id.startswith(("REHEARSE_", "_FLEETKIT_", "MARKER", "MERGE_REF", "_RULE", "_MAP", "COMMENT", "PLAN")) or node.targets[0].id == "EXPECTED_AGENTS"):
@@ -45,6 +45,8 @@ def avc_outcome(fn, *args):
 
 class AvcBroken:
     """A fleetkit stand-in whose every function fails."""
+    RehearseError = type("AvcFleetkitRehearseError", (Exception,), {})
+
     def __getattr__(self, name):
         if name.startswith("__"):
             raise AttributeError(name)
@@ -59,16 +61,17 @@ class AvcDelegates(unittest.TestCase):
         self.av = avc_module()
         self.av._FLEETKIT_AGENTS_VERIFY[:] = []
 
-    def test_every_extracted_function_has_a_wrapper_and_a_legacy_body(self):
+    def test_every_extracted_function_has_a_wrapper_and_no_legacy_body(self):
         for name in AVC_PURE:
             self.assertTrue(callable(getattr(self.av, name)), name)
-            self.assertTrue(callable(getattr(self.av, "_legacy_" + name)), name)
+            self.assertFalse(hasattr(self.av, "_legacy_" + name), name)
             self.assertTrue(hasattr(avc_mine, name), name)
+        self.assertNotIn("_legacy_", AVC_PATH.read_text())
 
-    def test_the_module_resolves_and_answers_like_legacy(self):
+    def test_the_module_resolves_and_answers_like_fleetkit(self):
         self.assertIs(self.av._fleetkit_agents_verify(), sys.modules["fleetkit.switchboard.agents_verify"])
-        self.assertEqual(self.av.rehearse_parse_plan(AVC_PLAN), self.av._legacy_rehearse_parse_plan(AVC_PLAN))
-        self.assertEqual(self.av.edit_one_line(" a  b " * 100), self.av._legacy_edit_one_line(" a  b " * 100))
+        self.assertEqual(self.av.rehearse_parse_plan(AVC_PLAN), avc_mine.rehearse_parse_plan(AVC_PLAN))
+        self.assertEqual(self.av.edit_one_line(" a  b " * 100), avc_mine.edit_one_line(" a  b " * 100))
         self.assertEqual(self.av.marked_name("x <!-- fleet-switchboard:from=lane-1 -->"), "lane-1")
 
     def test_every_wrapper_reaches_fleetkit(self):
@@ -82,63 +85,58 @@ class AvcDelegates(unittest.TestCase):
                 return call
         self.av._FLEETKIT_AGENTS_VERIFY[:] = [Spy()]
         for name in AVC_PURE:
-            argc = getattr(self.av, "_legacy_" + name).__code__.co_argcount
+            argc = getattr(avc_mine, name).__code__.co_argcount
             self.assertEqual(getattr(self.av, name)(*([""] * argc)), "spy", name)
         self.assertEqual(sorted(seen), sorted(AVC_PURE))
 
 
-class AvcFallsBack(unittest.TestCase):
+class AvcFailsLoudly(unittest.TestCase):
     def setUp(self):
         self.av = avc_module()
 
-    def test_absent_fleetkit_answers_from_legacy_silently(self):
-        self.av._FLEETKIT_AGENTS_VERIFY[:] = [None]
-        err = io.StringIO()
-        with redirect_stderr(err):
-            got = self.av.rehearse_parse_plan(AVC_PLAN)
-        self.assertEqual(got, self.av._legacy_rehearse_parse_plan(AVC_PLAN))
-        self.assertEqual(err.getvalue(), "")
-
-    def test_a_fleetkit_failure_is_said_and_legacy_answers(self):
+    def test_a_fleetkit_failure_propagates_and_is_not_answered_elsewhere(self):
         self.av._FLEETKIT_AGENTS_VERIFY[:] = [AvcBroken()]
         err = io.StringIO()
-        with redirect_stderr(err):
-            got = self.av.merge_ref_line("main", ["a" * 40], "b" * 40, "stale")
-        self.assertEqual(got, self.av._legacy_merge_ref_line("main", ["a" * 40], "b" * 40, "stale"))
-        self.assertIn("fleetkit merge_ref_line failed", err.getvalue())
+        with redirect_stderr(err), self.assertRaises(RuntimeError) as ctx:
+            self.av.merge_ref_line("main", ["a" * 40], "b" * 40, "stale")
+        self.assertEqual(str(ctx.exception), "planted")
+        self.assertEqual(err.getvalue(), "")
 
-    def test_a_missing_fleetkit_function_falls_back(self):
+    def test_a_missing_fleetkit_function_is_an_error(self):
         self.av._FLEETKIT_AGENTS_VERIFY[:] = [type("Empty", (), {})]
-        self.assertEqual(self.av.agent_body("a\n---\nbody"), "body")
+        with self.assertRaises(AttributeError):
+            self.av.agent_body("a\n---\nbody")
 
-    def test_the_daemons_own_error_class_is_raised(self):
+    def test_the_daemons_own_error_class_is_raised_with_the_same_message(self):
         big = "x" * 200001
         self.av._FLEETKIT_AGENTS_VERIFY[:] = [avc_mine]
         got = avc_outcome(self.av.rehearse_find_block, big)
         self.assertEqual(got[:2], ("raise", "RehearseError"))
-        with self.assertRaises(self.av.RehearseError):
+        with self.assertRaises(self.av.RehearseError) as ctx:
             self.av.rehearse_find_block(big)
-        self.av._FLEETKIT_AGENTS_VERIFY[:] = [AvcBroken()]
-        with redirect_stderr(io.StringIO()), self.assertRaises(self.av.RehearseError):
-            self.av.rehearse_find_block(big)
+        self.assertNotIsInstance(ctx.exception, avc_mine.RehearseError)
+        with self.assertRaises(avc_mine.RehearseError) as theirs:
+            avc_mine.rehearse_find_block(big)
+        self.assertEqual(str(ctx.exception), str(theirs.exception))
 
-    def test_an_import_failure_other_than_absence_is_said(self):
+    def test_an_import_failure_raises_naming_the_fleetkit_directory(self):
         import builtins
         self.av._FLEETKIT_AGENTS_VERIFY[:] = []
         real = builtins.__import__
 
         def refuse(name, *a, **k):
             if name.startswith("fleetkit.switchboard.agents_verify"):
-                raise ImportError("planted")
+                raise ModuleNotFoundError("planted", name="fleetkit")
             return real(name, *a, **k)
         err = io.StringIO()
         builtins.__import__ = refuse
         try:
-            with redirect_stderr(err):
-                self.assertIsNone(self.av._fleetkit_agents_verify())
+            with redirect_stderr(err), self.assertRaises(ImportError) as ctx:
+                self.av._fleetkit_agents_verify()
         finally:
             builtins.__import__ = real
-        self.assertIn("did not import", err.getvalue())
+        self.assertIn("fleetkit/", str(ctx.exception))
+        self.assertEqual(self.av._FLEETKIT_AGENTS_VERIFY, [])
 
 
 if __name__ == "__main__":
