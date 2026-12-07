@@ -1,0 +1,1592 @@
+{
+"bad_pattern": [
+{
+"fn": "sweep_says_waiting",
+"out": [
+"raise",
+"AttributeError",
+"'NoneType' object has no attribute 'finditer'"
+],
+"text": "waiting on the owner"
+},
+{
+"fn": "sweep_says_waiting",
+"out": [
+"ok",
+false
+],
+"text": 5
+},
+{
+"fn": "sweep_says_waiting_strong",
+"out": [
+"raise",
+"AttributeError",
+"'NoneType' object has no attribute 'finditer'"
+],
+"text": "waiting on the owner"
+},
+{
+"fn": "sweep_says_waiting_strong",
+"out": [
+"ok",
+false
+],
+"text": 5
+}
+],
+"builders": [
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner"
+],
+"out": [
+"ok",
+[
+"(?<![\\w])(?:(?:held\\ for|hold\\ for|waiting\\ on|waits\\ on|awaiting|blocked\\ on|pending|needs)\\s+(?:the\\ owner)|(?:the\\ owner)\\s+to\\s+(?:review|approve|decide|merge|answer)|for\\s+(?:the\\ owner)'s\\s+review)(?![\\w])",
+34
+]
+]
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": [
+"ok",
+[
+"(?<![\\w])(?:(?:held\\ for|hold\\ for|waiting\\ on|waits\\ on|awaiting|blocked\\ on|pending|needs)\\s+(?:the\\ owner|@login)|(?:the\\ owner|@login)\\s+to\\s+(?:review|approve|decide|merge|answer)|for\\s+(?:the\\ owner|@login)'s\\s+review)(?![\\w])",
+34
+]
+]
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"a.b"
+],
+"out": [
+"ok",
+[
+"(?<![\\w])(?:(?:held\\ for|hold\\ for|waiting\\ on|waits\\ on|awaiting|blocked\\ on|pending|needs)\\s+(?:a\\.b)|(?:a\\.b)\\s+to\\s+(?:review|approve|decide|merge|answer)|for\\s+(?:a\\.b)'s\\s+review)(?![\\w])",
+34
+]
+]
+},
+{
+"builder": "sweep_phrase_re",
+"names": [],
+"out": [
+"ok",
+[
+"(?<![\\w])(?:(?:held\\ for|hold\\ for|waiting\\ on|waits\\ on|awaiting|blocked\\ on|pending|needs)\\s+(?:)|(?:)\\s+to\\s+(?:review|approve|decide|merge|answer)|for\\s+(?:)'s\\s+review)(?![\\w])",
+34
+]
+]
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"x|y"
+],
+"out": [
+"ok",
+[
+"(?<![\\w])(?:(?:held\\ for|hold\\ for|waiting\\ on|waits\\ on|awaiting|blocked\\ on|pending|needs)\\s+(?:x\\|y)|(?:x\\|y)\\s+to\\s+(?:review|approve|decide|merge|answer)|for\\s+(?:x\\|y)'s\\s+review)(?![\\w])",
+34
+]
+]
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+5
+],
+"out": [
+"raise",
+"TypeError",
+"decoding to str: need a bytes-like object, int found"
+]
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner"
+],
+"out": [
+"ok",
+[
+"(?<![\\w])(?:(?:waiting\\ on|waits\\ on|held\\ for)\\s+(?:the\\ owner)|needs\\s+(?:the\\ owner)'s\\s+(?:decision|yes|answer|approval|review|ok)|for\\s+(?:the\\ owner)'s\\s+review)(?![\\w])",
+34
+]
+]
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": [
+"ok",
+[
+"(?<![\\w])(?:(?:waiting\\ on|waits\\ on|held\\ for)\\s+(?:the\\ owner|@login)|needs\\s+(?:the\\ owner|@login)'s\\s+(?:decision|yes|answer|approval|review|ok)|for\\s+(?:the\\ owner|@login)'s\\s+review)(?![\\w])",
+34
+]
+]
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"a.b"
+],
+"out": [
+"ok",
+[
+"(?<![\\w])(?:(?:waiting\\ on|waits\\ on|held\\ for)\\s+(?:a\\.b)|needs\\s+(?:a\\.b)'s\\s+(?:decision|yes|answer|approval|review|ok)|for\\s+(?:a\\.b)'s\\s+review)(?![\\w])",
+34
+]
+]
+},
+{
+"builder": "sweep_strong_re",
+"names": [],
+"out": [
+"ok",
+[
+"(?<![\\w])(?:(?:waiting\\ on|waits\\ on|held\\ for)\\s+(?:)|needs\\s+(?:)'s\\s+(?:decision|yes|answer|approval|review|ok)|for\\s+(?:)'s\\s+review)(?![\\w])",
+34
+]
+]
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"x|y"
+],
+"out": [
+"ok",
+[
+"(?<![\\w])(?:(?:waiting\\ on|waits\\ on|held\\ for)\\s+(?:x\\|y)|needs\\s+(?:x\\|y)'s\\s+(?:decision|yes|answer|approval|review|ok)|for\\s+(?:x\\|y)'s\\s+review)(?![\\w])",
+34
+]
+]
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+5
+],
+"out": [
+"raise",
+"TypeError",
+"decoding to str: need a bytes-like object, int found"
+]
+}
+],
+"readers": [
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner"
+],
+"out": true,
+"reader": "sweep_says_waiting",
+"text": "waiting on the owner"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner"
+],
+"out": true,
+"reader": "sweep_says_waiting_strong",
+"text": "waiting on the owner"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner"
+],
+"out": false,
+"reader": "sweep_says_waiting",
+"text": "Not waiting on the owner"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "Not waiting on the owner"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner"
+],
+"out": false,
+"reader": "sweep_says_waiting",
+"text": "no longer needs the owner's decision"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "no longer needs the owner's decision"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner"
+],
+"out": true,
+"reader": "sweep_says_waiting",
+"text": "held for the owner."
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner"
+],
+"out": true,
+"reader": "sweep_says_waiting_strong",
+"text": "held for the owner."
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner"
+],
+"out": true,
+"reader": "sweep_says_waiting",
+"text": "If we agree this is held for the owner"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "If we agree this is held for the owner"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner"
+],
+"out": true,
+"reader": "sweep_says_waiting",
+"text": "held for the owner, if you agree"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner"
+],
+"out": true,
+"reader": "sweep_says_waiting_strong",
+"text": "held for the owner, if you agree"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner"
+],
+"out": true,
+"reader": "sweep_says_waiting",
+"text": "held for the owner. deferred"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner"
+],
+"out": true,
+"reader": "sweep_says_waiting_strong",
+"text": "held for the owner. deferred"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner"
+],
+"out": true,
+"reader": "sweep_says_waiting",
+"text": "held for the owner deferred"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "held for the owner deferred"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner"
+],
+"out": true,
+"reader": "sweep_says_waiting",
+"text": "needs the owner to review"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "needs the owner to review"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner"
+],
+"out": true,
+"reader": "sweep_says_waiting",
+"text": "for the owner\u2019s review"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner"
+],
+"out": true,
+"reader": "sweep_says_waiting_strong",
+"text": "for the owner\u2019s review"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner"
+],
+"out": true,
+"reader": "sweep_says_waiting",
+"text": "needs the owner's OK"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner"
+],
+"out": true,
+"reader": "sweep_says_waiting_strong",
+"text": "needs the owner's OK"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner"
+],
+"out": false,
+"reader": "sweep_says_waiting",
+"text": "`waiting on the owner`"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "`waiting on the owner`"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner"
+],
+"out": false,
+"reader": "sweep_says_waiting",
+"text": "```\nwaiting on the owner\n```"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "```\nwaiting on the owner\n```"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner"
+],
+"out": false,
+"reader": "sweep_says_waiting",
+"text": "> waiting on the owner\nnothing"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "> waiting on the owner\nnothing"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner"
+],
+"out": true,
+"reader": "sweep_says_waiting",
+"text": "he said: waiting on the owner"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "he said: waiting on the owner"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner"
+],
+"out": true,
+"reader": "sweep_says_waiting",
+"text": "Pending the owner. Awaiting @login"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "Pending the owner. Awaiting @login"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner"
+],
+"out": false,
+"reader": "sweep_says_waiting",
+"text": "awaiting @login to approve"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "awaiting @login to approve"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner"
+],
+"out": false,
+"reader": "sweep_says_waiting",
+"text": "was waiting on the owner"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "was waiting on the owner"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner"
+],
+"out": false,
+"reader": "sweep_says_waiting",
+"text": ""
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": ""
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner"
+],
+"out": false,
+"reader": "sweep_says_waiting",
+"text": "plain text"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "plain text"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner"
+],
+"out": false,
+"reader": "sweep_says_waiting",
+"text": null
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": null
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner"
+],
+"out": false,
+"reader": "sweep_says_waiting",
+"text": 5
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": 5
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner"
+],
+"out": true,
+"reader": "sweep_says_waiting",
+"text": "x\nwaiting on the owner"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner"
+],
+"out": true,
+"reader": "sweep_says_waiting_strong",
+"text": "x\nwaiting on the owner"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner"
+],
+"out": true,
+"reader": "sweep_says_waiting",
+"text": "v3.3, waiting on the owner"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner"
+],
+"out": true,
+"reader": "sweep_says_waiting_strong",
+"text": "v3.3, waiting on the owner"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner"
+],
+"out": true,
+"reader": "sweep_says_waiting",
+"text": "blocked on the owner; parked later"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "blocked on the owner; parked later"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": true,
+"reader": "sweep_says_waiting",
+"text": "waiting on the owner"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": true,
+"reader": "sweep_says_waiting_strong",
+"text": "waiting on the owner"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": false,
+"reader": "sweep_says_waiting",
+"text": "Not waiting on the owner"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "Not waiting on the owner"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": false,
+"reader": "sweep_says_waiting",
+"text": "no longer needs the owner's decision"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "no longer needs the owner's decision"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": true,
+"reader": "sweep_says_waiting",
+"text": "held for the owner."
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": true,
+"reader": "sweep_says_waiting_strong",
+"text": "held for the owner."
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": true,
+"reader": "sweep_says_waiting",
+"text": "If we agree this is held for the owner"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "If we agree this is held for the owner"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": true,
+"reader": "sweep_says_waiting",
+"text": "held for the owner, if you agree"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": true,
+"reader": "sweep_says_waiting_strong",
+"text": "held for the owner, if you agree"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": true,
+"reader": "sweep_says_waiting",
+"text": "held for the owner. deferred"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": true,
+"reader": "sweep_says_waiting_strong",
+"text": "held for the owner. deferred"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": true,
+"reader": "sweep_says_waiting",
+"text": "held for the owner deferred"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "held for the owner deferred"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": true,
+"reader": "sweep_says_waiting",
+"text": "needs the owner to review"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "needs the owner to review"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": true,
+"reader": "sweep_says_waiting",
+"text": "for the owner\u2019s review"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": true,
+"reader": "sweep_says_waiting_strong",
+"text": "for the owner\u2019s review"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": true,
+"reader": "sweep_says_waiting",
+"text": "needs the owner's OK"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": true,
+"reader": "sweep_says_waiting_strong",
+"text": "needs the owner's OK"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": false,
+"reader": "sweep_says_waiting",
+"text": "`waiting on the owner`"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "`waiting on the owner`"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": false,
+"reader": "sweep_says_waiting",
+"text": "```\nwaiting on the owner\n```"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "```\nwaiting on the owner\n```"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": false,
+"reader": "sweep_says_waiting",
+"text": "> waiting on the owner\nnothing"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "> waiting on the owner\nnothing"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": true,
+"reader": "sweep_says_waiting",
+"text": "he said: waiting on the owner"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "he said: waiting on the owner"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": true,
+"reader": "sweep_says_waiting",
+"text": "Pending the owner. Awaiting @login"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "Pending the owner. Awaiting @login"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": true,
+"reader": "sweep_says_waiting",
+"text": "awaiting @login to approve"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "awaiting @login to approve"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": false,
+"reader": "sweep_says_waiting",
+"text": "was waiting on the owner"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "was waiting on the owner"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": false,
+"reader": "sweep_says_waiting",
+"text": ""
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": ""
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": false,
+"reader": "sweep_says_waiting",
+"text": "plain text"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "plain text"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": false,
+"reader": "sweep_says_waiting",
+"text": null
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": null
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": false,
+"reader": "sweep_says_waiting",
+"text": 5
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": 5
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": true,
+"reader": "sweep_says_waiting",
+"text": "x\nwaiting on the owner"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": true,
+"reader": "sweep_says_waiting_strong",
+"text": "x\nwaiting on the owner"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": true,
+"reader": "sweep_says_waiting",
+"text": "v3.3, waiting on the owner"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": true,
+"reader": "sweep_says_waiting_strong",
+"text": "v3.3, waiting on the owner"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": true,
+"reader": "sweep_says_waiting",
+"text": "blocked on the owner; parked later"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"the owner",
+"@login"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "blocked on the owner; parked later"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting",
+"text": "waiting on the owner"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "waiting on the owner"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting",
+"text": "Not waiting on the owner"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "Not waiting on the owner"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting",
+"text": "no longer needs the owner's decision"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "no longer needs the owner's decision"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting",
+"text": "held for the owner."
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "held for the owner."
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting",
+"text": "If we agree this is held for the owner"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "If we agree this is held for the owner"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting",
+"text": "held for the owner, if you agree"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "held for the owner, if you agree"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting",
+"text": "held for the owner. deferred"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "held for the owner. deferred"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting",
+"text": "held for the owner deferred"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "held for the owner deferred"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting",
+"text": "needs the owner to review"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "needs the owner to review"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting",
+"text": "for the owner\u2019s review"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "for the owner\u2019s review"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting",
+"text": "needs the owner's OK"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "needs the owner's OK"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting",
+"text": "`waiting on the owner`"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "`waiting on the owner`"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting",
+"text": "```\nwaiting on the owner\n```"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "```\nwaiting on the owner\n```"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting",
+"text": "> waiting on the owner\nnothing"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "> waiting on the owner\nnothing"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting",
+"text": "he said: waiting on the owner"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "he said: waiting on the owner"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting",
+"text": "Pending the owner. Awaiting @login"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "Pending the owner. Awaiting @login"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting",
+"text": "awaiting @login to approve"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "awaiting @login to approve"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting",
+"text": "was waiting on the owner"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "was waiting on the owner"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting",
+"text": ""
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": ""
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting",
+"text": "plain text"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "plain text"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting",
+"text": null
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": null
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting",
+"text": 5
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": 5
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting",
+"text": "x\nwaiting on the owner"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "x\nwaiting on the owner"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting",
+"text": "v3.3, waiting on the owner"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "v3.3, waiting on the owner"
+},
+{
+"builder": "sweep_phrase_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting",
+"text": "blocked on the owner; parked later"
+},
+{
+"builder": "sweep_strong_re",
+"names": [
+"a.b"
+],
+"out": false,
+"reader": "sweep_says_waiting_strong",
+"text": "blocked on the owner; parked later"
+}
+]
+}

@@ -30,7 +30,6 @@ SWEEP_KINDS = {"S6a": "first-line marker without the merge-captain label (our PR
                "S10": "a charter recorded by two orchestrators in the registry (the lane of its pull requests is unknown)"}
 SWEEP_KINDS["S11"] = "gate fail-opens of a repository over the rate in an hour (merges and readies went through unchecked)"   # ask #2216: read from the shim's gate spool
 SWEEP_DEFAULTS["failopen_per_hour"] = 20   # ask #2216: more gate fail-opens of one repository than this in an hour is one S11 finding (setting `sweep.failopen_per_hour`)
-SWEEP_WAIT_VERBS = ("held for", "hold for", "waiting on", "waits on", "awaiting", "blocked on", "pending", "needs")
 
 
 def validate_sweep_config(config, source):
@@ -74,31 +73,59 @@ def validate_sweep_config(config, source):
     config["sweep"] = section
 
 
+_FLEETKIT_SWEEP = []   # fk-t77 (Phase 3): [module] once resolved; there is no legacy body, a missing fleetkit/ fails loudly
+
+
+def _fleetkit_sweep():
+    """fleetkit.switchboard.sweep. Resolved once. A missing fleetkit/ directory raises ImportError naming it; any other
+    import failure is re-raised as an ImportError carrying the original type and text. No legacy answer exists."""
+    if _FLEETKIT_SWEEP:
+        return _FLEETKIT_SWEEP[0]
+    import sys as _s
+    import os.path as _p
+    here = _p.dirname(_p.dirname(_p.abspath(__file__)))
+    roots = [d for d in (here, _p.dirname(here)) if _p.isdir(_p.join(d, "fleetkit"))]
+    if not roots:
+        raise ImportError("fleetkit/ directory missing: no fleetkit directory next to bin/ (looked in %s and %s); the sweep phrase functions need it" % (here, _p.dirname(here)))
+    found = None
+    for attempt in (1, 2):
+        try:
+            found = __import__("fleetkit.switchboard.sweep", fromlist=["sweep_phrase_re"])
+            break
+        except Exception as exc:
+            if attempt == 1 and isinstance(exc, ImportError) and roots[0] not in _s.path:
+                _s.path.insert(0, roots[0])
+                continue
+            if isinstance(exc, ModuleNotFoundError) and str(exc.name or "").startswith("fleetkit"):
+                raise ImportError("fleetkit/ directory missing or incomplete: %s: %s" % (type(exc).__name__, exc)) from exc
+            raise ImportError("fleetkit.switchboard.sweep failed to load: %s: %s" % (type(exc).__name__, exc)) from exc
+    _FLEETKIT_SWEEP.append(found)
+    return found
+
+
+def _sweep_call(name, *args):
+    """Call a fleetkit function; a failure is re-raised as a RuntimeError that keeps the type name and the text."""
+    mod = _fleetkit_sweep()
+    try:
+        return getattr(mod, name)(*args)
+    except Exception as exc:
+        raise RuntimeError("fleetkit.switchboard.sweep.%s failed: %s: %s" % (name, type(exc).__name__, exc)) from exc
+
+
 def sweep_phrase_re(names):
-    """The phrases that say an item waits on the person: held for / hold for / waiting on / waits on / awaiting /
-    blocked on / pending / needs <name>, `<name> to review|approve|decide|merge|answer`, and `for <name>'s review`.
-    Whole phrases, case-insensitive; a curly apostrophe is the straight one. `names` may hold a handle (`@login`)."""
-    who = "|".join(re.escape(n) for n in names)
-    verbs = "|".join(re.escape(v) for v in SWEEP_WAIT_VERBS)
-    return re.compile(r"(?<![\w])(?:(?:%s)\s+(?:%s)|(?:%s)\s+to\s+(?:review|approve|decide|merge|answer)"
-                      r"|for\s+(?:%s)'s\s+review)(?![\w])" % (verbs, who, who, who), re.I)
+    """The phrases that say an item waits on the person (fleetkit.switchboard.sweep.sweep_phrase_re): held for / hold for /
+    waiting on / waits on / awaiting / blocked on / pending / needs <name>, and the review forms. Raises on a failure."""
+    return _sweep_call("sweep_phrase_re", names)
 
 
-SWEEP_STRONG_VERBS = ("waiting on", "waits on", "held for")
-SWEEP_STRONG_NEEDS = ("decision", "yes", "answer", "approval", "review", "ok")
 SWEEP_HEDGE_RE = re.compile(r"\b(?:if|would|may|proposal|proposals|option|options|could|says|saying|said"
                             r"|when|once|before|after|later|deferred|parked|not started)\b", re.I)   # the later words name a FUTURE gate
 SWEEP_FUTURE_AFTER_RE = re.compile(r"\b(?:deferred|parked|not started|when (?:picked up|a quiet window))\b", re.I)
 
 
 def sweep_strong_re(names):
-    """The strong forms only (S3): waiting on / waits on / held for <name>, needs <name>'s decision|yes|answer|approval|
-    review|OK, for <name>'s review. Whole phrases, any case."""
-    who = "|".join(re.escape(n) for n in names)
-    verbs = "|".join(re.escape(v) for v in SWEEP_STRONG_VERBS)
-    needs = "|".join(SWEEP_STRONG_NEEDS)
-    return re.compile(r"(?<![\w])(?:(?:%s)\s+(?:%s)|needs\s+(?:%s)'s\s+(?:%s)|for\s+(?:%s)'s\s+review)(?![\w])"
-                      % (verbs, who, who, needs, who), re.I)
+    """The strong forms only (S3), from fleetkit.switchboard.sweep.sweep_strong_re."""
+    return _sweep_call("sweep_strong_re", names)
 
 
 SWEEP_BOUNDARY_RE = re.compile(r"(?<=[.!?])\s+|\n")
@@ -133,21 +160,8 @@ def sweep_strong_statement(strong, text, default_repo, repos, matched=None):
 
 
 def sweep_says_waiting_strong(strong, text):
-    """A strong form, outside code and quotes, not negated, in a sentence with no conditional or descriptive marker before it
-    (if, would, may, could, proposal, option(s), and reported speech: says, saying, said): a statement that it waits, not a description of a plan."""
-    if not isinstance(text, str):
-        return False
-    text = SWEEP_QUOTED_RE.sub(" ", text.replace("\u2019", "'"))
-    for match in strong.finditer(text):
-        start = max(text.rfind(c, 0, match.start()) for c in ".!?\n") + 1
-        clause = text[start:match.start()]  # only what comes BEFORE the phrase hedges it: "waiting on the owner, if you agree" fires
-        end = [i for i in (text.find(c, match.end()) for c in ".!?\n") if i >= 0]
-        rest = text[match.end():min(end) if end else len(text)]   # a plain "deferred" / "parked" after it also makes it not-now
-        if (SWEEP_HEDGE_RE.search(clause) or SWEEP_NEGATION_RE.search(text[max(0, match.start() - 30):match.start()])
-                or SWEEP_FUTURE_AFTER_RE.search(rest)):
-            continue
-        return True
-    return False
+    """A strong form, not negated or hedged (fleetkit.switchboard.sweep.sweep_says_waiting_strong)."""
+    return _sweep_call("sweep_says_waiting_strong", strong, text)
 
 
 SWEEP_NEGATION_RE = re.compile(r"\b(?:not|no longer|never|isn't|aren't|wasn't|don't|doesn't|didn't|nobody|without|was|were|had been|previously|formerly)\s+"
@@ -156,15 +170,8 @@ SWEEP_QUOTED_RE = re.compile(r"(?s:```.*?```)|`[^`\n]*`|^[ \t]*>.*$", re.M)
 
 
 def sweep_says_waiting(regex, text):
-    """True when the text, outside code blocks, inline code and quoted lines, says an item waits on the person and does
-    not negate it ("not waiting on the owner", "no longer needs the owner"). Quoted text is somebody else's sentence."""
-    if not isinstance(text, str):
-        return False
-    text = SWEEP_QUOTED_RE.sub(" ", text.replace("\u2019", "'"))
-    for match in regex.finditer(text):
-        if not SWEEP_NEGATION_RE.search(text[max(0, match.start() - 30):match.start()]):
-            return True
-    return False
+    """True when the text says an item waits on the person and does not negate it (fleetkit.switchboard.sweep.sweep_says_waiting)."""
+    return _sweep_call("sweep_says_waiting", regex, text)
 
 
 DECISION_SECTION_RE = re.compile(r"^##[ \t]+decision required(?![A-Za-z0-9_])", re.I | re.M)

@@ -188,7 +188,10 @@ class TestOpenListCeilingMutant(Base):
     NAMES = ("test_s2_the_sweep_reads_all_456_and_the_oldest_held_pull_request", "test_s3_the_triage_reads_all_456")
 
     def run_against(self, source_edit, tag):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / "fleetkit").symlink_to(Path(__file__).resolve().parents[2] / "fleetkit")   # the sweep phrases live there (no legacy body)
+            tmp = str(Path(root) / "bin")
+            Path(tmp).mkdir()
             for other in (Path(__file__).resolve().parents[2] / "bin").glob("*.py"):
                 (Path(tmp) / other.name).write_bytes(other.read_bytes())   # the flat modules the entry loads by name
             copy_entry(tmp)
@@ -203,7 +206,7 @@ class TestOpenListCeilingMutant(Base):
 
     def test_s5_the_control_passes_and_the_mutant_fails_with_the_text_of_the_check(self):
         _, control = self.run_against(lambda t: t, "control")
-        self.assertEqual((len(control.failures), len(control.errors), control.testsRun), (0, 0, 2), msg=str(control.errors))
+        self.assertEqual((len(control.failures), len(control.errors), control.testsRun), (0, 0, 2), msg=str(control.errors[:1]))
         line = "OPEN_LIST_PAGES = 10 "
         applied = []
 
