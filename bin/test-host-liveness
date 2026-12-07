@@ -101,18 +101,18 @@ class Discovery(unittest.TestCase):
 
 
 class DiscoveryMutant(unittest.TestCase):
-    """A copy of the module in which the discovery-problems check is dropped."""
+    """A copy of fleetkit/floor/liveness.py (the readers host_liveness delegates to) in which the discovery-problems check is dropped."""
 
     def judge(self, source):
-        space = {"__name__": "mutant"}
-        exec(compile(source, "host_liveness_copy", "exec"), space)
+        space = {"__name__": "mutant", "__file__": str(BIN.parent / "fleetkit" / "floor" / "liveness.py")}
+        exec(compile(source, "liveness_copy", "exec"), space)
         runner = stub_ssh(0, [], problems=["herdr unreachable: x"])
-        got = space["check"]("h1", "a1", ask=lambda h, a: space["_remote"](h, runner=runner))["verdict"]
+        got = space["check_host"]("h1", "a1", ask=lambda h, a: space["remote_names"](h, runner=runner))["verdict"]
         if got != "unreachable":
             raise AssertionError("a host with discovery problems was judged %s, not unreachable" % got)
 
     def test_dropping_the_problems_check_fails(self):
-        original = (BIN / "host_liveness.py").read_text()
+        original = (BIN.parent / "fleetkit" / "floor" / "liveness.py").read_text()
         self.judge(original)   # the control, run first: it passes
         old = '    if report.get("ok") is not True or agents.get("problems") != []:\n'
         self.assertEqual(original.count(old), 1)
@@ -246,13 +246,13 @@ class Mutant(unittest.TestCase):
 
 
 class ExitMutant(unittest.TestCase):
-    """A copy of the module in which the exit status is not checked."""
+    """A copy of fleetkit/floor/liveness.py (the readers host_liveness delegates to) in which the exit status is not checked."""
 
     def verdict(self, source):
-        space = {"__name__": "mutant"}
-        exec(compile(source, "host_liveness_copy", "exec"), space)
+        space = {"__name__": "mutant", "__file__": str(BIN.parent / "fleetkit" / "floor" / "liveness.py")}
+        exec(compile(source, "liveness_copy", "exec"), space)
         runner = stub_ssh(1, [])
-        return space["check"]("h1", "a1", ask=lambda h, a: space["_remote"](h, runner=runner))["verdict"]
+        return space["check_host"]("h1", "a1", ask=lambda h, a: space["remote_names"](h, runner=runner))["verdict"]
 
     def judge(self, source):
         got = self.verdict(source)
@@ -260,7 +260,7 @@ class ExitMutant(unittest.TestCase):
             raise AssertionError("a failed ssh was judged %s, not unreachable" % got)
 
     def test_dropping_the_exit_status_check_fails(self):
-        original = (BIN / "host_liveness.py").read_text()
+        original = (BIN.parent / "fleetkit" / "floor" / "liveness.py").read_text()
         self.judge(original)   # the control, run first: it passes
         old = "    if done.returncode != 0:\n"
         self.assertEqual(original.count(old), 1)

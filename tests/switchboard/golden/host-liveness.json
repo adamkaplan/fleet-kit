@@ -1,0 +1,1655 @@
+{
+"check": {
+"None|a b|list": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"None|a b|none": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"None|a b|raises": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"None|a b|set": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"None|a b|str": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"None|a b|tuple": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"None|x|list": {
+"verdict": "alive",
+"why": "the agent is on the host's list"
+},
+"None|x|none": {
+"verdict": "unreachable",
+"why": "the host's answer was not a list"
+},
+"None|x|raises": {
+"verdict": "unreachable",
+"why": "the host could not be asked: ValueError"
+},
+"None|x|set": {
+"verdict": "alive",
+"why": "the agent is on the host's list"
+},
+"None|x|str": {
+"verdict": "unreachable",
+"why": "the host's answer was not a list"
+},
+"None|x|tuple": {
+"verdict": "alive",
+"why": "the agent is on the host's list"
+},
+"None|y|list": {
+"verdict": "alive",
+"why": "the agent is on the host's list"
+},
+"None|y|none": {
+"verdict": "unreachable",
+"why": "the host's answer was not a list"
+},
+"None|y|raises": {
+"verdict": "unreachable",
+"why": "the host could not be asked: ValueError"
+},
+"None|y|set": {
+"verdict": "dead",
+"why": "the host answered and the agent is not on its list"
+},
+"None|y|str": {
+"verdict": "unreachable",
+"why": "the host's answer was not a list"
+},
+"None|y|tuple": {
+"verdict": "dead",
+"why": "the host answered and the agent is not on its list"
+},
+"None|zz|list": {
+"verdict": "dead",
+"why": "the host answered and the agent is not on its list"
+},
+"None|zz|none": {
+"verdict": "unreachable",
+"why": "the host's answer was not a list"
+},
+"None|zz|raises": {
+"verdict": "unreachable",
+"why": "the host could not be asked: ValueError"
+},
+"None|zz|set": {
+"verdict": "dead",
+"why": "the host answered and the agent is not on its list"
+},
+"None|zz|str": {
+"verdict": "unreachable",
+"why": "the host's answer was not a list"
+},
+"None|zz|tuple": {
+"verdict": "dead",
+"why": "the host answered and the agent is not on its list"
+},
+"bad host|a b|list": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"bad host|a b|none": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"bad host|a b|raises": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"bad host|a b|set": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"bad host|a b|str": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"bad host|a b|tuple": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"bad host|x|list": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"bad host|x|none": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"bad host|x|raises": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"bad host|x|set": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"bad host|x|str": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"bad host|x|tuple": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"bad host|y|list": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"bad host|y|none": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"bad host|y|raises": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"bad host|y|set": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"bad host|y|str": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"bad host|y|tuple": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"bad host|zz|list": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"bad host|zz|none": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"bad host|zz|raises": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"bad host|zz|set": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"bad host|zz|str": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"bad host|zz|tuple": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"h1|a b|list": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"h1|a b|none": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"h1|a b|raises": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"h1|a b|set": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"h1|a b|str": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"h1|a b|tuple": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"h1|x|list": {
+"verdict": "alive",
+"why": "the agent is on the host's list"
+},
+"h1|x|none": {
+"verdict": "unreachable",
+"why": "the host's answer was not a list"
+},
+"h1|x|raises": {
+"verdict": "unreachable",
+"why": "the host could not be asked: ValueError"
+},
+"h1|x|set": {
+"verdict": "alive",
+"why": "the agent is on the host's list"
+},
+"h1|x|str": {
+"verdict": "unreachable",
+"why": "the host's answer was not a list"
+},
+"h1|x|tuple": {
+"verdict": "alive",
+"why": "the agent is on the host's list"
+},
+"h1|y|list": {
+"verdict": "alive",
+"why": "the agent is on the host's list"
+},
+"h1|y|none": {
+"verdict": "unreachable",
+"why": "the host's answer was not a list"
+},
+"h1|y|raises": {
+"verdict": "unreachable",
+"why": "the host could not be asked: ValueError"
+},
+"h1|y|set": {
+"verdict": "dead",
+"why": "the host answered and the agent is not on its list"
+},
+"h1|y|str": {
+"verdict": "unreachable",
+"why": "the host's answer was not a list"
+},
+"h1|y|tuple": {
+"verdict": "dead",
+"why": "the host answered and the agent is not on its list"
+},
+"h1|zz|list": {
+"verdict": "dead",
+"why": "the host answered and the agent is not on its list"
+},
+"h1|zz|none": {
+"verdict": "unreachable",
+"why": "the host's answer was not a list"
+},
+"h1|zz|raises": {
+"verdict": "unreachable",
+"why": "the host could not be asked: ValueError"
+},
+"h1|zz|set": {
+"verdict": "dead",
+"why": "the host answered and the agent is not on its list"
+},
+"h1|zz|str": {
+"verdict": "unreachable",
+"why": "the host's answer was not a list"
+},
+"h1|zz|tuple": {
+"verdict": "dead",
+"why": "the host answered and the agent is not on its list"
+},
+"h2|a b|list": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"h2|a b|none": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"h2|a b|raises": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"h2|a b|set": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"h2|a b|str": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"h2|a b|tuple": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"h2|x|list": {
+"verdict": "alive",
+"why": "the agent is on the host's list"
+},
+"h2|x|none": {
+"verdict": "unreachable",
+"why": "the host's answer was not a list"
+},
+"h2|x|raises": {
+"verdict": "unreachable",
+"why": "the host could not be asked: ValueError"
+},
+"h2|x|set": {
+"verdict": "alive",
+"why": "the agent is on the host's list"
+},
+"h2|x|str": {
+"verdict": "unreachable",
+"why": "the host's answer was not a list"
+},
+"h2|x|tuple": {
+"verdict": "alive",
+"why": "the agent is on the host's list"
+},
+"h2|y|list": {
+"verdict": "alive",
+"why": "the agent is on the host's list"
+},
+"h2|y|none": {
+"verdict": "unreachable",
+"why": "the host's answer was not a list"
+},
+"h2|y|raises": {
+"verdict": "unreachable",
+"why": "the host could not be asked: ValueError"
+},
+"h2|y|set": {
+"verdict": "dead",
+"why": "the host answered and the agent is not on its list"
+},
+"h2|y|str": {
+"verdict": "unreachable",
+"why": "the host's answer was not a list"
+},
+"h2|y|tuple": {
+"verdict": "dead",
+"why": "the host answered and the agent is not on its list"
+},
+"h2|zz|list": {
+"verdict": "dead",
+"why": "the host answered and the agent is not on its list"
+},
+"h2|zz|none": {
+"verdict": "unreachable",
+"why": "the host's answer was not a list"
+},
+"h2|zz|raises": {
+"verdict": "unreachable",
+"why": "the host could not be asked: ValueError"
+},
+"h2|zz|set": {
+"verdict": "dead",
+"why": "the host answered and the agent is not on its list"
+},
+"h2|zz|str": {
+"verdict": "unreachable",
+"why": "the host's answer was not a list"
+},
+"h2|zz|tuple": {
+"verdict": "dead",
+"why": "the host answered and the agent is not on its list"
+},
+"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx|a b|list": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx|a b|none": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx|a b|raises": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx|a b|set": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx|a b|str": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx|a b|tuple": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx|x|list": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx|x|none": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx|x|raises": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx|x|set": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx|x|str": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx|x|tuple": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx|y|list": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx|y|none": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx|y|raises": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx|y|set": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx|y|str": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx|y|tuple": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx|zz|list": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx|zz|none": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx|zz|raises": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx|zz|set": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx|zz|str": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx|zz|tuple": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"|a b|list": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"|a b|none": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"|a b|raises": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"|a b|set": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"|a b|str": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"|a b|tuple": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"|x|list": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"|x|none": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"|x|raises": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"|x|set": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"|x|str": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"|x|tuple": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"|y|list": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"|y|none": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"|y|raises": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"|y|set": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"|y|str": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"|y|tuple": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"|zz|list": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"|zz|none": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"|zz|raises": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"|zz|set": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"|zz|str": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+},
+"|zz|tuple": {
+"verdict": "unreachable",
+"why": "the host or the agent name is not well formed"
+}
+},
+"check_all": {
+"a": {
+"at": 5,
+"verdict": "alive"
+},
+"b": {
+"verdict": "unknown",
+"why": "the read did not answer"
+},
+"c": {
+"verdict": "unknown",
+"why": "no endpoint"
+}
+},
+"default_ask": {
+"h1|h1": [
+"l"
+],
+"h1|h9": [
+"r",
+"h1"
+],
+"h2|h1": [
+"r",
+"h2"
+],
+"h2|h9": [
+"r",
+"h2"
+]
+},
+"endpoint_check": {
+"n1|blank|false|no": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"n1|blank|false|raises": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"n1|blank|false|yes": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"n1|blank|raises|no": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"n1|blank|raises|raises": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"n1|blank|raises|yes": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"n1|blank|true|no": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"n1|blank|true|raises": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"n1|blank|true|yes": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"n1|empty|false|no": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"n1|empty|false|raises": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"n1|empty|false|yes": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"n1|empty|raises|no": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"n1|empty|raises|raises": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"n1|empty|raises|yes": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"n1|empty|true|no": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"n1|empty|true|raises": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"n1|empty|true|yes": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"n1|e|false|no": {
+"verdict": "unknown",
+"why": "no cloud record"
+},
+"n1|e|false|raises": {
+"verdict": "unknown",
+"why": "ZeroDivisionError"
+},
+"n1|e|false|yes": {
+"verdict": "unknown",
+"why": "the read did not answer"
+},
+"n1|e|raises|no": {
+"verdict": "unknown",
+"why": "no cloud record"
+},
+"n1|e|raises|raises": {
+"verdict": "unknown",
+"why": "ZeroDivisionError"
+},
+"n1|e|raises|yes": {
+"verdict": "unknown",
+"why": "ZeroDivisionError"
+},
+"n1|e|true|no": {
+"verdict": "unknown",
+"why": "no cloud record"
+},
+"n1|e|true|raises": {
+"verdict": "unknown",
+"why": "ZeroDivisionError"
+},
+"n1|e|true|yes": {
+"at": 12,
+"verdict": "alive"
+},
+"n1|none|false|no": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"n1|none|false|raises": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"n1|none|false|yes": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"n1|none|raises|no": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"n1|none|raises|raises": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"n1|none|raises|yes": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"n1|none|true|no": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"n1|none|true|raises": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"n1|none|true|yes": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"n1|str|false|no": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"n1|str|false|raises": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"n1|str|false|yes": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"n1|str|raises|no": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"n1|str|raises|raises": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"n1|str|raises|yes": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"n1|str|true|no": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"n1|str|true|raises": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"n1|str|true|yes": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"|blank|false|no": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"|blank|false|raises": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"|blank|false|yes": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"|blank|raises|no": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"|blank|raises|raises": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"|blank|raises|yes": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"|blank|true|no": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"|blank|true|raises": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"|blank|true|yes": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"|empty|false|no": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"|empty|false|raises": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"|empty|false|yes": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"|empty|raises|no": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"|empty|raises|raises": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"|empty|raises|yes": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"|empty|true|no": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"|empty|true|raises": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"|empty|true|yes": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"|e|false|no": {
+"verdict": "unknown",
+"why": "no cloud record"
+},
+"|e|false|raises": {
+"verdict": "unknown",
+"why": "ZeroDivisionError"
+},
+"|e|false|yes": {
+"verdict": "unknown",
+"why": "the read did not answer"
+},
+"|e|raises|no": {
+"verdict": "unknown",
+"why": "no cloud record"
+},
+"|e|raises|raises": {
+"verdict": "unknown",
+"why": "ZeroDivisionError"
+},
+"|e|raises|yes": {
+"verdict": "unknown",
+"why": "ZeroDivisionError"
+},
+"|e|true|no": {
+"verdict": "unknown",
+"why": "no cloud record"
+},
+"|e|true|raises": {
+"verdict": "unknown",
+"why": "ZeroDivisionError"
+},
+"|e|true|yes": {
+"at": 12,
+"verdict": "alive"
+},
+"|none|false|no": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"|none|false|raises": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"|none|false|yes": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"|none|raises|no": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"|none|raises|raises": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"|none|raises|yes": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"|none|true|no": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"|none|true|raises": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"|none|true|yes": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"|str|false|no": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"|str|false|raises": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"|str|false|yes": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"|str|raises|no": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"|str|raises|raises": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"|str|raises|yes": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"|str|true|no": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"|str|true|raises": {
+"verdict": "unknown",
+"why": "no endpoint"
+},
+"|str|true|yes": {
+"verdict": "unknown",
+"why": "no endpoint"
+}
+},
+"has_cloud_record": {
+"''": false,
+"'../w1'": false,
+"'a/b'": false,
+"'w1'": true,
+"'w2'": false,
+"None": false
+},
+"remote": {
+"0/0": [
+[
+"ok",
+[
+"a2"
+]
+],
+[
+[
+[
+"ssh",
+"-o",
+"BatchMode=yes",
+"-o",
+"PasswordAuthentication=no",
+"-o",
+"ConnectTimeout=5",
+"-o",
+"NumberOfPasswordPrompts=0",
+"--",
+"h1",
+"fleet-switchboard",
+"status",
+"--json"
+],
+[
+"capture_output",
+"text",
+"timeout"
+]
+]
+]
+],
+"0/1": [
+[
+"raised",
+"RuntimeError",
+"the host's overview says its discovery had problems"
+],
+[
+[
+[
+"ssh",
+"-o",
+"BatchMode=yes",
+"-o",
+"PasswordAuthentication=no",
+"-o",
+"ConnectTimeout=5",
+"-o",
+"NumberOfPasswordPrompts=0",
+"--",
+"h1",
+"fleet-switchboard",
+"status",
+"--json"
+],
+[
+"capture_output",
+"text",
+"timeout"
+]
+]
+]
+],
+"0/2": [
+[
+"raised",
+"RuntimeError",
+"the host's overview says its discovery had problems"
+],
+[
+[
+[
+"ssh",
+"-o",
+"BatchMode=yes",
+"-o",
+"PasswordAuthentication=no",
+"-o",
+"ConnectTimeout=5",
+"-o",
+"NumberOfPasswordPrompts=0",
+"--",
+"h1",
+"fleet-switchboard",
+"status",
+"--json"
+],
+[
+"capture_output",
+"text",
+"timeout"
+]
+]
+]
+],
+"0/3": [
+[
+"ok",
+[]
+],
+[
+[
+[
+"ssh",
+"-o",
+"BatchMode=yes",
+"-o",
+"PasswordAuthentication=no",
+"-o",
+"ConnectTimeout=5",
+"-o",
+"NumberOfPasswordPrompts=0",
+"--",
+"h1",
+"fleet-switchboard",
+"status",
+"--json"
+],
+[
+"capture_output",
+"text",
+"timeout"
+]
+]
+]
+],
+"0/4": [
+[
+"raised",
+"KeyError",
+"'agents'"
+],
+[
+[
+[
+"ssh",
+"-o",
+"BatchMode=yes",
+"-o",
+"PasswordAuthentication=no",
+"-o",
+"ConnectTimeout=5",
+"-o",
+"NumberOfPasswordPrompts=0",
+"--",
+"h1",
+"fleet-switchboard",
+"status",
+"--json"
+],
+[
+"capture_output",
+"text",
+"timeout"
+]
+]
+]
+],
+"0/5": [
+[
+"raised",
+"JSONDecodeError",
+"Expecting value: line 1 column 1 (char 0)"
+],
+[
+[
+[
+"ssh",
+"-o",
+"BatchMode=yes",
+"-o",
+"PasswordAuthentication=no",
+"-o",
+"ConnectTimeout=5",
+"-o",
+"NumberOfPasswordPrompts=0",
+"--",
+"h1",
+"fleet-switchboard",
+"status",
+"--json"
+],
+[
+"capture_output",
+"text",
+"timeout"
+]
+]
+]
+],
+"0/6": [
+[
+"raised",
+"RuntimeError",
+"the host's overview says its discovery had problems"
+],
+[
+[
+[
+"ssh",
+"-o",
+"BatchMode=yes",
+"-o",
+"PasswordAuthentication=no",
+"-o",
+"ConnectTimeout=5",
+"-o",
+"NumberOfPasswordPrompts=0",
+"--",
+"h1",
+"fleet-switchboard",
+"status",
+"--json"
+],
+[
+"capture_output",
+"text",
+"timeout"
+]
+]
+]
+],
+"1/0": [
+[
+"raised",
+"RuntimeError",
+"ssh exited with status 1"
+],
+[
+[
+[
+"ssh",
+"-o",
+"BatchMode=yes",
+"-o",
+"PasswordAuthentication=no",
+"-o",
+"ConnectTimeout=5",
+"-o",
+"NumberOfPasswordPrompts=0",
+"--",
+"h1",
+"fleet-switchboard",
+"status",
+"--json"
+],
+[
+"capture_output",
+"text",
+"timeout"
+]
+]
+]
+],
+"1/1": [
+[
+"raised",
+"RuntimeError",
+"ssh exited with status 1"
+],
+[
+[
+[
+"ssh",
+"-o",
+"BatchMode=yes",
+"-o",
+"PasswordAuthentication=no",
+"-o",
+"ConnectTimeout=5",
+"-o",
+"NumberOfPasswordPrompts=0",
+"--",
+"h1",
+"fleet-switchboard",
+"status",
+"--json"
+],
+[
+"capture_output",
+"text",
+"timeout"
+]
+]
+]
+],
+"1/2": [
+[
+"raised",
+"RuntimeError",
+"ssh exited with status 1"
+],
+[
+[
+[
+"ssh",
+"-o",
+"BatchMode=yes",
+"-o",
+"PasswordAuthentication=no",
+"-o",
+"ConnectTimeout=5",
+"-o",
+"NumberOfPasswordPrompts=0",
+"--",
+"h1",
+"fleet-switchboard",
+"status",
+"--json"
+],
+[
+"capture_output",
+"text",
+"timeout"
+]
+]
+]
+],
+"1/3": [
+[
+"raised",
+"RuntimeError",
+"ssh exited with status 1"
+],
+[
+[
+[
+"ssh",
+"-o",
+"BatchMode=yes",
+"-o",
+"PasswordAuthentication=no",
+"-o",
+"ConnectTimeout=5",
+"-o",
+"NumberOfPasswordPrompts=0",
+"--",
+"h1",
+"fleet-switchboard",
+"status",
+"--json"
+],
+[
+"capture_output",
+"text",
+"timeout"
+]
+]
+]
+],
+"1/4": [
+[
+"raised",
+"RuntimeError",
+"ssh exited with status 1"
+],
+[
+[
+[
+"ssh",
+"-o",
+"BatchMode=yes",
+"-o",
+"PasswordAuthentication=no",
+"-o",
+"ConnectTimeout=5",
+"-o",
+"NumberOfPasswordPrompts=0",
+"--",
+"h1",
+"fleet-switchboard",
+"status",
+"--json"
+],
+[
+"capture_output",
+"text",
+"timeout"
+]
+]
+]
+],
+"1/5": [
+[
+"raised",
+"RuntimeError",
+"ssh exited with status 1"
+],
+[
+[
+[
+"ssh",
+"-o",
+"BatchMode=yes",
+"-o",
+"PasswordAuthentication=no",
+"-o",
+"ConnectTimeout=5",
+"-o",
+"NumberOfPasswordPrompts=0",
+"--",
+"h1",
+"fleet-switchboard",
+"status",
+"--json"
+],
+[
+"capture_output",
+"text",
+"timeout"
+]
+]
+]
+],
+"1/6": [
+[
+"raised",
+"RuntimeError",
+"ssh exited with status 1"
+],
+[
+[
+[
+"ssh",
+"-o",
+"BatchMode=yes",
+"-o",
+"PasswordAuthentication=no",
+"-o",
+"ConnectTimeout=5",
+"-o",
+"NumberOfPasswordPrompts=0",
+"--",
+"h1",
+"fleet-switchboard",
+"status",
+"--json"
+],
+[
+"capture_output",
+"text",
+"timeout"
+]
+]
+]
+],
+"255/0": [
+[
+"raised",
+"RuntimeError",
+"ssh exited with status 255"
+],
+[
+[
+[
+"ssh",
+"-o",
+"BatchMode=yes",
+"-o",
+"PasswordAuthentication=no",
+"-o",
+"ConnectTimeout=5",
+"-o",
+"NumberOfPasswordPrompts=0",
+"--",
+"h1",
+"fleet-switchboard",
+"status",
+"--json"
+],
+[
+"capture_output",
+"text",
+"timeout"
+]
+]
+]
+],
+"255/1": [
+[
+"raised",
+"RuntimeError",
+"ssh exited with status 255"
+],
+[
+[
+[
+"ssh",
+"-o",
+"BatchMode=yes",
+"-o",
+"PasswordAuthentication=no",
+"-o",
+"ConnectTimeout=5",
+"-o",
+"NumberOfPasswordPrompts=0",
+"--",
+"h1",
+"fleet-switchboard",
+"status",
+"--json"
+],
+[
+"capture_output",
+"text",
+"timeout"
+]
+]
+]
+],
+"255/2": [
+[
+"raised",
+"RuntimeError",
+"ssh exited with status 255"
+],
+[
+[
+[
+"ssh",
+"-o",
+"BatchMode=yes",
+"-o",
+"PasswordAuthentication=no",
+"-o",
+"ConnectTimeout=5",
+"-o",
+"NumberOfPasswordPrompts=0",
+"--",
+"h1",
+"fleet-switchboard",
+"status",
+"--json"
+],
+[
+"capture_output",
+"text",
+"timeout"
+]
+]
+]
+],
+"255/3": [
+[
+"raised",
+"RuntimeError",
+"ssh exited with status 255"
+],
+[
+[
+[
+"ssh",
+"-o",
+"BatchMode=yes",
+"-o",
+"PasswordAuthentication=no",
+"-o",
+"ConnectTimeout=5",
+"-o",
+"NumberOfPasswordPrompts=0",
+"--",
+"h1",
+"fleet-switchboard",
+"status",
+"--json"
+],
+[
+"capture_output",
+"text",
+"timeout"
+]
+]
+]
+],
+"255/4": [
+[
+"raised",
+"RuntimeError",
+"ssh exited with status 255"
+],
+[
+[
+[
+"ssh",
+"-o",
+"BatchMode=yes",
+"-o",
+"PasswordAuthentication=no",
+"-o",
+"ConnectTimeout=5",
+"-o",
+"NumberOfPasswordPrompts=0",
+"--",
+"h1",
+"fleet-switchboard",
+"status",
+"--json"
+],
+[
+"capture_output",
+"text",
+"timeout"
+]
+]
+]
+],
+"255/5": [
+[
+"raised",
+"RuntimeError",
+"ssh exited with status 255"
+],
+[
+[
+[
+"ssh",
+"-o",
+"BatchMode=yes",
+"-o",
+"PasswordAuthentication=no",
+"-o",
+"ConnectTimeout=5",
+"-o",
+"NumberOfPasswordPrompts=0",
+"--",
+"h1",
+"fleet-switchboard",
+"status",
+"--json"
+],
+[
+"capture_output",
+"text",
+"timeout"
+]
+]
+]
+],
+"255/6": [
+[
+"raised",
+"RuntimeError",
+"ssh exited with status 255"
+],
+[
+[
+[
+"ssh",
+"-o",
+"BatchMode=yes",
+"-o",
+"PasswordAuthentication=no",
+"-o",
+"ConnectTimeout=5",
+"-o",
+"NumberOfPasswordPrompts=0",
+"--",
+"h1",
+"fleet-switchboard",
+"status",
+"--json"
+],
+[
+"capture_output",
+"text",
+"timeout"
+]
+]
+]
+]
+}
+}

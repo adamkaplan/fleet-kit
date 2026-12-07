@@ -1,7 +1,9 @@
-"""fleetkit.floor.liveness: parity with the real functions of bin/host_liveness.py and bin/endpoint_liveness.py."""
+"""fleetkit.floor.liveness and the bin/host_liveness.py and bin/endpoint_liveness.py wrappers: the answers are pinned by
+golden/host-liveness.json, generated from the bodies that stood in bin/ before the cutover (p3-cutover-host-liveness)."""
 from __future__ import annotations
 
 import ast
+import importlib.util
 import itertools
 import json
 import os
@@ -19,30 +21,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from fleetkit.floor import liveness as flvq_new  # noqa: E402
 
 flvq_ROOT = Path(__file__).resolve().parents[2]
-flvq_HOST = flvq_ROOT / "bin" / "host_liveness.py"
-flvq_ENDPOINT = flvq_ROOT / "bin" / "endpoint_liveness.py"
+flvq_GOLDEN = Path(__file__).resolve().parent / "golden" / "host-liveness.json"
 
 
-def flvq_extract(path, funcs, consts, patch=None):
-    """Exec only the named functions and constants of a legacy file, never the whole module."""
-    src = path.read_text(encoding="utf-8")
-    if patch:
-        src = src.replace(*patch)
-    keep = []
-    for node in ast.parse(src).body:
-        if isinstance(node, ast.FunctionDef) and node.name in funcs:
-            keep.append(node)
-        elif isinstance(node, ast.Assign) and len(node.targets) == 1 \
-                and isinstance(node.targets[0], ast.Name) and node.targets[0].id in consts:
-            keep.append(node)
-    ns = {"json": json, "os": os, "socket": socket, "subprocess": subprocess, "sys": sys, "time": time,
-          "signal": __import__("signal"), "threading": __import__("threading")}
-    exec(compile(ast.Module(body=keep, type_ignores=[]), str(path), "exec"), ns)
-    return ns
-
-
-flvq_HOST_REAL = flvq_extract(flvq_HOST, ("_local", "_remote", "default_ask", "check"), ("SSH_SECONDS", "NAME"))
-flvq_EP_REAL = flvq_extract(flvq_ENDPOINT, ("has_cloud_record", "unknown", "check", "check_all"), ("LIVENESS_SECONDS",))
+def flvq_load(name):
+    spec = importlib.util.spec_from_file_location("flvq_bin_" + name, str(flvq_ROOT / "bin" / (name + ".py")))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 class flvq_Done:
@@ -62,28 +48,106 @@ def flvq_reports():
 
 def flvq_outcome(call):
     try:
-        return ("ok", call())
+        return ["ok", call()]
     except Exception as exc:
-        return ("raised", type(exc).__name__ if not isinstance(exc, flvq_new.LivenessRefused) else "RuntimeError", str(exc))
+        return ["raised", "RuntimeError" if isinstance(exc, RuntimeError) else type(exc).__name__, str(exc)]
+
+
+def flvq_raise(exc):
+    raise exc
+
+
+def flvq_compute(host, ep):
+    """Every answer of the public functions of the two bin modules over the input tables, as JSON-able data. `host` and `ep` carry
+    `_remote`, `default_ask`, `check` and `has_cloud_record`, `check`, `check_all`."""
+    out = {"remote": {}, "check": {}, "default_ask": {}, "endpoint_check": {}, "has_cloud_record": {}, "check_all": None}
+    reports = flvq_reports()
+    for code, (i, rep) in itertools.product((0, 1, 255), enumerate(reports)):
+        seen = []
+
+        def runner(cmd, **kw):
+            seen.append([cmd, sorted(kw)])
+            return flvq_Done(code, rep)
+        out["remote"]["%d/%d" % (code, i)] = [flvq_outcome(lambda: host._remote("h1", runner)), seen]
+    asks = {"list": lambda h, a: ["x", "y"], "tuple": lambda h, a: ("x",), "set": lambda h, a: {"x"}, "str": lambda h, a: "x",
+            "none": lambda h, a: None, "raises": lambda h, a: flvq_raise(ValueError("no"))}
+    for hst, agent, ask in itertools.product(("h1", "h2", "bad host", "", None, "x" * 65), ("x", "y", "zz", "a b"), asks):
+        out["check"]["%s|%s|%s" % (hst, agent, ask)] = host.check(hst, agent, asks[ask], "h1")
+    for hst, this in itertools.product(("h1", "h2"), ("h1", "h9")):
+        out["default_ask"]["%s|%s" % (hst, this)] = host.default_ask(hst, "x", this, lambda h: ["r", h], lambda: ["l"])
+    rows = {"none": None, "empty": {}, "blank": {"endpoint": ""}, "e": {"endpoint": "e"}, "str": "x"}
+    reads = {"true": lambda n, lim: True, "false": lambda n, lim: False, "raises": lambda n, lim: 1 / 0}
+    records = {"yes": lambda n: True, "no": lambda n: False, "raises": lambda n: 1 / 0}
+    for name, row, read, record in itertools.product(("n1", ""), rows, reads, records):
+        out["endpoint_check"]["%s|%s|%s|%s" % (name, row, read, record)] = ep.check(name, rows[row], 3, reads[read], lambda: 12.7, records[record])
+    with tempfile.TemporaryDirectory() as tmp:
+        os.makedirs(os.path.join(tmp, "fleet-switchboard", "cloud"))
+        Path(tmp, "fleet-switchboard", "cloud", "w1.json").write_text("{}")
+        old = os.environ.get("XDG_STATE_HOME")
+        os.environ["XDG_STATE_HOME"] = tmp
+        try:
+            for name in ("w1", "w2", "", None, "a/b", "../w1"):
+                out["has_cloud_record"][repr(name)] = ep.has_cloud_record(name)
+        finally:
+            if old is None:
+                del os.environ["XDG_STATE_HOME"]
+            else:
+                os.environ["XDG_STATE_HOME"] = old
+    many = {"b": {"endpoint": "e"}, "a": {"endpoint": "e"}, "c": {}}
+    out["check_all"] = ep.check_all(many, 2, lambda n, lim: n == "a", lambda: 5, lambda n: True)
+    return out
 
 
 class TestFleetkitFloorLiveness(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.host = flvq_load("host_liveness")
+        cls.ep = flvq_load("endpoint_liveness")
+
+    def test_wrappers_answer_as_the_golden_file(self):
+        want = json.loads(flvq_GOLDEN.read_text(encoding="utf-8"))
+        got = json.loads(json.dumps(flvq_compute(self.host, self.ep)))
+        for section in want:
+            self.assertEqual(got[section], want[section], section)
+        self.assertGreater(len(want["check"]), 100)
+
+    def test_golden_file_is_deterministic_and_has_every_section(self):
+        want = json.loads(flvq_GOLDEN.read_text(encoding="utf-8"))
+        self.assertEqual(sorted(want), ["check", "check_all", "default_ask", "endpoint_check", "has_cloud_record", "remote"])
+        self.assertIn("alive", {v["verdict"] for v in want["check"].values()})
+        self.assertIn("dead", {v["verdict"] for v in want["check"].values()})
+
     def test_constants_match(self):
-        self.assertEqual(flvq_new.SSH_SECONDS, flvq_HOST_REAL["SSH_SECONDS"])
-        self.assertEqual(flvq_new.NAME, flvq_HOST_REAL["NAME"])
-        self.assertEqual(flvq_new.LIVENESS_SECONDS, flvq_EP_REAL["LIVENESS_SECONDS"])
+        self.assertEqual(flvq_new.SSH_SECONDS, self.host.SSH_SECONDS)
+        self.assertEqual(flvq_new.NAME, self.host.NAME)
+        self.assertEqual(flvq_new.LIVENESS_SECONDS, self.ep.LIVENESS_SECONDS)
 
-    def test_remote_names_parity(self):
-        for code, out in itertools.product((0, 1, 255), flvq_reports()):
-            seen = []
+    def test_the_wrappers_hold_no_body(self):
+        for name in ("host_liveness", "endpoint_liveness"):
+            text = (flvq_ROOT / "bin" / (name + ".py")).read_text(encoding="utf-8")
+            self.assertNotIn("_legacy_", text)
+            self.assertNotIn("capture_output", text)
+            self.assertNotIn("json.loads", text)
 
-            def runner(cmd, **kw):
-                seen.append((cmd, kw))
-                return flvq_Done(code, out)
-            want = flvq_outcome(lambda: flvq_HOST_REAL["_remote"]("h1", runner))
-            got = flvq_outcome(lambda: flvq_new.remote_names("h1", runner))
-            self.assertEqual(got, want, (code, out))
-            self.assertEqual(seen[0], seen[1])
+    def test_a_missing_fleetkit_fails_loudly_naming_the_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bindir = Path(tmp, "bin")
+            bindir.mkdir()
+            for name in ("host_liveness.py", "endpoint_liveness.py"):
+                (bindir / name).write_text((flvq_ROOT / "bin" / name).read_text(encoding="utf-8"), encoding="utf-8")
+            code = ("import sys; sys.path.insert(0, %r)\nimport host_liveness, endpoint_liveness\n"
+                    "for fn in (lambda: host_liveness.check('h1', 'a', ask=lambda h, a: []), lambda: endpoint_liveness.unknown('x')):\n"
+                    "    try:\n        fn()\n    except ImportError as e:\n        print('IMPORTERROR', e)\n"
+                    "    else:\n        print('NOERROR')\n" % str(bindir))
+            done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=tmp)
+            self.assertEqual(done.stdout.count("IMPORTERROR"), 2, done.stdout + done.stderr)
+            self.assertIn("fleetkit", done.stdout)
+
+    def test_remote_names_golden_command_is_an_ssh_read(self):
+        want = json.loads(flvq_GOLDEN.read_text(encoding="utf-8"))
+        cmd = want["remote"]["0/0"][1][0][0]
+        self.assertEqual(cmd[0], "ssh")
+        self.assertEqual(cmd[-3:], ["fleet-switchboard", "status", "--json"])
 
     def test_remote_refusal_is_a_runtime_error(self):
         with self.assertRaises(RuntimeError):
@@ -94,22 +158,6 @@ class TestFleetkitFloorLiveness(unittest.TestCase):
         self.assertEqual(flvq_new.local_names(got), ["a", "d"])
         with self.assertRaises(flvq_new.LivenessRefused):
             flvq_new.local_names({"whole": False, "agents": {}})
-
-    def test_check_host_grid(self):
-        asks = [lambda h, a: ["x", "y"], lambda h, a: ("x",), lambda h, a: {"x"}, lambda h, a: "x",
-                lambda h, a: None, lambda h, a: (_ for _ in ()).throw(ValueError("no"))]
-        n = 0
-        for host, agent, ask in itertools.product(("h1", "h2", "bad host", "", None, "x" * 65), ("x", "y", "zz", "a b"), asks):
-            want = flvq_HOST_REAL["check"](host, agent, ask, "h1")
-            self.assertEqual(flvq_new.check_host(host, agent, ask, "h1"), want, (host, agent))
-            n += 1
-        self.assertGreater(n, 100)
-
-    def test_default_ask_parity(self):
-        for host, this in itertools.product(("h1", "h2"), ("h1", "h9")):
-            want = flvq_HOST_REAL["default_ask"](host, "x", this, lambda h: ["r", h], lambda: ["l"])
-            got = flvq_new.default_ask(host, "x", this, lambda h: ["r", h], lambda: ["l"])
-            self.assertEqual(got, want)
 
     def test_default_path_failures_read_the_same(self):
         def boom(host):
@@ -127,37 +175,8 @@ class TestFleetkitFloorLiveness(unittest.TestCase):
         for names, verdict in ((["x"], "alive"), (["y"], "dead")):
             self.assertEqual(flvq_new.check_host(host, "x", None, host, local=lambda n=names: n)["verdict"], verdict)
 
-    def test_endpoint_check_grid(self):
-        rows = [None, {}, {"endpoint": ""}, {"endpoint": "e"}, "x"]
-        reads = [None, lambda n, lim: True, lambda n, lim: False, lambda n, lim: 1 / 0]
-        records = [lambda n: True, lambda n: False, lambda n: 1 / 0]
-        for name, row, read, record in itertools.product(("n1", ""), rows, reads, records):
-            if read is None:
-                read = lambda n, lim: False   # noqa: E731
-            want = flvq_EP_REAL["check"](name, row, 3, read, lambda: 12.7, record)
-            self.assertEqual(flvq_new.check(name, row, 3, read, lambda: 12.7, record), want)
-
-    def test_has_cloud_record(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            os.makedirs(os.path.join(tmp, "fleet-switchboard", "cloud"))
-            Path(tmp, "fleet-switchboard", "cloud", "w1.json").write_text("{}")
-            old = os.environ.get("XDG_STATE_HOME")
-            os.environ["XDG_STATE_HOME"] = tmp
-            try:
-                for name in ("w1", "w2", "", None, "a/b", "../w1"):
-                    self.assertEqual(flvq_new.has_cloud_record(name), flvq_EP_REAL["has_cloud_record"](name), name)
-                self.assertTrue(flvq_new.has_cloud_record("w1"))
-            finally:
-                if old is None:
-                    del os.environ["XDG_STATE_HOME"]
-                else:
-                    os.environ["XDG_STATE_HOME"] = old
-
-    def test_check_all_parity_and_timeout(self):
-        rows = {"b": {"endpoint": "e"}, "a": {"endpoint": "e"}, "c": {}}
-        read = lambda n, lim: n == "a"   # noqa: E731
+    def test_check_all_timeout(self):
         rec = lambda n: True   # noqa: E731
-        self.assertEqual(flvq_new.check_all(rows, 2, read, lambda: 5, rec), flvq_EP_REAL["check_all"](rows, 2, read, lambda: 5, rec))
         slow = lambda n, lim: time.sleep(0.5) or True   # noqa: E731
         out = flvq_new.check_all({"s": {"endpoint": "e"}}, 0.05, slow, lambda: 5, rec)
         self.assertEqual(out, {"s": {"verdict": "unknown", "why": "no answer within 0.05s"}})
@@ -195,12 +214,6 @@ class TestFleetkitFloorLiveness(unittest.TestCase):
                         os.environ.pop(k, None)
                     else:
                         os.environ[k] = v
-
-    def test_detects_drift(self):
-        ns = flvq_extract(flvq_ENDPOINT, ("unknown", "has_cloud_record", "check"), ("LIVENESS_SECONDS",),
-                          ("no cloud record", "no record"))
-        args = ("n", {"endpoint": "e"}, 3, lambda n, lim: True, lambda: 1, lambda n: False)
-        self.assertNotEqual(ns["check"](*args), flvq_new.check(*args))
 
 
 class TestFleetkitFloorLivenessHygiene(unittest.TestCase):
