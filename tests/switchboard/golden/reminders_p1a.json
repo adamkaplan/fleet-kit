@@ -1,0 +1,237 @@
+{
+ "_doc": "Answers of the legacy bodies of bin/switchboard/reminders.py (parse_when, read_reminders, write_reminders, parse_ttl, ttl_text, read_record_file, last_send_at, repeat_key), taken before their deletion at commit fc937aee (the parent of the deleting change). Regenerate-and-audit recipe: at that commit, build each former parity test's namespace (cut_namespace, rsc_namespace, rpx_namespace, gcc_namespace in tests/switchboard/test_fleetkit_reminders_cutover.py, _store_cutover.py, _repeat.py and test_fleetkit_grammar_cutover.py) and call its _legacy_<name> body on the inputs listed in those files (CUT_TTLS, CUT_SECONDS, RSC_FILES, RSC_ITEMS, GCC_CASES['parse_when'], the files and tables of RpxParity); keys here are repr(args) of those inputs.",
+ "last_send_at": {
+  "<missing>": null,
+  "[1]": null,
+  "{\"w\": 5}": null,
+  "{\"w\": {\"send_to\": [1]}}": null,
+  "{\"w\": {\"send_to\": null}}": null,
+  "{\"w\": {\"send_to\": {\"q\": 1}}}": null,
+  "{\"w\": {\"send_to\": {\"r\": \"5\"}}}": null,
+  "{\"w\": {\"send_to\": {\"r\": 5.5}}}": 5.5,
+  "{\"w\": {\"send_to\": {\"r\": 5}}}": 5.0,
+  "{\"w\": {\"send_to\": {\"r\": true}}}": null,
+  "{\"w\": {\"state\": \"x\"}}": null,
+  "{}": null
+ },
+ "parse_ttl": {
+  "' 2h '": [
+   "ok",
+   7200
+  ],
+  "'0s'": [
+   "raise",
+   "ReminderError",
+   "--ttl must be a duration such as 30m or 2h, from 1s to 24h, got '0s'"
+  ],
+  "'1440m'": [
+   "ok",
+   86400
+  ],
+  "'1441m'": [
+   "raise",
+   "ReminderError",
+   "--ttl must be a duration such as 30m or 2h, from 1s to 24h, got '1441m'"
+  ],
+  "'1s'": [
+   "ok",
+   1
+  ],
+  "'24h'": [
+   "ok",
+   86400
+  ],
+  "'25h'": [
+   "raise",
+   "ReminderError",
+   "--ttl must be a duration such as 30m or 2h, from 1s to 24h, got '25h'"
+  ],
+  "'30m'": [
+   "ok",
+   1800
+  ],
+  "'999999999d'": [
+   "raise",
+   "ReminderError",
+   "--ttl must be a duration such as 30m or 2h, from 1s to 24h, got '999999999d'"
+  ],
+  "'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'": [
+   "raise",
+   "ReminderError",
+   "--ttl must be a duration such as 30m or 2h, from 1s to 24h, got 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'"
+  ],
+  "30": [
+   "raise",
+   "ReminderError",
+   "--ttl must be a duration such as 30m or 2h, from 1s to 24h, got '30'"
+  ],
+  "None": [
+   "raise",
+   "ReminderError",
+   "--ttl must be a duration such as 30m or 2h, from 1s to 24h, got 'None'"
+  ]
+ },
+ "parse_when": {
+  "('', 1700000000.0)": [
+   "err",
+   "GccReminderError",
+   "when must be a delay such as 30m, 2h or 1d, or an ISO time with a zone such as 2030-01-02T09:00:00Z, got ''"
+  ],
+  "('+2h', 1700000000.0)": [
+   "ok",
+   1700007200.0
+  ],
+  "('1d', 1700000000.0)": [
+   "ok",
+   1700086400.0
+  ],
+  "('2030-01-02T09:00:00', 1700000000.0)": [
+   "err",
+   "GccReminderError",
+   "when '2030-01-02T09:00:00' has no time zone; add Z or an offset"
+  ],
+  "('2030-01-02T09:00:00Z', 1700000000.0)": [
+   "ok",
+   1893574800.0
+  ],
+  "('30m', 1700000000.0)": [
+   "ok",
+   1700001800.0
+  ],
+  "('soon', 1700000000.0)": [
+   "err",
+   "GccReminderError",
+   "when must be a delay such as 30m, 2h or 1d, or an ISO time with a zone such as 2030-01-02T09:00:00Z, got 'soon'"
+  ]
+ },
+ "read_record_file": {
+  "bad:100": null,
+  "bad:1000000": null,
+  "big:100": null,
+  "big:1000000": {
+   "a": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  },
+  "deep:100": null,
+  "deep:1000000": null,
+  "dict:100": {
+   "a": 1
+  },
+  "dict:1000000": {
+   "a": 1
+  },
+  "dir:100": null,
+  "dir:1000000": null,
+  "empty:100": null,
+  "empty:1000000": null,
+  "fifo:100": null,
+  "fifo:1000000": null,
+  "link:100": null,
+  "link:1000000": null,
+  "list:100": [
+   1,
+   2
+  ],
+  "list:1000000": [
+   1,
+   2
+  ],
+  "missing:100": null,
+  "missing:1000000": null,
+  "utf:100": null,
+  "utf:1000000": null
+ },
+ "read_reminders": {
+  "'[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[['": [
+   "raise",
+   "ReminderError",
+   "cannot read <dir>/reminders.json: nested deeper than 64"
+  ],
+  "'[]'": [
+   "raise",
+   "ReminderError",
+   "<dir>/reminders.json must hold {\"reminders\": [...]}"
+  ],
+  "'{\"reminders\": [{\"id\": \"a\", \"to\": \"b\", \"at\": 1, \"text\": \"t\", \"condition\": 3}]}'": [
+   "raise",
+   "ReminderError",
+   "<dir>/reminders.json has a reminder whose condition is not an object: {'id': 'a', 'to': 'b', 'at': 1, 'text': 't', 'condition': 3}"
+  ],
+  "'{\"reminders\": [{\"id\": \"a\", \"to\": \"b\", \"at\": 1, \"text\": \"t\"}]}'": [
+   "ok",
+   [
+    {
+     "at": 1,
+     "id": "a",
+     "text": "t",
+     "to": "b"
+    }
+   ]
+  ],
+  "'{\"reminders\": [{\"id\": \"a\"}]}'": [
+   "raise",
+   "ReminderError",
+   "<dir>/reminders.json has a reminder without id, to, at and text: {'id': 'a'}"
+  ],
+  "'{\"reminders\": {}}'": [
+   "raise",
+   "ReminderError",
+   "<dir>/reminders.json must hold {\"reminders\": [...]}"
+  ],
+  "'{'": [
+   "raise",
+   "ReminderError",
+   "cannot read <dir>/reminders.json: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)"
+  ],
+  "None": [
+   "ok",
+   []
+  ]
+ },
+ "repeat_key": {
+  "('', '', '')": "||",
+  "('k', 's', 't')": "k|s|t",
+  "(1, None, 2.5)": "1|None|2.5"
+ },
+ "ttl_text": {
+  "0": [
+   "ok",
+   "0h"
+  ],
+  "1": [
+   "ok",
+   "1s"
+  ],
+  "1800": [
+   "ok",
+   "30m"
+  ],
+  "3600": [
+   "ok",
+   "1h"
+  ],
+  "5400": [
+   "ok",
+   "90m"
+  ],
+  "59": [
+   "ok",
+   "59s"
+  ],
+  "60": [
+   "ok",
+   "1m"
+  ],
+  "7200": [
+   "ok",
+   "2h"
+  ],
+  "86400": [
+   "ok",
+   "24h"
+  ]
+ },
+ "write_reminders": {
+  "[]": "{\n \"reminders\": []\n}\n",
+  "[{'id': 'a', 'to': 'b', 'at': 1.5, 'text': 't'}]": "{\n \"reminders\": [\n  {\n   \"at\": 1.5,\n   \"id\": \"a\",\n   \"text\": \"t\",\n   \"to\": \"b\"\n  }\n ]\n}\n"
+ }
+}

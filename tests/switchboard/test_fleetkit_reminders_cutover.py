@@ -1,7 +1,9 @@
-"""The S6f-1a cutover: the daemon's parse_ttl/ttl_text delegate to fleetkit and fall back to their legacy bodies."""
+"""The daemon's parse_ttl/ttl_text delegate directly to fleetkit (a missing fleetkit/ fails loudly) and answer as the legacy bodies did
+(golden/reminders_p1a.json, taken before the bodies were deleted)."""
 from __future__ import annotations
 
 import ast
+import json
 import re
 import sys
 import unittest
@@ -10,8 +12,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 CUT_ROOT = Path(__file__).resolve().parents[2]
-CUT_NAMES = ("_FLEETKIT_REMINDERS", "_fleetkit_reminders", "_via_fleetkit", "parse_ttl", "ttl_text", "_legacy_parse_ttl",
-             "_legacy_ttl_text", "_fleetkit_import", "_fleetkit_note", "REMINDER_TTL_MAX", "ReminderError")
+CUT_NAMES = ("_FLEETKIT_REMINDERS", "_fleetkit_grammar", "parse_ttl", "ttl_text", "_fleetkit_import", "_fleetkit_required", "REMINDER_TTL_MAX",
+             "ReminderError")
+CUT_GOLDEN = json.loads((CUT_ROOT / "tests" / "switchboard" / "golden" / "reminders_p1a.json").read_text())
 CUT_TTLS = ("0s", "1s", "24h", "25h", "999999999d", 30, None, "30m", " 2h ", "1440m", "1441m", "x" * 60)
 CUT_SECONDS = (1, 59, 60, 1800, 3600, 5400, 7200, 86400, 0)
 
@@ -41,36 +44,39 @@ def cut_namespace():
     return ns
 
 
+def cut_listed(outcome):
+    return json.loads(json.dumps(list(outcome), default=repr))
+
+
 class CutoverDelegates(unittest.TestCase):
     def setUp(self):
         self.ns = cut_namespace()
 
-    def test_equal_to_legacy_when_fleetkit_imports(self):
+    def test_equal_to_the_golden_answers(self):
         for arg in CUT_TTLS:
-            self.assertEqual(cut_outcome(self.ns["_legacy_parse_ttl"], arg), cut_outcome(self.ns["parse_ttl"], arg), arg)
+            self.assertEqual(cut_listed(cut_outcome(self.ns["parse_ttl"], arg)), CUT_GOLDEN["parse_ttl"][repr(arg)], arg)
         for arg in CUT_SECONDS:
-            self.assertEqual(cut_outcome(self.ns["_legacy_ttl_text"], arg), cut_outcome(self.ns["ttl_text"], arg), arg)
-        self.assertIsNotNone(self.ns["_fleetkit_reminders"]())
+            self.assertEqual(cut_listed(cut_outcome(self.ns["ttl_text"], arg)), CUT_GOLDEN["ttl_text"][repr(arg)], arg)
 
-    def test_error_type_and_message_are_the_daemons(self):
+    def test_error_type_is_the_daemons(self):
         with self.assertRaises(self.ns["ReminderError"]) as got:
             self.ns["parse_ttl"]("25h")
         self.assertEqual(type(got.exception), self.ns["ReminderError"])
-        self.assertEqual(str(got.exception), cut_outcome(self.ns["_legacy_parse_ttl"], "25h")[2])
 
     def test_the_cache_is_resolved_once_and_resettable(self):
-        first = self.ns["_fleetkit_reminders"]()
+        self.ns["parse_ttl"]("30m")
+        first = self.ns["_FLEETKIT_REMINDERS"][0]
         self.assertEqual(len(self.ns["_FLEETKIT_REMINDERS"]), 1)
-        self.assertIs(first, self.ns["_fleetkit_reminders"]())
+        self.ns["parse_ttl"]("30m")
         self.assertEqual(len(self.ns["_FLEETKIT_REMINDERS"]), 1)
-        self.ns["_FLEETKIT_REMINDERS"].clear()
-        self.assertIs(first, self.ns["_fleetkit_reminders"]())
+        self.assertIs(first, self.ns["_FLEETKIT_REMINDERS"][0])
 
 
 class CutoverUsesFleetkit(unittest.TestCase):
-    def test_the_fleetkit_function_answers_when_there_is_one(self):
-        ns = cut_namespace()
+    def setUp(self):
+        self.ns = cut_namespace()
 
+    def test_the_fleetkit_function_answers(self):
         class CutSpy:
             ReminderError = ValueError
 
@@ -81,9 +87,9 @@ class CutoverUsesFleetkit(unittest.TestCase):
             @staticmethod
             def ttl_text(seconds):
                 return "spy-text"
-        ns["_FLEETKIT_REMINDERS"][:] = [CutSpy]
-        self.assertEqual(ns["parse_ttl"]("30m"), "spy-ttl")
-        self.assertEqual(ns["ttl_text"](60), "spy-text")
+        self.ns["_FLEETKIT_REMINDERS"][:] = [CutSpy]
+        self.assertEqual(self.ns["parse_ttl"]("30m"), "spy-ttl")
+        self.assertEqual(self.ns["ttl_text"](60), "spy-text")
 
 
 class CutoverFallsBack(unittest.TestCase):
@@ -97,63 +103,20 @@ class CutoverFallsBack(unittest.TestCase):
         else:
             sys.modules["fleetkit.switchboard.reminders"] = self.saved
 
-    def both(self):
-        for arg in CUT_TTLS:
-            self.assertEqual(cut_outcome(self.ns["_legacy_parse_ttl"], arg), cut_outcome(self.ns["parse_ttl"], arg), arg)
-        for arg in CUT_SECONDS:
-            self.assertEqual(cut_outcome(self.ns["_legacy_ttl_text"], arg), cut_outcome(self.ns["ttl_text"], arg), arg)
-
-    def test_import_failure(self):
+    def test_a_missing_fleetkit_raises_import_error(self):
+        import contextlib
+        import io
         sys.modules["fleetkit.switchboard.reminders"] = None
-        self.both()
-        self.assertEqual(self.ns["_FLEETKIT_REMINDERS"], [None])
-
-    def test_a_broken_fleetkit_import_is_said_once_on_stderr(self):
-        import contextlib
-        import io
-
-        class CutBrokenFinder:
-            @staticmethod
-            def find_spec(name, path=None, target=None):
-                if name == "fleetkit.switchboard.reminders":
-                    raise SyntaxError("planted")
-                return None
-        sys.modules.pop("fleetkit.switchboard.reminders", None)
-        sys.meta_path.insert(0, CutBrokenFinder)
-        err = io.StringIO()
-        try:
-            with contextlib.redirect_stderr(err):
-                self.assertEqual(self.ns["parse_ttl"]("30m"), 1800)
-        finally:
-            sys.meta_path.remove(CutBrokenFinder)
-        self.assertEqual(err.getvalue().count("did not import"), 1)
-
-    def test_missing_attribute(self):
-        self.ns["_FLEETKIT_REMINDERS"][:] = [object()]
-        self.both()
-
-    def test_raising_fleetkit_function(self):
-        class CutBroken:
-            ReminderError = ValueError
-
-            @staticmethod
-            def parse_ttl(text):
-                raise RuntimeError("boom")
-
-            @staticmethod
-            def ttl_text(seconds):
-                raise KeyError("boom")
-        self.ns["_FLEETKIT_REMINDERS"][:] = [CutBroken]
-        import contextlib
-        import io
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
-            self.both()
-        self.assertIn("fleetkit parse_ttl failed", err.getvalue())
-        self.assertEqual(err.getvalue().count("fleetkit parse_ttl failed"), len(CUT_TTLS))
-        self.assertEqual(err.getvalue().count("fleetkit ttl_text failed"), len(CUT_SECONDS))
+            with self.assertRaises(ImportError) as got:
+                self.ns["parse_ttl"]("30m")
+            with self.assertRaises(ImportError):
+                self.ns["ttl_text"](60)
+        self.assertIn("fleetkit", str(got.exception))
+        self.assertEqual(err.getvalue(), "")
 
-    def test_a_raising_function_twice_writes_two_lines_and_returns_legacy_twice(self):
+    def test_a_raising_function_propagates_with_its_own_type_and_message(self):
         class CutBroken:
             ReminderError = ValueError
 
@@ -161,13 +124,9 @@ class CutoverFallsBack(unittest.TestCase):
             def parse_ttl(text):
                 raise RuntimeError("boom")
         self.ns["_FLEETKIT_REMINDERS"][:] = [CutBroken]
-        import contextlib
-        import io
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err):
-            self.assertEqual(self.ns["parse_ttl"]("30m"), 1800)
-            self.assertEqual(self.ns["parse_ttl"]("30m"), 1800)
-        self.assertEqual(err.getvalue().count("fleetkit parse_ttl failed (RuntimeError: boom)"), 2)
+        with self.assertRaises(RuntimeError) as got:
+            self.ns["parse_ttl"]("30m")
+        self.assertEqual(str(got.exception), "boom")
 
 
 if __name__ == "__main__":

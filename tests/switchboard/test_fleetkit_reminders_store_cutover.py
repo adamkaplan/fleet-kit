@@ -1,4 +1,5 @@
-"""The S6f-1b cutover: the daemon's read_reminders/write_reminders delegate to fleetkit and fall back to their legacy bodies."""
+"""The daemon's read_reminders/write_reminders delegate directly to fleetkit (a missing fleetkit/ fails loudly) and answer as the legacy
+bodies did (golden/reminders_p1a.json, taken before the bodies were deleted)."""
 from __future__ import annotations
 
 import ast
@@ -15,8 +16,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 RSC_ROOT = Path(__file__).resolve().parents[2]
-RSC_NAMES = ("_FLEETKIT_REMINDERS_STORE", "_fleetkit_reminders_store", "_fleetkit_import", "_fleetkit_note", "_via_fleetkit_store", "read_reminders",
-             "write_reminders", "_legacy_read_reminders", "_legacy_write_reminders", "REMINDERS", "ReminderError", "_is_number")
+RSC_NAMES = ("_FLEETKIT_REMINDERS_STORE", "_parse_record_json", "_fleetkit_import", "_fleetkit_required", "_fleetkit_store_direct", "read_reminders",
+             "write_reminders", "REMINDERS", "ReminderError", "_is_number")
+RSC_GOLDEN = json.loads((RSC_ROOT / "tests" / "switchboard" / "golden" / "reminders_p1a.json").read_text())
 
 
 def rsc_outcome(fn, *args):
@@ -56,49 +58,34 @@ RSC_FILES = (None, "{", "[]", '{"reminders": {}}', '{"reminders": [{"id": "a"}]}
 RSC_ITEMS = ([], [{"id": "a", "to": "b", "at": 1.5, "text": "t"}])
 
 
-class RscBroken:
-    class ReminderError(ValueError):
-        pass
-
-    @staticmethod
-    def read_reminders(state_dir, parse=None):
-        raise RuntimeError("boom")
-
-    @staticmethod
-    def write_reminders(state_dir, items):
-        raise KeyError("boom")
-
-
 class CutoverStoreDelegates(unittest.TestCase):
     def setUp(self):
         self.ns = rsc_namespace()
 
-    def test_read_equals_legacy_over_the_inputs(self):
+    def test_read_equals_the_golden_answers(self):
         for text in RSC_FILES:
             with rsc_dir(text) as tmp:
-                self.assertEqual(rsc_outcome(self.ns["_legacy_read_reminders"], tmp), rsc_outcome(self.ns["read_reminders"], tmp), text)
-        self.assertIsNotNone(self.ns["_fleetkit_reminders_store"]())
+                self.assertEqual(list(rsc_outcome(self.ns["read_reminders"], tmp)), RSC_GOLDEN["read_reminders"][repr(text)], text)
 
-    def test_write_equals_legacy_and_bytes_match(self):
+    def test_write_bytes_match_the_golden_file(self):
         for items in RSC_ITEMS:
-            with rsc_dir() as one, rsc_dir() as two:
-                self.ns["_legacy_write_reminders"](one, items)
+            with rsc_dir() as two:
                 self.ns["write_reminders"](two, items)
-                self.assertEqual((Path(one) / "reminders.json").read_bytes(), (Path(two) / "reminders.json").read_bytes())
+                self.assertEqual((Path(two) / "reminders.json").read_text(), RSC_GOLDEN["write_reminders"][repr(items)])
 
-    def test_error_type_and_message_are_the_daemons(self):
+    def test_error_type_is_the_daemons(self):
         with rsc_dir("[]") as tmp:
             with self.assertRaises(self.ns["ReminderError"]) as got:
                 self.ns["read_reminders"](tmp)
             self.assertEqual(type(got.exception), self.ns["ReminderError"])
-            self.assertEqual(str(got.exception), rsc_outcome(self.ns["_legacy_read_reminders"], tmp)[2].replace("<dir>", tmp))
 
     def test_the_cache_is_resolved_once_and_resettable(self):
-        first = self.ns["_fleetkit_reminders_store"]()
-        self.assertEqual(len(self.ns["_FLEETKIT_REMINDERS_STORE"]), 1)
-        self.assertIs(first, self.ns["_fleetkit_reminders_store"]())
-        self.ns["_FLEETKIT_REMINDERS_STORE"].clear()
-        self.assertIs(first, self.ns["_fleetkit_reminders_store"]())
+        with rsc_dir('{"reminders": []}') as tmp:
+            self.ns["read_reminders"](tmp)
+            first = self.ns["_FLEETKIT_REMINDERS_STORE"][0]
+            self.assertEqual(len(self.ns["_FLEETKIT_REMINDERS_STORE"]), 1)
+            self.ns["read_reminders"](tmp)
+            self.assertIs(first, self.ns["_FLEETKIT_REMINDERS_STORE"][0])
 
 
 class CutoverStoreFallsBack(unittest.TestCase):
@@ -112,45 +99,28 @@ class CutoverStoreFallsBack(unittest.TestCase):
         else:
             sys.modules["fleetkit.switchboard.reminders_store"] = self.saved
 
-    def test_import_absent_is_silent_and_legacy_answers(self):
+    def test_a_missing_fleetkit_raises_import_error_and_writes_nothing(self):
         sys.modules["fleetkit.switchboard.reminders_store"] = None
         err = io.StringIO()
-        with contextlib.redirect_stderr(err):
-            with rsc_dir('{"reminders": []}') as tmp:
-                self.assertEqual(self.ns["read_reminders"](tmp), [])
-                self.ns["write_reminders"](tmp, [])
-        self.assertEqual(err.getvalue(), "")
-        self.assertEqual(self.ns["_FLEETKIT_REMINDERS_STORE"], [None])
-
-    def test_missing_attribute(self):
-        self.ns["_FLEETKIT_REMINDERS_STORE"][:] = [object()]
-        with rsc_dir('{"reminders": []}') as tmp:
-            self.assertEqual(self.ns["read_reminders"](tmp), [])
-            self.ns["write_reminders"](tmp, [])
-
-    def test_a_raising_function_twice_writes_two_lines_and_returns_legacy_twice(self):
-        self.ns["_FLEETKIT_REMINDERS_STORE"][:] = [RscBroken]
-        err = io.StringIO()
         with contextlib.redirect_stderr(err), rsc_dir('{"reminders": []}') as tmp:
-            self.assertEqual(self.ns["read_reminders"](tmp), [])
-            self.assertEqual(self.ns["read_reminders"](tmp), [])
-            self.ns["write_reminders"](tmp, RSC_ITEMS[1])
-            self.ns["write_reminders"](tmp, RSC_ITEMS[1])
-            self.assertEqual(json.loads((Path(tmp) / "reminders.json").read_text())["reminders"], RSC_ITEMS[1])
-        self.assertEqual(err.getvalue().count("fleetkit read_reminders failed (RuntimeError: boom)"), 2)
-        self.assertEqual(err.getvalue().count("fleetkit write_reminders failed (KeyError"), 2)
+            with self.assertRaises(ImportError) as got:
+                self.ns["read_reminders"](tmp)
+            with self.assertRaises(ImportError):
+                self.ns["write_reminders"](tmp, [])
+        self.assertIn("fleetkit", str(got.exception))
+        self.assertEqual(err.getvalue(), "")
 
-    def test_a_failed_fleetkit_write_leaves_the_old_file_until_the_legacy_one_writes(self):
-        class RscFailing:
+    def test_a_raising_function_propagates_with_its_own_type_and_message(self):
+        class RscBroken:
             ReminderError = ValueError
 
             @staticmethod
             def write_reminders(state_dir, items):
-                raise OSError("disk")
-        self.ns["_FLEETKIT_REMINDERS_STORE"][:] = [RscFailing]
-        with rsc_dir('{"reminders": []}') as tmp, contextlib.redirect_stderr(io.StringIO()):
-            self.ns["write_reminders"](tmp, RSC_ITEMS[1])
-            self.assertEqual(json.loads((Path(tmp) / "reminders.json").read_text())["reminders"], RSC_ITEMS[1])
+                raise KeyError("boom")
+        self.ns["_FLEETKIT_REMINDERS_STORE"][:] = [RscBroken]
+        with self.assertRaises(KeyError) as got:
+            self.ns["write_reminders"]("/nowhere", [])
+        self.assertIn("boom", str(got.exception))
 
     def test_a_fleetkit_refusal_is_reraised_as_the_daemons_error(self):
         class RscRefuses:

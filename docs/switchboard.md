@@ -6417,8 +6417,7 @@ Now every reader of record JSON uses the shared bounded-depth parse `parse_bound
 | Reader | Input | Refusal | Test | Mutant |
 |---|---|---|---|---|
 | `agent_presence.py:read_record` | `headless/<name>.json` | "is not readable JSON" | TestRecordJsonReaders s2, s4, s5 | `json.loads` in place of `parse_bounded` |
-| `switchboard/reminders.py:_legacy_read_reminders` | `reminders.json` (the public `read_reminders` delegates to fleetkit with this same `parse_bounded`; this legacy body is the fallback and the reader the test derives, S6f-1b) | `ReminderError` | TestRecordJsonReaders s3, s4, s6 | `json.loads` in place of `parse_bounded` |
-| `switchboard/reminders.py:_legacy_read_record_file` | `reminder-repeats.json` | None | TestRecordJsonReaders s3, s6 | `json.loads` in place of `parse_bounded` |
+| `switchboard/reminders.py:_parse_record_json` | `reminders.json` and `reminder-repeats.json` (the public readers delegate directly to fleetkit, which is handed this bounded parse) | `ReminderError` / None | TestRecordJsonReaders s3, s4, s6 | `json.loads` in place of `parse_bounded` |
 | `registry.py:_parse` | `registry.json` (the retirement records `retire --close` judges a retired headless worker from) | not whole: nothing read, nothing acted on | TestRetireCloseHeadless s13 | `json.loads` in place of `parse_bounded` |
 | `registry.py:_old_retired` | `retired.json` | a problem: nothing read | TestRetireCloseHeadless s13 | `json.loads` in place of `parse_bounded` |
 | `switchboard/decisions_a.py:read_escalated_checked` | `escalated-requests.json` (the list's bounded read; the daemon's own `read_escalated` is unchanged and exempt) | empty, with a note on the list | TestRecordJsonReaders (this table) | `json.loads` in place of `parse_bounded` |

@@ -19,10 +19,11 @@ GCC_ROOT = Path(__file__).resolve().parents[2]
 GCC_NOW = 1700000000.0
 GCC_CONSTS = ("_FLEETKIT_REMINDERS",)
 GCC_NAMES = ("parse_when", "grid_when", "parse_every", "next_tick", "delayed_text", "queue_age")
-GCC_MINE = ("grid_when", "parse_every", "delayed_text")   # part 2 of the reminders deletion: no legacy body, direct delegation, golden digests
+GCC_MINE = ("grid_when", "parse_every", "delayed_text", "parse_when")   # part 2 of the reminders deletion: no legacy body, direct delegation, golden digests
 GCC_FUNCS = ("_fleetkit_import", "_fleetkit_reminders", "_fleetkit_note", "_via_fleetkit", "_fleetkit_required", "_fleetkit_grammar") + GCC_NAMES + tuple(
     "_legacy_" + n for n in GCC_NAMES if n not in GCC_MINE)
 GCC_GOLDEN = json.loads((GCC_ROOT / "tests" / "switchboard" / "golden" / "reminders_part2.json").read_text())["grammar"]
+GCC_P1A = json.loads((GCC_ROOT / "tests" / "switchboard" / "golden" / "reminders_p1a.json").read_text())["parse_when"]   # parse_when: lost its legacy body in p3-delete-reminders-p1a
 GCC_CASES = {
     "parse_when": [("30m", GCC_NOW), ("+2h", GCC_NOW), ("1d", GCC_NOW), ("2030-01-02T09:00:00Z", GCC_NOW), ("2030-01-02T09:00:00", GCC_NOW),
                    ("soon", GCC_NOW), ("", GCC_NOW)],
@@ -84,6 +85,9 @@ class GccDelegates(unittest.TestCase):
         for name, cases in GCC_CASES.items():
             for args in cases:
                 new = gcc_run(self.ns[name], args)
+                if name == "parse_when":
+                    self.assertEqual(list(json.loads(json.dumps(new))), GCC_P1A[repr(args)], (name, args))
+                    continue
                 if name in GCC_MINE:
                     self.assertEqual(gcc_digest(json.loads(json.dumps(new))), GCC_GOLDEN["gcc:%s:%r" % (name, args)], (name, args))
                     continue

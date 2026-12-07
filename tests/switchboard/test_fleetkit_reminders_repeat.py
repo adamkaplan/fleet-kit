@@ -1,6 +1,6 @@
 """fleetkit.switchboard.reminders_repeat: parity with the legacy bodies in bin/switchboard/reminders.py (parsed with ast, never imported)
 for read_record_file, repeat_key and last_send_at; repeat_held, repeat_record and add_repeat_reminder are compared with the goldens of
-their deleted bodies (golden/reminders_p1b.json). The daemon's wrappers (the real `_via_fleetkit_repeat` and public functions, executed
+their deleted bodies (golden/reminders_p1a.json and reminders_p1b.json). The daemon's wrappers (the real `_via_fleetkit_repeat` and public functions, executed
 from the source)."""
 from __future__ import annotations
 
@@ -25,7 +25,8 @@ RPX_ROOT = Path(__file__).resolve().parents[2]
 RPX_SRC = (RPX_ROOT / "bin" / "switchboard" / "reminders.py").read_text()
 RPX_NAMES = ("read_record_file", "repeat_key", "last_send_at", "repeat_held", "repeat_record", "add_repeat_reminder")
 RPX_NOW = 1767268800.0
-RPX_LEGACY = ("read_record_file", "repeat_key", "last_send_at")   # the names whose legacy bodies are still in the daemon
+RPX_DIRECT = ("read_record_file", "repeat_key", "last_send_at")   # p3-delete-reminders-p1a: delegate through `_fleetkit_repeat_direct`; answers in reminders_p1a.json
+RPX_P1A = json.loads((RPX_ROOT / "tests" / "switchboard" / "golden" / "reminders_p1a.json").read_text())
 RPX_GOLDEN = json.loads((RPX_ROOT / "tests" / "switchboard" / "golden" / "reminders_p1b.json").read_text())
 
 
@@ -41,7 +42,7 @@ def rpx_add(state_dir, to, at, created, text, **more):
     return item
 
 
-def rpx_namespace(mod=None):
+def rpx_namespace(mod=rpx_mine):
     ns = {"os": os, "stat": stat, "json": json, "Path": Path, "ReminderError": RpxReminderError, "REPEAT_FILE": "reminder-repeats.json",
           "REPEAT_WINDOW": 6 * 3600, "RECORD_CAP": 1000000, "LAST_REPORT_FILE": "last-reports.json", "reminders_lock": rpx_store.reminders_lock,
           "load_module": lambda name: types.SimpleNamespace(parse_bounded=rpx_store.parse_bounded),
@@ -49,7 +50,7 @@ def rpx_namespace(mod=None):
           "_FLEETKIT_REMINDERS_REPEAT": [], "_fleetkit_note": lambda n, e: sys.stderr.write("note %s %s\n" % (n, e)),
           "_fleetkit_import": lambda cache, modname, probe: mod}
     funcs = {n.name: n for n in ast.parse(RPX_SRC).body if isinstance(n, ast.FunctionDef)}
-    for name in tuple("_legacy_" + n for n in RPX_LEGACY) + RPX_NAMES + ("_repeat_read", "_via_fleetkit_repeat", "_fleetkit_required"):
+    for name in RPX_NAMES + ("_repeat_read", "_via_fleetkit_repeat", "_fleetkit_required", "_fleetkit_repeat_direct", "_parse_record_json"):
         exec(compile(ast.get_source_segment(RPX_SRC, funcs[name]), name, "exec"), ns)
     ns["_read_small"] = lambda state_dir, name: (lambda raw: {k: v for k, v in raw.items() if isinstance(v, dict)} if isinstance(raw, dict) else {})(
         ns["read_record_file"](Path(state_dir) / name))
@@ -77,19 +78,19 @@ class RpxParity(unittest.TestCase):
             (root / "dir").mkdir()
             for name in list(cases) + ["utf", "link", "fifo", "dir", "missing"]:
                 for cap in (1000000, 100):
-                    self.assertEqual(self.legacy["_legacy_read_record_file"](root / name, cap), rpx_mine.read_record_file(root / name, cap), (name, cap))
+                    self.assertEqual(self.legacy["read_record_file"](root / name, cap), RPX_P1A["read_record_file"]["%s:%d" % (name, cap)], (name, cap))
 
     def test_repeat_key_and_last_send_over_tables(self):
         for args in (("k", "s", "t"), ("", "", ""), (1, None, 2.5)):
-            self.assertEqual(self.legacy["_legacy_repeat_key"](*args), rpx_mine.repeat_key(*args))
+            self.assertEqual(self.legacy["repeat_key"](*args), RPX_P1A["repeat_key"][repr(args)])
         sends = [{}, {"w": {"send_to": {"r": 5}}}, {"w": {"send_to": {"r": 5.5}}}, {"w": {"send_to": {"r": "5"}}}, {"w": {"send_to": {"r": True}}},
                  {"w": {"send_to": [1]}}, {"w": {"send_to": None}}, {"w": {"state": "x"}}, {"w": 5}, [1], {"w": {"send_to": {"q": 1}}}]
         for data in sends:
             with tempfile.TemporaryDirectory() as tmp:
                 (Path(tmp) / "last-reports.json").write_text(json.dumps(data))
-                self.assertEqual(self.legacy["_legacy_last_send_at"](tmp, "w", "r"), rpx_mine.last_send_at(tmp, "w", "r"), data)
+                self.assertEqual(self.legacy["last_send_at"](tmp, "w", "r"), RPX_P1A["last_send_at"][json.dumps(data)], data)
         with tempfile.TemporaryDirectory() as tmp:
-            self.assertEqual(self.legacy["_legacy_last_send_at"](tmp, "w", "r"), rpx_mine.last_send_at(tmp, "w", "r"))
+            self.assertEqual(self.legacy["last_send_at"](tmp, "w", "r"), RPX_P1A["last_send_at"]["<missing>"])
 
     def held_table(self):
         key = "k|s|t"
@@ -160,32 +161,31 @@ class RpxCutover(unittest.TestCase):
             self.assertEqual(err.getvalue(), "")
             self.assertEqual(len((Path(tmp) / "added.log").read_text().splitlines()), 1)
 
-    def test_no_legacy_body_is_left_for_the_three_and_a_missing_fleetkit_fails_loudly(self):
+    def test_no_legacy_body_is_left_and_a_missing_fleetkit_fails_loudly(self):
         names = {n.name for n in ast.parse(RPX_SRC).body if isinstance(n, ast.FunctionDef)}
-        for gone in ("_legacy_repeat_held", "_legacy_repeat_record", "_legacy_add_repeat_reminder"):
-            self.assertNotIn(gone, names)
+        self.assertFalse([n for n in names if n.startswith("_legacy_") and n[len("_legacy_"):] in RPX_NAMES])
         ns = rpx_namespace(None)
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, redirect_stderr(io.StringIO()) as err:
             for name, args in (("repeat_held", (tmp, "t", "k", "s", "a", RPX_NOW)), ("repeat_record", (tmp, "t", "k", "s", "a", RPX_NOW)),
-                               ("add_repeat_reminder", (tmp, "t", RPX_NOW, RPX_NOW, "hi", "k", "s", "a"))):
+                               ("add_repeat_reminder", (tmp, "t", RPX_NOW, RPX_NOW, "hi", "k", "s", "a")),
+                               ("read_record_file", (Path(tmp) / "x", 100)), ("repeat_key", ("k", "s", "t")), ("last_send_at", (tmp, "w", "r"))):
                 with self.assertRaises(ImportError) as ctx:
                     ns[name](*args)
                 self.assertIn("fleetkit/", str(ctx.exception), name)
             self.assertEqual(rpx_files(tmp), {})
+        self.assertEqual(err.getvalue(), "")
 
-    def test_a_call_time_failure_keeps_its_type_and_the_legacy_ones_still_fall_back(self):
+    def test_a_call_time_failure_keeps_its_type_and_nothing_falls_back(self):
         def boom(*a, **k):
             raise RuntimeError("boom")
         broken = types.SimpleNamespace(RepeatWriteError=rpx_mine.RepeatWriteError, **{n: boom for n in RPX_NAMES})
         ns = rpx_namespace(broken)
         with tempfile.TemporaryDirectory() as tmp:
-            err = io.StringIO()
-            with redirect_stderr(err), self.assertRaises(RuntimeError) as raised:
-                ns["repeat_held"](tmp, "t", "k", "s", "a", RPX_NOW)
-            self.assertEqual((str(raised.exception), err.getvalue()), ("boom", ""))
-            with redirect_stderr(err):
-                self.assertEqual(ns["repeat_key"]("k", "s", "t"), "k|s|t")   # a name that still has its legacy body
-            self.assertIn("boom", err.getvalue())
+            for name, args in (("repeat_held", (tmp, "t", "k", "s", "a", RPX_NOW)), ("repeat_key", ("k", "s", "t")), ("last_send_at", (tmp, "w", "r"))):
+                err = io.StringIO()
+                with redirect_stderr(err), self.assertRaises(RuntimeError) as raised:
+                    ns[name](*args)
+                self.assertEqual((str(raised.exception), err.getvalue()), ("boom", ""), name)
 
     def test_a_failure_after_a_possible_write_is_raised_and_never_retried(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -220,13 +220,15 @@ class RpxCutover(unittest.TestCase):
             self.assertIs(caught.exception, refusal)
             self.assertEqual(rpx_files(tmp), {})
 
-    def test_each_real_wrapper_routes_through_the_fleetkit_wrapper_under_its_own_name(self):
+    def test_each_real_wrapper_routes_through_its_helper_under_its_own_name(self):
         funcs = {n.name: n for n in ast.parse(RPX_SRC).body if isinstance(n, ast.FunctionDef)}
         for name in RPX_NAMES:
-            calls = [c for c in ast.walk(funcs[name]) if isinstance(c, ast.Call) and getattr(c.func, "id", "") == "_via_fleetkit_repeat"]
+            helper = "_fleetkit_repeat_direct" if name in RPX_DIRECT else "_via_fleetkit_repeat"
+            calls = [c for c in ast.walk(funcs[name]) if isinstance(c, ast.Call) and getattr(c.func, "id", "") == helper]
             self.assertEqual(len(calls), 1, name)
-            legacy = calls[0].args[1]
-            self.assertEqual((calls[0].args[0].value, getattr(legacy, "id", None)), (name, "_legacy_" + name if name in RPX_LEGACY else None))
+            self.assertEqual(calls[0].args[0].value, name)
+            if name not in RPX_DIRECT:
+                self.assertIsNone(getattr(calls[0].args[1], "value", 0))   # no legacy body to fall back to
 
 
 class RpxHygiene(unittest.TestCase):

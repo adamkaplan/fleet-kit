@@ -1,23 +1,8 @@
 # ---- reminders
 
-def _legacy_parse_when(text, now):
-    """`30m`, `+2h`, `1d` (from now), or an ISO-8601 time with an offset or `Z`. Epoch seconds."""
-    match = re.fullmatch(r"\+?([0-9]+)([smhd])", text.strip())
-    if match:
-        return now + int(match.group(1)) * REMINDER_UNITS[match.group(2)]
-    try:
-        moment = datetime.fromisoformat(text.strip().replace("Z", "+00:00"))
-    except ValueError:
-        raise ReminderError("when must be a delay such as 30m, 2h or 1d, or an ISO time with a zone "
-                            "such as 2030-01-02T09:00:00Z, got %r" % text) from None
-    if moment.tzinfo is None:
-        raise ReminderError("when %r has no time zone; add Z or an offset" % text)
-    return moment.timestamp()
-
-
 def parse_when(text, now):
-    """Epoch seconds of `30m`, `+2h`, `1d` or an ISO time with a zone (delegates to fleetkit when it imports)."""
-    return _via_fleetkit("parse_when", _legacy_parse_when, text, now)
+    """Epoch seconds of `30m`, `+2h`, `1d` or an ISO time with a zone (delegates directly to fleetkit)."""
+    return _fleetkit_grammar("parse_when", text, now)
 
 
 class ReminderError(FactError):
@@ -35,70 +20,12 @@ def reminders_lock(state_dir):
         os.close(fd)
 
 
-def _legacy_read_reminders(state_dir):
-    path = Path(state_dir) / REMINDERS
-    try:
-        raw = load_module("record_json").parse_bounded(path.read_text())
-    except FileNotFoundError:
-        return []
-    except (OSError, ValueError) as err:
-        raise ReminderError("cannot read %s: %s" % (path, err)) from None
-    items = raw.get("reminders") if isinstance(raw, dict) else None
-    if not isinstance(items, list):
-        raise ReminderError("%s must hold {\"reminders\": [...]}" % path)
-    for item in items:
-        if not (isinstance(item, dict) and isinstance(item.get("id"), str) and isinstance(item.get("to"), str)
-                and _is_number(item.get("at")) and isinstance(item.get("text"), str)):
-            raise ReminderError("%s has a reminder without id, to, at and text: %r" % (path, item))
-        if item.get("condition") is not None and not isinstance(item["condition"], dict):
-            raise ReminderError("%s has a reminder whose condition is not an object: %r" % (path, item))
-    return items
-
-
-def _legacy_write_reminders(state_dir, items):
-    """Replace reminders.json atomically, mode 0600: a crash leaves the old file or the new one."""
-    path = Path(state_dir) / REMINDERS
-    temp = path.with_name("%s.%d.tmp" % (REMINDERS, os.getpid()))
-    fd = os.open(str(temp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        with os.fdopen(fd, "w") as handle:
-            json.dump({"reminders": items}, handle, indent=1, sort_keys=True)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(str(temp), str(path))
-    except BaseException:
-        try:
-            os.unlink(str(temp))
-        except OSError:
-            pass
-        raise
-
-
 LATE_NOTE_SECONDS = 300
 TEXT_CAP = 4000  # mirrors MESSAGE_CAP in bin/fleet-switchboard: a text over it is refused on the command line and carried in parts from `--text-file` (#1355)
 TEXT_FILE_MAX = 100000  # characters of a `--text-file`: about 30 parts, well inside the 50-part bound of the parts carrier, so nothing is ever refused after arming
 
 
 REMINDER_TTL_MAX = 86400   # #1563: the longest ttl `remind --ttl` takes
-
-
-def _legacy_parse_ttl(text):
-    """`--ttl 30m` (seconds, minutes, hours, days) as whole seconds, 1 to 24 hours; ReminderError otherwise (one line)."""
-    match = re.fullmatch(r"([0-9]{1,9})([smhd])", str(text).strip())
-    seconds = int(match.group(1)) * REMINDER_UNITS[match.group(2)] if match else 0
-    if not match or seconds < 1 or seconds > REMINDER_TTL_MAX:
-        raise ReminderError("--ttl must be a duration such as 30m or 2h, from 1s to 24h, got %r" % str(text)[:40])
-    return seconds
-
-
-def _legacy_ttl_text(seconds):
-    """1800 as `30m`: the largest unit that divides it exactly."""
-    seconds = int(seconds)
-    for unit, size in (("h", 3600), ("m", 60)):
-        if seconds % size == 0:
-            return "%d%s" % (seconds // size, unit)
-    return "%ds" % seconds
 
 
 _FLEETKIT_REMINDERS = []   # S6f-1a: [module or None, then names already noted] once resolved (see docs/fleetkit-cutover.md); tests reset it with clear()
@@ -124,7 +51,7 @@ def _fleetkit_import(cache, modname, probe):
     except Exception as err:   # absent fleetkit is the documented legacy case; any other import failure is said once
         found = None
         if not (isinstance(err, ModuleNotFoundError) and str(getattr(err, "name", "")).startswith("fleetkit")):
-            _s.stderr.write("%s did not import (%s: %s); the legacy bodies answer\n" % (modname, type(err).__name__, err))
+            _s.stderr.write("%s did not import (%s: %s)\n" % (modname, type(err).__name__, err))
     cache.append(found)
     return found
 
@@ -145,7 +72,12 @@ def _fleetkit_required(cache, modname, probe):
     or broken fleetkit/ fails loudly and a call-time failure propagates with its own message)."""
     mod = _fleetkit_import(cache, modname, probe)
     if mod is None:
-        raise ImportError("%s is not importable: the fleetkit/ directory next to bin/ is missing or broken" % modname)
+        try:
+            __import__(modname, fromlist=[probe])
+            cause = ""
+        except Exception as err:   # the import is tried again only to name why it failed
+            cause = " (%s: %s)" % (type(err).__name__, err)
+        raise ImportError("%s is not importable: the fleetkit/ directory next to bin/ is missing or broken%s" % (modname, cause))
     return mod
 
 
@@ -177,45 +109,39 @@ def _via_fleetkit(name, legacy, *args):
 _FLEETKIT_REMINDERS_STORE = []   # S6f-1b: [module or None] once resolved; tests reset it with clear()
 
 
-def _fleetkit_reminders_store():
-    """fleetkit.switchboard.reminders_store, or None when it does not import."""
-    return _fleetkit_import(_FLEETKIT_REMINDERS_STORE, "fleetkit.switchboard.reminders_store", "read_reminders")
+def _parse_record_json(text):
+    """THE bounded-depth parse of the reminder state records, handed to fleetkit (reminders.json and reminder-repeats.json)."""
+    return load_module("record_json").parse_bounded(text)
 
 
-def _via_fleetkit_store(name, legacy, *args):
-    """As _via_fleetkit for the store. A write that failed inside fleetkit has not replaced reminders.json (the write is one
-    os.replace, last), so the legacy retry cannot leave two different contents; every failure is written to standard error."""
-    mod = _fleetkit_reminders_store()
-    fn = getattr(mod, name, None) if mod is not None else None
-    if fn is None:
-        return legacy(*args)
+def _fleetkit_store_direct(name, *args):
+    """fleetkit.switchboard.reminders_store.`name`(*args) directly (a missing fleetkit/ fails loudly); a fleetkit refusal becomes the
+    daemon's ReminderError (same message), any other failure propagates as it is."""
+    mod = _fleetkit_required(_FLEETKIT_REMINDERS_STORE, "fleetkit.switchboard.reminders_store", "read_reminders")
     try:
-        return fn(*args, parse=load_module("record_json").parse_bounded) if name == "read_reminders" else fn(*args)
+        return getattr(mod, name)(*args, parse=_parse_record_json) if name == "read_reminders" else getattr(mod, name)(*args)
     except getattr(mod, "ReminderError", ()) as err:
         raise ReminderError(str(err)) from None
-    except Exception as err:
-        _fleetkit_note(name, err)
-        return legacy(*args)
 
 
 def read_reminders(state_dir):
-    """reminders.json as a list (delegates to fleetkit with the daemon's own bounded parse; the legacy body is the fallback)."""
-    return _via_fleetkit_store("read_reminders", _legacy_read_reminders, state_dir)
+    """reminders.json as a list (delegates directly to fleetkit with the daemon's own bounded parse)."""
+    return _fleetkit_store_direct("read_reminders", state_dir)
 
 
 def write_reminders(state_dir, items):
-    """Replace reminders.json atomically, mode 0600 (delegates to fleetkit; the legacy body is the fallback)."""
-    return _via_fleetkit_store("write_reminders", _legacy_write_reminders, state_dir, items)
+    """Replace reminders.json atomically, mode 0600 (delegates directly to fleetkit)."""
+    return _fleetkit_store_direct("write_reminders", state_dir, items)
 
 
 def parse_ttl(text):
-    """`--ttl 30m` as whole seconds, 1 to 24 hours; ReminderError otherwise (delegates to fleetkit when it imports)."""
-    return _via_fleetkit("parse_ttl", _legacy_parse_ttl, text)
+    """`--ttl 30m` as whole seconds, 1 to 24 hours; ReminderError otherwise (delegates directly to fleetkit)."""
+    return _fleetkit_grammar("parse_ttl", text)
 
 
 def ttl_text(seconds):
-    """1800 as `30m`: the largest unit that divides it exactly (delegates to fleetkit when it imports)."""
-    return _via_fleetkit("ttl_text", _legacy_ttl_text, seconds)
+    """1800 as `30m`: the largest unit that divides it exactly (delegates directly to fleetkit)."""
+    return _fleetkit_grammar("ttl_text", seconds)
 
 
 def add_reminder(state_dir, to, at, created, text, issue=None, sender=None, repo=None, condition=None, key=None, wake_class=None, ttl=None, every=None, check_chain=False):
@@ -255,45 +181,9 @@ REPEAT_FILE = "reminder-repeats.json"
 RECORD_CAP = 1000000   # bytes a state record may have before it is not read
 
 
-def _legacy_read_record_file(path, cap=RECORD_CAP):
-    """THE safe reader of a small JSON state record: never follows a symlink, never blocks on a FIFO or device, refuses a file that is not
-    regular or is over `cap` bytes. Returns the parsed value or None (missing, unsafe, too big or damaged)."""
-    try:
-        fd = os.open(str(path), os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-    except OSError:
-        return None
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_size > cap:
-            return None
-        data = os.read(fd, cap + 1)
-    except OSError:
-        return None
-    finally:
-        os.close(fd)
-    try:
-        return load_module("record_json").parse_bounded(data.decode("utf-8"))
-    except (ValueError, UnicodeError):
-        return None
-
-
 def _repeat_read(state_dir):
     raw = read_record_file(Path(state_dir) / REPEAT_FILE)   # the PUBLIC reader: the repeat path goes through the fleetkit-backed wrapper
     return raw if isinstance(raw, dict) else {}
-
-
-def _legacy_last_send_at(state_dir, sender, recipient):
-    """When `sender` last sent to `recipient` (last-reports.json `send_to`), or None."""
-    try:
-        entry = _read_small(state_dir, LAST_REPORT_FILE).get(sender, {})
-        sent = (entry.get("send_to") or {}).get(recipient)
-    except (OSError, AttributeError):
-        return None
-    return float(sent) if _is_number(sent) else None
-
-
-def _legacy_repeat_key(kind, subject, to):
-    return "%s|%s|%s" % (kind, subject, to)
 
 
 # The table of every finding kind sent to the Chief of Staff, by the function that sends it:
@@ -1041,16 +931,23 @@ def _via_fleetkit_repeat(name, legacy, *args, **kwargs):
         return legacy(*args, **kwargs)
 
 
+def _fleetkit_repeat_direct(name, *args):
+    """fleetkit.switchboard.reminders_repeat.`name`(*args) directly (a missing fleetkit/ fails loudly; any failure propagates as it is),
+    with the daemon's own bounded parser."""
+    mod = _fleetkit_required(_FLEETKIT_REMINDERS_REPEAT, "fleetkit.switchboard.reminders_repeat", "repeat_held")
+    return getattr(mod, name)(*args) if name == "repeat_key" else getattr(mod, name)(*args, parse=_parse_record_json)
+
+
 def read_record_file(path, cap=RECORD_CAP):
-    return _via_fleetkit_repeat("read_record_file", _legacy_read_record_file, path, cap)
+    return _fleetkit_repeat_direct("read_record_file", path, cap)
 
 
 def last_send_at(state_dir, sender, recipient):
-    return _via_fleetkit_repeat("last_send_at", _legacy_last_send_at, state_dir, sender, recipient)
+    return _fleetkit_repeat_direct("last_send_at", state_dir, sender, recipient)
 
 
 def repeat_key(kind, subject, to):
-    return _via_fleetkit_repeat("repeat_key", _legacy_repeat_key, kind, subject, to)
+    return _fleetkit_repeat_direct("repeat_key", kind, subject, to)
 
 
 def repeat_held(state_dir, to, kind, subject, state, now, first=False, answered_at=None, window=None):

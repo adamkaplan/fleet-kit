@@ -134,7 +134,7 @@ Kinds (the number is exact, except `size`, a ceiling with headroom: see rule 7):
 | `switchboard/handoff.py` | `fleet-switchboard` | namespace | 40 | one namespace: the part was cut out of the entry unchanged and reads the entry's names; its rewiring gives it imports |
 | `switchboard/jev.py` | `fleet-switchboard` | entry-import | 6 | the part relies on a standard-library module the entry imported; it gets its own import line |
 | `switchboard/jev.py` | `fleet-switchboard` | namespace | 5 | one namespace: the part was cut out of the entry unchanged and reads the entry's names; its rewiring gives it imports |
-| `switchboard/reminders.py` | `switchboard/handoff.py` | namespace | 3 | one namespace: the part was cut out of the entry unchanged and reads the entry's names; its rewiring gives it imports |
+| `switchboard/reminders.py` | `switchboard/handoff.py` | namespace | 1 | one namespace: the part was cut out of the entry unchanged and reads the entry's names; its rewiring gives it imports |
 | `switchboard/triage.py` | `fleet-switchboard` | entry-import | 7 | the part relies on a standard-library module the entry imported; it gets its own import line |
 | `switchboard/triage.py` | `fleet-switchboard` | namespace | 27 | one namespace: the part was cut out of the entry unchanged and reads the entry's names; its rewiring gives it imports |
 | `switchboard/triage.py` | `switchboard/decisions_a.py` | namespace | 3 | one namespace: the part was cut out of the entry unchanged and reads the entry's names; its rewiring gives it imports |
@@ -173,7 +173,7 @@ Kinds (the number is exact, except `size`, a ceiling with headroom: see rule 7):
 | `switchboard/pr_explain.py` | `fleet-switchboard` | entry-import | 3 | the part relies on a standard-library module the entry imported; it gets its own import line |
 | `switchboard/sent_view.py` | `fleet-switchboard` | entry-import | 6 | the part relies on a standard-library module the entry imported; it gets its own import line |
 | `switchboard/branch_ff.py` | `fleet-switchboard` | entry-import | 4 | the part relies on a standard-library module the entry imported; it gets its own import line |
-| `switchboard/reminders.py` | `fleet-switchboard` | entry-import | 11 | the part relies on a standard-library module the entry imported; it gets its own import line |
+| `switchboard/reminders.py` | `fleet-switchboard` | entry-import | 9 | the part relies on a standard-library module the entry imported; it gets its own import line |
 | `switchboard/checkpoint_reminders.py` | `fleet-switchboard` | entry-import | 4 | the part relies on a standard-library module the entry imported; it gets its own import line |
 | `switchboard/decisions_a.py` | `fleet-switchboard` | namespace | 28 | one namespace: the part was cut out of the entry unchanged and reads the entry's names; its rewiring gives it imports |
 | `switchboard/decisions_b.py` | `fleet-switchboard` | namespace | 24 | one namespace: the part was cut out of the entry unchanged and reads the entry's names; its rewiring gives it imports |
@@ -267,7 +267,8 @@ A site is listed by the function it sits in and its kind, with a count: `import(
 | `switchboard/judge_request.py` | `_fleetkit_judge_request:__import__(relative)` | 1 | the one guarded import of the pure judge request builders (`fleetkit.switchboard.judge_request`), tried again once with the repository root on `sys.path`; a failure takes the legacy bodies |
 | `switchboard/v2_transport.py` | `_fleetkit_v2_transport:__import__(relative)` | 1 | the one guarded import of the pure v2 shaping functions (`fleetkit.switchboard.v2_transport`), tried again once with the repository root on `sys.path`; a failure raises an ImportError (no legacy bodies) |
 | `fleet_health.py` | `_fleetkit_load:__import__(relative)` | 1 | the one guarded import of the pure load figures (`fleetkit.floor.load`), tried again once with the repository root on `sys.path`; a failure raises an ImportError naming the `fleetkit/` directory (the legacy bodies are deleted) |
-| `switchboard/reminders.py` | `_fleetkit_import:__import__(non-constant)` | 1 | the one guarded import of the fleetkit modules the reminder wrappers use (`fleetkit.switchboard.reminders` and `reminders_store`), tried again once with the repository root on `sys.path`; a failure takes the legacy bodies |
+| `switchboard/reminders.py` | `_fleetkit_import:__import__(non-constant)` | 1 | the one guarded import of the fleetkit modules the reminder wrappers use (`fleetkit.switchboard.reminders`, `reminders_store` and `reminders_repeat`), tried again once with the repository root on `sys.path`; a failure takes the legacy bodies that remain or fails loudly |
+| `switchboard/reminders.py` | `_fleetkit_required:__import__(non-constant)` | 1 | the same import tried once more only to name the cause in the ImportError of a name that has no legacy body |
 | `switchboard/fsm4_shadow_hook.py` | `_engine:__import__(non-constant)` | 1 | the one guarded, flag-gated import of the engine (`fleetkit.fsm4` shadow, model, step) for the shadow comparison and the escalate veto, tried again once with the repository root on `sys.path` |
 | `fleet-switchboard` | `<module>:import(importlib)` | 1 | imports a module that can load code by name, or one of its identifiers |
 | `fleet-switchboard` | `installed_guard_module:exec_module` | 1 | uses an identifier of the import machinery (exec_module) |
