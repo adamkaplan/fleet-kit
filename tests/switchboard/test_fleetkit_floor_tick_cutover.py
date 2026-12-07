@@ -1,10 +1,11 @@
-"""bin/fleet-heartbeat: tick_pane delegates its decisions to fleetkit.floor.tick (fk-t29) and falls back to its legacy body."""
+"""bin/fleet-heartbeat: tick_pane delegates its decisions to fleetkit.floor.tick (legacy body deleted, Phase 3); a missing or failing fleetkit is loud."""
 from __future__ import annotations
 
 import contextlib
 import importlib.machinery
 import importlib.util
 import io
+import json
 import sys
 import tempfile
 import unittest
@@ -15,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 FTC_ROOT = Path(__file__).resolve().parents[2]
 FTC_NOW = 1700000000.0
+FTC_GOLDEN = json.loads((FTC_ROOT / "tests" / "switchboard" / "golden" / "heartbeat_tick.json").read_text(encoding="utf-8"))["cutover"]
 FTC_TARGET = {"pane_id": "p1", "tab_id": "t1", "workspace_id": "w1"}
 
 
@@ -75,17 +77,13 @@ class FtcTick(unittest.TestCase):
             out = tick(self.dir, transport, FTC_TARGET, FTC_NOW)
         return out, transport, err.getvalue()
 
-    def test_the_wrapper_answers_like_legacy(self):
+    def test_the_wrapper_answers_like_the_golden_result(self):
         got, tr, _ = self.run_tick(self.hb.tick_pane)
-        self.assertEqual(got, "accepted")
-        self.assertEqual(tr.sent, ["wake p1"])
+        self.assertEqual(got, FTC_GOLDEN["status"])
+        self.assertEqual(tr.sent, FTC_GOLDEN["sent"])
         pane = self.state["panes"]["p1"]
-        self.assertEqual(pane["unacked_wakes"], 1)
-        self.state = {"panes": {}}
-        want, _, _ = self.run_tick(self.hb._legacy_tick_pane)
-        self.assertEqual(want, got)
-        for key in ("unacked_wakes", "next_due", "last_due", "consecutive_defers"):
-            self.assertEqual(self.state["panes"]["p1"][key], pane[key], key)
+        for key, want in FTC_GOLDEN["pane"].items():
+            self.assertEqual(pane[key], want, key)
 
     def test_not_due_and_paused_answer_without_a_write(self):
         self.state = {"panes": {"p1": {"next_due": FTC_NOW + 60}}}
@@ -95,50 +93,56 @@ class FtcTick(unittest.TestCase):
         self.assertEqual(self.run_tick(self.hb.tick_pane)[0], "paused")
         self.assertEqual(self.writes, [])
 
-    def test_absent_fleetkit_answers_from_legacy_silently(self):
-        self.hb._FLEETKIT_TICK[:] = [None]
-        got, tr, err = self.run_tick(self.hb.tick_pane)
-        self.assertEqual((got, err), ("accepted", ""))
-        self.assertEqual(len(tr.sent), 1)
+    def test_an_import_failure_raises_naming_the_fleetkit_directory_and_sends_nothing(self):
+        saved = {k: sys.modules.pop(k) for k in list(sys.modules) if k == "fleetkit" or k.startswith("fleetkit.")}
+        sys.modules["fleetkit"] = None   # an import of it raises ImportError
+        tr = FtcTransport()
+        try:
+            with self.assertRaises(ImportError) as ctx:
+                self.run_tick(self.hb.tick_pane, tr)
+        finally:
+            sys.modules.pop("fleetkit", None)
+            sys.modules.update(saved)
+        self.assertIn("fleetkit/ directory", str(ctx.exception))
+        self.assertEqual((tr.sent, self.writes), ([], []))
 
-    def test_a_failure_before_any_io_falls_back_and_sends_once(self):
+    def test_a_failure_before_any_io_propagates_with_the_same_message_and_sends_nothing(self):
         from fleetkit.floor import tick
         self.hb._FLEETKIT_TICK[:] = [FtcBroken(tick, ["claim_slot"])]
-        got, tr, err = self.run_tick(self.hb.tick_pane)
-        self.assertEqual(got, "accepted")
-        self.assertEqual(len(tr.sent), 1)
-        self.assertEqual(err.count("fleetkit tick failed"), 1)
+        tr = FtcTransport()
+        with self.assertRaises(self.hb.FleetkitError) as ctx:
+            self.run_tick(self.hb.tick_pane, tr)
+        self.assertEqual(str(ctx.exception), "planted")
+        self.assertEqual((tr.sent, self.writes), ([], []))
 
-    def test_a_missing_function_falls_back(self):
+    def test_a_missing_function_raises_the_daemons_error(self):
         self.hb._FLEETKIT_TICK[:] = [type("Empty", (), {})]
-        got, tr, err = self.run_tick(self.hb.tick_pane)
-        self.assertEqual(got, "accepted")
-        self.assertIn("fleetkit tick failed", err)
+        with self.assertRaises(self.hb.FleetkitError):
+            self.run_tick(self.hb.tick_pane)
 
-    def test_a_failure_after_the_send_never_sends_again_and_never_raises(self):
+    def test_a_failure_after_the_send_never_sends_again_and_propagates(self):
         from fleetkit.floor import tick
         for name in ("finish_attempt", "settle_pane"):
             self.state = {"panes": {}}
             self.hb._FLEETKIT_TICK[:] = [FtcBroken(tick, [name])]
-            got, tr, err = self.run_tick(self.hb.tick_pane)
-            self.assertEqual(got, "accepted", name)
+            tr = FtcTransport()
+            with self.assertRaises(self.hb.FleetkitError, msg=name) as ctx:
+                self.run_tick(self.hb.tick_pane, tr)
+            self.assertEqual(str(ctx.exception), "planted", name)
             self.assertEqual(len(tr.sent), 1, name)
-            self.assertIn(name, err)
-            self.assertEqual(len(self.state["panes"]["p1"]["attempts"]), 1, name)
-
-    def test_a_failed_stderr_write_does_not_raise(self):
-        from fleetkit.floor import tick
-        self.hb._FLEETKIT_TICK[:] = [FtcBroken(tick, ["claim_slot"])]
-
-        class Dead:
-            def write(self, text):
-                raise OSError("closed")
-        old, sys.stderr = sys.stderr, Dead()
-        try:
-            got = self.hb.tick_pane(self.dir, FtcTransport(), FTC_TARGET, FTC_NOW)
-        finally:
-            sys.stderr = old
-        self.assertEqual(got, "accepted")
+        self.state = {"panes": {}}   # finish_attempt failed after the send: the outcome is still on record
+        self.hb._FLEETKIT_TICK[:] = [FtcBroken(tick, ["finish_attempt"])]
+        with self.assertRaises(self.hb.FleetkitError):
+            self.run_tick(self.hb.tick_pane)
+        self.assertEqual(self.state["panes"]["p1"]["attempts"][-1]["status"], "accepted")
+        self.state = {"panes": {}}   # settle_pane failed after the send: the same
+        self.writes[:] = []
+        self.hb._FLEETKIT_TICK[:] = [FtcBroken(tick, ["settle_pane"])]
+        with self.assertRaises(self.hb.FleetkitError):
+            self.run_tick(self.hb.tick_pane)
+        attempts = self.state["panes"]["p1"]["attempts"]
+        self.assertEqual([a["status"] for a in attempts], ["accepted"])
+        self.assertTrue(self.writes)
 
     def test_the_transport_error_class_is_the_daemons_own(self):
         class Boom(FtcTransport):

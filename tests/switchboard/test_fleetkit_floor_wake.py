@@ -1,12 +1,13 @@
-"""fleetkit.floor.wake: parity with the real functions of bin/fleet-heartbeat."""
+"""fleetkit.floor.wake: agreement with the golden results recorded from the daemon's former in-file bodies (tests/switchboard/golden/heartbeat_wake.json)."""
 from __future__ import annotations
 
 import ast
+import hashlib
 import itertools
-import re
+import json
 import sys
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -14,38 +15,23 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from fleetkit.floor import wake  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
-HEARTBEAT = ROOT / "bin" / "fleet-heartbeat"
-FUNCS = ("format_ago", "last_accepted_ts", "build_wake_message",
-         "opencode_empty_composer", "pi_empty_composer")
-CONSTS = ("NON_ACK_ESCALATION_THRESHOLD", "PI_FOOTER_MAX_LINES", "WAKEABLE_KINDS")
 CMD = "/opt/fleet/heartbeat-ack"
 
 
-def _utc_stand_in(ts=None):
-    # In the script, `utc = ack.utc` (bin/heartbeat-ack); this mirrors it for a given ts.
-    return datetime.fromtimestamp(ts, timezone.utc).isoformat(timespec="seconds")
+fwg_GOLDEN = json.loads((ROOT / "tests" / "switchboard" / "golden" / "heartbeat_wake.json").read_text(encoding="utf-8"))
 
 
-def load_real(patch=None):
-    """Exec only the named functions and constants of the daemon, never the script."""
-    src = HEARTBEAT.read_text(encoding="utf-8")
-    if patch:
-        src = src.replace(*patch)
-    keep = []
-    for node in ast.parse(src).body:
-        if isinstance(node, ast.FunctionDef) and node.name.startswith("_legacy_") \
-                and node.name[len("_legacy_"):] in FUNCS:
-            node.name = node.name[len("_legacy_"):]   # S6f-3a/3b: the legacy bodies are the parity reference
-            keep.append(node)
-        elif isinstance(node, ast.Assign) and len(node.targets) == 1 \
-                and isinstance(node.targets[0], ast.Name) and node.targets[0].id in CONSTS:
-            keep.append(node)
-    ns = {"datetime": datetime, "re": re, "utc": _utc_stand_in, "ack_command": lambda: CMD}
-    exec(compile(ast.Module(body=keep, type_ignores=[]), str(HEARTBEAT), "exec"), ns)
-    return ns
+def fwg_digest(text):
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
 
 
-REAL = load_real()
+def fwg_outcome(fn, *args):
+    try:
+        return ["ok", fn(*args)]
+    except Exception as exc:
+        return ["err", type(exc).__name__]
+
+
 ISO = "2024-01-01T00:00:00+00:00"
 BASE = datetime.fromisoformat(ISO).timestamp()
 T = wake.NON_ACK_ESCALATION_THRESHOLD
@@ -65,15 +51,18 @@ def pane_states():
 
 class TestWakeParity(unittest.TestCase):
     def test_message_table(self):
-        n = 0
-        nows = (BASE, BASE + 120, BASE + 3600, BASE + 10 ** 6)
-        for st, m, now, pid in itertools.product(
-                pane_states(), (1, 2.5, 5, 30), nows, ("%1", "w-7")):
-            for cmd in (CMD, "other-ack --x"):
-                want = REAL["build_wake_message"](pid, now, st, m, cmd)
-                self.assertEqual(wake.build_wake_message(pid, now, st, m, cmd), want, (st, m, now))
-                n += 1
-        self.assertGreater(n, 500)
+        got = [fwg_digest(wake.build_wake_message("%1", now, st, m, CMD)) for st, m, now in itertools.product(
+            pane_states(), (1, 2.5, 5, 30), (BASE, BASE + 3600, BASE + 10 ** 6))]
+        self.assertEqual(got, fwg_GOLDEN["message_digests"])
+        self.assertGreater(len(got), 100)
+        other = [fwg_digest(wake.build_wake_message("w-7", BASE + 120, st, 5, "other-ack --x")) for st in pane_states()]
+        self.assertEqual(other, fwg_GOLDEN["message_other_command_digests"])
+
+    def test_message_samples_are_byte_for_byte(self):
+        samples = fwg_GOLDEN["message_samples"]
+        self.assertEqual(wake.build_wake_message("%1", BASE, {}, 5, CMD), samples["plain"])
+        self.assertEqual(wake.build_wake_message("%1", BASE + 10 ** 6, {"last_accepted": ISO}, 5, CMD), samples["overdue"])
+        self.assertEqual(wake.build_wake_message("%1", BASE, {"unacked_wakes": 5}, 5, CMD), samples["never_acked"])
 
     def test_message_reaches_variants(self):
         seen = set()
@@ -113,50 +102,20 @@ class TestWakeComposers(unittest.TestCase):
         scr = screens()
         self.assertGreaterEqual(len(scr), 25)
         for name in ("opencode_empty_composer", "pi_empty_composer"):
-            res = set()
-            for s in scr:
-                want = REAL[name](s)
-                self.assertEqual(getattr(wake, name)(s), want, (name, s))
-                res.add(want)
-            self.assertEqual(res, {True, False}, name)
+            got = [getattr(wake, name)(s) for s in scr]
+            self.assertEqual(got, fwg_GOLDEN[name], name)
+            self.assertEqual(set(got), {True, False}, name)
 
     def test_non_str_shapes_agree(self):
         for name in ("opencode_empty_composer", "pi_empty_composer"):
-            for s in (None, ["a", "b"], b"x", 5):
-                try:
-                    want = ("ok", REAL[name](s))
-                except Exception as exc:
-                    want = ("err", type(exc))
-                try:
-                    got = ("ok", getattr(wake, name)(s))
-                except Exception as exc:
-                    got = ("err", type(exc))
-                self.assertEqual(got, want, (name, s))
+            got = [fwg_outcome(getattr(wake, name), s) for s in (None, ["a", "b"], b"x", 5)]
+            self.assertEqual(got, fwg_GOLDEN["non_str"][name], name)
 
     def test_constants(self):
-        self.assertEqual(wake.PI_FOOTER_MAX_LINES, REAL["PI_FOOTER_MAX_LINES"])
-        self.assertEqual(wake.NON_ACK_ESCALATION_THRESHOLD, REAL["NON_ACK_ESCALATION_THRESHOLD"])
-        self.assertEqual(set(wake.WAKEABLE_KINDS), set(REAL["WAKEABLE_KINDS"]))
-        for k, f in wake.WAKEABLE_KINDS.items():
-            self.assertEqual(f.__name__, REAL["WAKEABLE_KINDS"][k].__name__)
-
-
-class TestWakeDrift(unittest.TestCase):
-    def test_detects_message_drift(self):
-        ns = load_real(("Check your workers", "Check your crew"))
-        self.assertNotEqual(ns["build_wake_message"]("%1", BASE, {}, 5, CMD),
-                            wake.build_wake_message("%1", BASE, {}, 5, CMD))
-
-    def test_detects_threshold_drift(self):
-        ns = load_real(("NON_ACK_ESCALATION_THRESHOLD = 3", "NON_ACK_ESCALATION_THRESHOLD = 4"))
-        st = {"unacked_wakes": 3}
-        self.assertNotEqual(ns["build_wake_message"]("%1", BASE, st, 5, CMD),
-                            wake.build_wake_message("%1", BASE, st, 5, CMD))
-
-    def test_detects_composer_drift(self):
-        ns = load_real(("PI_FOOTER_MAX_LINES = 3", "PI_FOOTER_MAX_LINES = 2"))
-        s = "\n".join(["h", "\u2500" * 24, "", "\u2500" * 24, "a", "b", "c"])
-        self.assertNotEqual(ns["pi_empty_composer"](s), wake.pi_empty_composer(s))
+        consts = fwg_GOLDEN["constants"]
+        self.assertEqual(wake.PI_FOOTER_MAX_LINES, consts["PI_FOOTER_MAX_LINES"])
+        self.assertEqual(wake.NON_ACK_ESCALATION_THRESHOLD, consts["NON_ACK_ESCALATION_THRESHOLD"])
+        self.assertEqual({k: f.__name__ for k, f in wake.WAKEABLE_KINDS.items()}, consts["WAKEABLE_KINDS"])
 
 
 class TestWakeHygiene(unittest.TestCase):

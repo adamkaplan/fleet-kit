@@ -1,40 +1,28 @@
-"""fleetkit.floor.tick: parity with the real tick_pane of bin/fleet-heartbeat."""
+"""fleetkit.floor.tick: agreement with the golden results recorded from the daemon's former in-file tick_pane body (tests/switchboard/golden/heartbeat_tick.json)."""
 from __future__ import annotations
 
 import ast
 import copy
+import hashlib
 import itertools
+import json
 import sys
-import types
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from fleetkit.floor import tick as ftk_tick  # noqa: E402
-from fleetkit.floor import health as ftk_health  # noqa: E402
 
 FTK_ROOT = Path(__file__).resolve().parents[2]
-FTK_HEARTBEAT = FTK_ROOT / "bin" / "fleet-heartbeat"
 FTK_CONSTS = ("ATTEMPT_HISTORY", "TRANSIENT_STATUSES", "STRUCTURAL_STATUSES", "NOT_WAKEABLE_STATUSES")
+FTG_GOLDEN = json.loads((FTK_ROOT / "tests" / "switchboard" / "golden" / "heartbeat_tick.json").read_text(encoding="utf-8"))
 FTK_NOW = 1700000000.0
 FTK_FINISHED = FTK_NOW + 3.0
 
 
 class FtkUnavailable(Exception):
     pass
-
-
-def ftk_source_nodes():
-    tree = ast.parse(FTK_HEARTBEAT.read_text(encoding="utf-8"))
-    out = {}
-    for node in tree.body:
-        if isinstance(node, ast.FunctionDef) and node.name == "_legacy_tick_pane":
-            out["tick_pane"] = node
-        elif isinstance(node, ast.Assign) and len(node.targets) == 1 \
-                and isinstance(node.targets[0], ast.Name):
-            out[node.targets[0].id] = node
-    return out
 
 
 def ftk_utc(ts=None):
@@ -67,48 +55,6 @@ class FtkEnv:
 
     def paused(self, _dir):
         return self.paused_seq.pop(0) if len(self.paused_seq) > 1 else self.paused_seq[0]
-
-
-def ftk_real_ns(env):
-    nodes = ftk_source_nodes()
-    keep = [nodes[c] for c in FTK_CONSTS] + [nodes["tick_pane"]]
-    import contextlib
-
-    class Log:
-        @staticmethod
-        def info(fmt, *a):
-            env.logs.append(("info", fmt % a))
-
-        @staticmethod
-        def warning(fmt, *a):
-            env.logs.append(("warning", fmt % a))
-
-        @staticmethod
-        def exception(fmt, *a):
-            env.logs.append(("exception", fmt % a))
-
-    def write_state(_d, state):
-        env.writes += 1
-
-    ns = {
-        "time": types.SimpleNamespace(time=lambda: FTK_FINISHED),
-        "state_lock": lambda d: contextlib.nullcontext(),
-        "read_state": lambda d: env.state,
-        "write_state": write_state,
-        "paused": env.paused,
-        "new_pane": lambda t: {"pane_id": t["pane_id"], "created": True},
-        "utc": ftk_utc,
-        "calculate_next_due": ftk_next_due,
-        "build_wake_message": lambda pane_id, now, ps, interval_m: "wake %s %s" % (pane_id, interval_m),
-        "Unavailable": FtkUnavailable,
-        "DEFAULT_INTERVAL_MINUTES": ftk_tick.DEFAULT_INTERVAL_MINUTES,
-        "compute_pane_health": ftk_health.compute_pane_health,
-        "backoff_delay": ftk_health.backoff_delay,
-        "logging": Log,
-    }
-    exec(compile(ast.Module(body=keep, type_ignores=[]), str(FTK_HEARTBEAT), "exec"), ns)
-    ns["tick_pane"] = ns["_legacy_tick_pane"]   # the legacy body, since the public name became the wrapper (fk-t29)
-    return ns
 
 
 def ftk_reference(env, transport, target):
@@ -162,31 +108,25 @@ def ftk_transports():
 
 
 class TestFleetkitFloorTick(unittest.TestCase):
-    def test_tick_parity_over_generated_tables(self):
-        count = 0
+    def test_tick_agrees_with_the_golden_results(self):
+        statuses, digests = [], []
         for pane, paused_seq, (name, make) in itertools.product(
                 ftk_states(), ([False], [True], [False, True]), ftk_transports()):
             state = {"panes": {} if pane is None else {"%7": copy.deepcopy(pane)}}
-            runs = []
-            for use_real in (True, False):
-                env = FtkEnv(copy.deepcopy(state), paused_seq)
-                transport = make()
-                target = {"pane_id": "%7"}
-                if use_real:
-                    status = ftk_real_ns(env)["tick_pane"]("d", transport, target, FTK_NOW)
-                else:
-                    status = ftk_reference(env, transport, target)
-                runs.append((status, env.state, env.logs, env.writes, transport.sent))
-            with self.subTest(pane=pane, paused=paused_seq, transport=name):
-                self.assertEqual(runs[0], runs[1])
-            count += 1
-        self.assertGreater(count, 100)
+            env = FtkEnv(copy.deepcopy(state), paused_seq)
+            transport = make()
+            status = ftk_reference(env, transport, {"pane_id": "%7"})
+            statuses.append(status)
+            blob = json.dumps([status, env.state, env.logs, env.writes, transport.sent], sort_keys=True, default=repr)
+            digests.append(hashlib.sha256(blob.encode()).hexdigest()[:16])
+        self.assertEqual(statuses, FTG_GOLDEN["statuses"])
+        self.assertEqual(digests, FTG_GOLDEN["digests"])
+        self.assertGreater(len(digests), 100)
 
-    def test_constants_equal_the_daemon_constants(self):
-        nodes = ftk_source_nodes()
+    def test_constants_equal_the_golden_constants(self):
         for name in FTK_CONSTS:
-            value = ast.literal_eval(nodes[name].value)
-            self.assertEqual(getattr(ftk_tick, name), value, name)
+            got = getattr(ftk_tick, name)
+            self.assertEqual(sorted(got) if isinstance(got, (set, frozenset)) else got, FTG_GOLDEN["constants"][name], name)
 
     def test_gate(self):
         self.assertEqual(ftk_tick.gate({}, 5, True), "paused")

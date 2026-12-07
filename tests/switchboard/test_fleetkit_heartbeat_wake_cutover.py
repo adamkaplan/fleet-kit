@@ -1,10 +1,12 @@
-"""The S6f-3b cutover: bin/fleet-heartbeat delegates the wake message and the two composer detectors to fleetkit.floor.wake and falls back to the legacy bodies."""
+"""bin/fleet-heartbeat delegates the wake message and the two composer detectors to fleetkit.floor.wake (legacy bodies deleted, Phase 3): the public names agree with the golden results, and a missing or failing fleetkit is loud."""
 from __future__ import annotations
 
 import contextlib
 import importlib.machinery
 import importlib.util
+import hashlib
 import io
+import json
 import sys
 import unittest
 from datetime import datetime
@@ -16,6 +18,7 @@ HWC_ROOT = Path(__file__).resolve().parents[2]
 HWC_ISO = "2024-01-01T00:00:00+00:00"
 HWC_BASE = datetime.fromisoformat(HWC_ISO).timestamp()
 HWC_CMD = "/opt/fleet/heartbeat-ack"
+HWC_GOLDEN = json.loads((HWC_ROOT / "tests" / "switchboard" / "golden" / "heartbeat_wake.json").read_text(encoding="utf-8"))
 
 
 def hwc_load():
@@ -59,30 +62,34 @@ def hwc_screens():
     return out
 
 
-def hwc_calls(mod, prefix):
+def hwc_digest(text):
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
+def hwc_calls(mod):
     out = []
     for st in hwc_states():
         for m in (1, 5, 7.5, 30):
             for now in (HWC_BASE - 10, HWC_BASE, HWC_BASE + 900, HWC_BASE + 10 ** 6):
-                out.append(getattr(mod, prefix + "build_wake_message")("p1", now, st, m, HWC_CMD))
+                out.append(hwc_digest(mod.build_wake_message("p1", now, st, m, HWC_CMD)))
     for scr in hwc_screens():
-        out.append(getattr(mod, prefix + "opencode_empty_composer")(scr))
-        out.append(getattr(mod, prefix + "pi_empty_composer")(scr))
+        out.append(mod.opencode_empty_composer(scr))
+        out.append(mod.pi_empty_composer(scr))
     return out
 
 
 class HwcDelegates(unittest.TestCase):
-    def test_equal_to_legacy_and_uses_fleetkit(self):
+    def test_equal_to_the_golden_results_and_silent(self):
         mod = hwc_load()
         with hwc_stderr() as err:
-            self.assertEqual(hwc_calls(mod, ""), hwc_calls(mod, "_legacy_"))
+            self.assertEqual(hwc_calls(mod), HWC_GOLDEN["cutover"])
         self.assertEqual(err.getvalue(), "")
         self.assertIsNotNone(mod._fleetkit_wake())
 
     def test_default_command_is_resolved_in_the_script(self):
         mod = hwc_load()
         a = mod.build_wake_message("p1", HWC_BASE, {}, 5)
-        self.assertEqual(a, mod._legacy_build_wake_message("p1", HWC_BASE, {}, 5))
+        self.assertEqual(hwc_digest(a), HWC_GOLDEN["default_command_digest"])
         self.assertIn(HWC_CMD, a)
 
     def test_the_public_names_return_what_fleetkit_returns(self):
@@ -104,11 +111,12 @@ class HwcDelegates(unittest.TestCase):
         self.assertEqual(err.getvalue(), "")
         self.assertEqual(seen[0][-1], HWC_CMD)
 
-    def test_the_constants_the_legacy_bodies_read_match_fleetkit(self):
+    def test_fleetkit_owns_the_constants_and_the_script_keeps_no_copy(self):
         mod = hwc_load()
         fk = mod._fleetkit_wake()
         for name in ("NON_ACK_ESCALATION_THRESHOLD", "PI_FOOTER_MAX_LINES"):
-            self.assertEqual(getattr(mod, name), getattr(fk, name), name)
+            self.assertEqual(getattr(fk, name), HWC_GOLDEN["constants"][name], name)
+            self.assertFalse(hasattr(mod, name), name)
         self.assertEqual(sorted(mod.WAKEABLE_KINDS), sorted(fk.WAKEABLE_KINDS))
 
     def test_resolver_caches(self):
@@ -118,29 +126,23 @@ class HwcDelegates(unittest.TestCase):
         self.assertEqual(len(mod._FLEETKIT_WAKE), 1)
 
 
-class HwcFallsBack(unittest.TestCase):
-    def test_absent_package_is_silent(self):
-        mod = hwc_load()
-        mod._FLEETKIT_WAKE[:] = [None]
-        with hwc_stderr() as err:
-            self.assertEqual(hwc_calls(mod, ""), hwc_calls(mod, "_legacy_"))
-        self.assertEqual(err.getvalue(), "")
-
-    def test_import_forced_to_fail_is_silent_when_the_package_is_absent(self):
+class HwcFailsLoudly(unittest.TestCase):
+    def test_an_import_failure_raises_naming_the_fleetkit_directory(self):
         mod = hwc_load()
         mod._FLEETKIT_WAKE[:] = []
         saved = {k: sys.modules.pop(k) for k in list(sys.modules) if k == "fleetkit" or k.startswith("fleetkit.")}
-        sys.modules["fleetkit"] = None   # an import of it raises ModuleNotFoundError
+        sys.modules["fleetkit"] = None   # an import of it raises ImportError
         try:
-            with hwc_stderr() as err:
-                self.assertEqual(hwc_calls(mod, ""), hwc_calls(mod, "_legacy_"))
+            for call in (lambda: mod.pi_empty_composer("x"), lambda: mod.build_wake_message("p", 1, {}, 5)):
+                with self.assertRaises(ImportError) as ctx:
+                    call()
+                self.assertIn("fleetkit/ directory", str(ctx.exception))
         finally:
             sys.modules.pop("fleetkit", None)
             sys.modules.update(saved)
-        self.assertEqual(err.getvalue(), "")
-        self.assertEqual(mod._FLEETKIT_WAKE, [None])
+        self.assertEqual(mod._FLEETKIT_WAKE, [])
 
-    def test_raising_function_writes_one_line_each_time(self):
+    def test_a_raising_function_propagates_as_the_daemons_error_with_the_same_message(self):
         mod = hwc_load()
 
         class Boom:
@@ -148,39 +150,12 @@ class HwcFallsBack(unittest.TestCase):
                 raise RuntimeError("boom")
         mod._FLEETKIT_WAKE[:] = [Boom()]
         with hwc_stderr() as err:
-            a = mod.opencode_empty_composer("x")
-            b = mod.opencode_empty_composer("x")
-            c = mod.pi_empty_composer("x")   # attribute missing: legacy answer, one line too
-        self.assertEqual((a, b, c), (False, False, False))
-        lines = err.getvalue().splitlines()
-        self.assertEqual(len(lines), 3)
-        self.assertIn("pi_empty_composer", lines[2])
-        self.assertIn("opencode_empty_composer", lines[0])
-        self.assertIn("RuntimeError: boom", lines[0])
-
-    def test_a_failing_stderr_is_kept_on_record_and_never_raises(self):
-        mod = hwc_load()
-
-        class Boom:
-            def pi_empty_composer(self, screen):
-                raise RuntimeError("boom")
-
-        class Dead:
-            def write(self, text):
-                raise OSError("closed")
-        mod._FLEETKIT_WAKE[:] = [Boom()]
-        old = sys.stderr
-        sys.stderr = Dead()
-        try:
-            self.assertFalse(mod.pi_empty_composer("x"))
-        finally:
-            sys.stderr = old
-        self.assertEqual(len(mod._WAKE_NOTES), 1)
-        self.assertIn("RuntimeError: boom", mod._WAKE_NOTES[0])
-        with hwc_stderr() as err:   # the kept note is surfaced by the next one that goes through
-            self.assertFalse(mod.pi_empty_composer("x"))
-        self.assertEqual(len(err.getvalue().splitlines()), 2)
-        self.assertEqual(mod._WAKE_NOTES, [])
+            with self.assertRaises(mod.FleetkitError) as ctx:
+                mod.opencode_empty_composer("x")
+            with self.assertRaises(mod.FleetkitError):
+                mod.pi_empty_composer("x")   # attribute missing: the same class
+        self.assertEqual(str(ctx.exception), "boom")
+        self.assertEqual(err.getvalue(), "")
 
 
 if __name__ == "__main__":

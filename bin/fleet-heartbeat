@@ -156,18 +156,8 @@ HERDR_VERSION_TIMEOUT = 10       # seconds for the startup liveness probe
 HERDR_MAX_OUTPUT = 500_000       # bytes; a larger reply is not a reply we trust
 SCREEN_LINES = 60                # how much of the pane to read for the draft check
 
-BACKOFF_STEPS = (30.0, 60.0, 120.0)
-ATTEMPT_HISTORY = 20
-NON_ACK_ESCALATION_THRESHOLD = 3
-
-# Chronic-failure thresholds. These do not change behaviour — the daemon keeps
-# trying — they change what `status` reports, and so what `fleet-doctor`
-# (which reads `status --json`) can warn about.
-CHRONIC_CONSECUTIVE_ERRORS = 2
-CHRONIC_MIN_ATTEMPTS_ZERO_ACCEPTED = 5
-CHRONIC_CONSECUTIVE_DEFERS = 6
-CHRONIC_DROP_MIN_ATTEMPTS = 8
-CHRONIC_DROP_RATE = 0.2          # success rate at or below this counts as dropping
+# The pane-health, backoff, escalation and attempt-history constants are owned by
+# fleetkit/floor/{health,wake,tick}.py; this script keeps no copy.
 
 POLL_CEILING_SECONDS = 10.0      # so a bell added to a tab takes effect promptly
 
@@ -187,12 +177,6 @@ STRUCTURAL_STATUSES = {
     "inspection_error",
     "unavailable",
 }
-# A supervised pane whose agent kind has no draft guard in WAKEABLE_KINDS. It is
-# never sent anything, and it is not an error either: nothing is broken, and
-# counting it as one used to report "consecutive_errors=2" instead of the cause.
-# It is re-checked on its normal cadence, since the pane may start another
-# agent, and health names the kind (`agent_kind_not_wakeable:<kind>`).
-NOT_WAKEABLE_STATUSES = {"wrong_agent_kind"}
 # Of the structural ones, the ones that could mean herdr itself has gone. Seeing one of these
 # re-runs the startup verification, which is what turns "retried forever, in
 # silence" into "the service is down and says why".
@@ -386,256 +370,92 @@ def ack_command():
     return str(ACK_PATH)
 
 
-_FLEETKIT_HEALTH = []   # S6f-3a: [module or None] once resolved (docs/fleetkit-cutover.md); tests reset it by slice assignment
+_FLEETKIT_HEALTH = []   # [module] once resolved (docs/fleetkit-cutover.md); tests reset it by slice assignment
+
+
+class FleetkitError(RuntimeError):
+    """A fleetkit function failed at call time; the message is fleetkit's own."""
+
+
+def _fleetkit_import(modname, probe):
+    """The fleetkit module, or a loud ImportError/RuntimeError that names the missing fleetkit/ directory. Never silent, never a fallback."""
+    root = str(Path(__file__).resolve().parent.parent)
+    try:
+        try:
+            return __import__(modname, fromlist=[probe])
+        except ImportError:
+            if root in sys.path:
+                raise
+            sys.path.insert(0, root)
+            return __import__(modname, fromlist=[probe])
+    except ImportError as err:
+        raise ImportError("fleet-heartbeat: %s did not import (%s: %s); the fleetkit/ directory must sit next to bin/ (looked in %s)"
+                          % (modname, type(err).__name__, err, root)) from err
+    except Exception as err:
+        raise RuntimeError("fleet-heartbeat: %s did not import (%s: %s); check the fleetkit/ directory next to bin/ (%s)"
+                           % (modname, type(err).__name__, err, root)) from err
+
+
+def _fleetkit_call(mod, name, *args):
+    """Call the fleetkit function; a failure propagates as the daemon's FleetkitError with the same message."""
+    try:
+        return getattr(mod, name)(*args)
+    except Exception as err:
+        raise FleetkitError(str(err)) from err
 
 
 def _fleetkit_health():
-    """fleetkit.floor.health, or None when it does not import. Resolved once, never raises (the fsm4 hook's idiom)."""
-    if _FLEETKIT_HEALTH:
-        return _FLEETKIT_HEALTH[0]
-    found = None
-    try:
-        for attempt in (1, 2):
-            try:
-                found = __import__("fleetkit.floor.health", fromlist=["format_ago"])
-                break
-            except ImportError:
-                root = str(Path(__file__).resolve().parent.parent)
-                if attempt == 2 or root in sys.path:
-                    raise
-                sys.path.insert(0, root)
-    except Exception as err:   # an absent package is the documented legacy case; any other import failure is said once
-        found = None
-        if not (isinstance(err, ModuleNotFoundError) and str(getattr(err, "name", "")).startswith("fleetkit")):
-            sys.stderr.write("fleetkit.floor.health did not import (%s: %s); the legacy bodies answer\n" % (type(err).__name__, err))
-    _FLEETKIT_HEALTH.append(found)
-    return found
+    """fleetkit.floor.health, resolved once; raises when it does not import."""
+    if not _FLEETKIT_HEALTH:
+        _FLEETKIT_HEALTH.append(_fleetkit_import("fleetkit.floor.health", "format_ago"))
+    return _FLEETKIT_HEALTH[0]
 
 
-def _health_via_fleetkit(name, legacy, *args):
-    """The fleetkit function when there is one, else the legacy body; every fleetkit failure is noted on stderr, then the legacy body answers."""
-    mod = _FLEETKIT_HEALTH[0] if _FLEETKIT_HEALTH else _fleetkit_health()
-    fn = getattr(mod, name, None) if mod is not None else None
-    if fn is None:
-        return legacy(*args)
-    try:
-        return fn(*args)
-    except Exception as err:
-        try:
-            sys.stderr.write("fleetkit %s failed (%s: %s); the legacy body answered\n" % (name, type(err).__name__, err))
-        except Exception:
-            pass
-        return legacy(*args)
-
-
-def _legacy_format_ago(seconds):
-    seconds = int(seconds)
-    if seconds < 0:
-        return "just now"
-    if seconds < 60:
-        return "%ds ago" % seconds
-    if seconds < 3600:
-        return "%dm ago" % (seconds // 60)
-    return "%dh ago" % (seconds // 3600)
+def _health_via_fleetkit(name, *args):
+    return _fleetkit_call(_FLEETKIT_HEALTH[0] if _FLEETKIT_HEALTH else _fleetkit_health(), name, *args)
 
 
 def format_ago(seconds):
-    """Seconds as a short age (delegates to fleetkit when it imports)."""
-    return _health_via_fleetkit("format_ago", _legacy_format_ago, seconds)
-
-
-def _legacy_last_accepted_ts(pane_state):
-    stamp = pane_state.get("last_accepted")
-    if not stamp:
-        return None
-    try:
-        return datetime.fromisoformat(stamp).timestamp()
-    except ValueError:
-        return None
+    """Seconds as a short age (fleetkit.floor.health)."""
+    return _health_via_fleetkit("format_ago", seconds)
 
 
 def last_accepted_ts(pane_state):
-    """The last accepted wake as a timestamp, or None (delegates to fleetkit when it imports)."""
-    return _health_via_fleetkit("last_accepted_ts", _legacy_last_accepted_ts, pane_state)
+    """The last accepted wake as a timestamp, or None (fleetkit.floor.health)."""
+    return _health_via_fleetkit("last_accepted_ts", pane_state)
 
 
-_FLEETKIT_WAKE = []   # S6f-3b: [module or None] once resolved (docs/fleetkit-cutover.md); tests reset it by slice assignment
+_FLEETKIT_WAKE = []   # [module] once resolved (docs/fleetkit-cutover.md); tests reset it by slice assignment
 
 
 def _fleetkit_wake():
-    """fleetkit.floor.wake, or None when it does not import. Resolved once, never raises (the same idiom as _fleetkit_health)."""
-    if _FLEETKIT_WAKE:
-        return _FLEETKIT_WAKE[0]
-    found = None
-    try:
-        for attempt in (1, 2):
-            try:
-                found = __import__("fleetkit.floor.wake", fromlist=["build_wake_message"])
-                break
-            except ImportError:
-                root = str(Path(__file__).resolve().parent.parent)
-                if attempt == 2 or root in sys.path:
-                    raise
-                sys.path.insert(0, root)
-    except Exception as err:   # an absent package is the documented legacy case; any other import failure is said once
-        found = None
-        if not (isinstance(err, ModuleNotFoundError) and str(getattr(err, "name", "")).startswith("fleetkit")):
-            sys.stderr.write("fleetkit.floor.wake did not import (%s: %s); the legacy bodies answer\n" % (type(err).__name__, err))
-    _FLEETKIT_WAKE.append(found)
-    return found
+    """fleetkit.floor.wake, resolved once; raises when it does not import."""
+    if not _FLEETKIT_WAKE:
+        _FLEETKIT_WAKE.append(_fleetkit_import("fleetkit.floor.wake", "build_wake_message"))
+    return _FLEETKIT_WAKE[0]
 
 
-_WAKE_NOTES = []   # the last notes whose stderr write itself failed (bounded), so a lost notice is still on record
-
-
-def _wake_note(text):
-    """One stderr line; if the write fails the line is kept in _WAKE_NOTES (bounded) and is written, oldest first, by the next note that goes through. Never raises (a dead heartbeat supervises nothing)."""
-    try:
-        sys.stderr.write("".join(_WAKE_NOTES) + text)
-        del _WAKE_NOTES[:]
-    except Exception:
-        del _WAKE_NOTES[:-19]
-        _WAKE_NOTES.append(text)
-
-
-def _wake_via_fleetkit(name, legacy, *args):
-    """The fleetkit function when there is one, else the legacy body; every fleetkit failure (a missing attribute included) is noted on stderr, then the legacy body answers."""
-    mod = _FLEETKIT_WAKE[0] if _FLEETKIT_WAKE else _fleetkit_wake()
-    if mod is None:
-        return legacy(*args)
-    fn = getattr(mod, name, None)
-    if fn is None:
-        _wake_note("fleetkit %s failed (AttributeError: no such function); the legacy body answered\n" % name)
-        return legacy(*args)
-    try:
-        return fn(*args)
-    except Exception as err:
-        _wake_note("fleetkit %s failed (%s: %s); the legacy body answered\n" % (name, type(err).__name__, err))
-        return legacy(*args)
-
-
-def _legacy_build_wake_message(pane_id, now, pane_state, interval_m, command=None):
-    """One wake. Missed occurrences are coalesced into it, never stacked."""
-    command = command or ack_command()
-    interval_s = interval_m * 60.0
-
-    # If we are well past due, say so. An agent that reappears after an outage
-    # should know it is looking at a backlog, not at the last five minutes.
-    overdue = ""
-    accepted_ts = last_accepted_ts(pane_state)
-    if accepted_ts is not None:
-        elapsed = max(0.0, now - accepted_ts)
-        if elapsed > interval_s * 1.5:
-            missed = max(1, int(round((elapsed - interval_s) / interval_s)))
-            overdue = " (overdue: %d %s missed, last wake %s)" % (
-                missed, "occurrence" if missed == 1 else "occurrences", format_ago(elapsed))
-
-    cadence = "%dm" % interval_m if float(interval_m).is_integer() else "%.1fm" % interval_m
-    unacked = int(pane_state.get("unacked_wakes", 0))
-    escalation = ""
-    if unacked >= NON_ACK_ESCALATION_THRESHOLD:
-        never = not pane_state.get("last_ack")
-        escalation = "\n%s; your cadence is stuck at %s and cannot adapt until you ack." % (
-            ("You have NEVER acked (%d wakes unacknowledged)" % unacked) if never
-            else ("You have not acked the last %d wakes" % unacked), cadence)
-
-    return (
-        "Heartbeat %s%s. Check your workers and the open sub-issues on your charter. "
-        "Look for rabbit holes, repeated investigation, scope that nobody approved, and "
-        "review loops that have stopped moving. Do the minimum that advances the approved "
-        "goal: unblock or redirect stalled work, close finished gates, leave productive "
-        "work alone, and do not invent new blockers. Report only meaningful change, with "
-        "evidence."
-        "%s\n"
-        "REQUIRED before you finish this turn - run exactly one:\n"
-        "  %s --pane %s --idle   --wake-again-in 45m   # nothing to do; next check in 45 min\n"
-        "  %s --pane %s --active --wake-again-in 5m    # work in flight; check back in 5 min"
-        % (utc(now), overdue, escalation, command, pane_id, command, pane_id)
-    )
+def _wake_via_fleetkit(name, *args):
+    return _fleetkit_call(_FLEETKIT_WAKE[0] if _FLEETKIT_WAKE else _fleetkit_wake(), name, *args)
 
 
 # -------------------------------------------------------------------- the gate
 
 def build_wake_message(pane_id, now, pane_state, interval_m, command=None):
-    """One wake (delegates to fleetkit when it imports; the default command is resolved here)."""
+    """One wake (fleetkit.floor.wake; the default command is resolved here)."""
     command = command or ack_command()
-    return _wake_via_fleetkit("build_wake_message", _legacy_build_wake_message, pane_id, now, pane_state, interval_m, command)
-
-
-def _legacy_opencode_empty_composer(screen):
-    """True only for a fully visible, empty, closed OpenCode input box.
-
-    This is the draft guard, and it is deliberately the strictest thing here.
-    Anything it cannot positively recognise as an empty composer — a clipped
-    box, an expanded one, control characters, a prompt we do not know — reads as
-    "maybe there is a draft", and the wake is deferred. False negatives cost a
-    few minutes; a false positive destroys typed input that was never sent.
-    """
-    if any(ord(char) < 32 and char != "\n" for char in screen):
-        return False
-    lines = screen.splitlines()
-    ends = [i for i, line in enumerate(lines) if re.fullmatch(r"\s*\u2579\u2580+", line)]
-    if not ends:
-        return False
-    end = ends[-1]
-    width = len(lines[end])
-    if end < 4 or width < 20:
-        return False
-    # The row above the bottom border is the status line: "role [auto] · model".
-    if not re.fullmatch(r"\s*\u2503\s+[A-Za-z0-9_-]+(?:\s+auto)?\s+\u00b7\s+.+", lines[end - 1][:width]):
-        return False
-    start = end - 2
-    while start >= 0 and re.match(r"\s*\u2503", lines[start][:width]):
-        start -= 1
-    # An empty composer is exactly three bordered rows. More or fewer means the
-    # box is expanded, clipped, or holding a draft above blank lines.
-    if start < 0 or end - start - 2 != 3:
-        return False
-    return all(re.fullmatch(r"\s*\u2503\s*", line[:width]) for line in lines[start + 1:end - 1])
+    return _wake_via_fleetkit("build_wake_message", pane_id, now, pane_state, interval_m, command)
 
 
 def opencode_empty_composer(screen):
-    """True only for a fully visible, empty, closed OpenCode input box (delegates to fleetkit when it imports)."""
-    return _wake_via_fleetkit("opencode_empty_composer", _legacy_opencode_empty_composer, screen)
-
-
-PI_FOOTER_MAX_LINES = 3
-
-
-def _legacy_pi_empty_composer(screen):
-    """True only for pi's input box, empty, directly above its footer.
-
-    pi draws its editor between two full-width `─` rules, with a short footer
-    under the lower one (the working directory, then token and model stats).
-    Empty means exactly one blank row between the last two rules, both rules
-    the same width, and nothing but a footer of 1–3 non-blank rows below.
-    A draft fills that row or adds rows; the slash-command menu opens below
-    the lower rule and pushes the footer down. Both read as not ready.
-    Captured live with pi 0.85.1 (witt3rd/fleet-ops#33).
-
-    A candidate only: it is not in WAKEABLE_KINDS until a pi-native modal
-    fixture reads as not ready (see the note there).
-    """
-    if any(ord(char) < 32 and char != "\n" for char in screen):
-        return False
-    lines = [line.rstrip() for line in screen.splitlines()]
-    while lines and not lines[-1]:
-        lines.pop()
-    rules = [i for i, line in enumerate(lines) if re.fullmatch(r"\u2500{20,}", line)]
-    if len(rules) < 2:
-        return False
-    top, bottom = rules[-2], rules[-1]
-    footer = lines[bottom + 1:]
-    if not 1 <= len(footer) <= PI_FOOTER_MAX_LINES or not all(footer):
-        return False
-    if bottom - top != 2 or len(lines[top]) != len(lines[bottom]):
-        return False
-    return lines[top + 1] == ""
+    """True only for a fully visible, empty, closed OpenCode input box (fleetkit.floor.wake)."""
+    return _wake_via_fleetkit("opencode_empty_composer", screen)
 
 
 def pi_empty_composer(screen):
-    """True only for pi's input box, empty, directly above its footer (delegates to fleetkit when it imports)."""
-    return _wake_via_fleetkit("pi_empty_composer", _legacy_pi_empty_composer, screen)
+    """True only for pi's input box, empty, directly above its footer (fleetkit.floor.wake)."""
+    return _wake_via_fleetkit("pi_empty_composer", screen)
+
 
 # The draft guard, per herdr agent kind. A kind is wakeable only if it is listed
 # here, and it is listed only once its check has fixtures for an empty input box
@@ -742,77 +562,14 @@ class Herdr:
 
 # --------------------------------------------------------------------- health
 
-def _legacy_compute_pane_health(pane_state, interval_m, now_ts):
-    """Delivery statistics and chronic-failure judgement for one pane.
-
-    Chronic failure used to flip the tab title to a warning glyph. It no longer
-    does: in practice that glyph produced three false alarms and zero true
-    positives, so people learned to ignore the one signal that would have
-    reported a real outage — and it made a tab title into mutable load-bearing
-    state that anyone could edit. The finding is recorded here instead.
-    `status` shows it, and `fleet-doctor` reports it as a WARN per pane from
-    `status --json`.
-    """
-    attempts = pane_state.get("attempts", [])
-    total = len(attempts)
-    accepted = sum(1 for a in attempts if a.get("status") == "accepted")
-    success_rate = (accepted / total) if total else 1.0
-
-    errors = pane_state.get("consecutive_errors", 0)
-    defers = pane_state.get("consecutive_defers", 0)
-    accepted_ts = last_accepted_ts(pane_state)
-    since_accepted = (now_ts - accepted_ts) if accepted_ts is not None else None
-
-    reason = None
-    not_wakeable = None
-    latest = attempts[-1] if attempts else {}
-    if latest.get("status") in NOT_WAKEABLE_STATUSES:
-        # Not a delivery problem, and not a failure: the bell is on a pane the
-        # heartbeat has no draft guard for, so 🔔 has no effect there. It is
-        # labelled as such rather than as chronic. The reason text is kept for
-        # anything that already matches on it.
-        not_wakeable = latest.get("agent_kind") or "unknown"
-        reason = "agent_kind_not_wakeable:%s" % not_wakeable
-    elif errors >= CHRONIC_CONSECUTIVE_ERRORS:
-        reason = "consecutive_errors=%d" % errors
-    elif total >= CHRONIC_MIN_ATTEMPTS_ZERO_ACCEPTED and accepted == 0:
-        reason = "stalled_zero_accepted(%d_attempts)" % total
-    elif defers >= CHRONIC_CONSECUTIVE_DEFERS:
-        reason = "persistent_defers=%d" % defers
-    elif total >= CHRONIC_DROP_MIN_ATTEMPTS and success_rate <= CHRONIC_DROP_RATE:
-        # A high drop rate is only chronic once it has also been a long time
-        # since anything landed; a busy pane can legitimately refuse a run of
-        # wakes and still be perfectly healthy.
-        if since_accepted is not None and since_accepted >= max(3 * interval_m * 60.0, 900.0):
-            reason = "chronic_drop_rate=%.0f%%" % ((1.0 - success_rate) * 100)
-
-    return {
-        "chronic_failure": reason is not None and not_wakeable is None,
-        "chronic_reason": reason,
-        "not_wakeable": not_wakeable,
-        "total_attempts": total,
-        "accepted_attempts": accepted,
-        "success_rate": success_rate,
-        "consecutive_errors": errors,
-        "consecutive_defers": defers,
-        "last_accepted_ts": accepted_ts,
-    }
-
-
 def compute_pane_health(pane_state, interval_m, now_ts):
-    """Delivery statistics and chronic-failure judgement for one pane (delegates to fleetkit when it imports)."""
-    return _health_via_fleetkit("compute_pane_health", _legacy_compute_pane_health, pane_state, interval_m, now_ts)
-
-
-def _legacy_backoff_delay(consecutive_defers, interval_minutes):
-    """30s, 60s, then 120s, never longer than the pane's own interval."""
-    step = max(0, min(consecutive_defers - 1, len(BACKOFF_STEPS) - 1))
-    return min(BACKOFF_STEPS[step], interval_minutes * 60.0)
+    """Delivery statistics and chronic-failure judgement for one pane (fleetkit.floor.health)."""
+    return _health_via_fleetkit("compute_pane_health", pane_state, interval_m, now_ts)
 
 
 def backoff_delay(consecutive_defers, interval_minutes):
-    """30s, 60s, then 120s, never longer than the pane's own interval (delegates to fleetkit when it imports)."""
-    return _health_via_fleetkit("backoff_delay", _legacy_backoff_delay, consecutive_defers, interval_minutes)
+    """30s, 60s, then 120s, never longer than the pane's own interval (fleetkit.floor.health)."""
+    return _health_via_fleetkit("backoff_delay", consecutive_defers, interval_minutes)
 
 
 # ----------------------------------------------------------------- the tick
@@ -824,180 +581,64 @@ def new_pane(target):
     return pane
 
 
-def _legacy_tick_pane(state_dir, transport, target, now=None):
-    """One scheduling slot for one pane. Returns the resulting status string."""
-    now = time.time() if now is None else now
-    pane_id = target["pane_id"]
-
-    with state_lock(state_dir):
-        state = read_state(state_dir)
-        pane_state = state["panes"].setdefault(pane_id, new_pane(target))
-        if paused(state_dir):
-            return "paused"
-        if now < pane_state.get("next_due", 0):
-            return "not_due"
-
-        interval_m = float(pane_state.get("interval_minutes", DEFAULT_INTERVAL_MINUTES))
-
-        # Claim the next slot *before* doing any I/O. If we crash, time out, or
-        # are killed mid-send, the slot is already spent and nothing replays it
-        # into the pane the instant we come back.
-        attempt = {"due": utc(now), "status": "attempting"}
-        pane_state["last_due"] = now
-        pane_state["next_due"] = calculate_next_due(pane_id, now, interval_m)
-        pane_state["attempts"] = (pane_state.get("attempts", []) + [attempt])[-ATTEMPT_HISTORY:]
-        write_state(state_dir, state)
-
-    observed = {}
-    delivered = None
-    try:
-        status, observed = transport.inspect_pane(pane_id)
-        if status == "ready":
-            message = build_wake_message(pane_id, now, pane_state, interval_m)
-            # Re-check the pause sentinel: inspection takes real time, and a
-            # human reaching for the brake expects it to work immediately.
-            if paused(state_dir):
-                status = "paused"
-            else:
-                status, send_observed = transport.send_pane(pane_id, message)
-                observed.update(send_observed or {})
-                if status == "accepted":
-                    delivered = message
-    except Unavailable as err:
-        code = str(err)
-        status = code if code in (TRANSIENT_STATUSES | STRUCTURAL_STATUSES) else "unavailable"
-    except Exception:
-        logging.exception("pane %s inspection failed", pane_id)
-        status = "inspection_error"
-
-    attempt.update(status=status, finished=utc(time.time()))
-    if status == "accepted":
-        attempt["accepted"] = utc(time.time())
-    if observed.get("pid"):
-        attempt["observed_pid"] = observed["pid"]
-    if status in NOT_WAKEABLE_STATUSES:
-        attempt["agent_kind"] = observed.get("agent_kind")
-
-    with state_lock(state_dir):
-        # Re-read under the lock: an ack may have landed while we were in I/O,
-        # and the agent's own cadence beats the copy we started the tick with.
-        state = read_state(state_dir)
-        pane = state["panes"].setdefault(pane_id, pane_state)
-        pane["attempts"] = (pane.get("attempts", [])[:-1] + [attempt])[-ATTEMPT_HISTORY:]
-        pane["last_due"] = now
-        interval_m = float(pane.get("interval_minutes", DEFAULT_INTERVAL_MINUTES))
-        if observed:
-            pane["last_observed"] = observed
-
-        if status == "accepted":
-            pane["consecutive_defers"] = 0
-            pane["consecutive_errors"] = 0
-            pane["last_accepted"] = utc(now)
-            pane["unacked_wakes"] = int(pane.get("unacked_wakes", 0)) + 1
-            if delivered:
-                pane["last_message"] = {"timestamp": utc(now), "text": delivered}
-            if pane.get("next_due", 0) <= now:
-                pane["next_due"] = calculate_next_due(pane_id, now, interval_m)
-        elif status in TRANSIENT_STATUSES:
-            # Not a failure: the pane was busy or mid-draft. Retry soon, backing
-            # off, rather than dropping the occurrence until the next cycle.
-            pane["consecutive_defers"] = pane.get("consecutive_defers", 0) + 1
-            delay = backoff_delay(pane["consecutive_defers"], interval_m)
-            pane["next_due"] = now + delay
-            logging.info("pane %s deferred (%s, try %d): retrying in %ds",
-                         pane_id, status, pane["consecutive_defers"], int(delay))
-        else:
-            pane["consecutive_defers"] = 0
-            if pane.get("next_due", 0) <= now:
-                pane["next_due"] = calculate_next_due(pane_id, now, interval_m)
-
-        if status in STRUCTURAL_STATUSES:
-            pane["consecutive_errors"] = pane.get("consecutive_errors", 0) + 1
-
-        health = compute_pane_health(pane, interval_m, now)
-        pane["chronic_failure"] = health["chronic_failure"]
-        pane["chronic_reason"] = health["chronic_reason"]
-        pane["not_wakeable"] = health["not_wakeable"]
-        if health["chronic_failure"]:
-            logging.warning("pane %s chronic failure: %s", pane_id, health["chronic_reason"])
-
-        write_state(state_dir, state)
-
-    logging.info("pane=%s status=%s interval=%.1fm defers=%d next_due=%s",
-                 pane_id, status, interval_m, pane.get("consecutive_defers", 0),
-                 utc(pane["next_due"]))
-    return status
-
-
-_FLEETKIT_TICK = []   # fk-t29: [module or None] once resolved (docs/fleetkit-cutover.md); tests reset it by slice assignment
+_FLEETKIT_TICK = []   # [module] once resolved (docs/fleetkit-cutover.md); tests reset it by slice assignment
 
 
 def _fleetkit_tick():
-    """fleetkit.floor.tick, or None when it does not import. Resolved once, never raises (the same idiom as _fleetkit_wake)."""
-    if _FLEETKIT_TICK:
-        return _FLEETKIT_TICK[0]
-    found = None
-    try:
-        for attempt in (1, 2):
-            try:
-                found = __import__("fleetkit.floor.tick", fromlist=["claim_slot"])
-                break
-            except ImportError:
-                root = str(Path(__file__).resolve().parent.parent)
-                if attempt == 2 or root in sys.path:
-                    raise
-                sys.path.insert(0, root)
-    except Exception as err:   # an absent package is the documented legacy case; any other import failure is said once
-        found = None
-        if not (isinstance(err, ModuleNotFoundError) and str(getattr(err, "name", "")).startswith("fleetkit")):
-            _wake_note("fleetkit.floor.tick did not import (%s: %s); the legacy body answers\n" % (type(err).__name__, err))
-    _FLEETKIT_TICK.append(found)
-    return found
+    """fleetkit.floor.tick, resolved once; raises when it does not import."""
+    if not _FLEETKIT_TICK:
+        _FLEETKIT_TICK.append(_fleetkit_import("fleetkit.floor.tick", "claim_slot"))
+    return _FLEETKIT_TICK[0]
 
 
 def _tick_functions():
-    """The fleetkit tick functions as a tuple, or None (an absent module is silent; a missing function is said once)."""
+    """The fleetkit tick functions as a tuple; an import failure or a missing function raises."""
     mod = _FLEETKIT_TICK[0] if _FLEETKIT_TICK else _fleetkit_tick()
-    if mod is None:
-        return None
     try:
         return tuple(getattr(mod, n) for n in ("gate", "claim_slot", "run_transport", "finish_attempt", "settle_pane"))
     except Exception as err:
-        _wake_note("fleetkit tick failed (%s: %s); the legacy body answered\n" % (type(err).__name__, err))
-        return None
+        raise FleetkitError(str(err)) from err
 
 
 def _tick_log(level, text):
     getattr(logging, level)("%s", text)
 
 
+def _with_attempt(attempts, attempt, status):
+    """The attempts with this tick's attempt (found by its due stamp, appended when absent) carrying the sent outcome."""
+    attempt.update(status=status)
+    due = attempt.get("due")
+    found = any(a.get("due") == due for a in attempts)
+    out = [attempt if a.get("due") == due else a for a in attempts]
+    return out if found else out + [attempt]
+
+
+def _record_sent_attempt(state_dir, pane_id, pane_state, attempt, status):
+    """After a send, keep its outcome in state (never raises what the write raises over the fleetkit error)."""
+    with state_lock(state_dir):
+        state = read_state(state_dir)
+        pane = state["panes"].setdefault(pane_id, pane_state)
+        pane["attempts"] = _with_attempt(pane.get("attempts", []), attempt, status)
+        write_state(state_dir, state)
+
+
 def tick_pane(state_dir, transport, target, now=None):
-    """One scheduling slot for one pane (delegates the decisions to fleetkit when it imports; the lock, the state file, the pause sentinel, the transport and the clock stay here). A fleetkit failure before any I/O is answered by the legacy body; after the send it is never repeated: the outcome is recorded without fleetkit. Never raises what fleetkit raises."""
-    fns = _tick_functions()
-    if fns is None:
-        return _legacy_tick_pane(state_dir, transport, target, now)
-    gate, claim_slot, run_transport, finish_attempt, settle_pane = fns
+    """One scheduling slot for one pane. The decisions are fleetkit.floor.tick's; the lock, the state file, the pause sentinel, the transport and the clock stay here. A fleetkit failure propagates as FleetkitError with fleetkit's message."""
+    gate, claim_slot, run_transport, finish_attempt, settle_pane = _tick_functions()
     now = time.time() if now is None else now
     pane_id = target["pane_id"]
 
-    failed = False
     with state_lock(state_dir):
         state = read_state(state_dir)
         pane_state = state["panes"].setdefault(pane_id, new_pane(target))
-        is_paused = paused(state_dir)
         try:
-            early = gate(pane_state, now, is_paused)
-            if early is None:
-                attempt, interval_m = claim_slot(pane_id, pane_state, now, calculate_next_due)
-        except Exception as err:
-            _wake_note("fleetkit tick failed (%s: %s); the legacy body answered\n" % (type(err).__name__, err))
-            failed = True
-        else:
+            early = gate(pane_state, now, paused(state_dir))
             if early is not None:
                 return early
-            write_state(state_dir, state)
-    if failed:   # nothing was written and nothing was sent: the legacy body starts afresh
-        return _legacy_tick_pane(state_dir, transport, target, now)
+            attempt, interval_m = claim_slot(pane_id, pane_state, now, calculate_next_due)
+        except Exception as err:
+            raise FleetkitError(str(err)) from err
+        write_state(state_dir, state)
 
     status, observed, delivered = run_transport(
         pane_id, transport, lambda: build_wake_message(pane_id, now, pane_state, interval_m),
@@ -1006,8 +647,8 @@ def tick_pane(state_dir, transport, target, now=None):
     try:
         finish_attempt(attempt, status, observed, time.time())
     except Exception as err:
-        _wake_note("fleetkit tick finish_attempt failed (%s: %s); the outcome is recorded without it\n" % (type(err).__name__, err))
-        attempt.update(status=status)
+        _record_sent_attempt(state_dir, pane_id, pane_state, attempt, status)
+        raise FleetkitError(str(err)) from err
 
     with state_lock(state_dir):
         state = read_state(state_dir)
@@ -1015,14 +656,14 @@ def tick_pane(state_dir, transport, target, now=None):
         try:
             work = copy.deepcopy(pane)
             interval_m, logs = settle_pane(pane_id, work, attempt, status, observed, delivered, now, calculate_next_due)
-            pane.clear()
-            pane.update(work)
-            for level, text in logs:
-                _tick_log(level, text)
-        except Exception as err:   # the send happened: record the attempt only, never repeat the tick
-            _wake_note("fleetkit tick settle_pane failed (%s: %s); only the attempt is recorded\n" % (type(err).__name__, err))
-            pane["attempts"] = (pane.get("attempts", [])[:-1] + [attempt])[-ATTEMPT_HISTORY:]
-            pane["last_due"] = now
+        except Exception as err:   # the send happened and the slot is spent: record the outcome, repeat nothing
+            pane["attempts"] = _with_attempt(pane.get("attempts", []), attempt, status)
+            write_state(state_dir, state)
+            raise FleetkitError(str(err)) from err
+        pane.clear()
+        pane.update(work)
+        for level, text in logs:
+            _tick_log(level, text)
         write_state(state_dir, state)
 
     logging.info("pane=%s status=%s interval=%.1fm defers=%d next_due=%s",

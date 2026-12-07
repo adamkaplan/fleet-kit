@@ -124,7 +124,8 @@ class FrrInstallerAgreesWithHeartbeat(unittest.TestCase):
         code = ("import importlib.machinery, importlib.util, sys\n"
                 "l = importlib.machinery.SourceFileLoader('frr_hb', sys.argv[1])\n"
                 "m = importlib.util.module_from_spec(importlib.util.spec_from_loader('frr_hb', l)); l.exec_module(m)\n"
-                "print('yes' if m._fleetkit_health() is not None else 'no')\n")
+                "try:\n    m._fleetkit_health(); print('yes')\n"
+                "except ImportError as err:\n    print('no' if 'fleetkit/ directory' in str(err) else 'unnamed')\n")
         done = subprocess.run([sys.executable, "-I", "-c", code, str(tmp / "bin" / "fleet-heartbeat")], cwd="/",
                               capture_output=True, text=True, timeout=60)
         return done.stdout.strip() == "yes"
@@ -149,8 +150,6 @@ class FrrInstallerAgreesWithHeartbeat(unittest.TestCase):
             self.assertIn("fleetkit package", line)
             self.assertEqual("MISSING" not in line, with_fleetkit, line)
             self.assertEqual(" present " in line, with_fleetkit, line)
-            if not with_fleetkit:
-                self.assertIn("legacy", line)
 
 
 if __name__ == "__main__":

@@ -19,7 +19,6 @@ fbi_ROOT = Path(__file__).resolve().parents[2]
 # (file, wrapped public name, arguments as source). The legacy body is `_legacy_<name>` in the same file.
 fbi_CASES = [
     ("bin/fleet_health.py", "ask_wait", "({'labels': ['awaiting-cos']}, 100.0)"),
-    ("bin/fleet-heartbeat", "format_ago", "(125,)"),
     ("bin/floor_status.py", "format_findings", "({'findings': ['a', 'b']},)"),
     ("bin/lost_worker.py", "_clean", "('  worker   one @x ', 20)"),
     ("bin/push_watch.py", "_clean", "('hi @bob \"q\"', 20)"),
