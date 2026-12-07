@@ -28,7 +28,6 @@ fbi_CASES = [
     ("bin/switchboard/docker_reaper.py", "_docker_labelled", "('container', {'Id': 'x'})"),
     ("bin/switchboard/facts.py", "disk_guard_settings", "({},)"),
     ("bin/switchboard/heavy_budget.py", "source_budget_seconds", "({'source_budgets': {}}, 'charters')"),
-    ("bin/switchboard/judge_request.py", "_what_text", "({'tool': 'bash', 'arguments': 'ls -l'},)"),
     ("bin/switchboard/pr_explain.py", "explainer_text", "('Why: widget',)"),
     ("bin/switchboard/reminders.py", "repeat_key", "('k', 's', 't')"),
     ("bin/switchboard/triage.py", "parked_line_count", "('Parked until: 2030-01-02', ['u:parked'])"),

@@ -630,12 +630,6 @@ def charter_edit_target(command, charters):
 
 # ------------------------------------------------------------------- the reply
 
-def _legacy_policy_reply(outcome, reason, judged=False, cached=False, latency_ms=0):
-    """The one JSON line `judge-tool` prints."""
-    return {"outcome": outcome, "reason": _one_line(reason, 600), "judged": bool(judged),
-            "cached": bool(cached), "latency_ms": int(latency_ms)}
-
-
 def policy_unjudged_reason(config, request):
     """Why this call is not judged at all (a sentence), or None when it is to be judged."""
     if request["configured"] == "deny":
@@ -649,39 +643,6 @@ def policy_unjudged_reason(config, request):
     return None
 
 
-def _legacy__what_text(request):
-    return "%s: %s" % (request["tool"], _one_line(request["arguments"], 100))
-
-
-def _legacy_escalation_reason(fleet, ask, request):
-    """The denial text for a call outside the ask's Intent: escalate, never argue."""
-    where = " (ask #%d)" % ask if ask else ""
-    route = ("Send the Chief of Staff the proposal with `%s send <chief-of-staff> --issue <n> \"...\"`" % PROG)
-    if (fleet or {}).get("role") == "orchestrator":
-        route += ", or label your charter awaiting-user with a Decision required section"
-    return ("Denied: this call is outside the ask's Intent%s (%s). Do not retry it or work around it. Escalate: "
-            "%s. Only the person you report to widens the ask." % (where, _what_text(request), route))
-
-
-def _legacy_tightened_reason(combined, fleet, ask, request):
-    """The sentence for the outcome the judge reached, for the agent or for you."""
-    fired = combined["fired"]
-    if "outside_intent" in fired and combined["outcome"] in ("deny", "hard-deny"):
-        return escalation_reason(fleet, ask, request)
-    if fired and combined["outcome"] != "allow":
-        return "Needs your yes: %s (%s)." % ("; ".join(POLICY_FIRED_TEXT[n] for n in fired if n in POLICY_FIRED_TEXT),
-                                            _what_text(request))
-    return "judge: nothing at its threshold; the configured outcome stands"
-
-
-def _legacy_policy_verdict_key(request, fleet_name, context, role):
-    """A hash of everything the verdict depends on, for the cache: no text is kept."""
-    parts = {"session": request["session"], "agent": fleet_name, "role": role, "ask": context["issue"],
-             "intent": context["intent"], "done_when": context["done_when"], "authority": context["authority"],
-             "tool": request["tool"], "arguments": request["arguments"]}
-    return hashlib.sha256(_canonical(parts).encode("utf-8")).hexdigest()[:32]
-
-
 def _valid_answers(value):
     answers = value.get("answers") if isinstance(value, dict) else None
     ok = isinstance(answers, dict) and set(answers) == set(POLICY_QUESTIONS) \
@@ -689,79 +650,59 @@ def _valid_answers(value):
     return answers if ok else None
 
 
-def _legacy__valid_session_fleet(value):
-    fleet = value.get("fleet") if isinstance(value, dict) else None
-    return fleet if isinstance(fleet, dict) and isinstance(fleet.get("name"), str) else None
-
-
-_FLEETKIT_JUDGE_REQUEST = []   # fk-t79: [module or None, then names already noted] once resolved (see docs/fleetkit-cutover.md); tests reset it by slice assignment
+_FLEETKIT_JUDGE_REQUEST = []   # [the fleetkit module] once resolved; tests reset it by slice assignment
 
 
 def _fleetkit_judge_request():
-    """fleetkit.switchboard.judge_request, or None when it does not import. Resolved once, never raises (the reminders idiom)."""
+    """fleetkit.switchboard.judge_request, resolved once. An import failure raises ImportError naming the real cause: the missing
+    fleetkit/ directory only when the `fleetkit` package itself is absent, otherwise the original error text."""
     if _FLEETKIT_JUDGE_REQUEST:
         return _FLEETKIT_JUDGE_REQUEST[0]
-    found = None
     import sys as _s
+    import os.path as _p
+    here = _p.dirname(_p.abspath(__file__))
     try:
-        import os.path as _p
         for attempt in (1, 2):
             try:
                 found = __import__("fleetkit.switchboard.judge_request", fromlist=["policy_reply"])
                 break
             except ImportError:
-                root = next((d for d in (_p.dirname(_p.dirname(_p.abspath(__file__))), _p.dirname(_p.dirname(_p.dirname(_p.abspath(__file__))))) if _p.isdir(_p.join(d, "fleetkit"))), _p.dirname(_p.dirname(_p.abspath(__file__))))
+                root = next((d for d in (_p.dirname(here), _p.dirname(_p.dirname(here))) if _p.isdir(_p.join(d, "fleetkit"))), _p.dirname(here))
                 if attempt == 2 or root in _s.path:
                     raise
                 _s.path.insert(0, root)
-    except Exception as err:   # absent fleetkit is the documented legacy case; any other import failure is said once
-        found = None
-        if not (isinstance(err, ModuleNotFoundError) and str(getattr(err, "name", "")).startswith("fleetkit")):
-            _s.stderr.write("fleetkit.switchboard.judge_request did not import (%s: %s); the legacy bodies answer\n" % (type(err).__name__, err))
+    except Exception as err:
+        if isinstance(err, ModuleNotFoundError) and str(getattr(err, "name", "")).startswith("fleetkit"):
+            msg = "fleetkit/ directory missing: fleetkit.switchboard.judge_request cannot be imported (%s: %s)" % (type(err).__name__, err)
+        else:
+            msg = "fleetkit.switchboard.judge_request failed to import (%s: %s)" % (type(err).__name__, err)
+        raise ImportError(msg) from err
     _FLEETKIT_JUDGE_REQUEST.append(found)
     return found
 
 
-def _via_fleetkit_judge_request(name, legacy, *args):
-    """The fleetkit function when there is one, else the legacy body. Any fleetkit failure is noted once on standard error, then the legacy body
-    answers (and raises what it always raised). All six functions are pure: nothing was written, so the legacy call is safe."""
-    mod = _fleetkit_judge_request()
-    fn = getattr(mod, name, None) if mod is not None else None
-    if fn is None:
-        return legacy(*args)
-    try:
-        return fn(*args)
-    except Exception as err:
-        answer = legacy(*args)   # a caller's bad argument fails here too, with the legacy error and no note
-        if name not in _FLEETKIT_JUDGE_REQUEST[1:]:
-            _FLEETKIT_JUDGE_REQUEST.append(name)
-            import sys as _s
-            _s.stderr.write("fleetkit %s failed (%s: %s); the legacy body answered\n" % (name, type(err).__name__, err))
-        return answer
-
-
 def policy_reply(outcome, reason, judged=False, cached=False, latency_ms=0):
-    return _via_fleetkit_judge_request("policy_reply", _legacy_policy_reply, outcome, reason, judged, cached, latency_ms)
+    return _fleetkit_judge_request().policy_reply(outcome, reason, judged, cached, latency_ms)
 
 
 def _what_text(request):
-    return _via_fleetkit_judge_request("_what_text", _legacy__what_text, request)
+    return _fleetkit_judge_request()._what_text(request)
 
 
 def escalation_reason(fleet, ask, request):
-    return _via_fleetkit_judge_request("escalation_reason", _legacy_escalation_reason, fleet, ask, request)
+    return _fleetkit_judge_request().escalation_reason(fleet, ask, request)
 
 
 def tightened_reason(combined, fleet, ask, request):
-    return _via_fleetkit_judge_request("tightened_reason", _legacy_tightened_reason, combined, fleet, ask, request)
+    return _fleetkit_judge_request().tightened_reason(combined, fleet, ask, request)
 
 
 def policy_verdict_key(request, fleet_name, context, role):
-    return _via_fleetkit_judge_request("policy_verdict_key", _legacy_policy_verdict_key, request, fleet_name, context, role)
+    return _fleetkit_judge_request().policy_verdict_key(request, fleet_name, context, role)
 
 
 def _valid_session_fleet(value):
-    return _via_fleetkit_judge_request("_valid_session_fleet", _legacy__valid_session_fleet, value)
+    return _fleetkit_judge_request()._valid_session_fleet(value)
 
 
 # ------------------------------------------------------------------ the judge

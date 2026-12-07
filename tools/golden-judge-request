@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""Regenerate tests/switchboard/golden/judge_request.json from the `_legacy_` bodies of bin/switchboard/judge_request.py.
+
+It can only run at a commit BEFORE the bodies were deleted (the golden file was recorded at the parent of the p3-delete-judge-request change).
+Usage: python3 tools/golden-judge-request > tests/switchboard/golden/judge_request.json
+The bodies are read by ast (never imported), with the real `one_line` of bin/decision_core.py and `_canonical` of bin/switchboard/jev.py."""
+import ast
+import hashlib
+import itertools
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+NAMES = ("policy_reply", "_what_text", "escalation_reason", "tightened_reason", "policy_verdict_key", "_valid_session_fleet")
+
+
+def pick(path, ns, names):
+    text = path.read_text()
+    for node in ast.parse(text).body:
+        name = node.name if isinstance(node, ast.FunctionDef) else (
+            node.targets[0].id if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name) else None)
+        if name in names:
+            exec(compile(ast.get_source_segment(text, node), name, "exec"), ns)
+
+
+def legacy():
+    ns = {"hashlib": hashlib, "json": json, "PROG": "fleet-switchboard"}
+    pick(ROOT / "bin" / "decision_core.py", ns, ("one_line",))
+    pick(ROOT / "bin" / "switchboard" / "jev.py", ns, ("_canonical",))
+    ns["_one_line"] = ns["one_line"]
+    pick(ROOT / "bin" / "switchboard" / "judge_request.py", ns, ("POLICY_FIRED_TEXT",) + tuple("_legacy_" + n for n in NAMES))
+    for n in NAMES:   # the legacy bodies call each other by the public names
+        ns[n] = ns["_legacy_" + n]
+    return ns
+
+
+def outcome(fn, args):
+    try:
+        return ["ok", fn(*args)]
+    except Exception as exc:
+        return ["raise", type(exc).__name__, str(exc)]
+
+
+ARGS = ["", "ls -la", "  spaced \n out  ", "x" * 150, None, 5]
+REQUESTS = [{"tool": t, "arguments": a, "session": "ses_example1"} for t in ("shell", "other") for a in ARGS]
+COMBINED = [{"fired": f, "outcome": o} for f in ([], ["outside_intent"], ["hard_to_reverse"], ["outside_intent", "speaks_for_you"], ["bogus"])
+            for o in ("allow", "ask", "deny", "hard-deny")]
+FLEETS = (None, {}, {"role": "orchestrator"}, {"role": "x"})
+CTX = {"issue": 3, "intent": "i", "done_when": "d", "authority": "a"}
+
+
+def cases():
+    for o, r, j, c, l in itertools.product(("allow", "deny"), ["", "a  b", None], (0, 1, ""), (0, 1), (0, 7.9, "12", "bad")):
+        yield "policy_reply", [o, r, j, c, l]
+    yield "policy_reply", ["deny", "y" * 900, 1, 0, 3]
+    for bad in ({}, {"tool": "shell"}, {"arguments": "x"}, *REQUESTS):
+        yield "_what_text", [bad]
+    for req, fleet, ask in itertools.product(REQUESTS[::2] + [{}], FLEETS, (0, None, 7)):
+        yield "escalation_reason", [fleet, ask, req]
+    for req, fleet, comb in itertools.product(REQUESTS[:2], FLEETS, COMBINED):
+        yield "tightened_reason", [comb, fleet, 7, req]
+    yield "tightened_reason", [{}, None, 0, {}]
+    for req, name, role in itertools.product(REQUESTS, ("w", "é"), ("worker", None)):
+        yield "policy_verdict_key", [req, name, CTX, role]
+    yield "policy_verdict_key", [REQUESTS[0], "w", dict(CTX, intent="j"), "worker"]
+    yield "policy_verdict_key", [{}, "a", {}, "r"]
+    for value in (None, [], {}, {"fleet": None}, {"fleet": {}}, {"fleet": {"name": 3}}, {"fleet": {"name": "n"}}, "x"):
+        yield "_valid_session_fleet", [value]
+
+
+def main():
+    ns = legacy()
+    rows = [[name, args, outcome(ns["_legacy_" + name], args)] for name, args in cases()]
+    sys.stdout.write(json.dumps({"fired_text": ns["POLICY_FIRED_TEXT"], "cases": rows}, sort_keys=True, separators=(",", ":")) + "\n")
+
+
+if __name__ == "__main__":
+    main()
