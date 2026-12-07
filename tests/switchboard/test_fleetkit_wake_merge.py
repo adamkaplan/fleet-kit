@@ -1,5 +1,5 @@
-"""fleetkit.switchboard.wake_merge: parity with the legacy bodies in bin/switchboard/reminders.py (parsed with ast, never imported),
-and the daemon's cutover wrappers."""
+"""fleetkit.switchboard.wake_merge: answers equal the goldens of the deleted legacy bodies (golden/reminders_p1b.json),
+and the daemon's wrappers delegate directly (a missing fleetkit/ fails loudly)."""
 from __future__ import annotations
 
 import ast
@@ -19,9 +19,9 @@ from fleetkit.switchboard import wake_merge as wkm_mine  # noqa: E402
 
 WKM_ROOT = Path(__file__).resolve().parents[2]
 WKM_SRC = (WKM_ROOT / "bin" / "switchboard" / "reminders.py").read_text()
-WKM_LEGACY = ("_legacy_clean_line", "_legacy_merge_wake", "_legacy_wake_class_of", "_legacy_merge_wake_facts")
 WKM_WRAPPED = ("_clean_line", "merge_wake", "wake_class_of", "merge_wake_facts")
 WKM_GOLDEN = json.loads((WKM_ROOT / "tests" / "switchboard" / "golden" / "reminders_part2.json").read_text())["wake_copies"]
+WKM_P1B = json.loads((WKM_ROOT / "tests" / "switchboard" / "golden" / "reminders_p1b.json").read_text())
 
 
 def wkm_canon(value):
@@ -49,21 +49,6 @@ def wkm_shapes(facts):
     return [f.shape() for f in facts]
 
 
-def wkm_segment(name):
-    for node in ast.parse(WKM_SRC).body:
-        if isinstance(node, ast.FunctionDef) and node.name == name:
-            return ast.get_source_segment(WKM_SRC, node)
-    raise AssertionError(name)
-
-
-def wkm_namespace():
-    ns = {"re": re, "hashlib": hashlib, "time": time, "Fact": WkmFact, "WAKE_KINDS": wkm_mine.WAKE_KINDS,
-          "WAKE_MERGE_BUDGET": wkm_mine.WAKE_MERGE_BUDGET, "_ESCAPES": wkm_mine._ESCAPES, "delayed_text": wkm_mine.delayed_text}
-    for name in WKM_LEGACY:
-        exec(compile(wkm_segment(name), name, "exec"), ns)
-    return ns
-
-
 def wkm_wake_facts():
     return [WkmFact("sweep:%d" % i, "w", "sweep" if i % 2 else "triage", "line %d\x1b[31m red\x1b[0m\n  two" % i, 100 + (i % 3), batch=bool(i % 3))
             for i in range(7)] + [WkmFact("send:1", "w", "send", "hi", 105), WkmFact("load:1", "w", "alert", "load", 99, wake_class="load")]
@@ -78,26 +63,21 @@ def wkm_reminder_facts():
 
 class WkmParity(unittest.TestCase):
     def test_clean_line_and_merge_wake(self):
-        ns = wkm_namespace()
         lines = ["plain", "a\x1b[1mb\x1b[0m", "x\ty\n z", "\x1b]0;title\x07t", "", 5, None, "\x00\x7f\x9f"]
-        for line in lines:
-            self.assertEqual(wkm_mine.clean_line(line), ns["_legacy_clean_line"](line), repr(line))
-        for items in ([], [("c", "l")], [("sweep", "a\x1b[1mb"), ("x\ny", 3)], [("c%d" % i, "l" * i) for i in range(5)]):
-            self.assertEqual(wkm_mine.merge_wake(items), ns["_legacy_merge_wake"](items), items)
+        self.assertEqual([wkm_mine.clean_line(line) for line in lines], WKM_P1B["clean_line"])
+        tables = ([], [("c", "l")], [("sweep", "a\x1b[1mb"), ("x\ny", 3)], [("c%d" % i, "l" * i) for i in range(5)])
+        self.assertEqual([wkm_mine.merge_wake(items) for items in tables], WKM_P1B["merge_wake"])
 
     def test_wake_class_of(self):
-        ns = wkm_namespace()
-        for fact in wkm_wake_facts() + [WkmFact("k", "w", "triage", "s", 1, wake_class="x")]:
-            self.assertEqual(wkm_mine.wake_class_of(fact), ns["_legacy_wake_class_of"](fact), fact.key)
+        facts = wkm_wake_facts() + [WkmFact("k", "w", "triage", "s", 1, wake_class="x")]
+        self.assertEqual([wkm_mine.wake_class_of(f) for f in facts], WKM_P1B["wake_class_of"])
 
     def test_merge_wake_facts_table(self):
-        ns = wkm_namespace()
         every = wkm_wake_facts()
-        for subset in (every, every[:1], every[:2], every[7:], every[:0], every[6:], every[3:5]):
+        for si, subset in enumerate((every, every[:1], every[:2], every[7:], every[:0], every[6:], every[3:5])):
             for budget in (None, 0, 20, 60, 120, 200, 3000):
-                want = ns["_legacy_merge_wake_facts"]("w", list(subset), budget)
                 got = wkm_mine.merge_wake_facts("w", list(subset), budget, make_fact=WkmFact)
-                self.assertEqual(wkm_shapes(got), wkm_shapes(want), (len(subset), budget))
+                self.assertEqual(json.loads(json.dumps(wkm_shapes(got), default=repr)), WKM_P1B["merge_wake_facts"]["%d:%s" % (si, budget)], (si, budget))
 
     def test_merge_wake_facts_does_not_change_its_input(self):
         facts = wkm_wake_facts()
@@ -125,12 +105,10 @@ class WkmParity(unittest.TestCase):
 
 class WkmCutover(unittest.TestCase):
     def namespace(self, mod):
-        ns = {"re": re, "hashlib": hashlib, "time": time, "Fact": WkmFact, "WAKE_KINDS": wkm_mine.WAKE_KINDS,
-              "WAKE_MERGE_BUDGET": wkm_mine.WAKE_MERGE_BUDGET, "_ESCAPES": wkm_mine._ESCAPES, "_FLEETKIT_WAKE_MERGE": [],
-              "_fleetkit_note": lambda n, e: sys.stderr.write("note %s %s\n" % (n, e)),
+        ns = {"Fact": WkmFact, "_FLEETKIT_WAKE_MERGE": [], "_FLEETKIT_REMINDERS_LATE": [],
               "_fleetkit_import": lambda cache, modname, probe: mod}
         ns["delayed_text"] = wkm_mine.delayed_text
-        wanted = WKM_LEGACY + WKM_WRAPPED + ("_via_fleetkit_wake", "merge_reminder_copies", "_fleetkit_required")
+        wanted = WKM_WRAPPED + ("_fleetkit_wake", "merge_reminder_copies", "_fleetkit_required")
         for node in ast.parse(WKM_SRC).body:
             if isinstance(node, ast.FunctionDef) and node.name in wanted:
                 exec(compile(ast.get_source_segment(WKM_SRC, node), node.name, "exec"), ns)
@@ -143,49 +121,35 @@ class WkmCutover(unittest.TestCase):
         self.assertEqual(wkm_shapes(ns["merge_reminder_copies"](wkm_reminder_facts())),
                          wkm_shapes(wkm_mine.merge_reminder_copies(wkm_reminder_facts(), make_fact=WkmFact)))
         self.assertEqual(ns["merge_wake"]([("a", "b")]), "1 item this wake\n- a: b")
-
-    def test_merge_reminder_copies_has_no_legacy_body_and_a_missing_fleetkit_fails_loudly(self):
-        self.assertNotIn("_legacy_merge_reminder_copies", {n.name for n in ast.parse(WKM_SRC).body if isinstance(n, ast.FunctionDef)})
-        with self.assertRaises(ImportError) as ctx:
-            self.namespace(None)["merge_reminder_copies"](wkm_reminder_facts())
-        self.assertIn("fleetkit/", str(ctx.exception))
-
-        class Broken:
-            @staticmethod
-            def merge_reminder_copies(*a, **k):
-                raise RuntimeError("boom")
-        err = io.StringIO()
-        with redirect_stderr(err), self.assertRaises(RuntimeError) as raised:
-            self.namespace(Broken)["merge_reminder_copies"](wkm_reminder_facts())
-        self.assertEqual((str(raised.exception), err.getvalue()), ("boom", ""))
-
-    def test_absent_fleetkit_uses_the_legacy_body(self):
-        ns = self.namespace(None)
         self.assertEqual(ns["_clean_line"]("a\x1b[1m b"), "a b")
-        self.assertEqual(wkm_shapes(ns["merge_wake_facts"]("w", wkm_wake_facts())),
-                         wkm_shapes(wkm_mine.merge_wake_facts("w", wkm_wake_facts(), make_fact=WkmFact)))
         self.assertEqual(ns["wake_class_of"](WkmFact("k", "w", "sweep", "s", 1)), "sweep")
 
-    def test_a_fleetkit_failure_writes_one_line_and_the_legacy_body_answers(self):
+    def test_no_legacy_body_is_left_and_a_missing_fleetkit_fails_loudly(self):
+        names = {n.name for n in ast.parse(WKM_SRC).body if isinstance(n, ast.FunctionDef)}
+        for gone in ("_legacy_merge_reminder_copies", "_legacy_clean_line", "_legacy_merge_wake", "_legacy_wake_class_of", "_legacy_merge_wake_facts"):
+            self.assertNotIn(gone, names)
+        for name, args in (("merge_reminder_copies", (wkm_reminder_facts(),)), ("merge_wake", ([("a", "b")],)),
+                           ("merge_wake_facts", ("w", wkm_wake_facts())), ("wake_class_of", (wkm_wake_facts()[0],)), ("_clean_line", ("a",))):
+            with self.assertRaises(ImportError) as ctx:
+                self.namespace(None)[name](*args)
+            self.assertIn("fleetkit/", str(ctx.exception))
+
+    def test_a_call_time_failure_propagates_with_its_type_and_writes_nothing(self):
         class Broken:
             @staticmethod
             def merge_wake(*a, **k):
                 raise RuntimeError("boom")
-        ns = self.namespace(Broken)
         err = io.StringIO()
-        with redirect_stderr(err):
-            got = ns["merge_wake"]([("a", "b")])
-        self.assertEqual(got, "1 item this wake\n- a: b")
-        self.assertEqual(err.getvalue().count("\n"), 1)
-        self.assertIn("boom", err.getvalue())
+        with redirect_stderr(err), self.assertRaises(RuntimeError) as raised:
+            self.namespace(Broken)["merge_wake"]([("a", "b")])
+        self.assertEqual((str(raised.exception), err.getvalue()), ("boom", ""))
 
-    def test_each_real_wrapper_routes_through_the_fleetkit_wrapper_under_its_own_name(self):
+    def test_each_real_wrapper_delegates_under_its_own_name(self):
         funcs = {n.name: n for n in ast.parse(WKM_SRC).body if isinstance(n, ast.FunctionDef)}
         for name in WKM_WRAPPED:
-            calls = [c for c in ast.walk(funcs[name]) if isinstance(c, ast.Call) and getattr(c.func, "id", "") == "_via_fleetkit_wake"]
+            calls = [c for c in ast.walk(funcs[name]) if isinstance(c, ast.Call) and getattr(c.func, "id", "") == "_fleetkit_wake"]
             self.assertEqual(len(calls), 1, name)
-            first, second = calls[0].args[0], calls[0].args[1]
-            self.assertEqual((first.value.lstrip("_") if name == "_clean_line" else first.value, second.id), (name.lstrip("_"), "_legacy_" + name.lstrip("_")))
+            self.assertEqual(calls[0].args[0].value, name.lstrip("_"))
 
 
 class WkmHygiene(unittest.TestCase):

@@ -296,55 +296,6 @@ def _legacy_repeat_key(kind, subject, to):
     return "%s|%s|%s" % (kind, subject, to)
 
 
-def _legacy_repeat_held(state_dir, to, kind, subject, state, now, first=False, answered_at=None, window=None):
-    """True when a reminder of this (kind, subject, state) for `to` is a repeat to hold back. Writes nothing.
-    A first sight, a changed state and a `first` report are never held (an owner wait, a held PR and the FIRST report of a dead or blocked agent
-    are not repeats). An unchanged state is held for `window` seconds (6 hours) after it was delivered. ANSWERED means `answered_at`: the
-    recipient's own send to the item's subject since the finding; it silences an unchanged state for `window` after the answer, never longer.
-    A clock that went backwards (now before the record) is no reason to hold: it is due."""
-    window = REPEAT_WINDOW if window is None else window
-    before = _repeat_read(state_dir).get(_legacy_repeat_key(kind, subject, to))
-    if first or not (isinstance(before, dict) and before.get("state") == state and _is_number(before.get("at"))):
-        return False
-    if now < before["at"]:
-        return False
-    if answered_at is not None and answered_at >= before["at"] and now - answered_at < window:
-        return True
-    return now - before["at"] < window
-
-
-def _legacy_repeat_record(state_dir, to, kind, subject, state, now, window=None):
-    """Remember that this (kind, subject, state) was delivered at `now`; forgets the keys older than twice the window."""
-    window = REPEAT_WINDOW if window is None else window
-    with reminders_lock(state_dir):
-        known = _repeat_read(state_dir)
-        known[_legacy_repeat_key(kind, subject, to)] = {"state": state, "at": float(now)}
-        known = {k: v for k, v in known.items() if isinstance(v, dict) and _is_number(v.get("at")) and not now - v["at"] > 2 * window}
-        path = Path(state_dir) / REPEAT_FILE
-        temp = path.with_name("%s.%d.tmp" % (REPEAT_FILE, os.getpid()))
-        fd = os.open(str(temp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-        try:
-            with os.fdopen(fd, "w") as handle:
-                handle.write(json.dumps(known, sort_keys=True))
-            os.replace(str(temp), str(path))
-        except BaseException:
-            try:
-                os.unlink(str(temp))
-            except OSError:
-                pass
-            raise
-
-
-def _legacy_add_repeat_reminder(state_dir, to, at, created, text, kind, subject, state, first=False, answered_at=None, window=REPEAT_WINDOW, **more):
-    """add_reminder behind the repeat rule: returns the item, or None when it is a repeat held back. The repeat is recorded only AFTER the
-    reminder was stored: a failed add leaves nothing recorded, so the next tick delivers it."""
-    if _legacy_repeat_held(state_dir, to, kind, subject, state, at, first=first, answered_at=answered_at, window=window):
-        return None
-    item = add_reminder(state_dir, to, at, created, text, **more)
-    _legacy_repeat_record(state_dir, to, kind, subject, state, at, window=window)
-    return item
-
-
 # The table of every finding kind sent to the Chief of Staff, by the function that sends it:
 # function -> (kind, repeat key, window, test). docs/switchboard.md carries the same table; a test derives the senders from the source.
 FINDING_TABLE = {
@@ -374,86 +325,33 @@ WAKE_LOAD = "load"
 
 _ESCAPES = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]|[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 
-
-def _legacy_clean_line(line):
-    return " ".join(_ESCAPES.sub("", str(line)).split())
-
-
-def _legacy_merge_wake(items):
-    """One message per wake: `items` is [(class, line)]; one line per item, one header with the count. Escape sequences are stripped."""
-    lines = ["- %s: %s" % (_legacy_clean_line(cls), _legacy_clean_line(line)) for cls, line in items]
-    return "%d item%s this wake\n%s" % (len(lines), "" if len(lines) == 1 else "s", "\n".join(lines))
-
-
-def _legacy_wake_class_of(fact):
-    return fact.kind if fact.kind in WAKE_KINDS else getattr(fact, "wake_class", None)
-
-
 WAKE_MERGE_BUDGET = 3000   # characters of merged text: the cap (4000) less compose's header, group lines and the "and N more" line
-
-
-def _legacy_merge_wake_facts(recipient, facts, budget=None):
-    """The facts of ONE wake for `recipient` with the sweep, triage and load-alert items folded into one fact (one line per item, newest
-    first). Only as many items as FIT in `budget` (header included) are merged; the REST stay separate pending facts for the next message, so
-    every finding is delivered over successive messages and none is lost. Everything else (an owner wait, a held PR, a blocked agent's report,
-    a send) is passed through untouched. The merged fact keeps `members` (keys) and `member_lines`; deliver acknowledges only the carried ones."""
-    budget = WAKE_MERGE_BUDGET if budget is None else budget
-    mine = [f for f in facts if _legacy_wake_class_of(f)]
-    if len(mine) < 2:
-        return list(facts)
-    mine.sort(key=lambda f: (-f.created, f.key))
-    take = 0
-    for count in range(1, len(mine) + 1):
-        if len(_legacy_merge_wake([(_legacy_wake_class_of(f), f.summary) for f in mine[:count]])) > budget:
-            break
-        take = count
-    if take < 2:
-        return list(facts)
-    group, rest = mine[:take], mine[take:]
-    keys = [f.key for f in group]
-    merged = Fact("wake:" + hashlib.sha256("|".join(keys).encode()).hexdigest()[:12], recipient, "wake",
-                  _legacy_merge_wake([(_legacy_wake_class_of(f), f.summary) for f in group]), max(f.created for f in group),
-                  batch=all(f.batch for f in group), sender="switchboard")
-    merged.members = keys
-    merged.sent_min = min(f.created for f in group)   # #1402: the oldest member, so an old digest does not look new
-    merged.member_lines = {f.key: "- %s: %s" % (_legacy_clean_line(_legacy_wake_class_of(f)), _legacy_clean_line(f.summary)) for f in group}
-    return [f for f in facts if not _legacy_wake_class_of(f)] + rest + [merged]
 
 
 _FLEETKIT_WAKE_MERGE = []   # fk-t04: [module or None] once resolved; tests reset it with clear()
 
 
-def _via_fleetkit_wake(name, legacy, *args, **kwargs):
-    """The fleetkit function of fleetkit.switchboard.wake_merge when there is one, else the legacy body (called with `args` only: `kwargs`
-    carry what fleetkit needs injected). Pure, so any fleetkit failure writes one stderr line and the legacy body answers (owner decision
-    P15 of docs/fleetkit-cutover.md)."""
-    mod = _fleetkit_import(_FLEETKIT_WAKE_MERGE, "fleetkit.switchboard.wake_merge", "merge_wake")
-    fn = getattr(mod, name, None) if mod is not None else None
-    if fn is None:
-        return legacy(*args)
-    try:
-        return fn(*args, **kwargs)
-    except Exception as err:
-        _fleetkit_note(name, err)
-        return legacy(*args)
+def _fleetkit_wake(name, *args, **kwargs):
+    """fleetkit.switchboard.wake_merge.`name`; a missing fleetkit/ is an ImportError naming it, a call-time failure propagates as it came."""
+    return getattr(_fleetkit_required(_FLEETKIT_WAKE_MERGE, "fleetkit.switchboard.wake_merge", "merge_wake"), name)(*args, **kwargs)
 
 
 def _clean_line(line):
-    return _via_fleetkit_wake("clean_line", _legacy_clean_line, line)
+    return _fleetkit_wake("clean_line", line)
 
 
 def merge_wake(items):
-    """One message per wake (delegates to fleetkit when it imports)."""
-    return _via_fleetkit_wake("merge_wake", _legacy_merge_wake, items)
+    """One message per wake (delegates to fleetkit)."""
+    return _fleetkit_wake("merge_wake", items)
 
 
 def wake_class_of(fact):
-    return _via_fleetkit_wake("wake_class_of", _legacy_wake_class_of, fact)
+    return _fleetkit_wake("wake_class_of", fact)
 
 
 def merge_wake_facts(recipient, facts, budget=None):
-    """The facts of ONE wake with the sweep, triage and load-alert items folded into one fact (delegates to fleetkit when it imports)."""
-    return _via_fleetkit_wake("merge_wake_facts", _legacy_merge_wake_facts, recipient, facts, budget, make_fact=Fact)
+    """The facts of ONE wake with the sweep, triage and load-alert items folded into one fact (delegates to fleetkit)."""
+    return _fleetkit_wake("merge_wake_facts", recipient, facts, budget, make_fact=Fact)
 
 
 DELAYED_MARK_SECONDS = 1800   # #1468: a reminder copy delivered later than this after it fired is marked "delayed: sent HH:MMZ"
@@ -1119,8 +1017,12 @@ def _via_fleetkit_repeat(name, legacy, *args, **kwargs):
     stderr line and the legacy body answers (owner decision P15 of docs/fleetkit-cutover.md). LIVE STATE: a failure after a write may have
     started (fleetkit raised RepeatWriteError) is never retried: it is raised as the daemon's ReminderError (an error of the daemon's own
     `add_reminder` is raised as it was)."""
-    mod = _fleetkit_import(_FLEETKIT_REMINDERS_REPEAT, "fleetkit.switchboard.reminders_repeat", "repeat_held")
-    fn = getattr(mod, name, None) if mod is not None else None
+    if legacy is None:   # Phase 3: no legacy body; a missing fleetkit/ fails loudly and a call-time failure keeps its type
+        mod = _fleetkit_required(_FLEETKIT_REMINDERS_REPEAT, "fleetkit.switchboard.reminders_repeat", "repeat_held")
+        fn = getattr(mod, name)
+    else:
+        mod = _fleetkit_import(_FLEETKIT_REMINDERS_REPEAT, "fleetkit.switchboard.reminders_repeat", "repeat_held")
+        fn = getattr(mod, name, None) if mod is not None else None
     if fn is None:
         return legacy(*args, **kwargs)
     try:
@@ -1133,6 +1035,8 @@ def _via_fleetkit_repeat(name, legacy, *args, **kwargs):
         _fleetkit_note(name, cause or err)
         raise (cause if isinstance(cause, ReminderError) else ReminderError("%s: %s" % (name, err))) from None
     except Exception as err:
+        if legacy is None:
+            raise
         _fleetkit_note(name, err)
         return legacy(*args, **kwargs)
 
@@ -1150,15 +1054,15 @@ def repeat_key(kind, subject, to):
 
 
 def repeat_held(state_dir, to, kind, subject, state, now, first=False, answered_at=None, window=None):
-    return _via_fleetkit_repeat("repeat_held", _legacy_repeat_held, state_dir, to, kind, subject, state, now, first=first, answered_at=answered_at, window=window)
+    return _via_fleetkit_repeat("repeat_held", None, state_dir, to, kind, subject, state, now, first=first, answered_at=answered_at, window=window)
 
 
 def repeat_record(state_dir, to, kind, subject, state, now, window=None):
-    return _via_fleetkit_repeat("repeat_record", _legacy_repeat_record, state_dir, to, kind, subject, state, now, window=window)
+    return _via_fleetkit_repeat("repeat_record", None, state_dir, to, kind, subject, state, now, window=window)
 
 
 def add_repeat_reminder(state_dir, to, at, created, text, kind, subject, state, first=False, answered_at=None, window=REPEAT_WINDOW, **more):
-    return _via_fleetkit_repeat("add_repeat_reminder", _legacy_add_repeat_reminder, state_dir, to, at, created, text, kind, subject, state,
+    return _via_fleetkit_repeat("add_repeat_reminder", None, state_dir, to, at, created, text, kind, subject, state,
                                 first=first, answered_at=answered_at, window=window, **more)
 
 
