@@ -1,0 +1,49 @@
+# Plain-text copy of the FSM proofs workflow, kept here because the Floor app token cannot push workflow files.
+# To install: the owner copies this file to .github/workflows/fsm-proofs.yml in a normal commit (not a Floor land),
+# for example: cp docs/plans/fsm-proofs.workflow.yml.txt .github/workflows/fsm-proofs.yml
+# Keep the elan version below in step with fsm/lean-toolchain when that file changes.
+name: fsm-proofs
+
+on:
+  pull_request:
+    paths:
+      - "fsm/**"
+      - "fleetkit/fsm/**"
+  push:
+    branches: [main]
+    paths:
+      - "fsm/**"
+      - "fleetkit/fsm/**"
+
+permissions:
+  contents: read
+
+jobs:
+  proofs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the Lean toolchain (elan, toolchain pinned by fsm/lean-toolchain)
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/v3.1.1/elan-init.sh -o elan-init.sh
+          sh elan-init.sh -y --default-toolchain "$(cat fsm/lean-toolchain)"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Build the proofs
+        run: cd fsm && lake build
+
+      # Enable once the exporter lands (lean-t06):
+      # - name: Export the tables
+      #   run: cd fsm && lake exe fsm-export --all
+
+      - name: Fail when the generated tables drift
+        run: git diff --exit-code -- fleetkit/fsm/tables/
+
+      - name: Refuse unproven shortcuts
+        run: |
+          if grep -rnwE 'sorry|native_decide|axiom' --include='*.lean' fsm/; then
+            echo "sorry, native_decide and axiom are not allowed in fsm/**/*.lean" >&2
+            exit 1
+          fi
