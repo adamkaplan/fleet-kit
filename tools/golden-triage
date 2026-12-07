@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+"""Regenerate tests/switchboard/golden/triage.json from the LEGACY bodies of bin/switchboard/triage.py.
+
+The `_legacy_*` bodies were deleted in Phase 3, so this only works against the pre-deletion file: the golden was generated at
+commit 29065717 (the parent of the deleting change).
+    git show 29065717:bin/switchboard/triage.py > /tmp/triage_old.py
+    git show 29065717:bin/switchboard/sweep.py > /tmp/sweep_old.py
+    python3 tools/golden-triage /tmp/triage_old.py /tmp/sweep_old.py > tests/switchboard/golden/triage.json
+"""
+import ast
+import json
+import re
+import sys
+from datetime import datetime, timezone
+
+CONSTS = ("TRIAGE_OWNER_RE", "TRIAGE_OWNER_PLACEHOLDER_RE", "TRIAGE_NOT_APPROVING_RE", "PARKED_UNTIL_RE", "TRIAGE_REVIEW_RE", "TRIAGE_KINDS")
+FUNCS = ("parked_line_count", "parked_until", "triage_says_reviewed", "triage_names_owner", "triage_owner_name", "triage_digest_text")
+BODIES = (None, 5, "", "plain", "Owner: bob", "owner: TBD", "- **Owner**: @alice smith", "owned by none\nOwner: carol", "`Owner: bob`", "> Owner: bob",
+          "```\nOwner: bob\n```\nOwned by: ?", "Owner: _x_", "Owner: ...", "Parked until: 2031-05-06", "Parked until: 2031-05-06\r\nx",
+          "Parked until: 2031-13-40", "Parked until: 2031-05-06\nParked until: 2031-05-07", "`Parked until: 2031-05-06`", "Parked until: 20310506",
+          "Parked until: 1970-01-02")
+LABELS = (None, (), ["acme:parked"], ["parked"], [5, "u:parked"], ["acme:parked:no"])
+TEXTS = (None, 5, "", "approved", "LGTM", "not approved", "not yet lgtm", "Review of abc1234", "changes requested", "needs changes, otherwise approved", "request changes")
+REASONS = {("T3", "acme/api#2"): "awaiting-live expired"}
+SHOWN = ([], [("T3", "acme/api#2")], [("T3", "acme/api#2"), ("T1", "acme/api#3")], [("T9", "acme/api#4")])
+
+
+class State:
+    def __init__(self, reasons):
+        self.reasons = reasons
+
+
+def pick(path, names):
+    text = open(path, encoding="utf-8").read()
+    found = {}
+    for node in ast.parse(text).body:
+        name = node.name if isinstance(node, (ast.FunctionDef, ast.ClassDef)) else (
+            node.targets[0].id if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name) else None)
+        if name in names and name not in found:
+            found[name] = ast.get_source_segment(text, node)
+    return found
+
+
+def outcome(fn, *args):
+    try:
+        return ["ok", fn(*args)]
+    except Exception as exc:
+        return ["raise", type(exc).__name__, str(exc)]
+
+
+def main(triage, sweep):
+    ns = {"re": re, "datetime": datetime, "timezone": timezone}
+    sources = pick(sweep, ("SWEEP_QUOTED_RE",))
+    sources.update(pick(triage, CONSTS + tuple("_legacy_" + n for n in FUNCS)))
+    exec(compile(sources["SWEEP_QUOTED_RE"], "SWEEP_QUOTED_RE", "exec"), ns)
+    for name in CONSTS + tuple("_legacy_" + n for n in FUNCS):
+        exec(compile(sources[name], name, "exec"), ns)
+    leg = lambda n: ns["_legacy_" + n]
+    out = {"parked": [{"fn": n, "body": b, "labels": l, "answer": outcome(leg(n), b, l)} for n in ("parked_line_count", "parked_until") for b in BODIES for l in LABELS],
+           "owner": [{"fn": n, "body": b, "answer": outcome(leg(n), b)} for n in ("triage_names_owner", "triage_owner_name") for b in BODIES],
+           "reviewed": [{"text": t, "answer": outcome(leg("triage_says_reviewed"), t)} for t in TEXTS],
+           "digest": [{"shown": s, "total": t, "kinds": list(k), "other": o, "invalid": list(i), "reasons": [[list(key), v] for key, v in REASONS.items()],
+                       "answer": outcome(leg("triage_digest_text"), State(REASONS), t, [tuple(x) for x in s], tuple(k), o, tuple(i))}
+                      for s in SHOWN for t in (1, 7) for k in ((), ("T3",), ("T1", "T3", "OO"), ("T99",)) for o in (0, 2) for i in ((), ("a#1", "b#2"))]}
+    print(json.dumps(out, indent=1, sort_keys=True, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1], sys.argv[2])

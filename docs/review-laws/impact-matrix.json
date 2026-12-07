@@ -592,8 +592,6 @@
           "_alert_repo_not_read",
           "_check_sla",
           "_fleetkit_triage",
-          "_legacy_parked_until",
-          "_legacy_triage_says_reviewed",
           "_standing_day",
           "_via_fleetkit_triage",
           "parked_until",

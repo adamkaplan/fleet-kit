@@ -44,34 +44,7 @@ TRIAGE_MERGED_PER_PAGE = 50    # #384: the recently closed pull requests read pe
 TRIAGE_COMMENT_DAYS = 14       # the comment window: next-step markers and review comments are looked for in it
 TRIAGE_UNREADABLE_RETRY = 3600
 TRIAGE_FILE = "triage.json"
-TRIAGE_OWNER_RE = re.compile(r"^[ \t]*(?:[-*][ \t]+)?(?:\*\*|__)?(?:owner|owned by)(?:\*\*|__)?[ \t]*:?(?:\*\*|__)?[ \t]*([A-Za-z0-9@_`\"'\[(][^\n]*)$", re.I | re.M)
-TRIAGE_OWNER_PLACEHOLDER_RE = re.compile(r"^[\W_]*(?:tbd|tbc|none|n/?a|na|nobody|no one|unknown|unassigned|unowned|todo|\?+)[\W_]*$", re.I)
-TRIAGE_NOT_APPROVING_RE = re.compile(r"\b(?:not\s+(?:yet\s+)?(?:approved|lgtm)|changes\s+requested|needs?\s+changes|request(?:s|ed)?\s+changes)\b", re.I)
-PARKED_UNTIL_RE = re.compile(r"^[ \t]*Parked until:[ \t]*([0-9]{4}-[0-9]{2}-[0-9]{2})[ \t]*\r?$", re.M)  # ASCII digits only; a CRLF body is read
 PARKED_MAX_DAYS = 366   # a park reaches at most this far ahead of the moment it is judged: `9999-12-31` does not park forever
-
-
-def _legacy_parked_line_count(body, labels):
-    """How many `Parked until:` lines an item states (outside quotes and code); 0 without the `<user>:parked` label."""
-    if not any(isinstance(l, str) and l.endswith(":parked") for l in labels or ()) or not isinstance(body, str):
-        return 0
-    return len(PARKED_UNTIL_RE.findall(SWEEP_QUOTED_RE.sub(" ", body)))
-
-
-def _legacy_parked_until(body, labels):
-    """The epoch second a `<user>:parked` item is parked until, or None. It counts ONLY with the label AND one line
-    `Parked until: YYYY-MM-DD` in the body (outside quotes and code); a missing, malformed or impossible date is None, and the day
-    is parked through its end (UTC). Strict by design: a deferral that cannot be read is not a deferral."""
-    if not any(isinstance(l, str) and l.endswith(":parked") for l in labels or ()) or not isinstance(body, str):
-        return None
-    found = PARKED_UNTIL_RE.findall(SWEEP_QUOTED_RE.sub(" ", body))
-    if len(found) != 1:
-        return None
-    try:
-        day = datetime.strptime(found[0], "%Y-%m-%d").replace(tzinfo=timezone.utc)
-    except ValueError:
-        return None
-    return day.timestamp() + 86400.0
 
 
 def triage_parked_now(item, now):
@@ -166,31 +139,6 @@ def triage_standing_silent(item, comments, now, merged_batch=False, trusted=froz
     if kind == "batch":
         return not newer and not merged_batch and now <= posted + PARKED_MAX_DAYS * 86400.0
     return False
-TRIAGE_REVIEW_RE = re.compile(r"\b(?:review of [0-9a-f]{7}|approved?|changes requested|lgtm)\b", re.I)
-
-
-def _legacy_triage_says_reviewed(text):
-    """A comment that reads as an approving review: it says review/approved/lgtm and does not say `not approved`, `changes
-    requested` or `needs changes`. (A review that asks for changes is not a reason to call the PR reviewed.)"""
-    return bool(isinstance(text, str) and TRIAGE_REVIEW_RE.search(text) and not TRIAGE_NOT_APPROVING_RE.search(text))
-
-
-def _legacy_triage_names_owner(body):
-    """True when a line of the body (outside code and quotes) says `Owner: <name>` or `owned by <name>` with a real name: a
-    placeholder (TBD, none, n/a, unknown, ?) is not an owner."""
-    if not isinstance(body, str):
-        return False
-    return any(not TRIAGE_OWNER_PLACEHOLDER_RE.match(m.group(1)) for m in TRIAGE_OWNER_RE.finditer(SWEEP_QUOTED_RE.sub(" ", body)))
-
-
-def _legacy_triage_owner_name(body):
-    """The name on the FIRST `Owner:` line of the body (outside code and quotes): its first word, or None. Only that one word is kept."""
-    if not isinstance(body, str):
-        return None
-    for m in TRIAGE_OWNER_RE.finditer(SWEEP_QUOTED_RE.sub(" ", body)):
-        word = re.match(r"[\W_]*([A-Za-z0-9][A-Za-z0-9._-]*)", m.group(1))
-        return word.group(1) if word and not TRIAGE_OWNER_PLACEHOLDER_RE.match(m.group(1)) else None
-    return None
 
 
 def _alert_not_a_map(raw, repos):
@@ -1285,20 +1233,6 @@ def triage_digest_commit(engine, state, shown, invalid, now):
     triage_digest.write_seen(engine.state_dir, state.seen, state.meta)
 
 
-def _legacy_triage_digest_text(state, total, shown, kinds, other_owner, invalid):
-    if not shown:   # only the once-only flag of an invalid park: one message, and nothing else in it
-        return "triage: no stale item to show; parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): %s." % ", ".join(invalid)
-    summary = "triage: %d finding%s: %s%s. %s. Resolve, route or escalate each; the triage changes nothing on GitHub." % (
-        total, "" if total == 1 else "s", ", ".join("%s %s%s" % (ref, rule, " (%s)" % state.reasons[(rule, ref)] if (rule, ref) in state.reasons else "") for rule, ref in shown),
-        " (+%d more)" % (total - len(shown)) if total > len(shown) else "",
-        "; ".join("%s = %s" % (k, TRIAGE_KINDS[k]) for k in kinds))
-    if other_owner:
-        summary += " Also %d other-owner flag(s): not ours, nothing to do." % other_owner
-    if invalid:
-        summary += " Parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): %s." % ", ".join(invalid)
-    return summary
-
-
 def triage_validly_parked(item, now):
     """The item as it is now: the label and one valid date still ahead and within the limit, and not awaiting (select's own test)."""
     return item is not None and triage_parked_now(item, now) and not any("awaiting" in str(l) for l in item["labels"])
@@ -1402,70 +1336,61 @@ def triage_summary(state_dir):
     return raw
 
 
-_FLEETKIT_TRIAGE = []   # fk-t45: [module or None, then names already noted] once resolved (see docs/fleetkit-cutover.md); tests reset it by slice assignment
+_FLEETKIT_TRIAGE = []   # [module] once resolved (docs/fleetkit-cutover.md, Phase 3: no legacy bodies); tests reset it by slice assignment
 
 
 def _fleetkit_triage():
-    """fleetkit.switchboard.triage, or None when it does not import. Resolved once, never raises (the reminders idiom)."""
+    """fleetkit.switchboard.triage. Resolved once; an import failure is loud and names its real cause (ImportError)."""
     if _FLEETKIT_TRIAGE:
         return _FLEETKIT_TRIAGE[0]
-    found = None
     import sys as _s
+    import os.path as _p
+    here = _p.dirname(_p.dirname(_p.abspath(__file__)))
+    found = None
     try:
-        import os.path as _p
         for attempt in (1, 2):
             try:
                 found = __import__("fleetkit.switchboard.triage", fromlist=["triage_says_reviewed"])
                 break
             except ImportError:
-                root = next((d for d in (_p.dirname(_p.dirname(_p.abspath(__file__))), _p.dirname(_p.dirname(_p.dirname(_p.abspath(__file__))))) if _p.isdir(_p.join(d, "fleetkit"))), _p.dirname(_p.dirname(_p.abspath(__file__))))
+                root = next((d for d in (here, _p.dirname(here)) if _p.isdir(_p.join(d, "fleetkit"))), here)
                 if attempt == 2 or root in _s.path:
                     raise
                 _s.path.insert(0, root)
-    except Exception as err:   # absent fleetkit is the documented legacy case; any other import failure is said once
-        found = None
-        if not (isinstance(err, ModuleNotFoundError) and str(getattr(err, "name", "")).startswith("fleetkit")):
-            _s.stderr.write("fleetkit.switchboard.triage did not import (%s: %s); the legacy bodies answer\n" % (type(err).__name__, err))
+    except Exception as err:
+        if isinstance(err, ModuleNotFoundError) and str(getattr(err, "name", "")).startswith("fleetkit"):
+            raise ImportError("fleetkit.switchboard.triage cannot be imported (%s: %s): the fleetkit/ directory is missing; it must sit next to bin/ (reinstall the kit with fleetkit/ beside bin/)" % (type(err).__name__, err)) from err
+        raise ImportError("fleetkit.switchboard.triage cannot be imported (%s: %s)" % (type(err).__name__, err)) from err
     _FLEETKIT_TRIAGE.append(found)
     return found
 
 
-def _via_fleetkit_triage(name, legacy, *args):
-    """The fleetkit function when there is one, else the legacy body. A fleetkit failure is noted on standard error (one line per failure), then the legacy body answers
-    (and raises what it always raised: none of these functions has an error class of its own)."""
-    mod = _fleetkit_triage()
-    fn = getattr(mod, name, None) if mod is not None else None
-    if fn is None:
-        return legacy(*args)
-    try:
-        return fn(*args)
-    except Exception as err:
-        answer = legacy(*args)   # a caller's bad argument fails here too, with the legacy error and no note: the fault is not fleetkit's
-        import sys as _s
-        _s.stderr.write("fleetkit %s failed (%s: %s); the legacy body answered\n" % (name, type(err).__name__, err))
-        return answer
+def _via_fleetkit_triage(name, *args):
+    """Call the fleetkit function of that name. A failure propagates unchanged."""
+    return getattr(_fleetkit_triage(), name)(*args)
 
 
 def parked_line_count(body, labels):
-    return _via_fleetkit_triage("parked_line_count", _legacy_parked_line_count, body, labels)
+    """How many `Parked until:` lines an item states (delegates to fleetkit.switchboard.triage)."""
+    return _via_fleetkit_triage("parked_line_count", body, labels)
 
 
 def parked_until(body, labels):
-    """The epoch second a `<user>:parked` item is parked until, or None (delegates to fleetkit when it imports)."""
-    return _via_fleetkit_triage("parked_until", _legacy_parked_until, body, labels)
+    """The epoch second a `<user>:parked` item is parked until, or None (delegates to fleetkit.switchboard.triage)."""
+    return _via_fleetkit_triage("parked_until", body, labels)
 
 
 def triage_says_reviewed(text):
-    return _via_fleetkit_triage("triage_says_reviewed", _legacy_triage_says_reviewed, text)
+    return _via_fleetkit_triage("triage_says_reviewed", text)
 
 
 def triage_names_owner(body):
-    return _via_fleetkit_triage("triage_names_owner", _legacy_triage_names_owner, body)
+    return _via_fleetkit_triage("triage_names_owner", body)
 
 
 def triage_owner_name(body):
-    return _via_fleetkit_triage("triage_owner_name", _legacy_triage_owner_name, body)
+    return _via_fleetkit_triage("triage_owner_name", body)
 
 
 def triage_digest_text(state, total, shown, kinds, other_owner, invalid):
-    return _via_fleetkit_triage("triage_digest_text", _legacy_triage_digest_text, state, total, shown, kinds, other_owner, invalid)
+    return _via_fleetkit_triage("triage_digest_text", state, total, shown, kinds, other_owner, invalid)

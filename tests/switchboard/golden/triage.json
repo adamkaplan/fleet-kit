@@ -1,0 +1,6567 @@
+{
+ "digest": [
+  {
+   "answer": [
+    "ok",
+    "triage: no stale item to show; parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): ."
+   ],
+   "invalid": [],
+   "kinds": [],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: no stale item to show; parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: no stale item to show; parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): ."
+   ],
+   "invalid": [],
+   "kinds": [],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: no stale item to show; parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: no stale item to show; parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): ."
+   ],
+   "invalid": [],
+   "kinds": [
+    "T3"
+   ],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: no stale item to show; parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [
+    "T3"
+   ],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: no stale item to show; parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): ."
+   ],
+   "invalid": [],
+   "kinds": [
+    "T3"
+   ],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: no stale item to show; parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [
+    "T3"
+   ],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: no stale item to show; parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): ."
+   ],
+   "invalid": [],
+   "kinds": [
+    "T1",
+    "T3",
+    "OO"
+   ],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: no stale item to show; parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [
+    "T1",
+    "T3",
+    "OO"
+   ],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: no stale item to show; parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): ."
+   ],
+   "invalid": [],
+   "kinds": [
+    "T1",
+    "T3",
+    "OO"
+   ],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: no stale item to show; parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [
+    "T1",
+    "T3",
+    "OO"
+   ],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: no stale item to show; parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): ."
+   ],
+   "invalid": [],
+   "kinds": [
+    "T99"
+   ],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: no stale item to show; parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [
+    "T99"
+   ],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: no stale item to show; parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): ."
+   ],
+   "invalid": [],
+   "kinds": [
+    "T99"
+   ],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: no stale item to show; parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [
+    "T99"
+   ],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: no stale item to show; parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): ."
+   ],
+   "invalid": [],
+   "kinds": [],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: no stale item to show; parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: no stale item to show; parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): ."
+   ],
+   "invalid": [],
+   "kinds": [],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: no stale item to show; parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: no stale item to show; parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): ."
+   ],
+   "invalid": [],
+   "kinds": [
+    "T3"
+   ],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: no stale item to show; parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [
+    "T3"
+   ],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: no stale item to show; parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): ."
+   ],
+   "invalid": [],
+   "kinds": [
+    "T3"
+   ],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: no stale item to show; parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [
+    "T3"
+   ],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: no stale item to show; parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): ."
+   ],
+   "invalid": [],
+   "kinds": [
+    "T1",
+    "T3",
+    "OO"
+   ],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: no stale item to show; parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [
+    "T1",
+    "T3",
+    "OO"
+   ],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: no stale item to show; parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): ."
+   ],
+   "invalid": [],
+   "kinds": [
+    "T1",
+    "T3",
+    "OO"
+   ],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: no stale item to show; parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [
+    "T1",
+    "T3",
+    "OO"
+   ],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: no stale item to show; parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): ."
+   ],
+   "invalid": [],
+   "kinds": [
+    "T99"
+   ],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: no stale item to show; parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [
+    "T99"
+   ],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: no stale item to show; parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): ."
+   ],
+   "invalid": [],
+   "kinds": [
+    "T99"
+   ],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: no stale item to show; parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [
+    "T99"
+   ],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 1 finding: acme/api#2 T3 (awaiting-live expired). . Resolve, route or escalate each; the triage changes nothing on GitHub."
+   ],
+   "invalid": [],
+   "kinds": [],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ]
+   ],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 1 finding: acme/api#2 T3 (awaiting-live expired). . Resolve, route or escalate each; the triage changes nothing on GitHub. Parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ]
+   ],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 1 finding: acme/api#2 T3 (awaiting-live expired). . Resolve, route or escalate each; the triage changes nothing on GitHub. Also 2 other-owner flag(s): not ours, nothing to do."
+   ],
+   "invalid": [],
+   "kinds": [],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ]
+   ],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 1 finding: acme/api#2 T3 (awaiting-live expired). . Resolve, route or escalate each; the triage changes nothing on GitHub. Also 2 other-owner flag(s): not ours, nothing to do. Parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ]
+   ],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 1 finding: acme/api#2 T3 (awaiting-live expired). T3 = no next step. Resolve, route or escalate each; the triage changes nothing on GitHub."
+   ],
+   "invalid": [],
+   "kinds": [
+    "T3"
+   ],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ]
+   ],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 1 finding: acme/api#2 T3 (awaiting-live expired). T3 = no next step. Resolve, route or escalate each; the triage changes nothing on GitHub. Parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [
+    "T3"
+   ],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ]
+   ],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 1 finding: acme/api#2 T3 (awaiting-live expired). T3 = no next step. Resolve, route or escalate each; the triage changes nothing on GitHub. Also 2 other-owner flag(s): not ours, nothing to do."
+   ],
+   "invalid": [],
+   "kinds": [
+    "T3"
+   ],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ]
+   ],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 1 finding: acme/api#2 T3 (awaiting-live expired). T3 = no next step. Resolve, route or escalate each; the triage changes nothing on GitHub. Also 2 other-owner flag(s): not ours, nothing to do. Parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [
+    "T3"
+   ],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ]
+   ],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 1 finding: acme/api#2 T3 (awaiting-live expired). T1 = owner missing; T3 = no next step; OO = other-owner (flag only). Resolve, route or escalate each; the triage changes nothing on GitHub."
+   ],
+   "invalid": [],
+   "kinds": [
+    "T1",
+    "T3",
+    "OO"
+   ],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ]
+   ],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 1 finding: acme/api#2 T3 (awaiting-live expired). T1 = owner missing; T3 = no next step; OO = other-owner (flag only). Resolve, route or escalate each; the triage changes nothing on GitHub. Parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [
+    "T1",
+    "T3",
+    "OO"
+   ],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ]
+   ],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 1 finding: acme/api#2 T3 (awaiting-live expired). T1 = owner missing; T3 = no next step; OO = other-owner (flag only). Resolve, route or escalate each; the triage changes nothing on GitHub. Also 2 other-owner flag(s): not ours, nothing to do."
+   ],
+   "invalid": [],
+   "kinds": [
+    "T1",
+    "T3",
+    "OO"
+   ],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ]
+   ],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 1 finding: acme/api#2 T3 (awaiting-live expired). T1 = owner missing; T3 = no next step; OO = other-owner (flag only). Resolve, route or escalate each; the triage changes nothing on GitHub. Also 2 other-owner flag(s): not ours, nothing to do. Parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [
+    "T1",
+    "T3",
+    "OO"
+   ],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ]
+   ],
+   "total": 1
+  },
+  {
+   "answer": [
+    "raise",
+    "KeyError",
+    "'T99'"
+   ],
+   "invalid": [],
+   "kinds": [
+    "T99"
+   ],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ]
+   ],
+   "total": 1
+  },
+  {
+   "answer": [
+    "raise",
+    "KeyError",
+    "'T99'"
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [
+    "T99"
+   ],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ]
+   ],
+   "total": 1
+  },
+  {
+   "answer": [
+    "raise",
+    "KeyError",
+    "'T99'"
+   ],
+   "invalid": [],
+   "kinds": [
+    "T99"
+   ],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ]
+   ],
+   "total": 1
+  },
+  {
+   "answer": [
+    "raise",
+    "KeyError",
+    "'T99'"
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [
+    "T99"
+   ],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ]
+   ],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 7 findings: acme/api#2 T3 (awaiting-live expired) (+6 more). . Resolve, route or escalate each; the triage changes nothing on GitHub."
+   ],
+   "invalid": [],
+   "kinds": [],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ]
+   ],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 7 findings: acme/api#2 T3 (awaiting-live expired) (+6 more). . Resolve, route or escalate each; the triage changes nothing on GitHub. Parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ]
+   ],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 7 findings: acme/api#2 T3 (awaiting-live expired) (+6 more). . Resolve, route or escalate each; the triage changes nothing on GitHub. Also 2 other-owner flag(s): not ours, nothing to do."
+   ],
+   "invalid": [],
+   "kinds": [],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ]
+   ],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 7 findings: acme/api#2 T3 (awaiting-live expired) (+6 more). . Resolve, route or escalate each; the triage changes nothing on GitHub. Also 2 other-owner flag(s): not ours, nothing to do. Parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ]
+   ],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 7 findings: acme/api#2 T3 (awaiting-live expired) (+6 more). T3 = no next step. Resolve, route or escalate each; the triage changes nothing on GitHub."
+   ],
+   "invalid": [],
+   "kinds": [
+    "T3"
+   ],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ]
+   ],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 7 findings: acme/api#2 T3 (awaiting-live expired) (+6 more). T3 = no next step. Resolve, route or escalate each; the triage changes nothing on GitHub. Parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [
+    "T3"
+   ],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ]
+   ],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 7 findings: acme/api#2 T3 (awaiting-live expired) (+6 more). T3 = no next step. Resolve, route or escalate each; the triage changes nothing on GitHub. Also 2 other-owner flag(s): not ours, nothing to do."
+   ],
+   "invalid": [],
+   "kinds": [
+    "T3"
+   ],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ]
+   ],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 7 findings: acme/api#2 T3 (awaiting-live expired) (+6 more). T3 = no next step. Resolve, route or escalate each; the triage changes nothing on GitHub. Also 2 other-owner flag(s): not ours, nothing to do. Parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [
+    "T3"
+   ],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ]
+   ],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 7 findings: acme/api#2 T3 (awaiting-live expired) (+6 more). T1 = owner missing; T3 = no next step; OO = other-owner (flag only). Resolve, route or escalate each; the triage changes nothing on GitHub."
+   ],
+   "invalid": [],
+   "kinds": [
+    "T1",
+    "T3",
+    "OO"
+   ],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ]
+   ],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 7 findings: acme/api#2 T3 (awaiting-live expired) (+6 more). T1 = owner missing; T3 = no next step; OO = other-owner (flag only). Resolve, route or escalate each; the triage changes nothing on GitHub. Parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [
+    "T1",
+    "T3",
+    "OO"
+   ],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ]
+   ],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 7 findings: acme/api#2 T3 (awaiting-live expired) (+6 more). T1 = owner missing; T3 = no next step; OO = other-owner (flag only). Resolve, route or escalate each; the triage changes nothing on GitHub. Also 2 other-owner flag(s): not ours, nothing to do."
+   ],
+   "invalid": [],
+   "kinds": [
+    "T1",
+    "T3",
+    "OO"
+   ],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ]
+   ],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 7 findings: acme/api#2 T3 (awaiting-live expired) (+6 more). T1 = owner missing; T3 = no next step; OO = other-owner (flag only). Resolve, route or escalate each; the triage changes nothing on GitHub. Also 2 other-owner flag(s): not ours, nothing to do. Parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [
+    "T1",
+    "T3",
+    "OO"
+   ],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ]
+   ],
+   "total": 7
+  },
+  {
+   "answer": [
+    "raise",
+    "KeyError",
+    "'T99'"
+   ],
+   "invalid": [],
+   "kinds": [
+    "T99"
+   ],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ]
+   ],
+   "total": 7
+  },
+  {
+   "answer": [
+    "raise",
+    "KeyError",
+    "'T99'"
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [
+    "T99"
+   ],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ]
+   ],
+   "total": 7
+  },
+  {
+   "answer": [
+    "raise",
+    "KeyError",
+    "'T99'"
+   ],
+   "invalid": [],
+   "kinds": [
+    "T99"
+   ],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ]
+   ],
+   "total": 7
+  },
+  {
+   "answer": [
+    "raise",
+    "KeyError",
+    "'T99'"
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [
+    "T99"
+   ],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ]
+   ],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 1 finding: acme/api#2 T3 (awaiting-live expired), acme/api#3 T1. . Resolve, route or escalate each; the triage changes nothing on GitHub."
+   ],
+   "invalid": [],
+   "kinds": [],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ],
+    [
+     "T1",
+     "acme/api#3"
+    ]
+   ],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 1 finding: acme/api#2 T3 (awaiting-live expired), acme/api#3 T1. . Resolve, route or escalate each; the triage changes nothing on GitHub. Parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ],
+    [
+     "T1",
+     "acme/api#3"
+    ]
+   ],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 1 finding: acme/api#2 T3 (awaiting-live expired), acme/api#3 T1. . Resolve, route or escalate each; the triage changes nothing on GitHub. Also 2 other-owner flag(s): not ours, nothing to do."
+   ],
+   "invalid": [],
+   "kinds": [],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ],
+    [
+     "T1",
+     "acme/api#3"
+    ]
+   ],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 1 finding: acme/api#2 T3 (awaiting-live expired), acme/api#3 T1. . Resolve, route or escalate each; the triage changes nothing on GitHub. Also 2 other-owner flag(s): not ours, nothing to do. Parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ],
+    [
+     "T1",
+     "acme/api#3"
+    ]
+   ],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 1 finding: acme/api#2 T3 (awaiting-live expired), acme/api#3 T1. T3 = no next step. Resolve, route or escalate each; the triage changes nothing on GitHub."
+   ],
+   "invalid": [],
+   "kinds": [
+    "T3"
+   ],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ],
+    [
+     "T1",
+     "acme/api#3"
+    ]
+   ],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 1 finding: acme/api#2 T3 (awaiting-live expired), acme/api#3 T1. T3 = no next step. Resolve, route or escalate each; the triage changes nothing on GitHub. Parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [
+    "T3"
+   ],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ],
+    [
+     "T1",
+     "acme/api#3"
+    ]
+   ],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 1 finding: acme/api#2 T3 (awaiting-live expired), acme/api#3 T1. T3 = no next step. Resolve, route or escalate each; the triage changes nothing on GitHub. Also 2 other-owner flag(s): not ours, nothing to do."
+   ],
+   "invalid": [],
+   "kinds": [
+    "T3"
+   ],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ],
+    [
+     "T1",
+     "acme/api#3"
+    ]
+   ],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 1 finding: acme/api#2 T3 (awaiting-live expired), acme/api#3 T1. T3 = no next step. Resolve, route or escalate each; the triage changes nothing on GitHub. Also 2 other-owner flag(s): not ours, nothing to do. Parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [
+    "T3"
+   ],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ],
+    [
+     "T1",
+     "acme/api#3"
+    ]
+   ],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 1 finding: acme/api#2 T3 (awaiting-live expired), acme/api#3 T1. T1 = owner missing; T3 = no next step; OO = other-owner (flag only). Resolve, route or escalate each; the triage changes nothing on GitHub."
+   ],
+   "invalid": [],
+   "kinds": [
+    "T1",
+    "T3",
+    "OO"
+   ],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ],
+    [
+     "T1",
+     "acme/api#3"
+    ]
+   ],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 1 finding: acme/api#2 T3 (awaiting-live expired), acme/api#3 T1. T1 = owner missing; T3 = no next step; OO = other-owner (flag only). Resolve, route or escalate each; the triage changes nothing on GitHub. Parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [
+    "T1",
+    "T3",
+    "OO"
+   ],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ],
+    [
+     "T1",
+     "acme/api#3"
+    ]
+   ],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 1 finding: acme/api#2 T3 (awaiting-live expired), acme/api#3 T1. T1 = owner missing; T3 = no next step; OO = other-owner (flag only). Resolve, route or escalate each; the triage changes nothing on GitHub. Also 2 other-owner flag(s): not ours, nothing to do."
+   ],
+   "invalid": [],
+   "kinds": [
+    "T1",
+    "T3",
+    "OO"
+   ],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ],
+    [
+     "T1",
+     "acme/api#3"
+    ]
+   ],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 1 finding: acme/api#2 T3 (awaiting-live expired), acme/api#3 T1. T1 = owner missing; T3 = no next step; OO = other-owner (flag only). Resolve, route or escalate each; the triage changes nothing on GitHub. Also 2 other-owner flag(s): not ours, nothing to do. Parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [
+    "T1",
+    "T3",
+    "OO"
+   ],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ],
+    [
+     "T1",
+     "acme/api#3"
+    ]
+   ],
+   "total": 1
+  },
+  {
+   "answer": [
+    "raise",
+    "KeyError",
+    "'T99'"
+   ],
+   "invalid": [],
+   "kinds": [
+    "T99"
+   ],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ],
+    [
+     "T1",
+     "acme/api#3"
+    ]
+   ],
+   "total": 1
+  },
+  {
+   "answer": [
+    "raise",
+    "KeyError",
+    "'T99'"
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [
+    "T99"
+   ],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ],
+    [
+     "T1",
+     "acme/api#3"
+    ]
+   ],
+   "total": 1
+  },
+  {
+   "answer": [
+    "raise",
+    "KeyError",
+    "'T99'"
+   ],
+   "invalid": [],
+   "kinds": [
+    "T99"
+   ],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ],
+    [
+     "T1",
+     "acme/api#3"
+    ]
+   ],
+   "total": 1
+  },
+  {
+   "answer": [
+    "raise",
+    "KeyError",
+    "'T99'"
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [
+    "T99"
+   ],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ],
+    [
+     "T1",
+     "acme/api#3"
+    ]
+   ],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 7 findings: acme/api#2 T3 (awaiting-live expired), acme/api#3 T1 (+5 more). . Resolve, route or escalate each; the triage changes nothing on GitHub."
+   ],
+   "invalid": [],
+   "kinds": [],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ],
+    [
+     "T1",
+     "acme/api#3"
+    ]
+   ],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 7 findings: acme/api#2 T3 (awaiting-live expired), acme/api#3 T1 (+5 more). . Resolve, route or escalate each; the triage changes nothing on GitHub. Parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ],
+    [
+     "T1",
+     "acme/api#3"
+    ]
+   ],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 7 findings: acme/api#2 T3 (awaiting-live expired), acme/api#3 T1 (+5 more). . Resolve, route or escalate each; the triage changes nothing on GitHub. Also 2 other-owner flag(s): not ours, nothing to do."
+   ],
+   "invalid": [],
+   "kinds": [],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ],
+    [
+     "T1",
+     "acme/api#3"
+    ]
+   ],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 7 findings: acme/api#2 T3 (awaiting-live expired), acme/api#3 T1 (+5 more). . Resolve, route or escalate each; the triage changes nothing on GitHub. Also 2 other-owner flag(s): not ours, nothing to do. Parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ],
+    [
+     "T1",
+     "acme/api#3"
+    ]
+   ],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 7 findings: acme/api#2 T3 (awaiting-live expired), acme/api#3 T1 (+5 more). T3 = no next step. Resolve, route or escalate each; the triage changes nothing on GitHub."
+   ],
+   "invalid": [],
+   "kinds": [
+    "T3"
+   ],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ],
+    [
+     "T1",
+     "acme/api#3"
+    ]
+   ],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 7 findings: acme/api#2 T3 (awaiting-live expired), acme/api#3 T1 (+5 more). T3 = no next step. Resolve, route or escalate each; the triage changes nothing on GitHub. Parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [
+    "T3"
+   ],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ],
+    [
+     "T1",
+     "acme/api#3"
+    ]
+   ],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 7 findings: acme/api#2 T3 (awaiting-live expired), acme/api#3 T1 (+5 more). T3 = no next step. Resolve, route or escalate each; the triage changes nothing on GitHub. Also 2 other-owner flag(s): not ours, nothing to do."
+   ],
+   "invalid": [],
+   "kinds": [
+    "T3"
+   ],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ],
+    [
+     "T1",
+     "acme/api#3"
+    ]
+   ],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 7 findings: acme/api#2 T3 (awaiting-live expired), acme/api#3 T1 (+5 more). T3 = no next step. Resolve, route or escalate each; the triage changes nothing on GitHub. Also 2 other-owner flag(s): not ours, nothing to do. Parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [
+    "T3"
+   ],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ],
+    [
+     "T1",
+     "acme/api#3"
+    ]
+   ],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 7 findings: acme/api#2 T3 (awaiting-live expired), acme/api#3 T1 (+5 more). T1 = owner missing; T3 = no next step; OO = other-owner (flag only). Resolve, route or escalate each; the triage changes nothing on GitHub."
+   ],
+   "invalid": [],
+   "kinds": [
+    "T1",
+    "T3",
+    "OO"
+   ],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ],
+    [
+     "T1",
+     "acme/api#3"
+    ]
+   ],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 7 findings: acme/api#2 T3 (awaiting-live expired), acme/api#3 T1 (+5 more). T1 = owner missing; T3 = no next step; OO = other-owner (flag only). Resolve, route or escalate each; the triage changes nothing on GitHub. Parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [
+    "T1",
+    "T3",
+    "OO"
+   ],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ],
+    [
+     "T1",
+     "acme/api#3"
+    ]
+   ],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 7 findings: acme/api#2 T3 (awaiting-live expired), acme/api#3 T1 (+5 more). T1 = owner missing; T3 = no next step; OO = other-owner (flag only). Resolve, route or escalate each; the triage changes nothing on GitHub. Also 2 other-owner flag(s): not ours, nothing to do."
+   ],
+   "invalid": [],
+   "kinds": [
+    "T1",
+    "T3",
+    "OO"
+   ],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ],
+    [
+     "T1",
+     "acme/api#3"
+    ]
+   ],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 7 findings: acme/api#2 T3 (awaiting-live expired), acme/api#3 T1 (+5 more). T1 = owner missing; T3 = no next step; OO = other-owner (flag only). Resolve, route or escalate each; the triage changes nothing on GitHub. Also 2 other-owner flag(s): not ours, nothing to do. Parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [
+    "T1",
+    "T3",
+    "OO"
+   ],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ],
+    [
+     "T1",
+     "acme/api#3"
+    ]
+   ],
+   "total": 7
+  },
+  {
+   "answer": [
+    "raise",
+    "KeyError",
+    "'T99'"
+   ],
+   "invalid": [],
+   "kinds": [
+    "T99"
+   ],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ],
+    [
+     "T1",
+     "acme/api#3"
+    ]
+   ],
+   "total": 7
+  },
+  {
+   "answer": [
+    "raise",
+    "KeyError",
+    "'T99'"
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [
+    "T99"
+   ],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ],
+    [
+     "T1",
+     "acme/api#3"
+    ]
+   ],
+   "total": 7
+  },
+  {
+   "answer": [
+    "raise",
+    "KeyError",
+    "'T99'"
+   ],
+   "invalid": [],
+   "kinds": [
+    "T99"
+   ],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ],
+    [
+     "T1",
+     "acme/api#3"
+    ]
+   ],
+   "total": 7
+  },
+  {
+   "answer": [
+    "raise",
+    "KeyError",
+    "'T99'"
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [
+    "T99"
+   ],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T3",
+     "acme/api#2"
+    ],
+    [
+     "T1",
+     "acme/api#3"
+    ]
+   ],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 1 finding: acme/api#4 T9. . Resolve, route or escalate each; the triage changes nothing on GitHub."
+   ],
+   "invalid": [],
+   "kinds": [],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T9",
+     "acme/api#4"
+    ]
+   ],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 1 finding: acme/api#4 T9. . Resolve, route or escalate each; the triage changes nothing on GitHub. Parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T9",
+     "acme/api#4"
+    ]
+   ],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 1 finding: acme/api#4 T9. . Resolve, route or escalate each; the triage changes nothing on GitHub. Also 2 other-owner flag(s): not ours, nothing to do."
+   ],
+   "invalid": [],
+   "kinds": [],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T9",
+     "acme/api#4"
+    ]
+   ],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 1 finding: acme/api#4 T9. . Resolve, route or escalate each; the triage changes nothing on GitHub. Also 2 other-owner flag(s): not ours, nothing to do. Parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T9",
+     "acme/api#4"
+    ]
+   ],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 1 finding: acme/api#4 T9. T3 = no next step. Resolve, route or escalate each; the triage changes nothing on GitHub."
+   ],
+   "invalid": [],
+   "kinds": [
+    "T3"
+   ],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T9",
+     "acme/api#4"
+    ]
+   ],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 1 finding: acme/api#4 T9. T3 = no next step. Resolve, route or escalate each; the triage changes nothing on GitHub. Parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [
+    "T3"
+   ],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T9",
+     "acme/api#4"
+    ]
+   ],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 1 finding: acme/api#4 T9. T3 = no next step. Resolve, route or escalate each; the triage changes nothing on GitHub. Also 2 other-owner flag(s): not ours, nothing to do."
+   ],
+   "invalid": [],
+   "kinds": [
+    "T3"
+   ],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T9",
+     "acme/api#4"
+    ]
+   ],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 1 finding: acme/api#4 T9. T3 = no next step. Resolve, route or escalate each; the triage changes nothing on GitHub. Also 2 other-owner flag(s): not ours, nothing to do. Parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [
+    "T3"
+   ],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T9",
+     "acme/api#4"
+    ]
+   ],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 1 finding: acme/api#4 T9. T1 = owner missing; T3 = no next step; OO = other-owner (flag only). Resolve, route or escalate each; the triage changes nothing on GitHub."
+   ],
+   "invalid": [],
+   "kinds": [
+    "T1",
+    "T3",
+    "OO"
+   ],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T9",
+     "acme/api#4"
+    ]
+   ],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 1 finding: acme/api#4 T9. T1 = owner missing; T3 = no next step; OO = other-owner (flag only). Resolve, route or escalate each; the triage changes nothing on GitHub. Parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [
+    "T1",
+    "T3",
+    "OO"
+   ],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T9",
+     "acme/api#4"
+    ]
+   ],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 1 finding: acme/api#4 T9. T1 = owner missing; T3 = no next step; OO = other-owner (flag only). Resolve, route or escalate each; the triage changes nothing on GitHub. Also 2 other-owner flag(s): not ours, nothing to do."
+   ],
+   "invalid": [],
+   "kinds": [
+    "T1",
+    "T3",
+    "OO"
+   ],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T9",
+     "acme/api#4"
+    ]
+   ],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 1 finding: acme/api#4 T9. T1 = owner missing; T3 = no next step; OO = other-owner (flag only). Resolve, route or escalate each; the triage changes nothing on GitHub. Also 2 other-owner flag(s): not ours, nothing to do. Parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [
+    "T1",
+    "T3",
+    "OO"
+   ],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T9",
+     "acme/api#4"
+    ]
+   ],
+   "total": 1
+  },
+  {
+   "answer": [
+    "raise",
+    "KeyError",
+    "'T99'"
+   ],
+   "invalid": [],
+   "kinds": [
+    "T99"
+   ],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T9",
+     "acme/api#4"
+    ]
+   ],
+   "total": 1
+  },
+  {
+   "answer": [
+    "raise",
+    "KeyError",
+    "'T99'"
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [
+    "T99"
+   ],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T9",
+     "acme/api#4"
+    ]
+   ],
+   "total": 1
+  },
+  {
+   "answer": [
+    "raise",
+    "KeyError",
+    "'T99'"
+   ],
+   "invalid": [],
+   "kinds": [
+    "T99"
+   ],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T9",
+     "acme/api#4"
+    ]
+   ],
+   "total": 1
+  },
+  {
+   "answer": [
+    "raise",
+    "KeyError",
+    "'T99'"
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [
+    "T99"
+   ],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T9",
+     "acme/api#4"
+    ]
+   ],
+   "total": 1
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 7 findings: acme/api#4 T9 (+6 more). . Resolve, route or escalate each; the triage changes nothing on GitHub."
+   ],
+   "invalid": [],
+   "kinds": [],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T9",
+     "acme/api#4"
+    ]
+   ],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 7 findings: acme/api#4 T9 (+6 more). . Resolve, route or escalate each; the triage changes nothing on GitHub. Parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T9",
+     "acme/api#4"
+    ]
+   ],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 7 findings: acme/api#4 T9 (+6 more). . Resolve, route or escalate each; the triage changes nothing on GitHub. Also 2 other-owner flag(s): not ours, nothing to do."
+   ],
+   "invalid": [],
+   "kinds": [],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T9",
+     "acme/api#4"
+    ]
+   ],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 7 findings: acme/api#4 T9 (+6 more). . Resolve, route or escalate each; the triage changes nothing on GitHub. Also 2 other-owner flag(s): not ours, nothing to do. Parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T9",
+     "acme/api#4"
+    ]
+   ],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 7 findings: acme/api#4 T9 (+6 more). T3 = no next step. Resolve, route or escalate each; the triage changes nothing on GitHub."
+   ],
+   "invalid": [],
+   "kinds": [
+    "T3"
+   ],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T9",
+     "acme/api#4"
+    ]
+   ],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 7 findings: acme/api#4 T9 (+6 more). T3 = no next step. Resolve, route or escalate each; the triage changes nothing on GitHub. Parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [
+    "T3"
+   ],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T9",
+     "acme/api#4"
+    ]
+   ],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 7 findings: acme/api#4 T9 (+6 more). T3 = no next step. Resolve, route or escalate each; the triage changes nothing on GitHub. Also 2 other-owner flag(s): not ours, nothing to do."
+   ],
+   "invalid": [],
+   "kinds": [
+    "T3"
+   ],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T9",
+     "acme/api#4"
+    ]
+   ],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 7 findings: acme/api#4 T9 (+6 more). T3 = no next step. Resolve, route or escalate each; the triage changes nothing on GitHub. Also 2 other-owner flag(s): not ours, nothing to do. Parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [
+    "T3"
+   ],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T9",
+     "acme/api#4"
+    ]
+   ],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 7 findings: acme/api#4 T9 (+6 more). T1 = owner missing; T3 = no next step; OO = other-owner (flag only). Resolve, route or escalate each; the triage changes nothing on GitHub."
+   ],
+   "invalid": [],
+   "kinds": [
+    "T1",
+    "T3",
+    "OO"
+   ],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T9",
+     "acme/api#4"
+    ]
+   ],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 7 findings: acme/api#4 T9 (+6 more). T1 = owner missing; T3 = no next step; OO = other-owner (flag only). Resolve, route or escalate each; the triage changes nothing on GitHub. Parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [
+    "T1",
+    "T3",
+    "OO"
+   ],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T9",
+     "acme/api#4"
+    ]
+   ],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 7 findings: acme/api#4 T9 (+6 more). T1 = owner missing; T3 = no next step; OO = other-owner (flag only). Resolve, route or escalate each; the triage changes nothing on GitHub. Also 2 other-owner flag(s): not ours, nothing to do."
+   ],
+   "invalid": [],
+   "kinds": [
+    "T1",
+    "T3",
+    "OO"
+   ],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T9",
+     "acme/api#4"
+    ]
+   ],
+   "total": 7
+  },
+  {
+   "answer": [
+    "ok",
+    "triage: 7 findings: acme/api#4 T9 (+6 more). T1 = owner missing; T3 = no next step; OO = other-owner (flag only). Resolve, route or escalate each; the triage changes nothing on GitHub. Also 2 other-owner flag(s): not ours, nothing to do. Parked without a valid `Parked until: YYYY-MM-DD` line (treated as not parked): a#1, b#2."
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [
+    "T1",
+    "T3",
+    "OO"
+   ],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T9",
+     "acme/api#4"
+    ]
+   ],
+   "total": 7
+  },
+  {
+   "answer": [
+    "raise",
+    "KeyError",
+    "'T99'"
+   ],
+   "invalid": [],
+   "kinds": [
+    "T99"
+   ],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T9",
+     "acme/api#4"
+    ]
+   ],
+   "total": 7
+  },
+  {
+   "answer": [
+    "raise",
+    "KeyError",
+    "'T99'"
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [
+    "T99"
+   ],
+   "other": 0,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T9",
+     "acme/api#4"
+    ]
+   ],
+   "total": 7
+  },
+  {
+   "answer": [
+    "raise",
+    "KeyError",
+    "'T99'"
+   ],
+   "invalid": [],
+   "kinds": [
+    "T99"
+   ],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T9",
+     "acme/api#4"
+    ]
+   ],
+   "total": 7
+  },
+  {
+   "answer": [
+    "raise",
+    "KeyError",
+    "'T99'"
+   ],
+   "invalid": [
+    "a#1",
+    "b#2"
+   ],
+   "kinds": [
+    "T99"
+   ],
+   "other": 2,
+   "reasons": [
+    [
+     [
+      "T3",
+      "acme/api#2"
+     ],
+     "awaiting-live expired"
+    ]
+   ],
+   "shown": [
+    [
+     "T9",
+     "acme/api#4"
+    ]
+   ],
+   "total": 7
+  }
+ ],
+ "owner": [
+  {
+   "answer": [
+    "ok",
+    false
+   ],
+   "body": null,
+   "fn": "triage_names_owner"
+  },
+  {
+   "answer": [
+    "ok",
+    false
+   ],
+   "body": 5,
+   "fn": "triage_names_owner"
+  },
+  {
+   "answer": [
+    "ok",
+    false
+   ],
+   "body": "",
+   "fn": "triage_names_owner"
+  },
+  {
+   "answer": [
+    "ok",
+    false
+   ],
+   "body": "plain",
+   "fn": "triage_names_owner"
+  },
+  {
+   "answer": [
+    "ok",
+    true
+   ],
+   "body": "Owner: bob",
+   "fn": "triage_names_owner"
+  },
+  {
+   "answer": [
+    "ok",
+    false
+   ],
+   "body": "owner: TBD",
+   "fn": "triage_names_owner"
+  },
+  {
+   "answer": [
+    "ok",
+    true
+   ],
+   "body": "- **Owner**: @alice smith",
+   "fn": "triage_names_owner"
+  },
+  {
+   "answer": [
+    "ok",
+    true
+   ],
+   "body": "owned by none\nOwner: carol",
+   "fn": "triage_names_owner"
+  },
+  {
+   "answer": [
+    "ok",
+    false
+   ],
+   "body": "`Owner: bob`",
+   "fn": "triage_names_owner"
+  },
+  {
+   "answer": [
+    "ok",
+    false
+   ],
+   "body": "> Owner: bob",
+   "fn": "triage_names_owner"
+  },
+  {
+   "answer": [
+    "ok",
+    false
+   ],
+   "body": "```\nOwner: bob\n```\nOwned by: ?",
+   "fn": "triage_names_owner"
+  },
+  {
+   "answer": [
+    "ok",
+    true
+   ],
+   "body": "Owner: _x_",
+   "fn": "triage_names_owner"
+  },
+  {
+   "answer": [
+    "ok",
+    false
+   ],
+   "body": "Owner: ...",
+   "fn": "triage_names_owner"
+  },
+  {
+   "answer": [
+    "ok",
+    false
+   ],
+   "body": "Parked until: 2031-05-06",
+   "fn": "triage_names_owner"
+  },
+  {
+   "answer": [
+    "ok",
+    false
+   ],
+   "body": "Parked until: 2031-05-06\r\nx",
+   "fn": "triage_names_owner"
+  },
+  {
+   "answer": [
+    "ok",
+    false
+   ],
+   "body": "Parked until: 2031-13-40",
+   "fn": "triage_names_owner"
+  },
+  {
+   "answer": [
+    "ok",
+    false
+   ],
+   "body": "Parked until: 2031-05-06\nParked until: 2031-05-07",
+   "fn": "triage_names_owner"
+  },
+  {
+   "answer": [
+    "ok",
+    false
+   ],
+   "body": "`Parked until: 2031-05-06`",
+   "fn": "triage_names_owner"
+  },
+  {
+   "answer": [
+    "ok",
+    false
+   ],
+   "body": "Parked until: 20310506",
+   "fn": "triage_names_owner"
+  },
+  {
+   "answer": [
+    "ok",
+    false
+   ],
+   "body": "Parked until: 1970-01-02",
+   "fn": "triage_names_owner"
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": null,
+   "fn": "triage_owner_name"
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": 5,
+   "fn": "triage_owner_name"
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "",
+   "fn": "triage_owner_name"
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "plain",
+   "fn": "triage_owner_name"
+  },
+  {
+   "answer": [
+    "ok",
+    "bob"
+   ],
+   "body": "Owner: bob",
+   "fn": "triage_owner_name"
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "owner: TBD",
+   "fn": "triage_owner_name"
+  },
+  {
+   "answer": [
+    "ok",
+    "alice"
+   ],
+   "body": "- **Owner**: @alice smith",
+   "fn": "triage_owner_name"
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "owned by none\nOwner: carol",
+   "fn": "triage_owner_name"
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "`Owner: bob`",
+   "fn": "triage_owner_name"
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "> Owner: bob",
+   "fn": "triage_owner_name"
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "```\nOwner: bob\n```\nOwned by: ?",
+   "fn": "triage_owner_name"
+  },
+  {
+   "answer": [
+    "ok",
+    "x_"
+   ],
+   "body": "Owner: _x_",
+   "fn": "triage_owner_name"
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Owner: ...",
+   "fn": "triage_owner_name"
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Parked until: 2031-05-06",
+   "fn": "triage_owner_name"
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Parked until: 2031-05-06\r\nx",
+   "fn": "triage_owner_name"
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Parked until: 2031-13-40",
+   "fn": "triage_owner_name"
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Parked until: 2031-05-06\nParked until: 2031-05-07",
+   "fn": "triage_owner_name"
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "`Parked until: 2031-05-06`",
+   "fn": "triage_owner_name"
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Parked until: 20310506",
+   "fn": "triage_owner_name"
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Parked until: 1970-01-02",
+   "fn": "triage_owner_name"
+  }
+ ],
+ "parked": [
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": null,
+   "fn": "parked_line_count",
+   "labels": null
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": null,
+   "fn": "parked_line_count",
+   "labels": []
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": null,
+   "fn": "parked_line_count",
+   "labels": [
+    "acme:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": null,
+   "fn": "parked_line_count",
+   "labels": [
+    "parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": null,
+   "fn": "parked_line_count",
+   "labels": [
+    5,
+    "u:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": null,
+   "fn": "parked_line_count",
+   "labels": [
+    "acme:parked:no"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": 5,
+   "fn": "parked_line_count",
+   "labels": null
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": 5,
+   "fn": "parked_line_count",
+   "labels": []
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": 5,
+   "fn": "parked_line_count",
+   "labels": [
+    "acme:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": 5,
+   "fn": "parked_line_count",
+   "labels": [
+    "parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": 5,
+   "fn": "parked_line_count",
+   "labels": [
+    5,
+    "u:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": 5,
+   "fn": "parked_line_count",
+   "labels": [
+    "acme:parked:no"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "",
+   "fn": "parked_line_count",
+   "labels": null
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "",
+   "fn": "parked_line_count",
+   "labels": []
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "",
+   "fn": "parked_line_count",
+   "labels": [
+    "acme:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "",
+   "fn": "parked_line_count",
+   "labels": [
+    "parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "",
+   "fn": "parked_line_count",
+   "labels": [
+    5,
+    "u:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "",
+   "fn": "parked_line_count",
+   "labels": [
+    "acme:parked:no"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "plain",
+   "fn": "parked_line_count",
+   "labels": null
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "plain",
+   "fn": "parked_line_count",
+   "labels": []
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "plain",
+   "fn": "parked_line_count",
+   "labels": [
+    "acme:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "plain",
+   "fn": "parked_line_count",
+   "labels": [
+    "parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "plain",
+   "fn": "parked_line_count",
+   "labels": [
+    5,
+    "u:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "plain",
+   "fn": "parked_line_count",
+   "labels": [
+    "acme:parked:no"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "Owner: bob",
+   "fn": "parked_line_count",
+   "labels": null
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "Owner: bob",
+   "fn": "parked_line_count",
+   "labels": []
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "Owner: bob",
+   "fn": "parked_line_count",
+   "labels": [
+    "acme:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "Owner: bob",
+   "fn": "parked_line_count",
+   "labels": [
+    "parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "Owner: bob",
+   "fn": "parked_line_count",
+   "labels": [
+    5,
+    "u:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "Owner: bob",
+   "fn": "parked_line_count",
+   "labels": [
+    "acme:parked:no"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "owner: TBD",
+   "fn": "parked_line_count",
+   "labels": null
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "owner: TBD",
+   "fn": "parked_line_count",
+   "labels": []
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "owner: TBD",
+   "fn": "parked_line_count",
+   "labels": [
+    "acme:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "owner: TBD",
+   "fn": "parked_line_count",
+   "labels": [
+    "parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "owner: TBD",
+   "fn": "parked_line_count",
+   "labels": [
+    5,
+    "u:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "owner: TBD",
+   "fn": "parked_line_count",
+   "labels": [
+    "acme:parked:no"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "- **Owner**: @alice smith",
+   "fn": "parked_line_count",
+   "labels": null
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "- **Owner**: @alice smith",
+   "fn": "parked_line_count",
+   "labels": []
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "- **Owner**: @alice smith",
+   "fn": "parked_line_count",
+   "labels": [
+    "acme:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "- **Owner**: @alice smith",
+   "fn": "parked_line_count",
+   "labels": [
+    "parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "- **Owner**: @alice smith",
+   "fn": "parked_line_count",
+   "labels": [
+    5,
+    "u:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "- **Owner**: @alice smith",
+   "fn": "parked_line_count",
+   "labels": [
+    "acme:parked:no"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "owned by none\nOwner: carol",
+   "fn": "parked_line_count",
+   "labels": null
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "owned by none\nOwner: carol",
+   "fn": "parked_line_count",
+   "labels": []
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "owned by none\nOwner: carol",
+   "fn": "parked_line_count",
+   "labels": [
+    "acme:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "owned by none\nOwner: carol",
+   "fn": "parked_line_count",
+   "labels": [
+    "parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "owned by none\nOwner: carol",
+   "fn": "parked_line_count",
+   "labels": [
+    5,
+    "u:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "owned by none\nOwner: carol",
+   "fn": "parked_line_count",
+   "labels": [
+    "acme:parked:no"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "`Owner: bob`",
+   "fn": "parked_line_count",
+   "labels": null
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "`Owner: bob`",
+   "fn": "parked_line_count",
+   "labels": []
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "`Owner: bob`",
+   "fn": "parked_line_count",
+   "labels": [
+    "acme:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "`Owner: bob`",
+   "fn": "parked_line_count",
+   "labels": [
+    "parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "`Owner: bob`",
+   "fn": "parked_line_count",
+   "labels": [
+    5,
+    "u:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "`Owner: bob`",
+   "fn": "parked_line_count",
+   "labels": [
+    "acme:parked:no"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "> Owner: bob",
+   "fn": "parked_line_count",
+   "labels": null
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "> Owner: bob",
+   "fn": "parked_line_count",
+   "labels": []
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "> Owner: bob",
+   "fn": "parked_line_count",
+   "labels": [
+    "acme:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "> Owner: bob",
+   "fn": "parked_line_count",
+   "labels": [
+    "parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "> Owner: bob",
+   "fn": "parked_line_count",
+   "labels": [
+    5,
+    "u:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "> Owner: bob",
+   "fn": "parked_line_count",
+   "labels": [
+    "acme:parked:no"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "```\nOwner: bob\n```\nOwned by: ?",
+   "fn": "parked_line_count",
+   "labels": null
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "```\nOwner: bob\n```\nOwned by: ?",
+   "fn": "parked_line_count",
+   "labels": []
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "```\nOwner: bob\n```\nOwned by: ?",
+   "fn": "parked_line_count",
+   "labels": [
+    "acme:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "```\nOwner: bob\n```\nOwned by: ?",
+   "fn": "parked_line_count",
+   "labels": [
+    "parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "```\nOwner: bob\n```\nOwned by: ?",
+   "fn": "parked_line_count",
+   "labels": [
+    5,
+    "u:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "```\nOwner: bob\n```\nOwned by: ?",
+   "fn": "parked_line_count",
+   "labels": [
+    "acme:parked:no"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "Owner: _x_",
+   "fn": "parked_line_count",
+   "labels": null
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "Owner: _x_",
+   "fn": "parked_line_count",
+   "labels": []
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "Owner: _x_",
+   "fn": "parked_line_count",
+   "labels": [
+    "acme:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "Owner: _x_",
+   "fn": "parked_line_count",
+   "labels": [
+    "parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "Owner: _x_",
+   "fn": "parked_line_count",
+   "labels": [
+    5,
+    "u:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "Owner: _x_",
+   "fn": "parked_line_count",
+   "labels": [
+    "acme:parked:no"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "Owner: ...",
+   "fn": "parked_line_count",
+   "labels": null
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "Owner: ...",
+   "fn": "parked_line_count",
+   "labels": []
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "Owner: ...",
+   "fn": "parked_line_count",
+   "labels": [
+    "acme:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "Owner: ...",
+   "fn": "parked_line_count",
+   "labels": [
+    "parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "Owner: ...",
+   "fn": "parked_line_count",
+   "labels": [
+    5,
+    "u:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "Owner: ...",
+   "fn": "parked_line_count",
+   "labels": [
+    "acme:parked:no"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "Parked until: 2031-05-06",
+   "fn": "parked_line_count",
+   "labels": null
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "Parked until: 2031-05-06",
+   "fn": "parked_line_count",
+   "labels": []
+  },
+  {
+   "answer": [
+    "ok",
+    1
+   ],
+   "body": "Parked until: 2031-05-06",
+   "fn": "parked_line_count",
+   "labels": [
+    "acme:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "Parked until: 2031-05-06",
+   "fn": "parked_line_count",
+   "labels": [
+    "parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    1
+   ],
+   "body": "Parked until: 2031-05-06",
+   "fn": "parked_line_count",
+   "labels": [
+    5,
+    "u:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "Parked until: 2031-05-06",
+   "fn": "parked_line_count",
+   "labels": [
+    "acme:parked:no"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "Parked until: 2031-05-06\r\nx",
+   "fn": "parked_line_count",
+   "labels": null
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "Parked until: 2031-05-06\r\nx",
+   "fn": "parked_line_count",
+   "labels": []
+  },
+  {
+   "answer": [
+    "ok",
+    1
+   ],
+   "body": "Parked until: 2031-05-06\r\nx",
+   "fn": "parked_line_count",
+   "labels": [
+    "acme:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "Parked until: 2031-05-06\r\nx",
+   "fn": "parked_line_count",
+   "labels": [
+    "parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    1
+   ],
+   "body": "Parked until: 2031-05-06\r\nx",
+   "fn": "parked_line_count",
+   "labels": [
+    5,
+    "u:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "Parked until: 2031-05-06\r\nx",
+   "fn": "parked_line_count",
+   "labels": [
+    "acme:parked:no"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "Parked until: 2031-13-40",
+   "fn": "parked_line_count",
+   "labels": null
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "Parked until: 2031-13-40",
+   "fn": "parked_line_count",
+   "labels": []
+  },
+  {
+   "answer": [
+    "ok",
+    1
+   ],
+   "body": "Parked until: 2031-13-40",
+   "fn": "parked_line_count",
+   "labels": [
+    "acme:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "Parked until: 2031-13-40",
+   "fn": "parked_line_count",
+   "labels": [
+    "parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    1
+   ],
+   "body": "Parked until: 2031-13-40",
+   "fn": "parked_line_count",
+   "labels": [
+    5,
+    "u:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "Parked until: 2031-13-40",
+   "fn": "parked_line_count",
+   "labels": [
+    "acme:parked:no"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "Parked until: 2031-05-06\nParked until: 2031-05-07",
+   "fn": "parked_line_count",
+   "labels": null
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "Parked until: 2031-05-06\nParked until: 2031-05-07",
+   "fn": "parked_line_count",
+   "labels": []
+  },
+  {
+   "answer": [
+    "ok",
+    2
+   ],
+   "body": "Parked until: 2031-05-06\nParked until: 2031-05-07",
+   "fn": "parked_line_count",
+   "labels": [
+    "acme:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "Parked until: 2031-05-06\nParked until: 2031-05-07",
+   "fn": "parked_line_count",
+   "labels": [
+    "parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    2
+   ],
+   "body": "Parked until: 2031-05-06\nParked until: 2031-05-07",
+   "fn": "parked_line_count",
+   "labels": [
+    5,
+    "u:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "Parked until: 2031-05-06\nParked until: 2031-05-07",
+   "fn": "parked_line_count",
+   "labels": [
+    "acme:parked:no"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "`Parked until: 2031-05-06`",
+   "fn": "parked_line_count",
+   "labels": null
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "`Parked until: 2031-05-06`",
+   "fn": "parked_line_count",
+   "labels": []
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "`Parked until: 2031-05-06`",
+   "fn": "parked_line_count",
+   "labels": [
+    "acme:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "`Parked until: 2031-05-06`",
+   "fn": "parked_line_count",
+   "labels": [
+    "parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "`Parked until: 2031-05-06`",
+   "fn": "parked_line_count",
+   "labels": [
+    5,
+    "u:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "`Parked until: 2031-05-06`",
+   "fn": "parked_line_count",
+   "labels": [
+    "acme:parked:no"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "Parked until: 20310506",
+   "fn": "parked_line_count",
+   "labels": null
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "Parked until: 20310506",
+   "fn": "parked_line_count",
+   "labels": []
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "Parked until: 20310506",
+   "fn": "parked_line_count",
+   "labels": [
+    "acme:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "Parked until: 20310506",
+   "fn": "parked_line_count",
+   "labels": [
+    "parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "Parked until: 20310506",
+   "fn": "parked_line_count",
+   "labels": [
+    5,
+    "u:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "Parked until: 20310506",
+   "fn": "parked_line_count",
+   "labels": [
+    "acme:parked:no"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "Parked until: 1970-01-02",
+   "fn": "parked_line_count",
+   "labels": null
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "Parked until: 1970-01-02",
+   "fn": "parked_line_count",
+   "labels": []
+  },
+  {
+   "answer": [
+    "ok",
+    1
+   ],
+   "body": "Parked until: 1970-01-02",
+   "fn": "parked_line_count",
+   "labels": [
+    "acme:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "Parked until: 1970-01-02",
+   "fn": "parked_line_count",
+   "labels": [
+    "parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    1
+   ],
+   "body": "Parked until: 1970-01-02",
+   "fn": "parked_line_count",
+   "labels": [
+    5,
+    "u:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    0
+   ],
+   "body": "Parked until: 1970-01-02",
+   "fn": "parked_line_count",
+   "labels": [
+    "acme:parked:no"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": null,
+   "fn": "parked_until",
+   "labels": null
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": null,
+   "fn": "parked_until",
+   "labels": []
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": null,
+   "fn": "parked_until",
+   "labels": [
+    "acme:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": null,
+   "fn": "parked_until",
+   "labels": [
+    "parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": null,
+   "fn": "parked_until",
+   "labels": [
+    5,
+    "u:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": null,
+   "fn": "parked_until",
+   "labels": [
+    "acme:parked:no"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": 5,
+   "fn": "parked_until",
+   "labels": null
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": 5,
+   "fn": "parked_until",
+   "labels": []
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": 5,
+   "fn": "parked_until",
+   "labels": [
+    "acme:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": 5,
+   "fn": "parked_until",
+   "labels": [
+    "parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": 5,
+   "fn": "parked_until",
+   "labels": [
+    5,
+    "u:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": 5,
+   "fn": "parked_until",
+   "labels": [
+    "acme:parked:no"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "",
+   "fn": "parked_until",
+   "labels": null
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "",
+   "fn": "parked_until",
+   "labels": []
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "",
+   "fn": "parked_until",
+   "labels": [
+    "acme:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "",
+   "fn": "parked_until",
+   "labels": [
+    "parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "",
+   "fn": "parked_until",
+   "labels": [
+    5,
+    "u:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "",
+   "fn": "parked_until",
+   "labels": [
+    "acme:parked:no"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "plain",
+   "fn": "parked_until",
+   "labels": null
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "plain",
+   "fn": "parked_until",
+   "labels": []
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "plain",
+   "fn": "parked_until",
+   "labels": [
+    "acme:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "plain",
+   "fn": "parked_until",
+   "labels": [
+    "parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "plain",
+   "fn": "parked_until",
+   "labels": [
+    5,
+    "u:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "plain",
+   "fn": "parked_until",
+   "labels": [
+    "acme:parked:no"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Owner: bob",
+   "fn": "parked_until",
+   "labels": null
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Owner: bob",
+   "fn": "parked_until",
+   "labels": []
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Owner: bob",
+   "fn": "parked_until",
+   "labels": [
+    "acme:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Owner: bob",
+   "fn": "parked_until",
+   "labels": [
+    "parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Owner: bob",
+   "fn": "parked_until",
+   "labels": [
+    5,
+    "u:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Owner: bob",
+   "fn": "parked_until",
+   "labels": [
+    "acme:parked:no"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "owner: TBD",
+   "fn": "parked_until",
+   "labels": null
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "owner: TBD",
+   "fn": "parked_until",
+   "labels": []
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "owner: TBD",
+   "fn": "parked_until",
+   "labels": [
+    "acme:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "owner: TBD",
+   "fn": "parked_until",
+   "labels": [
+    "parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "owner: TBD",
+   "fn": "parked_until",
+   "labels": [
+    5,
+    "u:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "owner: TBD",
+   "fn": "parked_until",
+   "labels": [
+    "acme:parked:no"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "- **Owner**: @alice smith",
+   "fn": "parked_until",
+   "labels": null
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "- **Owner**: @alice smith",
+   "fn": "parked_until",
+   "labels": []
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "- **Owner**: @alice smith",
+   "fn": "parked_until",
+   "labels": [
+    "acme:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "- **Owner**: @alice smith",
+   "fn": "parked_until",
+   "labels": [
+    "parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "- **Owner**: @alice smith",
+   "fn": "parked_until",
+   "labels": [
+    5,
+    "u:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "- **Owner**: @alice smith",
+   "fn": "parked_until",
+   "labels": [
+    "acme:parked:no"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "owned by none\nOwner: carol",
+   "fn": "parked_until",
+   "labels": null
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "owned by none\nOwner: carol",
+   "fn": "parked_until",
+   "labels": []
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "owned by none\nOwner: carol",
+   "fn": "parked_until",
+   "labels": [
+    "acme:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "owned by none\nOwner: carol",
+   "fn": "parked_until",
+   "labels": [
+    "parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "owned by none\nOwner: carol",
+   "fn": "parked_until",
+   "labels": [
+    5,
+    "u:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "owned by none\nOwner: carol",
+   "fn": "parked_until",
+   "labels": [
+    "acme:parked:no"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "`Owner: bob`",
+   "fn": "parked_until",
+   "labels": null
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "`Owner: bob`",
+   "fn": "parked_until",
+   "labels": []
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "`Owner: bob`",
+   "fn": "parked_until",
+   "labels": [
+    "acme:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "`Owner: bob`",
+   "fn": "parked_until",
+   "labels": [
+    "parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "`Owner: bob`",
+   "fn": "parked_until",
+   "labels": [
+    5,
+    "u:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "`Owner: bob`",
+   "fn": "parked_until",
+   "labels": [
+    "acme:parked:no"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "> Owner: bob",
+   "fn": "parked_until",
+   "labels": null
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "> Owner: bob",
+   "fn": "parked_until",
+   "labels": []
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "> Owner: bob",
+   "fn": "parked_until",
+   "labels": [
+    "acme:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "> Owner: bob",
+   "fn": "parked_until",
+   "labels": [
+    "parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "> Owner: bob",
+   "fn": "parked_until",
+   "labels": [
+    5,
+    "u:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "> Owner: bob",
+   "fn": "parked_until",
+   "labels": [
+    "acme:parked:no"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "```\nOwner: bob\n```\nOwned by: ?",
+   "fn": "parked_until",
+   "labels": null
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "```\nOwner: bob\n```\nOwned by: ?",
+   "fn": "parked_until",
+   "labels": []
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "```\nOwner: bob\n```\nOwned by: ?",
+   "fn": "parked_until",
+   "labels": [
+    "acme:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "```\nOwner: bob\n```\nOwned by: ?",
+   "fn": "parked_until",
+   "labels": [
+    "parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "```\nOwner: bob\n```\nOwned by: ?",
+   "fn": "parked_until",
+   "labels": [
+    5,
+    "u:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "```\nOwner: bob\n```\nOwned by: ?",
+   "fn": "parked_until",
+   "labels": [
+    "acme:parked:no"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Owner: _x_",
+   "fn": "parked_until",
+   "labels": null
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Owner: _x_",
+   "fn": "parked_until",
+   "labels": []
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Owner: _x_",
+   "fn": "parked_until",
+   "labels": [
+    "acme:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Owner: _x_",
+   "fn": "parked_until",
+   "labels": [
+    "parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Owner: _x_",
+   "fn": "parked_until",
+   "labels": [
+    5,
+    "u:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Owner: _x_",
+   "fn": "parked_until",
+   "labels": [
+    "acme:parked:no"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Owner: ...",
+   "fn": "parked_until",
+   "labels": null
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Owner: ...",
+   "fn": "parked_until",
+   "labels": []
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Owner: ...",
+   "fn": "parked_until",
+   "labels": [
+    "acme:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Owner: ...",
+   "fn": "parked_until",
+   "labels": [
+    "parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Owner: ...",
+   "fn": "parked_until",
+   "labels": [
+    5,
+    "u:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Owner: ...",
+   "fn": "parked_until",
+   "labels": [
+    "acme:parked:no"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Parked until: 2031-05-06",
+   "fn": "parked_until",
+   "labels": null
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Parked until: 2031-05-06",
+   "fn": "parked_until",
+   "labels": []
+  },
+  {
+   "answer": [
+    "ok",
+    1935878400.0
+   ],
+   "body": "Parked until: 2031-05-06",
+   "fn": "parked_until",
+   "labels": [
+    "acme:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Parked until: 2031-05-06",
+   "fn": "parked_until",
+   "labels": [
+    "parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    1935878400.0
+   ],
+   "body": "Parked until: 2031-05-06",
+   "fn": "parked_until",
+   "labels": [
+    5,
+    "u:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Parked until: 2031-05-06",
+   "fn": "parked_until",
+   "labels": [
+    "acme:parked:no"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Parked until: 2031-05-06\r\nx",
+   "fn": "parked_until",
+   "labels": null
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Parked until: 2031-05-06\r\nx",
+   "fn": "parked_until",
+   "labels": []
+  },
+  {
+   "answer": [
+    "ok",
+    1935878400.0
+   ],
+   "body": "Parked until: 2031-05-06\r\nx",
+   "fn": "parked_until",
+   "labels": [
+    "acme:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Parked until: 2031-05-06\r\nx",
+   "fn": "parked_until",
+   "labels": [
+    "parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    1935878400.0
+   ],
+   "body": "Parked until: 2031-05-06\r\nx",
+   "fn": "parked_until",
+   "labels": [
+    5,
+    "u:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Parked until: 2031-05-06\r\nx",
+   "fn": "parked_until",
+   "labels": [
+    "acme:parked:no"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Parked until: 2031-13-40",
+   "fn": "parked_until",
+   "labels": null
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Parked until: 2031-13-40",
+   "fn": "parked_until",
+   "labels": []
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Parked until: 2031-13-40",
+   "fn": "parked_until",
+   "labels": [
+    "acme:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Parked until: 2031-13-40",
+   "fn": "parked_until",
+   "labels": [
+    "parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Parked until: 2031-13-40",
+   "fn": "parked_until",
+   "labels": [
+    5,
+    "u:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Parked until: 2031-13-40",
+   "fn": "parked_until",
+   "labels": [
+    "acme:parked:no"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Parked until: 2031-05-06\nParked until: 2031-05-07",
+   "fn": "parked_until",
+   "labels": null
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Parked until: 2031-05-06\nParked until: 2031-05-07",
+   "fn": "parked_until",
+   "labels": []
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Parked until: 2031-05-06\nParked until: 2031-05-07",
+   "fn": "parked_until",
+   "labels": [
+    "acme:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Parked until: 2031-05-06\nParked until: 2031-05-07",
+   "fn": "parked_until",
+   "labels": [
+    "parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Parked until: 2031-05-06\nParked until: 2031-05-07",
+   "fn": "parked_until",
+   "labels": [
+    5,
+    "u:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Parked until: 2031-05-06\nParked until: 2031-05-07",
+   "fn": "parked_until",
+   "labels": [
+    "acme:parked:no"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "`Parked until: 2031-05-06`",
+   "fn": "parked_until",
+   "labels": null
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "`Parked until: 2031-05-06`",
+   "fn": "parked_until",
+   "labels": []
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "`Parked until: 2031-05-06`",
+   "fn": "parked_until",
+   "labels": [
+    "acme:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "`Parked until: 2031-05-06`",
+   "fn": "parked_until",
+   "labels": [
+    "parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "`Parked until: 2031-05-06`",
+   "fn": "parked_until",
+   "labels": [
+    5,
+    "u:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "`Parked until: 2031-05-06`",
+   "fn": "parked_until",
+   "labels": [
+    "acme:parked:no"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Parked until: 20310506",
+   "fn": "parked_until",
+   "labels": null
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Parked until: 20310506",
+   "fn": "parked_until",
+   "labels": []
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Parked until: 20310506",
+   "fn": "parked_until",
+   "labels": [
+    "acme:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Parked until: 20310506",
+   "fn": "parked_until",
+   "labels": [
+    "parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Parked until: 20310506",
+   "fn": "parked_until",
+   "labels": [
+    5,
+    "u:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Parked until: 20310506",
+   "fn": "parked_until",
+   "labels": [
+    "acme:parked:no"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Parked until: 1970-01-02",
+   "fn": "parked_until",
+   "labels": null
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Parked until: 1970-01-02",
+   "fn": "parked_until",
+   "labels": []
+  },
+  {
+   "answer": [
+    "ok",
+    172800.0
+   ],
+   "body": "Parked until: 1970-01-02",
+   "fn": "parked_until",
+   "labels": [
+    "acme:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Parked until: 1970-01-02",
+   "fn": "parked_until",
+   "labels": [
+    "parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    172800.0
+   ],
+   "body": "Parked until: 1970-01-02",
+   "fn": "parked_until",
+   "labels": [
+    5,
+    "u:parked"
+   ]
+  },
+  {
+   "answer": [
+    "ok",
+    null
+   ],
+   "body": "Parked until: 1970-01-02",
+   "fn": "parked_until",
+   "labels": [
+    "acme:parked:no"
+   ]
+  }
+ ],
+ "reviewed": [
+  {
+   "answer": [
+    "ok",
+    false
+   ],
+   "text": null
+  },
+  {
+   "answer": [
+    "ok",
+    false
+   ],
+   "text": 5
+  },
+  {
+   "answer": [
+    "ok",
+    false
+   ],
+   "text": ""
+  },
+  {
+   "answer": [
+    "ok",
+    true
+   ],
+   "text": "approved"
+  },
+  {
+   "answer": [
+    "ok",
+    true
+   ],
+   "text": "LGTM"
+  },
+  {
+   "answer": [
+    "ok",
+    false
+   ],
+   "text": "not approved"
+  },
+  {
+   "answer": [
+    "ok",
+    false
+   ],
+   "text": "not yet lgtm"
+  },
+  {
+   "answer": [
+    "ok",
+    true
+   ],
+   "text": "Review of abc1234"
+  },
+  {
+   "answer": [
+    "ok",
+    false
+   ],
+   "text": "changes requested"
+  },
+  {
+   "answer": [
+    "ok",
+    false
+   ],
+   "text": "needs changes, otherwise approved"
+  },
+  {
+   "answer": [
+    "ok",
+    false
+   ],
+   "text": "request changes"
+  }
+ ]
+}
