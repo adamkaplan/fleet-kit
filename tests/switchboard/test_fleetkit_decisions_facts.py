@@ -1,11 +1,11 @@
-"""fleetkit.decisions.facts: parity with bin/switchboard/decision.py (parsed with ast, never imported), and the cutover wrappers."""
+"""fleetkit.decisions.facts: the daemon's public decision functions (bin/switchboard/decision.py, parsed with ast, never imported) against
+golden fixtures made from the legacy bodies before their deletion (Phase 3), and the loud failure of the resolver."""
 from __future__ import annotations
 
 import ast
-import io
+import json
 import sys
 import unittest
-from contextlib import redirect_stderr
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -15,7 +15,8 @@ from fleetkit.decisions import facts as dfx_mine  # noqa: E402
 DFX_ROOT = Path(__file__).resolve().parents[2]
 DFX_CONSTS = ("DELAYED_AFTER", "OWN_LATE_MARK_KINDS")
 DFX_FUNCS = ("superseded_by", "sent_at", "in_late_scope", "delayed_since", "compose_order", "fact_tier")
-DFX_WRAP = ("_FLEETKIT_DECISION_FACTS", "_fleetkit_decision_facts", "_via_fleetkit_decision_facts") + DFX_FUNCS + tuple("_legacy_" + n for n in DFX_FUNCS)
+DFX_WRAP = ("_FLEETKIT_DECISION_FACTS", "_fleetkit_decision_facts") + DFX_FUNCS
+DFX_GOLDEN = json.loads((DFX_ROOT / "tests" / "switchboard" / "golden" / "decision_facts.json").read_text())
 
 
 def dfx_pick(names):
@@ -41,9 +42,10 @@ def dfx_namespace(names):
 
 def dfx_outcome(fn, *args):
     try:
-        return ("ok", fn(*args))
+        got = fn(*args)
+        return ["ok", list(got) if isinstance(got, tuple) else got]
     except Exception as exc:
-        return ("raise", type(exc).__name__, str(exc))
+        return ["raise", type(exc).__name__]
 
 
 class DfxFact:
@@ -73,41 +75,45 @@ def dfx_facts_for_late():
 
 
 class DfxParity(unittest.TestCase):
-    def setUp(self):
-        self.ns = dfx_namespace(DFX_CONSTS + tuple("_legacy_" + n for n in DFX_FUNCS))
-        for n in DFX_FUNCS:   # the legacy bodies call each other by public name
-            self.ns.setdefault(n, self.ns["_legacy_" + n])
+    """The public functions of the daemon, with fleetkit resolved by the daemon's own resolver, equal the golden answers."""
 
-    def test_constants_equal_the_daemons(self):
+    def setUp(self):
+        self.ns = dfx_namespace(DFX_CONSTS + DFX_WRAP)
+
+    def test_constants_equal_the_golden_and_fleetkit(self):
         for name in DFX_CONSTS:
+            self.assertEqual(list(DFX_GOLDEN["constants"][name]) if isinstance(DFX_GOLDEN["constants"][name], list) else DFX_GOLDEN["constants"][name],
+                             list(getattr(dfx_mine, name)) if isinstance(getattr(dfx_mine, name), tuple) else getattr(dfx_mine, name), name)
             self.assertEqual(self.ns[name], getattr(dfx_mine, name), name)
 
-    def test_superseded_by_equals_legacy(self):
-        for facts in dfx_table():
-            self.assertEqual(self.ns["_legacy_superseded_by"](facts), dfx_mine.superseded_by(facts))
-        self.assertEqual(sorted(dfx_mine.superseded_by(dfx_table()[1])), ["a", "b"])
+    def test_superseded_by_equals_golden(self):
+        for facts, want in zip(dfx_table(), DFX_GOLDEN["superseded_by"]):
+            self.assertEqual({k: v.key for k, v in self.ns["superseded_by"](facts).items()}, want)
+        self.assertEqual(dfx_outcome(self.ns["superseded_by"], None), DFX_GOLDEN["superseded_by_none"])
+        self.assertEqual(dfx_outcome(self.ns["superseded_by"], 5)[0], "raise")
 
-    def test_superseded_by_failure_is_the_same(self):
-        self.assertEqual(dfx_outcome(self.ns["_legacy_superseded_by"], None), dfx_outcome(dfx_mine.superseded_by, None))
-        self.assertEqual(dfx_outcome(dfx_mine.superseded_by, 5)[0], "raise")
+    def test_per_fact_readers_equal_golden(self):
+        for n, table in DFX_GOLDEN["per_fact"].items():
+            for fact in dfx_facts_for_late():
+                self.assertEqual(dfx_outcome(self.ns[n], fact), table[fact.key], (n, fact.key))
+        tier = (DfxFact("a", batch=False), DfxFact("b", rider=True), DfxFact("c", kind="send"), DfxFact("d", tier=2), DfxFact("e"))
+        for fact in tier:
+            self.assertEqual(dfx_outcome(self.ns["fact_tier"], fact), DFX_GOLDEN["fact_tier_cases"][fact.key], fact.key)
 
-    def test_per_fact_readers_equal_legacy(self):
-        for fact in dfx_facts_for_late():
-            for n in ("sent_at", "in_late_scope", "compose_order", "fact_tier"):
-                self.assertEqual(dfx_outcome(self.ns["_legacy_" + n], fact), dfx_outcome(getattr(dfx_mine, n), fact), (n, fact.key))
-        for fact in (DfxFact("a", batch=False), DfxFact("b", rider=True), DfxFact("c", kind="send"), DfxFact("d", tier=2), DfxFact("e")):
-            self.assertEqual(self.ns["_legacy_fact_tier"](fact), dfx_mine.fact_tier(fact), fact.key)
-
-    def test_delayed_since_equals_legacy(self):
+    def test_delayed_since_equals_golden(self):
         facts = dfx_facts_for_late()
         for delivered in (0, 100, 1900, 2000, 5000, 10 ** 6):
-            self.assertEqual(self.ns["_legacy_delayed_since"](facts, delivered), dfx_mine.delayed_since(facts, delivered), delivered)
-            self.assertEqual(self.ns["_legacy_delayed_since"]([], delivered), dfx_mine.delayed_since([], delivered))
-        self.assertEqual(dfx_outcome(self.ns["_legacy_delayed_since"], facts, None), dfx_outcome(dfx_mine.delayed_since, facts, None))
+            self.assertEqual(dfx_outcome(self.ns["delayed_since"], facts, delivered), DFX_GOLDEN["delayed_since"][str(delivered)], delivered)
+            self.assertEqual(dfx_outcome(self.ns["delayed_since"], [], delivered), DFX_GOLDEN["delayed_since_empty"][str(delivered)])
+        self.assertEqual(dfx_outcome(self.ns["delayed_since"], facts, None), DFX_GOLDEN["delayed_since_none"])
 
     def test_a_missing_attribute_fails_the_same_way(self):
-        for n in ("sent_at", "compose_order", "fact_tier"):
-            self.assertEqual(dfx_outcome(self.ns["_legacy_" + n], object()), dfx_outcome(getattr(dfx_mine, n), object()), n)
+        for n, want in DFX_GOLDEN["bare_object"].items():
+            self.assertEqual(dfx_outcome(self.ns[n], object()), want, n)
+
+    def test_fleetkit_itself_equals_golden(self):
+        for facts, want in zip(dfx_table(), DFX_GOLDEN["superseded_by"]):
+            self.assertEqual({k: v.key for k, v in dfx_mine.superseded_by(facts).items()}, want)
 
     def test_no_io_or_clock_in_the_module(self):
         text = (DFX_ROOT / "fleetkit" / "decisions" / "facts.py").read_text()
@@ -119,12 +125,8 @@ class DfxCutover(unittest.TestCase):
     def setUp(self):
         self.ns = dfx_namespace(DFX_CONSTS + DFX_WRAP)
 
-    def test_delegates_and_equals_legacy_when_fleetkit_imports(self):
+    def test_resolves_fleetkit(self):
         self.assertEqual(self.ns["_fleetkit_decision_facts"]().__name__, "fleetkit.decisions.facts")
-        for facts in dfx_table():
-            self.assertEqual(self.ns["_legacy_superseded_by"](facts), self.ns["superseded_by"](facts))
-        late = dfx_facts_for_late()
-        self.assertEqual(self.ns["_legacy_delayed_since"](late, 5000), self.ns["delayed_since"](late, 5000))
 
     def test_the_wrapper_calls_fleetkit(self):
         seen = []
@@ -139,50 +141,34 @@ class DfxCutover(unittest.TestCase):
         self.assertEqual(self.ns["sent_at"](fact), "from fleetkit")
         self.assertEqual(seen, [(fact,)])
 
-    def test_absent_fleetkit_answers_from_legacy_silently(self):
-        self.ns["_FLEETKIT_DECISION_FACTS"][:] = [None]
-        err = io.StringIO()
-        with redirect_stderr(err):
-            self.assertEqual(self.ns["sent_at"](DfxFact("a", created=7)), 7)
-            self.assertEqual(self.ns["fact_tier"](DfxFact("a", kind="send")), 0)
-        self.assertEqual(err.getvalue(), "")
-
-    def test_every_fleetkit_failure_is_said_and_legacy_answers(self):
+    def test_a_fleetkit_failure_propagates_with_its_message(self):
         class Broken:
             @staticmethod
             def sent_at(*args):
                 raise RuntimeError("boom")
         self.ns["_FLEETKIT_DECISION_FACTS"][:] = [Broken]
-        err = io.StringIO()
-        with redirect_stderr(err):
-            for _ in range(3):
-                self.assertEqual(self.ns["sent_at"](DfxFact("a", created=7)), 7)
-        lines = err.getvalue().splitlines()
-        self.assertEqual(len(lines), 3)
-        self.assertIn("sent_at failed", lines[0])
-        self.assertNotIn("boom", lines[0])   # the error text is never written, only its type
-        self.assertIn("RuntimeError", lines[0])
+        with self.assertRaises(RuntimeError) as ctx:
+            self.ns["sent_at"](DfxFact("a", created=7))
+        self.assertEqual(str(ctx.exception), "boom")
 
-    def test_a_missing_attribute_answers_from_legacy_silently(self):
-        self.ns["_FLEETKIT_DECISION_FACTS"][:] = [object()]
-        err = io.StringIO()
-        with redirect_stderr(err):
-            self.assertEqual(self.ns["sent_at"](DfxFact("a", created=7)), 7)
-        self.assertEqual(err.getvalue(), "")
+    def test_a_missing_fleetkit_fails_loudly_and_names_the_directory(self):
+        saved = {k: v for k, v in sys.modules.items() if k == "fleetkit" or k.startswith("fleetkit.")}
+        sys.modules["fleetkit.decisions.facts"] = None   # an import of a None entry raises ImportError
+        self.ns["_FLEETKIT_DECISION_FACTS"][:] = []
+        try:
+            with self.assertRaises(ImportError) as ctx:
+                self.ns["sent_at"](DfxFact("a"))
+        finally:
+            sys.modules.pop("fleetkit.decisions.facts", None)
+            sys.modules.update(saved)
+        self.assertIn("fleetkit/", str(ctx.exception))
 
-    def test_a_bad_argument_raises_what_the_legacy_raises(self):
-        err = io.StringIO()
-        with redirect_stderr(err):
-            got = dfx_outcome(self.ns["superseded_by"], None)
-        self.assertEqual(err.getvalue(), "")   # a caller's error is not blamed on fleetkit
-        self.assertEqual(got, dfx_outcome(self.ns["_legacy_superseded_by"], None))
-        self.assertEqual(got[0], "raise")
-
-    def test_the_real_part_keeps_the_legacy_bodies_and_the_wrappers(self):
+    def test_the_real_part_has_no_legacy_body_and_no_fallback(self):
         text = (DFX_ROOT / "bin" / "switchboard" / "decision.py").read_text()
         for name in DFX_FUNCS:
             self.assertRegex(text, r"(?m)^def %s\(" % name)
-            self.assertRegex(text, r"(?m)^def _legacy_%s\(" % name)
+        self.assertNotIn("_legacy_", text)
+        self.assertNotIn("stderr", text)
         self.assertIn("fleetkit.decisions.facts", text)
 
 

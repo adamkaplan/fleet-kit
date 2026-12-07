@@ -1,0 +1,287 @@
+{
+ "bare_object": {
+  "compose_order": [
+   "raise",
+   "AttributeError"
+  ],
+  "fact_tier": [
+   "raise",
+   "AttributeError"
+  ],
+  "sent_at": [
+   "raise",
+   "AttributeError"
+  ]
+ },
+ "constants": {
+  "DELAYED_AFTER": 1800,
+  "OWN_LATE_MARK_KINDS": [
+   "reminder"
+  ]
+ },
+ "delayed_since": {
+  "0": [
+   "ok",
+   null
+  ],
+  "100": [
+   "ok",
+   null
+  ],
+  "1000000": [
+   "ok",
+   0
+  ],
+  "1900": [
+   "ok",
+   0
+  ],
+  "2000": [
+   "ok",
+   0
+  ],
+  "5000": [
+   "ok",
+   0
+  ]
+ },
+ "delayed_since_empty": {
+  "0": [
+   "ok",
+   null
+  ],
+  "100": [
+   "ok",
+   null
+  ],
+  "1000000": [
+   "ok",
+   null
+  ],
+  "1900": [
+   "ok",
+   null
+  ],
+  "2000": [
+   "ok",
+   null
+  ],
+  "5000": [
+   "ok",
+   null
+  ]
+ },
+ "delayed_since_none": [
+  "raise",
+  "TypeError"
+ ],
+ "fact_tier_cases": {
+  "a": [
+   "ok",
+   0
+  ],
+  "b": [
+   "ok",
+   0
+  ],
+  "c": [
+   "ok",
+   0
+  ],
+  "d": [
+   "ok",
+   0
+  ],
+  "e": [
+   "ok",
+   0
+  ]
+ },
+ "per_fact": {
+  "compose_order": {
+   "p": [
+    "ok",
+    [
+     false,
+     -100,
+     "p"
+    ]
+   ],
+   "q": [
+    "ok",
+    [
+     true,
+     -100,
+     "q"
+    ]
+   ],
+   "r": [
+    "ok",
+    [
+     true,
+     -100,
+     "r"
+    ]
+   ],
+   "s": [
+    "ok",
+    [
+     true,
+     -100,
+     "s"
+    ]
+   ],
+   "t": [
+    "ok",
+    [
+     true,
+     -100,
+     "t"
+    ]
+   ],
+   "u": [
+    "ok",
+    [
+     false,
+     -100,
+     "u"
+    ]
+   ],
+   "v": [
+    "ok",
+    [
+     false,
+     -4000,
+     "v"
+    ]
+   ],
+   "w": [
+    "ok",
+    [
+     false,
+     0,
+     "w"
+    ]
+   ]
+  },
+  "fact_tier": {
+   "p": [
+    "ok",
+    0
+   ],
+   "q": [
+    "ok",
+    0
+   ],
+   "r": [
+    "ok",
+    0
+   ],
+   "s": [
+    "ok",
+    null
+   ],
+   "t": [
+    "ok",
+    null
+   ],
+   "u": [
+    "ok",
+    0
+   ],
+   "v": [
+    "ok",
+    0
+   ],
+   "w": [
+    "ok",
+    null
+   ]
+  },
+  "in_late_scope": {
+   "p": [
+    "ok",
+    false
+   ],
+   "q": [
+    "ok",
+    true
+   ],
+   "r": [
+    "ok",
+    true
+   ],
+   "s": [
+    "ok",
+    true
+   ],
+   "t": [
+    "ok",
+    true
+   ],
+   "u": [
+    "ok",
+    true
+   ],
+   "v": [
+    "ok",
+    true
+   ],
+   "w": [
+    "ok",
+    true
+   ]
+  },
+  "sent_at": {
+   "p": [
+    "ok",
+    100
+   ],
+   "q": [
+    "ok",
+    100
+   ],
+   "r": [
+    "ok",
+    100
+   ],
+   "s": [
+    "ok",
+    100
+   ],
+   "t": [
+    "ok",
+    10
+   ],
+   "u": [
+    "ok",
+    3
+   ],
+   "v": [
+    "ok",
+    4000
+   ],
+   "w": [
+    "ok",
+    0
+   ]
+  }
+ },
+ "superseded_by": [
+  {},
+  {
+   "a": "c",
+   "b": "c"
+  },
+  {
+   "a": "b"
+  },
+  {},
+  {},
+  {}
+ ],
+ "superseded_by_none": [
+  "raise",
+  "TypeError"
+ ]
+}
