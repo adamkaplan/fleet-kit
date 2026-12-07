@@ -38,7 +38,6 @@ fbi_CASES = [
     ("bin/switchboard/v2_transport.py", "_without", "({'a': 1, 'b': 2}, 'a')"),
     ("tools/fleet_hud_inspector.py", "adapt_findings", "('one\\ntwo', 100)"),
     ("tools/fleet_hud_tiles.py", "accent_for", "('widget-api',)"),
-    ("tools/fleet_hud_velocity.py", "sparkline_text", "([0, 1, 3],)"),
     ("tools/fleet_hud_view.py", "merge_caretakers", "([],)"),
 ]
 

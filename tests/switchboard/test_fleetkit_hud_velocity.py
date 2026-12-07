@@ -1,8 +1,8 @@
-"""fleetkit.hud.velocity: parity with the real tools/fleet_hud_velocity.py (functions taken by ast, never imported)."""
+"""fleetkit.hud.velocity: the public functions against golden answers recorded from the deleted legacy bodies (tests/switchboard/golden/fleet_hud_velocity.json)."""
 from __future__ import annotations
 
-import ast
-import datetime
+import hashlib
+import json
 import re
 import sys
 import unittest
@@ -15,21 +15,13 @@ from fleetkit.hud import velocity as hv_mine  # noqa: E402
 HV_ROOT = Path(__file__).resolve().parents[2]
 
 
-def hv_real():
-    text = (HV_ROOT / "tools" / "fleet_hud_velocity.py").read_text()
-    keep = []
-    for node in ast.parse(text).body:
-        if isinstance(node, ast.FunctionDef):
-            keep.append(ast.get_source_segment(text, node))
-        elif isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name) and node.targets[0].id in (
-                "_FINISHED", "_ACTIVE", "_QUEUED", "_NEEDS_YOU", "_BLOCKS"):
-            keep.append(ast.get_source_segment(text, node))
-    ns = {"datetime": datetime}
-    exec("\n\n".join(keep), ns)
-    return ns
+HV_GOLDEN = json.loads((HV_ROOT / "tests" / "switchboard" / "golden" / "fleet_hud_velocity.json").read_text())
 
 
-HV_REAL = hv_real()
+def hv_digest(obj):
+    return hashlib.sha256(json.dumps(obj, sort_keys=True, allow_nan=True).encode()).hexdigest()
+
+
 HV_NOW = 1_800_000_000.0
 HV_STATES = (None, "", "running", "working", "active", "queued", "pending", "waiting", "needs_you", "awaiting_person",
              "completed", "failed", "cancelled", "landed", 5)
@@ -53,46 +45,47 @@ class TestFleetkitHudVelocityParity(unittest.TestCase):
     def test_enough_inputs(self):
         self.assertGreater(len(hv_rows()), 100)
 
-    def test_constants(self):
-        for k in ("_FINISHED", "_ACTIVE", "_QUEUED", "_NEEDS_YOU", "_BLOCKS"):
-            self.assertEqual(getattr(hv_mine, k), HV_REAL[k], k)
+    def test_constants_and_helpers(self):
+        self.assertEqual(hv_mine._FINISHED, ("completed", "failed", "cancelled"))
+        self.assertEqual(hv_mine._ACTIVE, ("running", "working", "active"))
+        self.assertEqual(hv_mine._QUEUED, ("queued", "pending", "waiting"))
+        self.assertEqual(hv_mine._NEEDS_YOU, ("needs_you", "awaiting_person"))
+        self.assertEqual(hv_mine._BLOCKS, "▁▂▃▄▅▆▇█")
+        self.assertEqual(hv_mine._epoch("2027-01-15T07:59:00Z"), hv_mine._epoch(" 2027-01-15T07:59:00+00:00 "))
+        self.assertEqual(hv_mine._epoch("2027-01-15T07:59:00+02:00"), hv_mine._epoch("2027-01-15T05:59:00Z"))
+        self.assertIsNone(hv_mine._epoch(True))
+        self.assertIsNone(hv_mine._epoch("junk"))
+        self.assertEqual(hv_mine._epoch(3), 3.0)
+        self.assertEqual(hv_mine._show(None), "-")
+        self.assertEqual(hv_mine._show(0), "0")
+        self.assertEqual(hv_mine._show(3.5, "%s!"), "3.5!")
+        ctl = {"round_num": 2, "state": "working", "updated_at": 7}
+        self.assertTrue(hv_mine._controller(ctl))
+        self.assertEqual((hv_mine._rounds(ctl), hv_mine._landing_time(ctl), hv_mine._is_active(ctl), hv_mine._finished(ctl)), (2, 7, True, False))
+        old = {"rounds": 3, "state": "completed", "landed_sha": "abc", "finished_at": 5}
+        self.assertEqual((hv_mine._rounds(old), hv_mine._landing_time(old), hv_mine._is_active(old), hv_mine._finished(old), hv_mine._landed(old)), (3, 5, False, True, True))
 
     def test_velocity(self):
         rows = hv_rows()
         tables = [rows, rows[:7], [], None, "x", [None, 3, {}], tuple(rows[:20])]
-        for table in tables:
-            for now in (HV_NOW, "2027-01-15T08:00:00Z", None, "junk", True, 0, 1e400):
-                for budget in (None, 5):
-                    self.assertEqual(hv_mine.velocity(table, now, budget), HV_REAL["velocity"](table, now, budget))
+        got = [hv_mine.velocity(table, now, budget) for table in tables
+               for now in (HV_NOW, "2027-01-15T08:00:00Z", None, "junk", True, 0, 1e400) for budget in (None, 5)]
+        self.assertEqual(len(got), HV_GOLDEN["velocity"]["count"])
+        self.assertEqual(hv_digest(got), HV_GOLDEN["velocity"]["sha256"])
 
     def test_rows(self):
-        for row in hv_rows() + [None, 3, [], {}]:
-            self.assertEqual(hv_mine.is_landing(row), HV_REAL["is_landing"](row))
-            if isinstance(row, dict):
-                for fn in ("_landed", "_controller", "_rounds", "_landing_time", "_is_active", "_finished"):
-                    self.assertEqual(getattr(hv_mine, fn)(row), HV_REAL[fn](row), fn)
-
-    def test_epoch(self):
-        for v in HV_TIMES + (3, 2.5, " 2027-01-15T07:59:00+02:00 "):
-            self.assertEqual(hv_mine._epoch(v), HV_REAL["_epoch"](v), v)
+        got = [hv_mine.is_landing(row) for row in hv_rows() + [None, 3, [], {}]]
+        self.assertEqual(len(got), HV_GOLDEN["is_landing"]["count"])
+        self.assertEqual(hv_digest(got), HV_GOLDEN["is_landing"]["sha256"])
 
     def test_text(self):
         counts = (None, [], [0, 0], [1, 2, 3], (5, 0, 9), [True, -1, 2.5, "x"], [0] * 24, list(range(24)), "abc")
-        for c in counts:
-            self.assertEqual(hv_mine.sparkline_text(c), HV_REAL["sparkline_text"](c))
-        for n in (None, 0, 1, 12, -3, True, "2", 2.0):
-            self.assertEqual(hv_mine.need_you_badge(n), HV_REAL["need_you_badge"](n))
-        for v in (None, 0, "a", 3.5):
-            self.assertEqual(hv_mine._show(v), HV_REAL["_show"](v))
-            self.assertEqual(hv_mine._show(v, "%s!"), HV_REAL["_show"](v, "%s!"))
+        self.assertEqual([hv_mine.sparkline_text(c) for c in counts], HV_GOLDEN["sparkline_text"])
+        self.assertEqual([hv_mine.need_you_badge(n) for n in (None, 0, 1, 12, -3, True, "2", 2.0)], HV_GOLDEN["need_you_badge"])
 
     def test_render(self):
-        views = [None, 3, {}, {"repair_rate": 0.456, "need_you": 2, "landings_24h": 4, "sparkline": [1, 0, 3],
-                               "capacity_active": 1, "queue_depth": 0, "cost_today": 1.5, "budget": 10}]
-        views += [hv_mine.velocity(hv_rows(), HV_NOW, b) for b in (None, 9)]
-        views += [hv_mine.velocity(hv_rows()[:5], HV_NOW)]
-        for v in views:
-            self.assertEqual(hv_mine.render_ascii(v), HV_REAL["render_ascii"](v))
+        views = HV_GOLDEN["render_views"]
+        self.assertEqual([hv_mine.render_ascii(v) for v in views], HV_GOLDEN["render_ascii"])
 
 
 class TestFleetkitHudVelocityHygiene(unittest.TestCase):

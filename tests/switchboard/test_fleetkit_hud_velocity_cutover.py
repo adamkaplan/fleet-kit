@@ -1,11 +1,13 @@
-"""The S6f-2c cutover: tools/fleet_hud_velocity.py delegates its five public functions to fleetkit.hud.velocity and falls back to the legacy bodies."""
+"""The S6f-2c cutover, legacy bodies deleted (Phase 3): tools/fleet_hud_velocity.py delegates its five public functions straight to fleetkit.hud.velocity and fails loudly without it."""
 from __future__ import annotations
 
 import contextlib
 import importlib.util
 import io
+import json
 import sys
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -38,23 +40,24 @@ def hvl_stderr():
         sys.stderr = old
 
 
-def hvl_calls(mod, prefix):
+def hvl_calls(mod):
     out = []
     for rows in (None, [], HVL_ROWS):
         for now in (1700003600, "2023-11-14T22:13:20Z", None):
-            out.append(getattr(mod, prefix + "velocity")(rows, now, 5))
-    out += [getattr(mod, prefix + "is_landing")(r) for r in HVL_ROWS]
-    out += [getattr(mod, prefix + "render_ascii")(v) for v in HVL_VIEWS]
-    out += [getattr(mod, prefix + "sparkline_text")(c) for c in HVL_COUNTS]
-    out += [getattr(mod, prefix + "need_you_badge")(n) for n in (None, 0, 2, True, "3")]
+            out.append(mod.velocity(rows, now, 5))
+    out += [mod.is_landing(r) for r in HVL_ROWS]
+    out += [mod.render_ascii(v) for v in HVL_VIEWS]
+    out += [mod.sparkline_text(c) for c in HVL_COUNTS]
+    out += [mod.need_you_badge(n) for n in (None, 0, 2, True, "3")]
     return out
 
 
 class HvlDelegates(unittest.TestCase):
-    def test_equal_to_legacy_and_uses_fleetkit(self):
+    def test_equal_to_golden_and_uses_fleetkit(self):
         mod = hvl_load()
+        golden = json.loads((HVL_ROOT / "tests" / "switchboard" / "golden" / "fleet_hud_velocity.json").read_text())
         with hvl_stderr() as err:
-            self.assertEqual(hvl_calls(mod, ""), hvl_calls(mod, "_legacy_"))
+            self.assertEqual(hvl_calls(mod), golden["cutover_calls"])
         self.assertEqual(err.getvalue(), "")
         self.assertIsNotNone(mod._fleetkit_hud_velocity())
 
@@ -81,14 +84,22 @@ class HvlDelegates(unittest.TestCase):
 
 
 class HvlFallsBack(unittest.TestCase):
-    def test_absent_package_is_silent(self):
+    def test_a_missing_package_is_an_import_error_naming_the_directory(self):
         mod = hvl_load()
-        mod._FLEETKIT_HUD_VELOCITY[:] = [None]
-        with hvl_stderr() as err:
-            self.assertEqual(hvl_calls(mod, ""), hvl_calls(mod, "_legacy_"))
-        self.assertEqual(err.getvalue(), "")
+        mod._FLEETKIT_HUD_VELOCITY[:] = []
+        real = __import__
 
-    def test_raising_function_writes_one_line_each_time(self):
+        def refuse(name, *a, **k):
+            if name.startswith("fleetkit"):
+                raise ModuleNotFoundError("No module named 'fleetkit'", name="fleetkit")
+            return real(name, *a, **k)
+        with mock.patch("builtins.__import__", refuse):
+            with self.assertRaises(ImportError) as ctx:
+                mod.sparkline_text([1])
+        self.assertIn("fleetkit/", str(ctx.exception))
+        self.assertEqual(mod._FLEETKIT_HUD_VELOCITY, [])
+
+    def test_a_raising_function_propagates_with_its_message(self):
         mod = hvl_load()
 
         class Boom:
@@ -96,16 +107,10 @@ class HvlFallsBack(unittest.TestCase):
                 raise RuntimeError("boom")
         mod._FLEETKIT_HUD_VELOCITY[:] = [Boom()]
         with hvl_stderr() as err:
-            a = mod.sparkline_text([1, 2])
-            b = mod.sparkline_text([1, 2])
-            c = mod.need_you_badge(2)   # attribute missing: legacy, no line
-        self.assertEqual(a, b)
-        self.assertEqual(a, mod._legacy_sparkline_text([1, 2]))
-        self.assertEqual(c, "[2 NEED YOU]")
-        lines = err.getvalue().splitlines()
-        self.assertEqual(len(lines), 2)
-        self.assertIn("sparkline_text", lines[0])
-        self.assertIn("RuntimeError: boom", lines[0])
+            with self.assertRaises(RuntimeError) as ctx:
+                mod.sparkline_text([1, 2])
+        self.assertEqual(str(ctx.exception), "boom")
+        self.assertEqual(err.getvalue(), "")
 
 
 if __name__ == "__main__":
