@@ -26,6 +26,8 @@ Evidence is from the code and from this project's own Phase 2 findings (docs/fsm
 | 7 | Worker / session lifecycle (launch, running, stalled, lost, retired, finished) | cloud/launcher (stall_watch, end_hook, run_record), fleetkit/switchboard/lost_worker.py, the Floor controller states | a silent stall; a lost worker never classified; a retired session still counted as active | MEDIUM: partly outside this repository (the controller), partly in the launcher |
 | (8) | Daemon / relay health | bin/host_liveness.py, bin/endpoint_liveness.py, fleetkit/floor/liveness.py | an outage that is "retried forever in silence" | MEDIUM: small, can follow #5 |
 
+For machine #3 the derived phases, transition table and open owner questions are in docs/plans/reminders-lifecycle.md (it finds no reminder state in `ci_queue`, which is a CI measurement module and out of scope for #3).
+
 Pilot recommendation: machine #1 (the decision machine). Reasons: it is finite, already pure and already specified by 840 recorded vectors (so the Lean model has an independent oracle and the Python table has a parity test on day one); its invariants are exactly the ones the council and the owner cared about in Phase 2 (executive-only escalation, tier gating, no silent drop); it needs no edit of any `bin/` file; it touches nothing on the owner-hold list.
 
 ## 3. Architecture
