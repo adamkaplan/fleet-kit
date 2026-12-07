@@ -1,8 +1,9 @@
-"""fleetkit.switchboard.reminders_late: parity with the legacy bodies in bin/switchboard/reminders.py (parsed with ast, never
-imported), and the daemon's cutover wrappers."""
+"""fleetkit.switchboard.reminders_late: the answers match the golden digests taken from the legacy bodies before they were deleted
+(golden/reminders_part2.json), and the daemon's wrappers delegate directly (a missing fleetkit/ fails loudly)."""
 from __future__ import annotations
 
 import ast
+import hashlib
 import io
 import json
 import sys
@@ -21,15 +22,17 @@ RLX_ROOT = Path(__file__).resolve().parents[2]
 RLX_SRC = (RLX_ROOT / "bin" / "switchboard" / "reminders.py").read_text()
 RLX_NAMES = ("reminder_bound", "late_reminder_counts", "late_reminder_worst", "late_reminder_lines")
 RLX_BASE = 1767268800.0   # 2026-01-01T12:00:00Z
+RLX_GOLDEN = json.loads((RLX_ROOT / "tests" / "switchboard" / "golden" / "reminders_part2.json").read_text())["late"]
 
 
-def rlx_namespace():
-    ns = {"load_module": lambda name: types.SimpleNamespace(parse_bounded=rlx_store.parse_bounded),
-          "_is_number": lambda value: isinstance(value, (int, float)) and not isinstance(value, bool)}   # the entry's own helper
-    funcs = {n.name: n for n in ast.parse(RLX_SRC).body if isinstance(n, ast.FunctionDef)}
-    for name in tuple("_legacy_" + n for n in RLX_NAMES):
-        exec(compile(ast.get_source_segment(RLX_SRC, funcs[name]), name, "exec"), ns)
-    return ns
+def rlx_canon(value):
+    if isinstance(value, dict):
+        return sorted(([rlx_canon(k), rlx_canon(v)] for k, v in value.items()), key=json.dumps)
+    return [rlx_canon(v) for v in value] if isinstance(value, (list, tuple)) else value
+
+
+def rlx_digest(value):
+    return hashlib.sha256(json.dumps(rlx_canon(value), default=repr).encode()).hexdigest()
 
 
 def rlx_iso(offset):
@@ -59,47 +62,44 @@ def rlx_audit_lines():
 
 class RlxParity(unittest.TestCase):
     def test_bound_over_tables(self):
-        ns = rlx_namespace()
         configs = [{}, {"reminder_bound_minutes": 3}, {"checkpoint_bound_minutes": 0}, {"reminder_bound_minutes": -1, "checkpoint_bound_minutes": "x"},
                    {"reminder_bound_minutes": True}, {"checkpoint_bound_minutes": 2.5}]
         items = [{}, {"condition": None}, {"condition": {"while_running": "w"}}, {"condition": {"unless_report_from": 1}}, {"condition": {"other": 1}}, {"condition": "x"}]
-        for config in configs:
-            for item in items:
-                self.assertEqual(rlx_mine.reminder_bound(config, item), ns["_legacy_reminder_bound"](config, item), (config, item))
+        for i, config in enumerate(configs):
+            for j, item in enumerate(items):
+                self.assertEqual(rlx_digest(rlx_mine.reminder_bound(config, item)), RLX_GOLDEN["bound:%d:%d" % (i, j)], (config, item))
 
     def test_readers_over_audit_files(self):
-        ns = rlx_namespace()
         lines = rlx_audit_lines()
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "audit.jsonl").write_text("\n".join(lines) + "\n")
-            for config in ({}, {"reminder_bound_minutes": 20}, {"checkpoint_bound_minutes": 1}):
-                for now in (RLX_BASE, RLX_BASE - 200000 + 50000, RLX_BASE + 86400):
-                    self.assertEqual(rlx_mine.late_reminder_counts(tmp, config, now), ns["_legacy_late_reminder_counts"](tmp, config, now), (config, now))
-                    self.assertEqual(rlx_mine.late_reminder_worst(tmp, now), ns["_legacy_late_reminder_worst"](tmp, now), now)
-                    self.assertEqual(rlx_mine.late_reminder_lines(tmp, config, now), ns["_legacy_late_reminder_lines"](tmp, config, now), (config, now))
+            for i, config in enumerate(({}, {"reminder_bound_minutes": 20}, {"checkpoint_bound_minutes": 1})):
+                for k, now in enumerate((RLX_BASE, RLX_BASE - 200000 + 50000, RLX_BASE + 86400)):
+                    tag = "%d:%d" % (i, k)
+                    self.assertEqual(rlx_digest(rlx_mine.late_reminder_counts(tmp, config, now)), RLX_GOLDEN["counts:" + tag], (config, now))
+                    self.assertEqual(rlx_digest(rlx_mine.late_reminder_worst(tmp, now)), RLX_GOLDEN["worst:" + tag], now)
+                    self.assertEqual(rlx_digest(rlx_mine.late_reminder_lines(tmp, config, now)), RLX_GOLDEN["lines:" + tag], (config, now))
             counts = rlx_mine.late_reminder_counts(tmp, {}, RLX_BASE)
             self.assertEqual(counts["coder"], 2)
             self.assertEqual(counts["planner"], 1)
 
-    def test_a_missing_or_unreadable_audit_answers_empty_on_both_paths(self):
-        ns = rlx_namespace()
+    def test_a_missing_or_unreadable_audit_answers_empty(self):
         with tempfile.TemporaryDirectory() as tmp:
             for state in (tmp, tmp + "/none"):
                 self.assertEqual(rlx_mine.late_reminder_counts(state, {}, RLX_BASE), {})
-                self.assertEqual(ns["_legacy_late_reminder_counts"](state, {}, RLX_BASE), {})
-                self.assertEqual(rlx_mine.late_reminder_worst(state, RLX_BASE), ns["_legacy_late_reminder_worst"](state, RLX_BASE))
+                self.assertEqual(rlx_digest(rlx_mine.late_reminder_counts(state, {}, RLX_BASE)), RLX_GOLDEN["missing:counts"])
+                self.assertEqual(rlx_digest(rlx_mine.late_reminder_worst(state, RLX_BASE)), RLX_GOLDEN["missing:worst"])
                 self.assertEqual(rlx_mine.late_reminder_lines(state, {}, RLX_BASE), [])
 
-    def test_a_large_audit_reads_only_the_tail_on_both_paths(self):
-        ns = rlx_namespace()
+    def test_a_large_audit_reads_only_the_tail(self):
         lines = rlx_audit_lines()
         with tempfile.TemporaryDirectory() as tmp:
             pad = json.dumps({"event": "noise", "detail": {"x": "y" * 1000}})
             head = "\n".join([pad] * 9000)   # more than the 8 MiB cap together with the real lines
             (Path(tmp) / "audit.jsonl").write_text(head + "\n" + "\n".join(lines) + "\n")
             self.assertGreater((Path(tmp) / "audit.jsonl").stat().st_size, rlx_mine.AUDIT_TAIL_BYTES)
-            self.assertEqual(rlx_mine.late_reminder_counts(tmp, {}, RLX_BASE), ns["_legacy_late_reminder_counts"](tmp, {}, RLX_BASE))
-            self.assertEqual(rlx_mine.late_reminder_worst(tmp, RLX_BASE), ns["_legacy_late_reminder_worst"](tmp, RLX_BASE))
+            self.assertEqual(rlx_digest(rlx_mine.late_reminder_counts(tmp, {}, RLX_BASE)), RLX_GOLDEN["tail:counts"])
+            self.assertEqual(rlx_digest(rlx_mine.late_reminder_worst(tmp, RLX_BASE)), RLX_GOLDEN["tail:worst"])
 
     def test_the_counting_is_pure_over_lines(self):
         lines = rlx_audit_lines()
@@ -125,11 +125,10 @@ class RlxInjectedParser(unittest.TestCase):
 
 class RlxCutover(unittest.TestCase):
     def namespace(self, mod):
-        ns = rlx_namespace()
-        ns.update({"_FLEETKIT_REMINDERS_LATE": [], "_fleetkit_note": lambda n, e: sys.stderr.write("note %s %s\n" % (n, e)),
-                   "_fleetkit_import": lambda cache, modname, probe: mod})
+        ns = {"_FLEETKIT_REMINDERS_LATE": [], "_fleetkit_import": lambda cache, modname, probe: mod,
+              "load_module": lambda name: types.SimpleNamespace(parse_bounded=rlx_store.parse_bounded)}
         funcs = {n.name: n for n in ast.parse(RLX_SRC).body if isinstance(n, ast.FunctionDef)}
-        for name in RLX_NAMES + ("_via_fleetkit_late",):
+        for name in RLX_NAMES + ("_fleetkit_late", "_fleetkit_required"):
             exec(compile(ast.get_source_segment(RLX_SRC, funcs[name]), name, "exec"), ns)
         return ns
 
@@ -137,36 +136,39 @@ class RlxCutover(unittest.TestCase):
         return {"reminder_bound": ({}, {"condition": {"while_running": "w"}}), "late_reminder_counts": (tmp, {}, RLX_BASE),
                 "late_reminder_worst": (tmp, RLX_BASE), "late_reminder_lines": (tmp, {}, RLX_BASE)}
 
-    def test_delegates_and_absent_fleetkit_uses_the_legacy_body(self):
+    def test_delegates_to_fleetkit(self):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "audit.jsonl").write_text("\n".join(rlx_audit_lines()) + "\n")
-            for mod in (rlx_mine, None):
-                ns = self.namespace(mod)
-                err = io.StringIO()
-                with redirect_stderr(err):
-                    for name, args in self.calls(tmp).items():
-                        self.assertEqual(ns[name](*args), getattr(rlx_mine, name)(*args), name)
-                self.assertEqual(err.getvalue(), "")
+            ns = self.namespace(rlx_mine)
+            err = io.StringIO()
+            with redirect_stderr(err):
+                for name, args in self.calls(tmp).items():
+                    self.assertEqual(ns[name](*args), getattr(rlx_mine, name)(*args), name)
+            self.assertEqual(err.getvalue(), "")
 
-    def test_every_wrapper_falls_back_with_one_stderr_line_when_fleetkit_raises(self):
+    def test_a_missing_fleetkit_fails_loudly_naming_the_directory(self):
+        ns = self.namespace(None)
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, args in self.calls(tmp).items():
+                with self.assertRaises(ImportError, msg=name) as ctx:
+                    ns[name](*args)
+                self.assertIn("fleetkit/", str(ctx.exception), name)
+
+    def test_a_call_time_failure_propagates_with_its_message_and_no_fallback(self):
         broken = types.SimpleNamespace(**{n: (lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom"))) for n in RLX_NAMES})
         ns = self.namespace(broken)
         with tempfile.TemporaryDirectory() as tmp:
-            (Path(tmp) / "audit.jsonl").write_text("\n".join(rlx_audit_lines()) + "\n")
             for name, args in self.calls(tmp).items():
                 err = io.StringIO()
-                with redirect_stderr(err):
-                    got = ns[name](*args)
-                self.assertEqual(got, getattr(rlx_mine, name)(*args), name)
-                self.assertEqual(err.getvalue().count("\n"), 1, name)
-                self.assertIn("boom", err.getvalue(), name)
+                with redirect_stderr(err), self.assertRaises(RuntimeError, msg=name) as ctx:
+                    ns[name](*args)
+                self.assertEqual(str(ctx.exception), "boom", name)
+                self.assertEqual(err.getvalue(), "", name)
 
-    def test_each_real_wrapper_routes_through_the_fleetkit_wrapper_under_its_own_name(self):
-        funcs = {n.name: n for n in ast.parse(RLX_SRC).body if isinstance(n, ast.FunctionDef)}
+    def test_the_legacy_bodies_are_gone(self):
+        names = {n.name for n in ast.parse(RLX_SRC).body if isinstance(n, ast.FunctionDef)}
         for name in RLX_NAMES:
-            calls = [c for c in ast.walk(funcs[name]) if isinstance(c, ast.Call) and getattr(c.func, "id", "") == "_via_fleetkit_late"]
-            self.assertEqual(len(calls), 1, name)
-            self.assertEqual((calls[0].args[0].value, calls[0].args[1].id), (name, "_legacy_" + name))
+            self.assertNotIn("_legacy_" + name, names)
 
 
 class RlxHygiene(unittest.TestCase):

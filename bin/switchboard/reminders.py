@@ -140,6 +140,24 @@ def _fleetkit_note(name, err):
     _s.stderr.write("fleetkit %s failed (%s: %s); the legacy body answered\n" % (name, type(err).__name__, err))
 
 
+def _fleetkit_required(cache, modname, probe):
+    """The fleetkit module `modname`, or an ImportError naming the fleetkit directory (Phase 3: the legacy body is gone, so a missing
+    or broken fleetkit/ fails loudly and a call-time failure propagates with its own message)."""
+    mod = _fleetkit_import(cache, modname, probe)
+    if mod is None:
+        raise ImportError("%s is not importable: the fleetkit/ directory next to bin/ is missing or broken" % modname)
+    return mod
+
+
+def _fleetkit_grammar(name, *args):
+    """fleetkit.switchboard.reminders.`name`(*args); a fleetkit refusal becomes the daemon's ReminderError (same message)."""
+    mod = _fleetkit_required(_FLEETKIT_REMINDERS, "fleetkit.switchboard.reminders", "parse_ttl")
+    try:
+        return getattr(mod, name)(*args)
+    except getattr(mod, "ReminderError", ()) as err:
+        raise ReminderError(str(err)) from None
+
+
 def _via_fleetkit(name, legacy, *args):
     """The fleetkit function when there is one, else the legacy body. A fleetkit refusal becomes the daemon's ReminderError (same
     message); any other fleetkit failure is written to standard error (every time), then the legacy body answers."""
@@ -441,51 +459,14 @@ def merge_wake_facts(recipient, facts, budget=None):
 DELAYED_MARK_SECONDS = 1800   # #1468: a reminder copy delivered later than this after it fired is marked "delayed: sent HH:MMZ"
 
 
-def _legacy_delayed_text(text, sent_at):
-    """The reminder text with the first line "delayed: sent HH:MMZ" (UTC)."""
-    return "delayed: sent %sZ\n%s" % (time.strftime("%H:%M", time.gmtime(sent_at)), text)
-
-
 def delayed_text(text, sent_at):
     """The reminder text with the "delayed: sent HH:MMZ" first line (delegates to fleetkit when it imports)."""
-    return _via_fleetkit("delayed_text", _legacy_delayed_text, text, sent_at)
-
-
-def _legacy_merge_reminder_copies(facts):
-    """#1468: queued reminder copies with the same sender, recipient and text (keyed or not) become ONE fact with the count and the newest
-    sent time. The merged fact carries every copy's key in `members`, so all are acknowledged. Any other fact passes through untouched."""
-    groups = {}
-    for fact in facts:
-        if fact.kind == "reminder" and not getattr(fact, "wake_class", None) and hasattr(fact, "reminder_text"):
-            groups.setdefault((fact.sender, fact.recipient, fact.reminder_text), []).append(fact)
-    merged_for = {}
-    for (sender, recipient, text), group in groups.items():
-        if len(group) < 2:
-            continue
-        newest = max(group, key=lambda f: (f.created, f.key))
-        body = "%s (%d copies, newest sent %sZ)" % (text, len(group), time.strftime("%H:%M", time.gmtime(newest.created)))
-        if getattr(newest, "delayed", False):
-            body = delayed_text(body, newest.created)
-        keys = sorted(f.key for f in group)
-        merged = Fact("reminder-merge:" + hashlib.sha256("|".join(keys).encode()).hexdigest()[:12], recipient, "reminder", body,
-                      newest.created, issue=newest.issue, batch=False, sender=sender, repo=newest.repo)
-        merged.members = keys
-        for f in group:
-            merged_for[id(f)] = merged
-    out, seen = [], set()
-    for fact in facts:
-        merged = merged_for.get(id(fact))
-        if merged is None:
-            out.append(fact)
-        elif id(merged) not in seen:
-            seen.add(id(merged))
-            out.append(merged)
-    return out
+    return _fleetkit_grammar("delayed_text", text, sent_at)
 
 
 def merge_reminder_copies(facts):
     """Queued reminder copies with the same sender, recipient and text become ONE fact (delegates to fleetkit when it imports)."""
-    return _via_fleetkit_wake("merge_reminder_copies", _legacy_merge_reminder_copies, facts, make_fact=Fact)
+    return _fleetkit_required(_FLEETKIT_WAKE_MERGE, "fleetkit.switchboard.wake_merge", "merge_wake").merge_reminder_copies(facts, make_fact=Fact)
 
 
 # ---- #1402: what is dropped at delivery
@@ -498,122 +479,12 @@ STANDING_ALERT_RE = re.compile(r"^alert-standing:([^#:\s]+/[^#:\s]+)#([0-9]+):")
 UNVERIFIED_MARK = "[unverified: its present state could not be read] "
 
 
-def _legacy_is_digest(fact):
-    return fact.kind == "triage" and bool(DIGEST_KEY_RE.match(fact.key))
-
-
-def _legacy_alert_subject(fact):
-    """(kind, repo, number, expected) of what an alert says is true, or None when it names no subject:
-    ("pull", repo, n, head) a red check on that head of an open pull request; ("issue", repo, n, label) an open issue carrying that label;
-    ("standing", repo, n, None) an issue with no standing line yet. One table: every member has a reader in `alert_stale`."""
-    if fact.kind != "alert":
-        return None
-    found = PULL_ALERT_RE.match(fact.key)
-    if found:
-        return ("pull", found.group(1), int(found.group(2)), found.group(3))
-    found = STANDING_ALERT_RE.match(fact.key)
-    if found:
-        return ("standing", found.group(1), int(found.group(2)), None)
-    found = ISSUE_ALERT_RE.match(fact.key)
-    if found and fact.issue == int(found.group(2)):
-        label = found.group(3).split(" ", 1)[1] if " " in found.group(3) else None
-        return ("issue", found.group(1), int(found.group(2)), label)
-    return None
-
-
 SUBJECT_ENDPOINT = {"pull": "pulls", "issue": "issues", "standing": "issues"}   # the present record each subject kind is read from
-
-
-def _legacy_alert_stale(subject, record, fact, standing):
-    """Why the alert is no longer true against its present record, or "" when it still is. Pure."""
-    kind, _repo, _number, expected = subject
-    if kind == "pull":
-        sha = ((record.get("head") or {}).get("sha")) if isinstance(record.get("head"), dict) else None
-        if record.get("merged") or record.get("merged_at"):
-            return "the pull request is merged"
-        if record.get("state") != "open":
-            return "the pull request is closed"
-        if isinstance(sha, str) and expected and sha.lower() != expected.lower():
-            return "the head moved on to %s" % sha[:12]
-        return ""
-    if record.get("state") == "closed":
-        return "the issue is closed"
-    if kind == "issue":
-        names = [l.get("name") if isinstance(l, dict) else l for l in record.get("labels") or []]
-        if expected and "labels" in record and expected not in names:
-            return "the label %s is gone" % expected
-    if kind == "standing" and standing(record.get("body"), fact.created) is not None:
-        return "a standing line is already posted"
-    return ""
 
 
 PASS_SUBJECTS = {"sweep": "sweep_facts", "triage": "triage_facts", "plan": "plan_wake_facts"}   # #1542: the fact source whose pass keeps each kind's present state
 SWEEP_KEY_RE = re.compile(r"^sweep:[0-9a-f]{10}:[0-9]+$")
 PLAN_KEY_RE = re.compile(r"^plan:([^#:\s]+/[^#:\s]+)#([0-9]+):(\S+):[^:\s]+$")
-
-
-def _legacy_pass_subject(fact):
-    """(kind, repo, number, expected) of a sweep fact, a triage digest or a plan notice, or None; judged against the pass's present pairs or the newest plan hash."""
-    if fact.kind == "sweep" and SWEEP_KEY_RE.match(fact.key):
-        return ("sweep", "", 0, fact.key)
-    if _legacy_is_digest(fact):
-        return ("triage", "", 0, fact.key)
-    found = PLAN_KEY_RE.match(fact.key) if fact.kind == "plan" else None
-    return ("plan", found.group(1), int(found.group(2)), found.group(3)) if found else None
-
-
-def _legacy_pass_stale(subject, record):
-    """Why a sweep, triage or plan fact is no longer true against its pass's present state, or "" when it still is. One pair still present keeps the whole fact. Pure."""
-    kind, _repo, _number, expected = subject
-    if kind == "plan":
-        now = record.get("hash")
-        return "a newer plan (hash %s) replaced it" % str(now)[:12] if isinstance(now, str) and now != expected else ""
-    pairs, present = record.get("pairs"), record.get("present")
-    if not isinstance(pairs, list) or not isinstance(present, list) or not pairs or record.get("hidden"):   # a fact that hides findings ("+N more") is never dropped: the shown ones are not the whole fact
-        return ""
-    return "" if any(tuple(p) in {tuple(q) for q in present} for p in pairs) else "none of its %d finding%s is present any more" % (len(pairs), "" if len(pairs) == 1 else "s")
-
-
-def _legacy_digest_replaced(facts, delivered):
-    """{key: the current digest} for each digest older than DIGEST_REPLACE_AFTER that a newer digest for the same recipient replaces."""
-    newest = {}
-    for fact in facts:
-        if _legacy_is_digest(fact):
-            top = newest.get(fact.recipient)
-            if top is None or (fact.created, fact.key) > (top.created, top.key):
-                newest[fact.recipient] = fact
-    return {f.key: newest[f.recipient] for f in facts
-            if _legacy_is_digest(f) and newest[f.recipient] is not f and delivered - f.created > DIGEST_REPLACE_AFTER}
-
-
-def _legacy_judge_delivery(facts, delivered, read, standing):
-    """(kept, dropped [(fact, kind, why)]) for the facts about to be delivered. `read(subject)` is the present record of an alert's subject, None when
-    unreadable (it is called at most once per subject by the caller's cache). A read that fails keeps the alert, marked unverified: never a silent drop."""
-    kept, dropped, reads = [], [], 0
-    replaced = {} if fault("keep-old-digest") else _legacy_digest_replaced(facts, delivered)
-    for fact in facts:
-        if fact.key in replaced:
-            dropped.append((fact, "digest", "replaced by the current digest %s" % replaced[fact.key].key))
-            continue
-        subject = (_legacy_pass_subject(fact) or _legacy_alert_subject(fact)) if read is not None else None   # #1542: a sweep fact, a triage digest or a plan notice is judged by its own pass's present state
-        if subject is None:
-            kept.append(fact)
-            continue
-        try:
-            record = read(subject)
-        except Exception:
-            record = None
-        if not isinstance(record, dict):
-            kept.append(Fact(fact.key, fact.recipient, fact.kind, UNVERIFIED_MARK + fact.summary, fact.created, issue=fact.issue, batch=fact.batch,
-                             sender=fact.sender, rider=fact.rider, repo=fact.repo))
-            continue
-        mine = subject[0] in PASS_SUBJECTS
-        why = _legacy_pass_stale(subject, record) if mine else _legacy_alert_stale(subject, record, fact, standing)
-        if why and (mine or not fault("deliver-stale-alert")):
-            dropped.append((fact, subject[0] if mine else "alert", why))
-        else:
-            kept.append(fact)
-    return kept, dropped
 
 
 def remove_reminders(state_dir, ids):
@@ -917,146 +788,20 @@ class ReminderFacts:
         return facts
 
 
-def _legacy_reminder_bound(config, item):
-    """#1728: the bound in SECONDS of a due reminder: `checkpoint_bound_minutes` (default 5) for one a launch checkpoint set (its condition names
-    the worker, or the overdue one to its boss), else `reminder_bound_minutes` (default 10)."""
-    condition = item.get("condition") if isinstance(item.get("condition"), dict) else {}
-    checkpoint = "while_running" in condition or "unless_report_from" in condition
-    key, default = ("checkpoint_bound_minutes", 5) if checkpoint else ("reminder_bound_minutes", 10)
-    minutes = config.get(key, default)
-    return (minutes if _is_number(minutes) and minutes >= 0 else default) * 60
-
-
-def _legacy_late_reminder_counts(state_dir, config, now):
-    """#1728: {lane: reminders delivered LATER than their bound in the last 24 hours}, from the audit lines. Each `reminder.add` (id, `at`, recipient)
-    is paired with the FIRST `v2.synthetic` line whose keys hold `reminder:<id>`; delivery minus `at` is compared with `reminder_bound`."""
-    from datetime import datetime
-    parse = load_module("record_json").parse_bounded
-    def epoch(text):
-        try:
-            return datetime.fromisoformat(str(text).replace("Z", "+00:00")).timestamp()
-        except ValueError:
-            return None
-    added, delivered, counts = {}, {}, {}
-    try:
-        cap = 8 * 1024 * 1024   # only a bounded TAIL of the audit is ever read
-        with open(str(state_dir) + "/audit.jsonl", "rb") as handle:
-            size = handle.seek(0, 2)
-            handle.seek(max(0, size - cap))
-            data = handle.read(cap)
-            if size > cap:
-                data = data.partition(b"\n")[2]   # drop the first partial line
-        lines = data.decode("utf-8", errors="replace").splitlines()
-    except OSError:
-        return counts
-    for line in lines:
-        try:
-            entry = parse(line)
-        except ValueError:
-            continue
-        if not isinstance(entry, dict):
-            continue
-        detail = entry.get("detail") if isinstance(entry, dict) and isinstance(entry.get("detail"), dict) else {}
-        if entry.get("event") == "reminder.add" and detail.get("id") is not None:
-            added[str(detail["id"])] = (entry.get("subject"), epoch(detail.get("at")), {"condition": {"unless_report_from": 1} if detail.get("for") else {}})
-        elif entry.get("event") == "v2.synthetic":
-            for key in detail.get("keys") or []:
-                if isinstance(key, str) and key.startswith("reminder:"):
-                    delivered.setdefault(key[len("reminder:"):], epoch(entry.get("ts")))
-    for item_id, (lane, due, item) in added.items():
-        counts.setdefault(lane, 0)
-        sent = delivered.get(item_id)
-        if due is not None and sent is not None and sent >= now - 86400 and sent - due > _legacy_reminder_bound(config, item):
-            counts[lane] += 1
-    return counts
-
-
-def _legacy_late_reminder_worst(state_dir, now):
-    """{lane: worst lateness in seconds (0 when on time)} for reminders delivered in the last 24 hours, from the audit tail."""
-    from datetime import datetime
-    parse = load_module("record_json").parse_bounded
-    def epoch(text):
-        try:
-            return datetime.fromisoformat(str(text).replace("Z", "+00:00")).timestamp()
-        except ValueError:
-            return None
-    added, delivered, worst = {}, {}, {}
-    try:
-        cap = 8 * 1024 * 1024
-        with open(str(state_dir) + "/audit.jsonl", "rb") as handle:
-            size = handle.seek(0, 2)
-            handle.seek(max(0, size - cap))
-            data = handle.read(cap)
-            if size > cap:
-                data = data.partition(b"\n")[2]
-        lines = data.decode("utf-8", errors="replace").splitlines()
-    except OSError:
-        return worst
-    for line in lines:
-        try:
-            entry = parse(line)
-        except ValueError:
-            continue
-        if not isinstance(entry, dict):
-            continue
-        detail = entry.get("detail") if isinstance(entry.get("detail"), dict) else {}
-        if entry.get("event") == "reminder.add" and detail.get("id") is not None:
-            added[str(detail["id"])] = (entry.get("subject"), epoch(detail.get("at")))
-        elif entry.get("event") == "v2.synthetic":
-            for key in detail.get("keys") or []:
-                if isinstance(key, str) and key.startswith("reminder:"):
-                    delivered.setdefault(key[len("reminder:"):], epoch(entry.get("ts")))
-    for item_id, (lane, due) in added.items():
-        sent = delivered.get(item_id)
-        if due is not None and sent is not None and sent >= now - 86400:
-            worst[lane] = max(worst.get(lane, 0), sent - due, 0)
-    return worst
-
-
-def _legacy_late_reminder_lines(state_dir, config, now):
-    """One `status` line per lane: how many reminders came later than their bound in the last 24 hours, and the worst lateness."""
-    worst = _legacy_late_reminder_worst(state_dir, now)
-    return ["      reminders  %s: %d later than the bound in 24h, worst %dm" % (lane, n, int(worst.get(lane, 0) // 60))
-            for lane, n in sorted(_legacy_late_reminder_counts(state_dir, config, now).items())]
-
-
 # ---- #2544: recurring reminders sit on the 15-minute UTC grid; a one-off stays exact
 GRID_SECONDS = 900
 SELF_WAKE_FILE = "self-wakes.json"   # {name: {"at": when a self-set reminder was delivered}}
 PROTECTED_ROLES = ("chief-of-staff", "orchestrator")
 
 
-def _legacy_grid_when(text, now):
-    """`--key` / `--every` time: a delay under 15m is refused, a longer one snaps UP onto :00/:15/:30/:45 UTC, an ISO time must be future and on the grid."""
-    at = parse_when(text, now)
-    if re.fullmatch(r"\+?[0-9]+[smhd]", text.strip()):
-        if at - now < GRID_SECONDS:
-            raise ReminderError("a --key or --every reminder needs at least 15m (got %r): use 15m or more, or arm upfront one-shots without --key" % text[:40])
-        return float((int(at // GRID_SECONDS) + (1 if at % GRID_SECONDS else 0)) * GRID_SECONDS)
-    if at <= now:
-        raise ReminderError("a --key or --every reminder at an explicit time must be in the future: %r is in the past (now is %s)" % (text[:40], iso(now)))
-    if at % GRID_SECONDS:
-        raise ReminderError("a --key or --every reminder at an explicit time must fall on :00, :15, :30 or :45 UTC with :00 seconds, got %r" % text[:40])
-    return at
-
-
 def grid_when(text, now):
     """`--key` / `--every` time on the 15-minute grid (delegates to fleetkit when it imports)."""
-    return _via_fleetkit("grid_when", _legacy_grid_when, text, now)
-
-
-def _legacy_parse_every(text):
-    """`--every 30m`: seconds, at least 15m and a multiple of 15m."""
-    match = re.fullmatch(r"([0-9]{1,6})([mhd])", str(text).strip())
-    seconds = int(match.group(1)) * REMINDER_UNITS[match.group(2)] if match else 0
-    if seconds < GRID_SECONDS or seconds % GRID_SECONDS:
-        raise ReminderError("--every must be a multiple of 15m, at least 15m (15m, 30m, 1h, 2h, 1d), got %r" % str(text)[:40])
-    return seconds
+    return _fleetkit_grammar("grid_when", text, now)
 
 
 def parse_every(text):
     """`--every 30m` as seconds (delegates to fleetkit when it imports)."""
-    return _via_fleetkit("parse_every", _legacy_parse_every, text)
+    return _fleetkit_grammar("parse_every", text)
 
 
 def _legacy_next_tick(at, every, now):
@@ -1423,65 +1168,41 @@ cmd_ci_queue.direct = True   # reads GitHub only; no daemon start
 _FLEETKIT_DELIVERY_JUDGE = []   # fk-t06: [module or None] once resolved; tests reset it with clear()
 
 
-def _via_fleetkit_judge(name, legacy, *args, **kwargs):
-    """The fleetkit function of fleetkit.switchboard.delivery_judge when there is one, else the legacy body; any fleetkit failure
-    writes one stderr line and the legacy body answers (owner decision P15 of docs/fleetkit-cutover.md). All of these are pure but `judge_delivery`, which reads through the caller's `read` (the wrapper caches those reads, so a fallback never repeats one)."""
-    mod = _fleetkit_import(_FLEETKIT_DELIVERY_JUDGE, "fleetkit.switchboard.delivery_judge", "judge_delivery")
-    fn = getattr(mod, name, None) if mod is not None else None
-    if fn is None:
-        return legacy(*args)
-    try:
-        return fn(*args, **kwargs)
-    except Exception as err:
-        _fleetkit_note(name, err)
-        return legacy(*args)
+def _fleetkit_judge(name):
+    """The function `name` of fleetkit.switchboard.delivery_judge (ImportError naming fleetkit/ when it is missing)."""
+    return getattr(_fleetkit_required(_FLEETKIT_DELIVERY_JUDGE, "fleetkit.switchboard.delivery_judge", "judge_delivery"), name)
 
 
 def is_digest(fact):
-    return _via_fleetkit_judge("is_digest", _legacy_is_digest, fact)
+    return _fleetkit_judge("is_digest")(fact)
 
 
 def alert_subject(fact):
-    return _via_fleetkit_judge("alert_subject", _legacy_alert_subject, fact)
+    return _fleetkit_judge("alert_subject")(fact)
 
 
 def alert_stale(subject, record, fact, standing):
-    return _via_fleetkit_judge("alert_stale", _legacy_alert_stale, subject, record, fact, standing)
+    return _fleetkit_judge("alert_stale")(subject, record, fact, standing)
 
 
 def pass_subject(fact):
-    return _via_fleetkit_judge("pass_subject", _legacy_pass_subject, fact)
+    return _fleetkit_judge("pass_subject")(fact)
 
 
 def pass_stale(subject, record):
-    return _via_fleetkit_judge("pass_stale", _legacy_pass_stale, subject, record)
+    return _fleetkit_judge("pass_stale")(subject, record)
 
 
 def digest_replaced(facts, delivered):
-    return _via_fleetkit_judge("digest_replaced", _legacy_digest_replaced, facts, delivered)
+    return _fleetkit_judge("digest_replaced")(facts, delivered)
 
 
 def judge_delivery(facts, delivered, read, standing):
-    """(kept, dropped) for the facts about to be delivered (delegates to fleetkit when it imports; the fault switch and the
+    """(kept, dropped) for the facts about to be delivered (delegates to fleetkit; the fault switch and the
     unverified copy stay the daemon's)."""
-    seen = {}
-
-    def read_once(subject):   # a fleetkit failure part-way must not make the legacy body read a subject again
-        if subject not in seen:
-            try:
-                seen[subject] = (True, read(subject))
-            except Exception as err:
-                seen[subject] = (False, err)
-        ok, got = seen[subject]
-        if not ok:
-            raise got
-        return got
-    cached = read_once if read is not None else None
-    return _via_fleetkit_judge("judge_delivery", _legacy_judge_delivery, facts, delivered, cached, standing, fault=fault,
-                               unverified=lambda f, summary: Fact(f.key, f.recipient, f.kind, summary, f.created, issue=f.issue, batch=f.batch,
-                                                                  sender=f.sender, rider=f.rider, repo=f.repo))
-
-
+    return _fleetkit_judge("judge_delivery")(facts, delivered, read, standing, fault=fault,
+                                             unverified=lambda f, summary: Fact(f.key, f.recipient, f.kind, summary, f.created, issue=f.issue, batch=f.batch,
+                                                                                sender=f.sender, rider=f.rider, repo=f.repo))
 
 
 _FLEETKIT_CI_QUEUE = []   # fk-t10: [module or None] once resolved; tests reset it with clear()
@@ -1529,35 +1250,26 @@ def ci_queue_workflow_jobs(directory):
 _FLEETKIT_REMINDERS_LATE = []   # fk-t08: [module or None] once resolved; tests reset it with clear()
 
 
-def _via_fleetkit_late(name, legacy, *args, parsed=False):
-    """The fleetkit function of fleetkit.switchboard.reminders_late when there is one, else the legacy body; any fleetkit failure writes one
-    stderr line and the legacy body answers (owner decision P15 of docs/fleetkit-cutover.md). The readers only read the audit tail, so a
-    fallback repeats no write."""
-    mod = _fleetkit_import(_FLEETKIT_REMINDERS_LATE, "fleetkit.switchboard.reminders_late", "late_reminder_lines")
-    fn = getattr(mod, name, None) if mod is not None else None
-    if fn is None:
-        return legacy(*args)
-    try:
-        return fn(*args, parse=load_module("record_json").parse_bounded) if parsed else fn(*args)   # the daemon's own bounded parser decides which audit lines count
-    except Exception as err:
-        _fleetkit_note(name, err)
-        return legacy(*args)
+def _fleetkit_late(name, *args, parsed=False):
+    """fleetkit.switchboard.reminders_late.`name`(*args); the readers only read the audit tail. The daemon's own bounded parser decides which audit lines count."""
+    fn = getattr(_fleetkit_required(_FLEETKIT_REMINDERS_LATE, "fleetkit.switchboard.reminders_late", "late_reminder_lines"), name)
+    return fn(*args, parse=load_module("record_json").parse_bounded) if parsed else fn(*args)
 
 
 def reminder_bound(config, item):
-    return _via_fleetkit_late("reminder_bound", _legacy_reminder_bound, config, item)
+    return _fleetkit_late("reminder_bound", config, item)
 
 
 def late_reminder_counts(state_dir, config, now):
-    return _via_fleetkit_late("late_reminder_counts", _legacy_late_reminder_counts, state_dir, config, now, parsed=True)
+    return _fleetkit_late("late_reminder_counts", state_dir, config, now, parsed=True)
 
 
 def late_reminder_worst(state_dir, now):
-    return _via_fleetkit_late("late_reminder_worst", _legacy_late_reminder_worst, state_dir, now, parsed=True)
+    return _fleetkit_late("late_reminder_worst", state_dir, now, parsed=True)
 
 
 def late_reminder_lines(state_dir, config, now):
-    return _via_fleetkit_late("late_reminder_lines", _legacy_late_reminder_lines, state_dir, config, now, parsed=True)
+    return _fleetkit_late("late_reminder_lines", state_dir, config, now, parsed=True)
 
 
 _FLEETKIT_REMINDERS_REPEAT = []   # fk-t12: [module or None] once resolved; tests reset it with clear()

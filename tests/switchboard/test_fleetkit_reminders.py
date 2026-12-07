@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import ast
+import hashlib
+import json
 import re
 import sys
 import time
@@ -16,9 +18,14 @@ from fleetkit.switchboard import reminders as mine  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 BIN = ROOT / "bin"
-NAMES = ("parse_when", "parse_ttl", "ttl_text", "grid_when", "parse_every", "next_tick", "rearm_item", "delayed_text",
+NAMES = ("parse_when", "parse_ttl", "ttl_text", "next_tick", "rearm_item",
          "queue_age", "REMINDER_TTL_MAX", "GRID_SECONDS", "DELAYED_MARK_SECONDS", "ReminderError")
 FIXED_ID = "0123456789abcdef"
+GOLDEN = json.loads((ROOT / "tests" / "switchboard" / "golden" / "reminders_part2.json").read_text())["grammar"]   # digests taken from the deleted grid_when, parse_every and delayed_text bodies
+
+
+def golden_digest(value):
+    return hashlib.sha256(json.dumps(value, default=repr).encode()).hexdigest()
 
 
 def _pick(path, names):
@@ -76,6 +83,10 @@ class TestFleetkitReminders(unittest.TestCase):
         self.assertEqual(theirs, ours, "%s%r" % (name, args))
         return ours
 
+    def golden(self, key, name, *args):
+        ours = outcome(getattr(mine, name), *args)
+        self.assertEqual(golden_digest(json.loads(json.dumps(ours))), GOLDEN[key], "%s%r" % (name, args))
+
     def test_the_constants_match(self):
         for name in ("REMINDER_TTL_MAX", "GRID_SECONDS", "DELAYED_MARK_SECONDS", "REMINDER_UNITS"):
             self.assertEqual(self.real[name], getattr(mine, name), name)
@@ -96,12 +107,12 @@ class TestFleetkitReminders(unittest.TestCase):
     def test_grid_when(self):
         for text in ("10m", "14m", "15m", "16m", "7h", "1d", "2030-01-01T01:00:00Z", "2030-01-01T01:07:00Z",
                      "2030-01-01T01:00:30Z", "2029-12-31T23:00:00Z", "2030-01-01T01:00:00", "junk"):
-            self.same("grid_when", text, self.NOW)
-            self.same("grid_when", text, self.NOW + 17)
+            self.golden("grid:%s:0" % text, "grid_when", text, self.NOW)
+            self.golden("grid:%s:17" % text, "grid_when", text, self.NOW + 17)
 
     def test_parse_every(self):
         for text in ("14m", "15m", "20m", "30m", "1h", "2h", "1d", "7d", "junk", "", 15, "1000000m", "0m"):
-            self.same("parse_every", text)
+            self.golden("every:%r" % (text,), "parse_every", text)
 
     def test_next_tick(self):
         for at in (self.NOW, self.NOW + 900.0, self.NOW - 3600):
@@ -137,7 +148,7 @@ class TestFleetkitReminders(unittest.TestCase):
 
     def test_delayed_text(self):
         for sent in (0, 59, 3600, 86399, self.NOW, self.NOW + 45296):
-            self.same("delayed_text", "hello\nworld", sent)
+            self.golden("delayed:%r" % (sent,), "delayed_text", "hello\nworld", sent)
 
     def test_queue_age(self):
         for seconds in (0, 59, 60, 7199, 7200, 86400, -5, -7300):

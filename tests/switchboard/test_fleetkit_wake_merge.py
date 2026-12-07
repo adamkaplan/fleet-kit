@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import io
+import json
 import re
 import sys
 import time
@@ -18,8 +19,19 @@ from fleetkit.switchboard import wake_merge as wkm_mine  # noqa: E402
 
 WKM_ROOT = Path(__file__).resolve().parents[2]
 WKM_SRC = (WKM_ROOT / "bin" / "switchboard" / "reminders.py").read_text()
-WKM_LEGACY = ("_legacy_clean_line", "_legacy_merge_wake", "_legacy_wake_class_of", "_legacy_merge_wake_facts", "_legacy_merge_reminder_copies")
-WKM_WRAPPED = ("_clean_line", "merge_wake", "wake_class_of", "merge_wake_facts", "merge_reminder_copies")
+WKM_LEGACY = ("_legacy_clean_line", "_legacy_merge_wake", "_legacy_wake_class_of", "_legacy_merge_wake_facts")
+WKM_WRAPPED = ("_clean_line", "merge_wake", "wake_class_of", "merge_wake_facts")
+WKM_GOLDEN = json.loads((WKM_ROOT / "tests" / "switchboard" / "golden" / "reminders_part2.json").read_text())["wake_copies"]
+
+
+def wkm_canon(value):
+    if isinstance(value, dict):
+        return sorted(([wkm_canon(k), wkm_canon(v)] for k, v in value.items()), key=json.dumps)
+    return [wkm_canon(v) for v in value] if isinstance(value, (list, tuple)) else value
+
+
+def wkm_digest(value):   # the golden digests of the deleted merge_reminder_copies body (golden/reminders_part2.json)
+    return hashlib.sha256(json.dumps(wkm_canon(value), default=repr).encode()).hexdigest()
 
 
 class WkmFact:
@@ -94,12 +106,10 @@ class WkmParity(unittest.TestCase):
         self.assertEqual([f.key for f in facts], before)
 
     def test_merge_reminder_copies_table(self):
-        ns = wkm_namespace()
         every = wkm_reminder_facts()
-        for subset in (every, every[:1], every[:2], every[2:], every[:0], [every[0], every[2], every[0]], every[:4]):
-            want = ns["_legacy_merge_reminder_copies"](list(subset))
+        for i, subset in enumerate((every, every[:1], every[:2], every[2:], every[:0], [every[0], every[2], every[0]], every[:4])):
             got = wkm_mine.merge_reminder_copies(list(subset), make_fact=WkmFact)
-            self.assertEqual(wkm_shapes(got), wkm_shapes(want), [f.key for f in subset])
+            self.assertEqual(wkm_digest(wkm_shapes(got)), WKM_GOLDEN["copies:%d" % i], [f.key for f in subset])
         merged = wkm_mine.merge_reminder_copies(every, make_fact=WkmFact)
         self.assertIn("(4 copies, newest sent", merged[0].summary)
         self.assertTrue(merged[0].summary.startswith("delayed: sent "))
@@ -120,7 +130,7 @@ class WkmCutover(unittest.TestCase):
               "_fleetkit_note": lambda n, e: sys.stderr.write("note %s %s\n" % (n, e)),
               "_fleetkit_import": lambda cache, modname, probe: mod}
         ns["delayed_text"] = wkm_mine.delayed_text
-        wanted = WKM_LEGACY + WKM_WRAPPED + ("_via_fleetkit_wake",)
+        wanted = WKM_LEGACY + WKM_WRAPPED + ("_via_fleetkit_wake", "merge_reminder_copies", "_fleetkit_required")
         for node in ast.parse(WKM_SRC).body:
             if isinstance(node, ast.FunctionDef) and node.name in wanted:
                 exec(compile(ast.get_source_segment(WKM_SRC, node), node.name, "exec"), ns)
@@ -133,6 +143,21 @@ class WkmCutover(unittest.TestCase):
         self.assertEqual(wkm_shapes(ns["merge_reminder_copies"](wkm_reminder_facts())),
                          wkm_shapes(wkm_mine.merge_reminder_copies(wkm_reminder_facts(), make_fact=WkmFact)))
         self.assertEqual(ns["merge_wake"]([("a", "b")]), "1 item this wake\n- a: b")
+
+    def test_merge_reminder_copies_has_no_legacy_body_and_a_missing_fleetkit_fails_loudly(self):
+        self.assertNotIn("_legacy_merge_reminder_copies", {n.name for n in ast.parse(WKM_SRC).body if isinstance(n, ast.FunctionDef)})
+        with self.assertRaises(ImportError) as ctx:
+            self.namespace(None)["merge_reminder_copies"](wkm_reminder_facts())
+        self.assertIn("fleetkit/", str(ctx.exception))
+
+        class Broken:
+            @staticmethod
+            def merge_reminder_copies(*a, **k):
+                raise RuntimeError("boom")
+        err = io.StringIO()
+        with redirect_stderr(err), self.assertRaises(RuntimeError) as raised:
+            self.namespace(Broken)["merge_reminder_copies"](wkm_reminder_facts())
+        self.assertEqual((str(raised.exception), err.getvalue()), ("boom", ""))
 
     def test_absent_fleetkit_uses_the_legacy_body(self):
         ns = self.namespace(None)

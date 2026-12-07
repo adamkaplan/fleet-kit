@@ -4,7 +4,9 @@ from __future__ import annotations
 import ast
 import contextlib
 import datetime
+import hashlib
 import io
+import json
 import re
 import sys
 import time
@@ -17,7 +19,10 @@ GCC_ROOT = Path(__file__).resolve().parents[2]
 GCC_NOW = 1700000000.0
 GCC_CONSTS = ("_FLEETKIT_REMINDERS",)
 GCC_NAMES = ("parse_when", "grid_when", "parse_every", "next_tick", "delayed_text", "queue_age")
-GCC_FUNCS = ("_fleetkit_import", "_fleetkit_reminders", "_fleetkit_note", "_via_fleetkit") + GCC_NAMES + tuple("_legacy_" + n for n in GCC_NAMES)
+GCC_MINE = ("grid_when", "parse_every", "delayed_text")   # part 2 of the reminders deletion: no legacy body, direct delegation, golden digests
+GCC_FUNCS = ("_fleetkit_import", "_fleetkit_reminders", "_fleetkit_note", "_via_fleetkit", "_fleetkit_required", "_fleetkit_grammar") + GCC_NAMES + tuple(
+    "_legacy_" + n for n in GCC_NAMES if n not in GCC_MINE)
+GCC_GOLDEN = json.loads((GCC_ROOT / "tests" / "switchboard" / "golden" / "reminders_part2.json").read_text())["grammar"]
 GCC_CASES = {
     "parse_when": [("30m", GCC_NOW), ("+2h", GCC_NOW), ("1d", GCC_NOW), ("2030-01-02T09:00:00Z", GCC_NOW), ("2030-01-02T09:00:00", GCC_NOW),
                    ("soon", GCC_NOW), ("", GCC_NOW)],
@@ -54,6 +59,15 @@ def gcc_run(fn, args):
         return ("err", type(err).__name__, str(err))
 
 
+def gcc_digest(value):
+    return hashlib.sha256(json.dumps(value, default=repr).encode()).hexdigest()
+
+
+def gcc_legacy(ns, name, args):
+    """The answer of the legacy body, or for a deleted one the golden digest taken from it (compared by digest)."""
+    return gcc_run(ns["_legacy_" + name], args)
+
+
 def gcc_stderr(fn, *args):
     buf = io.StringIO()
     with contextlib.redirect_stderr(buf):
@@ -70,8 +84,10 @@ class GccDelegates(unittest.TestCase):
         for name, cases in GCC_CASES.items():
             for args in cases:
                 new = gcc_run(self.ns[name], args)
-                old = gcc_run(self.ns["_legacy_" + name], args)
-                self.assertEqual(new, old, (name, args))
+                if name in GCC_MINE:
+                    self.assertEqual(gcc_digest(json.loads(json.dumps(new))), GCC_GOLDEN["gcc:%s:%r" % (name, args)], (name, args))
+                    continue
+                self.assertEqual(new, gcc_legacy(self.ns, name, args), (name, args))
 
     def test_the_fleetkit_function_answers(self):
         calls = []
@@ -88,9 +104,8 @@ class GccDelegates(unittest.TestCase):
     def test_refusal_is_the_daemons_error_with_the_same_message(self):
         with self.assertRaises(self.ns["ReminderError"]) as ctx:
             self.ns["parse_every"]("7m")
-        with self.assertRaises(self.ns["ReminderError"]) as legacy:
-            self.ns["_legacy_parse_every"]("7m")
-        self.assertEqual(str(ctx.exception), str(legacy.exception))
+        self.assertEqual(str(ctx.exception), gcc_run(self.ns["parse_every"], ("7m",))[2])
+        self.assertNotIn("_legacy_parse_every", self.ns)
 
     def test_resolver_caches(self):
         first = self.ns["_fleetkit_reminders"]()
@@ -109,7 +124,11 @@ class GccFallsBack(unittest.TestCase):
         for name, cases in GCC_CASES.items():
             for args in cases:
                 got, err = gcc_stderr(gcc_run, self.ns[name], args)
-                self.assertEqual(got, gcc_run(self.ns["_legacy_" + name], args))
+                if name in GCC_MINE:
+                    self.assertEqual(got[:2], ("err", "ImportError"), (name, got))   # loud, naming the fleetkit directory
+                    self.assertIn("fleetkit/", got[2])
+                else:
+                    self.assertEqual(got, gcc_legacy(self.ns, name, args))
                 self.assertEqual(err, "")
 
     def test_import_forced_to_fail_is_not_noted_when_the_package_is_absent(self):
@@ -137,9 +156,11 @@ class GccFallsBack(unittest.TestCase):
                 args = cases[0]
                 for _ in range(2):
                     got, err = gcc_stderr(gcc_run, self.ns[name], args)
-                    self.assertEqual(got, gcc_run(self.ns["_legacy_" + name], args))
-                    # the unchanged legacy grid_when calls the public parse_when, which notes its own failure too
-                    self.assertEqual(len(err.splitlines()), 2 if name == "grid_when" else 1, (name, err))
+                    if name in GCC_MINE:   # no legacy body: the failure propagates with its message and nothing is written
+                        self.assertEqual((got, err), (("err", "RuntimeError", "broken"), ""), name)
+                        continue
+                    self.assertEqual(got, gcc_legacy(self.ns, name, args))
+                    self.assertEqual(len(err.splitlines()), 1, (name, err))
                     self.assertIn(name, err)
                     self.assertIn("RuntimeError: broken", err)
         finally:
