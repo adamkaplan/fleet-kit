@@ -1,0 +1,9 @@
+name = "fleetkit-fsm"
+defaultTargets = ["FleetKitFsm"]
+
+[[lean_lib]]
+name = "FleetKitFsm"
+
+[[lean_exe]]
+name = "fsm-export"
+root = "Main"
