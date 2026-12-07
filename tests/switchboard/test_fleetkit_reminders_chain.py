@@ -23,6 +23,7 @@ RCH_ROOT = Path(__file__).resolve().parents[2]
 RCH_SRC = (RCH_ROOT / "bin" / "switchboard" / "reminders.py").read_text()
 RCH_NAMES = ("self_poll_chain", "remove_delivered", "retired_orphans", "prune_delivered_reminders")
 RCH_NOW = 1767268800.0
+RCH_PRUNED = ("prune_delivered_reminders",)   # deleted legacy bodies (Phase 3): answers are in golden/reminders_p3a.json
 RCH_SLACK = 777   # not the daemon's own value: the wrapper must pass whatever the daemon has
 
 
@@ -80,7 +81,7 @@ def rch_namespace(mod=None, registry=None):
           "_FLEETKIT_REMINDERS_CHAIN": [], "_fleetkit_note": lambda n, e: sys.stderr.write("note %s %s\n" % (n, e)),
           "_fleetkit_import": lambda cache, modname, probe: mod}
     funcs = {n.name: n for n in ast.parse(RCH_SRC).body if isinstance(n, ast.FunctionDef)}
-    for name in tuple("_legacy_" + n for n in RCH_NAMES) + RCH_NAMES + ("remove_reminders", "_via_fleetkit_chain"):
+    for name in tuple("_legacy_" + n for n in RCH_NAMES if n not in RCH_PRUNED) + RCH_NAMES + ("remove_reminders", "_via_fleetkit_chain", "_fleetkit_required"):
         exec(compile(ast.get_source_segment(RCH_SRC, funcs[name]), name, "exec"), ns)
     return ns
 
@@ -176,27 +177,21 @@ class RchParity(unittest.TestCase):
                                                   "gone": types.SimpleNamespace(session_id="sg")})
         return source, discovery, registry
 
-    def test_prune_delivered_reminders_alike(self):
-        outs = []
-        for use_mine in (False, True):
-            with tempfile.TemporaryDirectory() as tmp:
-                source, discovery, registry = self.prune_world(tmp)
-                ns = rch_namespace(registry=registry)
-                engine = RchEngine(source, {"sw": {"reminder:a"}})
-                if use_mine:
-                    got = rch_mine.prune_delivered_reminders(engine, discovery, facts_class=RchFacts, v2_error=RchV2Error, since_slack=RCH_SLACK, read_reminders=ns["read_reminders"],
-                                                             retired_orphans=ns["retired_orphans"], remove_delivered=ns["remove_delivered"])
-                else:
-                    got = ns["_legacy_prune_delivered_reminders"](engine, discovery)
-                outs.append((got, rch_files(tmp), engine.events, engine.seen, source.rearmed))
-        self.assertEqual(outs[0], outs[1])
-        self.assertEqual(outs[0][0], ["a"])
-        self.assertIn(("sw", RCH_NOW - 500 - RCH_SLACK), outs[0][3])
+    def test_prune_delivered_reminders_matches_the_golden(self):
+        gold = json.loads((RCH_ROOT / "tests" / "switchboard" / "golden" / "reminders_p3a.json").read_text())["prune"]["world"]
+        with tempfile.TemporaryDirectory() as tmp:
+            source, discovery, registry = self.prune_world(tmp)
+            ns = rch_namespace(registry=registry)
+            engine = RchEngine(source, {"sw": {"reminder:a"}})
+            got = rch_mine.prune_delivered_reminders(engine, discovery, facts_class=RchFacts, v2_error=RchV2Error, since_slack=RCH_SLACK, read_reminders=ns["read_reminders"],
+                                                     retired_orphans=ns["retired_orphans"], remove_delivered=ns["remove_delivered"])
+            seen = {"got": got, "files": {k: v.decode() for k, v in rch_files(tmp).items()}, "events": engine.events, "seen": engine.seen, "rearmed": source.rearmed}
+        self.assertEqual(json.loads(json.dumps(seen)), gold)
+        self.assertEqual(got, ["a"])
+        self.assertIn(("sw", RCH_NOW - 500 - RCH_SLACK), engine.seen)
 
     def test_prune_without_a_reminder_source_is_empty(self):
-        ns = self.legacy
         engine = types.SimpleNamespace(sources=[object()])
-        self.assertEqual(ns["_legacy_prune_delivered_reminders"](engine, None), [])
         self.assertEqual(rch_mine.prune_delivered_reminders(engine, None, facts_class=RchFacts, v2_error=RchV2Error, since_slack=1, read_reminders=None,
                                                             retired_orphans=None, remove_delivered=None), [])
 
@@ -227,7 +222,7 @@ class RchCutover(unittest.TestCase):
             self.assertIn(("sw", RCH_NOW - 500 - RCH_SLACK), engine.seen)
         text = (RCH_ROOT / "fleetkit" / "switchboard" / "reminders_chain.py").read_text()
         self.assertNotIn("SINCE_SLACK", text.replace("`since_slack`", ""))
-        self.assertIn('"since_slack": SINCE_SLACK', RCH_SRC)
+        self.assertIn('since_slack=SINCE_SLACK', RCH_SRC)
 
     def test_a_failure_before_any_write_falls_back_with_one_stderr_line(self):
         def boom(*a, **k):
@@ -242,9 +237,8 @@ class RchCutover(unittest.TestCase):
                 self.assertIsNone(ns["self_poll_chain"](tmp, "w", "w", RCH_NOW + 5000, RCH_NOW, False))
                 self.assertEqual(ns["retired_orphans"](tmp, discovery, []), [])
                 self.assertEqual(ns["remove_delivered"](tmp, ["b"], RCH_NOW)[0], ["b"])
-                self.assertEqual(ns["prune_delivered_reminders"](engine, discovery), ["a"])
             self.assertTrue(all(line.startswith("note ") for line in err.getvalue().splitlines()))
-            self.assertGreaterEqual(err.getvalue().count("boom"), 4)
+            self.assertGreaterEqual(err.getvalue().count("boom"), 3)
 
     def test_a_plain_failure_before_the_first_write_inside_fleetkit_falls_back(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -323,7 +317,6 @@ class RchCutover(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             source, discovery, registry = RchParity.prune_world(self, tmp)
             ns = rch_namespace(rch_mine, registry)
-            ns["_legacy_prune_delivered_reminders"] = lambda *a, **k: self.fail("retried")
             engine = RchEngine(source, {"sw": {"reminder:a"}}, audit_error=OSError("audit"))
             with redirect_stderr(io.StringIO()), self.assertRaises(RchReminderError):
                 ns["prune_delivered_reminders"](engine, discovery)
@@ -332,10 +325,18 @@ class RchCutover(unittest.TestCase):
 
     def test_each_real_wrapper_routes_through_the_fleetkit_wrapper_under_its_own_name(self):
         funcs = {n.name: n for n in ast.parse(RCH_SRC).body if isinstance(n, ast.FunctionDef)}
-        for name in RCH_NAMES:
+        for name in tuple(n for n in RCH_NAMES if n not in RCH_PRUNED):
             calls = [c for c in ast.walk(funcs[name]) if isinstance(c, ast.Call) and getattr(c.func, "id", "") == "_via_fleetkit_chain"]
             self.assertEqual(len(calls), 1, name)
             self.assertEqual((calls[0].args[0].value, calls[0].args[1].id), (name, "_legacy_" + name))
+
+    def test_prune_is_direct_and_fails_loudly_without_fleetkit_or_on_a_call_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source, discovery, registry = RchParity.prune_world(self, tmp)
+            engine = RchEngine(source, {"sw": {"reminder:a"}})
+            with self.assertRaisesRegex(ImportError, "fleetkit/ directory"):
+                rch_namespace(None, registry)["prune_delivered_reminders"](engine, discovery)
+            self.assertNotIn("_legacy_prune_delivered_reminders", RCH_SRC)
 
     def test_add_reminder_still_refuses_through_the_public_chain_check(self):
         funcs = {n.name: n for n in ast.parse(RCH_SRC).body if isinstance(n, ast.FunctionDef)}

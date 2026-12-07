@@ -98,16 +98,13 @@ def build(HandoffCase, FAKE_GH):
             self.assertEqual(report["peak_queued"], 8)
 
         def pure(self, old=None, new=None):
-            """The pure measuring functions of reminders.py, compiled from its text (optionally with ONE edit): a mutant of the counting, never of the file."""
-            text = (REPO / "bin" / "switchboard" / "reminders.py").read_text()
-            body = text[text.index("def _legacy_ci_time("):text.index("def _legacy_ci_queue_lines(")]
+            """The pure measuring functions of fleetkit/switchboard/ci_queue.py, compiled from its text (optionally with ONE edit): a mutant of the counting, never of the file."""
+            body = (REPO / "fleetkit" / "switchboard" / "ci_queue.py").read_text()
             if old is not None:
                 self.assertEqual(body.count(old), 1, "the mutant's anchor is not in the code: " + old)
                 body = body.replace(old, new)
             space = {"datetime": datetime, "CI_QUEUE_GATE_FEEDERS": sb.CI_QUEUE_GATE_FEEDERS}
             exec(compile(body, "ci_queue_mutant", "exec"), space)
-            for name in ("ci_queue_measure", "ci_queue_lines"):   # the legacy bodies are the ones under test
-                space[name] = space.get("_legacy_" + name)
             return space["ci_queue_measure"]
 
         def probe(self, measure):
@@ -127,22 +124,19 @@ def build(HandoffCase, FAKE_GH):
                 self.assertEqual(waits[2], 120)
 
         def test_mutant_a_job_not_started_is_dropped_from_the_peak(self):
-            _, peak = self.probe(self.pure("queued.append((_legacy_ci_time(job.get(\"created_at\")) or created, job_start))",
-                                           "job_start is not None and queued.append((_legacy_ci_time(job.get(\"created_at\")) or created, job_start))"))
+            _, peak = self.probe(self.pure("queued.append((ci_time(job.get(\"created_at\")) or created, job_start))",
+                                           "job_start is not None and queued.append((ci_time(job.get(\"created_at\")) or created, job_start))"))
             with self.assertRaisesRegex(AssertionError, "^7 != 8$"):
                 self.assertEqual(peak, 8)
 
         def pure_lines(self, old=None, new=None):
             """ci_queue_measure and ci_queue_lines compiled from the text, with ONE optional edit (a mutant of the output)."""
-            text = (REPO / "bin" / "switchboard" / "reminders.py").read_text()
-            body = text[text.index("def _legacy_ci_time("):text.index("def ci_queue_get(")]
+            body = (REPO / "fleetkit" / "switchboard" / "ci_queue.py").read_text()
             if old is not None:
                 self.assertEqual(body.count(old), 1, "the mutant's anchor is not in the code: " + old)
                 body = body.replace(old, new)
             space = {"datetime": datetime, "CI_QUEUE_GATE_FEEDERS": sb.CI_QUEUE_GATE_FEEDERS}
             exec(compile(body, "ci_queue_mutant", "exec"), space)
-            for name in ("ci_queue_measure", "ci_queue_lines"):   # the legacy bodies are the ones under test
-                space[name] = space.get("_legacy_" + name)
             return space
 
         def text_of(self, space):

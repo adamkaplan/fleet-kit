@@ -1,0 +1,2031 @@
+{
+ "_doc": "Answers of the deleted _legacy_ ci-queue and prune_delivered_reminders bodies of bin/switchboard/reminders.py, taken from the legacy bodies at commit 8b07c73c9e3143b4482cdcda20024251d05cdd6b by running /tmp/gen.py equivalent: python3 over the input tables of tests/switchboard/test_fleetkit_ci_queue.py and test_fleetkit_reminders_chain.py (the cqx_runs / prune_world fixtures).",
+ "ci_peak": {
+  "([(1, 5), (5, 9)], 0)": 1,
+  "([(1, 5), (5, 9)], 10)": 1,
+  "([(1, 5), (5, 9)], 4)": 1,
+  "([(1, 5)], 0)": 1,
+  "([(1, 5)], 10)": 1,
+  "([(1, 5)], 4)": 1,
+  "([(1, None), (2, 3), (2, None)], 0)": 1,
+  "([(1, None), (2, 3), (2, None)], 10)": 3,
+  "([(1, None), (2, 3), (2, None)], 4)": 3,
+  "([(3, 3), (1, 2)], 0)": 1,
+  "([(3, 3), (1, 2)], 10)": 1,
+  "([(3, 3), (1, 2)], 4)": 1,
+  "([], 0)": 0,
+  "([], 10)": 0,
+  "([], 4)": 0
+ },
+ "ci_time": {
+  "''": null,
+  "'2026-01-01T10:00:00+02:00'": 1767254400.0,
+  "'2026-01-01T10:00:00.5Z'": 1767261600.5,
+  "'2026-01-01T10:00:00Z'": 1767261600.0,
+  "5": null,
+  "None": null
+ },
+ "lines": {
+  "2": [
+   "run          workflow           event            wait s    run s  jobs",
+   "1            ci                 pull_request         30     1170     3",
+   "    plan x 1",
+   "    test (macos-latest) x 1",
+   "    test (ubuntu-latest) x 1",
+   "2            ci                 pull_request        120     5280     3",
+   "    ${{ matrix.os }} x 1",
+   "    lint x 1",
+   "    test (macos-latest) x 1",
+   "3            docs               push               3600        0     0",
+   "4            ?                  pull_request         60       60     1",
+   "    extra x 1",
+   "job-minutes by workflow (2h window):",
+   "    ? = 1",
+   "    ci = 106",
+   "    docs = 0",
+   "peak queued = 3",
+   "runner limit: \"observed\" ceiling of 2 concurrent jobs; published limit: \"not readable by a lane\"",
+   "repeat runs on one head: 1; draft push runs: 1",
+   "candidates (job-minutes per day):",
+   "    cut: extra = 12",
+   "    cut: test (macos-latest) = 1128",
+   "    cut: test (ubuntu-latest) = 120",
+   "    dedupe: 1 run(s) on a head that already had a run = 972",
+   "    move: macOS legs of 1 run(s) whose change touches no platform path = 168"
+  ],
+  "24": [
+   "run          workflow           event            wait s    run s  jobs",
+   "1            ci                 pull_request         30     1170     3",
+   "    plan x 1",
+   "    test (macos-latest) x 1",
+   "    test (ubuntu-latest) x 1",
+   "2            ci                 pull_request        120     5280     3",
+   "    ${{ matrix.os }} x 1",
+   "    lint x 1",
+   "    test (macos-latest) x 1",
+   "3            docs               push               3600        0     0",
+   "4            ?                  pull_request         60       60     1",
+   "    extra x 1",
+   "job-minutes by workflow (24h window):",
+   "    ? = 1",
+   "    ci = 106",
+   "    docs = 0",
+   "peak queued = 3",
+   "runner limit: \"observed\" ceiling of 2 concurrent jobs; published limit: \"not readable by a lane\"",
+   "repeat runs on one head: 1; draft push runs: 1",
+   "candidates (job-minutes per day):",
+   "    cut: extra = 1",
+   "    cut: test (macos-latest) = 94",
+   "    cut: test (ubuntu-latest) = 10",
+   "    dedupe: 1 run(s) on a head that already had a run = 81",
+   "    move: macOS legs of 1 run(s) whose change touches no platform path = 14"
+  ],
+  "empty": [
+   "run          workflow           event            wait s    run s  jobs",
+   "job-minutes by workflow (24h window):",
+   "peak queued = 0",
+   "runner limit: \"observed\" ceiling of 0 concurrent jobs; published limit: \"not readable by a lane\"",
+   "repeat runs on one head: 0; draft push runs: 0",
+   "candidates (job-minutes per day):",
+   "    dedupe: 0 run(s) on a head that already had a run = 0",
+   "    move: macOS legs of 0 run(s) whose change touches no platform path = 0"
+  ]
+ },
+ "measure": {
+  "(1, ('test (ubuntu-latest)', 'test (macos-latest)'), ())": {
+   "candidates": [
+    {
+     "job_minutes_per_day": 24,
+     "kind": "cut",
+     "what": "extra"
+    },
+    {
+     "job_minutes_per_day": 0,
+     "kind": "dedupe",
+     "what": "0 run(s) on a head that already had a run"
+    },
+    {
+     "job_minutes_per_day": 0,
+     "kind": "move",
+     "what": "macOS legs of 0 run(s) whose change touches no platform path"
+    }
+   ],
+   "draft_push_runs": 1,
+   "job_minutes_by_workflow": {
+    "?": 1,
+    "docs": 0
+   },
+   "observed_ceiling": 1,
+   "peak_queued": 1,
+   "published_limit": "not readable by a lane",
+   "repeat_runs": 0,
+   "runs": [
+    {
+     "event": "push",
+     "id": 3,
+     "job_names": {},
+     "jobs": 0,
+     "run_seconds": 0,
+     "wait_seconds": 3600,
+     "workflow": "docs"
+    },
+    {
+     "event": "pull_request",
+     "id": 4,
+     "job_names": {
+      "extra": 1
+     },
+     "jobs": 1,
+     "run_seconds": 60,
+     "wait_seconds": 60,
+     "workflow": "?"
+    }
+   ],
+   "window_hours": 1
+  },
+  "(1, ('test (ubuntu-latest)', 'test (macos-latest)'), (1, 2))": {
+   "candidates": [
+    {
+     "job_minutes_per_day": 24,
+     "kind": "cut",
+     "what": "extra"
+    },
+    {
+     "job_minutes_per_day": 0,
+     "kind": "dedupe",
+     "what": "0 run(s) on a head that already had a run"
+    },
+    {
+     "job_minutes_per_day": 0,
+     "kind": "move",
+     "what": "macOS legs of 2 run(s) whose change touches no platform path"
+    }
+   ],
+   "draft_push_runs": 1,
+   "job_minutes_by_workflow": {
+    "?": 1,
+    "docs": 0
+   },
+   "observed_ceiling": 1,
+   "peak_queued": 1,
+   "published_limit": "not readable by a lane",
+   "repeat_runs": 0,
+   "runs": [
+    {
+     "event": "push",
+     "id": 3,
+     "job_names": {},
+     "jobs": 0,
+     "run_seconds": 0,
+     "wait_seconds": 3600,
+     "workflow": "docs"
+    },
+    {
+     "event": "pull_request",
+     "id": 4,
+     "job_names": {
+      "extra": 1
+     },
+     "jobs": 1,
+     "run_seconds": 60,
+     "wait_seconds": 60,
+     "workflow": "?"
+    }
+   ],
+   "window_hours": 1
+  },
+  "(1, ('test (ubuntu-latest)', 'test (macos-latest)'), (1,))": {
+   "candidates": [
+    {
+     "job_minutes_per_day": 24,
+     "kind": "cut",
+     "what": "extra"
+    },
+    {
+     "job_minutes_per_day": 0,
+     "kind": "dedupe",
+     "what": "0 run(s) on a head that already had a run"
+    },
+    {
+     "job_minutes_per_day": 0,
+     "kind": "move",
+     "what": "macOS legs of 1 run(s) whose change touches no platform path"
+    }
+   ],
+   "draft_push_runs": 1,
+   "job_minutes_by_workflow": {
+    "?": 1,
+    "docs": 0
+   },
+   "observed_ceiling": 1,
+   "peak_queued": 1,
+   "published_limit": "not readable by a lane",
+   "repeat_runs": 0,
+   "runs": [
+    {
+     "event": "push",
+     "id": 3,
+     "job_names": {},
+     "jobs": 0,
+     "run_seconds": 0,
+     "wait_seconds": 3600,
+     "workflow": "docs"
+    },
+    {
+     "event": "pull_request",
+     "id": 4,
+     "job_names": {
+      "extra": 1
+     },
+     "jobs": 1,
+     "run_seconds": 60,
+     "wait_seconds": 60,
+     "workflow": "?"
+    }
+   ],
+   "window_hours": 1
+  },
+  "(1, (), ())": {
+   "candidates": [
+    {
+     "job_minutes_per_day": 24,
+     "kind": "cut",
+     "what": "extra"
+    },
+    {
+     "job_minutes_per_day": 0,
+     "kind": "dedupe",
+     "what": "0 run(s) on a head that already had a run"
+    },
+    {
+     "job_minutes_per_day": 0,
+     "kind": "move",
+     "what": "macOS legs of 0 run(s) whose change touches no platform path"
+    }
+   ],
+   "draft_push_runs": 1,
+   "job_minutes_by_workflow": {
+    "?": 1,
+    "docs": 0
+   },
+   "observed_ceiling": 1,
+   "peak_queued": 1,
+   "published_limit": "not readable by a lane",
+   "repeat_runs": 0,
+   "runs": [
+    {
+     "event": "push",
+     "id": 3,
+     "job_names": {},
+     "jobs": 0,
+     "run_seconds": 0,
+     "wait_seconds": 3600,
+     "workflow": "docs"
+    },
+    {
+     "event": "pull_request",
+     "id": 4,
+     "job_names": {
+      "extra": 1
+     },
+     "jobs": 1,
+     "run_seconds": 60,
+     "wait_seconds": 60,
+     "workflow": "?"
+    }
+   ],
+   "window_hours": 1
+  },
+  "(1, (), (1, 2))": {
+   "candidates": [
+    {
+     "job_minutes_per_day": 24,
+     "kind": "cut",
+     "what": "extra"
+    },
+    {
+     "job_minutes_per_day": 0,
+     "kind": "dedupe",
+     "what": "0 run(s) on a head that already had a run"
+    },
+    {
+     "job_minutes_per_day": 0,
+     "kind": "move",
+     "what": "macOS legs of 2 run(s) whose change touches no platform path"
+    }
+   ],
+   "draft_push_runs": 1,
+   "job_minutes_by_workflow": {
+    "?": 1,
+    "docs": 0
+   },
+   "observed_ceiling": 1,
+   "peak_queued": 1,
+   "published_limit": "not readable by a lane",
+   "repeat_runs": 0,
+   "runs": [
+    {
+     "event": "push",
+     "id": 3,
+     "job_names": {},
+     "jobs": 0,
+     "run_seconds": 0,
+     "wait_seconds": 3600,
+     "workflow": "docs"
+    },
+    {
+     "event": "pull_request",
+     "id": 4,
+     "job_names": {
+      "extra": 1
+     },
+     "jobs": 1,
+     "run_seconds": 60,
+     "wait_seconds": 60,
+     "workflow": "?"
+    }
+   ],
+   "window_hours": 1
+  },
+  "(1, (), (1,))": {
+   "candidates": [
+    {
+     "job_minutes_per_day": 24,
+     "kind": "cut",
+     "what": "extra"
+    },
+    {
+     "job_minutes_per_day": 0,
+     "kind": "dedupe",
+     "what": "0 run(s) on a head that already had a run"
+    },
+    {
+     "job_minutes_per_day": 0,
+     "kind": "move",
+     "what": "macOS legs of 1 run(s) whose change touches no platform path"
+    }
+   ],
+   "draft_push_runs": 1,
+   "job_minutes_by_workflow": {
+    "?": 1,
+    "docs": 0
+   },
+   "observed_ceiling": 1,
+   "peak_queued": 1,
+   "published_limit": "not readable by a lane",
+   "repeat_runs": 0,
+   "runs": [
+    {
+     "event": "push",
+     "id": 3,
+     "job_names": {},
+     "jobs": 0,
+     "run_seconds": 0,
+     "wait_seconds": 3600,
+     "workflow": "docs"
+    },
+    {
+     "event": "pull_request",
+     "id": 4,
+     "job_names": {
+      "extra": 1
+     },
+     "jobs": 1,
+     "run_seconds": 60,
+     "wait_seconds": 60,
+     "workflow": "?"
+    }
+   ],
+   "window_hours": 1
+  },
+  "(2, ('test (ubuntu-latest)', 'test (macos-latest)'), ())": {
+   "candidates": [
+    {
+     "job_minutes_per_day": 12,
+     "kind": "cut",
+     "what": "extra"
+    },
+    {
+     "job_minutes_per_day": 972,
+     "kind": "dedupe",
+     "what": "1 run(s) on a head that already had a run"
+    },
+    {
+     "job_minutes_per_day": 0,
+     "kind": "move",
+     "what": "macOS legs of 0 run(s) whose change touches no platform path"
+    }
+   ],
+   "draft_push_runs": 1,
+   "job_minutes_by_workflow": {
+    "?": 1,
+    "ci": 106,
+    "docs": 0
+   },
+   "observed_ceiling": 2,
+   "peak_queued": 3,
+   "published_limit": "not readable by a lane",
+   "repeat_runs": 1,
+   "runs": [
+    {
+     "event": "pull_request",
+     "id": 1,
+     "job_names": {
+      "plan": 1,
+      "test (macos-latest)": 1,
+      "test (ubuntu-latest)": 1
+     },
+     "jobs": 3,
+     "run_seconds": 1170,
+     "wait_seconds": 30,
+     "workflow": "ci"
+    },
+    {
+     "event": "pull_request",
+     "id": 2,
+     "job_names": {
+      "${{ matrix.os }}": 1,
+      "lint": 1,
+      "test (macos-latest)": 1
+     },
+     "jobs": 3,
+     "run_seconds": 5280,
+     "wait_seconds": 120,
+     "workflow": "ci"
+    },
+    {
+     "event": "push",
+     "id": 3,
+     "job_names": {},
+     "jobs": 0,
+     "run_seconds": 0,
+     "wait_seconds": 3600,
+     "workflow": "docs"
+    },
+    {
+     "event": "pull_request",
+     "id": 4,
+     "job_names": {
+      "extra": 1
+     },
+     "jobs": 1,
+     "run_seconds": 60,
+     "wait_seconds": 60,
+     "workflow": "?"
+    }
+   ],
+   "window_hours": 2
+  },
+  "(2, ('test (ubuntu-latest)', 'test (macos-latest)'), (1, 2))": {
+   "candidates": [
+    {
+     "job_minutes_per_day": 12,
+     "kind": "cut",
+     "what": "extra"
+    },
+    {
+     "job_minutes_per_day": 972,
+     "kind": "dedupe",
+     "what": "1 run(s) on a head that already had a run"
+    },
+    {
+     "job_minutes_per_day": 1128,
+     "kind": "move",
+     "what": "macOS legs of 2 run(s) whose change touches no platform path"
+    }
+   ],
+   "draft_push_runs": 1,
+   "job_minutes_by_workflow": {
+    "?": 1,
+    "ci": 106,
+    "docs": 0
+   },
+   "observed_ceiling": 2,
+   "peak_queued": 3,
+   "published_limit": "not readable by a lane",
+   "repeat_runs": 1,
+   "runs": [
+    {
+     "event": "pull_request",
+     "id": 1,
+     "job_names": {
+      "plan": 1,
+      "test (macos-latest)": 1,
+      "test (ubuntu-latest)": 1
+     },
+     "jobs": 3,
+     "run_seconds": 1170,
+     "wait_seconds": 30,
+     "workflow": "ci"
+    },
+    {
+     "event": "pull_request",
+     "id": 2,
+     "job_names": {
+      "${{ matrix.os }}": 1,
+      "lint": 1,
+      "test (macos-latest)": 1
+     },
+     "jobs": 3,
+     "run_seconds": 5280,
+     "wait_seconds": 120,
+     "workflow": "ci"
+    },
+    {
+     "event": "push",
+     "id": 3,
+     "job_names": {},
+     "jobs": 0,
+     "run_seconds": 0,
+     "wait_seconds": 3600,
+     "workflow": "docs"
+    },
+    {
+     "event": "pull_request",
+     "id": 4,
+     "job_names": {
+      "extra": 1
+     },
+     "jobs": 1,
+     "run_seconds": 60,
+     "wait_seconds": 60,
+     "workflow": "?"
+    }
+   ],
+   "window_hours": 2
+  },
+  "(2, ('test (ubuntu-latest)', 'test (macos-latest)'), (1,))": {
+   "candidates": [
+    {
+     "job_minutes_per_day": 12,
+     "kind": "cut",
+     "what": "extra"
+    },
+    {
+     "job_minutes_per_day": 972,
+     "kind": "dedupe",
+     "what": "1 run(s) on a head that already had a run"
+    },
+    {
+     "job_minutes_per_day": 168,
+     "kind": "move",
+     "what": "macOS legs of 1 run(s) whose change touches no platform path"
+    }
+   ],
+   "draft_push_runs": 1,
+   "job_minutes_by_workflow": {
+    "?": 1,
+    "ci": 106,
+    "docs": 0
+   },
+   "observed_ceiling": 2,
+   "peak_queued": 3,
+   "published_limit": "not readable by a lane",
+   "repeat_runs": 1,
+   "runs": [
+    {
+     "event": "pull_request",
+     "id": 1,
+     "job_names": {
+      "plan": 1,
+      "test (macos-latest)": 1,
+      "test (ubuntu-latest)": 1
+     },
+     "jobs": 3,
+     "run_seconds": 1170,
+     "wait_seconds": 30,
+     "workflow": "ci"
+    },
+    {
+     "event": "pull_request",
+     "id": 2,
+     "job_names": {
+      "${{ matrix.os }}": 1,
+      "lint": 1,
+      "test (macos-latest)": 1
+     },
+     "jobs": 3,
+     "run_seconds": 5280,
+     "wait_seconds": 120,
+     "workflow": "ci"
+    },
+    {
+     "event": "push",
+     "id": 3,
+     "job_names": {},
+     "jobs": 0,
+     "run_seconds": 0,
+     "wait_seconds": 3600,
+     "workflow": "docs"
+    },
+    {
+     "event": "pull_request",
+     "id": 4,
+     "job_names": {
+      "extra": 1
+     },
+     "jobs": 1,
+     "run_seconds": 60,
+     "wait_seconds": 60,
+     "workflow": "?"
+    }
+   ],
+   "window_hours": 2
+  },
+  "(2, (), ())": {
+   "candidates": [
+    {
+     "job_minutes_per_day": 12,
+     "kind": "cut",
+     "what": "extra"
+    },
+    {
+     "job_minutes_per_day": 1128,
+     "kind": "cut",
+     "what": "test (macos-latest)"
+    },
+    {
+     "job_minutes_per_day": 120,
+     "kind": "cut",
+     "what": "test (ubuntu-latest)"
+    },
+    {
+     "job_minutes_per_day": 972,
+     "kind": "dedupe",
+     "what": "1 run(s) on a head that already had a run"
+    },
+    {
+     "job_minutes_per_day": 0,
+     "kind": "move",
+     "what": "macOS legs of 0 run(s) whose change touches no platform path"
+    }
+   ],
+   "draft_push_runs": 1,
+   "job_minutes_by_workflow": {
+    "?": 1,
+    "ci": 106,
+    "docs": 0
+   },
+   "observed_ceiling": 2,
+   "peak_queued": 3,
+   "published_limit": "not readable by a lane",
+   "repeat_runs": 1,
+   "runs": [
+    {
+     "event": "pull_request",
+     "id": 1,
+     "job_names": {
+      "plan": 1,
+      "test (macos-latest)": 1,
+      "test (ubuntu-latest)": 1
+     },
+     "jobs": 3,
+     "run_seconds": 1170,
+     "wait_seconds": 30,
+     "workflow": "ci"
+    },
+    {
+     "event": "pull_request",
+     "id": 2,
+     "job_names": {
+      "${{ matrix.os }}": 1,
+      "lint": 1,
+      "test (macos-latest)": 1
+     },
+     "jobs": 3,
+     "run_seconds": 5280,
+     "wait_seconds": 120,
+     "workflow": "ci"
+    },
+    {
+     "event": "push",
+     "id": 3,
+     "job_names": {},
+     "jobs": 0,
+     "run_seconds": 0,
+     "wait_seconds": 3600,
+     "workflow": "docs"
+    },
+    {
+     "event": "pull_request",
+     "id": 4,
+     "job_names": {
+      "extra": 1
+     },
+     "jobs": 1,
+     "run_seconds": 60,
+     "wait_seconds": 60,
+     "workflow": "?"
+    }
+   ],
+   "window_hours": 2
+  },
+  "(2, (), (1, 2))": {
+   "candidates": [
+    {
+     "job_minutes_per_day": 12,
+     "kind": "cut",
+     "what": "extra"
+    },
+    {
+     "job_minutes_per_day": 1128,
+     "kind": "cut",
+     "what": "test (macos-latest)"
+    },
+    {
+     "job_minutes_per_day": 120,
+     "kind": "cut",
+     "what": "test (ubuntu-latest)"
+    },
+    {
+     "job_minutes_per_day": 972,
+     "kind": "dedupe",
+     "what": "1 run(s) on a head that already had a run"
+    },
+    {
+     "job_minutes_per_day": 1128,
+     "kind": "move",
+     "what": "macOS legs of 2 run(s) whose change touches no platform path"
+    }
+   ],
+   "draft_push_runs": 1,
+   "job_minutes_by_workflow": {
+    "?": 1,
+    "ci": 106,
+    "docs": 0
+   },
+   "observed_ceiling": 2,
+   "peak_queued": 3,
+   "published_limit": "not readable by a lane",
+   "repeat_runs": 1,
+   "runs": [
+    {
+     "event": "pull_request",
+     "id": 1,
+     "job_names": {
+      "plan": 1,
+      "test (macos-latest)": 1,
+      "test (ubuntu-latest)": 1
+     },
+     "jobs": 3,
+     "run_seconds": 1170,
+     "wait_seconds": 30,
+     "workflow": "ci"
+    },
+    {
+     "event": "pull_request",
+     "id": 2,
+     "job_names": {
+      "${{ matrix.os }}": 1,
+      "lint": 1,
+      "test (macos-latest)": 1
+     },
+     "jobs": 3,
+     "run_seconds": 5280,
+     "wait_seconds": 120,
+     "workflow": "ci"
+    },
+    {
+     "event": "push",
+     "id": 3,
+     "job_names": {},
+     "jobs": 0,
+     "run_seconds": 0,
+     "wait_seconds": 3600,
+     "workflow": "docs"
+    },
+    {
+     "event": "pull_request",
+     "id": 4,
+     "job_names": {
+      "extra": 1
+     },
+     "jobs": 1,
+     "run_seconds": 60,
+     "wait_seconds": 60,
+     "workflow": "?"
+    }
+   ],
+   "window_hours": 2
+  },
+  "(2, (), (1,))": {
+   "candidates": [
+    {
+     "job_minutes_per_day": 12,
+     "kind": "cut",
+     "what": "extra"
+    },
+    {
+     "job_minutes_per_day": 1128,
+     "kind": "cut",
+     "what": "test (macos-latest)"
+    },
+    {
+     "job_minutes_per_day": 120,
+     "kind": "cut",
+     "what": "test (ubuntu-latest)"
+    },
+    {
+     "job_minutes_per_day": 972,
+     "kind": "dedupe",
+     "what": "1 run(s) on a head that already had a run"
+    },
+    {
+     "job_minutes_per_day": 168,
+     "kind": "move",
+     "what": "macOS legs of 1 run(s) whose change touches no platform path"
+    }
+   ],
+   "draft_push_runs": 1,
+   "job_minutes_by_workflow": {
+    "?": 1,
+    "ci": 106,
+    "docs": 0
+   },
+   "observed_ceiling": 2,
+   "peak_queued": 3,
+   "published_limit": "not readable by a lane",
+   "repeat_runs": 1,
+   "runs": [
+    {
+     "event": "pull_request",
+     "id": 1,
+     "job_names": {
+      "plan": 1,
+      "test (macos-latest)": 1,
+      "test (ubuntu-latest)": 1
+     },
+     "jobs": 3,
+     "run_seconds": 1170,
+     "wait_seconds": 30,
+     "workflow": "ci"
+    },
+    {
+     "event": "pull_request",
+     "id": 2,
+     "job_names": {
+      "${{ matrix.os }}": 1,
+      "lint": 1,
+      "test (macos-latest)": 1
+     },
+     "jobs": 3,
+     "run_seconds": 5280,
+     "wait_seconds": 120,
+     "workflow": "ci"
+    },
+    {
+     "event": "push",
+     "id": 3,
+     "job_names": {},
+     "jobs": 0,
+     "run_seconds": 0,
+     "wait_seconds": 3600,
+     "workflow": "docs"
+    },
+    {
+     "event": "pull_request",
+     "id": 4,
+     "job_names": {
+      "extra": 1
+     },
+     "jobs": 1,
+     "run_seconds": 60,
+     "wait_seconds": 60,
+     "workflow": "?"
+    }
+   ],
+   "window_hours": 2
+  },
+  "(2160, ('test (ubuntu-latest)', 'test (macos-latest)'), ())": {
+   "candidates": [
+    {
+     "job_minutes_per_day": 0,
+     "kind": "cut",
+     "what": "extra"
+    },
+    {
+     "job_minutes_per_day": 1,
+     "kind": "dedupe",
+     "what": "1 run(s) on a head that already had a run"
+    },
+    {
+     "job_minutes_per_day": 0,
+     "kind": "move",
+     "what": "macOS legs of 0 run(s) whose change touches no platform path"
+    }
+   ],
+   "draft_push_runs": 1,
+   "job_minutes_by_workflow": {
+    "?": 1,
+    "ci": 106,
+    "docs": 0
+   },
+   "observed_ceiling": 2,
+   "peak_queued": 3,
+   "published_limit": "not readable by a lane",
+   "repeat_runs": 1,
+   "runs": [
+    {
+     "event": "push",
+     "id": 5,
+     "job_names": {},
+     "jobs": 0,
+     "run_seconds": 0,
+     "wait_seconds": 2721600,
+     "workflow": "ci"
+    },
+    {
+     "event": "pull_request",
+     "id": 1,
+     "job_names": {
+      "plan": 1,
+      "test (macos-latest)": 1,
+      "test (ubuntu-latest)": 1
+     },
+     "jobs": 3,
+     "run_seconds": 1170,
+     "wait_seconds": 30,
+     "workflow": "ci"
+    },
+    {
+     "event": "pull_request",
+     "id": 2,
+     "job_names": {
+      "${{ matrix.os }}": 1,
+      "lint": 1,
+      "test (macos-latest)": 1
+     },
+     "jobs": 3,
+     "run_seconds": 5280,
+     "wait_seconds": 120,
+     "workflow": "ci"
+    },
+    {
+     "event": "push",
+     "id": 3,
+     "job_names": {},
+     "jobs": 0,
+     "run_seconds": 0,
+     "wait_seconds": 3600,
+     "workflow": "docs"
+    },
+    {
+     "event": "pull_request",
+     "id": 4,
+     "job_names": {
+      "extra": 1
+     },
+     "jobs": 1,
+     "run_seconds": 60,
+     "wait_seconds": 60,
+     "workflow": "?"
+    }
+   ],
+   "window_hours": 2160
+  },
+  "(2160, ('test (ubuntu-latest)', 'test (macos-latest)'), (1, 2))": {
+   "candidates": [
+    {
+     "job_minutes_per_day": 0,
+     "kind": "cut",
+     "what": "extra"
+    },
+    {
+     "job_minutes_per_day": 1,
+     "kind": "dedupe",
+     "what": "1 run(s) on a head that already had a run"
+    },
+    {
+     "job_minutes_per_day": 1,
+     "kind": "move",
+     "what": "macOS legs of 2 run(s) whose change touches no platform path"
+    }
+   ],
+   "draft_push_runs": 1,
+   "job_minutes_by_workflow": {
+    "?": 1,
+    "ci": 106,
+    "docs": 0
+   },
+   "observed_ceiling": 2,
+   "peak_queued": 3,
+   "published_limit": "not readable by a lane",
+   "repeat_runs": 1,
+   "runs": [
+    {
+     "event": "push",
+     "id": 5,
+     "job_names": {},
+     "jobs": 0,
+     "run_seconds": 0,
+     "wait_seconds": 2721600,
+     "workflow": "ci"
+    },
+    {
+     "event": "pull_request",
+     "id": 1,
+     "job_names": {
+      "plan": 1,
+      "test (macos-latest)": 1,
+      "test (ubuntu-latest)": 1
+     },
+     "jobs": 3,
+     "run_seconds": 1170,
+     "wait_seconds": 30,
+     "workflow": "ci"
+    },
+    {
+     "event": "pull_request",
+     "id": 2,
+     "job_names": {
+      "${{ matrix.os }}": 1,
+      "lint": 1,
+      "test (macos-latest)": 1
+     },
+     "jobs": 3,
+     "run_seconds": 5280,
+     "wait_seconds": 120,
+     "workflow": "ci"
+    },
+    {
+     "event": "push",
+     "id": 3,
+     "job_names": {},
+     "jobs": 0,
+     "run_seconds": 0,
+     "wait_seconds": 3600,
+     "workflow": "docs"
+    },
+    {
+     "event": "pull_request",
+     "id": 4,
+     "job_names": {
+      "extra": 1
+     },
+     "jobs": 1,
+     "run_seconds": 60,
+     "wait_seconds": 60,
+     "workflow": "?"
+    }
+   ],
+   "window_hours": 2160
+  },
+  "(2160, ('test (ubuntu-latest)', 'test (macos-latest)'), (1,))": {
+   "candidates": [
+    {
+     "job_minutes_per_day": 0,
+     "kind": "cut",
+     "what": "extra"
+    },
+    {
+     "job_minutes_per_day": 1,
+     "kind": "dedupe",
+     "what": "1 run(s) on a head that already had a run"
+    },
+    {
+     "job_minutes_per_day": 0,
+     "kind": "move",
+     "what": "macOS legs of 1 run(s) whose change touches no platform path"
+    }
+   ],
+   "draft_push_runs": 1,
+   "job_minutes_by_workflow": {
+    "?": 1,
+    "ci": 106,
+    "docs": 0
+   },
+   "observed_ceiling": 2,
+   "peak_queued": 3,
+   "published_limit": "not readable by a lane",
+   "repeat_runs": 1,
+   "runs": [
+    {
+     "event": "push",
+     "id": 5,
+     "job_names": {},
+     "jobs": 0,
+     "run_seconds": 0,
+     "wait_seconds": 2721600,
+     "workflow": "ci"
+    },
+    {
+     "event": "pull_request",
+     "id": 1,
+     "job_names": {
+      "plan": 1,
+      "test (macos-latest)": 1,
+      "test (ubuntu-latest)": 1
+     },
+     "jobs": 3,
+     "run_seconds": 1170,
+     "wait_seconds": 30,
+     "workflow": "ci"
+    },
+    {
+     "event": "pull_request",
+     "id": 2,
+     "job_names": {
+      "${{ matrix.os }}": 1,
+      "lint": 1,
+      "test (macos-latest)": 1
+     },
+     "jobs": 3,
+     "run_seconds": 5280,
+     "wait_seconds": 120,
+     "workflow": "ci"
+    },
+    {
+     "event": "push",
+     "id": 3,
+     "job_names": {},
+     "jobs": 0,
+     "run_seconds": 0,
+     "wait_seconds": 3600,
+     "workflow": "docs"
+    },
+    {
+     "event": "pull_request",
+     "id": 4,
+     "job_names": {
+      "extra": 1
+     },
+     "jobs": 1,
+     "run_seconds": 60,
+     "wait_seconds": 60,
+     "workflow": "?"
+    }
+   ],
+   "window_hours": 2160
+  },
+  "(2160, (), ())": {
+   "candidates": [
+    {
+     "job_minutes_per_day": 0,
+     "kind": "cut",
+     "what": "extra"
+    },
+    {
+     "job_minutes_per_day": 1,
+     "kind": "cut",
+     "what": "test (macos-latest)"
+    },
+    {
+     "job_minutes_per_day": 0,
+     "kind": "cut",
+     "what": "test (ubuntu-latest)"
+    },
+    {
+     "job_minutes_per_day": 1,
+     "kind": "dedupe",
+     "what": "1 run(s) on a head that already had a run"
+    },
+    {
+     "job_minutes_per_day": 0,
+     "kind": "move",
+     "what": "macOS legs of 0 run(s) whose change touches no platform path"
+    }
+   ],
+   "draft_push_runs": 1,
+   "job_minutes_by_workflow": {
+    "?": 1,
+    "ci": 106,
+    "docs": 0
+   },
+   "observed_ceiling": 2,
+   "peak_queued": 3,
+   "published_limit": "not readable by a lane",
+   "repeat_runs": 1,
+   "runs": [
+    {
+     "event": "push",
+     "id": 5,
+     "job_names": {},
+     "jobs": 0,
+     "run_seconds": 0,
+     "wait_seconds": 2721600,
+     "workflow": "ci"
+    },
+    {
+     "event": "pull_request",
+     "id": 1,
+     "job_names": {
+      "plan": 1,
+      "test (macos-latest)": 1,
+      "test (ubuntu-latest)": 1
+     },
+     "jobs": 3,
+     "run_seconds": 1170,
+     "wait_seconds": 30,
+     "workflow": "ci"
+    },
+    {
+     "event": "pull_request",
+     "id": 2,
+     "job_names": {
+      "${{ matrix.os }}": 1,
+      "lint": 1,
+      "test (macos-latest)": 1
+     },
+     "jobs": 3,
+     "run_seconds": 5280,
+     "wait_seconds": 120,
+     "workflow": "ci"
+    },
+    {
+     "event": "push",
+     "id": 3,
+     "job_names": {},
+     "jobs": 0,
+     "run_seconds": 0,
+     "wait_seconds": 3600,
+     "workflow": "docs"
+    },
+    {
+     "event": "pull_request",
+     "id": 4,
+     "job_names": {
+      "extra": 1
+     },
+     "jobs": 1,
+     "run_seconds": 60,
+     "wait_seconds": 60,
+     "workflow": "?"
+    }
+   ],
+   "window_hours": 2160
+  },
+  "(2160, (), (1, 2))": {
+   "candidates": [
+    {
+     "job_minutes_per_day": 0,
+     "kind": "cut",
+     "what": "extra"
+    },
+    {
+     "job_minutes_per_day": 1,
+     "kind": "cut",
+     "what": "test (macos-latest)"
+    },
+    {
+     "job_minutes_per_day": 0,
+     "kind": "cut",
+     "what": "test (ubuntu-latest)"
+    },
+    {
+     "job_minutes_per_day": 1,
+     "kind": "dedupe",
+     "what": "1 run(s) on a head that already had a run"
+    },
+    {
+     "job_minutes_per_day": 1,
+     "kind": "move",
+     "what": "macOS legs of 2 run(s) whose change touches no platform path"
+    }
+   ],
+   "draft_push_runs": 1,
+   "job_minutes_by_workflow": {
+    "?": 1,
+    "ci": 106,
+    "docs": 0
+   },
+   "observed_ceiling": 2,
+   "peak_queued": 3,
+   "published_limit": "not readable by a lane",
+   "repeat_runs": 1,
+   "runs": [
+    {
+     "event": "push",
+     "id": 5,
+     "job_names": {},
+     "jobs": 0,
+     "run_seconds": 0,
+     "wait_seconds": 2721600,
+     "workflow": "ci"
+    },
+    {
+     "event": "pull_request",
+     "id": 1,
+     "job_names": {
+      "plan": 1,
+      "test (macos-latest)": 1,
+      "test (ubuntu-latest)": 1
+     },
+     "jobs": 3,
+     "run_seconds": 1170,
+     "wait_seconds": 30,
+     "workflow": "ci"
+    },
+    {
+     "event": "pull_request",
+     "id": 2,
+     "job_names": {
+      "${{ matrix.os }}": 1,
+      "lint": 1,
+      "test (macos-latest)": 1
+     },
+     "jobs": 3,
+     "run_seconds": 5280,
+     "wait_seconds": 120,
+     "workflow": "ci"
+    },
+    {
+     "event": "push",
+     "id": 3,
+     "job_names": {},
+     "jobs": 0,
+     "run_seconds": 0,
+     "wait_seconds": 3600,
+     "workflow": "docs"
+    },
+    {
+     "event": "pull_request",
+     "id": 4,
+     "job_names": {
+      "extra": 1
+     },
+     "jobs": 1,
+     "run_seconds": 60,
+     "wait_seconds": 60,
+     "workflow": "?"
+    }
+   ],
+   "window_hours": 2160
+  },
+  "(2160, (), (1,))": {
+   "candidates": [
+    {
+     "job_minutes_per_day": 0,
+     "kind": "cut",
+     "what": "extra"
+    },
+    {
+     "job_minutes_per_day": 1,
+     "kind": "cut",
+     "what": "test (macos-latest)"
+    },
+    {
+     "job_minutes_per_day": 0,
+     "kind": "cut",
+     "what": "test (ubuntu-latest)"
+    },
+    {
+     "job_minutes_per_day": 1,
+     "kind": "dedupe",
+     "what": "1 run(s) on a head that already had a run"
+    },
+    {
+     "job_minutes_per_day": 0,
+     "kind": "move",
+     "what": "macOS legs of 1 run(s) whose change touches no platform path"
+    }
+   ],
+   "draft_push_runs": 1,
+   "job_minutes_by_workflow": {
+    "?": 1,
+    "ci": 106,
+    "docs": 0
+   },
+   "observed_ceiling": 2,
+   "peak_queued": 3,
+   "published_limit": "not readable by a lane",
+   "repeat_runs": 1,
+   "runs": [
+    {
+     "event": "push",
+     "id": 5,
+     "job_names": {},
+     "jobs": 0,
+     "run_seconds": 0,
+     "wait_seconds": 2721600,
+     "workflow": "ci"
+    },
+    {
+     "event": "pull_request",
+     "id": 1,
+     "job_names": {
+      "plan": 1,
+      "test (macos-latest)": 1,
+      "test (ubuntu-latest)": 1
+     },
+     "jobs": 3,
+     "run_seconds": 1170,
+     "wait_seconds": 30,
+     "workflow": "ci"
+    },
+    {
+     "event": "pull_request",
+     "id": 2,
+     "job_names": {
+      "${{ matrix.os }}": 1,
+      "lint": 1,
+      "test (macos-latest)": 1
+     },
+     "jobs": 3,
+     "run_seconds": 5280,
+     "wait_seconds": 120,
+     "workflow": "ci"
+    },
+    {
+     "event": "push",
+     "id": 3,
+     "job_names": {},
+     "jobs": 0,
+     "run_seconds": 0,
+     "wait_seconds": 3600,
+     "workflow": "docs"
+    },
+    {
+     "event": "pull_request",
+     "id": 4,
+     "job_names": {
+      "extra": 1
+     },
+     "jobs": 1,
+     "run_seconds": 60,
+     "wait_seconds": 60,
+     "workflow": "?"
+    }
+   ],
+   "window_hours": 2160
+  },
+  "(24, ('test (ubuntu-latest)', 'test (macos-latest)'), ())": {
+   "candidates": [
+    {
+     "job_minutes_per_day": 1,
+     "kind": "cut",
+     "what": "extra"
+    },
+    {
+     "job_minutes_per_day": 81,
+     "kind": "dedupe",
+     "what": "1 run(s) on a head that already had a run"
+    },
+    {
+     "job_minutes_per_day": 0,
+     "kind": "move",
+     "what": "macOS legs of 0 run(s) whose change touches no platform path"
+    }
+   ],
+   "draft_push_runs": 1,
+   "job_minutes_by_workflow": {
+    "?": 1,
+    "ci": 106,
+    "docs": 0
+   },
+   "observed_ceiling": 2,
+   "peak_queued": 3,
+   "published_limit": "not readable by a lane",
+   "repeat_runs": 1,
+   "runs": [
+    {
+     "event": "pull_request",
+     "id": 1,
+     "job_names": {
+      "plan": 1,
+      "test (macos-latest)": 1,
+      "test (ubuntu-latest)": 1
+     },
+     "jobs": 3,
+     "run_seconds": 1170,
+     "wait_seconds": 30,
+     "workflow": "ci"
+    },
+    {
+     "event": "pull_request",
+     "id": 2,
+     "job_names": {
+      "${{ matrix.os }}": 1,
+      "lint": 1,
+      "test (macos-latest)": 1
+     },
+     "jobs": 3,
+     "run_seconds": 5280,
+     "wait_seconds": 120,
+     "workflow": "ci"
+    },
+    {
+     "event": "push",
+     "id": 3,
+     "job_names": {},
+     "jobs": 0,
+     "run_seconds": 0,
+     "wait_seconds": 3600,
+     "workflow": "docs"
+    },
+    {
+     "event": "pull_request",
+     "id": 4,
+     "job_names": {
+      "extra": 1
+     },
+     "jobs": 1,
+     "run_seconds": 60,
+     "wait_seconds": 60,
+     "workflow": "?"
+    }
+   ],
+   "window_hours": 24
+  },
+  "(24, ('test (ubuntu-latest)', 'test (macos-latest)'), (1, 2))": {
+   "candidates": [
+    {
+     "job_minutes_per_day": 1,
+     "kind": "cut",
+     "what": "extra"
+    },
+    {
+     "job_minutes_per_day": 81,
+     "kind": "dedupe",
+     "what": "1 run(s) on a head that already had a run"
+    },
+    {
+     "job_minutes_per_day": 94,
+     "kind": "move",
+     "what": "macOS legs of 2 run(s) whose change touches no platform path"
+    }
+   ],
+   "draft_push_runs": 1,
+   "job_minutes_by_workflow": {
+    "?": 1,
+    "ci": 106,
+    "docs": 0
+   },
+   "observed_ceiling": 2,
+   "peak_queued": 3,
+   "published_limit": "not readable by a lane",
+   "repeat_runs": 1,
+   "runs": [
+    {
+     "event": "pull_request",
+     "id": 1,
+     "job_names": {
+      "plan": 1,
+      "test (macos-latest)": 1,
+      "test (ubuntu-latest)": 1
+     },
+     "jobs": 3,
+     "run_seconds": 1170,
+     "wait_seconds": 30,
+     "workflow": "ci"
+    },
+    {
+     "event": "pull_request",
+     "id": 2,
+     "job_names": {
+      "${{ matrix.os }}": 1,
+      "lint": 1,
+      "test (macos-latest)": 1
+     },
+     "jobs": 3,
+     "run_seconds": 5280,
+     "wait_seconds": 120,
+     "workflow": "ci"
+    },
+    {
+     "event": "push",
+     "id": 3,
+     "job_names": {},
+     "jobs": 0,
+     "run_seconds": 0,
+     "wait_seconds": 3600,
+     "workflow": "docs"
+    },
+    {
+     "event": "pull_request",
+     "id": 4,
+     "job_names": {
+      "extra": 1
+     },
+     "jobs": 1,
+     "run_seconds": 60,
+     "wait_seconds": 60,
+     "workflow": "?"
+    }
+   ],
+   "window_hours": 24
+  },
+  "(24, ('test (ubuntu-latest)', 'test (macos-latest)'), (1,))": {
+   "candidates": [
+    {
+     "job_minutes_per_day": 1,
+     "kind": "cut",
+     "what": "extra"
+    },
+    {
+     "job_minutes_per_day": 81,
+     "kind": "dedupe",
+     "what": "1 run(s) on a head that already had a run"
+    },
+    {
+     "job_minutes_per_day": 14,
+     "kind": "move",
+     "what": "macOS legs of 1 run(s) whose change touches no platform path"
+    }
+   ],
+   "draft_push_runs": 1,
+   "job_minutes_by_workflow": {
+    "?": 1,
+    "ci": 106,
+    "docs": 0
+   },
+   "observed_ceiling": 2,
+   "peak_queued": 3,
+   "published_limit": "not readable by a lane",
+   "repeat_runs": 1,
+   "runs": [
+    {
+     "event": "pull_request",
+     "id": 1,
+     "job_names": {
+      "plan": 1,
+      "test (macos-latest)": 1,
+      "test (ubuntu-latest)": 1
+     },
+     "jobs": 3,
+     "run_seconds": 1170,
+     "wait_seconds": 30,
+     "workflow": "ci"
+    },
+    {
+     "event": "pull_request",
+     "id": 2,
+     "job_names": {
+      "${{ matrix.os }}": 1,
+      "lint": 1,
+      "test (macos-latest)": 1
+     },
+     "jobs": 3,
+     "run_seconds": 5280,
+     "wait_seconds": 120,
+     "workflow": "ci"
+    },
+    {
+     "event": "push",
+     "id": 3,
+     "job_names": {},
+     "jobs": 0,
+     "run_seconds": 0,
+     "wait_seconds": 3600,
+     "workflow": "docs"
+    },
+    {
+     "event": "pull_request",
+     "id": 4,
+     "job_names": {
+      "extra": 1
+     },
+     "jobs": 1,
+     "run_seconds": 60,
+     "wait_seconds": 60,
+     "workflow": "?"
+    }
+   ],
+   "window_hours": 24
+  },
+  "(24, (), ())": {
+   "candidates": [
+    {
+     "job_minutes_per_day": 1,
+     "kind": "cut",
+     "what": "extra"
+    },
+    {
+     "job_minutes_per_day": 94,
+     "kind": "cut",
+     "what": "test (macos-latest)"
+    },
+    {
+     "job_minutes_per_day": 10,
+     "kind": "cut",
+     "what": "test (ubuntu-latest)"
+    },
+    {
+     "job_minutes_per_day": 81,
+     "kind": "dedupe",
+     "what": "1 run(s) on a head that already had a run"
+    },
+    {
+     "job_minutes_per_day": 0,
+     "kind": "move",
+     "what": "macOS legs of 0 run(s) whose change touches no platform path"
+    }
+   ],
+   "draft_push_runs": 1,
+   "job_minutes_by_workflow": {
+    "?": 1,
+    "ci": 106,
+    "docs": 0
+   },
+   "observed_ceiling": 2,
+   "peak_queued": 3,
+   "published_limit": "not readable by a lane",
+   "repeat_runs": 1,
+   "runs": [
+    {
+     "event": "pull_request",
+     "id": 1,
+     "job_names": {
+      "plan": 1,
+      "test (macos-latest)": 1,
+      "test (ubuntu-latest)": 1
+     },
+     "jobs": 3,
+     "run_seconds": 1170,
+     "wait_seconds": 30,
+     "workflow": "ci"
+    },
+    {
+     "event": "pull_request",
+     "id": 2,
+     "job_names": {
+      "${{ matrix.os }}": 1,
+      "lint": 1,
+      "test (macos-latest)": 1
+     },
+     "jobs": 3,
+     "run_seconds": 5280,
+     "wait_seconds": 120,
+     "workflow": "ci"
+    },
+    {
+     "event": "push",
+     "id": 3,
+     "job_names": {},
+     "jobs": 0,
+     "run_seconds": 0,
+     "wait_seconds": 3600,
+     "workflow": "docs"
+    },
+    {
+     "event": "pull_request",
+     "id": 4,
+     "job_names": {
+      "extra": 1
+     },
+     "jobs": 1,
+     "run_seconds": 60,
+     "wait_seconds": 60,
+     "workflow": "?"
+    }
+   ],
+   "window_hours": 24
+  },
+  "(24, (), (1, 2))": {
+   "candidates": [
+    {
+     "job_minutes_per_day": 1,
+     "kind": "cut",
+     "what": "extra"
+    },
+    {
+     "job_minutes_per_day": 94,
+     "kind": "cut",
+     "what": "test (macos-latest)"
+    },
+    {
+     "job_minutes_per_day": 10,
+     "kind": "cut",
+     "what": "test (ubuntu-latest)"
+    },
+    {
+     "job_minutes_per_day": 81,
+     "kind": "dedupe",
+     "what": "1 run(s) on a head that already had a run"
+    },
+    {
+     "job_minutes_per_day": 94,
+     "kind": "move",
+     "what": "macOS legs of 2 run(s) whose change touches no platform path"
+    }
+   ],
+   "draft_push_runs": 1,
+   "job_minutes_by_workflow": {
+    "?": 1,
+    "ci": 106,
+    "docs": 0
+   },
+   "observed_ceiling": 2,
+   "peak_queued": 3,
+   "published_limit": "not readable by a lane",
+   "repeat_runs": 1,
+   "runs": [
+    {
+     "event": "pull_request",
+     "id": 1,
+     "job_names": {
+      "plan": 1,
+      "test (macos-latest)": 1,
+      "test (ubuntu-latest)": 1
+     },
+     "jobs": 3,
+     "run_seconds": 1170,
+     "wait_seconds": 30,
+     "workflow": "ci"
+    },
+    {
+     "event": "pull_request",
+     "id": 2,
+     "job_names": {
+      "${{ matrix.os }}": 1,
+      "lint": 1,
+      "test (macos-latest)": 1
+     },
+     "jobs": 3,
+     "run_seconds": 5280,
+     "wait_seconds": 120,
+     "workflow": "ci"
+    },
+    {
+     "event": "push",
+     "id": 3,
+     "job_names": {},
+     "jobs": 0,
+     "run_seconds": 0,
+     "wait_seconds": 3600,
+     "workflow": "docs"
+    },
+    {
+     "event": "pull_request",
+     "id": 4,
+     "job_names": {
+      "extra": 1
+     },
+     "jobs": 1,
+     "run_seconds": 60,
+     "wait_seconds": 60,
+     "workflow": "?"
+    }
+   ],
+   "window_hours": 24
+  },
+  "(24, (), (1,))": {
+   "candidates": [
+    {
+     "job_minutes_per_day": 1,
+     "kind": "cut",
+     "what": "extra"
+    },
+    {
+     "job_minutes_per_day": 94,
+     "kind": "cut",
+     "what": "test (macos-latest)"
+    },
+    {
+     "job_minutes_per_day": 10,
+     "kind": "cut",
+     "what": "test (ubuntu-latest)"
+    },
+    {
+     "job_minutes_per_day": 81,
+     "kind": "dedupe",
+     "what": "1 run(s) on a head that already had a run"
+    },
+    {
+     "job_minutes_per_day": 14,
+     "kind": "move",
+     "what": "macOS legs of 1 run(s) whose change touches no platform path"
+    }
+   ],
+   "draft_push_runs": 1,
+   "job_minutes_by_workflow": {
+    "?": 1,
+    "ci": 106,
+    "docs": 0
+   },
+   "observed_ceiling": 2,
+   "peak_queued": 3,
+   "published_limit": "not readable by a lane",
+   "repeat_runs": 1,
+   "runs": [
+    {
+     "event": "pull_request",
+     "id": 1,
+     "job_names": {
+      "plan": 1,
+      "test (macos-latest)": 1,
+      "test (ubuntu-latest)": 1
+     },
+     "jobs": 3,
+     "run_seconds": 1170,
+     "wait_seconds": 30,
+     "workflow": "ci"
+    },
+    {
+     "event": "pull_request",
+     "id": 2,
+     "job_names": {
+      "${{ matrix.os }}": 1,
+      "lint": 1,
+      "test (macos-latest)": 1
+     },
+     "jobs": 3,
+     "run_seconds": 5280,
+     "wait_seconds": 120,
+     "workflow": "ci"
+    },
+    {
+     "event": "push",
+     "id": 3,
+     "job_names": {},
+     "jobs": 0,
+     "run_seconds": 0,
+     "wait_seconds": 3600,
+     "workflow": "docs"
+    },
+    {
+     "event": "pull_request",
+     "id": 4,
+     "job_names": {
+      "extra": 1
+     },
+     "jobs": 1,
+     "run_seconds": 60,
+     "wait_seconds": 60,
+     "workflow": "?"
+    }
+   ],
+   "window_hours": 24
+  },
+  "empty": {
+   "candidates": [
+    {
+     "job_minutes_per_day": 0,
+     "kind": "dedupe",
+     "what": "0 run(s) on a head that already had a run"
+    },
+    {
+     "job_minutes_per_day": 0,
+     "kind": "move",
+     "what": "macOS legs of 0 run(s) whose change touches no platform path"
+    }
+   ],
+   "draft_push_runs": 0,
+   "job_minutes_by_workflow": {},
+   "observed_ceiling": 0,
+   "peak_queued": 0,
+   "published_limit": "not readable by a lane",
+   "repeat_runs": 0,
+   "runs": [],
+   "window_hours": 24
+  }
+ },
+ "paths": {
+  "bad.txt": [],
+  "missing.txt": [],
+  "paths.txt": [
+   "src/**",
+   "bin/*.py"
+  ]
+ },
+ "prune": {
+  "world": {
+   "events": [
+    [
+     "actor",
+     "reminder.prune",
+     null,
+     {
+      "ids": [
+       "a"
+      ]
+     }
+    ]
+   ],
+   "files": {
+    "reminders.json": "{\n \"reminders\": [\n  {\n   \"at\": 1767268500.0,\n   \"created\": 1767268495.0,\n   \"from\": \"w\",\n   \"id\": \"b\",\n   \"text\": \"t\",\n   \"to\": \"w\"\n  },\n  {\n   \"at\": 1767268790.0,\n   \"created\": 1767268785.0,\n   \"from\": \"w\",\n   \"id\": \"c\",\n   \"text\": \"t\",\n   \"to\": \"bad\"\n  },\n  {\n   \"at\": 1767268790.0,\n   \"created\": 1767268785.0,\n   \"from\": \"w\",\n   \"id\": \"d\",\n   \"text\": \"t\",\n   \"to\": \"nobody\"\n  },\n  {\n   \"at\": 1767268790.0,\n   \"created\": 1767268785.0,\n   \"from\": \"gone\",\n   \"id\": \"e\",\n   \"text\": \"t\",\n   \"to\": \"gone\"\n  }\n ]\n}\n",
+    "self-wakes.json": "{\"w\": {\"at\": 1767268800.0}}"
+   },
+   "got": [
+    "a"
+   ],
+   "rearmed": [
+    []
+   ],
+   "seen": [
+    [
+     "bad",
+     1767268013.0
+    ],
+    [
+     "sg",
+     1767268013.0
+    ],
+    [
+     "sw",
+     1767267523.0
+    ]
+   ]
+  }
+ },
+ "workflow_jobs": {
+  "none": [],
+  "root": [],
+  "wf": [
+   "plan",
+   "test (ubuntu-latest)",
+   "test (macos-latest)",
+   "Other",
+   "solo"
+  ]
+ }
+}
