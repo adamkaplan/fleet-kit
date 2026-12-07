@@ -19,6 +19,7 @@ def load(mutant=False):
         text = text.replace("tell(lane, text + (", "[tell(l, text, name) for l in ('lane-a', 'lane-b')]; tell(lane, text + (", 1)
         assert "lane-b" in text
     module = types.ModuleType("push_watch_under_test")
+    module.__file__ = str(REPO / "bin" / "push_watch.py")
     exec(compile(text, "push_watch.py", "exec"), module.__dict__)
     return module
 
@@ -342,10 +343,18 @@ class TestPushWatch(Case):
 
     def mutant(self, old, new):
         text = (REPO / "bin" / "push_watch.py").read_text()
-        assert old in text, old
         module = types.ModuleType("push_watch_mutant")
+        module.__file__ = str(REPO / "bin" / "push_watch.py")
+        if old not in text:   # the pure functions live in fleetkit: the mutant is of that source, served through the module's slot
+            fk_path = REPO / "fleetkit" / "switchboard" / "push_watch.py"
+            fk_text = fk_path.read_text()
+            assert old in fk_text, old
+            fk = types.ModuleType("fleetkit_push_watch_mutant")
+            exec(compile(fk_text.replace(old, new, 1), str(fk_path), "exec"), fk.__dict__)
+            exec(compile(text, "push_watch.py", "exec"), module.__dict__)
+            module._FLEETKIT_PUSH_WATCH[:] = [fk]
+            return module
         exec(compile(text.replace(old, new, 1), "push_watch.py", "exec"), module.__dict__)
-        module._FLEETKIT_PUSH_WATCH[:] = [None]   # the mutant is of the legacy body: fleetkit must not answer in its place
         return module
 
     def test_high2_cw_1_does_not_take_the_branches_of_cw_10(self):
@@ -770,6 +779,7 @@ class TestPushWatch(Case):
         guard = "            if handle.read(len(text) + 1) == text:"
         self.assertIn(guard, text)
         mutant = types.ModuleType("push_watch_mutant")
+        mutant.__file__ = str(REPO / "bin" / "push_watch.py")
         exec(compile(text.replace(guard, "            if False:"), "push_watch.py", "exec"), mutant.__dict__)
         with self.assertRaises(AssertionError) as caught:
             self.assertLessEqual(self._replaces(mutant), 2, "the state file was rewritten on idle passes")

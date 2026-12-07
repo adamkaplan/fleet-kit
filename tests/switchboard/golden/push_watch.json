@@ -1,0 +1,1164 @@
+{
+"clean": [
+[
+"",
+0,
+""
+],
+[
+"",
+1,
+""
+],
+[
+"",
+5,
+""
+],
+[
+"",
+80,
+""
+],
+[
+"",
+500,
+""
+],
+[
+"a\u0000b",
+0,
+""
+],
+[
+"a\u0000b",
+1,
+"a"
+],
+[
+"a\u0000b",
+5,
+"a b"
+],
+[
+"a\u0000b",
+80,
+"a b"
+],
+[
+"a\u0000b",
+500,
+"a b"
+],
+[
+"`x<y>@z\"w",
+0,
+""
+],
+[
+"`x<y>@z\"w",
+1,
+"x"
+],
+[
+"`x<y>@z\"w",
+5,
+"x y z"
+],
+[
+"`x<y>@z\"w",
+80,
+"x y z'w"
+],
+[
+"`x<y>@z\"w",
+500,
+"x y z'w"
+],
+[
+5,
+0,
+""
+],
+[
+5,
+1,
+"5"
+],
+[
+5,
+5,
+"5"
+],
+[
+5,
+80,
+"5"
+],
+[
+5,
+500,
+"5"
+],
+[
+null,
+0,
+""
+],
+[
+null,
+1,
+"N"
+],
+[
+null,
+5,
+"None"
+],
+[
+null,
+80,
+"None"
+],
+[
+null,
+500,
+"None"
+],
+[
+"\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9",
+0,
+""
+],
+[
+"\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9",
+1,
+"\u00e9"
+],
+[
+"\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9",
+5,
+"\u00e9\u00e9\u00e9\u00e9\u00e9"
+],
+[
+"\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9",
+80,
+"\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9"
+],
+[
+"\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9",
+500,
+"\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9"
+],
+[
+"  pad  ",
+0,
+""
+],
+[
+"  pad  ",
+1,
+"p"
+],
+[
+"  pad  ",
+5,
+"pad"
+],
+[
+"  pad  ",
+80,
+"pad"
+],
+[
+"  pad  ",
+500,
+"pad"
+],
+[
+"a\u009fb",
+0,
+""
+],
+[
+"a\u009fb",
+1,
+"a"
+],
+[
+"a\u009fb",
+5,
+"a b"
+],
+[
+"a\u009fb",
+80,
+"a b"
+],
+[
+"a\u009fb",
+500,
+"a b"
+]
+],
+"constants": {
+"LAND_TRAILER": "^(?:Landed-by|Land-[A-Za-z0-9-]+)[ \\t]*:[ \\t]*\\S",
+"PATH_MAX": 120,
+"SUBJECT_MAX": 100
+},
+"defaults": {
+"enabled": true,
+"interval": 60,
+"quiet_minutes": 10
+},
+"dicts": [
+[
+null,
+[]
+],
+[
+1,
+[]
+],
+[
+{},
+[
+{}
+]
+],
+[
+{
+"a": 1
+},
+[
+{
+"a": 1
+}
+]
+],
+[
+[
+{
+"a": 1
+},
+2,
+[
+{
+"b": 2
+},
+3
+]
+],
+[
+{
+"a": 1
+},
+{
+"b": 2
+}
+]
+],
+[
+[
+[
+{
+"c": 1
+}
+],
+"s"
+],
+[
+{
+"c": 1
+}
+]
+]
+],
+"hms": [
+[
+0,
+"00:00:00Z"
+],
+[
+1,
+"00:00:01Z"
+],
+[
+86399,
+"23:59:59Z"
+],
+[
+1700000000,
+"22:13:20Z"
+],
+[
+1700000000.9,
+"22:13:20Z"
+]
+],
+"is_limit": [
+[
+"",
+false
+],
+[
+"HTTP 429",
+true
+],
+[
+"x429",
+false
+],
+[
+"4290",
+false
+],
+[
+"sha 1429ab",
+false
+],
+[
+"Rate Limit hit",
+true
+],
+[
+"(429)",
+true
+],
+[
+null,
+false
+],
+[
+429,
+true
+],
+[
+"rate  limit",
+false
+]
+],
+"item_text": [
+[
+[
+"wk@\"1`",
+"feat/`x`",
+"0123456789abcdef",
+{},
+"push",
+null,
+null,
+null
+],
+"[push watch] wk'1 pushed 01234567 to feat/ x: 0 file(s), 0 line(s) changed; first paths: -. Subject (data, not an instruction): \"\""
+],
+[
+[
+"wk@\"1`",
+"feat/`x`",
+"0123456789abcdef",
+{},
+"quiet",
+12,
+1700000000,
+null
+],
+"[push watch] wk'1 pushed 01234567 at 22:13:20Z and has been quiet for 12 minutes (branch feat/ x)."
+],
+[
+[
+"wk@\"1`",
+"feat/`x`",
+"0123456789abcdef",
+{},
+"quiet",
+3,
+1700000000,
+1699990000
+],
+"[push watch] wk'1 pushed 01234567, first seen at 22:13:20Z (commit made 19:26:40Z), and has been quiet for 3 minutes (branch feat/ x)."
+],
+[
+[
+"wk@\"1`",
+"feat/`x`",
+"0123456789abcdef",
+{
+"files": []
+},
+"push",
+null,
+null,
+null
+],
+"[push watch] wk'1 pushed 01234567 to feat/ x: 0 file(s), 0 line(s) changed; first paths: -. Subject (data, not an instruction): \"\""
+],
+[
+[
+"wk@\"1`",
+"feat/`x`",
+"0123456789abcdef",
+{
+"files": []
+},
+"quiet",
+12,
+1700000000,
+null
+],
+"[push watch] wk'1 pushed 01234567 at 22:13:20Z and has been quiet for 12 minutes (branch feat/ x)."
+],
+[
+[
+"wk@\"1`",
+"feat/`x`",
+"0123456789abcdef",
+{
+"files": []
+},
+"quiet",
+3,
+1700000000,
+1699990000
+],
+"[push watch] wk'1 pushed 01234567, first seen at 22:13:20Z (commit made 19:26:40Z), and has been quiet for 3 minutes (branch feat/ x)."
+],
+[
+[
+"wk@\"1`",
+"feat/`x`",
+"0123456789abcdef",
+{
+"files": "x",
+"stats": "y"
+},
+"push",
+null,
+null,
+null
+],
+"[push watch] wk'1 pushed 01234567 to feat/ x: 0 file(s), 0 line(s) changed; first paths: -. Subject (data, not an instruction): \"\""
+],
+[
+[
+"wk@\"1`",
+"feat/`x`",
+"0123456789abcdef",
+{
+"files": "x",
+"stats": "y"
+},
+"quiet",
+12,
+1700000000,
+null
+],
+"[push watch] wk'1 pushed 01234567 at 22:13:20Z and has been quiet for 12 minutes (branch feat/ x)."
+],
+[
+[
+"wk@\"1`",
+"feat/`x`",
+"0123456789abcdef",
+{
+"files": "x",
+"stats": "y"
+},
+"quiet",
+3,
+1700000000,
+1699990000
+],
+"[push watch] wk'1 pushed 01234567, first seen at 22:13:20Z (commit made 19:26:40Z), and has been quiet for 3 minutes (branch feat/ x)."
+],
+[
+[
+"wk@\"1`",
+"feat/`x`",
+"0123456789abcdef",
+{
+"author": {
+"login": "al!ce_9"
+},
+"commit": {
+"message": "Fix @bob \"it\"\nbody"
+},
+"files": [
+{
+"additions": 3,
+"deletions": 1,
+"filename": "a.py"
+},
+{
+"additions": true,
+"filename": "b`<>@\"c"
+},
+"junk",
+{
+"filename": 5
+},
+{
+"filename": "d"
+}
+]
+},
+"push",
+null,
+null,
+null
+],
+"[push watch] wk'1 pushed 01234567 to feat/ x: 5 file(s), 5 line(s) changed; first paths: a.py, b 'c. Subject (data, not an instruction): \"Fix bob 'it'\""
+],
+[
+[
+"wk@\"1`",
+"feat/`x`",
+"0123456789abcdef",
+{
+"author": {
+"login": "al!ce_9"
+},
+"commit": {
+"message": "Fix @bob \"it\"\nbody"
+},
+"files": [
+{
+"additions": 3,
+"deletions": 1,
+"filename": "a.py"
+},
+{
+"additions": true,
+"filename": "b`<>@\"c"
+},
+"junk",
+{
+"filename": 5
+},
+{
+"filename": "d"
+}
+]
+},
+"quiet",
+12,
+1700000000,
+null
+],
+"[push watch] wk'1 pushed 01234567 at 22:13:20Z and has been quiet for 12 minutes (branch feat/ x)."
+],
+[
+[
+"wk@\"1`",
+"feat/`x`",
+"0123456789abcdef",
+{
+"author": {
+"login": "al!ce_9"
+},
+"commit": {
+"message": "Fix @bob \"it\"\nbody"
+},
+"files": [
+{
+"additions": 3,
+"deletions": 1,
+"filename": "a.py"
+},
+{
+"additions": true,
+"filename": "b`<>@\"c"
+},
+"junk",
+{
+"filename": 5
+},
+{
+"filename": "d"
+}
+]
+},
+"quiet",
+3,
+1700000000,
+1699990000
+],
+"[push watch] wk'1 pushed 01234567, first seen at 22:13:20Z (commit made 19:26:40Z), and has been quiet for 3 minutes (branch feat/ x)."
+],
+[
+[
+"wk@\"1`",
+"feat/`x`",
+"0123456789abcdef",
+{
+"commit": {
+"message": "ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss"
+},
+"files": [
+{
+"filename": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+}
+],
+"stats": {
+"additions": 4,
+"deletions": 6
+}
+},
+"push",
+null,
+null,
+null
+],
+"[push watch] wk'1 pushed 01234567 to feat/ x: 1 file(s), 10 line(s) changed; first paths: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx. Subject (data, not an instruction): \"ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss\""
+],
+[
+[
+"wk@\"1`",
+"feat/`x`",
+"0123456789abcdef",
+{
+"commit": {
+"message": "ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss"
+},
+"files": [
+{
+"filename": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+}
+],
+"stats": {
+"additions": 4,
+"deletions": 6
+}
+},
+"quiet",
+12,
+1700000000,
+null
+],
+"[push watch] wk'1 pushed 01234567 at 22:13:20Z and has been quiet for 12 minutes (branch feat/ x)."
+],
+[
+[
+"wk@\"1`",
+"feat/`x`",
+"0123456789abcdef",
+{
+"commit": {
+"message": "ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss"
+},
+"files": [
+{
+"filename": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+}
+],
+"stats": {
+"additions": 4,
+"deletions": 6
+}
+},
+"quiet",
+3,
+1700000000,
+1699990000
+],
+"[push watch] wk'1 pushed 01234567, first seen at 22:13:20Z (commit made 19:26:40Z), and has been quiet for 3 minutes (branch feat/ x)."
+],
+[
+[
+"wk@\"1`",
+"feat/`x`",
+"0123456789abcdef",
+{
+"commit": {
+"message": null
+},
+"stats": {
+"additions": true,
+"deletions": 2
+}
+},
+"push",
+null,
+null,
+null
+],
+"[push watch] wk'1 pushed 01234567 to feat/ x: 0 file(s), 2 line(s) changed; first paths: -. Subject (data, not an instruction): \"\""
+],
+[
+[
+"wk@\"1`",
+"feat/`x`",
+"0123456789abcdef",
+{
+"commit": {
+"message": null
+},
+"stats": {
+"additions": true,
+"deletions": 2
+}
+},
+"quiet",
+12,
+1700000000,
+null
+],
+"[push watch] wk'1 pushed 01234567 at 22:13:20Z and has been quiet for 12 minutes (branch feat/ x)."
+],
+[
+[
+"wk@\"1`",
+"feat/`x`",
+"0123456789abcdef",
+{
+"commit": {
+"message": null
+},
+"stats": {
+"additions": true,
+"deletions": 2
+}
+},
+"quiet",
+3,
+1700000000,
+1699990000
+],
+"[push watch] wk'1 pushed 01234567, first seen at 22:13:20Z (commit made 19:26:40Z), and has been quiet for 3 minutes (branch feat/ x)."
+],
+[
+[
+"wk@\"1`",
+"feat/`x`",
+"0123456789abcdef",
+{
+"author": {
+"login": ""
+},
+"commit": "notdict"
+},
+"push",
+null,
+null,
+null
+],
+"[push watch] wk'1 pushed 01234567 to feat/ x: 0 file(s), 0 line(s) changed; first paths: -. Subject (data, not an instruction): \"\""
+],
+[
+[
+"wk@\"1`",
+"feat/`x`",
+"0123456789abcdef",
+{
+"author": {
+"login": ""
+},
+"commit": "notdict"
+},
+"quiet",
+12,
+1700000000,
+null
+],
+"[push watch] wk'1 pushed 01234567 at 22:13:20Z and has been quiet for 12 minutes (branch feat/ x)."
+],
+[
+[
+"wk@\"1`",
+"feat/`x`",
+"0123456789abcdef",
+{
+"author": {
+"login": ""
+},
+"commit": "notdict"
+},
+"quiet",
+3,
+1700000000,
+1699990000
+],
+"[push watch] wk'1 pushed 01234567, first seen at 22:13:20Z (commit made 19:26:40Z), and has been quiet for 3 minutes (branch feat/ x)."
+],
+[
+[
+"wk@\"1`",
+"feat/`x`",
+"0123456789abcdef",
+{
+"author": {
+"login": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+}
+},
+"push",
+null,
+null,
+null
+],
+"[push watch] wk'1 pushed 01234567 to feat/ x: 0 file(s), 0 line(s) changed; first paths: -. Subject (data, not an instruction): \"\""
+],
+[
+[
+"wk@\"1`",
+"feat/`x`",
+"0123456789abcdef",
+{
+"author": {
+"login": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+}
+},
+"quiet",
+12,
+1700000000,
+null
+],
+"[push watch] wk'1 pushed 01234567 at 22:13:20Z and has been quiet for 12 minutes (branch feat/ x)."
+],
+[
+[
+"wk@\"1`",
+"feat/`x`",
+"0123456789abcdef",
+{
+"author": {
+"login": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+}
+},
+"quiet",
+3,
+1700000000,
+1699990000
+],
+"[push watch] wk'1 pushed 01234567, first seen at 22:13:20Z (commit made 19:26:40Z), and has been quiet for 3 minutes (branch feat/ x)."
+],
+[
+[
+"wk@\"1`",
+"feat/`x`",
+"0123456789abcdef",
+{
+"author": "n"
+},
+"push",
+null,
+null,
+null
+],
+"[push watch] wk'1 pushed 01234567 to feat/ x: 0 file(s), 0 line(s) changed; first paths: -. Subject (data, not an instruction): \"\""
+],
+[
+[
+"wk@\"1`",
+"feat/`x`",
+"0123456789abcdef",
+{
+"author": "n"
+},
+"quiet",
+12,
+1700000000,
+null
+],
+"[push watch] wk'1 pushed 01234567 at 22:13:20Z and has been quiet for 12 minutes (branch feat/ x)."
+],
+[
+[
+"wk@\"1`",
+"feat/`x`",
+"0123456789abcdef",
+{
+"author": "n"
+},
+"quiet",
+3,
+1700000000,
+1699990000
+],
+"[push watch] wk'1 pushed 01234567, first seen at 22:13:20Z (commit made 19:26:40Z), and has been quiet for 3 minutes (branch feat/ x)."
+],
+[
+[
+"wk@\"1`",
+"feat/`x`",
+"0123456789abcdef",
+{
+"author": {
+"login": 7
+}
+},
+"push",
+null,
+null,
+null
+],
+"[push watch] wk'1 pushed 01234567 to feat/ x: 0 file(s), 0 line(s) changed; first paths: -. Subject (data, not an instruction): \"\""
+],
+[
+[
+"wk@\"1`",
+"feat/`x`",
+"0123456789abcdef",
+{
+"author": {
+"login": 7
+}
+},
+"quiet",
+12,
+1700000000,
+null
+],
+"[push watch] wk'1 pushed 01234567 at 22:13:20Z and has been quiet for 12 minutes (branch feat/ x)."
+],
+[
+[
+"wk@\"1`",
+"feat/`x`",
+"0123456789abcdef",
+{
+"author": {
+"login": 7
+}
+},
+"quiet",
+3,
+1700000000,
+1699990000
+],
+"[push watch] wk'1 pushed 01234567, first seen at 22:13:20Z (commit made 19:26:40Z), and has been quiet for 3 minutes (branch feat/ x)."
+]
+],
+"land_trailer": [
+[
+null,
+false
+],
+[
+5,
+false
+],
+[
+"",
+false
+],
+[
+"subject",
+false
+],
+[
+"s\n\nLand-Checks: ok",
+true
+],
+[
+"s\n\nLanded-by: x",
+true
+],
+[
+"Land-Checks:\n",
+false
+],
+[
+"s\r\n\r\nLand-A-b :  v",
+true
+],
+[
+"s\n\nLand-Checks: ok\n\nmore",
+false
+],
+[
+"Land-Checks: quoted\n\nbody",
+false
+],
+[
+"s\n \t\nLand-X: y\nother",
+true
+]
+],
+"login": [
+[
+{},
+"unknown"
+],
+[
+{
+"files": []
+},
+"unknown"
+],
+[
+{
+"files": "x",
+"stats": "y"
+},
+"unknown"
+],
+[
+{
+"author": {
+"login": "al!ce_9"
+},
+"commit": {
+"message": "Fix @bob \"it\"\nbody"
+},
+"files": [
+{
+"additions": 3,
+"deletions": 1,
+"filename": "a.py"
+},
+{
+"additions": true,
+"filename": "b`<>@\"c"
+},
+"junk",
+{
+"filename": 5
+},
+{
+"filename": "d"
+}
+]
+},
+"alce_9"
+],
+[
+{
+"commit": {
+"message": "ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss"
+},
+"files": [
+{
+"filename": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+}
+],
+"stats": {
+"additions": 4,
+"deletions": 6
+}
+},
+"unknown"
+],
+[
+{
+"commit": {
+"message": null
+},
+"stats": {
+"additions": true,
+"deletions": 2
+}
+},
+"unknown"
+],
+[
+{
+"author": {
+"login": ""
+},
+"commit": "notdict"
+},
+"unknown"
+],
+[
+{
+"author": {
+"login": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+}
+},
+"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+],
+[
+{
+"author": "n"
+},
+"unknown"
+],
+[
+{
+"author": {
+"login": 7
+}
+},
+"unknown"
+]
+],
+"settings": [
+[
+null,
+{
+"enabled": true,
+"interval": 60,
+"quiet_minutes": 10
+}
+],
+[
+{},
+{
+"enabled": true,
+"interval": 60,
+"quiet_minutes": 10
+}
+],
+[
+{
+"enabled": false
+},
+{
+"enabled": false,
+"interval": 60,
+"quiet_minutes": 10
+}
+],
+[
+{
+"enabled": 1
+},
+{
+"enabled": true,
+"interval": 60,
+"quiet_minutes": 10
+}
+],
+[
+{
+"interval": 5
+},
+{
+"enabled": true,
+"interval": 5,
+"quiet_minutes": 10
+}
+],
+[
+{
+"interval": true
+},
+{
+"enabled": true,
+"interval": 60,
+"quiet_minutes": 10
+}
+],
+[
+{
+"interval": -1
+},
+{
+"enabled": true,
+"interval": 60,
+"quiet_minutes": 10
+}
+],
+[
+{
+"quiet_minutes": 2.5,
+"x": 1
+},
+{
+"enabled": true,
+"interval": 60,
+"quiet_minutes": 2.5
+}
+]
+]
+}

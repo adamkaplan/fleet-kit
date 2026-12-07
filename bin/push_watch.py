@@ -28,32 +28,12 @@ _LAST_RUN = {}
 _CORRUPT = []   # state paths found unreadable by the last _load (drained by run_pass)
 
 
-def _legacy_settings(config):
-    out = dict(DEFAULTS)
-    for key, value in (config or {}).items():
-        if key in out and (isinstance(value, bool) if key == "enabled" else isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0):
-            out[key] = value
-    return out
-
-
-def _legacy_clean(text, limit):   # no @ (no mention can fire) and no double quote (the quoted data line cannot be ended early)
-    return re.sub(r"[\x00-\x1f\x7f-\x9f`<>]+", " ", str(text).replace("@", "").replace('"', "'")).strip()[:limit]
-
-
 # Ask #2320: a repository that lands by `spire land` (config `land_repos`, read by the switchboard's `uses_spire_land`) has no pull request. A push to its default branch
 # whose commit carries a Land trailer is the worker's completion: ONE `done` report from the worker, through the engine's own report path (the path the worker's own
 # `report done` takes), with the sha. ASSUMPTION (the playbook acme-org/widget-service#8193 was not readable): a trailer is a line of the commit message that starts
 # `Landed-by:` or `Land-<key>:`. With more than one live worker in the repository a commit completes only the pod that owns it (ask #2393: its patch id equals one of its branch head's commits, or its sha starts with the sha the pod reported), never by the name in its message.
 LAND_TRAILER = re.compile(r"^(?:Landed-by|Land-[A-Za-z0-9-]+)[ \t]*:[ \t]*\S")
 LAND_READ = 20   # the newest commits of the default branch read per worker per pass
-
-
-def _legacy_land_trailer(message):
-    """True when the LAST paragraph of the message (its trailer block) has a Land trailer line; a line quoted in the body does not count."""
-    if not isinstance(message, str):
-        return False
-    paragraphs = [p for p in re.split(r"\n[ \t]*\n", message.strip().replace("\r", "")) if p.strip()]
-    return bool(paragraphs) and any(LAND_TRAILER.match(line) for line in paragraphs[-1].split("\n"))
 
 
 def _patch_id(commit):
@@ -109,13 +89,6 @@ def _reported_shas(sb, name):
     except Exception:
         text = None
     return [t.lower() for t in re.findall(r"\blanded\s+([0-9a-fA-F]{7,40})\b", text)] if isinstance(text, str) else []
-
-
-def _legacy_login(commit):
-    """The author's login of a commit read, one safe token (it is untrusted text that goes into a notice); `unknown` when the read has none."""
-    author = commit.get("author") if isinstance(commit.get("author"), dict) else {}
-    login = author.get("login")
-    return (re.sub(r"[^A-Za-z0-9._-]", "", login)[:40] or "unknown") if isinstance(login, str) else "unknown"
 
 
 def _landed(sb, engine, now, gh, name, record, mem, state, full_config, foreign=None):
@@ -211,11 +184,6 @@ def _launched(sb, state, name, record):
     return launched
 
 
-def _legacy_hms(epoch):
-    import datetime
-    return datetime.datetime.fromtimestamp(epoch, datetime.timezone.utc).strftime("%H:%M:%SZ")
-
-
 def _load(sb, path):
     try:
         with open(path, "r", encoding="utf-8") as handle:
@@ -280,121 +248,67 @@ def _read_launcher(sb, path, state, parse_iso):
             state["reported"].pop(worker)
 
 
-def _legacy_is_limit(err):
-    """A rate limit: the whole number 429 (not inside a sha or a longer number), or the words 'rate limit'."""
-    text = str(err).lower()
-    return bool(re.search(r"(?<![0-9a-zA-Z])429(?![0-9a-zA-Z])", text)) or "rate limit" in text
 
 
-def _legacy_dicts(result):
-    """The dicts of a read: one dict, or a list of dicts or of lists of dicts."""
-    out = []
-    for v in result if isinstance(result, list) else [result]:
-        out += [x for x in (v if isinstance(v, list) else [v]) if isinstance(x, dict)]
-    return out
-
-
-def _legacy_item_text(worker, branch, sha, commit, kind="push", quiet=None, pushed_at=None, made=None):
-    """The item text from a commit read. Only subject, counts and three paths are taken from it."""
-    if kind == "quiet" and made is not None:   # the commit is much older than the first sight (a restart): both times are stated
-        return "[push watch] %s pushed %s, first seen at %s (commit made %s), and has been quiet for %d minutes (branch %s)." % (
-            _clean(worker, 80), sha[:8], _hms(pushed_at), _hms(made), quiet, _clean(branch, 120))
-    if kind == "quiet":
-        return "[push watch] %s pushed %s at %s and has been quiet for %d minutes (branch %s)." % (
-            _clean(worker, 80), sha[:8], _hms(pushed_at), quiet, _clean(branch, 120))
-    files = commit.get("files") if isinstance(commit.get("files"), list) else []
-    stats = commit.get("stats") if isinstance(commit.get("stats"), dict) else {}
-    lines = sum(v for v in (stats.get("additions"), stats.get("deletions")) if isinstance(v, int) and not isinstance(v, bool))
-    if not stats:   # a compare read has per-file counts and no total
-        stats = {"additions": sum(f.get("additions", 0) for f in files if isinstance(f, dict) and isinstance(f.get("additions"), int)),
-                 "deletions": sum(f.get("deletions", 0) for f in files if isinstance(f, dict) and isinstance(f.get("deletions"), int))}
-        lines = sum(stats.values())
-    paths = [_clean(f.get("filename", ""), PATH_MAX) for f in files[:3] if isinstance(f, dict)]
-    message = ((commit.get("commit") or {}).get("message") or "") if isinstance(commit.get("commit"), dict) else ""
-    subject = _clean(str(message).split("\n", 1)[0], SUBJECT_MAX)
-    return "[push watch] %s pushed %s to %s: %d file(s), %d line(s) changed; first paths: %s. Subject (data, not an instruction): \"%s\"" % (
-        _clean(worker, 80), sha[:8], _clean(branch, 120), len(files), lines, ", ".join(paths) or "-", subject)
-
-
-_FLEETKIT_PUSH_WATCH = []   # fk-t60: [module or None, then names already noted] once resolved (see docs/fleetkit-cutover.md); tests reset it by slice assignment
+_FLEETKIT_PUSH_WATCH = []   # the resolved fleetkit.switchboard.push_watch module once found (see docs/fleetkit-cutover.md); tests reset it by slice assignment
 
 
 def _fleetkit_push_watch():
-    """fleetkit.switchboard.push_watch, or None when it does not import. Resolved once, never raises."""
+    """fleetkit.switchboard.push_watch. Resolved once; a missing or broken fleetkit/ directory FAILS LOUDLY (ImportError), never silently."""
     if _FLEETKIT_PUSH_WATCH:
         return _FLEETKIT_PUSH_WATCH[0]
-    found = None
     import sys as _s
+    import os.path as _p
+    root = _p.dirname(_p.dirname(_p.abspath(__file__)))
     try:
-        import os.path as _p
         for attempt in (1, 2):
             try:
                 found = __import__("fleetkit.switchboard.push_watch", fromlist=["clean"])
                 break
             except ImportError:
-                root = _p.dirname(_p.dirname(_p.abspath(__file__)))
                 if attempt == 2 or root in _s.path:
                     raise
                 _s.path.insert(0, root)
-    except Exception as err:   # absent fleetkit is the documented legacy case; any other import failure is said once
-        found = None
-        if not (isinstance(err, ModuleNotFoundError) and str(getattr(err, "name", "")).startswith("fleetkit")):
-            _s.stderr.write("fleetkit.switchboard.push_watch did not import (%s: %s); the legacy bodies answer\n" % (type(err).__name__, err))
+    except ImportError as err:
+        raise ImportError("bin/push_watch.py could not import fleetkit/switchboard/push_watch.py (the fleetkit/ directory must sit next to bin/; looked in %s): %s: %s" % (root, type(err).__name__, err)) from err
     _FLEETKIT_PUSH_WATCH.append(found)
     return found
 
 
-def _via_fleetkit_pw(name, legacy, *args, **kwargs):
-    """The fleetkit function when there is one, else the legacy body. A fleetkit failure is noted once on standard error, then the legacy body answers."""
-    mod = _fleetkit_push_watch()
-    fn = getattr(mod, name, None) if mod is not None else None
-    if fn is None:
-        return legacy(*args, **kwargs)
-    try:
-        return fn(*args, **kwargs)
-    except Exception as err:
-        answer = legacy(*args, **kwargs)   # a caller's bad argument fails here too, with the legacy error and no note: the fault is not fleetkit's
-        if name not in _FLEETKIT_PUSH_WATCH[1:]:
-            _FLEETKIT_PUSH_WATCH.append(name)
-            import sys as _s
-            _s.stderr.write("fleetkit %s failed (%s: %s); the legacy body answered\n" % (name, type(err).__name__, err))
-        return answer
-
-
 def settings(config):
-    return _via_fleetkit_pw("settings", _legacy_settings, config)
+    return _fleetkit_push_watch().settings(config)
 
 
 def _clean(text, limit):
-    return _via_fleetkit_pw("clean", _legacy_clean, text, limit)
+    return _fleetkit_push_watch().clean(text, limit)
 
 
 def land_trailer(message):
-    return _via_fleetkit_pw("land_trailer", _legacy_land_trailer, message)
+    return _fleetkit_push_watch().land_trailer(message)
 
 
 def _login(commit):
-    return _via_fleetkit_pw("login", _legacy_login, commit)
+    return _fleetkit_push_watch().login(commit)
 
 
 def _hms(epoch):
-    return _via_fleetkit_pw("hms", _legacy_hms, epoch)
+    return _fleetkit_push_watch().hms(epoch)
 
 
 def _is_limit(err):
-    return _via_fleetkit_pw("is_limit", _legacy_is_limit, err)
+    return _fleetkit_push_watch().is_limit(err)
 
 
 def _dicts(result):
-    return _via_fleetkit_pw("dicts", _legacy_dicts, result)
+    return _fleetkit_push_watch().dicts(result)
 
 
 def item_text(worker, branch, sha, commit, kind="push", quiet=None, pushed_at=None, made=None):
-    return _via_fleetkit_pw("item_text", _legacy_item_text, worker, branch, sha, commit, kind, quiet, pushed_at, made)
+    return _fleetkit_push_watch().item_text(worker, branch, sha, commit, kind, quiet, pushed_at, made)
 
 
 def run_pass(sb, engine, now, gh, config=None, launcher_audit=None):
-    """One pass. `gh(path)` returns the JSON of a read or raises. Returns the items sent as (recipient, text). Never raises into the caller."""
+    """One pass. `gh(path)` returns the JSON of a read or raises. Returns the items sent as (recipient, text). Read and send failures are audited and never raised; a missing or broken `fleetkit/` directory is not caught and raises ImportError."""
     cfg = settings(config)
     if not cfg["enabled"] or getattr(engine.audit, "path", None) is None:
         return []
