@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""Regenerate tests/switchboard/golden/alert_labels.json from the LEGACY bodies of bin/switchboard/alert_labels.py.
+
+The `_legacy_*` bodies were deleted in Phase 3, so this only works against the pre-deletion files: the golden was generated at
+commit 6d07e3da (the parent of the deleting change).
+    git show 6d07e3da:bin/switchboard/alert_labels.py > /tmp/al_old.py
+    git show 6d07e3da:bin/switchboard/v2_transport.py > /tmp/v2_old.py
+    git show 6d07e3da:bin/decision_core.py > /tmp/core_old.py
+    python3 tools/golden-alert-labels /tmp/al_old.py /tmp/v2_old.py /tmp/core_old.py > tests/switchboard/golden/alert_labels.json
+"""
+import ast
+import json
+import re
+import sys
+
+TITLES = ["", "plain", 'say "hi"', "a\nb\tc", "\x00\x1f\x7f\x9f ctl", "x" * 99, "x" * 100, "x" * 101, "y" * 400, "  spaced   out  ", "\u2026 unicode \u00e9"]
+KEYS = ["pr-unowned:acme/api:2:abc:ci", "pr-unowned:", "pr:acme/api#2", "", "branch-red:acme/api:abc", "PR-UNOWNED:x"]
+BAD = [["r", "x", "t", "l"], ["r", 1, None, "l"], ["r", 1, 5, "l"]]
+ONE_LINE_TEXTS = [None, "", "a  b\n c", "x" * 300, "x" * 301, "\u00e9" * 50]
+CONSTS = ("ALERT_TITLE_CHARS", "ALERT_CONTROL_RE")
+
+
+def pick(path, names):
+    text = open(path, encoding="utf-8").read()
+    found = {}
+    for node in ast.parse(text).body:
+        name = node.name if isinstance(node, (ast.FunctionDef, ast.ClassDef)) else (
+            node.targets[0].id if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name) else None)
+        if name in names and name not in found:
+            found[name] = ast.get_source_segment(text, node)
+    return found
+
+
+def outcome(fn, *args):
+    try:
+        return ["ok", fn(*args)]
+    except Exception as exc:
+        return ["raise", type(exc).__name__, str(exc)]
+
+
+def main(alert, v2, core):
+    ns = {"re": re}
+    exec(compile(pick(core, ("one_line",))["one_line"], "one_line", "exec"), ns)
+    ns["decision_core"] = type("core", (), {"one_line": staticmethod(ns["one_line"])})
+    exec(compile(pick(v2, ("_one_line",))["_one_line"], "_one_line", "exec"), ns)
+    src = pick(alert, CONSTS + ("_legacy_alert_line", "_legacy_k_unowned"))
+    for name in CONSTS + ("_legacy_alert_line", "_legacy_k_unowned"):
+        exec(compile(src[name], name, "exec"), ns)
+    line, unowned = ns["_legacy_alert_line"], ns["_legacy_k_unowned"]
+    out = {"alert_line": [{"args": ["acme-org/widget-service", n, t, l], "answer": outcome(line, "acme-org/widget-service", n, t, l)}
+                          for t in TITLES for l in ("alert", "p0 urgent", "") for n in (1, 2392)]
+           + [{"args": a, "answer": outcome(line, *a)} for a in BAD],
+           "k_unowned": [{"key": k, "answer": outcome(unowned, k)} for k in KEYS + [None]],
+           "one_line": [{"text": t, "limit": n, "answer": outcome(ns["_one_line"], t, n)} for t in ONE_LINE_TEXTS for n in (1, 2, 40, 300)]}
+    print(json.dumps(out, indent=1, sort_keys=True, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main(*sys.argv[1:4])

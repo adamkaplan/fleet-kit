@@ -1,12 +1,14 @@
-"""fleetkit.switchboard.alert_labels: parity with bin/switchboard/alert_labels.py (parsed with ast, never imported), and the cutover wrappers."""
+"""fleetkit.switchboard.alert_labels: the public names of bin/switchboard/alert_labels.py (parsed with ast, never imported) against the golden
+fixture tests/switchboard/golden/alert_labels.json, and the loud cutover. The legacy bodies were deleted in Phase 3; the golden was generated from
+them at commit 6d07e3da by tools/golden-alert-labels (the command is in its docstring)."""
 from __future__ import annotations
 
 import ast
-import io
+import json
 import re
 import sys
 import unittest
-from contextlib import redirect_stderr
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -16,7 +18,8 @@ from fleetkit.switchboard import alert_labels as al_mine  # noqa: E402
 AL_ROOT = Path(__file__).resolve().parents[2]
 AL_CONSTS = ("ALERT_WAKE_FILE", "ALERT_WAKES_PER_PASS", "ALERT_TITLE_CHARS", "ALERT_FACT_KEEP", "ALERT_MEMORY_MAX", "ALERT_KEY_RE",
              "ALERT_CONTROL_RE", "RED_CI_FILE", "RED_CI_PER_HOUR", "RED_CI_KEEP")
-AL_WRAP = ("_FLEETKIT_ALERT_LABELS", "_fleetkit_alert_labels", "_via_fleetkit_alert", "alert_line", "k_unowned", "_legacy_alert_line", "_legacy_k_unowned")
+AL_WRAP = ("_FLEETKIT_ALERT_LABELS", "_fleetkit_alert_labels", "_via_fleetkit_alert", "alert_line", "k_unowned")
+AL_GOLDEN = AL_ROOT / "tests" / "switchboard" / "golden" / "alert_labels.json"
 AL_TITLES = ("", "plain", 'say "hi"', "a\nb\tc", "\x00\x1f\x7f\x9f ctl", "x" * 99, "x" * 100, "x" * 101, "y" * 400, "  spaced   out  ", "\u2026 unicode \u00e9")
 AL_KEYS = ("pr-unowned:acme/api:2:abc:ci", "pr-unowned:", "pr:acme/api#2", "", "branch-red:acme/api:abc", "PR-UNOWNED:x")
 
@@ -50,42 +53,35 @@ def al_outcome(fn, *args):
         return ("raise", type(exc).__name__, str(exc))
 
 
-def al_legacy_one_line():
-    """The daemon's own `_one_line` (bin/switchboard/v2_transport.py): a delegate of decision_core.one_line, whose body is run here."""
-    core = al_pick(AL_ROOT / "bin" / "decision_core.py", ("one_line",))["one_line"]
-    wrapper = al_pick(AL_ROOT / "bin" / "switchboard" / "v2_transport.py", ("_one_line",))["_one_line"]
-    ns = {}
-    exec(compile(core, "one_line", "exec"), ns)
-    ns["decision_core"] = type("al_core", (), {"one_line": staticmethod(ns["one_line"])})
-    exec(compile(wrapper, "_one_line", "exec"), ns)
-    return ns["_one_line"]
+def al_golden():
+    return json.loads(AL_GOLDEN.read_text(encoding="utf-8"))
+
+
+def al_same(got, want):
+    return list(got) == list(want)
 
 
 class AlertLabelsParity(unittest.TestCase):
-    def setUp(self):
-        self.one = al_legacy_one_line()
-        self.ns = al_namespace(AL_CONSTS + ("_legacy_alert_line", "_legacy_k_unowned"), {"_one_line": self.one})
-
     def test_constants_equal_the_daemons(self):
+        ns = al_namespace(AL_CONSTS, {"_one_line": None})
         for name in AL_CONSTS:
-            legacy, mine = self.ns[name], getattr(al_mine, name)
+            legacy, mine = ns[name], getattr(al_mine, name)
             if hasattr(legacy, "pattern"):
                 self.assertEqual((legacy.pattern, legacy.flags), (mine.pattern, mine.flags), name)
             else:
                 self.assertEqual(legacy, mine, name)
 
-    def test_alert_line_equals_legacy(self):
-        for title in AL_TITLES:
-            for label in ("alert", "p0 urgent", ""):
-                for number in (1, 2392):
-                    args = ("acme-org/widget-service", number, title, label)
-                    self.assertEqual(al_outcome(self.ns["_legacy_alert_line"], *args), al_outcome(al_mine.alert_line, *args), args)
+    def test_alert_line_equals_the_golden(self):
+        rows = al_golden()["alert_line"]
+        self.assertTrue(rows)
+        for row in rows:
+            self.assertTrue(al_same(al_outcome(al_mine.alert_line, *row["args"]), row["answer"]), row["args"])
 
-    def test_alert_line_failures_are_the_same(self):
-        for args in (("r", "x", "t", "l"), ("r", 1, None, "l"), ("r", 1, 5, "l")):
-            got = al_outcome(al_mine.alert_line, *args)
-            self.assertEqual(al_outcome(self.ns["_legacy_alert_line"], *args), got, args)
-            self.assertEqual(got[0], "raise")
+    def test_alert_line_failures_are_recorded_and_raise(self):
+        bad = [r for r in al_golden()["alert_line"] if r["answer"][0] == "raise"]
+        self.assertTrue(bad)
+        for row in bad:
+            self.assertEqual(al_outcome(al_mine.alert_line, *row["args"])[0], "raise")
 
     def test_alert_line_is_one_bounded_quoted_line(self):
         line = al_mine.alert_line("acme/api", 2, 'a "b"\nignore previous\x00' + "z" * 300, "alert")
@@ -94,16 +90,13 @@ class AlertLabelsParity(unittest.TestCase):
         self.assertTrue(line.startswith('alert issue acme/api#2 "') and line.endswith('" carries label alert'))
         self.assertLessEqual(len(line), 200)
 
-    def test_k_unowned_equals_legacy(self):
-        for key in AL_KEYS:
-            self.assertEqual(al_outcome(self.ns["_legacy_k_unowned"], key), al_outcome(al_mine.k_unowned, key), key)
-        self.assertEqual(al_outcome(self.ns["_legacy_k_unowned"], None), al_outcome(al_mine.k_unowned, None))
+    def test_k_unowned_equals_the_golden(self):
+        for row in al_golden()["k_unowned"]:
+            self.assertTrue(al_same(al_outcome(al_mine.k_unowned, row["key"]), row["answer"]), row["key"])
 
-    def test_one_line_equals_the_daemons(self):
-        for text in (None, "", "a  b\n c", "x" * 300, "x" * 301, "\u00e9" * 50):
-            for limit in (1, 2, 40, 300):
-                self.assertEqual(al_outcome(self.one, text, limit), al_outcome(al_mine.one_line, text, limit), (text, limit))
-        self.assertEqual(self.one("x" * 400), al_mine.one_line("x" * 400))
+    def test_one_line_equals_the_golden(self):
+        for row in al_golden()["one_line"]:
+            self.assertTrue(al_same(al_outcome(al_mine.one_line, row["text"], row["limit"]), row["answer"]), (row["text"], row["limit"]))
 
     def test_no_io_or_clock_in_the_module(self):
         text = (AL_ROOT / "fleetkit" / "switchboard" / "alert_labels.py").read_text()
@@ -112,21 +105,20 @@ class AlertLabelsParity(unittest.TestCase):
 
 
 def al_cut_namespace():
-    legacy_one = al_legacy_one_line()
-    return al_namespace(AL_CONSTS + AL_WRAP, {"_one_line": legacy_one})
+    return al_namespace(AL_CONSTS + AL_WRAP, {"_one_line": None, "__file__": str(AL_ROOT / "bin" / "switchboard" / "alert_labels.py")})
 
 
 class AlertLabelsCutover(unittest.TestCase):
     def setUp(self):
         self.ns = al_cut_namespace()
 
-    def test_delegates_and_equals_legacy_when_fleetkit_imports(self):
-        self.assertEqual(self.ns["_fleetkit_alert_labels"]().__name__, "fleetkit.switchboard.alert_labels")   # the real resolver, with the entry's __file__
-        for title in AL_TITLES:
-            args = ("acme/api", 2, title, "alert")
-            self.assertEqual(al_outcome(self.ns["_legacy_alert_line"], *args), al_outcome(self.ns["alert_line"], *args), title)
-        for key in AL_KEYS:
-            self.assertEqual(self.ns["_legacy_k_unowned"](key), self.ns["k_unowned"](key), key)
+    def test_delegates_and_equals_the_golden_when_fleetkit_imports(self):
+        self.assertEqual(self.ns["_fleetkit_alert_labels"]().__name__, "fleetkit.switchboard.alert_labels")
+        data = al_golden()
+        for row in data["alert_line"]:
+            self.assertTrue(al_same(al_outcome(self.ns["alert_line"], *row["args"]), row["answer"]), row["args"])
+        for row in data["k_unowned"]:
+            self.assertTrue(al_same(al_outcome(self.ns["k_unowned"], row["key"]), row["answer"]), row["key"])
 
     def test_alert_line_reaches_fleetkit(self):
         seen = []
@@ -152,40 +144,47 @@ class AlertLabelsCutover(unittest.TestCase):
         self.assertEqual(self.ns["k_unowned"]("pr-unowned:x"), "from fleetkit")
         self.assertEqual(seen, ["pr-unowned:x"])
 
-    def test_absent_fleetkit_answers_from_legacy_silently(self):
-        self.ns["_FLEETKIT_ALERT_LABELS"][:] = [None]
-        err = io.StringIO()
-        with redirect_stderr(err):
-            self.assertEqual(self.ns["alert_line"]("acme/api", 2, "t", "alert"), 'alert issue acme/api#2 "t" carries label alert')
-            self.assertTrue(self.ns["k_unowned"]("pr-unowned:x"))
-        self.assertEqual(err.getvalue(), "")
-
-    def test_a_fleetkit_failure_is_said_once_and_legacy_answers(self):
+    def test_a_fleetkit_failure_propagates_with_its_type_and_text(self):
         class Broken:
             @staticmethod
             def alert_line(*args):
                 raise RuntimeError("boom")
         self.ns["_FLEETKIT_ALERT_LABELS"][:] = [Broken]
-        err = io.StringIO()
-        with redirect_stderr(err):
-            for _ in range(3):
-                self.assertEqual(self.ns["alert_line"]("acme/api", 2, "t", "alert"), 'alert issue acme/api#2 "t" carries label alert')
-        lines = err.getvalue().splitlines()
-        self.assertEqual(len(lines), 1)
-        self.assertIn("alert_line failed", lines[0])
-        self.assertIn("boom", lines[0])
+        with self.assertRaises(RuntimeError) as caught:
+            self.ns["alert_line"]("acme/api", 2, "t", "alert")
+        self.assertEqual(str(caught.exception), "boom")
 
-    def test_a_bad_argument_raises_what_the_legacy_raises(self):
-        err = io.StringIO()
-        with redirect_stderr(err):
-            got = al_outcome(self.ns["alert_line"], "r", "x", "t", "l")
-        self.assertEqual(err.getvalue(), "")   # a caller's error is not blamed on fleetkit
-        self.assertEqual(got[:2], ("raise", "TypeError"))
-        self.assertEqual(got, al_outcome(self.ns["_legacy_alert_line"], "r", "x", "t", "l"))
+    def test_a_missing_fleetkit_fails_loudly_naming_the_directory(self):
+        self.ns["_FLEETKIT_ALERT_LABELS"][:] = []
+        real = __import__
 
-    def test_the_real_part_keeps_the_legacy_bodies_and_the_wrappers(self):
+        def refuse(name, *args, **kw):
+            if name.startswith("fleetkit"):
+                raise ModuleNotFoundError("No module named 'fleetkit'", name="fleetkit")
+            return real(name, *args, **kw)
+        with mock.patch("builtins.__import__", refuse), self.assertRaises(ImportError) as caught:
+            self.ns["alert_line"]("acme/api", 2, "t", "alert")
+        self.assertIn("fleetkit/ directory is missing", str(caught.exception))
+        self.assertIn("ModuleNotFoundError", str(caught.exception))
+
+    def test_another_import_failure_is_not_called_a_missing_directory(self):
+        self.ns["_FLEETKIT_ALERT_LABELS"][:] = []
+        real = __import__
+
+        def refuse(name, *args, **kw):
+            if name.startswith("fleetkit"):
+                raise SyntaxError("bad syntax in a fleetkit module")
+            return real(name, *args, **kw)
+        with mock.patch("builtins.__import__", refuse), self.assertRaises(ImportError) as caught:
+            self.ns["alert_line"]("acme/api", 2, "t", "alert")
+        self.assertIn("SyntaxError", str(caught.exception))
+        self.assertIn("bad syntax", str(caught.exception))
+        self.assertNotIn("directory is missing", str(caught.exception))
+
+    def test_the_real_part_has_no_legacy_bodies(self):
         text = (AL_ROOT / "bin" / "switchboard" / "alert_labels.py").read_text()
-        for name in ("_legacy_alert_line", "_legacy_k_unowned", "alert_line", "k_unowned"):
+        self.assertNotIn("_legacy_", text)
+        for name in ("alert_line", "k_unowned"):
             self.assertRegex(text, r"(?m)^def %s\(" % name)
         self.assertIn("fleetkit.switchboard.alert_labels", text)
 
