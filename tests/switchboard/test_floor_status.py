@@ -74,6 +74,48 @@ class TestFloorStatus(unittest.TestCase):
         self.assertEqual(len(lines), 1)
         self.assertIn("widget-2", lines[0])
 
+    @staticmethod
+    def many():
+        repos = ["acme-org/repo-1", "acme-org/repo-2", "Acme-Org/Repo-3"]
+        states = ["landed"] * 3 + ["running", "failed"]
+        rows = [{"name": "s%02d" % i, "repo": repos[0 if i < 12 else 1 if i < 22 else 2], "state": states[i % 5], "round": 1} for i in range(25)]
+        return {"sessions": rows}
+
+    def test_default_limit_and_footer(self):
+        _, lines, _ = run(["status"], fake(self.many()))
+        self.assertEqual(len(lines), 11)
+        self.assertEqual(lines[-1], "showing 10 of 25 sessions (use --all)")
+
+    def test_limit_none_shows_all(self):
+        lines = []
+        self.assertEqual(fs.status(fake(self.many()), None, lambda t, e=False: lines.append(t), limit=None), 0)
+        self.assertEqual(len(lines), 25)
+        self.assertFalse(any("showing" in x for x in lines))
+
+    def test_active_only(self):
+        lines = []
+        fs.status(fake(self.many()), None, lambda t, e=False: lines.append(t), limit=None, active_only=True)
+        self.assertEqual(len(lines), 5)
+        self.assertTrue(all("running" in x for x in lines))
+
+    def test_repo_filter_before_limit_and_forms(self):
+        for form in ("acme-org/repo-3", "ACME-ORG/REPO-3", "https://github.com/Acme-Org/Repo-3", "https://github.com/acme-org/repo-3.git"):
+            lines = []
+            fs.status(fake(self.many()), form, lambda t, e=False: lines.append(t))
+            self.assertEqual(len(lines), 3, form)
+            self.assertIn("s22", lines[0])
+
+    def test_json_total_and_shown(self):
+        import json
+        lines = []
+        fs.status(fake(self.many()), None, lambda t, e=False: lines.append(t), as_json=True)
+        data = json.loads(lines[0])
+        self.assertEqual((data["total"], data["shown"], len(data["sessions"])), (25, 10, 10))
+
+    def test_unknown_repo(self):
+        _, lines, _ = run(["status", "--repo", "acme-org/nothing"], fake(self.many()))
+        self.assertEqual(lines, ["no floor sessions for acme-org/nothing"])
+
     def test_empty(self):
         code, lines, _ = run(["status"], fake({"sessions": []}))
         self.assertEqual(code, 0)

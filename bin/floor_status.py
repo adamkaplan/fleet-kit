@@ -127,11 +127,42 @@ def _run(out, action):
     return 0
 
 
-def status(get, repo, out):
-    """`floor status [--repo R]`: lines go to `out`. Returns the exit code."""
+def _repo_key(value):
+    """A repository name for comparing: owner/repo, lower case, from a bare name or a URL form (scheme, host, `.git`, trailing slash dropped)."""
+    text = str(value or "").strip().lower()
+    for prefix in ("https://", "http://", "ssh://", "git@"):
+        if text.startswith(prefix):
+            text = text[len(prefix):]
+    text = text.rstrip("/")
+    if text.endswith(".git"):
+        text = text[:-4]
+    if "/" in text and (text.split("/", 1)[0] == "github.com" or "." in text.split("/", 1)[0] or ":" in text.split("/", 1)[0]):
+        text = text.split("/", 1)[1]
+    return text.replace(":", "/", 1) if text.count("/") == 0 and ":" in text else text
+
+
+def status(get, repo, out, limit=10, active_only=False, as_json=False):
+    """`floor status [--repo R]`: lines go to `out`. The repo filter (case-insensitive; owner/repo or a URL) and `active_only` apply before `limit` (None = all). Returns the exit code."""
     def action():
-        for line in format_status_rows(_fetch(get, "/v1/floor/sessions"), repo) or ["no floor sessions"]:
+        rows = session_rows(_fetch(get, "/v1/floor/sessions"))
+        if repo:
+            rows = [r for r in rows if _repo_key(r.get("repo")) == _repo_key(repo)]
+        if active_only:
+            rows = [r for r in rows if _fields(r)["state"] not in _FINISHED]
+        total = len(rows)
+        shown = rows if limit is None else rows[:max(0, limit)]
+        if as_json:
+            import json
+            out(json.dumps({"sessions": shown, "total": total, "shown": len(shown)}))
+            return
+        if not shown:
+            out("no floor sessions for %s" % _text(repo) if repo else "no floor sessions")
+            return
+        key = _repo_key(repo)
+        for line in format_status_rows({"sessions": [dict(r, repo=key) for r in shown] if repo else shown}, key if repo else None):
             out(line)
+        if len(shown) < total:
+            out("showing %d of %d sessions (use --all)" % (len(shown), total))
     return _run(out, action)
 
 
