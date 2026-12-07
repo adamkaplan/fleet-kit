@@ -22,4 +22,16 @@ stateless UI/docs/refactors.
 Tables are exported with `lake exe fsm-export` (not implemented yet). The
 Python engine in `fleetkit/fsm/` reads tables from `fleetkit/fsm/tables/`.
 
+## Table names (the contract for the Lean exporter)
+
+`tools/fsm_table_decisions.py --write` generates `fleetkit/fsm/tables/decisions.py` (`--check` fails on drift): one row
+`(state, event, next_state, output)` per input of the python machine, sorted, with `SPEC_SHA256` the sha256 of the
+text of the row lines. Each name is the lowerCamelCase values of the fields joined with `.` in declared order, equal
+to the Lean constructor name:
+
+- event: the command, then its argument if it takes one (`dispatch`, `grantGo.cos`, `supersede.noGo`).
+- state: `closed.go.budgetLeft.ledger`, each flag `false` or `true`; the ledger is `empty` or its decisions
+  (`kind.owner.status`) joined with `+` (`false.true.false.noGo.human.pending`).
+- output: `<code>` or `<code>.<kind>` (`accepted`, `refused.closedAsk`).
+
 Lean runs at build/CI time only. Nothing at runtime needs it.
