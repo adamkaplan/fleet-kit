@@ -1,5 +1,5 @@
-"""bin/lost_worker.py: the functions fk-t59 extracted delegate to fleetkit.switchboard.lost_worker; those still holding a `_legacy_` body fall back to it,
-the part-h2 names (LWC_GONE) delegate directly and fail loudly."""
+"""bin/lost_worker.py: the functions fk-t59 extracted delegate directly to fleetkit.switchboard.lost_worker; a missing fleetkit fails loudly and a
+call-time failure keeps the exception type in the message."""
 from __future__ import annotations
 
 import copy
@@ -18,7 +18,7 @@ LWC_ROOT = Path(__file__).resolve().parents[2]
 LWC_PURE = ("_clean", "_name", "_note_slow", "_is_slow_line", "_num", "_valid_record", "_table", "_is_text", "_c_offsets", "_c_new", "_c_slow",
             "_c_outage", "_c_gap", "_c_num", "_c_flag", "_c_never", "_sanitize", "_reaper", "_recent", "_longest_slow", "_ask_of", "_iso",
             "text_of", "stopped_cleanly")
-LWC_GONE = ("_c_gap", "_c_num", "_c_flag", "_c_never", "_sanitize", "_reaper", "_recent", "_longest_slow", "_ask_of", "_iso", "text_of", "stopped_cleanly")
+LWC_GONE = LWC_PURE   # no name has a `_legacy_` body any more
 LWC_LOSS = {"kind": "local_worker", "name": "widget-api\x00-1", "ask": "#2", "at": 1700000000, "line": "gone\nnow", "lane": "widget-lane"}
 
 
@@ -52,18 +52,18 @@ class LwcDelegates(unittest.TestCase):
         self.lw = lwc_module()
         self.lw._FLEETKIT_LOST_WORKER[:] = []
 
-    def test_every_extracted_function_has_a_wrapper_and_a_legacy_body(self):
+    def test_every_extracted_function_has_a_wrapper_and_no_legacy_body(self):
         for name in LWC_PURE:
             self.assertTrue(callable(getattr(self.lw, name)), name)
-            self.assertEqual(callable(getattr(self.lw, "_legacy_" + name, None)), name not in LWC_GONE, name)
+            self.assertFalse(hasattr(self.lw, "_legacy_" + name), name)
             self.assertTrue(hasattr(lwc_mine, name), name)
 
-    def test_the_module_resolves_and_answers_like_legacy(self):
+    def test_the_module_resolves_and_answers_like_fleetkit(self):
         self.assertIs(self.lw._fleetkit_lost_worker(), sys.modules["fleetkit.switchboard.lost_worker"])
         self.assertEqual(self.lw.text_of(LWC_LOSS, 2), lwc_mine.text_of(LWC_LOSS, 2))
         self.assertIn("repeat: 2 earlier lost worker(s) of this ask", self.lw.text_of(LWC_LOSS, 2))
         self.assertEqual(self.lw.text_of(LWC_LOSS, 0), lwc_mine.text_of(LWC_LOSS, 0))
-        self.assertEqual(self.lw._clean("a\tb" * 100, 20), self.lw._legacy__clean("a\tb" * 100, 20))
+        self.assertEqual(self.lw._clean("a\tb" * 100, 20), lwc_mine._clean("a\tb" * 100, 20))
         self.assertEqual(self.lw._iso(1700000000), "2023-11-14T22:13:20Z")
 
     def test_every_wrapper_reaches_fleetkit(self):
@@ -97,52 +97,16 @@ class LwcDelegates(unittest.TestCase):
         item = {"runtime_id": "reaper", "action": "slow-reap-pass", "reason": "the pass took 90 seconds (limit 60)"}
         mine, theirs = {}, {}
         self.lw._note_slow(mine, item, 1700000000)
-        self.lw._legacy__note_slow(theirs, item, 1700000000)
+        lwc_mine._note_slow(theirs, item, 1700000000)
         self.assertEqual(mine, theirs)
         self.assertTrue(mine["slow"])
 
 
-class LwcFallsBack(unittest.TestCase):
+class LwcFailsLoudly(unittest.TestCase):
     def setUp(self):
         self.lw = lwc_module()
 
-    def test_absent_fleetkit_answers_from_legacy_silently(self):
-        self.lw._FLEETKIT_LOST_WORKER[:] = [None]
-        err = io.StringIO()
-        with redirect_stderr(err):
-            got = self.lw._clean("a\tb", 20)
-        self.assertEqual(got, self.lw._legacy__clean("a\tb", 20))
-        self.assertEqual(err.getvalue(), "")
-
-    def test_every_fleetkit_failure_is_said_and_legacy_answers(self):
-        self.lw._FLEETKIT_LOST_WORKER[:] = [LwcBroken()]
-        err = io.StringIO()
-        with redirect_stderr(err):
-            first = self.lw._clean("a\tb", 20)
-            second = self.lw._clean("a\tb", 20)
-        self.assertEqual(first, self.lw._legacy__clean("a\tb", 20))
-        self.assertEqual(second, first)
-        self.assertEqual(err.getvalue().count("fleetkit _clean failed"), 2)
-
-    def test_a_missing_fleetkit_function_falls_back(self):
-        self.lw._FLEETKIT_LOST_WORKER[:] = [type("Empty", (), {})]
-        self.assertEqual(self.lw._clean("a\tb", 20), "a b")
-
-    def test_a_failed_state_change_leaves_the_legacy_a_clean_state(self):
-        class Partial:
-            @staticmethod
-            def _note_slow(state, item, ts):
-                state.clear()
-                state["half"] = True
-                raise RuntimeError("planted")
-        self.lw._FLEETKIT_LOST_WORKER[:] = [Partial]
-        state = {"slow_bad": 5, "junk": 1}
-        with redirect_stderr(io.StringIO()):
-            self.lw._note_slow(state, {"runtime_id": "reaper", "action": "slow-reap-pass", "reason": "odd"}, 9)
-        self.assertEqual(state, {"slow_bad": 9, "junk": 1})
-
-
-    # The part-h2 names have no legacy body: a missing fleetkit fails loudly, a failure keeps the exception type in the message.
+    # No name has a legacy body: a missing fleetkit fails loudly, a failure keeps the exception type in the message.
     def test_no_legacy_body_is_left(self):
         for name in LWC_GONE:
             self.assertFalse(hasattr(self.lw, "_legacy_" + name), name)

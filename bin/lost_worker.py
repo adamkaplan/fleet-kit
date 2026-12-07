@@ -49,11 +49,10 @@ NEEDS = ("parse_iso", "_one_line", "parse_bounded")
 
 
 _FLEETKIT_LOST_WORKER = []   # fk-t90: [module or None] once resolved (docs/fleetkit-cutover.md); tests reset it by slice assignment
-_MUTATES_STATE = ("_note_slow",)   # the functions that change their `state` argument in place
 
 
 def _fleetkit_lost_worker():
-    """fleetkit.switchboard.lost_worker, or None when it does not import. Resolved once, never raises (the reminders idiom)."""
+    """fleetkit.switchboard.lost_worker, or None when it does not import. Resolved once; the import failure is not raised here: the functions that need it raise RuntimeError."""
     if _FLEETKIT_LOST_WORKER:
         return _FLEETKIT_LOST_WORKER[0]
     found = None
@@ -68,106 +67,80 @@ def _fleetkit_lost_worker():
                 if attempt == 2 or root in _s.path:
                     raise
                 _s.path.insert(0, root)
-    except Exception as err:   # absent fleetkit is the documented legacy case; any other import failure is said once
+    except Exception as err:   # an absent fleetkit is silent here; any other import failure is said once
         found = None
         if not (isinstance(err, ModuleNotFoundError) and str(getattr(err, "name", "")).startswith("fleetkit")):
-            _s.stderr.write("fleetkit.switchboard.lost_worker did not import (%s: %s); the legacy bodies answer\n" % (type(err).__name__, err))
+            _s.stderr.write("fleetkit.switchboard.lost_worker did not import (%s: %s); its functions fail loudly\n" % (type(err).__name__, err))
     _FLEETKIT_LOST_WORKER.append(found)
     return found
 
 
-def _via_fleetkit_lost_worker(name, legacy, *args):
-    """The fleetkit function when there is one, else the legacy body. Every fleetkit failure is noted on standard error, then the legacy body answers
-    (and raises what it always raised: the module has no error class of its own). A function that changes `state` in place works on a copy first and
-    puts the copy back only when fleetkit answered, so the legacy body never meets a half-changed state."""
-    mod = _fleetkit_lost_worker()
-    fn = getattr(mod, name, None) if mod is not None else None
-    if fn is None:
-        return legacy(*args)
-    mutates = name in _MUTATES_STATE and args and isinstance(args[0], dict)
-    work = args
-    if mutates:
-        import copy as _c
-        work = (_c.deepcopy(args[0]),) + tuple(args[1:])
-    try:
-        answer = fn(*work)
-    except Exception as err:
-        answer = legacy(*args)   # a caller's bad argument fails here too, with the legacy error and no note: the fault is not fleetkit's
-        import sys as _s
-        _s.stderr.write("fleetkit %s failed (%s: %s); the legacy body answered\n" % (name, type(err).__name__, err))
-        return answer
-    if mutates:
-        args[0].clear()
-        args[0].update(work[0])
-    return answer
-
-
 def _clean(text, limit=EVIDENCE_MAX):
-    """_clean (delegates to fleetkit when it imports)."""
-    return _via_fleetkit_lost_worker("_clean", _legacy__clean, text, limit)
+    """_clean (fleetkit.switchboard.lost_worker)."""
+    return _direct_fleetkit_lost_worker("_clean", text, limit)
 
 
 def _name(text):
-    """A worker name for a message: control characters (NUL included) removed, at most NAME_MAX characters (delegates to fleetkit when it imports)."""
-    return _via_fleetkit_lost_worker("_name", _legacy__name, text)
+    """A worker name for a message: control characters (NUL included) removed, at most NAME_MAX characters (fleetkit.switchboard.lost_worker)."""
+    return _direct_fleetkit_lost_worker("_name", text)
 
 
 def _note_slow(state, item, ts):
-    """A `slow-reap-pass` line of the launcher audit: [ts, N seconds] in `slow`; one that does not read as the slow-pass form marks `slow_bad` (delegates to fleetkit when it imports)."""
-    return _via_fleetkit_lost_worker("_note_slow", _legacy__note_slow, state, item, ts)
+    """A `slow-reap-pass` line of the launcher audit: [ts, N seconds] in `slow`; one that does not read as the slow-pass form marks `slow_bad` (fleetkit.switchboard.lost_worker)."""
+    return _direct_fleetkit_lost_worker("_note_slow", state, item, ts)
 
 
 def _is_slow_line(item):
-    """A `slow-reap-pass` line in the slow-pass form is a slow pass, not a failed reaper line (#2101) (delegates to fleetkit when it imports)."""
-    return _via_fleetkit_lost_worker("_is_slow_line", _legacy__is_slow_line, item)
+    """A `slow-reap-pass` line in the slow-pass form is a slow pass, not a failed reaper line (#2101) (fleetkit.switchboard.lost_worker)."""
+    return _direct_fleetkit_lost_worker("_is_slow_line", item)
 
 
 def _num(value):
-    """_num (delegates to fleetkit when it imports)."""
-    return _via_fleetkit_lost_worker("_num", _legacy__num, value)
+    """_num (fleetkit.switchboard.lost_worker)."""
+    return _direct_fleetkit_lost_worker("_num", value)
 
 
 def _valid_record(rec, outage):
-    """The cleaned `reaper_outage` / `reaper_gap` record, or None when it is malformed (the one place the record's fields are checked) (delegates to fleetkit when it imports)."""
-    return _via_fleetkit_lost_worker("_valid_record", _legacy__valid_record, rec, outage)
+    """The cleaned `reaper_outage` / `reaper_gap` record, or None when it is malformed (the one place the record's fields are checked) (fleetkit.switchboard.lost_worker)."""
+    return _direct_fleetkit_lost_worker("_valid_record", rec, outage)
 
 
 def _table(valid):
-    """A cleaner for a table: every entry whose key is a string and whose value `valid` accepts is kept, the rest dropped; a non-table is dropped whole (delegates to fleetkit when it imports)."""
-    return _via_fleetkit_lost_worker("_table", _legacy__table, valid)
+    """A cleaner for a table: every entry whose key is a string and whose value `valid` accepts is kept, the rest dropped; a non-table is dropped whole (fleetkit.switchboard.lost_worker)."""
+    return _direct_fleetkit_lost_worker("_table", valid)
 
 
 def _is_text(value, limit=100000):
-    """_is_text (delegates to fleetkit when it imports)."""
-    return _via_fleetkit_lost_worker("_is_text", _legacy__is_text, value, limit)
+    """_is_text (fleetkit.switchboard.lost_worker)."""
+    return _direct_fleetkit_lost_worker("_is_text", value, limit)
 
 
 def _c_offsets(value):
-    """_c_offsets (delegates to fleetkit when it imports)."""
-    return _via_fleetkit_lost_worker("_c_offsets", _legacy__c_offsets, value)
+    """_c_offsets (fleetkit.switchboard.lost_worker)."""
+    return _direct_fleetkit_lost_worker("_c_offsets", value)
 
 
 def _c_new(value):
-    """_c_new (delegates to fleetkit when it imports)."""
-    return _via_fleetkit_lost_worker("_c_new", _legacy__c_new, value)
+    """_c_new (fleetkit.switchboard.lost_worker)."""
+    return _direct_fleetkit_lost_worker("_c_new", value)
 
 
 def _c_slow(value):
-    """_c_slow (delegates to fleetkit when it imports)."""
-    return _via_fleetkit_lost_worker("_c_slow", _legacy__c_slow, value)
+    """_c_slow (fleetkit.switchboard.lost_worker)."""
+    return _direct_fleetkit_lost_worker("_c_slow", value)
 
 
 def _c_outage(value):
-    """_c_outage (delegates to fleetkit when it imports)."""
-    return _via_fleetkit_lost_worker("_c_outage", _legacy__c_outage, value)
+    """_c_outage (fleetkit.switchboard.lost_worker)."""
+    return _direct_fleetkit_lost_worker("_c_outage", value)
 
 
 def _direct_fleetkit_lost_worker(name, *args):
-    """The fleetkit function `name` called with `args` (Phase 3: no legacy body is left for it). A fleetkit that does not import fails loudly; a failure in
+    """The fleetkit function `name` called with `args`. A fleetkit that does not import fails loudly; a failure in
     the call raises RuntimeError whose message keeps the original exception type. The function changes a `state` argument in place, as it always did."""
     mod = _fleetkit_lost_worker()
     if mod is None:
-        raise RuntimeError("fleetkit.switchboard.lost_worker is not importable: %s has no legacy body any more" % name)
+        raise RuntimeError("fleetkit.switchboard.lost_worker is not importable: %s cannot answer" % name)
     fn = getattr(mod, name, None)
     if fn is None:
         raise RuntimeError("fleetkit.switchboard.lost_worker has no function %s" % name)
@@ -193,7 +166,7 @@ def _c_flag(value):
 
 
 def _c_never(value):
-    """The cleaner of a dropped legacy key (fleetkit.switchboard.lost_worker)."""
+    """The cleaner of a dropped key (fleetkit.switchboard.lost_worker)."""
     return _direct_fleetkit_lost_worker("_c_never", value)
 
 
@@ -240,15 +213,6 @@ def stopped_cleanly(state, loss):
 def launcher_audit_path(env=None):
     env = os.environ if env is None else env
     return env.get("CW_CLOUD_AUDIT") or os.path.join(env.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "cw-cloud", "audit.jsonl")
-
-
-def _legacy__clean(text, limit=EVIDENCE_MAX):
-    return re.sub(r"[\x00-\x1f\x7f-\x9f]+", " ", str(text)).strip()[:limit]
-
-
-def _legacy__name(text):
-    """A worker name for a message: control characters (NUL included) removed, at most NAME_MAX characters."""
-    return re.sub(r"[\x00-\x1f\x7f-\x9f]+", "", str(text))[:NAME_MAX]
 
 
 def _load(sb, path):
@@ -307,24 +271,6 @@ def _read_new(sb, path, state, key):
     return lines
 
 
-def _legacy__note_slow(state, item, ts):
-    """A `slow-reap-pass` line of the launcher audit: [ts, N seconds] in `slow`; one that does not read as the slow-pass form marks `slow_bad`."""
-    if item.get("runtime_id") != REAPER_ID or item.get("action") != "slow-reap-pass":
-        return
-    m = SLOW_RE.fullmatch(item["reason"]) if isinstance(item.get("reason"), str) else None
-    if not m:
-        state["slow_bad"] = max(ts, state.get("slow_bad", 0))
-        return
-    slow = [e for e in state.get("slow", []) if isinstance(e, list)] + [[ts, int(m.group(1))]]
-    newest = max(e[0] for e in slow)
-    state["slow"] = sorted((e for e in slow if e[0] >= newest - SLOW_WINDOW), key=lambda e: e[0])[-SLOW_MAX:]
-
-
-def _legacy__is_slow_line(item):
-    """A `slow-reap-pass` line in the slow-pass form is a slow pass, not a failed reaper line (#2101)."""
-    return item.get("action") == "slow-reap-pass" and isinstance(item.get("reason"), str) and SLOW_RE.fullmatch(item["reason"]) is not None
-
-
 def _fold(state, sb, lines, source):
     """Fold audit lines into the per-worker facts: created, stopped, reported, refused launches, reaper failures."""
     created, stop, report = state.setdefault("created", {}), state.setdefault("stop", {}), state.setdefault("report", {})
@@ -370,61 +316,6 @@ def _fold(state, sb, lines, source):
 
 EPOCH_MAX = 4102444800        # a time in a memory record is a finite number of seconds in 0..EPOCH_MAX
 COUNT_MAX = 1000000
-
-
-def _legacy__num(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and value == value and 0 <= value <= EPOCH_MAX
-
-
-def _legacy__valid_record(rec, outage):
-    """The cleaned `reaper_outage` / `reaper_gap` record, or None when it is malformed (the one place the record's fields are checked)."""
-    if not isinstance(rec, dict) or not _num(rec.get("first")) or not _num(rec.get("latest")):
-        return None
-    count = rec.get("count")
-    if not isinstance(count, int) or isinstance(count, bool) or not 1 <= count <= COUNT_MAX or not isinstance(rec.get("reason"), str):
-        return None
-    out = {"first": rec["first"], "latest": rec["latest"], "count": count, "reason": _clean(rec["reason"], 120)}
-    if outage:
-        if not isinstance(rec.get("sent"), bool):
-            return None
-        out["sent"] = rec["sent"]
-        out["closed_by"] = rec.get("closed_by") if _num(rec.get("closed_by")) else None
-    return out
-
-
-def _legacy__table(valid):
-    """A cleaner for a table: every entry whose key is a string and whose value `valid` accepts is kept, the rest dropped; a non-table is dropped whole."""
-    def clean(value):
-        if not isinstance(value, dict):
-            return None
-        return {k: v for k, v in value.items() if isinstance(k, str) and valid(v)}
-    return clean
-
-
-def _legacy__is_text(value, limit=100000):
-    return isinstance(value, str) and len(value) <= limit
-
-
-def _legacy__c_offsets(value):
-    if not isinstance(value, dict):
-        return None
-    return {k: v for k, v in value.items() if k in ("switchboard", "launcher") and isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 1 << 62}
-
-
-def _legacy__c_new(value):
-    if not isinstance(value, list):
-        return None
-    return [e for e in value if isinstance(e, list) and len(e) == 3 and _num(e[0]) and isinstance(e[1], bool) and _is_text(e[2])] or None
-
-
-def _legacy__c_slow(value):
-    if not isinstance(value, list):
-        return None
-    return [e for e in value if isinstance(e, list) and len(e) == 2 and _num(e[0]) and _num(e[1])][-SLOW_MAX:] or None
-
-
-def _legacy__c_outage(value):
-    return _valid_record(value, True)
 
 
 # EVERY key of the memory the code reads or writes has its cleaner here, the one place a loaded memory is checked (a key not listed is dropped).
@@ -557,7 +448,7 @@ def engine_retired(engine, sb, name):
 
 
 def run_pass(sb, engine, now, alive=None, launcher_audit=None):
-    """One pass. It does not let an error of its own work out (a failure of the memory or the audit is noted and the pass goes on), but a missing or failing fleetkit.switchboard.lost_worker raises RuntimeError (Phase 3). Returns the alerts raised this pass (a list of dicts)."""
+    """One pass. It does not let an error of its own work out (a failure of the memory or the audit is noted and the pass goes on), but a missing or failing fleetkit.switchboard.lost_worker raises RuntimeError (the message keeps the original exception type). Returns the alerts raised this pass (a list of dicts)."""
     if getattr(engine.audit, "path", None) is None:
         return []   # no audit file to read (a stub, or none): nothing to do, nothing created
     state_dir = os.path.dirname(str(engine.audit.path))
