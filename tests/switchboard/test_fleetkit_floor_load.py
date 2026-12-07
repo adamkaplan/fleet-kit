@@ -1,9 +1,10 @@
-"""fleetkit.floor.load: parity with the real functions of bin/fleet_health.py."""
+"""fleetkit.floor.load and the public functions of bin/fleet_health.py against golden answers recorded from the former legacy bodies."""
 from __future__ import annotations
 
-import ast
+import hashlib
+import importlib.util
 import itertools
-import re
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -12,29 +13,22 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from fleetkit.floor import load as fkl_load  # noqa: E402
 
-FKL_SRC = Path(__file__).resolve().parents[2] / "bin" / "fleet_health.py"
-FKL_FUNCS = ("_same_repo", "last_moves", "ask_wait", "figures", "crossing", "waiting_phrase", "wake_text", "judge")
-FKL_CONSTS = ("WAIT_LABELS", "PARKED_MAX_DAYS")
+FKL_ROOT = Path(__file__).resolve().parents[2]
+FKL_GOLDEN = json.loads((Path(__file__).resolve().parent / "golden" / "fleet_health_load.json").read_text(encoding="utf-8"))   # made from the former legacy bodies
+FKL_NAMES = ("ask_wait", "figures", "crossing", "waiting_phrase", "wake_text", "judge")
 
 
-def fkl_real():
-    """Exec only the named functions and constants of the real source, never the module."""
-    keep = []
-    for node in ast.parse(FKL_SRC.read_text(encoding="utf-8")).body:
-        if isinstance(node, ast.FunctionDef) and node.name.replace("_legacy_", "", 1) in FKL_FUNCS and node.name.startswith(("_legacy_", "_same_repo", "last_moves")):
-            keep.append(node)   # the cut-over bodies are kept as _legacy_<name>
-        elif isinstance(node, ast.Assign) and len(node.targets) == 1 \
-                and isinstance(node.targets[0], ast.Name) and node.targets[0].id in FKL_CONSTS:
-            keep.append(node)
-    ns = {"re": re}
-    exec(compile(ast.Module(body=keep, type_ignores=[]), str(FKL_SRC), "exec"), ns)
-    for name in FKL_FUNCS:
-        if "_legacy_" + name in ns:
-            ns[name] = ns["_legacy_" + name]   # the parity side reads the legacy bodies under the public names
-    return ns
+def fkl_health():
+    spec = importlib.util.spec_from_file_location("fkl_fleet_health_under_test", str(FKL_ROOT / "bin" / "fleet_health.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return {name: getattr(mod, name) for name in FKL_NAMES}
 
 
-FKL_REAL = fkl_real()
+def fkl_digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()[:16]
+
+
 FKL_NOW = 1_700_000_000.0
 FKL_CFG = {"stalled_hours": 2.0, "stalled_asks": 2, "backlog_hours": 4.0}
 
@@ -72,44 +66,48 @@ def fkl_rows():
             [{"at": t - 20000, "numbers": [1, 2, 3, 4, 5]}]]
 
 
+def fkl_compute(fns):
+    out = {"ask_wait": [fns["ask_wait"](a, FKL_NOW) for a in fkl_asks()], "cases": []}
+    for info, rows in itertools.product(fkl_infos(), fkl_rows()):
+        for cfg in (FKL_CFG, dict(FKL_CFG, stalled_asks=1, stalled_hours=0.5)):
+            fig = fns["figures"]("Lane\x01 A", info, rows, FKL_NOW, cfg)
+            sev = fns["crossing"](fig, cfg)
+            case = {"figures": fkl_digest(fig), "phrase": fns["waiting_phrase"](fig), "crossing": list(sev)}
+            if fig["open_asks"] is not None:
+                if sev[0]:
+                    case["wake"] = fkl_digest(fns["wake_text"](fig, sev[1], cfg))
+                case["judge"] = [fkl_digest([fns["judge"](fig, cfg, p, FKL_NOW), fns["judge"](fig, cfg, p)])
+                                 for p in (None, {}, {"sent": 0}, {"sent": 1, "at": 5}, {"sent": 99})]
+            out["cases"].append(case)
+    return out
+
+
 class TestFleetkitFloorLoad(unittest.TestCase):
-    def test_ask_wait_parity(self):
-        for ask in fkl_asks():
-            self.assertEqual(FKL_REAL["ask_wait"](ask, FKL_NOW), fkl_load.ask_wait(ask, FKL_NOW), ask)
+    def check(self, fns):
+        got = json.loads(json.dumps(fkl_compute(fns)))
+        self.assertEqual(got["ask_wait"], FKL_GOLDEN["ask_wait"])
+        self.assertEqual(len(got["cases"]), len(FKL_GOLDEN["cases"]))
+        for number, (have, want) in enumerate(zip(got["cases"], FKL_GOLDEN["cases"])):
+            self.assertEqual(have, want, number)
+        self.assertTrue(any("wake" in c for c in got["cases"]) and any(c["crossing"][0] for c in got["cases"]))
 
-    def test_constants_parity(self):
-        self.assertEqual(FKL_REAL["WAIT_LABELS"], fkl_load.WAIT_LABELS)
-        self.assertEqual(FKL_REAL["PARKED_MAX_DAYS"], fkl_load.PARKED_MAX_DAYS)
+    def test_fleetkit_load_matches_the_golden_answers(self):
+        self.check({name: getattr(fkl_load, name) for name in FKL_NAMES})
 
-    def test_figures_crossing_judge_wake_parity(self):
-        seen_wake = seen_cross = 0
-        for info, rows in itertools.product(fkl_infos(), fkl_rows()):
-            for cfg in (FKL_CFG, dict(FKL_CFG, stalled_asks=1, stalled_hours=0.5)):
-                want = FKL_REAL["figures"]("Lane\x01 A", info, rows, FKL_NOW, cfg)
-                got = fkl_load.figures("Lane\x01 A", info, rows, FKL_NOW, cfg)
-                self.assertEqual(want, got)
-                self.assertEqual(FKL_REAL["waiting_phrase"](want), fkl_load.waiting_phrase(got))
-                w_sev = FKL_REAL["crossing"](want, cfg)
-                self.assertEqual(w_sev, fkl_load.crossing(got, cfg))
-                seen_cross += bool(w_sev[0])
-                if want["open_asks"] is None:
-                    continue
-                if w_sev[0]:
-                    self.assertEqual(FKL_REAL["wake_text"](want, w_sev[1], cfg),
-                                     fkl_load.wake_text(got, w_sev[1], cfg))
-                    seen_wake += 1
-                for prev in (None, {}, {"sent": 0}, {"sent": 1, "at": 5}, {"sent": 99}):
-                    self.assertEqual(FKL_REAL["judge"](want, cfg, prev, FKL_NOW),
-                                     fkl_load.judge(got, cfg, prev, FKL_NOW))
-                    self.assertEqual(FKL_REAL["judge"](want, cfg, prev), fkl_load.judge(got, cfg, prev))
-        self.assertTrue(seen_wake and seen_cross)
+    def test_the_public_functions_of_fleet_health_match_the_golden_answers(self):
+        self.check(fkl_health())
+
+    def test_constants_are_the_legacy_ones(self):
+        self.assertEqual(fkl_load.WAIT_LABELS, ("awaiting-user", "awaiting-cos", "awaiting-live", "parked"))
+        self.assertEqual(fkl_load.PARKED_MAX_DAYS, 366)
 
     def test_waiting_phrase_waits_in_wake_text(self):
         fig = {"name": "a", "open_asks": 2, "stalled": 2, "stalled_asks": [1, 2], "moved_1h": 0, "moved_backlog": 0,
                "busy": 1, "idle": 1, "messages": 0, "decisions": None, "waiting_owner_pr": 1, "waiting_time": 2}
-        text = fkl_load.wake_text(fig, ["stalled"], FKL_CFG)
-        self.assertEqual(text, FKL_REAL["wake_text"](fig, ["stalled"], FKL_CFG))
-        self.assertIn(fkl_load.waiting_phrase(fig), text)
+        for fns in (fkl_health(), {name: getattr(fkl_load, name) for name in FKL_NAMES}):
+            text = fns["wake_text"](fig, ["stalled"], FKL_CFG)
+            self.assertEqual(text, FKL_GOLDEN["wake_sample"])
+            self.assertIn(fns["waiting_phrase"](fig), text)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""bin/fleet_health.py: the load figures fk-t33 extracted delegate to fleetkit.floor.load and fall back to their `_legacy_` bodies."""
+"""bin/fleet_health.py: the load figures delegate directly to fleetkit.floor.load (legacy bodies deleted, Phase 3); a missing fleetkit fails loudly."""
 from __future__ import annotations
 
 import importlib.util
@@ -26,13 +26,6 @@ def flc_module():
     return mod
 
 
-def flc_outcome(fn, *args):
-    try:
-        return ("ok", fn(*args))
-    except Exception as exc:
-        return ("raise", type(exc).__name__, str(exc))
-
-
 class FlcBroken:
     """A fleetkit stand-in whose every function fails."""
     def __getattr__(self, name):
@@ -40,7 +33,7 @@ class FlcBroken:
             raise AttributeError(name)
 
         def boom(*args):
-            raise RuntimeError("planted")
+            raise ValueError("planted %s" % name)
         return boom
 
 
@@ -49,19 +42,15 @@ class FlcDelegates(unittest.TestCase):
         self.fh = flc_module()
         self.fh._FLEETKIT_LOAD[:] = []
 
-    def test_every_extracted_function_has_a_wrapper_and_a_legacy_body(self):
-        from fleetkit.floor import load
-        for name in FLC_PURE:
-            self.assertTrue(callable(getattr(self.fh, name)), name)
-            self.assertTrue(callable(getattr(self.fh, "_legacy_" + name)), name)
-            self.assertTrue(hasattr(load, name), name)
+    def test_no_legacy_body_is_left(self):
+        for name in dir(self.fh):
+            self.assertFalse(name.startswith("_legacy_"), name)
 
-    def test_the_module_resolves_and_answers_like_legacy(self):
+    def test_the_module_resolves_to_fleetkit(self):
         self.assertIs(self.fh._fleetkit_load(), sys.modules["fleetkit.floor.load"])
         fig = self.fh.figures("widget-lane", FLC_INFO, [], FLC_NOW, FLC_CFG)
-        self.assertEqual(fig, self.fh._legacy_figures("widget-lane", FLC_INFO, [], FLC_NOW, FLC_CFG))
-        self.assertEqual(self.fh.judge(fig, FLC_CFG, None, FLC_NOW), self.fh._legacy_judge(fig, FLC_CFG, None, FLC_NOW))
-        self.assertEqual(self.fh.crossing(fig, FLC_CFG), self.fh._legacy_crossing(fig, FLC_CFG))
+        self.assertEqual(fig["open_asks"], 3)
+        self.assertEqual(self.fh.ask_wait({"labels": ["awaiting-user"]}, FLC_NOW), "owner")
 
     def test_every_wrapper_reaches_fleetkit(self):
         seen = []
@@ -74,72 +63,44 @@ class FlcDelegates(unittest.TestCase):
                 return call
         self.fh._FLEETKIT_LOAD[:] = [Spy()]
         for name in FLC_PURE:
-            argc = getattr(self.fh, "_legacy_" + name).__code__.co_argcount
-            self.assertEqual(getattr(self.fh, name)(*([{}] * argc)), "spy", name)
+            self.assertEqual(self._call(name), "spy", name)
         self.assertEqual(sorted(seen), sorted(FLC_PURE))
 
+    def _call(self, name):
+        args = {"ask_wait": 2, "figures": 5, "crossing": 2, "waiting_phrase": 1, "wake_text": 3, "judge": 3}[name]
+        return getattr(self.fh, name)(*([{}] * args))
 
-class FlcFallsBack(unittest.TestCase):
+
+class FlcFailsLoudly(unittest.TestCase):
     def setUp(self):
         self.fh = flc_module()
+        self.fh._FLEETKIT_LOAD[:] = []
 
-    def test_absent_fleetkit_answers_from_legacy_silently(self):
-        self.fh._FLEETKIT_LOAD[:] = [None]
+    def test_a_fleetkit_failure_propagates_with_its_own_message_and_no_fallback(self):
+        self.fh._FLEETKIT_LOAD[:] = [FlcBroken()]
         err = io.StringIO()
         with redirect_stderr(err):
-            got = self.fh.figures("w", FLC_INFO, [], FLC_NOW, FLC_CFG)
-        self.assertEqual(got, self.fh._legacy_figures("w", FLC_INFO, [], FLC_NOW, FLC_CFG))
+            with self.assertRaises(ValueError) as caught:
+                self.fh.figures("w", FLC_INFO, [], FLC_NOW, FLC_CFG)
+        self.assertEqual(str(caught.exception), "planted figures")
         self.assertEqual(err.getvalue(), "")
 
-    def test_every_fleetkit_failure_is_said_and_legacy_answers(self):
-        self.fh._FLEETKIT_LOAD[:] = [FlcBroken()]
-        err = io.StringIO()
-        with redirect_stderr(err):
-            first = self.fh.figures("w", FLC_INFO, [], FLC_NOW, FLC_CFG)
-            second = self.fh.figures("w", FLC_INFO, [], FLC_NOW, FLC_CFG)
-        self.assertEqual(first, self.fh._legacy_figures("w", FLC_INFO, [], FLC_NOW, FLC_CFG))
-        self.assertEqual(second, first)
-        self.assertEqual(err.getvalue().count("fleetkit figures failed"), 2)
-
-    def test_the_legacy_bodies_never_re_enter_the_wrappers(self):
-        self.fh._FLEETKIT_LOAD[:] = [FlcBroken()]
-        err = io.StringIO()
-        with redirect_stderr(err):
-            self.fh.figures("w", FLC_INFO, [], FLC_NOW, FLC_CFG)
-            fig = self.fh._legacy_figures("w", FLC_INFO, [], FLC_NOW, FLC_CFG)
-            self.fh._legacy_judge(fig, FLC_CFG, None, FLC_NOW)
-        self.assertEqual(err.getvalue().count("failed"), 1)   # only the one wrapper call said so
-
-    def test_a_missing_fleetkit_function_falls_back(self):
-        self.fh._FLEETKIT_LOAD[:] = [type("Empty", (), {})]
-        self.assertEqual(self.fh.ask_wait({"labels": ["awaiting-user"]}, FLC_NOW), "owner")
-
-    def test_a_bad_argument_raises_what_the_legacy_raises(self):
-        self.fh._FLEETKIT_LOAD[:] = [None]
-        want = flc_outcome(self.fh._legacy_figures, "w", {}, [], FLC_NOW, FLC_CFG)
-        self.fh._FLEETKIT_LOAD[:] = [FlcBroken()]
-        with redirect_stderr(io.StringIO()):
-            got = flc_outcome(self.fh.figures, "w", {}, [], FLC_NOW, FLC_CFG)
-        self.assertEqual(got, want)
-        self.assertEqual(got[0], "raise")
-
-    def test_an_import_failure_other_than_absence_is_said(self):
+    def test_a_missing_fleetkit_fails_loudly_naming_the_directory(self):
         import builtins
-        self.fh._FLEETKIT_LOAD[:] = []
         real = builtins.__import__
 
         def refuse(name, *a, **k):
             if name.startswith("fleetkit.floor.load"):
-                raise ImportError("planted")
+                raise ModuleNotFoundError("No module named 'fleetkit'", name="fleetkit")
             return real(name, *a, **k)
-        err = io.StringIO()
         builtins.__import__ = refuse
         try:
-            with redirect_stderr(err):
-                self.assertIsNone(self.fh._fleetkit_load())
+            with self.assertRaises(ImportError) as caught:
+                self.fh.ask_wait({}, FLC_NOW)
         finally:
             builtins.__import__ = real
-        self.assertIn("did not import", err.getvalue())
+        self.assertIn("fleetkit/ directory", str(caught.exception))
+        self.assertEqual(self.fh._FLEETKIT_LOAD, [])
 
 
 if __name__ == "__main__":

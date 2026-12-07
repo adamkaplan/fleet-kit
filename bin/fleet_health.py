@@ -278,77 +278,59 @@ def _same_repo(want, have):
     return not have or not want or want == have or want.rpartition("/")[2] == have.rpartition("/")[2]
 
 
-_FLEETKIT_LOAD = []   # fk-t34: [module or None] once resolved (docs/fleetkit-cutover.md); tests reset it by slice assignment
+_FLEETKIT_LOAD = []   # [module] once resolved (docs/fleetkit-cutover.md); tests reset it by slice assignment
 
 
 def _fleetkit_load():
-    """fleetkit.floor.load, or None when it does not import. Resolved once, never raises."""
+    """fleetkit.floor.load. Resolved once; an import failure raises, naming the missing fleetkit/ directory."""
     if _FLEETKIT_LOAD:
         return _FLEETKIT_LOAD[0]
-    found = None
     import sys as _s
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     try:
         for attempt in (1, 2):
             try:
                 found = __import__("fleetkit.floor.load", fromlist=["figures"])
                 break
             except ImportError:
-                root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
                 if attempt == 2 or root in _s.path:
                     raise
                 _s.path.insert(0, root)
-    except Exception as err:   # absent fleetkit is the documented legacy case; any other import failure is said once
-        found = None
-        if not (isinstance(err, ModuleNotFoundError) and str(getattr(err, "name", "")).startswith("fleetkit")):
-            _s.stderr.write("fleetkit.floor.load did not import (%s: %s); the legacy bodies answer\n" % (type(err).__name__, err))
+    except ImportError as err:
+        raise ImportError("fleetkit.floor.load did not import (%s: %s): the fleetkit/ directory (%s) is missing or broken; fleet_health needs it" % (
+            type(err).__name__, err, os.path.join(root, "fleetkit"))) from err
     _FLEETKIT_LOAD.append(found)
     return found
 
 
-def _via_fleetkit_load(name, legacy, *args):
-    """The fleetkit function when there is one, else the legacy body. A fleetkit failure is noted on standard error and the legacy body answers
-    (a caller's bad argument fails in the legacy body too, with its own error). The functions are pure: nothing is written."""
-    mod = _fleetkit_load()
-    fn = getattr(mod, name, None) if mod is not None else None
-    if fn is None:
-        return legacy(*args)
-    try:
-        return fn(*args)
-    except Exception as err:
-        answer = legacy(*args)
-        import sys as _s
-        _s.stderr.write("fleetkit %s failed (%s: %s); the legacy body answered\n" % (name, type(err).__name__, err))
-        return answer
-
-
 def ask_wait(ask, now):
-    """What an ask is waiting on, by its labels (delegates to fleetkit when it imports)."""
-    return _via_fleetkit_load("ask_wait", _legacy_ask_wait, ask, now)
+    """What an ask is waiting on, by its labels (fleetkit.floor.load.ask_wait)."""
+    return _fleetkit_load().ask_wait(ask, now)
 
 
 def figures(name, info, rows, now, cfg):
-    """One orchestrator's figures (delegates to fleetkit when it imports)."""
-    return _via_fleetkit_load("figures", _legacy_figures, name, info, rows, now, cfg)
+    """One orchestrator's figures (fleetkit.floor.load.figures)."""
+    return _fleetkit_load().figures(name, info, rows, now, cfg)
 
 
 def crossing(fig, cfg):
-    """(severity, reasons): 0 and [] when no threshold is crossed (delegates to fleetkit when it imports)."""
-    return _via_fleetkit_load("crossing", _legacy_crossing, fig, cfg)
+    """(severity, reasons): 0 and [] when no threshold is crossed (fleetkit.floor.load.crossing)."""
+    return _fleetkit_load().crossing(fig, cfg)
 
 
 def waiting_phrase(fig):
-    """The not-stalled waiting phrase (delegates to fleetkit when it imports)."""
-    return _via_fleetkit_load("waiting_phrase", _legacy_waiting_phrase, fig)
+    """The not-stalled waiting phrase (fleetkit.floor.load.waiting_phrase)."""
+    return _fleetkit_load().waiting_phrase(fig)
 
 
 def wake_text(fig, reasons, cfg):
-    """The load alert text (delegates to fleetkit when it imports)."""
-    return _via_fleetkit_load("wake_text", _legacy_wake_text, fig, reasons, cfg)
+    """The load alert text (fleetkit.floor.load.wake_text)."""
+    return _fleetkit_load().wake_text(fig, reasons, cfg)
 
 
 def judge(fig, cfg, previous, now=None):
-    """(wake text or None, the episode's new state) (delegates to fleetkit when it imports)."""
-    return _via_fleetkit_load("judge", _legacy_judge, fig, cfg, previous, now)
+    """(wake text or None, the episode's new state) (fleetkit.floor.load.judge)."""
+    return _fleetkit_load().judge(fig, cfg, previous, now)
 
 
 # ---- the figures
@@ -365,26 +347,6 @@ def last_moves(asks, rows):
 WAIT_LABELS = ("awaiting-user", "awaiting-cos", "awaiting-live", "parked")   # matched by suffix, whatever the owner's prefix
 PARKED_MAX_DAYS = 366            # a park reaches at most this far ahead (the same bound as the switchboard's parked_until users)
 
-
-def _legacy_ask_wait(ask, now):
-    """What an ask is waiting on, by its labels: "owner" (awaiting-user), "cos" (awaiting-cos), "live" (awaiting-live: it waits on a live event), "parked" (a parked label and a valid future date: the
-    call site parsed the `Parked until:` line with the switchboard's own parser) or None. awaiting-user wins over awaiting-cos, awaiting-cos over awaiting-live, and all three over parked."""
-    labels = [str(l) for l in (ask.get("labels") or [])]
-    has = lambda name: any(l == name or l.endswith(":" + name) for l in labels)
-    if has("awaiting-user"):
-        return "owner"
-    if has("awaiting-cos"):
-        return "cos"
-    if has("awaiting-live"):
-        return "live"
-    until = ask.get("parked_until")
-    if has("parked") and isinstance(until, (int, float)) and not isinstance(until, bool) and now < until <= now + PARKED_MAX_DAYS * 86400.0:
-        return "parked"
-    if ask.get("via_pr") in ("owner_pr", "cos_pr"):
-        return ask["via_pr"]   # a held pull request that serves it waits on the owner (tier human) or on the Chief of Staff (tier cos, not yet escalated)
-    if ask.get("timed"):
-        return "time"          # a pending reminder due later names it: a time somebody set
-    return None
 
 
 def held_prs(state_dir):
@@ -459,96 +421,6 @@ def serving_waits(asks, held, links, reminders, names, now, stalled_hours):
         if best:
             out[(ask["repo"], ask["number"])] = best
     return out
-
-
-def _legacy_figures(name, info, rows, now, cfg):
-    """One orchestrator's figures. `info`: asks [{repo, number, first_seen}] or None (unreadable), busy, idle, messages, decisions."""
-    out = {"name": name, "busy": info["busy"], "idle": info["idle"], "messages": info["messages"], "decisions": info["decisions"],
-           "cloud": info.get("cloud") or 0, "open_asks": None, "active_asks": None, "stalled": None, "stalled_asks": [], "oldest_stall_hours": None, "moved_1h": None, "moved_backlog": None,
-           "waiting_owner": None, "waiting_cos": None, "waiting_live": None, "parked": None, "charter_moves_1h": None,
-           "waiting_owner_pr": None, "waiting_time": None}
-    asks = info.get("asks")
-    if asks is None:
-        return out
-    last = last_moves(asks, rows)
-    out["open_asks"] = len(asks)
-    ages, stalled, waits = [], [], {"owner": 0, "cos": 0, "live": 0, "parked": 0, "owner_pr": 0, "cos_pr": 0, "time": 0}
-    for ask in asks:
-        wait = _legacy_ask_wait(ask, now)
-        if wait:
-            waits[wait] += 1   # waiting on someone or deliberately parked: counted by itself, never as stalled
-            continue
-        at = last[(ask["repo"], ask["number"])]
-        at = max(at, ask["first_seen"]) if at is not None else ask["first_seen"]   # never seen to move: unmoved since it was first seen
-        ages.append(now - at)
-        if now - at >= cfg["stalled_hours"] * 3600:
-            stalled.append(ask["number"])
-    out["stalled"], out["stalled_asks"] = len(stalled), sorted(stalled)
-    out["waiting_owner"], out["waiting_cos"], out["waiting_live"], out["parked"] = waits["owner"] + waits["owner_pr"], waits["cos"] + waits["cos_pr"], waits["live"], waits["parked"]
-    out["waiting_owner_pr"], out["waiting_time"] = waits["owner_pr"], waits["time"]
-    out["active_asks"] = len(asks) - sum(waits.values())
-    out["oldest_stall_hours"] = round(max(ages) / 3600.0, 1) if ages else 0.0
-    moved = lambda hours: sum(1 for ask in asks if last[(ask["repo"], ask["number"])] is not None and now - last[(ask["repo"], ask["number"])] < hours * 3600)
-    out["moved_1h"], out["moved_backlog"] = moved(1), moved(cfg["backlog_hours"])
-    charter = info.get("charter")
-    if isinstance(charter, int) and not isinstance(charter, bool):   # pull requests on issues under its charter, with no open ask on the chain: the lane is moving
-        hits = {row["numbers"][0] for row in rows if now - row["at"] < 3600 and charter in row["numbers"][1:] and _same_repo(info.get("repo"), row.get("repo"))}
-        out["charter_moves_1h"] = len(hits)
-    return out
-
-
-def _legacy_crossing(fig, cfg):
-    """(severity, reasons): 0 and [] when no threshold is crossed. Unreadable asks never cross."""
-    if fig["open_asks"] is None:
-        return 0, []
-    reasons, severity = [], 0
-    if fig["stalled"] >= cfg["stalled_asks"]:
-        reasons.append("stalled"); severity += fig["stalled"]
-    full = fig["busy"] is not None and fig["idle"] is not None and fig["busy"] - (fig.get("cloud") or 0) > 0 and fig["idle"] == 0   # #1487: busy counts running cloud workers; a lane with only those is not "full" by that alone
-    if full and fig.get("moved_backlog") is not None and fig.get("moved_1h") is not None:
-        # all coders busy: only when something is stuck (an ask stalled) or open asks clearly outnumber what moves and nothing moved in the last hour
-        active = fig["active_asks"] if fig.get("active_asks") is not None else fig["open_asks"]   # asks waiting on someone or parked are not queued work
-        outnumbered = active >= 2 * fig["moved_backlog"] and active > fig["moved_backlog"] and fig["moved_1h"] == 0 and not fig.get("charter_moves_1h")
-        if fig["stalled"] >= 1 and "stalled" not in reasons:
-            reasons.append("busy_stalled"); severity += max(1, fig["stalled"])
-        elif outnumbered:
-            reasons.append("outnumbered"); severity += max(1, active - fig["moved_backlog"])
-    return severity, reasons
-
-
-def _legacy_waiting_phrase(fig):
-    return "waiting on the owner: %d (via a held PR), on a set time: %d" % (fig.get("waiting_owner_pr") or 0, fig.get("waiting_time") or 0)
-
-
-def _legacy_wake_text(fig, reasons, cfg):
-    asks = ", ".join("#%d" % n for n in fig["stalled_asks"][:5])
-    name = re.sub(r"[\x00-\x1f\x7f]+|\s+", " ", str(fig["name"]))[:60]
-    text = ("Load alert: %s is overloaded. %d open ask(s); %d with no real movement in %g h%s; moved %d in the last hour and %d in %g h; "
-            "coders %s busy, %s idle; waiting on it: %s message(s), %s decision(s)." % (
-                name, fig["open_asks"], fig["stalled"], cfg["stalled_hours"], " (%s)" % asks if asks else "",
-                fig["moved_1h"], fig["moved_backlog"], cfg["backlog_hours"], *["not recorded" if fig[k] is None else fig[k] for k in ("busy", "idle", "messages", "decisions")]))
-    actions = []
-    if "stalled" in reasons:
-        actions.append("move the stalled asks (%s) to another lane" % (asks or "named above"))
-    if "busy_stalled" in reasons:
-        actions.append("split a lane or add coders: all coders are busy and an ask is stalled (%s)" % (asks or "named above"))
-    if "outnumbered" in reasons:
-        actions.append("split a lane or add coders: all coders are busy, open asks are at least twice those moved in %g h and none moved in the last hour" % cfg["backlog_hours"])
-    if fig.get("waiting_owner_pr") or fig.get("waiting_time"):
-        text += " Not stalled, waiting: %s." % _legacy_waiting_phrase(fig)
-    return text + " Recommended: " + "; or ".join(actions) + "."
-
-
-def _legacy_judge(fig, cfg, previous, now=None):
-    """(wake text or None, the episode's new state). Once per episode: again only when worse, or after recovery and a new crossing."""
-    severity, reasons = _legacy_crossing(fig, cfg)
-    if fig["open_asks"] is None:
-        return None, previous   # nothing believed: no change, no wake
-    if not severity:
-        return None, {"sent": 0}
-    if severity > (previous or {}).get("sent", 0):
-        return _legacy_wake_text(fig, reasons, cfg), {"sent": severity, "at": now}
-    return None, previous   # an unchanged severity is not repeated; a repeat is never sooner than 14400 seconds (4 hours) after the last wake
 
 
 # ---- the pass
