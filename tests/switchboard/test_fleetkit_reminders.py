@@ -18,9 +18,10 @@ from fleetkit.switchboard import reminders as mine  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 BIN = ROOT / "bin"
-NAMES = ("parse_when", "parse_ttl", "ttl_text", "next_tick", "rearm_item",
+NAMES = ("parse_when", "parse_ttl", "ttl_text",
          "queue_age", "REMINDER_TTL_MAX", "GRID_SECONDS", "DELAYED_MARK_SECONDS", "ReminderError")
 FIXED_ID = "0123456789abcdef"
+M3 = json.loads((ROOT / "tests" / "switchboard" / "golden" / "reminders_m3.json").read_text())   # next_tick and rearm_item: answers of their deleted bodies
 GOLDEN = json.loads((ROOT / "tests" / "switchboard" / "golden" / "reminders_part2.json").read_text())["grammar"]   # digests taken from the deleted grid_when, parse_every and delayed_text bodies
 
 
@@ -114,33 +115,16 @@ class TestFleetkitReminders(unittest.TestCase):
         for text in ("14m", "15m", "20m", "30m", "1h", "2h", "1d", "7d", "junk", "", 15, "1000000m", "0m"):
             self.golden("every:%r" % (text,), "parse_every", text)
 
-    def test_next_tick(self):
-        for at in (self.NOW, self.NOW + 900.0, self.NOW - 3600):
-            for every in (900, 1800, 86400):
-                for now in (self.NOW - 5000, self.NOW, at, at + 1, at + every, self.NOW + 10 ** 6):
-                    self.same("next_tick", at, every, now)
+    def test_next_tick_equals_the_golden(self):
+        for case, want in zip(M3["next_tick"]["cases"], M3["next_tick"]["results"]):
+            self.assertEqual(mine.next_tick(*case), want, case)
 
-    def test_rearm_item_with_an_injected_id(self):
-        items = [{"id": "a", "at": self.NOW, "every": 900, "text": "t"}, {"id": "b", "at": self.NOW, "every": 899},
-                 {"id": "c", "at": self.NOW}, {"id": "d", "at": self.NOW, "every": True},
-                 {"id": "e", "at": self.NOW, "every": 1800.0, "to": "x"}]
-        real_uuid = self.real["uuid"]
-        fake = type("U", (), {"uuid4": staticmethod(lambda: Fixed())})
-        self.real["uuid"] = fake
-        try:
-            for item in items:
-                for now in (self.NOW - 1, self.NOW, self.NOW + 5000):
-                    theirs = outcome(self.real["rearm_item"], dict(item), now)
-                    ours = outcome(mine.rearm_item, dict(item), now, new_id=lambda: FIXED_ID)
-                    self.assertEqual(theirs[0], ours[0])
-                    if theirs[1] is not None:
-                        self.assertEqual(theirs[1]["id"], FIXED_ID[:12])
-                        self.assertEqual(ours[1]["id"], FIXED_ID)
-                        self.assertEqual(dict(theirs[1], id=0), dict(ours[1], id=0))
-                    else:
-                        self.assertIsNone(ours[1])
-        finally:
-            self.real["uuid"] = real_uuid
+    def test_rearm_item_with_an_injected_id_equals_the_golden(self):
+        gold = M3["rearm_item"]
+        cases = [(item, now) for item in gold["items"] for now in gold["nows"]]
+        for (item, now), want in zip(cases, gold["results"]):
+            got = mine.rearm_item(dict(item), now, new_id=lambda: gold["id"])
+            self.assertEqual(got, want, (item, now))
 
     def test_rearm_item_default_id_is_a_12_char_hex(self):
         out = mine.rearm_item({"at": 0.0, "every": 900}, 10)
