@@ -412,6 +412,8 @@ floor (fk-t28): `fleetkit/floor/tick.py` is the pure decision logic of the heart
 
 fsm4 hook points (S4b-0): `docs/fsm4-hook-points.md` maps the engine's commands and kinds onto the daemon's real decision paths and briefs the wiring slice.
 
+launch queue shadow: `fleetkit/switchboard/launch_queue_shadow.py`, off unless `FLEET_FSM_SHADOW_LAUNCH_QUEUE` is set to a truthy value (`shadow_enabled` in that module says which), beside `FLEET_FSM4_SHADOW`. `queue_note` compares the id's transition with the generated launch queue table through the `fleetkit.fsm` engine in shadow mode, record-only: a divergence is one `fsm-shadow-divergence <json>` line on stderr, any failure one `fsm-shadow: <type>: <msg>` line, and the write is unchanged. The live-to-table name mapping (`abstract_event`, `abstract_state_name`, `abstract_state`) is one copy in `fleetkit/switchboard/launch_queue.py`, imported by the generator `tools/fsm_table_launch_queue.py` and the hook.
+
 fsm4 shadow wiring (S4b-1a): `bin/switchboard/fsm4_shadow_hook.py`, off unless `FLEET_FSM4_SHADOW=1`; the account (flag, call sites, what is mapped or skipped) is section 7 of `docs/fsm4-hook-points.md`.
 
 fsm4 authoritative flag (S4b-1b): `FLEET_FSM4_AUTHORITATIVE=1` is parsed and recorded (`fsm4.authoritative_ignored`) but never changes a decision: the legacy path always decides, except that for `escalate` it is an engine veto of a non-executive actor (S4b-2b, section 9); section 8 of `docs/fsm4-hook-points.md`.

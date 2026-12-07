@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -35,8 +36,9 @@ QUEUE_KEYS = ("id", "enqueued", "lane", "name", "kind", "ask", "brief_file", "ba
               "idle", "hard", "priority", "plan_issue", "plan_hash_full", "approved_by", "approved_at", "until")
 QUEUE_STATES = ("queued", "waiting", "launched", "refused", "stale", "superseded", "finished")
 QUEUE_GONE = ("launched", "finished", "superseded")
+QUEUE_PLAIN_EVENTS = ("entry", "cancel", "priority")   # the live ops; a status line's event is `note` + its phase
 
-__all__ = ["QueueError", "QUEUE_FILE", "QUEUE_STATUS_FILE", "QUEUE_LINE_MAX", "QUEUE_STALE_SECONDS", "QUEUE_CLOUD_LANE",
+__all__ = ["QueueError", "QUEUE_PLAIN_EVENTS", "abstract_event", "abstract_state", "abstract_state_name", "queue_abstract_state", "QUEUE_FILE", "QUEUE_STATUS_FILE", "QUEUE_LINE_MAX", "QUEUE_STALE_SECONDS", "QUEUE_CLOUD_LANE",
            "QUEUE_REFUSED", "QUEUE_KINDS", "QUEUE_KEYS", "QUEUE_STATES", "QUEUE_GONE", "queue_append", "queue_lines",
            "queue_epoch", "queue_fold", "queue_view", "queue_note", "queue_add", "queue_change", "queue_hash",
            "queue_list_lines", "queue_next_plan", "queue_age", "parse_bounded"]
@@ -120,6 +122,32 @@ def queue_fold(state_dir):
     return entries, status, sorted(bad), bad_status
 
 
+def abstract_event(live):
+    """The table's event name of a live op or status phase: entry, cancel, priority, or note<Phase> (THE one mapping, shared by the
+    table generator and the shadow hook)."""
+    return live if live in QUEUE_PLAIN_EVENTS else "note" + str(live).capitalize()
+
+
+def abstract_state(entries, status, key):
+    """The table's state of an id, (phase, cancelled, skipped), from the fold's `entries` and `status`; None for an unknown id."""
+    if key not in entries:
+        return None
+    last = status.get(key) or {}
+    skipped = last.get("state") == "refused" and last.get("rev", 0) >= entries[key]["line"]   # queue_view's own test
+    return (last.get("state") or "queued", bool(entries[key].get("cancelled")), skipped)
+
+
+def abstract_state_name(state):
+    """The table's name of a (phase, cancelled, skipped) state: the three fields joined with '.'."""
+    return ".".join([state[0]] + ["true" if flag else "false" for flag in state[1:]])
+
+
+def queue_abstract_state(state_dir, key):
+    """`abstract_state` of the id as the files on disk fold now."""
+    entries, status, _, _ = queue_fold(state_dir)
+    return abstract_state(entries, status, key)
+
+
 def queue_view(state_dir, moment):
     """(live entries in launch order, each with age, state and stale; the unreadable line numbers)."""
     entries, status, bad, bad_status = queue_fold(state_dir)
@@ -139,8 +167,42 @@ def queue_view(state_dir, moment):
     return view, bad + bad_status
 
 
-def queue_note(state_dir, key, state, moment, pod=None, reason=None):
-    """One status line of the cloud lane's answers; `rev` is how many lines of the queue it has seen."""
+def queue_note(state_dir, key, state, moment, pod=None, reason=None, env=None):
+    """One status line of the cloud lane's answers; `rev` is how many lines of the queue it has seen.
+
+    With FLEET_FSM_SHADOW_LAUNCH_QUEUE set in `env` (default: the process environment) the transition is also compared with the
+    generated table, record-only (see launch_queue_shadow.py); the write and its result never change."""
+    before = _shadow_before(state_dir, key, env)
+    _note_write(state_dir, key, state, moment, pod, reason)
+    _shadow_after(before, state_dir, key, state, env)
+
+
+def _shadow_before(state_dir, key, env):
+    try:
+        from fleetkit.switchboard import launch_queue_shadow as shadow
+        return shadow.before(state_dir, key, env)
+    except Exception as exc:
+        _shadow_failed(exc)
+
+
+def _shadow_after(before, state_dir, key, state, env):
+    if before is None:
+        return
+    try:
+        from fleetkit.switchboard import launch_queue_shadow as shadow
+        shadow.after(before, state_dir, key, state, env)
+    except Exception as exc:
+        _shadow_failed(exc)
+
+
+def _shadow_failed(exc):
+    try:
+        print("fsm-shadow: %s: %s" % (type(exc).__name__, exc), file=sys.stderr)
+    except Exception:
+        pass
+
+
+def _note_write(state_dir, key, state, moment, pod, reason):
     seen = max([n for n, _ in queue_lines(Path(state_dir) / QUEUE_FILE, ("id",))[0]] or [0])
     rec = {"id": key, "state": state, "at": _iso(moment), "rev": seen}
     if pod:
