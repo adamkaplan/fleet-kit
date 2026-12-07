@@ -7,7 +7,7 @@ Status: APPROVED DIRECTION (owner decision below); task list is the plan of reco
 - **Standing rule**: Lean covers STATEFUL lifecycles, contracts and invariants; it does not cover stateless UI, docs or refactors.
 - **GO** to start the `fsm/` scaffold, the CI/land proof and drift-check wiring, and the Phase 1 pilot, in parallel with the Phase 3 legacy deletion and the test split.
 - **Pilot named: the decision / escalation machine (FSM 4).**
-- Note on the toolchain: Floor workers are offline and cannot compile Lean, so the first compile of every spec happens in the repository CI job (set to continue-on-error until its first green run; flipping it to required is an owner decision recorded in the pilot report).
+- Note on the toolchain: Floor workers are offline and cannot compile Lean, so the first compile of every spec happens in the repository CI job (the CI job's gating is recorded once, in docs/plans/lean-fsm-pilot-report.md section 4; the job only gates once the owner installs the workflow).
 
 ## 1. What this buys, in one paragraph
 Today the operational state machines of the kit live as scattered pure functions and tables (the decision engine, the launch queue, reminder delivery, plan review, the heartbeat pane tick, the merge gate, the worker lifecycle). Their invariants ("only the executive escalates", "an awaiting-user decision is never silently dropped", "no merge without the required gates", "a queued launch is never stuck without an exit") are enforced by convention, by parity tests against recorded vectors, and by councils. The plan adds (a) machine-checked Lean 4 specifications of the highest-impact machines, proved at build time; (b) transition tables GENERATED from those specifications and checked in as plain Python data; (c) a tiny stdlib-only runtime engine that enforces the tables at the existing write sites, first in shadow, then in enforce mode. Lean never runs at runtime.
@@ -34,11 +34,11 @@ Pilot recommendation: machine #1 (the decision machine). Reasons: it is finite, 
 ```
 fsm/                         # build/CI-time only; never imported at runtime
   lean-toolchain              # pinned version
-  lakefile.lean               # Lean core only (no external packages): offline-friendly
-  FleetKit/Fsm/Core.lean      # Machine, Reachable, Invariant, DeadlockFree, Terminal
-  FleetKit/Fsm/Decisions.lean # pilot: the FSM-4 decision machine + theorems
-  FleetKit/Fsm/Export.lean    # pure printer: spec -> JSON/Python literal
-  Main.lean                   # `lake exe fsm-export <machine>` prints the table
+  lakefile.toml               # Lean core only (no external packages): offline-friendly
+  FleetKitFsm.lean            # library root
+  FleetKitFsm/Core.lean       # Machine, Reachable, Invariant, DeadlockFree, Terminal
+  FleetKitFsm/Decisions.lean  # pilot: the FSM-4 decision machine (theorems pending)
+  Main.lean                   # `fsm-export` entry point; a stub until lean-t06
 fleetkit/fsm/                 # NEW layer below fsm4: stdlib only
   __init__.py
   table.py                    # immutable Table (states, events, delta, outputs, checksum)
@@ -59,7 +59,7 @@ Each spec is a finite inductive `Phase`, an `Event` type and a total `step : Sta
 For finite spaces (the decision machine: 840 inputs) most theorems are closed by `decide` (kernel-checked, no `native_decide`, no `sorry`; CI greps for both). For machines with unbounded data (ids, timestamps) the spec abstracts to the PHASE machine per item and quantifies over items; data stays in Python.
 
 ### 3.3 Generated Python tables and the runtime engine (stdlib only)
-- `lake exe fsm-export decisions` prints a Python module: `STATES`, `EVENTS`, `DELTA` (a dict keyed by (state, event)), `OUTPUT`, `SPEC_SHA256` and a banner "GENERATED from fsm/..., do not edit". The file is checked in so that the Floor land gate (which is offline and has no Lean) verifies only the hash, the parity vectors and the negative tests.
+- (Interim: until lean-t06 lands, `tools/fsm_table_decisions.py` generates the committed table from `fleetkit.fsm4`; the Lean exporter is the planned producer.) `lake exe fsm-export decisions` prints a Python module: `STATES`, `EVENTS`, `DELTA` (a dict keyed by (state, event)), `OUTPUT`, `SPEC_SHA256` and a banner "GENERATED from fsm/..., do not edit". The file is checked in so that the Floor land gate (which is offline and has no Lean) verifies only the hash, the parity vectors and the negative tests.
 - `fleetkit/fsm/engine.py`: `Machine(table).step(state, event)` returns `Step(next_state, output)` or a typed `Refused(reason)`. Three modes read from a mapping passed by the caller (the same idiom as the FSM-4 shadow hook): `off` (default, no work), `shadow` (compute, record a divergence record through an injected sink, never act), `enforce` (an illegal transition raises the host's own error at the existing write site, with a one-line audit record). Fallback to legacy is one flag, as in the cutovers.
 - Python 3.8-safe, no I/O in `table.py`/`engine.py`, each function under 30 lines, the engine under about 150 lines.
 

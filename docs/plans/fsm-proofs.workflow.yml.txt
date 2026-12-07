@@ -38,6 +38,9 @@ jobs:
       # - name: Export the tables
       #   run: cd fsm && lake exe fsm-export --all
 
+      - name: Fail when the committed table drifts from the Python generator
+        run: python3 tools/fsm_table_decisions.py --check
+
       - name: Fail when the generated tables drift
         run: git diff --exit-code -- fleetkit/fsm/tables/
 
