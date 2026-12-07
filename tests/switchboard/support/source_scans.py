@@ -217,3 +217,18 @@ def marker_mutant_source(func, ret="None"):
     mutant = source[:start] + head[:at] + guard + head[at:]
     ast.parse(mutant)
     return mutant
+
+
+def fast_segment_reader(text):
+    """`ast.get_source_segment(text, node)` for many nodes of one text: the stdlib call re-splits the whole text on every call, this splits it once (same result)."""
+    import ast
+    lines = ast._splitlines_no_ff(text)
+
+    def segment(node):
+        if getattr(node, "end_lineno", None) is None or getattr(node, "end_col_offset", None) is None:
+            return None
+        first, last = node.lineno - 1, node.end_lineno - 1
+        if first == last:
+            return lines[first].encode()[node.col_offset:node.end_col_offset].decode()
+        return lines[first].encode()[node.col_offset:].decode() + "".join(lines[first + 1:last]) + lines[last].encode()[:node.end_col_offset].decode()
+    return segment
