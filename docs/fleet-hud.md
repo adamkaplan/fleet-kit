@@ -10,7 +10,7 @@
 
 ## Tiles and keys
 
-`tools/fleet_hud_tiles.py` holds the pure functions behind the Work Tile Grid and the Caretaker strip. Its module docstring is the one definition of the status mapping; a landing is defined by `tools/fleet_hud_velocity.py`. A caretaker key (`caretaker_key` in that module) is a shape, a pulse flag and a colour, with no text.
+`tools/fleet_hud_tiles.py` holds the pure functions behind the Work Tile Grid and the Caretaker strip. The module docstring of `fleetkit/hud/tiles.py` is the one definition of the status mapping (the tool delegates to it); a landing is defined by `tools/fleet_hud_velocity.py`. A caretaker key (`caretaker_key` in `fleetkit/hud/tiles.py`) is a shape, a pulse flag and a colour, with no text.
 
 ## Inspector
 
@@ -37,11 +37,11 @@ The WORK grid shows one tile per logical item (`tiles[]` is already grouped). Wh
 - `sessions_source`: `"floor-controller+floor-live"` when the fetch succeeded, `"floor-live"` when it did not (the view is partial).
 - `fetch_error`: `null` on success, else one short line (error type and message, at most 120 characters, no URL, header or response body). The command also prints `hud: floor sessions not fetched (<ErrorType>); showing floor-live only` on stderr.
 
-`tiles` lists one tile per task (retried attempts are grouped, see Grouped attempts); a failed, error or stopped session is the `stuck` status. A tile's border is the accent of the Caretaker whose `repo` equals the session's repo, else the Caretaker named like the branch prefix, else neutral. A Caretaker's key (colour, shape, pulse) is defined only by `caretaker_key` in `tools/fleet_hud_tiles.py`; read its docstring.
+`tiles` lists one tile per task (retried attempts are grouped, see Grouped attempts); a failed, error or stopped session is the `stuck` status. A tile's border is the accent of the Caretaker whose `repo` equals the session's repo, else the Caretaker named like the branch prefix, else neutral. A Caretaker's key (colour, shape, pulse) is defined only by `caretaker_key` in `fleetkit/hud/tiles.py`; read its docstring.
 
 ## Grouped attempts
 
-A retried item is one tile, not two or three. `work_key`, `group_attempts` and `work_tiles` in `tools/fleet_hud_tiles.py` are the one definition (read their docstrings): the key, which attempt is newest, and the tile's `attempt` and `prior_attempts` fields. A consumer that does not know those fields ignores them. Grouping is display-only: the velocity numbers are computed from the raw rows.
+A retried item is one tile, not two or three. `work_key`, `group_attempts` and `work_tiles` in `fleetkit/hud/tiles.py` (which `tools/fleet_hud_tiles.py` delegates to) are the one definition (read their docstrings): the key, which attempt is newest, and the tile's `attempt` and `prior_attempts` fields. A consumer that does not know those fields ignores them. Grouping is display-only: the velocity numbers are computed from the raw rows.
 
 ## Swarm panel
 

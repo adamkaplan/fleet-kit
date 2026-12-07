@@ -1,8 +1,14 @@
-"""fleetkit.hud.tiles: parity with the real tools/fleet_hud_tiles.py (imported by path), determinism, hygiene."""
+"""fleetkit.hud.tiles: the real tools/fleet_hud_tiles.py (imported by path, delegating directly) against the golden answers, determinism, hygiene.
+
+The golden answers (tests/switchboard/golden/fleet_hud_tiles.json) were recorded from the deleted `_legacy_` bodies at commit 486cf8ff:
+at that commit, load tools/fleet_hud_tiles.py, call `_legacy_tile_status`, `_legacy_accent_for`, `_legacy_caretaker_key`, `_legacy_work_key`,
+`_legacy_group_attempts`, `_legacy_work_tiles` (and the module's `_normalised`, `_name`, `_round`, `_epoch`) over the tables below and
+over the cutover test's tables, and write the results with json.dumps(sort_keys=True, separators=(",", ":")). The generator cannot run any more."""
 from __future__ import annotations
 
 import copy
 import importlib.util
+import json
 import re
 import sys
 import unittest
@@ -47,6 +53,17 @@ def _owners():
     return [None, {}, [], "x", {"widget-api": "alice-bot"}, {"r": "bob", "dup": ""}, {"a": "c1", "b": 5, "ses_a_7": "c2"}]
 
 
+def _flat(rows):
+    return rows if isinstance(rows, (list, tuple)) else [rows]
+
+
+def _same(got, want):
+    return json.dumps(got, sort_keys=True) == json.dumps(want, sort_keys=True)
+
+
+GOLD = json.loads((ROOT / "tests" / "switchboard" / "golden" / "fleet_hud_tiles.json").read_text())
+
+
 def _inputs():
     rows, owners = _rows(), _owners()
     return [(rows[i], owners[i % len(owners)]) for i in range(len(rows))]
@@ -61,58 +78,50 @@ class TestFleetkitHudTilesParity(unittest.TestCase):
             self.assertEqual(getattr(mine, n), getattr(real, n), n)
 
     def test_tile_status(self):
-        for rows, _ in _inputs():
-            for row in (rows if isinstance(rows, (list, tuple)) else [rows]):
-                self.assertEqual(mine.tile_status(row), real.tile_status(row), row)
-        for row in (None, 5, "x", [], {}):
-            self.assertEqual(mine.tile_status(row), real.tile_status(row))
+        rows = [r for rs, _ in _inputs() for r in _flat(rs)] + [None, 5, "x", [], {}]
+        self.assertEqual(len(rows), len(GOLD["tile_status"]))
+        for row, want in zip(rows, GOLD["tile_status"]):
+            self.assertEqual(real.tile_status(row), want, row)
 
     def test_accent_for(self):
         names = ["name-%d" % i for i in range(30)] + ["", None, 5, "é", "\udc80"]
-        for n in names:
-            self.assertEqual(mine.accent_for(n), real.accent_for(n), n)
+        self.assertEqual([real.accent_for(n) for n in names], GOLD["accent_for"])
 
     def test_caretaker_key(self):
         shapes = [[], None, "stuck", ["stuck"], ["working", "stuck"], ["queued"], ["validating"], ["revising"],
                   ["landed"], ["landed", 3, None], ("working",), {"stuck": 1}]
-        for name in ("alice-bot", "", None):
-            for st in shapes:
-                self.assertEqual(mine.caretaker_key(name, st), real.caretaker_key(name, st))
+        got = [real.caretaker_key(n, st) for n in ("alice-bot", "", None) for st in shapes]
+        self.assertEqual(got, GOLD["caretaker_key"])
 
     def test_work_key_and_helpers(self):
-        for rows, _ in _inputs():
-            for row in (rows if isinstance(rows, (list, tuple)) else [rows]):
-                self.assertEqual(mine.work_key(row), real.work_key(row), row)
-                if isinstance(row, dict):
-                    self.assertEqual(mine._normalised(row), real._normalised(row))
-                    self.assertEqual(mine._name(row), real._name(row))
-                    self.assertEqual(mine._round(row), real._round(row))
-        for e in EPOCHS:
-            self.assertEqual(repr(mine._epoch(e)), repr(real._epoch(e)), e)
+        rows = [r for rs, _ in _inputs() for r in _flat(rs)]
+        self.assertEqual([real.work_key(r) for r in rows], GOLD["work_key"])
+        dicts = [r for r in rows if isinstance(r, dict)]
+        self.assertEqual([list(mine._normalised(r)) for r in dicts], GOLD["normalised"])
+        self.assertEqual([real._name(r) for r in dicts], GOLD["name"])
+        self.assertEqual([mine._round(r) for r in dicts], GOLD["round"])
+        self.assertEqual([repr(real._epoch(e)) for e in EPOCHS], GOLD["epoch"])
 
     def test_group_attempts(self):
-        for rows, _ in _inputs():
-            self.assertEqual(mine.group_attempts(rows), real.group_attempts(rows))
+        self.assertTrue(_same([real.group_attempts(rows) for rows, _ in _inputs()], GOLD["group_attempts"]))
 
     def test_work_tiles(self):
-        for rows, owners in _inputs():
-            self.assertEqual(mine.work_tiles(rows, owners), real.work_tiles(rows, owners))
+        self.assertTrue(_same([real.work_tiles(rows, owners) for rows, owners in _inputs()], GOLD["work_tiles"]))
 
     def test_change_detector_sees_drift(self):
         rows = [{"name": "w", "state": "running"}]
-        want = real.work_tiles(rows, {})
-        self.assertEqual(mine.work_tiles(rows, {}), want)
+        want = mine.work_tiles(rows, {})
+        self.assertEqual(real.work_tiles(rows, {}), want)
         want[0]["status"] = "stuck"
-        self.assertNotEqual(mine.work_tiles(rows, {}), want)
+        self.assertNotEqual(real.work_tiles(rows, {}), want)
 
     def test_deterministic_and_no_mutation(self):
         for rows, owners in _inputs():
             before = copy.deepcopy((rows, owners))
-            for mod in (mine, real):
-                a = mod.work_tiles(rows, owners)
-                self.assertEqual(a, mod.work_tiles(rows, owners))
-                mod.group_attempts(rows)
-                self.assertEqual(repr((rows, owners)), repr(before))
+            a = real.work_tiles(rows, owners)
+            self.assertTrue(_same(a, real.work_tiles(rows, owners)))
+            real.group_attempts(rows)
+            self.assertEqual(repr((rows, owners)), repr(before))
 
 
 class TestFleetkitHudTilesHygiene(unittest.TestCase):

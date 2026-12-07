@@ -1,11 +1,15 @@
-"""The S6f-2a cutover: tools/fleet_hud_tiles.py delegates four pure functions to fleetkit.hud.tiles and falls back to the legacy bodies."""
+"""The S6f-2a cutover, legacy bodies deleted (Phase 3): tools/fleet_hud_tiles.py delegates straight to fleetkit.hud.tiles and fails loudly without it.
+
+Golden answers: tests/switchboard/golden/fleet_hud_tiles.json (recorded from the deleted bodies at commit 486cf8ff, see test_fleetkit_hud_tiles.py)."""
 from __future__ import annotations
 
 import contextlib
 import importlib.util
 import io
+import json
 import sys
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -37,32 +41,39 @@ def hct_stderr():
         sys.stderr = old
 
 
-def hct_calls(mod, prefix):
+def hct_calls(mod):
     out = []
     for row in HCT_ROWS:
-        out.append(getattr(mod, prefix + "tile_status")(row))
-        out.append(getattr(mod, prefix + "work_key")(row))
+        out.append(mod.tile_status(row))
+        out.append(mod.work_key(row))
     for name in HCT_NAMES:
-        out.append(getattr(mod, prefix + "accent_for")(name))
+        out.append(mod.accent_for(name))
         for st in HCT_STATUSES:
-            out.append(getattr(mod, prefix + "caretaker_key")(name, st))
+            out.append(mod.caretaker_key(name, st))
     return out
 
 
-def hct_group_calls(mod, prefix):
+def hct_same(got, want):
+    return json.dumps(got, sort_keys=True) == json.dumps(want, sort_keys=True)
+
+
+HCT_GOLD = json.loads((HCT_ROOT / "tests" / "switchboard" / "golden" / "fleet_hud_tiles.json").read_text())
+
+
+def hct_group_calls(mod):
     rows = [r for r in HCT_ROWS if isinstance(r, dict)]
     owners = {"widget-api-r2": "widget-api", "r": "acme"}
-    return [getattr(mod, prefix + "group_attempts")(rows), getattr(mod, prefix + "group_attempts")(None),
-            getattr(mod, prefix + "work_tiles")(rows, owners), getattr(mod, prefix + "work_tiles")(rows, None),
-            [getattr(mod, "_legacy_tile" if prefix else "_tile")(r, owners) for r in rows]]
+    return [mod.group_attempts(rows), mod.group_attempts(None),
+            mod.work_tiles(rows, owners), mod.work_tiles(rows, None),
+            [mod._tile(r, owners) for r in rows]]
 
 
 class HctDelegates(unittest.TestCase):
-    def test_equal_to_legacy_and_uses_fleetkit(self):
+    def test_equal_to_golden_and_uses_fleetkit(self):
         mod = hct_load()
         with hct_stderr() as err:
-            self.assertEqual(hct_calls(mod, ""), hct_calls(mod, "_legacy_"))
-            self.assertEqual(hct_group_calls(mod, ""), hct_group_calls(mod, "_legacy_"))
+            self.assertEqual(hct_calls(mod), HCT_GOLD["cutover_calls"])
+            self.assertTrue(hct_same(hct_group_calls(mod), HCT_GOLD["cutover_group_calls"]))
         self.assertEqual(err.getvalue(), "")
         self.assertIsNotNone(mod._fleetkit_hud_tiles())
 
@@ -95,48 +106,56 @@ class HctDelegates(unittest.TestCase):
         self.assertEqual(len(mod._FLEETKIT_HUD_TILES), 1)
 
 
-class HctFallsBack(unittest.TestCase):
-    def test_absent_package_is_silent(self):
+class HctFailsLoudly(unittest.TestCase):
+    def test_a_missing_package_is_an_import_error_naming_the_directory(self):
         mod = hct_load()
-        mod._FLEETKIT_HUD_TILES[:] = [None]
-        with hct_stderr() as err:
-            self.assertEqual(hct_calls(mod, ""), hct_calls(mod, "_legacy_"))
-            self.assertEqual(hct_group_calls(mod, ""), hct_group_calls(mod, "_legacy_"))
-        self.assertEqual(err.getvalue(), "")
+        mod._FLEETKIT_HUD_TILES[:] = []
+        real = __import__
 
-    def test_raising_function_writes_one_line_each_time(self):
+        def refuse(name, *a, **k):
+            if name.startswith("fleetkit"):
+                raise ModuleNotFoundError("No module named 'fleetkit'", name="fleetkit")
+            return real(name, *a, **k)
+        with mock.patch("builtins.__import__", refuse):
+            with self.assertRaises(ImportError) as ctx:
+                mod.accent_for("widget-api")
+        self.assertIn("fleetkit/ directory missing", str(ctx.exception))
+        self.assertIn("No module named 'fleetkit'", str(ctx.exception))
+        self.assertEqual(mod._FLEETKIT_HUD_TILES, [])
+
+    def test_a_failure_inside_fleetkit_is_not_called_a_missing_directory(self):
+        mod = hct_load()
+        mod._FLEETKIT_HUD_TILES[:] = []
+        real = __import__
+
+        def broken_import(name, *a, **k):
+            if name.startswith("fleetkit"):
+                raise ImportError("hct-cannot-import-name", name="fleetkit.hud.tiles")
+            return real(name, *a, **k)
+        with mock.patch("builtins.__import__", broken_import):
+            with self.assertRaises(ImportError) as ctx:
+                mod.accent_for("widget-api")
+        self.assertIn("hct-cannot-import-name", str(ctx.exception))
+        self.assertNotIn("directory missing", str(ctx.exception))
+
+    def test_a_raising_function_propagates_with_its_message(self):
         mod = hct_load()
 
         class Boom:
             def tile_status(self, row):
                 raise RuntimeError("boom")
-        mod._FLEETKIT_HUD_TILES[:] = [Boom()]
-        with hct_stderr() as err:
-            a = mod.tile_status({"state": "failed"})
-            b = mod.tile_status({"state": "failed"})
-            c = mod.accent_for("widget-api")   # attribute missing: legacy, no line
-        self.assertEqual((a, b), ("stuck", "stuck"))
-        self.assertEqual(c, mod._legacy_accent_for("widget-api"))
-        lines = err.getvalue().splitlines()
-        self.assertEqual(len(lines), 2)
-        self.assertIn("tile_status", lines[0])
-        self.assertIn("RuntimeError: boom", lines[0])
 
-    def test_raising_function_writes_one_line_and_legacy_answers(self):
-        mod = hct_load()
-
-        class Boom:
             def _tile(self, row, owners):
-                raise RuntimeError("boom")
+                raise RuntimeError("boom-tile")
         mod._FLEETKIT_HUD_TILES[:] = [Boom()]
-        row = {"name": "widget-api", "repo": "acme-org/widget-service", "state": "running"}
         with hct_stderr() as err:
-            got = mod._tile(row, {"acme-org/widget-service": "acme"})
-        self.assertEqual(got, mod._legacy_tile(row, {"acme-org/widget-service": "acme"}))
-        lines = err.getvalue().splitlines()
-        self.assertEqual(len(lines), 1)
-        self.assertIn("_tile", lines[0])
-        self.assertIn("RuntimeError: boom", lines[0])
+            with self.assertRaises(RuntimeError) as ctx:
+                mod.tile_status({"state": "failed"})
+            with self.assertRaises(RuntimeError) as ctx2:
+                mod._tile({}, {})
+        self.assertEqual(str(ctx.exception), "boom")
+        self.assertEqual(str(ctx2.exception), "boom-tile")
+        self.assertEqual(err.getvalue(), "")
 
 
 if __name__ == "__main__":

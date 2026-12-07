@@ -35,7 +35,6 @@ fbi_CASES = [
     ("bin/switchboard/triage.py", "parked_line_count", "('Parked until: 2030-01-02', ['u:parked'])"),
     ("bin/switchboard/v2_transport.py", "_without", "({'a': 1, 'b': 2}, 'a')"),
     ("tools/fleet_hud_inspector.py", "adapt_findings", "('one\\ntwo', 100)"),
-    ("tools/fleet_hud_tiles.py", "accent_for", "('widget-api',)"),
 ]
 
 fbi_RUNNER = r'''
@@ -122,7 +121,7 @@ class FbiBareInstall(unittest.TestCase):
         for k, (rel, name, args) in enumerate(fbi_CASES):
             with self.subTest(part=rel, function=name):
                 with_pkg, bare = (self.runs[p][1]["results"][k] for p in (True, False))
-                if rel.startswith("bin/switchboard/"):   # Phase 3: the entry needs fleetkit/ (launch_queue.py has no legacy body) and says so
+                if rel.startswith("bin/switchboard/") or rel in ("tools/fleet_hud_inspector.py", "tools/fleet_hud_view.py"):   # Phase 3 (the two tools load tools/fleet_hud_tiles.py, which has no fallback): the entry needs fleetkit/ (launch_queue.py has no legacy body) and says so
                     self.assertEqual(with_pkg[2], "")
                     self.assertNotRegex(with_pkg[0], r"^[A-Za-z]*(Error|Exception|Iteration)\b", "the case itself failed")
                     self.assertEqual(with_pkg[0], with_pkg[1])
