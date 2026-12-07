@@ -32,7 +32,6 @@ fbi_CASES = [
     ("bin/switchboard/facts.py", "disk_guard_settings", "({},)"),
     ("bin/switchboard/heavy_budget.py", "source_budget_seconds", "({'source_budgets': {}}, 'charters')"),
     ("bin/switchboard/judge_request.py", "_what_text", "({'tool': 'bash', 'arguments': 'ls -l'},)"),
-    ("bin/switchboard/launch_queue.py", "queue_epoch", "('2030-01-02T09:00:00Z',)"),
     ("bin/switchboard/pr_explain.py", "explainer_text", "('Why: widget',)"),
     ("bin/switchboard/reminders.py", "_clean_line", "('  a   b  ',)"),
     ("bin/switchboard/triage.py", "parked_line_count", "('Parked until: 2030-01-02', ['u:parked'])"),
@@ -58,8 +57,12 @@ for rel, name, args in cases:
             if os.path.basename(os.path.dirname(path)) == "switchboard":
                 if daemon is None:   # a part runs exec'd by the entry's assembler, in the entry's one namespace
                     daemon = {"__name__": "fbi_part", "__file__": entry}
-                    with open(entry) as handle:
-                        exec(compile(handle.read(), entry, "exec"), daemon)
+                    try:
+                        with open(entry) as handle:
+                            exec(compile(handle.read(), entry, "exec"), daemon)
+                    except BaseException:
+                        daemon = None   # the entry did not assemble (Phase 3: a bare install fails loudly): every part case says so
+                        raise
                 ns = daemon
             else:
                 spec = importlib.util.spec_from_file_location("fbi_part", path, loader=importlib.machinery.SourceFileLoader("fbi_part", path))
@@ -123,6 +126,13 @@ class FbiBareInstall(unittest.TestCase):
         for k, (rel, name, args) in enumerate(fbi_CASES):
             with self.subTest(part=rel, function=name):
                 with_pkg, bare = (self.runs[p][1]["results"][k] for p in (True, False))
+                if rel.startswith("bin/switchboard/"):   # Phase 3: the entry needs fleetkit/ (launch_queue.py has no legacy body) and says so
+                    self.assertEqual(with_pkg[2], "")
+                    self.assertNotRegex(with_pkg[0], r"^[A-Za-z]*(Error|Exception|Iteration)\b", "the case itself failed")
+                    self.assertEqual(with_pkg[0], with_pkg[1])
+                    self.assertTrue(bare[0].startswith("ImportError") and "fleetkit/" in bare[0], bare[0])
+                    self.assertEqual(bare[2], "")
+                    continue
                 for label, (got, old, err) in (("present", with_pkg), ("absent", bare)):
                     self.assertEqual(err, "", "stderr with fleetkit %s" % label)
                     self.assertEqual(got, old, "the wrapper differs from the legacy body with fleetkit %s" % label)

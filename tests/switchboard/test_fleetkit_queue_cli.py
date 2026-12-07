@@ -1,10 +1,12 @@
-"""fk-t19: the pure text of the queue command lives in fleetkit; the daemon's cmd_queue delegates and the legacy bodies stay as the fallback."""
+"""fk-t19, Phase 3: the pure text of the queue command lives in fleetkit; the daemon's cmd_queue delegates and the fleetkit answers equal the
+golden answers of the deleted legacy bodies (golden/launch_queue_cli.json)."""
 from __future__ import annotations
 
 import argparse
 import ast
 import contextlib
 import io
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -13,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 QCL_ROOT = Path(__file__).resolve().parents[2]
 QCL_SRC = QCL_ROOT / "fleetkit" / "switchboard" / "launch_queue_cli.py"
+QCL_GOLDEN = QCL_ROOT / "tests" / "switchboard" / "golden" / "launch_queue_cli.json"
 QCL_ERRORS = ("plain", "a refusal: with colon", "", "unicode é")
 QCL_KEYS = ("q1", "abc-123", "")
 QCL_NOTES = (None, "", "note: q1 is refused (no-approval); it stays skipped until its lane appends a replacement line")
@@ -22,13 +25,35 @@ def qcl_namespace():
     import fleetkit.switchboard.launch_queue_cli  # noqa: F401
     src = (QCL_ROOT / "bin" / "switchboard" / "launch_queue.py").read_text() + "\n" + (QCL_ROOT / "bin" / "switchboard" / "reminders.py").read_text()
     ns = {"__file__": str(QCL_ROOT / "bin" / "fleet-switchboard"), "sys": sys, "argparse": argparse}
-    wanted = {"_fleetkit_import", "_fleetkit_note", "_queue_cli", "_queue_help", "_queue_print", "_FLEETKIT_LAUNCH_QUEUE_CLI", "add_queue_parsers", "QUEUE_KEYS"}
+    wanted = {"_fleetkit_import", "_fleetkit_note", "_queue_missing", "_queue_cli", "_queue_help", "_queue_print", "_FLEETKIT_LAUNCH_QUEUE_CLI", "add_queue_parsers", "QUEUE_KEYS"}
     for node in ast.parse(src).body:
         name = node.name if isinstance(node, (ast.FunctionDef, ast.ClassDef)) else (
             node.targets[0].id if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name) else None)
-        if name and (name.startswith(("_legacy_queue_", "_LEGACY_QUEUE_")) or name in wanted):
+        if name and name in wanted:
             exec(compile(ast.get_source_segment(src, node), "qcl", "exec"), ns)
     return ns
+
+
+def qcl_run(api):
+    """The input table: every text function over the keys, notes, errors and help names (the golden file holds the legacy bodies' answers)."""
+    out = []
+    for key in QCL_KEYS:
+        for failed in (False, True):
+            out.append(api["queue_add_lines"](key, failed))
+    for action in ("priority", "cancel"):
+        for key in QCL_KEYS:
+            for note in QCL_NOTES:
+                out.append(api["queue_change_lines"](action, key, note))
+    for lines in ([], ["a"], ["a", "b"], [""], ["", ""]):
+        out.append(api["queue_join"](lines))
+    for err in QCL_ERRORS:
+        out.append(api["queue_refusal_line"](err))
+    for key in QCL_KEYS:
+        for state in ("launched", "refused"):
+            out.append(api["queue_status_line"](key, state))
+    for name in ("queue", "add", "list", "next", "status", "add-repo", "priority", "cancel"):
+        out.append(api["queue_help"](name))
+    return out
 
 
 class QclParity(unittest.TestCase):
@@ -37,31 +62,11 @@ class QclParity(unittest.TestCase):
         self.mod = mod
         self.ns = qcl_namespace()
 
-    def test_add_lines(self):
-        for key in QCL_KEYS:
-            for failed in (False, True):
-                self.assertEqual(self.mod.queue_add_lines(key, failed), self.ns["_legacy_queue_add_lines"](key, failed))
-
-    def test_change_lines(self):
-        for action in ("priority", "cancel"):
-            for key in QCL_KEYS:
-                for note in QCL_NOTES:
-                    self.assertEqual(self.mod.queue_change_lines(action, key, note), self.ns["_legacy_queue_change_lines"](action, key, note))
-
-    def test_join(self):
-        for lines in ([], ["a"], ["a", "b"], [""], ["", ""]):
-            self.assertEqual(self.mod.queue_join(lines), self.ns["_legacy_queue_join"](lines))
-
-    def test_single_lines(self):
-        for err in QCL_ERRORS:
-            self.assertEqual(self.mod.queue_refusal_line(err), self.ns["_legacy_queue_refusal_line"](err))
-        for key in QCL_KEYS:
-            for state in ("launched", "refused"):
-                self.assertEqual(self.mod.queue_status_line(key, state), self.ns["_legacy_queue_status_line"](key, state))
-
-    def test_help(self):
-        for name in ("queue", "add", "list", "next", "status", "add-repo", "priority", "cancel"):
-            self.assertEqual(self.mod.queue_help(name), self.ns["_legacy_queue_help"](name))
+    def test_every_text_equals_the_golden_answers_of_the_legacy_bodies(self):
+        golden = json.loads(QCL_GOLDEN.read_text())
+        names = ("queue_add_lines", "queue_change_lines", "queue_join", "queue_refusal_line", "queue_status_line", "queue_help")
+        got = qcl_run({n: getattr(self.mod, n) for n in names})
+        self.assertEqual(json.loads(json.dumps(got)), golden)
 
     def test_help_matches_the_parser_text(self):
         top = argparse.ArgumentParser()
@@ -82,37 +87,32 @@ class QclCutover(unittest.TestCase):
     def setUp(self):
         self.ns = qcl_namespace()
 
-    def qcl_call(self, *args):
+    def test_delegates_without_a_note(self):
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
-            got = self.ns["_queue_cli"](*args)
-        return got, err.getvalue()
-
-    def test_delegates_without_a_note(self):
-        got, err = self.qcl_call("queue_status_line", self.ns["_legacy_queue_status_line"], "q1", "launched")
+            got = self.ns["_queue_cli"]("queue_status_line", "q1", "launched")
         self.assertEqual(got, "status: q1 launched")
-        self.assertEqual(err, "")
+        self.assertEqual(err.getvalue(), "")
 
-    def test_a_fleetkit_failure_is_noted_once_and_the_legacy_body_answers(self):
-        self.ns["_FLEETKIT_LAUNCH_QUEUE_CLI"][:] = []
-
+    def test_a_fleetkit_failure_propagates_as_it_came(self):
         def qcl_boom(*args):
             raise RuntimeError("boom")
         import fleetkit.switchboard.launch_queue_cli as mod
         original = mod.queue_status_line
         mod.queue_status_line = qcl_boom
         try:
-            got, err = self.qcl_call("queue_status_line", self.ns["_legacy_queue_status_line"], "q1", "launched")
+            self.ns["_FLEETKIT_LAUNCH_QUEUE_CLI"][:] = []
+            with self.assertRaises(RuntimeError) as got:
+                self.ns["_queue_cli"]("queue_status_line", "q1", "launched")
         finally:
             mod.queue_status_line = original
-        self.assertEqual(got, "status: q1 launched")
-        self.assertEqual(err.count("\n"), 1)
-        self.assertIn("boom", err)
+        self.assertEqual(str(got.exception), "boom")
 
-    def test_an_absent_function_answers_from_the_legacy_body(self):
-        got, err = self.qcl_call("queue_no_such_function", self.ns["_legacy_queue_refusal_line"], "why")
-        self.assertEqual(got, "queue: why")
-        self.assertEqual(err, "")
+    def test_an_absent_package_is_an_import_error_naming_the_directory(self):
+        self.ns["_FLEETKIT_LAUNCH_QUEUE_CLI"][:] = [None]
+        with self.assertRaises(ImportError) as got:
+            self.ns["_queue_cli"]("queue_refusal_line", "why")
+        self.assertIn("fleetkit/", str(got.exception))
 
     def test_print_writes_nothing_for_none_and_joins_a_list(self):
         out = io.StringIO()

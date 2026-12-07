@@ -1,4 +1,5 @@
-"""The S6f-4a cutover: the daemon's queue_lines, queue_epoch, queue_fold and queue_view delegate to fleetkit and fall back to their legacy bodies."""
+"""The S6f-4a cutover, Phase 3: the daemon's queue_lines, queue_epoch, queue_fold and queue_view delegate to fleetkit, equal the golden
+answers of the deleted legacy bodies (golden/launch_queue_read.json) and fail loudly when fleetkit/ is missing."""
 from __future__ import annotations
 
 import ast
@@ -16,10 +17,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 LQC_ROOT = Path(__file__).resolve().parents[2]
+LQC_GOLDEN = LQC_ROOT / "tests" / "switchboard" / "golden" / "launch_queue_read.json"
 LQC_NOW = 1700000000.0
 LQC_CONSTS = ("QUEUE_FILE", "QUEUE_STATUS_FILE", "QUEUE_LINE_MAX", "QUEUE_STALE_SECONDS", "QUEUE_GONE")
-LQC_FUNCS = ("_FLEETKIT_LAUNCH_QUEUE", "_fleetkit_launch_queue", "_fleetkit_import", "_fleetkit_note", "_via_fleetkit_queue", "queue_lines",
-             "queue_epoch", "queue_fold", "queue_view", "_legacy_queue_lines", "_legacy_queue_epoch", "_legacy_queue_fold", "_legacy_queue_view")
+LQC_FUNCS = ("_FLEETKIT_LAUNCH_QUEUE", "_queue_missing", "_fleetkit_launch_queue", "_fleetkit_import", "_fleetkit_note", "_via_fleetkit_queue", "queue_lines",
+             "queue_epoch", "queue_fold", "queue_view")
 
 
 def lqc_namespace():
@@ -64,6 +66,27 @@ def lqc_dir(queue=LQC_QUEUE, status=LQC_STATUS):
     return tmp
 
 
+def lqc_norm(value):
+    return json.loads(json.dumps(value, sort_keys=True))
+
+
+def lqc_run(api):
+    """The input table: every answer of the four readers, in a fixed order (the golden file holds the legacy bodies' answers)."""
+    out = []
+    for queue, status in ((LQC_QUEUE, LQC_STATUS), (None, None), (b"", b""), (LQC_QUEUE, None)):
+        with lqc_dir(queue, status) as tmp:
+            path = os.path.join(tmp, "launch-queue.jsonl")
+            for tail in (None, 300, 10 ** 7):
+                out.append(lqc_norm(api["queue_lines"](path, ("id",), tail)))
+            out.append(lqc_norm(api["queue_lines"](tmp, ("id",))))
+            out.append(lqc_norm(api["queue_fold"](tmp)))
+            for delta in (0, 7205, 86400, 90000):
+                out.append(lqc_norm(api["queue_view"](tmp, LQC_NOW + delta)))
+    for text in ("2023-11-14T22:13:20Z", "2023-11-14T22:13:20+00:00", "x", None):
+        out.append(lqc_norm(api["queue_epoch"](text)))
+    return out
+
+
 class LqcBroken:
     class QueueError(ValueError):
         pass
@@ -72,30 +95,21 @@ class LqcBroken:
     def queue_fold(state_dir):
         raise RuntimeError("boom")
 
-    @staticmethod
-    def queue_lines(path, keys, tail=None, parse=None):
-        raise KeyError("boom")
-
 
 class LqcDelegates(unittest.TestCase):
     def setUp(self):
         self.ns = lqc_namespace()
 
-    def test_equal_to_the_legacy_bodies(self):
-        for queue, status in ((LQC_QUEUE, LQC_STATUS), (None, None), (b"", b""), (LQC_QUEUE, None)):
-            with lqc_dir(queue, status) as tmp:
-                path = os.path.join(tmp, "launch-queue.jsonl")
-                for tail in (None, 300, 10 ** 7):
-                    self.assertEqual(self.ns["queue_lines"](path, ("id",), tail), self.ns["_legacy_queue_lines"](path, ("id",), tail))
-                self.assertEqual(self.ns["queue_lines"](tmp, ("id",)), self.ns["_legacy_queue_lines"](tmp, ("id",)))
-                self.assertEqual(self.ns["queue_fold"](tmp), self.ns["_legacy_queue_fold"](tmp))
-                for delta in (0, 7205, 86400, 90000):
-                    self.assertEqual(self.ns["queue_view"](tmp, LQC_NOW + delta), self.ns["_legacy_queue_view"](tmp, LQC_NOW + delta))
-        for text in ("2023-11-14T22:13:20Z", "2023-11-14T22:13:20+00:00", "x", None):
-            self.assertEqual(self.ns["queue_epoch"](text), self.ns["_legacy_queue_epoch"](text))
+    def test_equal_to_the_golden_answers_of_the_legacy_bodies(self):
+        golden = json.loads(LQC_GOLDEN.read_text())
+        got = lqc_run({k: self.ns[k] for k in ("queue_lines", "queue_fold", "queue_view", "queue_epoch")})
+        self.assertEqual(len(got), len(golden))
+        for index, (new, old) in enumerate(zip(got, golden)):
+            with self.subTest(case=index):
+                self.assertEqual(new, old)
         self.assertIsNotNone(self.ns["_fleetkit_launch_queue"]())
 
-    def test_the_fleetkit_path_is_reached_and_the_legacy_bodies_do_not_reach_it(self):
+    def test_the_fleetkit_path_is_reached(self):
         calls = []
 
         class LqcSpy:
@@ -109,10 +123,6 @@ class LqcDelegates(unittest.TestCase):
         with lqc_dir() as tmp:
             self.ns["queue_view"](tmp, LQC_NOW)
             self.assertIn("queue_view", calls)
-            del calls[:]
-            self.ns["_legacy_queue_view"](tmp, LQC_NOW)
-            self.ns["_legacy_queue_fold"](tmp)
-            self.assertEqual(calls, [])
 
     def test_the_cache_is_resolved_once_and_resettable(self):
         first = self.ns["_fleetkit_launch_queue"]()
@@ -124,6 +134,8 @@ class LqcDelegates(unittest.TestCase):
 
 
 class LqcFallsBack(unittest.TestCase):
+    """The class keeps its historic name (its registration line is shared); nothing falls back any more: a missing fleetkit/ or a failure is loud."""
+
     def setUp(self):
         self.ns = lqc_namespace()
         self.saved = sys.modules.get("fleetkit.switchboard.launch_queue")
@@ -134,32 +146,21 @@ class LqcFallsBack(unittest.TestCase):
         else:
             sys.modules["fleetkit.switchboard.launch_queue"] = self.saved
 
-    def test_import_absent_is_silent_and_legacy_answers(self):
+    def test_a_missing_fleetkit_is_an_import_error_naming_the_directory(self):
         sys.modules["fleetkit.switchboard.launch_queue"] = None
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err), lqc_dir() as tmp:
-            self.assertEqual(self.ns["queue_fold"](tmp), self.ns["_legacy_queue_fold"](tmp))
-            self.assertEqual(self.ns["queue_view"](tmp, LQC_NOW), self.ns["_legacy_queue_view"](tmp, LQC_NOW))
-            self.assertEqual(self.ns["queue_epoch"]("x"), None)
-        self.assertEqual(err.getvalue(), "")
-        self.assertEqual(self.ns["_FLEETKIT_LAUNCH_QUEUE"], [None])
-
-    def test_missing_attribute_falls_back(self):
-        self.ns["_FLEETKIT_LAUNCH_QUEUE"][:] = [object()]
         with lqc_dir() as tmp:
-            self.assertEqual(self.ns["queue_fold"](tmp), self.ns["_legacy_queue_fold"](tmp))
+            for call in (lambda: self.ns["queue_fold"](tmp), lambda: self.ns["queue_view"](tmp, LQC_NOW), lambda: self.ns["queue_epoch"]("x")):
+                with self.assertRaises(ImportError) as got:
+                    call()
+                self.assertIn("fleetkit/", str(got.exception))
 
-    def test_a_raising_function_writes_one_line_each_time(self):
+    def test_a_raising_function_propagates_as_it_came(self):
         self.ns["_FLEETKIT_LAUNCH_QUEUE"][:] = [LqcBroken]
         err = io.StringIO()
         with contextlib.redirect_stderr(err), lqc_dir() as tmp:
-            want = self.ns["_legacy_queue_fold"](tmp)
-            self.assertEqual(self.ns["queue_fold"](tmp), want)
-            self.assertEqual(self.ns["queue_fold"](tmp), want)
-            path = os.path.join(tmp, "launch-queue.jsonl")
-            self.assertEqual(self.ns["queue_lines"](path, ("id",)), self.ns["_legacy_queue_lines"](path, ("id",)))
-        self.assertEqual(err.getvalue().count("fleetkit queue_fold failed (RuntimeError: boom)"), 2)
-        self.assertEqual(err.getvalue().count("fleetkit queue_lines failed (KeyError"), 1)
+            with self.assertRaises(RuntimeError) as got:
+                self.ns["queue_fold"](tmp)
+        self.assertEqual(str(got.exception), "boom")
 
     def test_a_fleetkit_refusal_is_the_daemons_error(self):
         class LqcRefuses:

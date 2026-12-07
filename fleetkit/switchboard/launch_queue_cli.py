@@ -1,9 +1,8 @@
-"""The pure text of the `queue` command: what `cmd_queue` prints and the help text of `add_queue_parsers` (strangler copy).
+"""The pure text of the `queue` command: what `cmd_queue` prints and the help text of `add_queue_parsers` .
 
 The command itself (the engine, the caller, the wake, the reads and the writes) stays in `bin/switchboard/launch_queue.py`; only the
-strings are here, so each function takes plain values and returns text. The duplicate of the legacy `_legacy_queue_*` bodies stays
-during the strangler period (docs/fleetkit-cutover.md, fk-t19) and `tests/switchboard/test_fleetkit_queue_cli.py` keeps the two from
-drifting. No I/O, no clock, no process settings.
+strings are here, so each function takes plain values and returns text. The legacy bodies are deleted (Phase 3, docs/fleetkit-cutover.md);
+`tests/switchboard/test_fleetkit_queue_cli.py` holds these strings to the golden answers of those bodies. No I/O, no clock, no process settings.
 """
 from __future__ import annotations
 

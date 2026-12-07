@@ -1,4 +1,5 @@
-"""The S6f-4b cutover: the daemon's queue_append and queue_hash delegate to fleetkit; a line is never written twice."""
+"""The S6f-4b cutover, Phase 3: the daemon's queue_append and queue_hash delegate to fleetkit, equal the golden answers of the deleted
+legacy bodies (golden/launch_queue_append.json); a line is never written twice and a missing fleetkit/ fails loudly."""
 from __future__ import annotations
 
 import ast
@@ -18,7 +19,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 LQW_ROOT = Path(__file__).resolve().parents[2]
 LQW_CONSTS = ("QUEUE_LINE_MAX",)
 LQW_FUNCS = ("_FLEETKIT_LAUNCH_QUEUE", "_fleetkit_launch_queue", "_fleetkit_import", "_fleetkit_note", "_via_fleetkit_queue",
-             "queue_append", "queue_hash", "_legacy_queue_append", "_legacy_queue_hash")
+             "queue_append", "queue_hash", "_queue_missing")
+LQW_GOLDEN = LQW_ROOT / "tests" / "switchboard" / "golden" / "launch_queue_append.json"
 LQW_HASH = "ab" * 32
 
 
@@ -42,21 +44,35 @@ LQW_RECORDS = [{"id": "a", "name": "widget-a"}, {"id": "b", "op": "cancel"}, {"x
 LQW_VALUES = [LQW_HASH, "sha256:" + LQW_HASH, "sha256:" + "A" * 64, "x", None, 5, "", LQW_HASH + "0"]
 
 
+def lqw_run(api):
+    """The input table: the bytes and the mode of the appended lines, the hash answers and the message of the long-line refusal."""
+    out = []
+    with tempfile.TemporaryDirectory() as tmp:
+        one = os.path.join(tmp, "one")
+        for record in LQW_RECORDS:
+            api["queue_append"](one, record)
+        out.append([Path(one).read_bytes().decode("utf-8"), stat.S_IMODE(os.stat(one).st_mode)])
+        big = {"pad": "x" * 2010}
+        two = os.path.join(tmp, "two")
+        try:
+            api["queue_append"](two, big)
+            out.append(["no error"])
+        except Exception as err:
+            out.append([str(err), os.path.exists(two)])
+    for value in LQW_VALUES:
+        out.append(api["queue_hash"](value))
+    return json.loads(json.dumps(out, sort_keys=True))
+
+
 class LqwDelegates(unittest.TestCase):
     def setUp(self):
         self.ns = lqw_namespace()
 
-    def test_append_and_hash_equal_the_legacy_bodies(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            one, two = os.path.join(tmp, "one"), os.path.join(tmp, "two")
-            for record in LQW_RECORDS:
-                self.ns["queue_append"](one, record)
-                self.ns["_legacy_queue_append"](two, record)
-            self.assertEqual(Path(one).read_bytes(), Path(two).read_bytes())
-            self.assertEqual(stat.S_IMODE(os.stat(one).st_mode), stat.S_IMODE(os.stat(two).st_mode))
-            self.assertEqual(stat.S_IMODE(os.stat(one).st_mode), 0o600)
-        for value in LQW_VALUES:
-            self.assertEqual(self.ns["queue_hash"](value), self.ns["_legacy_queue_hash"](value))
+    def test_append_and_hash_equal_the_golden_answers_of_the_legacy_bodies(self):
+        golden = json.loads(LQW_GOLDEN.read_text())
+        got = lqw_run({k: self.ns[k] for k in ("queue_append", "queue_hash")})
+        self.assertEqual(got, golden)
+        self.assertEqual(got[0][1], 0o600)
         self.assertIsNotNone(self.ns["_fleetkit_launch_queue"]())
 
     def test_the_long_line_error_is_the_daemons_with_the_same_message(self):
@@ -65,9 +81,7 @@ class LqwDelegates(unittest.TestCase):
             path = os.path.join(tmp, "q")
             with self.assertRaises(self.ns["FactError"]) as new:
                 self.ns["queue_append"](path, big)
-            with self.assertRaises(self.ns["FactError"]) as old:
-                self.ns["_legacy_queue_append"](path, big)
-            self.assertEqual(str(new.exception), str(old.exception))
+            self.assertEqual(str(new.exception), json.loads(LQW_GOLDEN.read_text())[1][0])
             self.assertFalse(os.path.exists(path))
 
     def test_the_resolver_caches(self):
@@ -77,6 +91,8 @@ class LqwDelegates(unittest.TestCase):
 
 
 class LqwFallsBack(unittest.TestCase):
+    """The class keeps its historic name (its registration line is shared); nothing falls back any more: a missing fleetkit/ or a failure is loud."""
+
     def setUp(self):
         self.ns = lqw_namespace()
 
@@ -85,29 +101,31 @@ class LqwFallsBack(unittest.TestCase):
         with contextlib.redirect_stderr(err):
             return call(), err.getvalue()
 
-    def test_an_absent_package_answers_legacy_and_says_nothing(self):
+    def test_an_absent_package_is_an_import_error_naming_the_directory(self):
         self.ns["_FLEETKIT_LAUNCH_QUEUE"][:] = [None]
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "q")
-            _, text = self._run(lambda: self.ns["queue_append"](path, LQW_RECORDS[0]))
-            self.assertEqual(text, "")
-            self.assertEqual(len(Path(path).read_bytes().splitlines()), 1)
-        value, text = self._run(lambda: self.ns["queue_hash"](LQW_HASH))
-        self.assertEqual((value, text), (LQW_HASH, ""))
+            with self.assertRaises(ImportError) as got:
+                self.ns["queue_append"](path, LQW_RECORDS[0])
+            self.assertIn("fleetkit/", str(got.exception))
+            self.assertFalse(os.path.exists(path))
+        with self.assertRaises(ImportError):
+            self.ns["queue_hash"](LQW_HASH)
 
-    def test_a_forced_import_failure_resets_and_answers_legacy(self):
+    def test_a_forced_import_failure_is_an_import_error(self):
         saved = {k: v for k, v in sys.modules.items() if k.startswith("fleetkit.switchboard.launch_queue")}
         sys.modules["fleetkit.switchboard.launch_queue"] = None
         try:
             self.ns["_FLEETKIT_LAUNCH_QUEUE"][:] = []
-            value, _ = self._run(lambda: self.ns["queue_hash"]("sha256:" + LQW_HASH))
-            self.assertEqual(value, LQW_HASH)
+            with self.assertRaises(ImportError) as got:
+                self._run(lambda: self.ns["queue_hash"]("sha256:" + LQW_HASH))
+            self.assertIn("fleetkit/", str(got.exception))
             self.assertEqual(self.ns["_FLEETKIT_LAUNCH_QUEUE"], [None])
         finally:
             del sys.modules["fleetkit.switchboard.launch_queue"]
             sys.modules.update(saved)
 
-    def test_a_raising_hash_falls_back_with_one_line_each_time(self):
+    def test_a_raising_hash_propagates_as_it_came(self):
         class Broken:
             QueueError = ValueError
 
@@ -115,14 +133,11 @@ class LqwFallsBack(unittest.TestCase):
             def queue_hash(value):
                 raise RuntimeError("boom")
         self.ns["_FLEETKIT_LAUNCH_QUEUE"][:] = [Broken()]
-        for _ in range(2):
-            value, text = self._run(lambda: self.ns["queue_hash"](LQW_HASH))
-            self.assertEqual(value, LQW_HASH)
-            self.assertEqual(len(text.splitlines()), 1)
-            self.assertIn("queue_hash", text)
-            self.assertIn("RuntimeError", text)
+        with self.assertRaises(RuntimeError) as got:
+            self.ns["queue_hash"](LQW_HASH)
+        self.assertEqual(str(got.exception), "boom")
 
-    def test_a_failure_in_fleetkit_is_noted_and_never_retried(self):
+    def test_a_failure_in_fleetkit_is_the_daemons_error_and_never_retried(self):
         class Broken:
             QueueError = ValueError
 
@@ -135,7 +150,7 @@ class LqwFallsBack(unittest.TestCase):
             err = io.StringIO()
             with contextlib.redirect_stderr(err), self.assertRaises(self.ns["FactError"]):
                 self.ns["queue_append"](path, LQW_RECORDS[0])
-            self.assertEqual(len(err.getvalue().splitlines()), 1)
+            self.assertEqual(err.getvalue(), "")
             self.assertFalse(os.path.exists(path))
 
     def test_a_failure_after_the_write_is_never_retried(self):
