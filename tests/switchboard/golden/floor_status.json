@@ -1,0 +1,1699 @@
+{
+ "answers": [
+  {
+   "sessions": [
+    {
+     "landed_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "reason": "ok",
+     "ref": "swarm/x",
+     "repo": "acme-org/widget-service",
+     "rounds": 2,
+     "session_id": "ses_example1",
+     "state": "landed"
+    },
+    {
+     "branch": "b",
+     "rc": 0,
+     "reason": "line one\n  line   two",
+     "repo": "acme-org/widget-api",
+     "round_num": 3,
+     "state": "failed",
+     "work_id": "w2"
+    },
+    {
+     "candidate_sha": "ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+     "id": "i3",
+     "rc": 7,
+     "round": "x",
+     "state": null
+    },
+    {
+     "name": "n4",
+     "reason": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+    },
+    {},
+    {
+     "repo": "acme-org/widget-service",
+     "rounds": true,
+     "session": "s5"
+    }
+   ]
+  },
+  {
+   "sessions": []
+  },
+  {
+   "sessions": [
+    {
+     "landed_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "reason": "ok",
+     "ref": "swarm/x",
+     "repo": "acme-org/widget-service",
+     "rounds": 2,
+     "session_id": "ses_example1",
+     "state": "landed"
+    },
+    {
+     "branch": "b",
+     "rc": 0,
+     "reason": "line one\n  line   two",
+     "repo": "acme-org/widget-api",
+     "round_num": 3,
+     "state": "failed",
+     "work_id": "w2"
+    },
+    {
+     "candidate_sha": "ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+     "id": "i3",
+     "rc": 7,
+     "round": "x",
+     "state": null
+    },
+    {
+     "name": "n4",
+     "reason": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+    },
+    {},
+    {
+     "repo": "acme-org/widget-service",
+     "rounds": true,
+     "session": "s5"
+    },
+    "junk",
+    3,
+    null
+   ]
+  },
+  {},
+  {
+   "sessions": "no"
+  },
+  null,
+  [],
+  "text",
+  {
+   "sessions": null
+  }
+ ],
+ "format_console": [
+  {
+   "answer": {
+    "sessions": [
+     {
+      "landed_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "reason": "ok",
+      "ref": "swarm/x",
+      "repo": "acme-org/widget-service",
+      "rounds": 2,
+      "session_id": "ses_example1",
+      "state": "landed"
+     },
+     {
+      "branch": "b",
+      "rc": 0,
+      "reason": "line one\n  line   two",
+      "repo": "acme-org/widget-api",
+      "round_num": 3,
+      "state": "failed",
+      "work_id": "w2"
+     },
+     {
+      "candidate_sha": "ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "id": "i3",
+      "rc": 7,
+      "round": "x",
+      "state": null
+     },
+     {
+      "name": "n4",
+      "reason": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+     },
+     {},
+     {
+      "repo": "acme-org/widget-service",
+      "rounds": true,
+      "session": "s5"
+     }
+    ]
+   },
+   "result": {
+    "ok": "no console output"
+   }
+  },
+  {
+   "answer": {
+    "sessions": []
+   },
+   "result": {
+    "ok": "no console output"
+   }
+  },
+  {
+   "answer": {
+    "sessions": [
+     {
+      "landed_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "reason": "ok",
+      "ref": "swarm/x",
+      "repo": "acme-org/widget-service",
+      "rounds": 2,
+      "session_id": "ses_example1",
+      "state": "landed"
+     },
+     {
+      "branch": "b",
+      "rc": 0,
+      "reason": "line one\n  line   two",
+      "repo": "acme-org/widget-api",
+      "round_num": 3,
+      "state": "failed",
+      "work_id": "w2"
+     },
+     {
+      "candidate_sha": "ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "id": "i3",
+      "rc": 7,
+      "round": "x",
+      "state": null
+     },
+     {
+      "name": "n4",
+      "reason": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+     },
+     {},
+     {
+      "repo": "acme-org/widget-service",
+      "rounds": true,
+      "session": "s5"
+     },
+     "junk",
+     3,
+     null
+    ]
+   },
+   "result": {
+    "ok": "no console output"
+   }
+  },
+  {
+   "answer": {},
+   "result": {
+    "ok": "no console output"
+   }
+  },
+  {
+   "answer": {
+    "sessions": "no"
+   },
+   "result": {
+    "ok": "no console output"
+   }
+  },
+  {
+   "answer": null,
+   "result": {
+    "ok": "no console output"
+   }
+  },
+  {
+   "answer": [],
+   "result": {
+    "ok": "no console output"
+   }
+  },
+  {
+   "answer": "text",
+   "result": {
+    "ok": "no console output"
+   }
+  },
+  {
+   "answer": {
+    "sessions": null
+   },
+   "result": {
+    "ok": "no console output"
+   }
+  },
+  {
+   "answer": {
+    "console": null
+   },
+   "result": {
+    "ok": "no console output"
+   }
+  },
+  {
+   "answer": {
+    "text": null
+   },
+   "result": {
+    "ok": "no console output"
+   }
+  },
+  {
+   "answer": {
+    "console": ""
+   },
+   "result": {
+    "ok": "no console output"
+   }
+  },
+  {
+   "answer": {
+    "text": ""
+   },
+   "result": {
+    "ok": "no console output"
+   }
+  },
+  {
+   "answer": {
+    "console": []
+   },
+   "result": {
+    "ok": "no console output"
+   }
+  },
+  {
+   "answer": {
+    "text": []
+   },
+   "result": {
+    "ok": "no console output"
+   }
+  },
+  {
+   "answer": {
+    "console": [
+     "a",
+     "b"
+    ]
+   },
+   "result": {
+    "ok": "a\nb"
+   }
+  },
+  {
+   "answer": {
+    "text": [
+     "a",
+     "b"
+    ]
+   },
+   "result": {
+    "ok": "a\nb"
+   }
+  },
+  {
+   "answer": {
+    "console": [
+     "a",
+     3
+    ]
+   },
+   "result": {
+    "ok": "a\n3"
+   }
+  },
+  {
+   "answer": {
+    "text": [
+     "a",
+     3
+    ]
+   },
+   "result": {
+    "ok": "a\n3"
+   }
+  },
+  {
+   "answer": {
+    "console": "one"
+   },
+   "result": {
+    "ok": "one"
+   }
+  },
+  {
+   "answer": {
+    "text": "one"
+   },
+   "result": {
+    "ok": "one"
+   }
+  },
+  {
+   "answer": {
+    "console": {
+     "x": 1
+    }
+   },
+   "result": {
+    "ok": "{'x': 1}"
+   }
+  },
+  {
+   "answer": {
+    "text": {
+     "x": 1
+    }
+   },
+   "result": {
+    "ok": "{'x': 1}"
+   }
+  },
+  {
+   "answer": {
+    "console": 0
+   },
+   "result": {
+    "ok": "no console output"
+   }
+  },
+  {
+   "answer": {
+    "text": 0
+   },
+   "result": {
+    "ok": "no console output"
+   }
+  },
+  {
+   "answer": {
+    "console": "a",
+    "text": "b"
+   },
+   "result": {
+    "ok": "a"
+   }
+  }
+ ],
+ "format_findings": [
+  {
+   "answer": {
+    "sessions": [
+     {
+      "landed_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "reason": "ok",
+      "ref": "swarm/x",
+      "repo": "acme-org/widget-service",
+      "rounds": 2,
+      "session_id": "ses_example1",
+      "state": "landed"
+     },
+     {
+      "branch": "b",
+      "rc": 0,
+      "reason": "line one\n  line   two",
+      "repo": "acme-org/widget-api",
+      "round_num": 3,
+      "state": "failed",
+      "work_id": "w2"
+     },
+     {
+      "candidate_sha": "ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "id": "i3",
+      "rc": 7,
+      "round": "x",
+      "state": null
+     },
+     {
+      "name": "n4",
+      "reason": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+     },
+     {},
+     {
+      "repo": "acme-org/widget-service",
+      "rounds": true,
+      "session": "s5"
+     }
+    ]
+   },
+   "result": {
+    "ok": "no findings"
+   }
+  },
+  {
+   "answer": {
+    "sessions": []
+   },
+   "result": {
+    "ok": "no findings"
+   }
+  },
+  {
+   "answer": {
+    "sessions": [
+     {
+      "landed_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "reason": "ok",
+      "ref": "swarm/x",
+      "repo": "acme-org/widget-service",
+      "rounds": 2,
+      "session_id": "ses_example1",
+      "state": "landed"
+     },
+     {
+      "branch": "b",
+      "rc": 0,
+      "reason": "line one\n  line   two",
+      "repo": "acme-org/widget-api",
+      "round_num": 3,
+      "state": "failed",
+      "work_id": "w2"
+     },
+     {
+      "candidate_sha": "ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "id": "i3",
+      "rc": 7,
+      "round": "x",
+      "state": null
+     },
+     {
+      "name": "n4",
+      "reason": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+     },
+     {},
+     {
+      "repo": "acme-org/widget-service",
+      "rounds": true,
+      "session": "s5"
+     },
+     "junk",
+     3,
+     null
+    ]
+   },
+   "result": {
+    "ok": "no findings"
+   }
+  },
+  {
+   "answer": {},
+   "result": {
+    "ok": "no findings"
+   }
+  },
+  {
+   "answer": {
+    "sessions": "no"
+   },
+   "result": {
+    "ok": "no findings"
+   }
+  },
+  {
+   "answer": null,
+   "result": {
+    "ok": "no findings"
+   }
+  },
+  {
+   "answer": [],
+   "result": {
+    "ok": "no findings"
+   }
+  },
+  {
+   "answer": "text",
+   "result": {
+    "ok": "no findings"
+   }
+  },
+  {
+   "answer": {
+    "sessions": null
+   },
+   "result": {
+    "ok": "no findings"
+   }
+  },
+  {
+   "answer": {
+    "findings": null
+   },
+   "result": {
+    "ok": "no findings"
+   }
+  },
+  {
+   "answer": {
+    "findings": ""
+   },
+   "result": {
+    "ok": "no findings"
+   }
+  },
+  {
+   "answer": {
+    "findings": []
+   },
+   "result": {
+    "ok": "no findings"
+   }
+  },
+  {
+   "answer": {
+    "findings": [
+     "a",
+     "b"
+    ]
+   },
+   "result": {
+    "ok": "a\nb"
+   }
+  },
+  {
+   "answer": {
+    "findings": [
+     "a",
+     3
+    ]
+   },
+   "result": {
+    "ok": "a\n3"
+   }
+  },
+  {
+   "answer": {
+    "findings": "one"
+   },
+   "result": {
+    "ok": "one"
+   }
+  },
+  {
+   "answer": {
+    "findings": {
+     "x": 1
+    }
+   },
+   "result": {
+    "ok": "{'x': 1}"
+   }
+  },
+  {
+   "answer": {
+    "findings": 0
+   },
+   "result": {
+    "ok": "no findings"
+   }
+  }
+ ],
+ "format_status_rows": [
+  {
+   "answer": 0,
+   "repo": null,
+   "result": {
+    "ok": [
+     "ses_example1  acme-org/widget-service  swarm/x  landed  round=2  sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  ok",
+     "w2  acme-org/widget-api  b  failed  round=3  rc=0  sha=-  line one line two",
+     "i3  -  -  -  round=x  rc=7  sha=cccccccccccccccccccccccccccccccccccccccc  -",
+     "n4  -  -  -  round=-  sha=-  rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+     "-  -  -  -  round=-  sha=-  -",
+     "s5  acme-org/widget-service  -  -  round=True  sha=-  -"
+    ]
+   }
+  },
+  {
+   "answer": 0,
+   "repo": "",
+   "result": {
+    "ok": [
+     "ses_example1  acme-org/widget-service  swarm/x  landed  round=2  sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  ok",
+     "w2  acme-org/widget-api  b  failed  round=3  rc=0  sha=-  line one line two",
+     "i3  -  -  -  round=x  rc=7  sha=cccccccccccccccccccccccccccccccccccccccc  -",
+     "n4  -  -  -  round=-  sha=-  rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+     "-  -  -  -  round=-  sha=-  -",
+     "s5  acme-org/widget-service  -  -  round=True  sha=-  -"
+    ]
+   }
+  },
+  {
+   "answer": 0,
+   "repo": "acme-org/widget-service",
+   "result": {
+    "ok": [
+     "ses_example1  swarm/x  landed  round=2  sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  ok",
+     "s5  -  -  round=True  sha=-  -"
+    ]
+   }
+  },
+  {
+   "answer": 0,
+   "repo": "acme-org/widget-api",
+   "result": {
+    "ok": [
+     "w2  b  failed  round=3  rc=0  sha=-  line one line two"
+    ]
+   }
+  },
+  {
+   "answer": 0,
+   "repo": "other",
+   "result": {
+    "ok": []
+   }
+  },
+  {
+   "answer": 1,
+   "repo": null,
+   "result": {
+    "ok": []
+   }
+  },
+  {
+   "answer": 1,
+   "repo": "",
+   "result": {
+    "ok": []
+   }
+  },
+  {
+   "answer": 1,
+   "repo": "acme-org/widget-service",
+   "result": {
+    "ok": []
+   }
+  },
+  {
+   "answer": 1,
+   "repo": "acme-org/widget-api",
+   "result": {
+    "ok": []
+   }
+  },
+  {
+   "answer": 1,
+   "repo": "other",
+   "result": {
+    "ok": []
+   }
+  },
+  {
+   "answer": 2,
+   "repo": null,
+   "result": {
+    "ok": [
+     "ses_example1  acme-org/widget-service  swarm/x  landed  round=2  sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  ok",
+     "w2  acme-org/widget-api  b  failed  round=3  rc=0  sha=-  line one line two",
+     "i3  -  -  -  round=x  rc=7  sha=cccccccccccccccccccccccccccccccccccccccc  -",
+     "n4  -  -  -  round=-  sha=-  rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+     "-  -  -  -  round=-  sha=-  -",
+     "s5  acme-org/widget-service  -  -  round=True  sha=-  -"
+    ]
+   }
+  },
+  {
+   "answer": 2,
+   "repo": "",
+   "result": {
+    "ok": [
+     "ses_example1  acme-org/widget-service  swarm/x  landed  round=2  sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  ok",
+     "w2  acme-org/widget-api  b  failed  round=3  rc=0  sha=-  line one line two",
+     "i3  -  -  -  round=x  rc=7  sha=cccccccccccccccccccccccccccccccccccccccc  -",
+     "n4  -  -  -  round=-  sha=-  rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+     "-  -  -  -  round=-  sha=-  -",
+     "s5  acme-org/widget-service  -  -  round=True  sha=-  -"
+    ]
+   }
+  },
+  {
+   "answer": 2,
+   "repo": "acme-org/widget-service",
+   "result": {
+    "ok": [
+     "ses_example1  swarm/x  landed  round=2  sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  ok",
+     "s5  -  -  round=True  sha=-  -"
+    ]
+   }
+  },
+  {
+   "answer": 2,
+   "repo": "acme-org/widget-api",
+   "result": {
+    "ok": [
+     "w2  b  failed  round=3  rc=0  sha=-  line one line two"
+    ]
+   }
+  },
+  {
+   "answer": 2,
+   "repo": "other",
+   "result": {
+    "ok": []
+   }
+  },
+  {
+   "answer": 3,
+   "repo": null,
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 3,
+   "repo": "",
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 3,
+   "repo": "acme-org/widget-service",
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 3,
+   "repo": "acme-org/widget-api",
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 3,
+   "repo": "other",
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 4,
+   "repo": null,
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 4,
+   "repo": "",
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 4,
+   "repo": "acme-org/widget-service",
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 4,
+   "repo": "acme-org/widget-api",
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 4,
+   "repo": "other",
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 5,
+   "repo": null,
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 5,
+   "repo": "",
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 5,
+   "repo": "acme-org/widget-service",
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 5,
+   "repo": "acme-org/widget-api",
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 5,
+   "repo": "other",
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 6,
+   "repo": null,
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 6,
+   "repo": "",
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 6,
+   "repo": "acme-org/widget-service",
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 6,
+   "repo": "acme-org/widget-api",
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 6,
+   "repo": "other",
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 7,
+   "repo": null,
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 7,
+   "repo": "",
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 7,
+   "repo": "acme-org/widget-service",
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 7,
+   "repo": "acme-org/widget-api",
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 7,
+   "repo": "other",
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 8,
+   "repo": null,
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 8,
+   "repo": "",
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 8,
+   "repo": "acme-org/widget-service",
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 8,
+   "repo": "acme-org/widget-api",
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 8,
+   "repo": "other",
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  }
+ ],
+ "repos": [
+  null,
+  "",
+  "acme-org/widget-service",
+  "acme-org/widget-api",
+  "other"
+ ],
+ "session_path": [
+  {
+   "id": "ses_example1",
+   "result": {
+    "ok": "/v1/floor/sessions/ses_example1"
+   },
+   "suffix": ""
+  },
+  {
+   "id": "ses_example1",
+   "result": {
+    "ok": "/v1/floor/sessions/ses_example1/findings"
+   },
+   "suffix": "/findings"
+  },
+  {
+   "id": "ses_example1",
+   "result": {
+    "ok": "/v1/floor/sessions/ses_example1/console"
+   },
+   "suffix": "/console"
+  },
+  {
+   "id": "a b",
+   "result": {
+    "ok": "/v1/floor/sessions/a%20b"
+   },
+   "suffix": ""
+  },
+  {
+   "id": "a b",
+   "result": {
+    "ok": "/v1/floor/sessions/a%20b/findings"
+   },
+   "suffix": "/findings"
+  },
+  {
+   "id": "a b",
+   "result": {
+    "ok": "/v1/floor/sessions/a%20b/console"
+   },
+   "suffix": "/console"
+  },
+  {
+   "id": "a/b",
+   "result": {
+    "message": "floor findings: the session id must be non-empty and contain no '/'",
+    "raise": "FloorStatusError"
+   },
+   "suffix": ""
+  },
+  {
+   "id": "a/b",
+   "result": {
+    "message": "floor findings: the session id must be non-empty and contain no '/'",
+    "raise": "FloorStatusError"
+   },
+   "suffix": "/findings"
+  },
+  {
+   "id": "a/b",
+   "result": {
+    "message": "floor findings: the session id must be non-empty and contain no '/'",
+    "raise": "FloorStatusError"
+   },
+   "suffix": "/console"
+  },
+  {
+   "id": "",
+   "result": {
+    "message": "floor findings: the session id must be non-empty and contain no '/'",
+    "raise": "FloorStatusError"
+   },
+   "suffix": ""
+  },
+  {
+   "id": "",
+   "result": {
+    "message": "floor findings: the session id must be non-empty and contain no '/'",
+    "raise": "FloorStatusError"
+   },
+   "suffix": "/findings"
+  },
+  {
+   "id": "",
+   "result": {
+    "message": "floor findings: the session id must be non-empty and contain no '/'",
+    "raise": "FloorStatusError"
+   },
+   "suffix": "/console"
+  },
+  {
+   "id": null,
+   "result": {
+    "message": "floor findings: the session id must be non-empty and contain no '/'",
+    "raise": "FloorStatusError"
+   },
+   "suffix": ""
+  },
+  {
+   "id": null,
+   "result": {
+    "message": "floor findings: the session id must be non-empty and contain no '/'",
+    "raise": "FloorStatusError"
+   },
+   "suffix": "/findings"
+  },
+  {
+   "id": null,
+   "result": {
+    "message": "floor findings: the session id must be non-empty and contain no '/'",
+    "raise": "FloorStatusError"
+   },
+   "suffix": "/console"
+  },
+  {
+   "id": 5,
+   "result": {
+    "message": "floor findings: the session id must be non-empty and contain no '/'",
+    "raise": "FloorStatusError"
+   },
+   "suffix": ""
+  },
+  {
+   "id": 5,
+   "result": {
+    "message": "floor findings: the session id must be non-empty and contain no '/'",
+    "raise": "FloorStatusError"
+   },
+   "suffix": "/findings"
+  },
+  {
+   "id": 5,
+   "result": {
+    "message": "floor findings: the session id must be non-empty and contain no '/'",
+    "raise": "FloorStatusError"
+   },
+   "suffix": "/console"
+  },
+  {
+   "id": "é?#",
+   "result": {
+    "ok": "/v1/floor/sessions/%C3%A9%3F%23"
+   },
+   "suffix": ""
+  },
+  {
+   "id": "é?#",
+   "result": {
+    "ok": "/v1/floor/sessions/%C3%A9%3F%23/findings"
+   },
+   "suffix": "/findings"
+  },
+  {
+   "id": "é?#",
+   "result": {
+    "ok": "/v1/floor/sessions/%C3%A9%3F%23/console"
+   },
+   "suffix": "/console"
+  }
+ ],
+ "session_rows": [
+  {
+   "answer": 0,
+   "repo": null,
+   "result": {
+    "ok": [
+     {
+      "landed_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "reason": "ok",
+      "ref": "swarm/x",
+      "repo": "acme-org/widget-service",
+      "rounds": 2,
+      "session_id": "ses_example1",
+      "state": "landed"
+     },
+     {
+      "branch": "b",
+      "rc": 0,
+      "reason": "line one\n  line   two",
+      "repo": "acme-org/widget-api",
+      "round_num": 3,
+      "state": "failed",
+      "work_id": "w2"
+     },
+     {
+      "candidate_sha": "ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "id": "i3",
+      "rc": 7,
+      "round": "x",
+      "state": null
+     },
+     {
+      "name": "n4",
+      "reason": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+     },
+     {},
+     {
+      "repo": "acme-org/widget-service",
+      "rounds": true,
+      "session": "s5"
+     }
+    ]
+   }
+  },
+  {
+   "answer": 0,
+   "repo": "",
+   "result": {
+    "ok": [
+     {
+      "landed_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "reason": "ok",
+      "ref": "swarm/x",
+      "repo": "acme-org/widget-service",
+      "rounds": 2,
+      "session_id": "ses_example1",
+      "state": "landed"
+     },
+     {
+      "branch": "b",
+      "rc": 0,
+      "reason": "line one\n  line   two",
+      "repo": "acme-org/widget-api",
+      "round_num": 3,
+      "state": "failed",
+      "work_id": "w2"
+     },
+     {
+      "candidate_sha": "ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "id": "i3",
+      "rc": 7,
+      "round": "x",
+      "state": null
+     },
+     {
+      "name": "n4",
+      "reason": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+     },
+     {},
+     {
+      "repo": "acme-org/widget-service",
+      "rounds": true,
+      "session": "s5"
+     }
+    ]
+   }
+  },
+  {
+   "answer": 0,
+   "repo": "acme-org/widget-service",
+   "result": {
+    "ok": [
+     {
+      "landed_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "reason": "ok",
+      "ref": "swarm/x",
+      "repo": "acme-org/widget-service",
+      "rounds": 2,
+      "session_id": "ses_example1",
+      "state": "landed"
+     },
+     {
+      "repo": "acme-org/widget-service",
+      "rounds": true,
+      "session": "s5"
+     }
+    ]
+   }
+  },
+  {
+   "answer": 0,
+   "repo": "acme-org/widget-api",
+   "result": {
+    "ok": [
+     {
+      "branch": "b",
+      "rc": 0,
+      "reason": "line one\n  line   two",
+      "repo": "acme-org/widget-api",
+      "round_num": 3,
+      "state": "failed",
+      "work_id": "w2"
+     }
+    ]
+   }
+  },
+  {
+   "answer": 0,
+   "repo": "other",
+   "result": {
+    "ok": []
+   }
+  },
+  {
+   "answer": 1,
+   "repo": null,
+   "result": {
+    "ok": []
+   }
+  },
+  {
+   "answer": 1,
+   "repo": "",
+   "result": {
+    "ok": []
+   }
+  },
+  {
+   "answer": 1,
+   "repo": "acme-org/widget-service",
+   "result": {
+    "ok": []
+   }
+  },
+  {
+   "answer": 1,
+   "repo": "acme-org/widget-api",
+   "result": {
+    "ok": []
+   }
+  },
+  {
+   "answer": 1,
+   "repo": "other",
+   "result": {
+    "ok": []
+   }
+  },
+  {
+   "answer": 2,
+   "repo": null,
+   "result": {
+    "ok": [
+     {
+      "landed_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "reason": "ok",
+      "ref": "swarm/x",
+      "repo": "acme-org/widget-service",
+      "rounds": 2,
+      "session_id": "ses_example1",
+      "state": "landed"
+     },
+     {
+      "branch": "b",
+      "rc": 0,
+      "reason": "line one\n  line   two",
+      "repo": "acme-org/widget-api",
+      "round_num": 3,
+      "state": "failed",
+      "work_id": "w2"
+     },
+     {
+      "candidate_sha": "ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "id": "i3",
+      "rc": 7,
+      "round": "x",
+      "state": null
+     },
+     {
+      "name": "n4",
+      "reason": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+     },
+     {},
+     {
+      "repo": "acme-org/widget-service",
+      "rounds": true,
+      "session": "s5"
+     }
+    ]
+   }
+  },
+  {
+   "answer": 2,
+   "repo": "",
+   "result": {
+    "ok": [
+     {
+      "landed_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "reason": "ok",
+      "ref": "swarm/x",
+      "repo": "acme-org/widget-service",
+      "rounds": 2,
+      "session_id": "ses_example1",
+      "state": "landed"
+     },
+     {
+      "branch": "b",
+      "rc": 0,
+      "reason": "line one\n  line   two",
+      "repo": "acme-org/widget-api",
+      "round_num": 3,
+      "state": "failed",
+      "work_id": "w2"
+     },
+     {
+      "candidate_sha": "ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "id": "i3",
+      "rc": 7,
+      "round": "x",
+      "state": null
+     },
+     {
+      "name": "n4",
+      "reason": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+     },
+     {},
+     {
+      "repo": "acme-org/widget-service",
+      "rounds": true,
+      "session": "s5"
+     }
+    ]
+   }
+  },
+  {
+   "answer": 2,
+   "repo": "acme-org/widget-service",
+   "result": {
+    "ok": [
+     {
+      "landed_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "reason": "ok",
+      "ref": "swarm/x",
+      "repo": "acme-org/widget-service",
+      "rounds": 2,
+      "session_id": "ses_example1",
+      "state": "landed"
+     },
+     {
+      "repo": "acme-org/widget-service",
+      "rounds": true,
+      "session": "s5"
+     }
+    ]
+   }
+  },
+  {
+   "answer": 2,
+   "repo": "acme-org/widget-api",
+   "result": {
+    "ok": [
+     {
+      "branch": "b",
+      "rc": 0,
+      "reason": "line one\n  line   two",
+      "repo": "acme-org/widget-api",
+      "round_num": 3,
+      "state": "failed",
+      "work_id": "w2"
+     }
+    ]
+   }
+  },
+  {
+   "answer": 2,
+   "repo": "other",
+   "result": {
+    "ok": []
+   }
+  },
+  {
+   "answer": 3,
+   "repo": null,
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 3,
+   "repo": "",
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 3,
+   "repo": "acme-org/widget-service",
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 3,
+   "repo": "acme-org/widget-api",
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 3,
+   "repo": "other",
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 4,
+   "repo": null,
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 4,
+   "repo": "",
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 4,
+   "repo": "acme-org/widget-service",
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 4,
+   "repo": "acme-org/widget-api",
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 4,
+   "repo": "other",
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 5,
+   "repo": null,
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 5,
+   "repo": "",
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 5,
+   "repo": "acme-org/widget-service",
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 5,
+   "repo": "acme-org/widget-api",
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 5,
+   "repo": "other",
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 6,
+   "repo": null,
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 6,
+   "repo": "",
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 6,
+   "repo": "acme-org/widget-service",
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 6,
+   "repo": "acme-org/widget-api",
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 6,
+   "repo": "other",
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 7,
+   "repo": null,
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 7,
+   "repo": "",
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 7,
+   "repo": "acme-org/widget-service",
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 7,
+   "repo": "acme-org/widget-api",
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 7,
+   "repo": "other",
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 8,
+   "repo": null,
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 8,
+   "repo": "",
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 8,
+   "repo": "acme-org/widget-service",
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 8,
+   "repo": "acme-org/widget-api",
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  },
+  {
+   "answer": 8,
+   "repo": "other",
+   "result": {
+    "message": "floor: the switchboard's answer has no sessions list",
+    "raise": "FloorStatusError"
+   }
+  }
+ ]
+}

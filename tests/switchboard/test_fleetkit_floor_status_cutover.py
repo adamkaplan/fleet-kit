@@ -1,23 +1,24 @@
-"""bin/floor_status.py: the pure functions delegate to fleetkit.floor.status and fall back to their `_legacy_` bodies."""
+"""bin/floor_status.py: the pure functions delegate directly to fleetkit.floor.status (Phase 3: legacy bodies deleted, no fallback).
+
+The answers of the deleted bodies are the golden fixture tests/switchboard/golden/floor_status.json (tools/golden-floor-status, run at commit 29065717)."""
 from __future__ import annotations
 
 import importlib.util
-import io
+import json
 import sys
+import tempfile
 import unittest
-from contextlib import redirect_stderr
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 FSC_ROOT = Path(__file__).resolve().parents[2]
+FSC_GOLDEN = FSC_ROOT / "tests" / "switchboard" / "golden" / "floor_status.json"
 FSC_PURE = ("session_rows", "format_status_rows", "format_findings", "format_console", "session_path")
-FSC_ANSWER = {"sessions": [{"session_id": "ses_example1", "repo": "acme-org/widget-service", "ref": "swarm/x", "state": "landed", "rounds": 2,
-                            "landed_sha": "a" * 40, "reason": "ok\nfine"}, "junk"]}
 
 
-def fsc_module():
-    spec = importlib.util.spec_from_file_location("fsc_floor_status_under_test", str(FSC_ROOT / "bin" / "floor_status.py"))
+def fsc_module(path=None):
+    spec = importlib.util.spec_from_file_location("fsc_floor_status_under_test", str(path or FSC_ROOT / "bin" / "floor_status.py"))
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -25,9 +26,9 @@ def fsc_module():
 
 def fsc_outcome(fn, *args):
     try:
-        return ("ok", fn(*args))
+        return {"ok": fn(*args)}
     except Exception as exc:
-        return ("raise", type(exc).__name__, str(exc))
+        return {"raise": type(exc).__name__, "message": str(exc)}
 
 
 class FscBroken:
@@ -45,68 +46,93 @@ class FscDelegates(unittest.TestCase):
     def setUp(self):
         self.fs = fsc_module()
         self.fs._FLEETKIT_FLOOR_STATUS[:] = []
+        self.gold = json.loads(FSC_GOLDEN.read_text(encoding="utf-8"))
 
-    def test_every_function_has_a_wrapper_and_a_legacy_body(self):
-        for name in FSC_PURE:
-            self.assertTrue(callable(getattr(self.fs, name)), name)
-            self.assertTrue(callable(getattr(self.fs, "_legacy_" + name)), name)
-
-    def test_the_module_resolves_once_and_answers_like_legacy(self):
+    def test_the_public_names_agree_with_the_golden(self):
         self.assertIs(self.fs._fleetkit_floor_status(), sys.modules["fleetkit.floor.status"])
-        for name, args in (("session_rows", (FSC_ANSWER, "acme-org/widget-service")), ("format_status_rows", (FSC_ANSWER,)),
-                           ("format_findings", ({"findings": ["a", "b"]},)), ("format_console", ({"text": "x"},)),
-                           ("session_path", ("ses_example1", "/findings"))):
-            self.assertEqual(getattr(self.fs, name)(*args), getattr(self.fs, "_legacy_" + name)(*args), name)
+        for name in ("session_rows", "format_status_rows"):
+            for row in self.gold[name]:
+                self.assertEqual(fsc_outcome(getattr(self.fs, name), self.gold["answers"][row["answer"]], row["repo"]), row["result"])
+        for name in ("format_findings", "format_console"):
+            for row in self.gold[name]:
+                self.assertEqual(fsc_outcome(getattr(self.fs, name), row["answer"]), row["result"])
+        for row in self.gold["session_path"]:
+            self.assertEqual(fsc_outcome(self.fs.session_path, row["id"], row["suffix"]), row["result"])
 
     def test_the_daemons_error_class_and_message_are_kept(self):
         for fn, args in ((self.fs.session_rows, ({},)), (self.fs.session_path, ("a/b",)), (self.fs.session_path, ("",))):
-            got = fsc_outcome(fn, *args)
-            self.assertEqual(got[:2], ("raise", "FloorStatusError"))
-            with self.assertRaises(self.fs.FloorStatusError):
+            with self.assertRaises(self.fs.FloorStatusError) as ctx:
                 fn(*args)
+            self.assertEqual(type(ctx.exception), self.fs.FloorStatusError)
+            self.assertTrue(str(ctx.exception).startswith("floor"))
+
+    def test_no_legacy_body_or_fallback_is_left(self):
+        text = (FSC_ROOT / "bin" / "floor_status.py").read_text(encoding="utf-8")
+        self.assertNotIn("_legacy_", text)
+        self.assertNotIn("legacy body", text)
+        for name in FSC_PURE:
+            self.assertTrue(callable(getattr(self.fs, name)), name)
 
 
-class FscFallsBack(unittest.TestCase):
+class FscFailsLoudly(unittest.TestCase):
     def setUp(self):
         self.fs = fsc_module()
 
-    def test_an_absent_module_gives_the_legacy_answer_silently(self):
-        self.fs._FLEETKIT_FLOOR_STATUS[:] = [None]
-        err = io.StringIO()
-        with redirect_stderr(err):
-            self.assertEqual(self.fs.format_findings({"findings": "x"}), "x")
-        self.assertEqual(err.getvalue(), "")
-
-    def test_a_failing_fleetkit_writes_one_line_per_call_and_legacy_answers(self):
+    def test_a_call_time_failure_propagates_unchanged(self):
         self.fs._FLEETKIT_FLOOR_STATUS[:] = [FscBroken()]
-        for name, args in (("session_rows", (FSC_ANSWER,)), ("format_status_rows", (FSC_ANSWER,)), ("format_console", ({"console": "c"},)),
-                           ("session_path", ("ses_example1",))):
-            err = io.StringIO()
-            with redirect_stderr(err):
-                got = getattr(self.fs, name)(*args)
-            self.assertEqual(got, getattr(self.fs, "_legacy_" + name)(*args), name)
-            self.assertEqual(len(err.getvalue().splitlines()), 1, name)
-            self.assertIn(name, err.getvalue())
+        for name, args in (("session_rows", ({"sessions": []},)), ("format_status_rows", ({"sessions": []},)), ("format_findings", ({},)),
+                           ("format_console", ({},)), ("session_path", ("ses_example1",))):
+            with self.assertRaisesRegex(RuntimeError, "planted"):
+                getattr(self.fs, name)(*args)
 
-    def test_a_failure_with_a_broken_stderr_never_raises(self):
-        self.fs._FLEETKIT_FLOOR_STATUS[:] = [FscBroken()]
-        old = sys.stderr
-        sys.stderr = None
-        try:
-            self.assertEqual(self.fs.format_findings({}), "no findings")
-        finally:
-            sys.stderr = old
-
-    def test_a_missing_attribute_falls_back(self):
+    def test_a_missing_attribute_is_not_hidden(self):
         self.fs._FLEETKIT_FLOOR_STATUS[:] = [object()]
-        self.assertEqual(self.fs.session_path("ses_example1"), self.fs._legacy_session_path("ses_example1"))
+        with self.assertRaises(AttributeError):
+            self.fs.session_path("ses_example1")
 
-    def test_the_legacy_bodies_do_not_call_the_wrappers(self):
-        self.fs._FLEETKIT_FLOOR_STATUS[:] = [FscBroken()]
-        err = io.StringIO()
-        with redirect_stderr(err):
-            self.fs._legacy_format_status_rows(FSC_ANSWER)
-        self.assertEqual(err.getvalue(), "")
+    def _import_failure(self, make):
+        saved = {k: v for k, v in sys.modules.items() if k == "fleetkit" or k.startswith("fleetkit.")}
+        saved_path = list(sys.path)
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "bin").mkdir()
+            make(Path(tmp))
+            text = (FSC_ROOT / "bin" / "floor_status.py").read_text(encoding="utf-8")
+            (Path(tmp) / "bin" / "floor_status.py").write_text(text, encoding="utf-8")
+            mod = fsc_module(Path(tmp) / "bin" / "floor_status.py")
+            for k in saved:
+                del sys.modules[k]
+            sys.path[:] = ([tmp] if (Path(tmp) / "fleetkit").is_dir() else []) + [p for p in sys.path if not (Path(p) / "fleetkit").is_dir()]
+            try:
+                with self.assertRaises(ImportError) as ctx:
+                    mod._fleetkit_floor_status()
+            finally:
+                for k in [k for k in sys.modules if k == "fleetkit" or k.startswith("fleetkit.")]:
+                    del sys.modules[k]
+                sys.modules.update(saved)
+                sys.path[:] = saved_path
+        self.assertIsNotNone(ctx.exception.__cause__)
+        return str(ctx.exception)
+
+    def test_a_missing_fleetkit_directory_is_named(self):
+        self.assertIn("fleetkit/ directory", self._import_failure(lambda tmp: None))
+
+    def test_another_import_failure_is_not_called_a_missing_directory(self):
+        def make(tmp):
+            (tmp / "fleetkit" / "floor").mkdir(parents=True)
+            (tmp / "fleetkit" / "__init__.py").write_text("")
+            (tmp / "fleetkit" / "floor" / "__init__.py").write_text("")
+            (tmp / "fleetkit" / "floor" / "status.py").write_text("def broken(:\n")
+        msg = self._import_failure(make)
+        self.assertIn("SyntaxError", msg)
+        self.assertNotIn("directory is missing", msg)
+
+    def test_a_missing_submodule_is_not_called_a_missing_directory(self):
+        def make(tmp):
+            (tmp / "fleetkit").mkdir()
+            (tmp / "fleetkit" / "__init__.py").write_text("")
+        msg = self._import_failure(make)
+        self.assertIn("fleetkit.floor", msg)
+        self.assertNotIn("directory is missing", msg)
 
 
 if __name__ == "__main__":

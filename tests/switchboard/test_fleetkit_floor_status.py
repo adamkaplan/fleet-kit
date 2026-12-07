@@ -1,10 +1,10 @@
-"""fleetkit.floor.status: parity with the real functions of bin/floor_status.py."""
+"""fleetkit.floor.status: parity with the golden answers of the deleted legacy bodies of bin/floor_status.py (tools/golden-floor-status) and the real `_text` and `_fields`."""
 from __future__ import annotations
 
 import ast
+import json
 import sys
 import unittest
-import urllib.parse
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -12,50 +12,37 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from fleetkit.floor import status as fks_mod  # noqa: E402
 
 FKS_SRC = Path(__file__).resolve().parents[2] / "bin" / "floor_status.py"
-FKS_FUNCS = ("_text", "_fields", "_legacy_session_rows", "_legacy_format_status_rows", "_legacy_format_findings", "_legacy_format_console", "_legacy_session_path")
+FKS_GOLDEN = Path(__file__).resolve().parents[2] / "tests" / "switchboard" / "golden" / "floor_status.json"
+FKS_FUNCS = ("_text", "_fields")
 
 
 def fks_real():
-    """Exec only the named class and functions of the real source, never the module."""
-    keep = [n for n in ast.parse(FKS_SRC.read_text(encoding="utf-8")).body
-            if (isinstance(n, ast.FunctionDef) and n.name in FKS_FUNCS) or (isinstance(n, ast.ClassDef) and n.name == "FloorStatusError")]
-    ns = {"urllib": urllib}
+    """Exec only the named functions of the real source, never the module."""
+    keep = [n for n in ast.parse(FKS_SRC.read_text(encoding="utf-8")).body if isinstance(n, ast.FunctionDef) and n.name in FKS_FUNCS]
+    ns = {}
     exec(compile(ast.Module(body=keep, type_ignores=[]), str(FKS_SRC), "exec"), ns)
-    for name in FKS_FUNCS:
-        if name.startswith("_legacy_"):
-            ns[name[len("_legacy_"):]] = ns[name]   # the parity test reads the legacy bodies under their plain names
     return ns
 
 
 FKS_REAL = fks_real()
-
-FKS_ROWS = [
-    {"session_id": "ses_example1", "repo": "acme-org/widget-service", "ref": "swarm/x", "state": "landed", "rounds": 2, "landed_sha": "a" * 40, "reason": "ok"},
-    {"work_id": "w2", "repo": "acme-org/widget-api", "branch": "b", "state": "failed", "round_num": 3, "rc": 0, "reason": "line one\n  line   two"},
-    {"id": "i3", "state": None, "round": "x", "candidate_sha": "c" * 99, "rc": 7},
-    {"name": "n4", "reason": "r" * 400},
-    {},
-    {"session": "s5", "rounds": True, "repo": "acme-org/widget-service"},
-]
-FKS_ANSWERS = [{"sessions": FKS_ROWS}, {"sessions": []}, {"sessions": FKS_ROWS + ["junk", 3, None]},
-               {}, {"sessions": "no"}, None, [], "text", {"sessions": None}]
+FKS_GOLD = json.loads(FKS_GOLDEN.read_text(encoding="utf-8"))   # answers of the deleted legacy bodies (tools/golden-floor-status)
+FKS_ROWS = FKS_GOLD["answers"][0]["sessions"]
 FKS_TEXTS = [None, "", [], ["a", "b"], ["a", 3], "one", {"x": 1}, 0]
 
 
 def fks_outcome(fn, *args):
     try:
-        return ("ok", fn(*args))
+        return {"ok": fn(*args)}
     except Exception as err:  # noqa: BLE001
-        return (type(err).__name__, str(err))
+        return {"raise": type(err).__name__, "message": str(err)}
 
 
 class TestFleetkitFloorStatus(unittest.TestCase):
-    def test_session_rows_and_status_lines_match(self):
-        for answer in FKS_ANSWERS:
-            for repo in (None, "", "acme-org/widget-service", "acme-org/widget-api", "other"):
-                for name in ("session_rows", "format_status_rows"):
-                    self.assertEqual(fks_outcome(getattr(fks_mod, name), answer, repo),
-                                     fks_outcome(FKS_REAL[name], answer, repo), (name, answer, repo))
+    def test_session_rows_and_status_lines_match_the_golden(self):
+        for name in ("session_rows", "format_status_rows"):
+            for row in FKS_GOLD[name]:
+                answer = FKS_GOLD["answers"][row["answer"]]
+                self.assertEqual(fks_outcome(getattr(fks_mod, name), answer, row["repo"]), row["result"], (name, row["answer"], row["repo"]))
 
     def test_fields_and_text_match(self):
         for row in FKS_ROWS:
@@ -64,21 +51,14 @@ class TestFleetkitFloorStatus(unittest.TestCase):
             for limit in (1, 10, 200):
                 self.assertEqual(fks_mod._text(value, limit), FKS_REAL["_text"](value, limit))
 
-    def test_findings_and_console_match(self):
-        for value in FKS_TEXTS:
-            for key in ("findings", "console", "text"):
-                answer = {key: value}
-                self.assertEqual(fks_mod.format_findings(answer), FKS_REAL["format_findings"](answer))
-                self.assertEqual(fks_mod.format_console(answer), FKS_REAL["format_console"](answer))
-        for answer in FKS_ANSWERS:
-            self.assertEqual(fks_mod.format_findings(answer), FKS_REAL["format_findings"](answer))
-            self.assertEqual(fks_mod.format_console(answer), FKS_REAL["format_console"](answer))
-        self.assertEqual(fks_mod.format_console({"console": "a", "text": "b"}), "a")
+    def test_findings_and_console_match_the_golden(self):
+        for name in ("format_findings", "format_console"):
+            for row in FKS_GOLD[name]:
+                self.assertEqual(fks_outcome(getattr(fks_mod, name), row["answer"]), row["result"], (name, row["answer"]))
 
-    def test_session_path_matches_and_rejects(self):
-        for sid in ("ses_example1", "a b", "a/b", "", None, 5, "é?#"):
-            for suffix in ("", "/findings", "/console"):
-                self.assertEqual(fks_outcome(fks_mod.session_path, sid, suffix), fks_outcome(FKS_REAL["session_path"], sid, suffix))
+    def test_session_path_matches_the_golden_and_rejects(self):
+        for row in FKS_GOLD["session_path"]:
+            self.assertEqual(fks_outcome(fks_mod.session_path, row["id"], row["suffix"]), row["result"], row)
         with self.assertRaises(fks_mod.FloorStatusError):
             fks_mod.session_path("a/b")
 
