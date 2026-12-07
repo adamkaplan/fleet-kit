@@ -18,10 +18,11 @@ OUTPUT_NAMES = ("result", "result_kind", "result_decision", "closed", "go", "bud
 DIVERGENCE, UNMAPPED_INPUT, UNMAPPED_OBSERVATION = "fsm4_divergence", "fsm4_unmapped_input", "fsm4_unmapped_observation"
 
 
-def shadow_enabled(env: Any) -> bool:
-    """True only when the caller's mapping has FLEET_FSM4_SHADOW == '1'. Default off; never raises."""
+def shadow_enabled(env: Any, flag: str = ENV_FLAG) -> bool:
+    """True only when the caller's mapping has `flag` (default FLEET_FSM4_SHADOW) == '1'. Default off; never raises.
+    The one definition of an enabled shadow flag: the other shadow hooks pass their own flag name."""
     try:
-        return bool(hasattr(env, "get") and hasattr(env, "keys") and env.get(ENV_FLAG) == "1")
+        return bool(hasattr(env, "get") and hasattr(env, "keys") and env.get(flag) == "1")
     except Exception:
         return False
 

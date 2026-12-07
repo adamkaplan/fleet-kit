@@ -409,6 +409,7 @@ floor (fk-t30): `fleetkit/floor/status.py` is the pure status model of `bin/floo
 floor (S5b): `fleetkit/floor/wake.py` is the pure wake message and composer detection of the heartbeat, extracted with parity tests against `bin/fleet-heartbeat` in `tests/switchboard/test_fleetkit_floor_wake.py`; the heartbeat delegates to it and its own copy is deleted (Phase 3).
 
 floor (fk-t28): `fleetkit/floor/tick.py` is the pure decision logic of the heartbeat pane tick (`tick_pane` of `bin/fleet-heartbeat`), with transport and clock injected; the parity test and the cutover status are kept in `docs/fleetkit-cutover.md`.
+floor heartbeat tick shadow: `fleetkit/floor/fsm_shadow.py`, off unless `FLEET_FSM_SHADOW_HEARTBEAT_TICK` is `1` in the environment mapping the caller passes (the sibling of `FLEET_FSM4_SHADOW`, above); `gate_shadowed` runs `tick.gate` and records a divergence of the generated `heartbeat_tick` table as one `fsm-shadow-divergence` JSON line on stderr, never changes the live answer and swallows any failure (`fsm-shadow: <type>: <msg>`). The one live-to-table name mapping is `fleetkit/floor/fsm_names.py`, imported by the generator `tools/fsm_table_heartbeat_tick.py` and by the hook.
 
 fsm4 hook points (S4b-0): `docs/fsm4-hook-points.md` maps the engine's commands and kinds onto the daemon's real decision paths and briefs the wiring slice.
 
