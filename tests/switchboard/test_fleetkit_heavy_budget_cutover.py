@@ -1,14 +1,14 @@
-"""Cutover of bin/switchboard/heavy_budget.py to fleetkit.switchboard.heavy_budget (fk-t86): the wrappers, the legacy fallback, the real lookup."""
+"""bin/switchboard/heavy_budget.py delegates directly to fleetkit.switchboard.heavy_budget (legacy bodies deleted, Phase 3): the public names against
+tests/switchboard/golden/heavy_budget.json (generated at commit 79a5cd15 by tools/golden-heavy-budget), the loud failures, the real lookup."""
 from __future__ import annotations
 
 import ast
-import io
+import json
 import os
-import re
 import subprocess
 import sys
 import unittest
-from contextlib import redirect_stderr
+from unittest import mock
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 HBG_ROOT = Path(__file__).resolve().parents[2]
 HBG_PART = HBG_ROOT / "bin" / "switchboard" / "heavy_budget.py"
-HBG_FUNCS = ("validate_source_budgets", "source_budget_seconds", "coder_finished", "_cloud_boss", "_cloud_when", "cloud_record_live")
+HBG_GOLDEN = HBG_ROOT / "tests" / "switchboard" / "golden" / "heavy_budget.json"
 
 
 class HbgConfigError(Exception):
@@ -28,18 +28,10 @@ class HbgObs:
         self.name, self.session_id = name, session_id
 
 
-class HbgBroken:
-    """A fleetkit stand-in whose every function raises a non-daemon error."""
-    def __getattr__(self, name):
-        def boom(*args, **kwargs):
-            raise RuntimeError("boom")
-        return boom
-
-
 def hbg_namespace():
     """The part's top-level assignments and functions (the daemon's names it reads are given), executed once."""
     text = HBG_PART.read_text()
-    ns = {"ConfigError": HbgConfigError, "datetime": datetime, "timezone": timezone, "__file__": str(HBG_ROOT / "bin" / "fleet-switchboard")}
+    ns = {"ConfigError": HbgConfigError, "datetime": datetime, "timezone": timezone, "__file__": str(HBG_PART)}
     stop = "def cloud_sender("
     for node in ast.parse(text[:text.index(stop)]).body:
         exec(compile(ast.Module([node], []), "heavy_budget", "exec"), ns)
@@ -56,46 +48,46 @@ def hbg_stdlib():
         p for p in sys.path if p and str(HBG_ROOT) not in str(Path(p).resolve())]
 
 
+def hbg_outcome(fn, *args):
+    try:
+        return ["ok", fn(*args)]
+    except Exception as exc:
+        return ["raise", type(exc).__name__, str(exc)]
+
+
 class HbgDelegates(unittest.TestCase):
     def setUp(self):
         self.ns = hbg_namespace()
+        self.data = json.loads(HBG_GOLDEN.read_text(encoding="utf-8"))
 
-    def test_the_real_module_is_used_and_agrees_with_legacy(self):
-        self.assertEqual(self.ns["_fleetkit_heavy_budget"]().__name__, "fleetkit.switchboard.heavy_budget")
-        now = 1800000000
-        record = {"hard_deadline": hbg_stamp(now + 100), "last_report_at": hbg_stamp(now - 10)}
-        stale = {"hard_deadline": hbg_stamp(now + 100), "last_report_at": hbg_stamp(now - 7200)}
-        for rec in (record, stale, {}, {"retired": True}):
-            for last in ({}, {"w": {"state": "done"}}):
-                self.assertEqual(self.ns["cloud_record_live"](rec, "w", {}, last, now), self.ns["_legacy_cloud_record_live"](rec, "w", {}, last, now))
-        self.assertTrue(self.ns["cloud_record_live"](record, "w", {}, {}, now))
-        self.assertFalse(self.ns["cloud_record_live"](stale, "w", {}, {}, now))
-        for value in ("main\x1b", "x" * 200, None, 5, " a "):
-            self.assertEqual(self.ns["_cloud_boss"](value), self.ns["_legacy_cloud_boss"](value))
-        for text in ("2030-01-01T00:00:00Z", "nope", None):
-            self.assertEqual(self.ns["_cloud_when"](text), self.ns["_legacy_cloud_when"](text))
-        obs = HbgObs("c1", "s1")
-        for retired in ({}, {"c1": {"session": "s1"}}, {"c1": {"session": "other"}}):
-            for last in ({}, {"c1": {"state": "failed"}}, {"c1": {"state": "working"}}):
-                self.assertEqual(self.ns["coder_finished"](obs, retired, last), self.ns["_legacy_coder_finished"](obs, retired, last))
-        for cfg in (None, {}, {"source_budgets": {"charters": 0}}):
-            self.assertEqual(self.ns["source_budget_seconds"](cfg, "charters"), self.ns["_legacy_source_budget_seconds"](cfg, "charters"))
+    def test_the_real_module_is_used_and_equals_the_golden(self):
+        ns, data = self.ns, self.data
+        self.assertEqual(ns["_fleetkit_heavy_budget"]().__name__, "fleetkit.switchboard.heavy_budget")
+        for row in data["cloud_record_live"]:
+            self.assertEqual(hbg_outcome(ns["cloud_record_live"], row["record"], "w", row["retired"], row["reports"], data["now"]), row["answer"], row)
+        for row in data["_cloud_boss"]:
+            self.assertEqual(hbg_outcome(ns["_cloud_boss"], row["value"]), row["answer"], row)
+        for row in data["_cloud_when"]:
+            self.assertEqual(hbg_outcome(ns["_cloud_when"], row["text"]), row["answer"], row)
+        for row in data["coder_finished"]:
+            self.assertEqual(hbg_outcome(ns["coder_finished"], HbgObs("c", row["session"]), row["retired"], row["reports"]), row["answer"], row)
+        for row in data["source_budget_seconds"]:
+            self.assertEqual(hbg_outcome(ns["source_budget_seconds"], row["config"], row["name"]), row["answer"], row)
 
-    def test_a_refusal_keeps_the_daemons_error_and_message(self):
-        for bad in ({"source_budgets": 5}, {"source_budgets": {"nope": 1}}, {"source_budgets": {"charters": -1}}, {"source_budgets": {"charters": True}}):
+    def test_a_refusal_is_the_daemons_error_with_the_golden_message(self):
+        rows = [r for r in self.data["validate_source_budgets"] if r["answer"][0] == "raise"]
+        self.assertTrue(rows)
+        for row in rows:
             with self.assertRaises(HbgConfigError) as mine:
-                self.ns["validate_source_budgets"](bad, "cfg")
-            with self.assertRaises(HbgConfigError) as old:
-                self.ns["_legacy_validate_source_budgets"](bad, "cfg")
-            self.assertEqual(str(mine.exception), str(old.exception))
-        self.assertIsNone(self.ns["validate_source_budgets"]({}, "cfg"))
+                self.ns["validate_source_budgets"](row["config"], "cfg.json")
+            self.assertEqual(["raise", "ConfigError", str(mine.exception)], row["answer"], row)
+        for row in (r for r in self.data["validate_source_budgets"] if r["answer"][0] == "ok"):
+            self.assertEqual(hbg_outcome(self.ns["validate_source_budgets"], row["config"], "cfg.json"), row["answer"], row)
 
-    def test_the_part_keeps_each_legacy_body_and_wrapper_once(self):
+    def test_the_part_has_no_legacy_bodies(self):
         text = HBG_PART.read_text()
-        for name in HBG_FUNCS:
-            legacy = "_legacy" + name if name.startswith("_") else "_legacy_" + name
-            self.assertEqual(len(re.findall(r"(?m)^def %s\(" % re.escape(name), text)), 1, name)
-            self.assertEqual(len(re.findall(r"(?m)^def %s\(" % re.escape(legacy), text)), 1, legacy)
+        self.assertNotIn("_legacy_", text)
+        self.assertIn("fleetkit.switchboard.heavy_budget", text)
 
     def test_the_real_lookup_finds_fleetkit_with_only_the_bin_dir_on_the_path(self):
         code = ("import sys, os.path, importlib.util; sys.path[:] = [%r] + %r; ns = {'__file__': %r}; exec(compile(open(%r).read(), 'part', 'exec'), ns); "
@@ -105,37 +97,61 @@ class HbgDelegates(unittest.TestCase):
         self.assertEqual(done.stdout.strip(), "fleetkit.switchboard.heavy_budget", done.stderr)
 
 
-class HbgFallsBack(unittest.TestCase):
+class HbgLoud(unittest.TestCase):
     def setUp(self):
         self.ns = hbg_namespace()
 
-    def test_absent_fleetkit_answers_from_legacy_silently(self):
-        self.ns["_FLEETKIT_HEAVY_BUDGET"][:] = [None]
-        err = io.StringIO()
-        with redirect_stderr(err):
-            self.assertEqual(self.ns["source_budget_seconds"]({}, "catch_up"), 90)
-            with self.assertRaises(HbgConfigError):
-                self.ns["validate_source_budgets"]({"source_budgets": 1}, "cfg")
-        self.assertEqual(err.getvalue(), "")
+    def refuse(self, error):
+        self.ns["_FLEETKIT_HEAVY_BUDGET"][:] = []
+        real = __import__
 
-    def test_a_failure_is_said_once_and_legacy_answers(self):
-        self.ns["_FLEETKIT_HEAVY_BUDGET"][:] = [HbgBroken()]
-        err = io.StringIO()
-        with redirect_stderr(err):
-            for _ in range(3):
-                self.assertEqual(self.ns["source_budget_seconds"]({}, "charters"), 15)
-                self.assertEqual(self.ns["_cloud_boss"]("lane"), "lane")
-                self.assertIsNone(self.ns["validate_source_budgets"]({}, "cfg"))
-        lines = err.getvalue().splitlines()
-        self.assertEqual(len(lines), 3)
-        self.assertTrue(any("source_budget_seconds failed" in ln and "boom" in ln for ln in lines))
+        def refuse(name, *args, **kw):
+            if name.startswith("fleetkit"):
+                raise error
+            return real(name, *args, **kw)
+        return mock.patch("builtins.__import__", refuse)
 
-    def test_a_bad_argument_fails_with_the_legacy_error_and_no_note(self):
-        self.ns["_FLEETKIT_HEAVY_BUDGET"][:] = [HbgBroken()]
-        err = io.StringIO()
-        with redirect_stderr(err), self.assertRaises(HbgConfigError):
-            self.ns["validate_source_budgets"]({"source_budgets": {"x": 1}}, "cfg")
-        self.assertEqual(err.getvalue(), "")
+    def test_a_missing_fleetkit_fails_loudly_naming_the_directory(self):
+        with self.refuse(ModuleNotFoundError("No module named 'fleetkit'", name="fleetkit")), self.assertRaises(ImportError) as caught:
+            self.ns["source_budget_seconds"]({}, "catch_up")
+        self.assertIn("fleetkit/ directory is missing", str(caught.exception))
+        self.assertIn("ModuleNotFoundError", str(caught.exception))
+
+    def test_another_import_failure_is_not_called_a_missing_directory(self):
+        with self.refuse(SyntaxError("bad syntax in a fleetkit module")), self.assertRaises(ImportError) as caught:
+            self.ns["source_budget_seconds"]({}, "catch_up")
+        self.assertIn("SyntaxError", str(caught.exception))
+        self.assertIn("bad syntax", str(caught.exception))
+        self.assertNotIn("directory is missing", str(caught.exception))
+
+    def test_a_fleetkit_failure_propagates_with_its_type_and_text(self):
+        class Broken:
+            ConfigError = type("ConfigError", (ValueError,), {})
+
+            @staticmethod
+            def source_budget_seconds(*args):
+                raise RuntimeError("boom")
+
+            @staticmethod
+            def validate_source_budgets(*args):
+                raise RuntimeError("boom")
+        self.ns["_FLEETKIT_HEAVY_BUDGET"][:] = [Broken]
+        for name, args in (("source_budget_seconds", ({}, "charters")), ("validate_source_budgets", ({}, "cfg"))):
+            with self.assertRaises(RuntimeError) as caught:
+                self.ns[name](*args)
+            self.assertEqual(str(caught.exception), "boom")
+
+    def test_a_fleetkit_refusal_becomes_the_daemons_error_with_the_same_message(self):
+        class Refusing:
+            ConfigError = type("ConfigError", (ValueError,), {})
+
+            @staticmethod
+            def validate_source_budgets(*args):
+                raise Refusing.ConfigError("cfg: refused")
+        self.ns["_FLEETKIT_HEAVY_BUDGET"][:] = [Refusing]
+        with self.assertRaises(HbgConfigError) as caught:
+            self.ns["validate_source_budgets"]({}, "cfg")
+        self.assertEqual(str(caught.exception), "cfg: refused")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Regenerate tests/switchboard/golden/heavy_budget.json from the LEGACY bodies of bin/switchboard/heavy_budget.py.
+
+The `_legacy_*` bodies were deleted in Phase 3, so this only works against the pre-deletion file: the golden was generated at
+commit 79a5cd15 (the parent of the deleting change).
+    git show 79a5cd15:bin/switchboard/heavy_budget.py > /tmp/hb_old.py
+    python3 tools/golden-heavy-budget /tmp/hb_old.py > tests/switchboard/golden/heavy_budget.json
+"""
+import ast
+import json
+import sys
+from datetime import datetime, timezone
+
+NOW = 1893456000.0   # 2030-01-01T00:00:00Z
+SB = [None, {}, [], "x", 5, {"load_alert": 0}, {"load_alert": 3600}, {"load_alert": 3601}, {"load_alert": -1}, {"charters": True},
+      {"catch_up": "9"}, {"catch_up": 1.5}, {"nope": 1}, {"zed": 1, "abc": 2, "load_alert": 1}, {"load_alert": None}, {"charters": float("nan")}]
+CONFIGS = [None, {}, {"source_budgets": None}, {"source_budgets": []}, {"source_budgets": {"charters": 0}}, {"source_budgets": {"charters": 7}},
+           {"source_budgets": {"load_alert": 2.5}}]
+RETIRED = [{}, {"c": {"session": None}}, {"c": {"session": "s1"}}, {"c": {"session": "s2"}}, {"c": "x"}, {"c": None}]
+REPORTS = [{}, {"c": {"state": "done"}}, {"c": {"state": "failed"}}, {"c": {"state": "working"}}, {"c": None}, {"c": {}}]
+BOSSES = [None, 5, "", "  lane  ", "a\x00b\nc", "x" * 100, " " + "y" * 70, "tab\there", "\u00fcn\u00ef"]
+WHENS = [None, 5, "", "2030-01-01T00:00:00Z", "2030-01-01T00:00:00", "2030-13-01T00:00:00Z", "2030-01-01T00:00:00+00:00"]
+DEADLINES = [None, "bad", "2029-12-31T23:59:59Z", "2030-01-01T00:00:00Z", "2030-01-02T00:00:00Z"]
+SEENS = [None, "bad", "2030-01-01T00:00:01Z", "2029-12-31T23:00:00Z", "2029-12-31T22:59:59Z", "2029-12-31T23:59:59Z"]
+
+
+class ConfigError(Exception):
+    pass
+
+
+def outcome(fn, *args):
+    try:
+        return ["ok", fn(*args)]
+    except Exception as exc:
+        return ["raise", type(exc).__name__, str(exc)]
+
+
+def load(path):
+    text = open(path, encoding="utf-8").read()
+    ns = {"ConfigError": ConfigError, "datetime": datetime, "timezone": timezone}
+    wanted = ("SOURCE_BUDGET_DEFAULTS", "CLOUD_BOSS_MAX", "CLOUD_LOAD_STALE_SECONDS")
+    for node in ast.parse(text).body:
+        name = node.name if isinstance(node, ast.FunctionDef) else (node.targets[0].id if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name) else None)
+        if name and (name in wanted or name.startswith("_legacy_")):
+            exec(compile(ast.get_source_segment(text, node), name, "exec"), ns)
+    return ns
+
+
+def main(path):
+    ns = load(path)
+    out = {"constants": {k: ns[k] for k in ("SOURCE_BUDGET_DEFAULTS", "CLOUD_BOSS_MAX", "CLOUD_LOAD_STALE_SECONDS")}}
+    out["validate_source_budgets"] = [{"config": {} if raw is None else {"source_budgets": raw}, "answer": outcome(ns["_legacy_validate_source_budgets"], {} if raw is None else {"source_budgets": raw}, "cfg.json")} for raw in SB]
+    out["source_budget_seconds"] = [{"config": c, "name": n, "answer": outcome(ns["_legacy_source_budget_seconds"], c, n)} for c in CONFIGS for n in ("load_alert", "charters", "catch_up", "other")]
+
+    class Obs:
+        def __init__(self, name, session_id):
+            self.name, self.session_id = name, session_id
+    out["coder_finished"] = [{"session": s, "retired": r, "reports": l, "answer": outcome(ns["_legacy_coder_finished"], Obs("c", s), r, l)}
+                             for s in ("s1", None) for r in RETIRED for l in REPORTS]
+    out["_cloud_boss"] = [{"value": v, "answer": outcome(ns["_legacy_cloud_boss"], v)} for v in BOSSES]
+    out["_cloud_when"] = [{"text": t, "answer": outcome(ns["_legacy_cloud_when"], t)} for t in WHENS]
+    rows = []
+    for d in DEADLINES:
+        for s in SEENS:
+            for extra in ({}, {"retired": True}, {"retired": False}):
+                rec = dict(extra)
+                if d is not None:
+                    rec["hard_deadline"] = d
+                if s is not None:
+                    rec["last_report_at"] = s
+                for r in ({}, {"w": {}}):
+                    for l in ({}, {"w": {"state": "done"}}, {"w": {"state": "working"}}):
+                        rows.append({"record": rec, "retired": r, "reports": l, "answer": outcome(ns["_legacy_cloud_record_live"], rec, "w", r, l, NOW)})
+    bad = {"hard_deadline": "2030-01-02T00:00:00Z", "last_report_at": 1}
+    rows.append({"record": bad, "retired": {}, "reports": {}, "answer": outcome(ns["_legacy_cloud_record_live"], bad, "w", {}, {}, NOW)})
+    out["cloud_record_live"] = rows
+    out["now"] = NOW
+    print(json.dumps(out, indent=1, sort_keys=True, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])

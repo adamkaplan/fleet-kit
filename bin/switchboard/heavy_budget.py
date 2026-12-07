@@ -3,28 +3,6 @@
 SOURCE_BUDGET_DEFAULTS = {"load_alert": 20, "charters": 15, "catch_up": 90}   # seconds a pass; catch_up's default is the bound it always had
 
 
-def _legacy_validate_source_budgets(config, source):
-    """`source_budgets`: absent is the defaults; an object of {load_alert, charters, catch_up} seconds (a number, 0 = no limit)."""
-    raw = config.get("source_budgets")
-    if raw is None:
-        return
-    if not isinstance(raw, dict):
-        raise ConfigError("%s: 'source_budgets' must be an object, got %r" % (source, type(raw).__name__))
-    unknown = sorted(set(raw) - set(SOURCE_BUDGET_DEFAULTS))
-    if unknown:
-        raise ConfigError("%s: 'source_budgets' has no key %s (it has %s)" % (source, ", ".join(repr(k) for k in unknown), ", ".join(SOURCE_BUDGET_DEFAULTS)))
-    for key, value in raw.items():
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 3600:
-            raise ConfigError("%s: 'source_budgets.%s' must be a number of seconds from 0 (no limit) to 3600, got %r" % (source, key, value))
-
-
-def _legacy_source_budget_seconds(config, name):
-    """The seconds a pass may spend in the reader `name` (0: no limit); the default when the key is absent."""
-    raw = (config or {}).get("source_budgets")
-    value = raw.get(name) if isinstance(raw, dict) else None
-    return SOURCE_BUDGET_DEFAULTS[name] if value is None else value
-
-
 def set_source_state(engine, name, pending):
     """What `name` still has to read (a list of short texts, [] when it is done), kept in memory for the status line of #494 slice 3:
     {name: {"state": "pending"|"done", "pending": [...]}}. Never raises."""
@@ -57,16 +35,6 @@ def validate_load_alert_config(config, source):
         raise ConfigError(str(err)) from None
 
 
-def _legacy_coder_finished(obs, retired, last_reports):
-    """True for a coder that is on the books but done: on the retired list (the same name and session, as the pane check reads it), or whose
-    last report was a final `done` or `failed` (a later `working` report replaces it, so a coder given new work counts again)."""
-    name = obs.name
-    entry = retired.get(name)
-    if isinstance(entry, dict) and entry.get("session") in (None, obs.session_id):
-        return True
-    return (last_reports.get(name) or {}).get("state") in ("done", "failed")
-
-
 CLOUD_LOAD_MAX_ENTRIES = 200      # #1097: the most cloud records one pass reads for the load line
 CLOUD_LOAD_MAX_SCAN = 2000        # and the most directory entries it examines (of any name)
 CLOUD_LOAD_SECONDS = 0.5          # and the most time (monotonic) it spends
@@ -81,128 +49,73 @@ _CLOUD_TRUNCATED = {}              # state dir -> True while the listing is cut 
 CLOUD_BOSS_MAX = 64
 
 
-def _legacy_cloud_boss(value):
-    """#1097: the lane key a record's reports_to gives: a string with its control characters removed and at most CLOUD_BOSS_MAX long; else "" (no boss)."""
-    if not isinstance(value, str):
-        return ""
-    return "".join(ch for ch in value if ch.isprintable())[:CLOUD_BOSS_MAX].strip()
-
-
-def _legacy_cloud_when(text):
-    try:
-        return datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
-    except (TypeError, ValueError):
-        return None
-
-
-def _legacy_cloud_record_live(record, worker, retired, last_reports, now):
-    """The ONE liveness test of a cloud worker's record (#1097, #1066): not retired, no final report, not past its hard deadline (a record WITHOUT a valid
-    one is no evidence of life), and a last_report_at, if present, neither future-dated nor older than CLOUD_LOAD_STALE_SECONDS. An ended record stays on
-    disk until cloud-clear, so a file's existence proves nothing."""
-    if worker in retired or (last_reports.get(worker) or {}).get("state") in ("done", "failed") or record.get("retired"):
-        return False
-    ends = _legacy_cloud_when(record.get("hard_deadline"))
-    if ends is None or ends < now:
-        return False
-    if "last_report_at" in record:
-        seen = _legacy_cloud_when(record.get("last_report_at"))
-        if seen is None or seen > now or now - seen > CLOUD_LOAD_STALE_SECONDS:
-            return False
-    return True
-
-
-_FLEETKIT_HEAVY_BUDGET = []   # fk-t86: [module or None, then names already noted] once resolved; tests reset it with clear()
+_FLEETKIT_HEAVY_BUDGET = []   # [module] once resolved (docs/fleetkit-cutover.md, Phase 3: no legacy bodies); tests reset it by slice assignment
 
 
 def _fleetkit_heavy_budget():
-    """fleetkit.switchboard.heavy_budget, or None when it does not import. Resolved once, never raises (the docker reaper idiom). The repository root is
+    """fleetkit.switchboard.heavy_budget. Resolved once; an import failure is loud and names its real cause (ImportError). The repository root is
     three directory names above this file standalone and two above the daemon entry that execs it: the one that holds fleetkit/ is taken."""
     if _FLEETKIT_HEAVY_BUDGET:
         return _FLEETKIT_HEAVY_BUDGET[0]
-    found = None
     import sys as _s
+    import os.path as _p
+    here = _p.dirname(_p.dirname(_p.abspath(__file__)))
+    found = None
     try:
-        import os.path as _p
         for attempt in (1, 2):
             try:
                 found = __import__("fleetkit.switchboard.heavy_budget", fromlist=["coder_finished"])
                 break
             except ImportError:
-                root = next((d for d in (_p.dirname(_p.dirname(_p.abspath(__file__))), _p.dirname(_p.dirname(_p.dirname(_p.abspath(__file__))))) if _p.isdir(_p.join(d, "fleetkit"))), _p.dirname(_p.dirname(_p.abspath(__file__))))
+                root = next((d for d in (here, _p.dirname(here)) if _p.isdir(_p.join(d, "fleetkit"))), here)
                 if attempt == 2 or root in _s.path:
                     raise
                 _s.path.insert(0, root)
-    except Exception as err:   # absent fleetkit is the documented legacy case; any other import failure is said once
-        found = None
-        if not (isinstance(err, ModuleNotFoundError) and str(getattr(err, "name", "")).startswith("fleetkit")):
-            _s.stderr.write("fleetkit.switchboard.heavy_budget did not import (%s: %s); the legacy bodies answer\n" % (type(err).__name__, err))
+    except Exception as err:
+        if isinstance(err, ModuleNotFoundError) and str(getattr(err, "name", "")).startswith("fleetkit"):
+            raise ImportError("fleetkit.switchboard.heavy_budget cannot be imported (%s: %s): the fleetkit/ directory is missing; it must sit next to bin/ (reinstall the kit with fleetkit/ beside bin/)" % (type(err).__name__, err)) from err
+        raise ImportError("fleetkit.switchboard.heavy_budget cannot be imported (%s: %s)" % (type(err).__name__, err)) from err
     _FLEETKIT_HEAVY_BUDGET.append(found)
     return found
 
 
-def _fleetkit_budget_note(name, err):
-    """One stderr line per function name, once."""
-    if name not in _FLEETKIT_HEAVY_BUDGET[1:]:
-        _FLEETKIT_HEAVY_BUDGET.append(name)
-        import sys as _s
-        _s.stderr.write("fleetkit %s failed (%s: %s); the legacy body answered\n" % (name, type(err).__name__, err))
-
-
-def _via_fleetkit_budget(name, legacy, *args):
-    """The fleetkit function when there is one, else the legacy body. The functions are pure (no file, process or clock), so a fleetkit failure is noted
-    once on standard error and the legacy body answers, with no write repeated (the owner decision P15 of docs/fleetkit-cutover.md)."""
-    mod = _fleetkit_heavy_budget()
-    fn = getattr(mod, name, None) if mod is not None else None
-    if fn is None:
-        return legacy(*args)
-    try:
-        return fn(*args)
-    except Exception as err:
-        answer = legacy(*args)   # a caller's bad argument fails here too, with the legacy error and no note
-        _fleetkit_budget_note(name, err)
-        return answer
+def _via_fleetkit_budget(name, *args):
+    """Call the fleetkit function of that name. A failure propagates unchanged."""
+    return getattr(_fleetkit_heavy_budget(), name)(*args)
 
 
 def validate_source_budgets(config, source):
-    """The check of `source_budgets` (delegates to fleetkit when it imports). A refusal keeps the daemon's own ConfigError and its message."""
+    """The check of `source_budgets` (delegates to fleetkit.switchboard.heavy_budget). A refusal is the daemon's own ConfigError with the same message."""
     mod = _fleetkit_heavy_budget()
-    fn = getattr(mod, "validate_source_budgets", None) if mod is not None else None
-    if fn is None:
-        return _legacy_validate_source_budgets(config, source)
     try:
-        return fn(config, source)
-    except Exception as err:
-        kind = getattr(mod, "ConfigError", None)
-        if isinstance(kind, type) and isinstance(err, kind):
-            raise ConfigError(str(err)) from None
-        answer = _legacy_validate_source_budgets(config, source)
-        _fleetkit_budget_note("validate_source_budgets", err)
-        return answer
+        return mod.validate_source_budgets(config, source)
+    except mod.ConfigError as err:
+        raise ConfigError(str(err)) from None
 
 
 def source_budget_seconds(config, name):
-    """The seconds a pass may spend in the reader `name` (delegates to fleetkit when it imports)."""
-    return _via_fleetkit_budget("source_budget_seconds", _legacy_source_budget_seconds, config, name)
+    """The seconds a pass may spend in the reader `name` (delegates to fleetkit)."""
+    return _via_fleetkit_budget("source_budget_seconds", config, name)
 
 
 def coder_finished(obs, retired, last_reports):
-    """True for a coder that is on the books but done (delegates to fleetkit when it imports)."""
-    return _via_fleetkit_budget("coder_finished", _legacy_coder_finished, obs, retired, last_reports)
+    """True for a coder that is on the books but done (delegates to fleetkit)."""
+    return _via_fleetkit_budget("coder_finished", obs, retired, last_reports)
 
 
 def _cloud_boss(value):
-    """The lane key a record's reports_to gives (delegates to fleetkit when it imports)."""
-    return _via_fleetkit_budget("_cloud_boss", _legacy_cloud_boss, value)
+    """The lane key a record's reports_to gives (delegates to fleetkit)."""
+    return _via_fleetkit_budget("_cloud_boss", value)
 
 
 def _cloud_when(text):
-    """The epoch seconds of a `%Y-%m-%dT%H:%M:%SZ` text, or None (delegates to fleetkit when it imports)."""
-    return _via_fleetkit_budget("_cloud_when", _legacy_cloud_when, text)
+    """The epoch seconds of a `%Y-%m-%dT%H:%M:%SZ` text, or None (delegates to fleetkit)."""
+    return _via_fleetkit_budget("_cloud_when", text)
 
 
 def cloud_record_live(record, worker, retired, last_reports, now):
-    """The liveness test of a cloud worker's record (delegates to fleetkit when it imports)."""
-    return _via_fleetkit_budget("cloud_record_live", _legacy_cloud_record_live, record, worker, retired, last_reports, now)
+    """The liveness test of a cloud worker's record (delegates to fleetkit)."""
+    return _via_fleetkit_budget("cloud_record_live", record, worker, retired, last_reports, now)
 
 
 def cloud_sender(state_dir, name):
