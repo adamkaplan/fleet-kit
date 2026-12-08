@@ -19,7 +19,7 @@ def _fleetkit_liveness():
     """fleetkit.floor.liveness. A missing fleetkit/ directory next to bin/ is an ImportError that names it: there is no legacy body to fall back to."""
     if _FLEETKIT_LIVENESS:
         return _FLEETKIT_LIVENESS[0]
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
     for attempt in (1, 2):
         try:
             found = __import__("fleetkit.floor.liveness", fromlist=["check"])

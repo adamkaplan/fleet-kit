@@ -81,7 +81,7 @@ DEFAULT_PORT = 47810
 SCRIPTED_PROVIDER = "scripted"
 SCRIPTED_MODEL = "lab"
 KIT_AGENTS = ("orchestrator", "coder", "chief-of-staff")
-REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 
 # Live OpenCode / herdr locations. The Lab only ever reads these.
 LIVE_DIRS = (

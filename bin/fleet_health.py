@@ -286,7 +286,7 @@ def _fleetkit_load():
     if _FLEETKIT_LOAD:
         return _FLEETKIT_LOAD[0]
     import sys as _s
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
     try:
         for attempt in (1, 2):
             try:

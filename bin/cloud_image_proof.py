@@ -32,7 +32,7 @@ RESULTS_PATH = "/work/proof-results.txt"
 REVISION_LABEL = "org.opencontainers.image.revision"
 DIGEST_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]*@(sha256:[0-9a-f]{64})")
 REPO_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+")
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(globals().get("__file__") or os.path.join(os.getcwd(), "bin", "x"))))
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(globals().get("__file__") or os.path.join(os.getcwd(), "bin", "x"))))
 
 
 SCRATCH_PREFIX = "image-proof-config-"   # the fixed prefix of the scratch configuration directories under the operator's state directory

@@ -28,7 +28,7 @@ import re
 import subprocess
 import sys
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 MATRIX = "docs/review-laws/impact-matrix.json"
 UNITS_HEAD = "| Unit | Layer | Job | Also may use |"
 

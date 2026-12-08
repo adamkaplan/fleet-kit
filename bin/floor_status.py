@@ -65,7 +65,7 @@ def _fleetkit_floor_status():
                 found = __import__("fleetkit.floor.status", fromlist=["session_rows"])
                 break
             except ImportError:
-                root = _p.dirname(_p.dirname(_p.abspath(__file__)))
+                root = _p.dirname(_p.dirname(_p.realpath(__file__)))
                 if attempt == 2 or root in sys.path:
                     raise
                 sys.path.insert(0, root)

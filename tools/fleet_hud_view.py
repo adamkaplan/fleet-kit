@@ -17,7 +17,7 @@ import threading
 
 
 def _sibling(name, folder="."):
-    spec = importlib.util.spec_from_file_location(name, os.path.join(os.path.dirname(os.path.abspath(__file__)), folder, name + ".py"))
+    spec = importlib.util.spec_from_file_location(name, os.path.join(os.path.dirname(os.path.realpath(__file__)), folder, name + ".py"))
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -93,7 +93,7 @@ def _fleetkit_hud_view():
     """fleetkit.hud.view; ImportError with the real cause when it does not import. Resolved once."""
     if _FLEETKIT_HUD_VIEW:
         return _FLEETKIT_HUD_VIEW[0]
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
     for attempt in (1, 2):
         try:
             found = __import__("fleetkit.hud.view", fromlist=["merge"])

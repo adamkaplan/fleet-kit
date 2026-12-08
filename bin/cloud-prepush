@@ -340,7 +340,7 @@ def start_background(argv):
     env = dict(os.environ)
     env["CLOUD_PREPUSH_RESULT"] = directory
     with open(os.devnull) as nul, open(log, "ab") as out:
-        subprocess.Popen([sys.executable, os.path.abspath(__file__), "--detached"] + argv, cwd=os.getcwd(), env=env,
+        subprocess.Popen([sys.executable, os.path.realpath(__file__), "--detached"] + argv, cwd=os.getcwd(), env=env,
                          stdin=nul, stdout=out, stderr=out, start_new_session=True, close_fds=True)
     print("result file: " + os.path.join(directory, "result.json"))
     print("log file: " + log)
@@ -357,7 +357,7 @@ def refuse(msg):
 def _sibling_needs_helper():
     """True when the preflight next to this script is the real one (it imports cloud_quick)."""
     try:
-        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "cloud-pr-preflight")) as fh:
+        with open(os.path.join(os.path.dirname(os.path.realpath(__file__)), "cloud-pr-preflight")) as fh:
             return "cloud_quick" in fh.read()
     except OSError:
         return False
@@ -387,7 +387,7 @@ def main2(argv, TIMEOUT, TOTAL):
         print(__doc__)
         return 0
     if len(argv) == 1 and argv[0] == "--check-list":
-        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
         bad = [s for s, _ in SCAN_TESTS if not os.path.isfile(os.path.join(root, s))]
         for s in bad:
             print("listed scan test missing: " + s)

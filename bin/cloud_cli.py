@@ -22,7 +22,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import cloud_client  # noqa: E402
 
 KINDS = ("done", "failed", "blocked", "question", "working", "paused", "withdrawn")

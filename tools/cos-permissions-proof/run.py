@@ -23,7 +23,7 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = os.path.dirname(os.path.realpath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
 DEFINITION = os.path.join(REPO, "agents", "opencode", "chief-of-staff.md")
 SPY = r'''import fs from "node:fs";

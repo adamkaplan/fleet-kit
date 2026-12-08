@@ -1443,7 +1443,7 @@ def run_pane_relay_loop(poll_seconds=5.0, max_passes=None, env=None):
                         call_switchboard_v1("/v1/send", {"to": "pane-relay", "text": act["send_canary"], "canary": True}, env=env)
                     if act.get("rollback"):
                         try:
-                            rc = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools", "sync-in-cluster-switchboard"), "--rollback"], timeout=120, check=False).returncode
+                            rc = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "tools", "sync-in-cluster-switchboard"), "--rollback"], timeout=120, check=False).returncode
                             rc and _warn("rollback sync", rc)
                         finally: rollback_switchboard_authority(state_dir, env=env)
                     if act["restart"]:
@@ -1737,7 +1737,7 @@ if __name__ == "__main__":
     _args = _sys.argv[1:]
     if _args[:1] != ["pane-relay"]:
         raise SystemExit("usage: cloud_floor.py pane-relay --kit-root DIR --state-dir DIR")
-    _kit = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    _kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
     for _flag in ("--kit-root", "--state-dir"):
         if _flag in _args:
             if _args.index(_flag) + 1 >= len(_args):

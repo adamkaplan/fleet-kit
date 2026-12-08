@@ -138,7 +138,7 @@ def apply(path, data, new_bytes, now):
 REVISION_LABEL = "org.opencontainers.image.revision"
 INTEGRATION_REF = "origin/main"
 RECEIPT_MAX_AGE = datetime.timedelta(hours=6)
-REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(globals().get("__file__") or os.path.join(os.getcwd(), "bin", "x"))))   # the checkout that holds this file
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(globals().get("__file__") or os.path.join(os.getcwd(), "bin", "x"))))   # the checkout that holds this file
 
 
 def receipt_dir(env):

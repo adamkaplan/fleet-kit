@@ -259,7 +259,7 @@ def _fleetkit_push_watch():
         return _FLEETKIT_PUSH_WATCH[0]
     import sys as _s
     import os.path as _p
-    root = _p.dirname(_p.dirname(_p.abspath(__file__)))
+    root = _p.dirname(_p.dirname(_p.realpath(__file__)))
     try:
         for attempt in (1, 2):
             try:

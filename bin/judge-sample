@@ -103,7 +103,7 @@ def main(argv=None):
     p.add_argument("--seed", type=int, default=87)
     p.add_argument("--since", help="only verdicts at or after this ISO time (UTC when it names no zone)")
     a = p.parse_args(argv)
-    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    here = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
     if os.path.abspath(a.out).startswith(here + os.sep):
         print("judge-sample: refusing to write inside the repo (the sample holds real content)", file=sys.stderr)
         return 2

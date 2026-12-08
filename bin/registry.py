@@ -564,7 +564,7 @@ def _fleetkit_registry():
             found = __import__("fleetkit.switchboard.registry", fromlist=["covers"])
             break
         except ImportError as err:
-            root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
             if attempt == 2 or root in _s.path:
                 raise ImportError("fleetkit.switchboard.registry did not import (%s: %s): the fleetkit/ directory must sit next to bin/ (%s)" % (type(err).__name__, err, root)) from err
             _s.path.insert(0, root)

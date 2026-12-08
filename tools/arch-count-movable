@@ -13,7 +13,7 @@ import tempfile
 
 def main():
     tree = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else ".")
-    mover = os.path.join(os.path.dirname(os.path.abspath(__file__)), "arch-test-move")
+    mover = os.path.join(os.path.dirname(os.path.realpath(__file__)), "arch-test-move")
     classes = [n.name for n in ast.parse(open(os.path.join(tree, "bin", "test-switchboard"), encoding="utf-8").read()).body if isinstance(n, ast.ClassDef)]
     left, rounds = list(classes), 0
     with tempfile.TemporaryDirectory() as scratch:

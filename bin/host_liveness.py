@@ -25,7 +25,7 @@ def _fleetkit_liveness():
     """fleetkit.floor.liveness. A missing fleetkit/ directory next to bin/ is an ImportError that names it: there is no legacy body to fall back to."""
     if _FLEETKIT_LIVENESS:
         return _FLEETKIT_LIVENESS[0]
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
     for attempt in (1, 2):
         try:
             found = __import__("fleetkit.floor.liveness", fromlist=["check"])
@@ -40,7 +40,7 @@ def _fleetkit_liveness():
 
 
 def _local(state_dir=None):
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
     import registry
     state = state_dir or os.environ.get("FLEET_REGISTRY_DIR") or os.path.join(
         os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "fleet-switchboard")

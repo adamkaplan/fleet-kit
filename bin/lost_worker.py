@@ -63,7 +63,7 @@ def _fleetkit_lost_worker():
                 found = __import__("fleetkit.switchboard.lost_worker", fromlist=["text_of"])
                 break
             except ImportError:
-                root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+                root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
                 if attempt == 2 or root in _s.path:
                     raise
                 _s.path.insert(0, root)

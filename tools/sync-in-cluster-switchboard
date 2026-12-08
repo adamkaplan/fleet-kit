@@ -30,7 +30,7 @@ def kubectl_base():
     global _KUBE_BASE
     if _KUBE_BASE is not None:
         return list(_KUBE_BASE)
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
     azure_dir = os.path.expanduser("~/.azure-fleetkit")
     if not os.environ.get("AZURE_CONFIG_DIR") and os.path.isdir(azure_dir):
         os.environ["AZURE_CONFIG_DIR"] = azure_dir

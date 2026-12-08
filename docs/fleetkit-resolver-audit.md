@@ -14,3 +14,5 @@ idioms are each wrong in one of the two contexts. That test is the list of files
 The daemon entry is installed as a symlink, and `os.path.abspath(__file__)` does not follow it, so a part looked for `fleetkit/`
 next to the link. Parts in `bin/switchboard/` take their root from `os.path.realpath(__file__)`;
 `tests/switchboard/test_symlink_roots_parts.py` pins it.
+The same holds for the entry scripts in `bin/` and the tools in `tools/`: they use `os.path.realpath(__file__)`, and
+`tests/switchboard/test_symlink_roots_entries.py` pins it (the daemon's own re-run of itself by `abspath` is the one listed exception).

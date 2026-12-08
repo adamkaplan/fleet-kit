@@ -17,7 +17,7 @@ def _fleetkit_hud_inspector():
     """fleetkit.hud.inspector; ImportError with the real cause when it does not import. Resolved once."""
     if _FLEETKIT_HUD_INSPECTOR:
         return _FLEETKIT_HUD_INSPECTOR[0]
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
     for attempt in (1, 2):
         try:
             found = __import__("fleetkit.hud.inspector", fromlist=["inspector"])

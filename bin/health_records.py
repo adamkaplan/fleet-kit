@@ -61,7 +61,7 @@ def _fleetkit_records():
         return _FLEETKIT_RECORDS[0]
     import sys as _s
     import os.path as _p
-    root = _p.dirname(_p.dirname(_p.abspath(__file__)))
+    root = _p.dirname(_p.dirname(_p.realpath(__file__)))
     try:
         for attempt in (1, 2):
             try:

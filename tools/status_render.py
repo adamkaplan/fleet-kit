@@ -11,7 +11,7 @@ DONE_STATES = ("completed", "failed", "done", "error")
 
 
 def _health():
-    spec = importlib.util.spec_from_file_location("switchboard_health", os.path.join(os.path.dirname(os.path.abspath(__file__)), "switchboard_health.py"))
+    spec = importlib.util.spec_from_file_location("switchboard_health", os.path.join(os.path.dirname(os.path.realpath(__file__)), "switchboard_health.py"))
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod

@@ -29,7 +29,7 @@ import sys
 import textwrap
 from pathlib import Path
 
-HERE = Path(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+HERE = Path(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
 READ_DIRS = ("bin", "tests", "docs")   # the three directories the copy tree of tests/test_brief_integration.py holds
 TEST_DIR = "tests/switchboard"
 TABLE_CLASS = "TestTheBinSetClassesAreAllInTheTable"
