@@ -6925,12 +6925,27 @@ def add_inspect_parsers(sub):
     inspect_.add_argument("--short", action="store_true", help="One line, for a notice")
 
 
+def floor_limit(text):
+    """argparse type for `floor status --limit`: an integer >= 1."""
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be an integer >= 1: %r" % text)
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be >= 1: %r" % text)
+    return value
+
+
 def add_floor_parsers(sub):
     """`floor status [--repo REPO]` and `floor findings SESSION_ID`: read-only views of the Floor author sessions (bin/floor_status.py)."""
     floor = sub.add_parser("floor", allow_abbrev=False, help="Read-only: `floor status [--repo REPO]` lists author sessions; `floor findings SESSION_ID` prints a session's redacted findings")
     floor_sub = floor.add_subparsers(dest="floor_action", required=True)
     status = floor_sub.add_parser("status", allow_abbrev=False, help="Active and recent author sessions, one per line")
     status.add_argument("--repo", help="Only this repository (OWNER/REPO)")
+    status_count = status.add_mutually_exclusive_group()
+    status_count.add_argument("--limit", type=floor_limit, default=10, metavar="N", help="Show at most N sessions (default 10)")
+    status_count.add_argument("--all", action="store_true", help="Show every session (no limit)")
+    status.add_argument("--active", action="store_true", help="Only active sessions")
     findings = floor_sub.add_parser("findings", allow_abbrev=False, help="A session's redacted findings and check failures")
     findings.add_argument("session_id")
     floor_sub.add_parser("console", allow_abbrev=False, help="A session's console text").add_argument("session_id")
@@ -7013,7 +7028,8 @@ def cmd_floor(args, runner, now, get=None):
     mod = load_module("floor_status")
     out = lambda text, err=False: print(text, file=sys.stderr if err else sys.stdout)
     if args.floor_action == "status":
-        return mod.status(get or floor_get, args.repo, out)
+        limit = None if args.all else args.limit
+        return mod.status(get or floor_get, args.repo, out, limit=limit, active_only=args.active)
     if args.floor_action == "console":
         return mod.console(get or floor_get, args.session_id, out)
     return mod.findings(get or floor_get, args.session_id, out)
