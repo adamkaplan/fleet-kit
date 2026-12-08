@@ -660,7 +660,7 @@ def _fleetkit_judge_request():
         return _FLEETKIT_JUDGE_REQUEST[0]
     import sys as _s
     import os.path as _p
-    here = _p.dirname(_p.abspath(__file__))
+    here = _p.dirname(_p.realpath(__file__))
     try:
         for attempt in (1, 2):
             try:

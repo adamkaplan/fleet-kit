@@ -151,7 +151,7 @@ def _fleetkit_pr_explain():
                 found = __import__("fleetkit.switchboard.pr_explain", fromlist=["explainer_text"])
                 break
             except ImportError:
-                root = next((d for d in (_p.dirname(_p.dirname(_p.abspath(__file__))), _p.dirname(_p.dirname(_p.dirname(_p.abspath(__file__))))) if _p.isdir(_p.join(d, "fleetkit"))), _p.dirname(_p.dirname(_p.abspath(__file__))))
+                root = next((d for d in (_p.dirname(_p.dirname(_p.realpath(__file__))), _p.dirname(_p.dirname(_p.dirname(_p.realpath(__file__))))) if _p.isdir(_p.join(d, "fleetkit"))), _p.dirname(_p.dirname(_p.realpath(__file__))))
                 if attempt == 2 or root in _s.path:
                     raise
                 _s.path.insert(0, root)

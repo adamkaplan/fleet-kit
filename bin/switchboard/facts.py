@@ -32,7 +32,7 @@ def _fleetkit_facts():
         return _FLEETKIT_FACTS[0]
     import sys as _s
     import os.path as _p
-    here = _p.dirname(_p.dirname(_p.abspath(__file__)))
+    here = _p.dirname(_p.dirname(_p.realpath(__file__)))
     root = next((d for d in (here, _p.dirname(here)) if _p.isdir(_p.join(d, "fleetkit"))), None)
     found = None
     for attempt in (1, 2):

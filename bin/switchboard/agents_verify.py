@@ -526,7 +526,7 @@ def _fleetkit_agents_verify():
     if _FLEETKIT_AGENTS_VERIFY:
         return _FLEETKIT_AGENTS_VERIFY[0]
     import sys as _s
-    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    here = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
     try:
         for attempt in (1, 2):
             try:

@@ -10,3 +10,7 @@ depths and takes the one that holds `fleetkit/`. Flat `bin/*.py`, `tools/*.py` a
 `tests/switchboard/test_fleetkit_resolver_roots.py` finds every resolver by `ast`, evaluates it under each real
 `__file__` and imports `fleetkit` with only `bin/` on `sys.path`. It also pins that the two-dirname and three-dirname
 idioms are each wrong in one of the two contexts. That test is the list of files; this page does not repeat it.
+
+The daemon entry is installed as a symlink, and `os.path.abspath(__file__)` does not follow it, so a part looked for `fleetkit/`
+next to the link. Parts in `bin/switchboard/` take their root from `os.path.realpath(__file__)`;
+`tests/switchboard/test_symlink_roots_parts.py` pins it.

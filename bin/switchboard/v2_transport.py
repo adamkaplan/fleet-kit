@@ -88,7 +88,7 @@ def _fleetkit_v2_transport():
         return _FLEETKIT_V2_TRANSPORT[0]
     import sys as _s
     import os.path as _p
-    here = _p.dirname(_p.dirname(_p.abspath(__file__)))
+    here = _p.dirname(_p.dirname(_p.realpath(__file__)))
     found = None
     try:
         for attempt in (1, 2):

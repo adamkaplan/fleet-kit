@@ -15,7 +15,7 @@ def _fleetkit_handoff():
         return _FLEETKIT_HANDOFF[0]
     import sys as _s
     import os.path as _p
-    here = _p.dirname(_p.dirname(_p.abspath(__file__)))
+    here = _p.dirname(_p.dirname(_p.realpath(__file__)))
     roots = [d for d in (here, _p.dirname(here)) if _p.isdir(_p.join(d, "fleetkit"))]
     if not roots:
         raise ImportError("fleetkit/ is missing: no fleetkit directory next to bin/ (looked in %s and %s); the handoff functions need it" % (here, _p.dirname(here)))
