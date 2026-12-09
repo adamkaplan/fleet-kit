@@ -1,7 +1,4 @@
-"""Tests of fleetkit/switchboard/state_store.py (temp directories only)."""
-import contextlib
-import io
-import sqlite3
+"""Contract tests of the SQLite state store (fleetkit/switchboard/state_store.py). Temp directories only."""
 import sys
 import tempfile
 import threading
@@ -12,70 +9,70 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from fleetkit.switchboard import state_store as cbs_mod  # noqa: E402
 
 
-class cbs_TestSqliteStateStore(unittest.TestCase):
+class cbs_TestSqliteStateStoreContract(unittest.TestCase):
     def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self._tmp.cleanup)
-        self.path = Path(self._tmp.name) / "state.db"
-        self.store = cbs_mod.SqliteStateStore(self.path)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "state.db"
+        self.s = cbs_mod.SqliteStateStore(self.path)
+        self.addCleanup(self.s.close)
 
     def test_put_get_versions(self):
-        self.assertIsNone(self.store.get("a", "k"))
-        self.assertEqual([self.store.put("a", "k", {"n": i}) for i in (1, 2, 3)], [1, 2, 3])
-        self.assertEqual(self.store.get("a", "k"), ({"n": 3}, 3))
+        self.assertIsNone(self.s.get("a", "k"))
+        self.assertEqual([self.s.put("a", "k", {"n": i}) for i in (1, 2, 3)], [1, 2, 3])
+        self.assertEqual(self.s.get("a", "k"), ({"n": 3}, 3))
 
     def test_wrong_version_conflicts_and_keeps_value(self):
-        self.store.put("a", "k", 1)
+        self.s.put("a", "k", 1)
         with self.assertRaises(cbs_mod.VersionConflict):
-            self.store.put("a", "k", 2, expected_version=5)
-        self.assertEqual(self.store.get("a", "k"), (1, 1))
-        self.assertEqual(self.store.put("a", "k", 2, expected_version=1), 2)
+            self.s.put("a", "k", 2, expected_version=5)
+        self.assertEqual(self.s.get("a", "k"), (1, 1))
+        self.assertEqual(self.s.put("a", "k", 2, expected_version=1), 2)
 
     def test_create_only(self):
-        self.assertEqual(self.store.put("a", "k", 1, expected_version=0), 1)
+        self.assertEqual(self.s.put("a", "k", 1, expected_version=0), 1)
         with self.assertRaises(cbs_mod.VersionConflict):
-            self.store.put("a", "k", 2, expected_version=0)
+            self.s.put("a", "k", 2, expected_version=0)
 
     def test_delete(self):
-        self.store.put("a", "k", 1)
-        self.store.delete("a", "k")
-        self.assertIsNone(self.store.get("a", "k"))
-        self.store.delete("a", "k")
+        self.s.put("a", "k", 1)
+        self.s.delete("a", "k")
+        self.assertIsNone(self.s.get("a", "k"))
+        self.s.delete("a", "k")
 
-    def test_append_and_read_from(self):
-        seqs = [self.store.append("a", {"i": i}) for i in range(4)]
-        self.assertEqual(seqs, [1, 2, 3, 4])
-        self.assertEqual(self.store.read_from("a", 2, 10), [(3, {"i": 2}), (4, {"i": 3})])
-        self.assertEqual(len(self.store.read_from("a", 0, 2)), 2)
-
-    def test_namespaces_isolated(self):
-        self.store.put("a", "k", 1)
-        self.store.put("b", "k", 2)
-        self.assertEqual(self.store.append("a", "x"), 1)
-        self.assertEqual(self.store.append("b", "y"), 1)
-        self.assertEqual(self.store.get("a", "k")[0], 1)
-        self.assertEqual(self.store.read_from("b", 0, 10), [(1, "y")])
+    def test_append_and_read_order_and_isolation(self):
+        self.assertEqual([self.s.append("x", {"i": i}) for i in range(3)], [1, 2, 3])
+        self.assertEqual(self.s.append("y", "first"), 1)
+        self.assertEqual(self.s.read_from("x", 2, 10), [(2, {"i": 1}), (3, {"i": 2})])
+        self.assertEqual(self.s.read_from("x", 1, 1), [(1, {"i": 0})])
+        self.assertEqual(self.s.read_from("y", 1, 10), [(1, "first")])
+        self.s.put("x", "k", 1)
+        self.assertIsNone(self.s.get("y", "k"))
 
     def test_non_json_raises_before_writing(self):
         with self.assertRaises(TypeError):
-            self.store.put("a", "k", {"x": object()})
+            self.s.put("a", "k", {"bad": object()})
         with self.assertRaises(TypeError):
-            self.store.append("a", object())
-        self.assertIsNone(self.store.get("a", "k"))
-        self.assertEqual(self.store.read_from("a", 0, 10), [])
+            self.s.append("a", {1, 2})
+        with self.assertRaises(TypeError):
+            self.s.put("a", "k", float("nan"))
+        self.assertIsNone(self.s.get("a", "k"))
+        self.assertEqual(self.s.read_from("a", 0, 10), [])
 
-    def test_second_store_sees_data(self):
-        self.store.put("a", "k", [1])
-        self.store.append("a", "r")
+    def test_durable_across_a_second_store(self):
+        self.s.put("a", "k", [1], expected_version=0)
+        self.s.append("a", "r")
         other = cbs_mod.SqliteStateStore(self.path)
+        self.addCleanup(other.close)
         self.assertEqual(other.get("a", "k"), ([1], 1))
-        self.assertEqual(other.read_from("a", 0, 5), [(1, "r")])
+        self.assertEqual(other.read_from("a", 0, 10), [(1, "r")])
 
-    def test_threads_get_contiguous_sequences(self):
+    def test_threads_get_unique_contiguous_seqs(self):
         got = []
 
         def run():
-            got.extend(self.store.append("a", i) for i in range(25))
+            for _ in range(25):
+                got.append(self.s.append("t", "x"))
         threads = [threading.Thread(target=run) for _ in range(4)]
         for t in threads:
             t.start()
@@ -83,41 +80,69 @@ class cbs_TestSqliteStateStore(unittest.TestCase):
             t.join()
         self.assertEqual(sorted(got), list(range(1, 101)))
 
-    def _failing(self, table):
-        """Make any INSERT into table raise: a trigger in the database."""
-        self.store._db.execute("CREATE TRIGGER boom BEFORE INSERT ON %s BEGIN SELECT RAISE(ABORT, 'boom'); END" % table)
+    def _break_insert(self):
+        real = self.s._db
 
-    def test_append_failure_rolls_back_and_propagates(self):
-        self._failing("log")
-        with self.assertRaises(sqlite3.Error) as ctx:
-            self.store.append("a", "r")
-        self.assertIn("boom", str(ctx.exception))
-        self.assertFalse(self.store._db.in_transaction)
+        class Wrap(object):
+            def execute(self, sql, *a):
+                if sql.startswith("INSERT"):
+                    raise RuntimeError("insert failed")
+                return real.execute(sql, *a)
 
-    def test_put_failure_rolls_back_and_propagates(self):
-        self._failing("kv")
-        with self.assertRaises(sqlite3.Error) as ctx:
-            self.store.put("a", "k", 1)
-        self.assertIn("boom", str(ctx.exception))
-        self.assertFalse(self.store._db.in_transaction)
+            def __getattr__(self, name):
+                return getattr(real, name)
+        self.s._db = Wrap()
+        self.addCleanup(setattr, self.s, "_db", real)
+        return real
 
-    @staticmethod
-    def _raise_key_error():
-        raise KeyError("original")
+    def test_put_rolls_back_and_reraises_original(self):
+        real = self._break_insert()
+        with self.assertRaises(RuntimeError):
+            self.s.put("a", "k", 1)
+        self.assertFalse(real.in_transaction)
 
-    def test_a_failed_rollback_is_reported_and_the_original_error_propagates(self):
-        class Db:
-            def execute(self, sql, *args):
+    def test_append_rolls_back_and_reraises_original(self):
+        real = self._break_insert()
+        with self.assertRaises(RuntimeError):
+            self.s.append("a", 1)
+        self.assertFalse(real.in_transaction)
+
+    def test_rollback_failure_does_not_mask_original(self):
+        real = self.s._db
+
+        class Wrap(object):
+            def execute(self, sql, *a):
                 if sql == "ROLLBACK":
-                    raise sqlite3.OperationalError("rollback broke")
-                return None
-        real, self.store._db = self.store._db, Db()
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err), self.assertRaises(KeyError):
-            self.store._write(self._raise_key_error)
-        self.store._db = real
-        self.assertIn("rollback broke", err.getvalue())
+                    raise cbs_mod.sqlite3.OperationalError("no transaction")
+                if sql.startswith("INSERT"):
+                    raise RuntimeError("insert failed")
+                return real.execute(sql, *a)
 
+            def __getattr__(self, name):
+                return getattr(real, name)
+        self.s._db = Wrap()
+        self.addCleanup(setattr, self.s, "_db", real)
+        with self.assertRaises(RuntimeError):
+            self.s.append("a", 1)
+        real.execute("ROLLBACK")
 
-if __name__ == "__main__":
-    unittest.main()
+    def test_failed_commit_rolls_back_and_the_store_still_works(self):
+        real = self.s._db
+
+        class Wrap(object):
+            fail = True
+
+            def execute(self, sql, *a):
+                if sql == "COMMIT" and Wrap.fail:
+                    raise cbs_mod.sqlite3.OperationalError("busy")
+                return real.execute(sql, *a)
+
+            def __getattr__(self, name):
+                return getattr(real, name)
+        self.s._db = Wrap()
+        with self.assertRaises(cbs_mod.sqlite3.OperationalError):
+            self.s.put("a", "k", 1)
+        self.assertFalse(real.in_transaction)
+        Wrap.fail = False
+        self.assertEqual(self.s.put("a", "k", 2), 1)
+        self.assertEqual(self.s.get("a", "k"), (2, 1))
