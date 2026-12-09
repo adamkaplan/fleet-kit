@@ -89,7 +89,7 @@ A narrow interface, so handlers do not care where bytes live:
 | cs-auth | token store, hashing, scopes, constant-time check, admin commands | fleetkit/cloud_sb/auth.py, tests | none | hashes only on disk; wrong, expired and revoked tokens are refused; no token in any log line |
 | cs-store | store interface, file-backed and SQLite implementations, contract tests | fleetkit/cloud_sb/store.py, store_sqlite.py | none | one contract suite passes for both; version conflict and log sequence tested |
 | cs-state-map | the exact table of state files to store keys or logs, with the local-only list | docs/cloud-switchboard-state.md | none | a script lists every state file the code names; none unclassified |
-| cs-server | HTTP server: /v1/call, /v1/events, /healthz, limits | fleetkit/cloud_sb/server.py | cs-auth, cs-store | contract tests for status codes, SSE resume, idempotency key |
+| cs-server | HTTP server: /v1/call, /v1/events, /healthz, limits | fleetkit/switchboard/remote_server.py | cs-auth, cs-store | contract tests for status codes, SSE resume, idempotency key |
 | cs-client | client mode and the outbox: retry, queue, event resume | fleetkit/cloud_sb/client.py | cs-server (the contract only) | unset variables change nothing; the outbox replays in order |
 | cs-cli-state | wire the state commands (registry, decisions, gates, holds) | bin/fleet-switchboard (small hooks), parts | cs-client | each command gives the same output local and remote on a fixture |
 | cs-cli-comms | wire send, report, notes, reminders, queue | same | cs-client | same; pane-bound parts stay local |
