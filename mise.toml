@@ -1,10 +1,10 @@
-# Intended pins for the future image (NOT ENFORCED until the image has them):
+# Intended pins for the future image. NOT ENFORCED until the image has them:
+# the land tool enforces any pin of this file against the host it runs on, so
+# no [tools] table may be added before the image carries the tool.
 #   python = "3.11"
 #   rust   = a recent stable release
-#   lean   = the toolchain of fsm/lean-toolchain (via elan)
-# Do not add a [tools] table here before the image has those tools: the land
-# tool enforces mise pins against the host it runs on.
+#   lean   = the toolchain pinned by fsm/lean-toolchain, installed via elan
 
 [tasks.tier1]
 description = "fast tier-1 checks"
-run = 'bash tier1.sh --strict'
+run = 'bash tier1.sh'

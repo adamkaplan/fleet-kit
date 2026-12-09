@@ -1,13 +1,19 @@
-# FleetCommandFsm
+# FleetCommandFsm: Lean 4 state machines for Fleet Command
 
-The Lean 4 library for the Fleet Command state machines. This is the skeleton;
-the build status is stated in `../FleetCommandFsm.lean`.
+Purpose: the formal model of Fleet Command's stateful behaviour. Library
+`FleetCommandFsm` (see `../lakefile.toml`); root module `../FleetCommandFsm.lean`.
 
-Lean covers stateful lifecycles, contracts and invariants.
+When Lean applies: see the standing rule in `../README.md`.
 
-## Phase 0 exit gate
+Status: skeleton. The eight Phase 0 modules and the golden vectors land in
+later steps.
 
-The gate is defined in `docs/plans/lean-fsm-adoption.md`; `tier1.sh` checks the token part of it.
+Phase 0 exit gate:
 
-Lean runs at build/CI time only; nothing at runtime needs it. The fast checks
-are in `tier1.sh` at the repository root.
+- zero `sorry`, zero `admit`, zero custom `axiom`;
+- a zero-warning `lake build` of all modules;
+- deterministic regeneration of the golden vectors, with an empty diff against
+  the committed ones.
+
+Lean runs at build/CI time only (Floor workers cannot compile it).
+Fast local checks: `tier1.sh` at the repository root.

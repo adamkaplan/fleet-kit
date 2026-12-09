@@ -1,7 +1,7 @@
 /-!
 # FleetCommandFsm
 
-Root module of the Fleet Command Lean library. This is the skeleton only: the
-eight Phase 0 modules and the 275 golden vectors land in later steps. It
-imports nothing yet and holds definitions only.
+Root module of the Fleet Command state machines (skeleton, Step 0a).
+The eight Phase 0 modules and the 275 golden vectors land in later steps;
+until then this module imports nothing. Definitions only, no theorems here.
 -/
