@@ -30,7 +30,7 @@ KNOWN = REQUIRED + OPTIONAL
 # proof -> the evaluators that can record it
 PROOF_EVALUATORS = {"test": ("ci",), "screenshot": ("reviewer", "owner"), "live": ("tester", "owner"),
                     "measure": ("tester", "owner"), "review": ("reviewer",)}
-# The lean-first hint (docs/plan-template.md, "Lean-first for stateful work"): the ONE definition of its tokens and words (cloud/worker/plan_check.py is a byte-identical mirror).
+# The lean-first hint (docs/plan-template.md, "Lean-first for stateful work"): the ONE definition of its tokens and words.
 LEAN_FSM_HEADING = "## Lean FSM"
 LEAN_EXEMPTION_PREFIX = "Lean exemption:"
 STATEFUL_STRONG = ("state machine", "lifecycle", "protocol", "custody")
@@ -1062,7 +1062,6 @@ def _why(code, indent):
 
 # Every defect and warning code the checker produces: (the rule, how to fix it). `missing-<key>` is one code per required key.
 EXPLAIN = {
-    "lean-fsm-hint": ("a plan that looks stateful has no Lean FSM section or exemption", "add a `## Lean FSM` section or a `Lean exemption:` line with a reason"),
     "unknown-key": ("a scenario may only use the keys " + ", ".join(KNOWN), "delete the key, or fix its spelling"),
     "missing-id": ("every scenario needs an `id`", "add `id: S<n>` (behaviour) or `U<n>` (unchanged behaviour)"),
     "bad-id": ("an id is S<number> or U<number>, optionally followed by one lowercase letter", "rename it, for example `S3` or `U1`"),

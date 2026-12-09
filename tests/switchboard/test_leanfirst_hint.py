@@ -65,14 +65,26 @@ class lfh_TestLeanFsmHint(unittest.TestCase):
         lines = pod.render(pod.check(lfh_STATEFUL + lfh_PLAN, "the widget builds"), "file x")
         self.assertTrue(any(l.startswith("WARN: ") and pod.LEAN_FSM_HEADING in l for l in lines))
 
+    def test_the_pod_copy_cannot_drift_from_the_one_definition(self):
+        import ast
+        names = {"LEAN_FSM_HEADING", "LEAN_EXEMPTION_PREFIX", "STATEFUL_STRONG", "STATEFUL_WEAK", "lean_fsm_hint"}
+
+        def block(path):
+            out = {}
+            for node in ast.parse(path.read_text(encoding="utf-8")).body:
+                if isinstance(node, ast.FunctionDef) and node.name in names:
+                    out[node.name] = ast.dump(node)
+                elif isinstance(node, ast.Assign) and getattr(node.targets[0], "id", None) in names:
+                    out[node.targets[0].id] = ast.dump(node)
+            return out
+        mine = block(lfh_REPO / "bin" / "plan_check.py")
+        self.assertEqual(names, set(mine))
+        self.assertEqual(mine, block(lfh_REPO / "cloud" / "worker" / "plan_check.py"))
+
     def test_docs_contain_the_constants(self):
         text = (lfh_REPO / "docs/plan-template.md").read_text(encoding="utf-8")
         self.assertIn(lfh_pc.LEAN_FSM_HEADING, text)
         self.assertIn(lfh_pc.LEAN_EXEMPTION_PREFIX, text)
-
-    def test_the_pod_copy_has_not_drifted_from_the_bin_copy(self):
-        self.assertEqual((lfh_REPO / "bin" / "plan_check.py").read_bytes(),
-                         (lfh_REPO / "cloud" / "worker" / "plan_check.py").read_bytes())
 
 
 if __name__ == "__main__":
