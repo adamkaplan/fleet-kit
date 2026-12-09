@@ -1,0 +1,13 @@
+# FleetCommandFsm
+
+The Lean 4 library for the Fleet Command state machines. This is the skeleton;
+the build status is stated in `../FleetCommandFsm.lean`.
+
+Lean covers stateful lifecycles, contracts and invariants.
+
+## Phase 0 exit gate
+
+The gate is defined in `docs/plans/lean-fsm-adoption.md`; `tier1.sh` checks the token part of it.
+
+Lean runs at build/CI time only; nothing at runtime needs it. The fast checks
+are in `tier1.sh` at the repository root.
