@@ -13,3 +13,5 @@ Lean runs at build/CI time only; nothing at runtime needs it. The fast checks
 are in `tier1.sh` at the repository root.
 
 Phase 0 status of the eight modules: `docs/plans/fleet-command-phase0-status.md`.
+
+Rust port status: see [docs/plans/fleet-command-phase1-status.md](../../docs/plans/fleet-command-phase1-status.md).
