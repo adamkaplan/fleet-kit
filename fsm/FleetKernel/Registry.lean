@@ -4,6 +4,7 @@ import FleetKernel.Json.CompletedLedger
 import FleetKernel.Json.DecisionCustody
 import FleetKernel.Json.DispatchQueue
 import FleetKernel.Json.FleetLiveness
+import FleetKernel.Json.InitiativeFsm
 import FleetKernel.Json.InitiativeLifecycle
 import FleetKernel.Json.InitiativeProgress
 import FleetKernel.Json.ScopedCosThread
@@ -19,6 +20,7 @@ def machines : List Machine := [
   FleetKernel.Json.DecisionCustody.machine,
   FleetKernel.Json.DispatchQueue.machine,
   FleetKernel.Json.FleetLiveness.machine,
+  FleetKernel.Json.InitiativeFsm.machine,
   FleetKernel.Json.InitiativeLifecycle.machine,
   FleetKernel.Json.InitiativeProgress.machine,
   FleetKernel.Json.ScopedCosThread.machine

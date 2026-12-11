@@ -52,7 +52,8 @@ class fkr_TestRegistry(unittest.TestCase):
             self.assertTrue(a or b, n)
 
     def test_every_vector_file_has_a_machine(self):
-        vecs = sorted(p.stem for p in (fkr_ROOT / "fsm/FleetCommandFsm/vectors").glob("*.json"))
+        vecs = sorted(p.stem for d in ("FleetCommandFsm", "FleetKitFsm")
+                      for p in (fkr_ROOT / "fsm" / d / "vectors").glob("*.json"))
         for v in vecs:
             self.assertIn(v, fkr_entries())
 

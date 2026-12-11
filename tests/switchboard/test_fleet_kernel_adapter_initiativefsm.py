@@ -134,9 +134,10 @@ class fka_initiativefsm_TestAdapter(unittest.TestCase):
         self.assertIn("FleetKitFsm.InitiativeFsm.step defaultParams s a", self.code)
         self.assertIn("default constant", self.full)
 
-    def test_not_yet_in_registry(self):
+    def test_in_registry(self):
         reg = fka_initiativefsm_read("fsm/FleetKernel/Registry.lean")
-        self.assertNotIn("InitiativeFsm", reg)
+        self.assertIn("FleetKernel.Json.InitiativeFsm.machine", reg)
+        self.assertIn("import FleetKernel.Json.InitiativeFsm\n", reg)
 
     def test_module_name_matches_machine(self):
         mod = json.loads(fka_initiativefsm_read(fka_initiativefsm_VEC))["module"]
