@@ -35,7 +35,7 @@ A small CI step (the workflow text file is not edited here) runs the per-machine
 
 ## Policy
 
-Nothing is deleted until a gate record exists AND the owner approves. The Lean pin (`fsm/lean-toolchain`) is unchanged.
+Nothing is deleted until a gate record exists AND the owner approves.
 
 ## NOT verified
 

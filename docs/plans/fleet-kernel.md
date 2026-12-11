@@ -29,14 +29,14 @@ machine's types (exact vector key names; unknown tags and fields are `Except` er
 add ONE entry to `machines` in `Registry.lean`. `Json/DispatchQueue.lean` is the reference.
 
 ## Build
-`cd fsm && lake build fleet-kernel`; binary at `fsm/.lake/build/bin/fleet-kernel`. The toolchain pin (v4.12.0) is unchanged;
-a newer Lean is the owner's decision.
+`cd fsm && lake build fleet-kernel`; binary at `fsm/.lake/build/bin/fleet-kernel`. The toolchain pin lives in `fsm/lean-toolchain` (policy: fleet-kernel-toolchain.md);
+the owner ordered Lean 4.36 and the library pins together (see fleet-kernel-toolchain.md).
 
 ## NOT verified
 This slice has no behavioural proof: the python test is static. `FleetKernel` is not in `defaultTargets` until a real
 `lake build fleet-kernel` and `fleet-kernel --replay` over the DispatchQueue vectors pass (a later slice adds that CI step).
 Lean was never run and nothing was compiled: the files are checked only by python static tests. Every Lean library call is from
-memory of v4.12. Least sure: `Json.obj` fold over the `RBNode` (`kvs.fold`), `Json.getObjVal?`/`getNat?`/`getStr?` result
+memory of an older Lean. Least sure: `Json.obj` fold over the `RBNode` (`kvs.fold`), `Json.getObjVal?`/`getNat?`/`getStr?` result
 types, `Json.num` from `Nat`/`Int` (coercion to `JsonNumber`), string-to-Json coercion in `Json.mkObj` lists, `Lean.versionString`,
 `Array.qsort` argument order, `for (k, _) in fs` pattern in `Except`, `IO.FS.Stream.getLine/putStrLn/flush`, and `deriving` use
 in `partial def serve`.
