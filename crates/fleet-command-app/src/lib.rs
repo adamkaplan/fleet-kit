@@ -9,6 +9,8 @@ use fleet_command_core::initiativeprogress;
 use fleet_command_core::scopedcosthread;
 use fleet_command_views::Panel;
 
+pub mod snapshot_json;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Snapshot {
     pub life: initiativelifecycle::State,
@@ -101,6 +103,8 @@ fn usage() -> String {
     u.push_str("  --text        print all five panels (default)\n");
     u.push_str("  --list        print the panel ids, one per line\n");
     u.push_str("  --panel <id>  print one panel\n");
+    u.push_str("  --snapshot <path>  render from a snapshot JSON file (with --text, --list or --panel)\n");
+    u.push_str("  --dump-demo   print the demo snapshot as JSON\n");
     u.push_str("  --help        print this text\n");
     u
 }
@@ -115,12 +119,16 @@ fn list_ids() -> String {
 }
 
 pub fn run(args: &[String]) -> (i32, String) {
+    dispatch(args, &demo_snapshot())
+}
+
+fn dispatch(args: &[String], snap: &Snapshot) -> (i32, String) {
     if args.is_empty() {
-        return (0, render_all(&demo_snapshot()));
+        return (0, render_all(snap));
     }
     let first = args[0].as_str();
     if first == "--text" && args.len() == 1 {
-        return (0, render_all(&demo_snapshot()));
+        return (0, render_all(snap));
     }
     if first == "--list" && args.len() == 1 {
         return (0, list_ids());
@@ -130,7 +138,7 @@ pub fn run(args: &[String]) -> (i32, String) {
     }
     if first == "--panel" && args.len() == 2 {
         let want = args[1].as_str();
-        for p in panels(&demo_snapshot()).iter() {
+        for p in panels(snap).iter() {
             if p.id == want {
                 return (0, p.render_text());
             }
@@ -140,4 +148,52 @@ pub fn run(args: &[String]) -> (i32, String) {
         return (2, msg);
     }
     (2, usage())
+}
+
+/// Like `run`, but `--snapshot <path>` renders from `snapshot_text` (the file content read by the caller).
+pub fn run_with_snapshot(args: &[String], snapshot_text: Option<&str>) -> (i32, String) {
+    if args.len() == 1 && args[0] == "--dump-demo" {
+        let mut out = snapshot_json::snapshot_to_json(&demo_snapshot());
+        out.push('\n');
+        return (0, out);
+    }
+    let i = match snapshot_index(args) {
+        Some(i) => i,
+        None => return run(args),
+    };
+    if i + 1 >= args.len() {
+        return (2, "--snapshot needs a path\n".to_string());
+    }
+    let text = match snapshot_text {
+        Some(t) => t,
+        None => return (2, "snapshot unreadable\n".to_string()),
+    };
+    let snap = match snapshot_json::snapshot_from_json(text) {
+        Ok(s) => s,
+        Err(e) => return (2, format!("{}\n", e)),
+    };
+    let mut rest: Vec<String> = Vec::new();
+    for (j, a) in args.iter().enumerate() {
+        if j != i && j != i + 1 {
+            rest.push(a.clone());
+        }
+    }
+    dispatch(&rest, &snap)
+}
+
+fn snapshot_index(args: &[String]) -> Option<usize> {
+    args.iter().position(|a| a == "--snapshot")
+}
+
+/// Reads the file named by `--snapshot <path>`; on a read error prints it to stderr and exits 2.
+pub fn snapshot_arg_or_exit(args: &[String]) -> Option<String> {
+    let i = snapshot_index(args)?;
+    let path = args.get(i + 1)?;
+    match std::fs::read_to_string(path) {
+        Ok(t) => Some(t),
+        Err(e) => {
+            eprintln!("cannot read {}: {}", path, e);
+            std::process::exit(2);
+        }
+    }
 }
