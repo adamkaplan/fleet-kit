@@ -12,11 +12,12 @@ pub enum Command {
 pub struct Shell {
     pub panels: Vec<Panel>,
     pub selected: usize,
+    pub error: Option<String>,
 }
 
 impl Shell {
     pub fn new(panels: Vec<Panel>) -> Shell {
-        Shell { panels: panels, selected: 0 }
+        Shell { panels: panels, selected: 0, error: None }
     }
 
     pub fn select_next(&mut self) {
@@ -69,6 +70,51 @@ impl Shell {
             Command::Quit => return false,
         }
         true
+    }
+}
+
+pub struct Options {
+    pub snapshot_path: Option<String>,
+    pub start_panel: Option<String>,
+}
+
+pub fn usage() -> String {
+    "usage: fleet-command-gui [--snapshot <path>] [--panel <id>]".to_string()
+}
+
+pub fn parse_args(args: &[String]) -> Result<Options, String> {
+    let mut opts = Options { snapshot_path: None, start_panel: None };
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--help" || a == "-h" {
+            return Err(usage());
+        }
+        if a == "--snapshot" || a == "--panel" {
+            if i + 1 >= args.len() {
+                return Err(format!("{} needs a value\n{}", a, usage()));
+            }
+            let v = args[i + 1].clone();
+            if a == "--snapshot" {
+                opts.snapshot_path = Some(v);
+            } else {
+                opts.start_panel = Some(v);
+            }
+            i += 2;
+        } else {
+            return Err(format!("unknown option {}\n{}", a, usage()));
+        }
+    }
+    Ok(opts)
+}
+
+pub fn load_panels(snapshot_text: Option<&str>) -> Result<Vec<Panel>, String> {
+    match snapshot_text {
+        None => Ok(fleet_command_app::panels(&fleet_command_app::demo_snapshot())),
+        Some(t) => match fleet_command_app::snapshot_json::snapshot_from_json(t) {
+            Ok(s) => Ok(fleet_command_app::panels(&s)),
+            Err(e) => Err(e),
+        },
     }
 }
 
@@ -179,5 +225,87 @@ mod tests {
         assert!(s.apply(Command::Select(4)));
         assert_eq!(s.selected, 0);
         assert!(!s.apply(Command::Quit));
+    }
+
+    fn args(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn parse_no_args_is_empty() {
+        let r = parse_args(&args(&[]));
+        assert!(r.is_ok());
+        if let Ok(o) = r {
+            assert!(o.snapshot_path.is_none());
+            assert!(o.start_panel.is_none());
+        }
+    }
+
+    #[test]
+    fn parse_snapshot_and_panel() {
+        let r = parse_args(&args(&["--snapshot", "a.json", "--panel", "health"]));
+        assert!(r.is_ok());
+        if let Ok(o) = r {
+            assert_eq!(o.snapshot_path, Some("a.json".to_string()));
+            assert_eq!(o.start_panel, Some("health".to_string()));
+        }
+    }
+
+    #[test]
+    fn parse_missing_value_is_err() {
+        assert!(parse_args(&args(&["--snapshot"])).is_err());
+        assert!(parse_args(&args(&["--panel"])).is_err());
+    }
+
+    #[test]
+    fn parse_unknown_option_is_err_with_usage() {
+        match parse_args(&args(&["--bogus"])) {
+            Ok(_) => assert!(false),
+            Err(e) => assert!(e.contains("usage:")),
+        }
+    }
+
+    #[test]
+    fn parse_help_is_usage_err() {
+        match parse_args(&args(&["--help"])) {
+            Ok(_) => assert!(false),
+            Err(e) => assert_eq!(e, usage()),
+        }
+    }
+
+    #[test]
+    fn load_none_gives_demo_panels() {
+        let r = load_panels(None);
+        assert!(r.is_ok());
+        if let Ok(p) = r {
+            assert!(!p.is_empty());
+        }
+    }
+
+    #[test]
+    fn load_bad_snapshot_is_err_not_panic() {
+        assert!(load_panels(Some("not json")).is_err());
+        assert!(load_panels(Some("")).is_err());
+    }
+
+    #[test]
+    fn load_round_trips_demo_snapshot() {
+        let text = fleet_command_app::snapshot_json::snapshot_to_json(&fleet_command_app::demo_snapshot());
+        let r = load_panels(Some(text.as_str()));
+        assert!(r.is_ok());
+        if let (Ok(a), Ok(b)) = (r, load_panels(None)) {
+            assert_eq!(a.len(), b.len());
+        }
+    }
+
+    #[test]
+    fn start_panel_selects_known_id_and_rejects_unknown() {
+        let r = load_panels(None);
+        assert!(r.is_ok());
+        if let Ok(p) = r {
+            let mut s = Shell::new(p);
+            assert!(s.select_id("health"));
+            assert!(!s.select_id("nope"));
+        }
     }
 }

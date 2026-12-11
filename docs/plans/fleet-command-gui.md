@@ -23,3 +23,14 @@ GPU-capable desktop). It depends on the `fleet-command-app` crate for the demo s
 - Nobody could fetch GPUI: the version (`0.2`) and every API call are guesses.
 - Every `UNVERIFIED-GPUI` marker in `src/main.rs` is the repair list.
 - The colours are a first pick, not the V2 design.
+
+## Snapshot
+The window opens a real snapshot the way the text app does:
+`cargo run --manifest-path crates/fleet-command-gui/Cargo.toml -- --snapshot <path> [--panel <id>]`.
+- No `--snapshot`: the demo snapshot is shown.
+- `--snapshot <path>`: the file is read in `main.rs`; an unreadable file prints
+  `cannot read <path>: <err>` to stderr and exits 2.
+- `--panel <id>` picks the start panel; an unknown id is shown as an error in the window.
+- A bad snapshot never crashes: the error text is shown in the window body in the Alert colour.
+- The pure parts (`parse_args`, `load_panels`) live in `src/model.rs` with unit tests.
+- Rust not compiled in this sandbox (no cargo).

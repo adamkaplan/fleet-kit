@@ -42,6 +42,9 @@ impl Render for View {
             i += 1;
         }
         let mut body = div().flex().flex_col().gap_1();
+        if let Some(e) = self.shell.error.as_ref() {
+            body = body.child(div().text_color(rgb(colour("alert"))).child(e.clone()));
+        }
         if let Some(p) = self.shell.current() {
             for line in p.lines.iter() {
                 let c = colour(tone_class(line.tone));
@@ -67,12 +70,41 @@ impl Render for View {
     }
 }
 
+fn fail_usage(msg: &str) -> ! {
+    eprintln!("{}", msg);
+    std::process::exit(2);
+}
+
 fn main() {
-    let snapshot = fleet_command_app::demo_snapshot();
-    let panels = fleet_command_app::panels(&snapshot);
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let opts = match model::parse_args(&argv) {
+        Ok(o) => o,
+        Err(e) => fail_usage(&e),
+    };
+    let text: Option<String> = match opts.snapshot_path.as_ref() {
+        Some(path) => match std::fs::read_to_string(path) {
+            Ok(t) => Some(t),
+            Err(e) => fail_usage(&format!("cannot read {}: {}", path, e)),
+        },
+        None => None,
+    };
+    let mut load_error: Option<String> = None;
+    let panels = match model::load_panels(text.as_deref()) {
+        Ok(p) => p,
+        Err(e) => {
+            load_error = Some(e);
+            Vec::new()
+        }
+    };
+    let mut shell = Shell::new(panels);
+    if let Some(id) = opts.start_panel.as_ref() {
+        if load_error.is_none() && !shell.select_id(id) {
+            load_error = Some(format!("unknown panel {}", id));
+        }
+    }
+    shell.error = load_error;
     // UNVERIFIED-GPUI: application start-up, window creation and key handling
     Application::new().run(move |cx: &mut App| {
-        let shell = Shell::new(panels);
         let _ = cx.open_window(WindowOptions::default(), move |_window, cx| {
             cx.new(|_cx| View { shell: shell })
         });
