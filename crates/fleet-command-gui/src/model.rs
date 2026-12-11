@@ -137,6 +137,7 @@ pub fn key_to_command(key: &str) -> Option<Command> {
         "3" => Some(Command::Select(2)),
         "4" => Some(Command::Select(3)),
         "5" => Some(Command::Select(4)),
+        "6" => Some(Command::Select(5)),
         "q" => Some(Command::Quit),
         _ => None,
     }

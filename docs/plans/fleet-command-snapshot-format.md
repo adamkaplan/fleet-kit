@@ -4,8 +4,8 @@ The text app (`fleet-command --snapshot <path>`) reads one JSON object. `fleet-c
 
 ## Shape
 
-An object with exactly the seven required keys listed in `snapshot_json::KEYS` (src/snapshot_json.rs), the one
-owner of the names. Each value is that module's `state_to_json`; `snapshot_to_json` writes the keys sorted by name.
+An object with the eight keys listed in `snapshot_json::KEYS` (src/snapshot_json.rs, `board` first), the one
+owner of the names. `board` is optional on read (a deliberate compatibility choice: a missing key is the empty board, a misspelt key is rejected as unknown); the others are required. Each value is that module's `state_to_json`; `snapshot_to_json` writes the keys sorted by name.
 Extra and duplicate keys are rejected.
 
 `scopedcosthread` has no free `state_from_json`/`state_to_json`; it uses the methods `State::from_json` and

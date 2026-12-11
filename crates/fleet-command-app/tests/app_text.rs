@@ -6,9 +6,9 @@ fn args(v: &[&str]) -> Vec<String> {
 }
 
 #[test]
-fn five_panels_in_order() {
+fn six_panels_in_order() {
     let ps = panels(&demo_snapshot());
-    assert_eq!(ps.len(), 5);
+    assert_eq!(ps.len(), 6);
     for (i, p) in ps.iter().enumerate() {
         assert_eq!(p.id, PANEL_IDS[i]);
     }
@@ -45,10 +45,10 @@ fn no_args_and_text_print_everything() {
 }
 
 #[test]
-fn list_is_the_five_ids() {
+fn list_is_the_six_ids() {
     let (code, out) = run(&args(&["--list"]));
     assert_eq!(code, 0);
-    assert_eq!(out, "overview\ndispatch\ndecisions\nhealth\nthread\n");
+    assert_eq!(out, "board\noverview\ndispatch\ndecisions\nhealth\nthread\n");
 }
 
 #[test]
@@ -56,7 +56,7 @@ fn panel_health_matches_its_render() {
     let (code, out) = run(&args(&["--panel", "health"]));
     assert_eq!(code, 0);
     let ps = panels(&demo_snapshot());
-    assert_eq!(out, ps[3].render_text());
+    assert_eq!(out, ps[4].render_text());
 }
 
 #[test]

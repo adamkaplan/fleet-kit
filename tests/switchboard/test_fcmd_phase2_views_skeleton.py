@@ -7,7 +7,7 @@ from pathlib import Path
 
 fv2_ROOT = Path(__file__).resolve().parents[2]
 fv2_CRATE = fv2_ROOT / "crates" / "fleet-command-views"
-fv2_NAMES = ["overview", "dispatch", "decisions", "health", "thread"]
+fv2_NAMES = ["overview", "board", "dispatch", "decisions", "health", "thread"]
 
 
 class fv2_TestFcmdPhase2ViewsSkeleton(unittest.TestCase):

@@ -5,14 +5,14 @@ std-only view-models in `crates/fleet-command-views`, then a thin shell on top.
 
 ## Slice map
 
-- **S0 skeleton (this slice):** the crate, the shared types (`Tone`, `Line`, `Panel`, `PANEL_IDS`) and five stub files.
+- **S0 skeleton (this slice):** the crate, the shared types (`Tone`, `Line`, `Panel`, `PANEL_IDS`) and six stub files, `board` included (wired in as the first panel).
 - **Five parallel view slices.** Each replaces exactly one `src/<name>.rs` and adds `tests/<name>_panel.rs` and its own python static test:
   - overview: InitiativeLifecycle + InitiativeProgress states: initiatives with phase and progress.
   - dispatch: DispatchQueue: queue, running, blocked.
   - decisions: DecisionCustody: who holds which decision, what waits on the owner.
   - health: FleetLiveness: worker liveness, stale, dead.
   - thread: ScopedCosThread + CompletedLedger: the scoped thread and the done ledger.
-- **APP slice:** `crates/fleet-command-app`, a std-only text app `fleet-command --text` that prints all five
+- **APP slice:** `crates/fleet-command-app`, a std-only text app `fleet-command --text` that prints all six
   panels from a demo snapshot, plus a `gui` cargo feature adding the thin GPUI window. The feature is off by
   default so the default build needs no network.
 - **SNAPSHOT slice:** producing the snapshot the app renders.

@@ -1,10 +1,11 @@
 """Python cross-check of the Fleet Command text app (Rust not compiled; python only).
 
 The demo snapshot in crates/fleet-command-app/src/lib.rs is built with struct literals, not JSON,
-so the seven states are rebuilt here by hand as python dicts from demo_snapshot(). Each goes
+so the seven non-board states are rebuilt here by hand as python dicts from demo_snapshot(). Each goes
 through the independent python panel of its view; the results are compared with the golden in
 tests/app_text.rs (overview) and with structural facts (the others)."""
 import importlib
+import json
 import re
 import sys
 import unittest
@@ -28,6 +29,9 @@ def fap_unescape(lit):
     return lit.replace("\\n", "\n").replace('\\"', '"')
 
 
+# Board: stages per initiative (iids 1..3), as in demo_board() in src/lib.rs.
+fap_BOARD = [["running", "done"], ["blocked", "running"], []]
+
 # Rebuilt by hand from demo_snapshot() in src/lib.rs.
 fap_LIFE = {"status": "active", "rev": 3, "note": 0,
             "drafts": [{"id": 1, "approved": True}], "queue": [101, 102],
@@ -47,7 +51,9 @@ fap_LEDGER = {"ledger": [{"id": 90, "repo": "WebApp", "tick": 10},
 
 def fap_renders():
     ov, di, de, he, th = (fap_mod(n) for n in ("overview", "dispatch", "decisions", "health", "thread"))
+    bo = fap_mod("board")
     return [
+        ("board", bo.fbp_render(bo.fbp_panel(fap_BOARD, 1))),
         ("overview", ov.fro_render_text(ov.fro_panel(fap_LIFE, fap_PROGRESS))),
         ("dispatch", di.frd_render(di.frd_panel(fap_QUEUE))),
         ("decisions", de.fre_render_text(de.fre_panel(fap_DECISIONS))),
@@ -66,7 +72,7 @@ class fap_TestFcmdPhase2AppPyref(unittest.TestCase):
         self.assertEqual(dict(fap_renders())["overview"], want)
 
     def test_every_panel_is_calm_sized_and_marked(self):
-        titles = {"overview": "Overview", "dispatch": "Dispatch", "decisions": "Decisions",
+        titles = {"board": "Board", "overview": "Overview", "dispatch": "Dispatch", "decisions": "Decisions",
                   "health": "Health", "thread": "Thread"}
         for pid, text in fap_renders():
             lines = text.splitlines()
@@ -80,7 +86,7 @@ class fap_TestFcmdPhase2AppPyref(unittest.TestCase):
     def test_render_all_joins_with_one_blank_line(self):
         texts = [t for _, t in fap_renders()]
         joined = "\n".join(texts)
-        self.assertEqual(joined.count("\n\n"), 4)
+        self.assertEqual(joined.count("\n\n"), 5)
         self.assertEqual(joined.split("\n\n")[0] + "\n", texts[0])
         src = (fap_APP / "src" / "lib.rs").read_text()
         self.assertIn('texts.join("\\n")', src)
@@ -88,7 +94,7 @@ class fap_TestFcmdPhase2AppPyref(unittest.TestCase):
     def test_hand_built_states_cover_the_rust_demo_snapshot(self):
         """Drift guard: the numbers, flags and variants in demo_snapshot() equal those in the dicts."""
         src = (fap_APP / "src" / "lib.rs").read_text()
-        body = src[src.index("pub fn demo_snapshot"):src.index("/// The five panels")]
+        body = src[src.index("pub fn demo_snapshot"):src.index("/// The six panels")]
         want = sorted(re.findall(r"\b\d+\b", body) + re.findall(r"\b(?:true|false)\b", body)
                       + [v.lower() for v in re.findall(r"::([A-Z]\w*)\b(?!\s*\{|::)", body)])
         got = []
@@ -109,6 +115,21 @@ class fap_TestFcmdPhase2AppPyref(unittest.TestCase):
         for d in (fap_LIFE, fap_PROGRESS, fap_QUEUE, fap_DECISIONS, fap_LIVENESS, fap_THREAD, fap_LEDGER):
             walk(d)
         self.assertEqual(sorted(got), want)
+
+    def test_board_is_first_and_matches_the_rust_demo_json(self):
+        ids = [p for p, _ in fap_renders()]
+        self.assertEqual(ids[0], "board")
+        self.assertEqual(len(ids), 6)
+        src = (fap_APP / "src" / "lib.rs").read_text()
+        body = src[src.index("pub fn demo_board"):src.index("pub fn render_all")]
+        stages = [[s.lower() for s in re.findall(r"Stage::(\w+),", chunk)]
+                  for chunk in re.findall(r"Initiative \{(.*?)(?=Initiative \{|\Z)", body, re.S)]
+        self.assertEqual(stages, fap_BOARD)
+        self.assertEqual([int(x) for x in re.findall(r"iid: (\d+)", body)], [1, 2, 3])
+        text = dict(fap_renders())["board"]
+        self.assertIn("!  initiative 2: 1 of 2 workers blocked\n", text)
+        self.assertIn("panels(s: &Snapshot)", src)
+        self.assertLess(src.index("board::panel(&s.board)"), src.index("overview::panel("))
 
     def test_list_equals_panel_ids_in_order(self):
         ids = [p for p, _ in fap_renders()]

@@ -1,5 +1,6 @@
 //! Read and write a whole `Snapshot` as JSON (format: docs/plans/fleet-command-snapshot-format.md).
 use crate::Snapshot;
+use fleet_command_core::canonicalviewmodel;
 use fleet_command_core::completedledger;
 use fleet_command_core::decisioncustody;
 use fleet_command_core::dispatchqueue;
@@ -10,11 +11,12 @@ use fleet_command_core::json;
 use fleet_command_core::json::Json;
 use fleet_command_core::scopedcosthread;
 
-/// The seven required keys, in output order.
-pub const KEYS: [&str; 7] = ["life", "progress", "queue", "decisions", "liveness", "thread", "ledger"];
+/// The eight keys, in output order; `board` is optional on read, the other seven are required.
+pub const KEYS: [&str; 8] = ["board", "life", "progress", "queue", "decisions", "liveness", "thread", "ledger"];
 
 pub fn snapshot_to_json(s: &Snapshot) -> String {
     let doc = Json::obj(vec![
+        ("board", canonicalviewmodel::state_to_json(&s.board)),
         ("life", initiativelifecycle::state_to_json(&s.life)),
         ("progress", initiativeprogress::state_to_json(&s.progress)),
         ("queue", dispatchqueue::state_to_json(&s.queue)),
@@ -53,6 +55,13 @@ pub fn snapshot_from_json(text: &str) -> Result<Snapshot, String> {
             }
         }
     }
+    let board = match doc.get("board") {
+        None => crate::empty_board(),
+        Some(v) => match canonicalviewmodel::state_from_json(v) {
+            Ok(b) => b,
+            Err(e) => return Err(format!("board: {}", e)),
+        },
+    };
     let life = match initiativelifecycle::state_from_json(field(&doc, "life")?) {
         Ok(v) => v,
         Err(e) => return Err(format!("life: {}", e)),
@@ -82,6 +91,7 @@ pub fn snapshot_from_json(text: &str) -> Result<Snapshot, String> {
         Err(e) => return Err(format!("ledger: {}", e)),
     };
     Ok(Snapshot {
+        board: board,
         life: life,
         progress: progress,
         queue: queue,

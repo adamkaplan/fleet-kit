@@ -1,7 +1,7 @@
 # Fleet Command GUI window (phase 2, slice A2)
 
 ## What it shows
-A calm dark window: a tab strip (Overview, Dispatch, Decisions, Health, Thread) and the
+A calm dark window: a tab strip (one tab per panel of `fleet_command_app::panels`, keys 1 to 6) and the
 selected panel's lines, each coloured by its tone (calm grey, info blue, warn amber,
 alert red, done green). The key bindings are defined by `key_to_command` in `src/model.rs`; `handle_key` in `src/main.rs` applies them (unverified GPUI hookup).
 

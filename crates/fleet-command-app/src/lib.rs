@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 //! Shared snapshot, panels and text rendering for the Fleet Command apps.
+use fleet_command_core::canonicalviewmodel;
 use fleet_command_core::completedledger;
 use fleet_command_core::decisioncustody;
 use fleet_command_core::dispatchqueue;
@@ -13,6 +14,7 @@ pub mod snapshot_json;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Snapshot {
+    pub board: canonicalviewmodel::State,
     pub life: initiativelifecycle::State,
     pub progress: initiativeprogress::State,
     pub queue: dispatchqueue::State,
@@ -24,6 +26,7 @@ pub struct Snapshot {
 
 pub fn demo_snapshot() -> Snapshot {
     Snapshot {
+        board: demo_board(),
         life: initiativelifecycle::State {
             status: initiativelifecycle::Status::Active,
             rev: 3,
@@ -78,15 +81,56 @@ pub fn demo_snapshot() -> Snapshot {
     }
 }
 
-/// The five panels in the order of `fleet_command_views::PANEL_IDS`.
+/// The six panels in the order of `fleet_command_views::PANEL_IDS`.
 pub fn panels(s: &Snapshot) -> Vec<Panel> {
     vec![
+        fleet_command_views::board::panel(&s.board),
         fleet_command_views::overview::panel(&s.life, &s.progress),
         fleet_command_views::dispatch::panel(&s.queue),
         fleet_command_views::decisions::panel(&s.decisions),
         fleet_command_views::health::panel(&s.liveness),
         fleet_command_views::thread::panel(&s.thread, &s.ledger),
     ]
+}
+
+/// The empty board: no initiatives, home view, no focus.
+pub fn empty_board() -> canonicalviewmodel::State {
+    canonicalviewmodel::State {
+        model: canonicalviewmodel::Model { initiatives: Vec::new() },
+        ui: canonicalviewmodel::Ui { view: canonicalviewmodel::View::Home, focus: None },
+    }
+}
+
+fn demo_worker(wid: i64, stage: canonicalviewmodel::Stage, repo: canonicalviewmodel::Repo) -> canonicalviewmodel::Worker {
+    canonicalviewmodel::Worker { wid: wid, stage: stage, repo: repo }
+}
+
+pub fn demo_board() -> canonicalviewmodel::State {
+    use canonicalviewmodel::{Initiative, Model, Repo, Stage, State, Ui, View};
+    State {
+        model: Model {
+            initiatives: vec![
+                Initiative {
+                    iid: 1,
+                    cid: 11,
+                    workers: vec![
+                        demo_worker(1, Stage::Running, Repo::WebApp),
+                        demo_worker(2, Stage::Done, Repo::ApiCore),
+                    ],
+                },
+                Initiative {
+                    iid: 2,
+                    cid: 12,
+                    workers: vec![
+                        demo_worker(3, Stage::Blocked, Repo::DataPipe),
+                        demo_worker(4, Stage::Running, Repo::WebApp),
+                    ],
+                },
+                Initiative { iid: 3, cid: 13, workers: vec![] },
+            ],
+        },
+        ui: Ui { view: View::Home, focus: None },
+    }
 }
 
 pub fn render_all(s: &Snapshot) -> String {
@@ -100,7 +144,7 @@ pub fn render_all(s: &Snapshot) -> String {
 fn usage() -> String {
     let mut u = String::new();
     u.push_str("usage: fleet-command [--text | --list | --panel <id> | --help]\n");
-    u.push_str("  --text        print all five panels (default)\n");
+    u.push_str("  --text        print all panels (default)\n");
     u.push_str("  --list        print the panel ids, one per line\n");
     u.push_str("  --panel <id>  print one panel\n");
     u.push_str("  --snapshot <path>  render from a snapshot JSON file (with --text, --list or --panel)\n");

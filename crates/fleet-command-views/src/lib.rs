@@ -9,7 +9,8 @@ pub mod decisions;
 pub mod health;
 pub mod thread;
 
-pub const PANEL_IDS: [&str; 5] = [
+pub const PANEL_IDS: [&str; 6] = [
+    board::PANEL_ID,
     overview::PANEL_ID,
     dispatch::PANEL_ID,
     decisions::PANEL_ID,

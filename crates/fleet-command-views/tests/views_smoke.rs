@@ -20,6 +20,7 @@ fn one_line_of_each_tone() {
 #[test]
 fn panel_ids_match_stubs() {
     let ids = [
+        fleet_command_views::board::PANEL_ID,
         fleet_command_views::overview::PANEL_ID,
         fleet_command_views::dispatch::PANEL_ID,
         fleet_command_views::decisions::PANEL_ID,

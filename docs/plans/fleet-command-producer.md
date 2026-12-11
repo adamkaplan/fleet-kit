@@ -32,3 +32,5 @@ thread) that are NOT read yet.
 ## Not verified
 
 Fixtures only (`tests/fixtures/fleetcmd/`); nothing was run against the live Floor, and the Rust reader was never compiled.
+
+The producer writes no `board` key; the reader's optional rule is in the snapshot format doc.
