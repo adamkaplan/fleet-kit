@@ -78,8 +78,8 @@ class fka_initiativeprogress_TestAdapter(unittest.TestCase):
             self.assertEqual(set(re.findall(r'"(\w+)"', only)), set(exp))
             self.assertEqual(fka_initiativeprogress_encode(fka_initiativeprogress_decode(exp)), exp)
 
-    def test_not_yet_registered(self):
-        self.assertNotIn("InitiativeProgress", fka_initiativeprogress_read("fsm/FleetKernel/Registry.lean"))
+    def test_registered(self):
+        self.assertIn("InitiativeProgress", fka_initiativeprogress_read("fsm/FleetKernel/Registry.lean"))
 
     def test_module_name_matches_machine(self):
         self.assertIn("namespace FleetKernel.Json.InitiativeProgress", self.src)

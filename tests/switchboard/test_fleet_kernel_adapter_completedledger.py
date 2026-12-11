@@ -132,5 +132,5 @@ class fka_completedledger_TestFleetKernelAdapterCompletedLedger(unittest.TestCas
             self.assertEqual(enc[c], r)
             self.assertEqual(c.lower(), re.sub(r"[^a-z]", "", r.split("/")[1]))
 
-    def test_not_yet_in_registry(self):
-        self.assertNotIn("CompletedLedger", fka_completedledger_read("fsm/FleetKernel/Registry.lean"))
+    def test_registered(self):
+        self.assertIn("CompletedLedger", fka_completedledger_read("fsm/FleetKernel/Registry.lean"))

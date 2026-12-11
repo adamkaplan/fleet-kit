@@ -144,8 +144,8 @@ class fka_canonicalviewmodel_TestAdapter(unittest.TestCase):
         self.assertIn("| none => Json.null", self.fn("encodeFocus"))
         self.assertIn("| some n => Json.num n", self.fn("encodeFocus"))
 
-    def test_not_yet_registered(self):
-        self.assertNotIn("CanonicalViewModel", fka_canonicalviewmodel_read("fsm/FleetKernel/Registry.lean"))
+    def test_registered(self):
+        self.assertIn("CanonicalViewModel", fka_canonicalviewmodel_read("fsm/FleetKernel/Registry.lean"))
 
     def test_module_name_matches_machine(self):
         self.assertIn("namespace FleetKernel.Json.CanonicalViewModel", self.src)

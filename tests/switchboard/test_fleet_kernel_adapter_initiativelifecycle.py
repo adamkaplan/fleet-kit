@@ -87,8 +87,8 @@ class fka_initiativelifecycle_TestAdapter(unittest.TestCase):
             exp = v["expected"]["state"]
             self.assertEqual(fka_initiativelifecycle_encode(fka_initiativelifecycle_decode(exp)), exp)
 
-    def test_not_yet_registered(self):
-        self.assertNotIn("InitiativeLifecycle", fka_initiativelifecycle_read("fsm/FleetKernel/Registry.lean"))
+    def test_registered(self):
+        self.assertIn("InitiativeLifecycle", fka_initiativelifecycle_read("fsm/FleetKernel/Registry.lean"))
 
     def test_module_name_matches_machine(self):
         self.assertIn("namespace FleetKernel.Json.InitiativeLifecycle", self.src)

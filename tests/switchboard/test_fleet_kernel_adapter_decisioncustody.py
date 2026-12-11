@@ -101,9 +101,9 @@ class fka_decisioncustody_TestAdapter(unittest.TestCase):
         self.assertIn("Json.null => .ok none", slot)
         self.assertNotRegex(self.code, r"getObjValD|\.getD|getObjVal\?[^\n]*\| \.error _ => \.ok")
 
-    def test_not_yet_in_registry(self):
+    def test_registered(self):
         reg = fka_decisioncustody_read("fsm/FleetKernel/Registry.lean")
-        self.assertNotIn("DecisionCustody", reg)
+        self.assertIn("DecisionCustody", reg)
 
     def test_module_name_matches_machine(self):
         mod = json.loads(fka_decisioncustody_read(fka_decisioncustody_VEC))["module"]

@@ -95,8 +95,8 @@ class fka_fleetliveness_TestAdapter(unittest.TestCase):
         for k in ("verdict", "removed", "notFound", "pill"):
             self.assertRegex(code, r'\("kind", Json\.str "%s"\)' % k)
 
-    def test_not_yet_in_registry(self):
-        self.assertNotIn("FleetLiveness", fka_fleetliveness_read("fsm/FleetKernel/Registry.lean"))
+    def test_registered(self):
+        self.assertIn("FleetLiveness", fka_fleetliveness_read("fsm/FleetKernel/Registry.lean"))
 
     def test_module_names_match_machine(self):
         m = fka_fleetliveness_read("fsm/FleetCommandFsm/FleetLiveness.lean")

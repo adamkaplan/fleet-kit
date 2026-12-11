@@ -126,9 +126,9 @@ class fka_scopedcosthread_TestAdapter(unittest.TestCase):
             self.assertIsNotNone(m, kind)
             self.assertEqual(set(re.findall(r'"(\w+)"', m.group(1))), keys, kind)
 
-    def test_not_yet_in_registry(self):
+    def test_registered(self):
         reg = fka_scopedcosthread_read("fsm/FleetKernel/Registry.lean")
-        self.assertNotIn("ScopedCosThread", reg)
+        self.assertIn("ScopedCosThread", reg)
 
     def test_module_name_matches_machine(self):
         mod = json.loads(fka_scopedcosthread_read(fka_scopedcosthread_VEC))["module"]

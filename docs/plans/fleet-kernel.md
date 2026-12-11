@@ -26,7 +26,7 @@ the same vectors AND (c) the owner approves the deletion slice. Never before.
 ## Adapter recipe (the other seven machines)
 One new file `fsm/FleetKernel/Json/<Name>.lean` with hand-written `decodeState/decodeAction/encodeState/encodeEffect` for the
 machine's types (exact vector key names; unknown tags and fields are `Except` errors, no panics) and `def machine : Machine`;
-add ONE entry to `machines` in `Registry.lean`. `Json/DispatchQueue.lean` is the reference.
+add one import and ONE entry to `machines` in `Registry.lean`. `Json/DispatchQueue.lean` is the reference.
 
 ## Build
 `cd fsm && lake build fleet-kernel`; binary at `fsm/.lake/build/bin/fleet-kernel`. The toolchain pin lives in `fsm/lean-toolchain` (policy: fleet-kernel-toolchain.md);
