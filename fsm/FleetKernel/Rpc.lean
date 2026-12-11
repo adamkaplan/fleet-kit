@@ -1,6 +1,7 @@
 import Lean.Data.Json
 import FleetKernel.Machine
 import FleetKernel.Registry
+import FleetKernel.Services
 
 /-! JSON-RPC 2.0 envelope and dispatch for kernel.hello, kernel.step, kernel.replay,
 kernel.shutdown. Error codes: -32700 parse, -32600 invalid request, -32601 unknown method,
@@ -68,6 +69,12 @@ def machineFor (p : Json) : Except String Machine :=
     | some m => .ok m
     | none => .error s!"unknown machine {n}"
 
+/-- Answer for a Services method: result, or -32602 with the decode reason in `data`. -/
+def serviceResp (id : Json) (r : Except String Json) : Json × Bool :=
+  match r with
+  | .ok j => (okResp id j, false)
+  | .error e => (errResp id (-32602) "Invalid params" (some e), false)
+
 /-- Handle one request line: the response (if any) and whether to shut down. -/
 def handleLine (line : String) : Json × Bool :=
   match Json.parse line with
@@ -98,6 +105,10 @@ def handleLine (line : String) : Json × Bool :=
           match (params.getObjVal? "vectors").toOption with
           | some (Json.arr vs) => (okResp id (replay m vs), false)
           | _ => (errResp id (-32602) "Invalid params" (some "vectors must be an array"), false)
+      else if method == "check_disjointness" then serviceResp id (Services.checkDisjointness params)
+      else if method == "plan_wave" then serviceResp id (Services.planWave params)
+      else if method == "schedule_next" then serviceResp id (Services.scheduleNext params)
+      else if method == "wake_decision" then serviceResp id (Services.wakeDecision params)
       else (errResp id (-32601) "Method not found" (some method), false)
     | _, _ => (errResp id (-32600) "Invalid Request", false)
 
