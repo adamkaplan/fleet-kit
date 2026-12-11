@@ -8,6 +8,10 @@ publish = false
 name = "fleet_command_app"
 path = "src/lib.rs"
 
+[[bin]]
+name = "fleet-command"
+path = "src/main.rs"
+
 [dependencies]
 fleet-command-core = { path = "../fleet-command-core" }
 fleet-command-views = { path = "../fleet-command-views" }

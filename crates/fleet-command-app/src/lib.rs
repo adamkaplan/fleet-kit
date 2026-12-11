@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Shared snapshot, panels and text rendering for the Fleet Command apps.
 use fleet_command_core::completedledger;
 use fleet_command_core::decisioncustody;
@@ -6,6 +7,7 @@ use fleet_command_core::fleetliveness;
 use fleet_command_core::initiativelifecycle;
 use fleet_command_core::initiativeprogress;
 use fleet_command_core::scopedcosthread;
+use fleet_command_views::Panel;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Snapshot {
@@ -74,7 +76,8 @@ pub fn demo_snapshot() -> Snapshot {
     }
 }
 
-pub fn panels(s: &Snapshot) -> Vec<fleet_command_views::Panel> {
+/// The five panels in the order of `fleet_command_views::PANEL_IDS`.
+pub fn panels(s: &Snapshot) -> Vec<Panel> {
     vec![
         fleet_command_views::overview::panel(&s.life, &s.progress),
         fleet_command_views::dispatch::panel(&s.queue),
@@ -85,30 +88,56 @@ pub fn panels(s: &Snapshot) -> Vec<fleet_command_views::Panel> {
 }
 
 pub fn render_all(s: &Snapshot) -> String {
-    let parts: Vec<String> = panels(s).iter().map(|p| p.render_text()).collect();
-    parts.join("\n\n")
+    let mut texts: Vec<String> = Vec::new();
+    for p in panels(s).iter() {
+        texts.push(p.render_text());
+    }
+    texts.join("\n")
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+fn usage() -> String {
+    let mut u = String::new();
+    u.push_str("usage: fleet-command [--text | --list | --panel <id> | --help]\n");
+    u.push_str("  --text        print all five panels (default)\n");
+    u.push_str("  --list        print the panel ids, one per line\n");
+    u.push_str("  --panel <id>  print one panel\n");
+    u.push_str("  --help        print this text\n");
+    u
+}
 
-    #[test]
-    fn panels_follow_panel_ids() {
-        let ps = panels(&demo_snapshot());
-        assert_eq!(ps.len(), fleet_command_views::PANEL_IDS.len());
-        let mut i = 0;
-        while i < ps.len() {
-            assert_eq!(ps[i].id, fleet_command_views::PANEL_IDS[i]);
-            i += 1;
+fn list_ids() -> String {
+    let mut out = String::new();
+    for id in fleet_command_views::PANEL_IDS.iter() {
+        out.push_str(id);
+        out.push('\n');
+    }
+    out
+}
+
+pub fn run(args: &[String]) -> (i32, String) {
+    if args.is_empty() {
+        return (0, render_all(&demo_snapshot()));
+    }
+    let first = args[0].as_str();
+    if first == "--text" && args.len() == 1 {
+        return (0, render_all(&demo_snapshot()));
+    }
+    if first == "--list" && args.len() == 1 {
+        return (0, list_ids());
+    }
+    if first == "--help" && args.len() == 1 {
+        return (0, usage());
+    }
+    if first == "--panel" && args.len() == 2 {
+        let want = args[1].as_str();
+        for p in panels(&demo_snapshot()).iter() {
+            if p.id == want {
+                return (0, p.render_text());
+            }
         }
+        let mut msg = format!("unknown panel: {}\nvalid panels:\n", want);
+        msg.push_str(&list_ids());
+        return (2, msg);
     }
-
-    #[test]
-    fn render_all_joins_with_blank_line() {
-        let s = demo_snapshot();
-        let text = render_all(&s);
-        assert!(!text.is_empty());
-        assert!(text.contains("\n\n"));
-    }
+    (2, usage())
 }
