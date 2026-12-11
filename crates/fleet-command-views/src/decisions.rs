@@ -1,9 +1,6 @@
-//! Decisions view: which tier holds which exception and what waits on the owner.
-//! Chief of staff slot: waits on the owner (Alert). Caretaker slot: escalated (Warn).
-//! Worker slot: held lower down (Calm). Each standing order: resolved (Done).
-
+//! Decisions view: which tier holds which exception, and what waits on the owner.
 use crate::{Panel, Tone};
-use fleet_command_core::decisioncustody::{get_slot, Exc, State, Tier};
+use fleet_command_core::decisioncustody::{get_slot, State, Tier};
 
 pub const PANEL_ID: &str = "decisions";
 
@@ -17,34 +14,35 @@ fn tier_name(t: Tier) -> &'static str {
     }
 }
 
-fn describe(t: Tier, e: &Exc) -> String {
-    let what = if e.submitted { "answer ready" } else { "open" };
-    match t {
-        Tier::Cos => format!("waiting on you: topic {} ({})", e.topic, what),
-        Tier::Caretaker => format!("escalated to caretaker: topic {} ({})", e.topic, what),
-        Tier::Worker => format!("held by worker: topic {} ({})", e.topic, what),
-    }
+fn slot_line(d: &State, t: Tier) -> Option<(Tone, String)> {
+    let x = match get_slot(d, t) {
+        Some(x) => x,
+        None => return None,
+    };
+    let name = tier_name(t);
+    let line = match (t, x.submitted) {
+        (Tier::Cos, false) => (Tone::Alert, format!("{}: topic {} waits on you", name, x.topic)),
+        (Tier::Cos, true) => (Tone::Done, format!("{}: topic {} resolved", name, x.topic)),
+        (_, true) => (Tone::Warn, format!("{}: topic {} sent up", name, x.topic)),
+        (_, false) => (Tone::Calm, format!("{}: topic {} held here", name, x.topic)),
+    };
+    Some(line)
 }
 
-fn tone_for(t: Tier) -> Tone {
-    match t {
-        Tier::Cos => Tone::Alert,
-        Tier::Caretaker => Tone::Warn,
-        Tier::Worker => Tone::Calm,
-    }
-}
-
-pub fn panel(d: &fleet_command_core::decisioncustody::State) -> crate::Panel {
-    let state: &State = d;
+pub fn panel(d: &fleet_command_core::decisioncustody::State) -> Panel {
     let mut all: Vec<(Tone, String)> = Vec::new();
+    // Closest to the owner first.
     let tiers = [Tier::Cos, Tier::Caretaker, Tier::Worker];
     for t in tiers.iter() {
-        if let Some(e) = get_slot(state, *t) {
-            all.push((tone_for(*t), describe(*t, &e)));
+        if let Some(l) = slot_line(d, *t) {
+            all.push(l);
         }
     }
-    for o in state.orders.iter() {
-        all.push((Tone::Done, format!("resolved: topic {} at {}", o.topic, tier_name(o.tier))));
+    for o in d.orders.iter() {
+        all.push((
+            Tone::Done,
+            format!("{}: topic {} will not be raised again", tier_name(o.tier), o.topic),
+        ));
     }
     let mut p = Panel::new(PANEL_ID, "Decisions");
     if all.is_empty() {
@@ -52,13 +50,17 @@ pub fn panel(d: &fleet_command_core::decisioncustody::State) -> crate::Panel {
         return p;
     }
     let total = all.len();
-    let shown = if total > MAX_LINES { MAX_LINES - 1 } else { total };
-    for (tone, text) in all.iter().take(shown) {
-        p.push(*tone, text);
-    }
-    if total > shown {
-        let rest = total.saturating_sub(shown);
-        p.push(Tone::Info, &format!("+{} more", rest));
+    if total <= MAX_LINES {
+        for (tone, text) in all.iter() {
+            p.push(*tone, text);
+        }
+    } else {
+        let keep = MAX_LINES.saturating_sub(1);
+        for (tone, text) in all.iter().take(keep) {
+            p.push(*tone, text);
+        }
+        let more = total.saturating_sub(keep);
+        p.push(Tone::Info, &format!("+{} more", more));
     }
     p
 }
