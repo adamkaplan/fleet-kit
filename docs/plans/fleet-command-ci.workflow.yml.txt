@@ -1,0 +1,92 @@
+# Plain-text copy of the Fleet Command CI workflow, kept here because the Floor app token cannot push workflow files.
+# To install: the owner runs, with a token that has the workflow scope:
+#   cp docs/plans/fleet-command-ci.workflow.yml.txt .github/workflows/fleet-command-ci.yml
+name: fleet-command-ci
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "fsm/**"
+      - "tier1.sh"
+      - ".github/workflows/fleet-command-ci.yml"
+  pull_request:
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "fsm/**"
+      - "tier1.sh"
+      - ".github/workflows/fleet-command-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fleet-command-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-workspace:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the stable Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Test the workspace
+        run: cargo test --workspace
+
+      - name: Smoke test, list
+        run: cargo run -p fleet-command-app -- --list
+
+      - name: Smoke test, text
+        run: cargo run -p fleet-command-app -- --text
+
+  lean-fsm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the Lean toolchain (elan, toolchain pinned by fsm/lean-toolchain)
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/v3.1.1/elan-init.sh -o elan-init.sh
+          sh elan-init.sh -y --default-toolchain "$(cat fsm/lean-toolchain)"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Build the proofs
+        run: cd fsm && lake build
+
+      - name: Run the tier-1 Lean and forbidden-token steps
+        run: bash tier1.sh --strict --only lean
+
+      # No vector regeneration step yet: tier1.sh has none and the exporter (lean-t06b) has not landed.
+      # Add the export command followed by `git diff --exit-code fsm/FleetCommandFsm/vectors` when it does.
+
+  gui-check:
+    # Expected to need iteration: the GUI crate was written blind and has never been compiled.
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Install system libraries for the GUI toolkit (best-effort list)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev libvulkan-dev libfontconfig-dev libasound2-dev libssl-dev
+
+      - name: Check the GUI crate
+        run: cargo check --manifest-path crates/fleet-command-gui/Cargo.toml
