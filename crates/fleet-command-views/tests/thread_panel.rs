@@ -45,7 +45,7 @@ fn golden_typical() {
     };
     let expected = "== Thread ==\n\
 i  draft 1 in progress (item 7, edit 2)\n\
-   draft 2 sent (item 8)\n\
+\x20\x20\x20draft 2 sent (item 8)\n\
 ok acme/api-core finished item 6\n\
 ok acme/web-app finished item 5\n";
     assert_eq!(panel(&t, &l).render_text(), expected);
