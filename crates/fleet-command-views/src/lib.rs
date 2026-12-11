@@ -3,6 +3,7 @@
 //! text panels. No clock, no IO, no randomness. Each view lives in its own module.
 
 pub mod overview;
+pub mod board;
 pub mod dispatch;
 pub mod decisions;
 pub mod health;
