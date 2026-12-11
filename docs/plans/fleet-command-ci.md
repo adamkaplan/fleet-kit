@@ -3,35 +3,35 @@
 The workflow text is `docs/plans/fleet-command-ci.workflow.yml.txt`. It is a `.txt` because the Floor app token cannot
 push `.github/workflows`.
 
-## What it runs
+## What each job proves
 
-The jobs `rust-workspace`, `lean-fsm` and `gui-check` are defined in the workflow file, which is the only place that
-lists their steps. `gui-check` runs by `workflow_dispatch` only and is expected to need iteration. Until the
-exporter lands there is no vector regeneration step, so the vectors are not checked against Lean here.
+- `rust-workspace`: the workspace (core, views, text app) compiles and its tests pass (`cargo test --workspace`), and the
+  text app starts with `--list` and `--text`. `cargo fmt --check` is not included: the code was never formatted by a tool.
+- `lean-fsm`: `lake build` in `fsm/` accepts the models, `tier1.sh --only forbidden-tokens` finds no `sorry`, `admit`,
+  `native_decide` or `axiom`. There is no vector drift check yet: `tier1.sh` has no export step, and a diff without a
+  regeneration step cannot fail. Add both together once an exporter exists.
+- `gui-check`: `workflow_dispatch` only. `cargo check` of the GUI crate. The crate was written blind, so expect to
+  iterate on this job and on its system library list.
 
 ## Install
 
-The owner runs, with a token that has the workflow scope:
+The owner runs:
 
-```
-cp docs/plans/fleet-command-ci.workflow.yml.txt .github/workflows/fleet-command-ci.yml
-```
+    cp docs/plans/fleet-command-ci.workflow.yml.txt .github/workflows/fleet-command-ci.yml
 
-then commits the file.
+and commits it with a token that has the workflow scope.
 
 ## The first red run
 
-Expect red. Likely failures, in this order:
+Expect failures in this order:
 
-1. Rust compile errors in the 8 ports written blind.
-2. The vector tests (a port disagrees with a hand-derived vector).
-3. Lean proofs with `PENDING PROOF` lines.
+1. Rust compile errors in the 8 ports written blind (`rust-workspace`).
+2. The vector tests.
+3. Lean proofs, where `PENDING PROOF` lines mark proofs not yet done.
 
-Fix one class at a time and re-run.
+Fix the first red job's first error, push, and repeat.
 
-## Not enough alone
+## Not covered
 
-This file does not meet the Phase 0 exit criteria: a green `lake build` with zero warnings, an empty vector
-regeneration diff, an empty PENDING list and the exporter `lean-t06b`.
-
-Until it is installed the `.txt` is the only copy; delete it when the owner installs the workflow.
+This file alone does not meet the Phase 0 exit criteria: a green `lake build`, an empty vector regeneration diff, an
+empty PENDING list, and the exporter `lean-t06b`.
