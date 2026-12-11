@@ -1,0 +1,2348 @@
+[
+ {
+  "event": {
+   "k": "kr1",
+   "kind": "KrDone"
+  },
+  "expect_effects": [
+   {
+    "channel": "Targeted",
+    "kind": "Wake"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": true,
+    "kr2": false
+   },
+   "pending": true,
+   "phase": "Active",
+   "strikes": 0
+  },
+  "name": "matrix_active_KrDone",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": true,
+   "phase": "Active",
+   "strikes": 0
+  }
+ },
+ {
+  "event": {
+   "k": "kr1",
+   "kind": "KrReopened"
+  },
+  "expect_effects": [
+   {
+    "channel": "Targeted",
+    "kind": "Wake"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": true,
+   "phase": "Active",
+   "strikes": 0
+  },
+  "name": "matrix_active_KrReopened",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": true,
+   "phase": "Active",
+   "strikes": 0
+  }
+ },
+ {
+  "event": {
+   "d": "d2",
+   "kind": "DepAdded"
+  },
+  "expect_effects": [
+   {
+    "kind": "NoOp"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [
+    "d2"
+   ],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Waiting",
+   "strikes": 0
+  },
+  "name": "matrix_active_DepAdded",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": true,
+   "phase": "Active",
+   "strikes": 0
+  }
+ },
+ {
+  "event": {
+   "d": "d1",
+   "kind": "DepResolved"
+  },
+  "expect_effects": [
+   {
+    "kind": "NoOp"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": true,
+   "phase": "Active",
+   "strikes": 0
+  },
+  "name": "matrix_active_DepResolved",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": true,
+   "phase": "Active",
+   "strikes": 0
+  }
+ },
+ {
+  "event": {
+   "kind": "SelfWakeFired"
+  },
+  "expect_effects": [
+   {
+    "channel": "SelfScheduled",
+    "kind": "Wake"
+   },
+   {
+    "kind": "ScheduleSelfWake"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 1,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": true,
+   "phase": "Active",
+   "strikes": 0
+  },
+  "name": "matrix_active_SelfWakeFired",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": true,
+   "phase": "Active",
+   "strikes": 0
+  }
+ },
+ {
+  "event": {
+   "kind": "ProgressObserved",
+   "progress": true
+  },
+  "expect_effects": [
+   {
+    "kind": "ScheduleSelfWake"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": true,
+   "phase": "Active",
+   "strikes": 0
+  },
+  "name": "matrix_active_ProgressObserved_true",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": true,
+   "phase": "Active",
+   "strikes": 0
+  }
+ },
+ {
+  "event": {
+   "kind": "ProgressObserved",
+   "progress": false
+  },
+  "expect_effects": [
+   {
+    "channel": "Progress",
+    "kind": "Wake"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": true,
+   "phase": "Active",
+   "strikes": 1
+  },
+  "name": "matrix_active_ProgressObserved_false",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": true,
+   "phase": "Active",
+   "strikes": 0
+  }
+ },
+ {
+  "event": {
+   "kind": "WindowRolled"
+  },
+  "expect_effects": [
+   {
+    "kind": "NoOp"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": true,
+   "phase": "Active",
+   "strikes": 0
+  },
+  "name": "matrix_active_WindowRolled",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": true,
+   "phase": "Active",
+   "strikes": 0
+  }
+ },
+ {
+  "event": {
+   "kind": "PersonReplied"
+  },
+  "expect_effects": [
+   {
+    "kind": "NoOp"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": true,
+   "phase": "Active",
+   "strikes": 0
+  },
+  "name": "matrix_active_PersonReplied",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": true,
+   "phase": "Active",
+   "strikes": 0
+  }
+ },
+ {
+  "event": {
+   "k": "kr1",
+   "kind": "KrDone"
+  },
+  "expect_effects": [
+   {
+    "channel": "Targeted",
+    "kind": "Wake"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": true,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Escalated",
+   "strikes": 2
+  },
+  "name": "matrix_escalated_KrDone",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Escalated",
+   "strikes": 2
+  }
+ },
+ {
+  "event": {
+   "k": "kr1",
+   "kind": "KrReopened"
+  },
+  "expect_effects": [
+   {
+    "channel": "Targeted",
+    "kind": "Wake"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Escalated",
+   "strikes": 2
+  },
+  "name": "matrix_escalated_KrReopened",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Escalated",
+   "strikes": 2
+  }
+ },
+ {
+  "event": {
+   "d": "d2",
+   "kind": "DepAdded"
+  },
+  "expect_effects": [
+   {
+    "kind": "NoOp"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [
+    "d2"
+   ],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Escalated",
+   "strikes": 2
+  },
+  "name": "matrix_escalated_DepAdded",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Escalated",
+   "strikes": 2
+  }
+ },
+ {
+  "event": {
+   "d": "d1",
+   "kind": "DepResolved"
+  },
+  "expect_effects": [
+   {
+    "kind": "NoOp"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Escalated",
+   "strikes": 2
+  },
+  "name": "matrix_escalated_DepResolved",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Escalated",
+   "strikes": 2
+  }
+ },
+ {
+  "event": {
+   "kind": "SelfWakeFired"
+  },
+  "expect_effects": [
+   {
+    "kind": "NoOp"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Escalated",
+   "strikes": 2
+  },
+  "name": "matrix_escalated_SelfWakeFired",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Escalated",
+   "strikes": 2
+  }
+ },
+ {
+  "event": {
+   "kind": "ProgressObserved",
+   "progress": true
+  },
+  "expect_effects": [
+   {
+    "kind": "NoOp"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Escalated",
+   "strikes": 2
+  },
+  "name": "matrix_escalated_ProgressObserved_true",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Escalated",
+   "strikes": 2
+  }
+ },
+ {
+  "event": {
+   "kind": "ProgressObserved",
+   "progress": false
+  },
+  "expect_effects": [
+   {
+    "kind": "NoOp"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Escalated",
+   "strikes": 2
+  },
+  "name": "matrix_escalated_ProgressObserved_false",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Escalated",
+   "strikes": 2
+  }
+ },
+ {
+  "event": {
+   "kind": "WindowRolled"
+  },
+  "expect_effects": [
+   {
+    "kind": "NoOp"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Escalated",
+   "strikes": 2
+  },
+  "name": "matrix_escalated_WindowRolled",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Escalated",
+   "strikes": 2
+  }
+ },
+ {
+  "event": {
+   "kind": "PersonReplied"
+  },
+  "expect_effects": [
+   {
+    "channel": "Targeted",
+    "kind": "Wake"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Active",
+   "strikes": 0
+  },
+  "name": "matrix_escalated_PersonReplied",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Escalated",
+   "strikes": 2
+  }
+ },
+ {
+  "event": {
+   "k": "kr1",
+   "kind": "KrDone"
+  },
+  "expect_effects": [
+   {
+    "kind": "NoOp"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": true,
+    "kr2": true
+   },
+   "pending": false,
+   "phase": "Retired",
+   "strikes": 0
+  },
+  "name": "matrix_retired_KrDone",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": true,
+    "kr2": true
+   },
+   "pending": false,
+   "phase": "Retired",
+   "strikes": 0
+  }
+ },
+ {
+  "event": {
+   "k": "kr1",
+   "kind": "KrReopened"
+  },
+  "expect_effects": [
+   {
+    "kind": "NoOp"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": true,
+    "kr2": true
+   },
+   "pending": false,
+   "phase": "Retired",
+   "strikes": 0
+  },
+  "name": "matrix_retired_KrReopened",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": true,
+    "kr2": true
+   },
+   "pending": false,
+   "phase": "Retired",
+   "strikes": 0
+  }
+ },
+ {
+  "event": {
+   "d": "d2",
+   "kind": "DepAdded"
+  },
+  "expect_effects": [
+   {
+    "kind": "NoOp"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": true,
+    "kr2": true
+   },
+   "pending": false,
+   "phase": "Retired",
+   "strikes": 0
+  },
+  "name": "matrix_retired_DepAdded",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": true,
+    "kr2": true
+   },
+   "pending": false,
+   "phase": "Retired",
+   "strikes": 0
+  }
+ },
+ {
+  "event": {
+   "d": "d1",
+   "kind": "DepResolved"
+  },
+  "expect_effects": [
+   {
+    "kind": "NoOp"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": true,
+    "kr2": true
+   },
+   "pending": false,
+   "phase": "Retired",
+   "strikes": 0
+  },
+  "name": "matrix_retired_DepResolved",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": true,
+    "kr2": true
+   },
+   "pending": false,
+   "phase": "Retired",
+   "strikes": 0
+  }
+ },
+ {
+  "event": {
+   "kind": "SelfWakeFired"
+  },
+  "expect_effects": [
+   {
+    "kind": "NoOp"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": true,
+    "kr2": true
+   },
+   "pending": false,
+   "phase": "Retired",
+   "strikes": 0
+  },
+  "name": "matrix_retired_SelfWakeFired",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": true,
+    "kr2": true
+   },
+   "pending": false,
+   "phase": "Retired",
+   "strikes": 0
+  }
+ },
+ {
+  "event": {
+   "kind": "ProgressObserved",
+   "progress": true
+  },
+  "expect_effects": [
+   {
+    "kind": "NoOp"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": true,
+    "kr2": true
+   },
+   "pending": false,
+   "phase": "Retired",
+   "strikes": 0
+  },
+  "name": "matrix_retired_ProgressObserved_true",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": true,
+    "kr2": true
+   },
+   "pending": false,
+   "phase": "Retired",
+   "strikes": 0
+  }
+ },
+ {
+  "event": {
+   "kind": "ProgressObserved",
+   "progress": false
+  },
+  "expect_effects": [
+   {
+    "kind": "NoOp"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": true,
+    "kr2": true
+   },
+   "pending": false,
+   "phase": "Retired",
+   "strikes": 0
+  },
+  "name": "matrix_retired_ProgressObserved_false",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": true,
+    "kr2": true
+   },
+   "pending": false,
+   "phase": "Retired",
+   "strikes": 0
+  }
+ },
+ {
+  "event": {
+   "kind": "WindowRolled"
+  },
+  "expect_effects": [
+   {
+    "kind": "NoOp"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": true,
+    "kr2": true
+   },
+   "pending": false,
+   "phase": "Retired",
+   "strikes": 0
+  },
+  "name": "matrix_retired_WindowRolled",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": true,
+    "kr2": true
+   },
+   "pending": false,
+   "phase": "Retired",
+   "strikes": 0
+  }
+ },
+ {
+  "event": {
+   "kind": "PersonReplied"
+  },
+  "expect_effects": [
+   {
+    "kind": "NoOp"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": true,
+    "kr2": true
+   },
+   "pending": false,
+   "phase": "Retired",
+   "strikes": 0
+  },
+  "name": "matrix_retired_PersonReplied",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": true,
+    "kr2": true
+   },
+   "pending": false,
+   "phase": "Retired",
+   "strikes": 0
+  }
+ },
+ {
+  "event": {
+   "k": "kr1",
+   "kind": "KrDone"
+  },
+  "expect_effects": [
+   {
+    "channel": "Targeted",
+    "kind": "Wake"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [
+    "d1"
+   ],
+   "krs": {
+    "kr1": true,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Waiting",
+   "strikes": 0
+  },
+  "name": "matrix_waiting_KrDone",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [
+    "d1"
+   ],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Waiting",
+   "strikes": 0
+  }
+ },
+ {
+  "event": {
+   "k": "kr1",
+   "kind": "KrReopened"
+  },
+  "expect_effects": [
+   {
+    "channel": "Targeted",
+    "kind": "Wake"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [
+    "d1"
+   ],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Waiting",
+   "strikes": 0
+  },
+  "name": "matrix_waiting_KrReopened",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [
+    "d1"
+   ],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Waiting",
+   "strikes": 0
+  }
+ },
+ {
+  "event": {
+   "d": "d2",
+   "kind": "DepAdded"
+  },
+  "expect_effects": [
+   {
+    "kind": "NoOp"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [
+    "d1",
+    "d2"
+   ],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Waiting",
+   "strikes": 0
+  },
+  "name": "matrix_waiting_DepAdded",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [
+    "d1"
+   ],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Waiting",
+   "strikes": 0
+  }
+ },
+ {
+  "event": {
+   "d": "d1",
+   "kind": "DepResolved"
+  },
+  "expect_effects": [
+   {
+    "channel": "Targeted",
+    "kind": "Wake"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Active",
+   "strikes": 0
+  },
+  "name": "matrix_waiting_DepResolved",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [
+    "d1"
+   ],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Waiting",
+   "strikes": 0
+  }
+ },
+ {
+  "event": {
+   "kind": "SelfWakeFired"
+  },
+  "expect_effects": [
+   {
+    "kind": "NoOp"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [
+    "d1"
+   ],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Waiting",
+   "strikes": 0
+  },
+  "name": "matrix_waiting_SelfWakeFired",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [
+    "d1"
+   ],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Waiting",
+   "strikes": 0
+  }
+ },
+ {
+  "event": {
+   "kind": "ProgressObserved",
+   "progress": true
+  },
+  "expect_effects": [
+   {
+    "kind": "NoOp"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [
+    "d1"
+   ],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Waiting",
+   "strikes": 0
+  },
+  "name": "matrix_waiting_ProgressObserved_true",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [
+    "d1"
+   ],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Waiting",
+   "strikes": 0
+  }
+ },
+ {
+  "event": {
+   "kind": "ProgressObserved",
+   "progress": false
+  },
+  "expect_effects": [
+   {
+    "kind": "NoOp"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [
+    "d1"
+   ],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Waiting",
+   "strikes": 0
+  },
+  "name": "matrix_waiting_ProgressObserved_false",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [
+    "d1"
+   ],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Waiting",
+   "strikes": 0
+  }
+ },
+ {
+  "event": {
+   "kind": "WindowRolled"
+  },
+  "expect_effects": [
+   {
+    "kind": "NoOp"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [
+    "d1"
+   ],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Waiting",
+   "strikes": 0
+  },
+  "name": "matrix_waiting_WindowRolled",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [
+    "d1"
+   ],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Waiting",
+   "strikes": 0
+  }
+ },
+ {
+  "event": {
+   "kind": "PersonReplied"
+  },
+  "expect_effects": [
+   {
+    "kind": "NoOp"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [
+    "d1"
+   ],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Waiting",
+   "strikes": 0
+  },
+  "name": "matrix_waiting_PersonReplied",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [
+    "d1"
+   ],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Waiting",
+   "strikes": 0
+  }
+ },
+ {
+  "event": {
+   "kind": "SelfWakeFired"
+  },
+  "expect_effects": [
+   {
+    "channel": "SelfScheduled",
+    "kind": "Wake"
+   },
+   {
+    "kind": "ScheduleSelfWake"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 3,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": true,
+   "phase": "Active",
+   "strikes": 0
+  },
+  "name": "budget_exactly_exhausted_last_self_wake",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 2,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": true,
+   "phase": "Active",
+   "strikes": 0
+  }
+ },
+ {
+  "event": {
+   "kind": "SelfWakeFired"
+  },
+  "expect_effects": [
+   {
+    "channel": "Progress",
+    "kind": "Wake"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 3,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": true,
+   "phase": "Active",
+   "strikes": 0
+  },
+  "name": "budget_exhausted_falls_back_to_progress",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 3,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": true,
+   "phase": "Active",
+   "strikes": 0
+  }
+ },
+ {
+  "event": {
+   "kind": "WindowRolled"
+  },
+  "expect_effects": [
+   {
+    "kind": "NoOp"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": true,
+   "phase": "Active",
+   "strikes": 0
+  },
+  "name": "budget_window_roll_restores",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 3,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": true,
+   "phase": "Active",
+   "strikes": 0
+  }
+ },
+ {
+  "event": {
+   "kind": "ProgressObserved",
+   "progress": false
+  },
+  "expect_effects": [
+   {
+    "channel": "Progress",
+    "kind": "Wake"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": true,
+   "phase": "Active",
+   "strikes": 1
+  },
+  "name": "strike_1_no_escalation",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": true,
+   "phase": "Active",
+   "strikes": 0
+  }
+ },
+ {
+  "event": {
+   "kind": "ProgressObserved",
+   "progress": false
+  },
+  "expect_effects": [
+   {
+    "kind": "Escalate",
+    "reason": "stalled"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Escalated",
+   "strikes": 2
+  },
+  "name": "strike_2_escalates",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": true,
+   "phase": "Active",
+   "strikes": 1
+  }
+ },
+ {
+  "event": {
+   "kind": "ProgressObserved",
+   "progress": true
+  },
+  "expect_effects": [
+   {
+    "kind": "ScheduleSelfWake"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": true,
+   "phase": "Active",
+   "strikes": 0
+  },
+  "name": "progress_resets_strikes",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": true,
+   "phase": "Active",
+   "strikes": 1
+  }
+ },
+ {
+  "event": {
+   "d": "d1",
+   "kind": "DepResolved"
+  },
+  "expect_effects": [
+   {
+    "channel": "Targeted",
+    "kind": "Wake"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Active",
+   "strikes": 0
+  },
+  "name": "last_dep_resolved_unblocks",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [
+    "d1"
+   ],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Waiting",
+   "strikes": 0
+  }
+ },
+ {
+  "event": {
+   "d": "d1",
+   "kind": "DepResolved"
+  },
+  "expect_effects": [
+   {
+    "channel": "Targeted",
+    "kind": "Wake"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [
+    "d2"
+   ],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Waiting",
+   "strikes": 0
+  },
+  "name": "non_last_dep_resolved_stays_waiting",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [
+    "d1",
+    "d2"
+   ],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Waiting",
+   "strikes": 0
+  }
+ },
+ {
+  "event": {
+   "d": "zz",
+   "kind": "DepResolved"
+  },
+  "expect_effects": [
+   {
+    "kind": "NoOp"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [
+    "d1"
+   ],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Waiting",
+   "strikes": 0
+  },
+  "name": "unknown_dep_resolved_is_noop",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [
+    "d1"
+   ],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Waiting",
+   "strikes": 0
+  }
+ },
+ {
+  "event": {
+   "d": "d1",
+   "kind": "DepAdded"
+  },
+  "expect_effects": [
+   {
+    "kind": "NoOp"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [
+    "d1"
+   ],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Waiting",
+   "strikes": 0
+  },
+  "name": "duplicate_dep_added",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [
+    "d1"
+   ],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Waiting",
+   "strikes": 0
+  }
+ },
+ {
+  "event": {
+   "kind": "WindowRolled"
+  },
+  "expect_effects": [
+   {
+    "kind": "NoOp"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {},
+   "pending": true,
+   "phase": "Active",
+   "strikes": 0
+  },
+  "name": "empty_kr_set_never_retires",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {},
+   "pending": true,
+   "phase": "Active",
+   "strikes": 0
+  }
+ },
+ {
+  "event": {
+   "k": "kr1",
+   "kind": "KrDone"
+  },
+  "expect_effects": [
+   {
+    "kind": "Retire"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": true
+   },
+   "pending": false,
+   "phase": "Retired",
+   "strikes": 0
+  },
+  "name": "empty_kr_set_kr_done_adds_and_retires",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {},
+   "pending": true,
+   "phase": "Active",
+   "strikes": 0
+  }
+ },
+ {
+  "event": {
+   "k": "kr2",
+   "kind": "KrDone"
+  },
+  "expect_effects": [
+   {
+    "kind": "Retire"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": true,
+    "kr2": true
+   },
+   "pending": false,
+   "phase": "Retired",
+   "strikes": 0
+  },
+  "name": "last_kr_done_retires",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": true,
+    "kr2": false
+   },
+   "pending": true,
+   "phase": "Active",
+   "strikes": 0
+  }
+ },
+ {
+  "event": {
+   "k": "kr2",
+   "kind": "KrDone"
+  },
+  "expect_effects": [
+   {
+    "kind": "Retire"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [
+    "d1"
+   ],
+   "krs": {
+    "kr1": true,
+    "kr2": true
+   },
+   "pending": false,
+   "phase": "Retired",
+   "strikes": 0
+  },
+  "name": "last_kr_done_retires_despite_deps",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [
+    "d1"
+   ],
+   "krs": {
+    "kr1": true,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Waiting",
+   "strikes": 0
+  }
+ },
+ {
+  "event": {
+   "k": "kr2",
+   "kind": "KrDone"
+  },
+  "expect_effects": [
+   {
+    "kind": "Retire"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": true,
+    "kr2": true
+   },
+   "pending": false,
+   "phase": "Retired",
+   "strikes": 2
+  },
+  "name": "last_kr_done_retires_when_escalated",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": true,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Escalated",
+   "strikes": 2
+  }
+ },
+ {
+  "event": {
+   "k": "kr1",
+   "kind": "KrReopened"
+  },
+  "expect_effects": [
+   {
+    "kind": "NoOp"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": true
+   },
+   "pending": false,
+   "phase": "Retired",
+   "strikes": 0
+  },
+  "name": "retired_absorbs_kr_reopened",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": true
+   },
+   "pending": false,
+   "phase": "Retired",
+   "strikes": 0
+  }
+ },
+ {
+  "event": {
+   "kind": "PersonReplied"
+  },
+  "expect_effects": [
+   {
+    "channel": "Targeted",
+    "kind": "Wake"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [
+    "d1"
+   ],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Waiting",
+   "strikes": 0
+  },
+  "name": "person_reply_with_deps_waits",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [
+    "d1"
+   ],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Escalated",
+   "strikes": 2
+  }
+ },
+ {
+  "event": {
+   "kind": "SelfWakeFired"
+  },
+  "expect_effects": [
+   {
+    "kind": "NoOp"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Escalated",
+   "strikes": 2
+  },
+  "name": "escalated_self_wake_silent",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Escalated",
+   "strikes": 2
+  }
+ },
+ {
+  "event": {
+   "kind": "ProgressObserved",
+   "progress": false
+  },
+  "expect_effects": [
+   {
+    "kind": "NoOp"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Escalated",
+   "strikes": 2
+  },
+  "name": "escalated_progress_does_not_reescalate",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Escalated",
+   "strikes": 2
+  }
+ },
+ {
+  "event": {
+   "d": "d1",
+   "kind": "DepResolved"
+  },
+  "expect_effects": [
+   {
+    "channel": "Targeted",
+    "kind": "Wake"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Active",
+   "strikes": 0
+  },
+  "name": "escalated_targeted_dep_event",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [
+    "d1"
+   ],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Escalated",
+   "strikes": 2
+  }
+ },
+ {
+  "event": {
+   "kind": "SelfWakeFired"
+  },
+  "expect_effects": [
+   {
+    "kind": "NoOp"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [
+    "d1"
+   ],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Waiting",
+   "strikes": 0
+  },
+  "name": "waiting_self_wake_silent",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [
+    "d1"
+   ],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Waiting",
+   "strikes": 0
+  }
+ },
+ {
+  "event": {
+   "d": "d1",
+   "kind": "DepAdded"
+  },
+  "expect_effects": [
+   {
+    "kind": "NoOp"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [
+    "d1"
+   ],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Waiting",
+   "strikes": 0
+  },
+  "name": "active_dep_added_waits",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": true,
+   "phase": "Active",
+   "strikes": 0
+  }
+ },
+ {
+  "event": {
+   "k": "zz",
+   "kind": "KrReopened"
+  },
+  "expect_effects": [
+   {
+    "channel": "Targeted",
+    "kind": "Wake"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": true,
+   "phase": "Active",
+   "strikes": 0
+  },
+  "name": "kr_reopened_unknown_kr_is_ignored",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": true,
+   "phase": "Active",
+   "strikes": 0
+  }
+ },
+ {
+  "event": {
+   "kind": "WindowRolled"
+  },
+  "expect_effects": [
+   {
+    "kind": "NoOp"
+   },
+   {
+    "kind": "ScheduleSelfWake"
+   }
+  ],
+  "expect_state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": true,
+   "phase": "Active",
+   "strikes": 0
+  },
+  "name": "active_without_pending_gets_a_wake",
+  "params": {
+   "SELF_WAKE_BUDGET": 3,
+   "STRIKE_LIMIT": 2
+  },
+  "state": {
+   "budget_used": 0,
+   "deps": [],
+   "krs": {
+    "kr1": false,
+    "kr2": false
+   },
+   "pending": false,
+   "phase": "Active",
+   "strikes": 0
+  }
+ }
+]
