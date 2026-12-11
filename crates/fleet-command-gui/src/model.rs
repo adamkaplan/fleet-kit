@@ -1,5 +1,5 @@
 //! Pure shell model for the window: no GUI dependency.
-use fleet_command_views::{Panel, Tone};
+use fleet_command_views::{Line, Panel, Tone};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -7,17 +7,22 @@ pub enum Command {
     Prev,
     Select(usize),
     Quit,
+    Refresh,
+    Down,
+    Up,
+    Help,
 }
 
 pub struct Shell {
     pub panels: Vec<Panel>,
     pub selected: usize,
+    pub cursor: usize,
     pub error: Option<String>,
 }
 
 impl Shell {
     pub fn new(panels: Vec<Panel>) -> Shell {
-        Shell { panels: panels, selected: 0, error: None }
+        Shell { panels: panels, selected: 0, cursor: 0, error: None }
     }
 
     pub fn select_next(&mut self) {
@@ -27,6 +32,7 @@ impl Shell {
         } else {
             self.selected = (self.selected + 1) % n;
         }
+        self.cursor = 0;
     }
 
     pub fn select_prev(&mut self) {
@@ -36,6 +42,7 @@ impl Shell {
         } else {
             self.selected = (self.selected + n - 1) % n;
         }
+        self.cursor = 0;
     }
 
     pub fn select_id(&mut self, id: &str) -> bool {
@@ -43,6 +50,7 @@ impl Shell {
         while i < self.panels.len() {
             if self.panels[i].id == id {
                 self.selected = i;
+                self.cursor = 0;
                 return true;
             }
             i += 1;
@@ -52,6 +60,33 @@ impl Shell {
 
     pub fn current(&self) -> Option<&Panel> {
         self.panels.get(self.selected)
+    }
+
+    fn line_count(&self) -> usize {
+        match self.current() {
+            Some(p) => p.lines.len(),
+            None => 0,
+        }
+    }
+
+    pub fn cursor_down(&mut self) {
+        let n = self.line_count();
+        if n > 0 && self.cursor + 1 < n {
+            self.cursor += 1;
+        }
+    }
+
+    pub fn cursor_up(&mut self) {
+        if self.cursor > 0 {
+            self.cursor -= 1;
+        }
+    }
+
+    pub fn selected_line(&self) -> Option<&Line> {
+        match self.current() {
+            Some(p) => p.lines.get(self.cursor),
+            None => None,
+        }
     }
 
     pub fn tab_labels(&self) -> Vec<String> {
@@ -65,9 +100,14 @@ impl Shell {
             Command::Select(i) => {
                 if i < self.panels.len() {
                     self.selected = i;
+                    self.cursor = 0;
                 }
             }
+            Command::Down => self.cursor_down(),
+            Command::Up => self.cursor_up(),
             Command::Quit => return false,
+            // Refresh and Help need the file or the window: the caller handles them.
+            _ => {}
         }
         true
     }
@@ -76,27 +116,33 @@ impl Shell {
 pub struct Options {
     pub snapshot_path: Option<String>,
     pub start_panel: Option<String>,
+    pub watch_seconds: Option<u64>,
 }
 
 pub fn usage() -> String {
-    "usage: fleet-command-gui [--snapshot <path>] [--panel <id>]".to_string()
+    "usage: fleet-command-gui [--snapshot <path>] [--panel <id>] [--watch <seconds>]".to_string()
 }
 
 pub fn parse_args(args: &[String]) -> Result<Options, String> {
-    let mut opts = Options { snapshot_path: None, start_panel: None };
+    let mut opts = Options { snapshot_path: None, start_panel: None, watch_seconds: None };
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
         if a == "--help" || a == "-h" {
             return Err(usage());
         }
-        if a == "--snapshot" || a == "--panel" {
+        if a == "--snapshot" || a == "--panel" || a == "--watch" {
             if i + 1 >= args.len() {
                 return Err(format!("{} needs a value\n{}", a, usage()));
             }
             let v = args[i + 1].clone();
             if a == "--snapshot" {
                 opts.snapshot_path = Some(v);
+            } else if a == "--watch" {
+                match v.parse::<u64>() {
+                    Ok(n) if n >= 1 && n <= 3600 => opts.watch_seconds = Some(n),
+                    _ => return Err(format!("--watch needs 1..=3600 seconds\n{}", usage())),
+                }
             } else {
                 opts.start_panel = Some(v);
             }
@@ -118,6 +164,47 @@ pub fn load_panels(snapshot_text: Option<&str>) -> Result<Vec<Panel>, String> {
     }
 }
 
+pub fn refresh_due(now_secs: u64, last_secs: u64, interval: u64) -> bool {
+    if interval == 0 {
+        return false;
+    }
+    now_secs.saturating_sub(last_secs) >= interval
+}
+
+pub fn apply_reload(shell: &Shell, snapshot_text: Option<&str>) -> Result<Shell, String> {
+    let panels = load_panels(snapshot_text)?;
+    let mut next = Shell::new(panels);
+    if let Some(old) = shell.current() {
+        let id = old.id;
+        if next.select_id(id) {
+            let n = next.line_count();
+            next.cursor = if n == 0 { 0 } else if shell.cursor < n { shell.cursor } else { n - 1 };
+        }
+    }
+    Ok(next)
+}
+
+pub fn help_lines() -> Vec<String> {
+    let mut labels: Vec<&str> = Vec::new();
+    let mut keys: Vec<Vec<&str>> = Vec::new();
+    for k in KEYS.iter() {
+        match labels.iter().position(|l| *l == k.2) {
+            Some(i) => keys[i].push(k.0),
+            None => {
+                labels.push(k.2);
+                keys.push(vec![k.0]);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < labels.len() {
+        out.push(format!("{}   {}", keys[i].join(" / "), labels[i]));
+        i += 1;
+    }
+    out
+}
+
 pub fn tone_class(t: Tone) -> &'static str {
     match t {
         Tone::Calm => "calm",
@@ -128,19 +215,36 @@ pub fn tone_class(t: Tone) -> &'static str {
     }
 }
 
+// One table drives both key_to_command and help_lines: (key, command, label).
+const KEYS: &[(&str, Command, &str)] = &[
+    ("tab", Command::Next, "next panel"),
+    ("right", Command::Next, "next panel"),
+    ("l", Command::Next, "next panel"),
+    ("shift-tab", Command::Prev, "previous panel"),
+    ("left", Command::Prev, "previous panel"),
+    ("h", Command::Prev, "previous panel"),
+    ("1", Command::Select(0), "select panel by number"),
+    ("2", Command::Select(1), "select panel by number"),
+    ("3", Command::Select(2), "select panel by number"),
+    ("4", Command::Select(3), "select panel by number"),
+    ("5", Command::Select(4), "select panel by number"),
+    ("6", Command::Select(5), "select panel by number"),
+    ("down", Command::Down, "cursor down"),
+    ("j", Command::Down, "cursor down"),
+    ("up", Command::Up, "cursor up"),
+    ("k", Command::Up, "cursor up"),
+    ("r", Command::Refresh, "refresh now"),
+    ("?", Command::Help, "toggle this help"),
+    ("q", Command::Quit, "quit"),
+];
+
 pub fn key_to_command(key: &str) -> Option<Command> {
-    match key {
-        "tab" | "right" | "l" => Some(Command::Next),
-        "shift-tab" | "left" | "h" => Some(Command::Prev),
-        "1" => Some(Command::Select(0)),
-        "2" => Some(Command::Select(1)),
-        "3" => Some(Command::Select(2)),
-        "4" => Some(Command::Select(3)),
-        "5" => Some(Command::Select(4)),
-        "6" => Some(Command::Select(5)),
-        "q" => Some(Command::Quit),
-        _ => None,
+    for k in KEYS.iter() {
+        if k.0 == key {
+            return Some(k.1);
+        }
     }
+    None
 }
 
 #[cfg(test)]
@@ -307,6 +411,178 @@ mod tests {
             let mut s = Shell::new(p);
             assert!(s.select_id("health"));
             assert!(!s.select_id("nope"));
+        }
+    }
+
+    fn lined(n: usize) -> Shell {
+        let mut a = Panel::new("overview", "overview");
+        let mut i = 0;
+        while i < n {
+            a.push(Tone::Calm, "x");
+            i += 1;
+        }
+        let b = Panel::new("health", "health");
+        Shell::new(vec![a, b])
+    }
+
+    #[test]
+    fn watch_parses_in_range() {
+        let r = parse_args(&args(&["--watch", "5"]));
+        assert!(r.is_ok());
+        if let Ok(o) = r {
+            assert_eq!(o.watch_seconds, Some(5));
+        }
+    }
+
+    #[test]
+    fn watch_rejects_bad_values() {
+        assert!(parse_args(&args(&["--watch", "0"])).is_err());
+        assert!(parse_args(&args(&["--watch", "3601"])).is_err());
+        assert!(parse_args(&args(&["--watch", "abc"])).is_err());
+        assert!(parse_args(&args(&["--watch"])).is_err());
+    }
+
+    #[test]
+    fn watch_default_is_none() {
+        if let Ok(o) = parse_args(&args(&[])) {
+            assert!(o.watch_seconds.is_none());
+        }
+    }
+
+    #[test]
+    fn refresh_due_basic() {
+        assert!(!refresh_due(10, 5, 10));
+        assert!(refresh_due(15, 5, 10));
+        assert!(refresh_due(16, 5, 10));
+    }
+
+    #[test]
+    fn refresh_due_clock_backwards_is_false() {
+        assert!(!refresh_due(1, 100, 5));
+    }
+
+    #[test]
+    fn refresh_due_zero_interval_never() {
+        assert!(!refresh_due(100, 0, 0));
+    }
+
+    #[test]
+    fn cursor_moves_and_clamps() {
+        let mut s = lined(3);
+        s.cursor_down();
+        s.cursor_down();
+        s.cursor_down();
+        assert_eq!(s.cursor, 2);
+        s.cursor_up();
+        s.cursor_up();
+        s.cursor_up();
+        assert_eq!(s.cursor, 0);
+    }
+
+    #[test]
+    fn cursor_on_empty_panel_is_safe() {
+        let mut s = shell(0);
+        s.cursor_down();
+        s.cursor_up();
+        assert_eq!(s.cursor, 0);
+        assert!(s.selected_line().is_none());
+        let mut t = lined(0);
+        t.cursor_down();
+        assert_eq!(t.cursor, 0);
+    }
+
+    #[test]
+    fn selected_line_follows_cursor() {
+        let mut s = lined(2);
+        assert!(s.selected_line().is_some());
+        s.cursor_down();
+        assert_eq!(s.cursor, 1);
+        assert!(s.selected_line().is_some());
+    }
+
+    #[test]
+    fn selection_change_resets_cursor() {
+        let mut s = lined(3);
+        s.cursor_down();
+        s.select_next();
+        assert_eq!(s.cursor, 0);
+        s.select_prev();
+        s.cursor_down();
+        assert!(s.select_id("health"));
+        assert_eq!(s.cursor, 0);
+        s.apply(Command::Select(0));
+        assert_eq!(s.cursor, 0);
+    }
+
+    #[test]
+    fn new_keys_map() {
+        assert_eq!(key_to_command("r"), Some(Command::Refresh));
+        assert_eq!(key_to_command("down"), Some(Command::Down));
+        assert_eq!(key_to_command("j"), Some(Command::Down));
+        assert_eq!(key_to_command("up"), Some(Command::Up));
+        assert_eq!(key_to_command("k"), Some(Command::Up));
+        assert_eq!(key_to_command("?"), Some(Command::Help));
+    }
+
+    #[test]
+    fn old_keys_unchanged() {
+        assert_eq!(key_to_command("right"), Some(Command::Next));
+        assert_eq!(key_to_command("left"), Some(Command::Prev));
+        assert_eq!(key_to_command("6"), Some(Command::Select(5)));
+    }
+
+    #[test]
+    fn apply_moves_cursor() {
+        let mut s = lined(3);
+        assert!(s.apply(Command::Down));
+        assert_eq!(s.cursor, 1);
+        assert!(s.apply(Command::Up));
+        assert_eq!(s.cursor, 0);
+        assert!(s.apply(Command::Help));
+        assert!(s.apply(Command::Refresh));
+    }
+
+    #[test]
+    fn help_lists_every_key_in_ascii() {
+        let h = help_lines().join("\n");
+        assert!(h.is_ascii());
+        for k in ["tab", "shift-tab", "down", "up", "r ", "?", "q "] {
+            assert!(h.contains(k), "{}", k);
+        }
+        assert_eq!(help_lines(), help_lines());
+    }
+
+    #[test]
+    fn reload_keeps_panel_and_clamps_cursor() {
+        let mut s = Shell::new(load_panels(None).unwrap_or_default());
+        assert!(s.select_id("health"));
+        s.cursor = 100000;
+        let r = apply_reload(&s, None);
+        assert!(r.is_ok());
+        if let Ok(n) = r {
+            assert_eq!(n.current().map(|p| p.id), Some("health"));
+            assert!(n.cursor < 100000);
+        }
+    }
+
+    #[test]
+    fn reload_error_returns_text_and_keeps_old() {
+        let mut s = lined(2);
+        s.cursor_down();
+        let r = apply_reload(&s, Some("not json"));
+        assert!(r.is_err());
+        assert_eq!(s.cursor, 1);
+        assert_eq!(s.panels.len(), 2);
+    }
+
+    #[test]
+    fn reload_missing_panel_falls_back_to_first() {
+        let s = Shell::new(vec![Panel::new("zzz", "zzz")]);
+        let r = apply_reload(&s, None);
+        assert!(r.is_ok());
+        if let Ok(n) = r {
+            assert_eq!(n.selected, 0);
+            assert_eq!(n.cursor, 0);
         }
     }
 }

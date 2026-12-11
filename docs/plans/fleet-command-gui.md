@@ -3,7 +3,7 @@
 ## What it shows
 A calm dark window: a tab strip (one tab per panel of `fleet_command_app::panels`, keys 1 to 6) and the
 selected panel's lines, each coloured by its tone (calm grey, info blue, warn amber,
-alert red, done green). The key bindings are defined by `key_to_command` in `src/model.rs`; `handle_key` in `src/main.rs` applies them (unverified GPUI hookup).
+alert red, done green). The key bindings are defined by `key_to_command` in `src/model.rs`; the `on_key_down` closure in `View::render` (`src/main.rs`) applies them (unverified GPUI hookup).
 
 ## Model/shell split
 - `src/model.rs` is pure and std-only (plus the views crate): selection with wrap-around,
@@ -34,3 +34,12 @@ The window opens a real snapshot the way the text app does:
 - A bad snapshot never crashes: the error text is shown in the window body in the Alert colour.
 - The pure parts (`parse_args`, `load_panels`) live in `src/model.rs` with unit tests.
 - Rust not compiled in this sandbox (no cargo).
+
+## Live refresh and navigation
+- `--watch <seconds>` (1..=3600) reloads the snapshot file on that interval; `r` reloads at once.
+- Reload goes through `apply_reload`: the selected panel and line cursor are kept when the panel id still exists.
+- A failed reload keeps the old panels and shows the error in the Alert colour on a status line.
+- The status line shows `refreshed <n>s ago`; the clock (a monotonic counter) is read only in `src/main.rs`.
+- Keys: one table in `src/model.rs` drives `key_to_command` and `help_lines`; `?` shows it. A line cursor shows a `>` marker.
+- Read-only: no dispatch, decision, retire, network or process call. Mutating actions are out of scope: they are
+  authority-path work (which actions, which authority, which confirmation) for a later, explicitly approved slice.
