@@ -10,3 +10,10 @@ root = "Main"
 
 [[lean_lib]]
 name = "FleetCommandFsm"
+
+[[lean_lib]]
+name = "FleetKernel"
+
+[[lean_exe]]
+name = "fleet-kernel"
+root = "FleetKernelMain"
