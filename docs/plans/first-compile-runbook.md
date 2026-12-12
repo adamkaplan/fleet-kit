@@ -16,11 +16,14 @@ statement below is read from the repository; anything not read from it is marked
 1. `cd fsm && lake update`. Success: the two requires are cloned, `lake-manifest.json` is written, no error.
 2. `lake build FleetKitFsm FleetCommandFsm`. Success: exit 0; warnings are expected (section 3).
 3. `lake build fleet-kernel`. Success: exit 0 and a `fleet-kernel` binary under `fsm/.lake/build/bin/`.
-   NOT VERIFIED: `FleetKernel` is a `lean_lib` and the eight `Json/` adapters are not registered yet, so the binary may serve fewer machines than the vectors need.
+   `fsm/FleetKernel/Registry.lean` imports and lists nine `Json/` adapters (CanonicalViewModel, CompletedLedger, DecisionCustody,
+   DispatchQueue, FleetLiveness, InitiativeFsm, InitiativeLifecycle, InitiativeProgress, ScopedCosThread); `Rpc.lean` dispatches
+   `wake_decision`, `plan_wave`, `schedule_next`, `check_disjointness` to `Services.lean`. Whether it compiles is NOT VERIFIED.
 4. Replay: `python3 tools/kernel_gate.py check --kernel fsm/.lake/build/bin/fleet-kernel --machine DecisionCustody`
    (flags as defined: `check` takes `--kernel`, repeatable `--machine`, `--cargo-results`, `--record`, `--self-check`;
    `delete-plan --record DIR` is the other subcommand). Vectors: `fsm/FleetCommandFsm/vectors/<Machine>.json`.
-   Success: every vector of the machine agrees. Without `--machine` it is NOT VERIFIED whether all eight are run: read the tool.
+   Success: every vector of the machine agrees. Without `--machine` the tool replays every `*.json` in `fsm/FleetCommandFsm/vectors` (eight machines); `InitiativeFsm`
+   (`fsm/FleetKitFsm/vectors`) is NOT covered, and `--machine InitiativeFsm` looks only in the first directory.
    The binary also has `--version` and `--replay <file>` (`fsm/FleetKernelMain.lean`).
 5. Rust, from the repository root (workspace: core, views, app):
    - `cargo build` then `cargo test -p fleet-command-core` (`tests/all_machines.rs` replays every vector; never executed yet).
@@ -33,22 +36,24 @@ statement below is read from the repository; anything not read from it is marked
 
 | Class | Where (from the repo) | Expect |
 |---|---|---|
-| Header says `Not compiled` / `NOT compiled` | 11 Lean files (DecisionCustody and FleetLiveness adapters carry no such header): `fsm/FleetKernel/{Machine,Rpc,Services}.lean`, `FleetKernelMain.lean`, and `Json/` (CanonicalViewModel, CompletedLedger, DispatchQueue, InitiativeFsm, InitiativeLifecycle, InitiativeProgress, ScopedCosThread); `fsm/FleetKitFsm/InitiativeFsm.lean` says "never been run" | Name and type errors. Each header lists its least sure calls (`Json.getObjVal?`, `getArr?`, `RBNode.fold`): start there |
+| Header says `Not compiled` / `NOT compiled` (`grep -rln -i 'not compiled' fsm`) | 17 Lean files: `fsm/FleetKernel/{Machine,Rpc}.lean`, `fsm/FleetKernelMain.lean`, `fsm/FleetKernel/Json/` (CanonicalViewModel, CompletedLedger, DispatchQueue, InitiativeFsm, InitiativeLifecycle, InitiativeProgress, ScopedCosThread), `fsm/FleetCommandFsm/` (CanonicalViewModel, CompletedLedger, DecisionCustody, DispatchQueue, FleetLiveness, InitiativeLifecycle, InitiativeProgress) | Name and type errors. Each header lists its least sure calls (`Json.getObjVal?`, `getArr?`, `RBNode.fold`): start there |
 | `UNVERIFIED` | `fsm/lakefile.toml` (Lake resolution), `crates/fleet-command-gui/src/main.rs` (UNVERIFIED-GPUI blocks: imports, Render impl, start-up), `docs/plans/fleet-command-gui.md`, `cloud/README.md` | Lake resolution errors; gpui API mismatches |
 | Written for an older toolchain | Pre-bump files; `fleet-kernel-vendoring.md` still says v4.12.0; bump commit `9dad9c94c0` moved to v4.36.0 | Lean core renames between releases (NOT VERIFIED which) |
 | Vendored `fsm/FleetKernel/Plan/{FeatureDagPlan,WaveProgressGate,ScheduleScore}.lean` | `module` + `@[expose] public section`, namespaces `LungSpec.*` | Must compile on v4.36.0 as vendored. If not, the vendor pin is wrong: do not edit them |
 | `sorry -- PENDING PROOF` | `fsm/FleetKitFsm/InitiativeFsm.lean` | Warnings (`declaration uses 'sorry'`), not errors |
 | Plan imports | `Services.lean` imports the three Plan modules and already has `open LungSpec.FeatureDagPlan`, `WaveProgressGate`, `ScheduleScore` | Ambiguous-name or unknown-identifier errors if a namespace differs. NOT VERIFIED |
+| `fsm/lakefile.toml` requires `vbm-jsonrpc` and `vbm-dispatcher` but no Lean file imports a vbm library (`docs/plans/lean-4-36-static-review.md` item 14) | The first `lake update` can fail on dependencies nothing uses. Owner decision: prune or keep |
 | Rust never compiled | `crates/fleet-command-{core,views,app,gui}` (see `fleet-command-phase1-status.md`) | Borrow, type and unused warnings |
 
 ## 4. Who fixes what
 
-- Not-compiled Lean adapters, Machine/Rpc/Services/Main: fix in a follow-up slice, never by editing the vendored files.
-- Older-toolchain Lean: fix in a follow-up slice, never by editing the vendored files.
-- Vendored LungSpec failures: fix the pin (a follow-up slice), never by editing the vendored files.
-- `sorry` warnings: proofs in a follow-up slice, never by editing the vendored files.
-- Rust and gpui errors: fix in a follow-up slice, never by editing the vendored files.
-- Lake or lakefile errors: fix in a follow-up slice, never by editing the vendored files.
+Every fix is a follow-up slice, never an edit of the vendored files. Owner differs only here:
+
+| Failure | Owner |
+|---|---|
+| Vendored LungSpec failures | fix the pin |
+| `sorry` warnings | proofs |
+| Lake or lakefile errors | the owner decides first (section 3) |
 
 ## 5. After a green build
 
