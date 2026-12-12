@@ -81,6 +81,11 @@ permissions:
   - {action: shell, resource: "az * logs *", effect: allow}
   - {action: shell, resource: "az * status *", effect: allow}
   - {action: shell, resource: "az * query *", effect: allow}
+  - {action: shell, resource: "az acr task list-runs *", effect: allow}
+  - {action: shell, resource: "az acr repository show-tags *", effect: allow}
+  - {action: shell, resource: "kubectl get *", effect: allow}
+  - {action: shell, resource: "kubectl logs *", effect: allow}
+  - {action: shell, resource: "kubectl describe *", effect: allow}
   - {action: shell, resource: "jq *", effect: allow}
   - {action: shell, resource: "grep *", effect: allow}
   - {action: shell, resource: "cut *", effect: allow}
