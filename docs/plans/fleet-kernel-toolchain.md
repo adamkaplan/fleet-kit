@@ -40,3 +40,5 @@ vbm-jsonrpc, vbm-work, vbm-dispatcher (Apache-2.0), https://github.com/witt3rd/v
 - elan/CI installs the toolchain from `fsm/lean-toolchain` (`docs/plans/fleet-command-ci.workflow.yml.txt`).
 - Nothing here was verified with Lake: only static python tests ran.
 - A ranked static review of the sources against this toolchain (no compiler, all hypotheses): `docs/plans/lean-4-36-static-review.md`.
+
+First build checklist: `docs/plans/first-compile-runbook.md`.
