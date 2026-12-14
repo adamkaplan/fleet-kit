@@ -8493,6 +8493,68 @@ def decisions_view(fleet, config, repo=None, tier=None):
                                         repo, tier)
 
 
+_MAILBOX_NS = []
+
+
+def _mailbox_ns():
+    """fleetkit.core.mailbox_ns, resolved once. `load_module` only reaches bin/ and tools/, not the fleetkit/ package, so this is the one guarded
+    import of it (the same shape as the parts' `_fleetkit_*` loaders; listed in the dynamic-import table); the repository root is put on sys.path if the first import fails (the entry is run by path)."""
+    if _MAILBOX_NS:
+        return _MAILBOX_NS[0]
+    try:
+        found = __import__("fleetkit.core.mailbox_ns", fromlist=["current"])
+    except ImportError:
+        root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+        if root in sys.path:
+            raise
+        sys.path.insert(0, root)
+        found = __import__("fleetkit.core.mailbox_ns", fromlist=["current"])
+    _MAILBOX_NS.append(found)
+    return found
+
+
+class CrossNamespaceRefused(ValueError):
+    """A recipient scoped to another user's namespace (`<ns>:<name>` with ns not the caller's): never delivered, never rerouted."""
+
+
+def recipient_for_caller(name, environ=None):
+    """The bare recipient for the caller. A name with no `:` is returned unchanged (a local fleet's records are keyed by bare names, and a bare
+    name means the caller's own namespace: single-user installs need no config). A scoped name in the caller's namespace returns its bare agent
+    part; one in another namespace raises CrossNamespaceRefused; an invalid CW_USER_NAMESPACE raises NamespaceError (never a fallback)."""
+    if not isinstance(name, str):
+        raise TypeError("recipient name must be a string")
+    ns = _mailbox_ns()
+    mine = ns.current(environ)   # always checked, so an invalid CW_USER_NAMESPACE is loud even for a bare name
+    if ":" not in name:
+        return name
+    if ns.belongs(name, mine):
+        return ns.split(name)[1]
+    raise CrossNamespaceRefused("cross-namespace recipient refused: %s is not in namespace %s" % (name, mine))
+
+
+def _visible_to_caller(name, environ=None):
+    """True for a bare name (a local fleet's records are bare names, and a bare name means the caller's namespace) or a name in the caller's
+    namespace; False for another user's. A non-string name raises TypeError."""
+    try:
+        recipient_for_caller(name, environ)
+    except CrossNamespaceRefused:
+        return False
+    return True
+
+
+def _refuse_foreign_recipient(args, attr="name"):
+    """Rewrite args.<attr> to the bare recipient, or write the named error and return EXIT_USAGE (no delivery, no state write, no reroute)."""
+    value = getattr(args, attr, None)
+    if value is None:
+        return None
+    try:
+        setattr(args, attr, recipient_for_caller(value))
+    except (CrossNamespaceRefused, _mailbox_ns().NamespaceError) as err:
+        sys.stderr.write("%s: %s: %s\n" % (PROG, type(err).__name__, _one_line(str(err), 300)))
+        return EXIT_USAGE
+    return None
+
+
 def select_decisions(decisions, view):
     return decision_core.select_decisions(decisions, view)
 
@@ -8643,7 +8705,8 @@ def cmd_decisions(args, runner, now):
     if args.watch:
         return watch_decisions(state, now, clear=sys.stdout.isatty(), view=view)
     report = fresh_decisions(runner, now) if args.fresh else decisions_listing(state, now())
-    shown = dict(report, decisions=select_decisions(report["decisions"], view))
+    shown = dict(report, decisions=[d for d in select_decisions(report["decisions"], view)
+                                    if d.get("agent") is None or _visible_to_caller(d["agent"])])   # never another user's agent
     external = external_status_line(config, state, now()) if config else None
     hints = [] if report["stale"] else held_merge_order_hints(shown["decisions"], runner, now)
     if args.json:
@@ -13876,6 +13939,9 @@ def cmd_send(args, runner, now):
     """`send`, bounded as a whole by `send_timeout_seconds` (default 60 s): past it the command exits 1 saying the delivery did not finish, may
     still complete or have been cut off part way (the state is unknown), never a silent multi-minute wait. FAIL MODE: the timeout fails CLOSED
     (exit 1, "state unknown"): it never reports a delivery it did not see; an unreadable config falls OPEN to the default bound, and says so."""
+    refused = _refuse_foreign_recipient(args)   # a recipient in another user's namespace is refused before anything is sent or held
+    if refused is not None:
+        return refused
     try:
         seconds = load_config()["send_timeout_seconds"]
     except ConfigError as err:   # the command itself reports the config error below; the bound falls back to the default, and says so
@@ -14220,6 +14286,9 @@ def record_approval(engine, verdict, sender, recipient, repo, number):
 
 def cmd_report(args, runner, now):
     """PR 13: tell the one you report to what happened. Delivered like `send`; a progress report is a rider."""
+    refused = _refuse_foreign_recipient(args, "sender")   # an addressed name (--from) in another user's namespace is refused
+    if refused is not None:
+        return refused
     if relay_cli_done("report", {"state": getattr(args, "state", None), "text": " ".join(getattr(args, "text", None) or []).strip(), "issue": getattr(args, "issue", None)}):
         print("msg_cluster_" + uuid.uuid4().hex[:16])
         sys.stderr.write("%s: report delivered to the one you report to (cluster)\n" % PROG)
@@ -14399,6 +14468,9 @@ cmd_notice.ensure_on_use = True   # the daemon is alive when it runs
 
 
 def cmd_pending(args, runner, now):
+    refused = _refuse_foreign_recipient(args)
+    if refused is not None:
+        return refused
     engine, _, _ = build_engine(runner, now, "cli", writable=False)
     entry = engine.pending(args.name)
     if args.json:

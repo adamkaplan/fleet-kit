@@ -1,6 +1,6 @@
 # Per-user mailbox namespacing (inventory and design)
 
-Status: DESIGN ONLY. Nothing in this document is implemented yet. Examples use the generic users `alice` and `bob`.
+Status: the local switchboard verbs are enforced (see "Local enforcement"); the cloud, plugin and migration parts are design only. Examples use the generic users `alice` and `bob`.
 Lean exemption: wiring of a name prefix and an equality check on existing paths; no new lifecycle or state machine.
 
 Method: `bin/fleet-switchboard` is assembled from `bin/fleet-switchboard.parts`; this plan cites functions and files only, no line numbers.
@@ -84,3 +84,9 @@ Test plan (named cases):
 3. Q3: Should the hub refuse bare recipients immediately, or after one release of grace?
 4. Q4: Is a deliberate cross-namespace send ever allowed (an explicit allow-list), or never?
 5. Q5: Should the `<user>:awaiting-*` labels and the new mailbox namespace share the one `CW_USER_NAMESPACE` setting?
+
+## Local enforcement
+
+This slice (owner-ordered, switchboard authority path) enforces the namespace on the LOCAL switchboard verbs only. `recipient_for_caller` in `bin/fleet-switchboard` calls `fleetkit/core/mailbox_ns.py`: a bare name is returned unchanged (a local fleet's records are keyed by bare names, so single-user installs need no change), a scoped name in the caller's namespace becomes its bare agent part, and a scoped name in another namespace raises `CrossNamespaceRefused`. An invalid `CW_USER_NAMESPACE` raises `NamespaceError` and never falls back. `send`, `report` and `pending` refuse with the named error on stderr and the usage-error status, before any delivery or state write (so held-send keys are always bare). `decisions` lists only entries whose agent is bare or in the caller's namespace. Nothing is rerouted.
+
+Not in this slice: the cloud switchboard and its remote paths, plugins, the `<user>:awaiting-*` labels, a `legacy_namespace` setting and the loud warning for bare names, and any migration of existing records.
