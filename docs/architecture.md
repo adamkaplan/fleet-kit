@@ -356,6 +356,7 @@ fsm (lean-t03): `fleetkit/fsm/` is the generic I/O-free table engine (`table.py`
 fsm4 (S3): the conformance vectors are pinned and the slice plan is in `fleetkit/fsm4/__init__.py`; the vectors' checks are in `tests/switchboard/test_fleetkit_fsm4_data.py`.
 
 fsm4 (Lean adoption plan): the plan to check the governance FSM with Lean 4 lives in `docs/plans/lean-fsm-adoption.md`.
+per-user mailbox namespacing (design only, nothing implemented): `docs/plans/per-user-mailbox-namespacing.md`.
 
 fsm4 engine (S3a): `fleetkit/fsm4/model.py` and `step.py` are the pure governance host engine, its 840 vectors are pinned and checked for parity in `tests/switchboard/test_fleetkit_fsm4.py`; the slice plan stays in `fleetkit/fsm4/__init__.py`.
 
