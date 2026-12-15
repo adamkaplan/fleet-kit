@@ -25,7 +25,7 @@ WRITE = a recipient/mailbox/agent/pane name is put into a message or store. READ
 | `plugins/fleet-hooks/index.js` (agent-name checks, `cosOrdersPathOf`) | W/R | Treats `cos` and lane names as special; orders file for cos. |
 | `plugins/fleet-decisions-tui/decisions.mjs` | R | Sections by tier `cos`/`human`. |
 | `bin/cloud_client.py:send`, `report` | W | Pod-side client; posts `{sender, recipient, key, text}`. Cloud only. |
-| `bin/cloud_channel.py:handle` | W/R | Server decision: authenticates sender, checks `recipient` against `NAME`, stores via `inbox.put_if_absent(recipient, ...)`. Cloud only. |
+| `bin/cloud_channel.py:handle` | W/R | Server decision: authenticates sender, checks `recipient` against `RECIPIENT` (`name` or `<ns>:name`), resolves it through `inbox.resolve` (see Cloud enforcement), stores via `inbox.put_if_absent(resolved, ...)`. Cloud only. |
 | `bin/cloud_channel_server.py:make_server` (`POST /message`) | W | Listener in front of `handle`; `RESERVED` names refused. Cloud only. |
 | `bin/cloud_hub.py:Inbox.put_if_absent` | R/W | Looks the recipient up in the agents file by bare name and delivers to that session; dedupe key `(recipient, key)`. Cloud only. |
 | `bin/cloud_relay.py` (`POST /relay`, `/relay/pending`, `/relay/result/<id>`) and `cloud_relay_daemon.py` | W/R | pod -> hub -> daemon calls (report, prove, verdict, gates); pod is identified by its token. Cloud only. |
@@ -90,3 +90,27 @@ Test plan (named cases):
 This slice (owner-ordered, switchboard authority path) enforces the namespace on the LOCAL switchboard verbs only. `recipient_for_caller` in `bin/fleet-switchboard` calls `fleetkit/core/mailbox_ns.py`: a bare name is returned unchanged (a local fleet's records are keyed by bare names, so single-user installs need no change), a scoped name in the caller's namespace becomes its bare agent part, and a scoped name in another namespace raises `CrossNamespaceRefused`. An invalid `CW_USER_NAMESPACE` raises `NamespaceError` and never falls back. `send`, `report` and `pending` refuse with the named error on stderr and the usage-error status, before any delivery or state write (so held-send keys are always bare). `decisions` lists only entries whose agent is bare or in the caller's namespace. Nothing is rerouted.
 
 Not in this slice: the cloud switchboard and its remote paths, plugins, the `<user>:awaiting-*` labels, a `legacy_namespace` setting and the loud warning for bare names, and any migration of existing records.
+
+## Cloud enforcement
+
+Ordered by the owner. This slice enforces namespaces on the cloud switchboard server side: `cloud_channel.handle`, the hub's
+`POST /message` (through `cloud_channel_server`) and `cloud_hub.Inbox` (resolution and the dedupe key).
+
+- **Sender namespace (Q1).** Read from the sender's own agents-file record, field `namespace` (operator-set). A record without
+  one gets the server's `legacy_namespace` (env `FLEET_CLOUD_HUB_LEGACY_NAMESPACE`); unset means none.
+- **Scoped recipient `<ns>:<agent>`.** Delivered only when `<ns>` is the sender's namespace; otherwise HTTP 403
+  `cross-namespace recipient`, plus an audit line.
+- **Bare recipient (Q3).** Resolved first as `<sender-namespace>:<name>`. Only a sender whose namespace equals `legacy_namespace`
+  falls back to the bare key (one release, logged `DEPRECATED` warning), and never when that bare entry names another
+  namespace. A sender with no namespace and no `legacy_namespace` is refused: 403 `unscoped sender and recipient`.
+- **Q2/Q4.** Unscoped legacy mail belongs to `legacy_namespace` and is refused when none is set; a deliberate cross-namespace
+  send does not exist. Refusals are never silent and never rerouted: named error, audit line, non-zero status.
+- **Dedupe.** The `(recipient, key)` key uses the resolved scoped recipient. A bad namespace is 400 `invalid namespace: ...`, never 503.
+- **Operator action.** Add a `namespace` field to every agent record, for example `"alice-orch": {..., "namespace": "alice"}`
+  and a scoped entry `"alice:cos": {...}` (likewise `bob`). Until then a sender without it is refused with the 403 above and
+  a log line, unless `legacy_namespace` is set.
+- **Accepted exception.** `bin/cloud_channel.py` carries an inline copy of `normalize`, `scope` and `belongs` from
+  `fleetkit/core/mailbox_ns.py`, because the pod image ships `bin/` only. Owner: the cloud switchboard. Removal condition: the
+  image ships `fleetkit/`. `test_inline_helper_equals_core_helper` pins the two together.
+- **Not done (next slices):** the cloud relay endpoints, wake and notification delivery, plugins, and migration of existing
+  agents files. This slice is not the complete cloud story.
