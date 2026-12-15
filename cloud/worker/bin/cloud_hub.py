@@ -445,7 +445,7 @@ def make_hub(address, reviewer, inbox, audit, decisions_path=None, max_handlers=
             if body is None:
                 return
             try:
-                relay.result(self.path[len("/relay/result/"):], body)
+                relay.result(self.path[len("/relay/result/"):], body, relay.namespace_of(pod), pod)
             except cloud_relay.Refusal as err:
                 return self._deny(err.status, err.reason, pod)
             audit("relay result accepted status=%s" % cloud_channel._clean(body.get("status")))
@@ -465,7 +465,11 @@ def make_hub(address, reviewer, inbox, audit, decisions_path=None, max_handlers=
                     return
                 if pod != daemon:
                     return self._deny(403, "daemon credential only", pod)
-                return self._send(200, {"requests": relay.list_pending()})
+                try:
+                    listed = relay.list_pending(relay.namespace_of(pod), pod)
+                except cloud_relay.Refusal as err:
+                    return self._deny(err.status, err.reason, pod)
+                return self._send(200, {"requests": listed})
             if self.path != "/decisions":
                 return self._send(404, {"status": 404, "error": "not found"})
             header = self.headers.get("Authorization")
@@ -536,7 +540,7 @@ def serve(environ, reviewer=None, inbox=None, audit=None):
         raise ValueError("FLEET_CLOUD_HUB_DAEMON names a reserved agent (%s); the hub does not start" % ", ".join(sorted(RESERVED)))
     relay = None
     if daemon:   # the relay is on only when the daemon's agent name is set explicitly: no default name a pod could register as
-        relay = cloud_relay.Relay(lambda: _read_json(environ[AGENTS_ENV], {}) if environ.get(AGENTS_ENV) else {})
+        relay = cloud_relay.Relay(lambda: _read_json(environ[AGENTS_ENV], {}) if environ.get(AGENTS_ENV) else {}, legacy_namespace=environ.get(LEGACY_NS_ENV))
     make_hub(address, reviewer, inbox, audit or json_audit(), environ.get(DECISIONS_ENV), relay=relay, daemon=daemon or None, namespace=namespace).serve_forever()
     return True
 

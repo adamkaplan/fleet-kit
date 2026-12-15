@@ -114,3 +114,19 @@ Ordered by the owner. This slice enforces namespaces on the cloud switchboard se
   image ships `fleetkit/`. `test_inline_helper_equals_core_helper` pins the two together.
 - **Not done (next slices):** the cloud relay endpoints, wake and notification delivery, plugins, and migration of existing
   agents files. This slice is not the complete cloud story.
+
+## Relay enforcement
+
+Lookups of another principal's call or result by name or id (all in `bin/cloud_relay.py`, mirrored under `cloud/worker/bin/`):
+`Relay.submit` (`by_call` join by `(pod, call_id)`), `Relay.list_pending` (`GET /relay/pending`) and `Relay.result` (`POST /relay/result/<id>`, pending id).
+
+Enforced: a principal's namespace is its agents-file `namespace` (operator-set), else the hub's `FLEET_CLOUD_HUB_LEGACY_NAMESPACE`, else none.
+Entries record the namespace of the pod that placed them. A pod joining an entry outside its namespace, or the daemon answering an id outside its
+own namespace, gets 403 `cross-namespace recipient`, a warning log line, and the entry is left untouched. `GET /relay/pending` lists only the
+caller's namespace. A malformed `namespace` is refused 403. A principal with no namespace reaches only its own entries (a daemon with none lists only unscoped entries).
+
+Not enforced here: plugins, wake delivery, migration of existing agents files, and the `remote_server` token table (see open question).
+
+Operator fields: `namespace` in each agents-file record (pods and the daemon); the hub's legacy-namespace setting.
+
+OPEN QUESTION: `fleetkit/switchboard/remote_server.py` / `remote_client.py` / `remote_auth.py` were not changed in this slice; the token-table `namespace` field is not yet added. Remaining remote-channel paths are untouched and need a follow-up; one daemon credential serving several users needs an owner decision (today it serves exactly one namespace).
