@@ -13,4 +13,3 @@ pub mod json;
 pub mod registry;
 pub mod scopedcosthread;
 pub mod vectors;
-// first-compile probe: removed in round 2
