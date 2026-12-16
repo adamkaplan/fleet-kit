@@ -28,7 +28,7 @@ def replayFile (path : String) : IO UInt32 := do
 partial def serve (stdin : IO.FS.Stream) (stdout : IO.FS.Stream) : IO Unit := do
   let line ← stdin.getLine
   if line.isEmpty then return
-  let t := line.trim
+  let t := line.trimAscii.toString
   if t.isEmpty then serve stdin stdout
   else
     let (resp, stop) := FleetKernel.handleLine t

@@ -19,7 +19,7 @@ open FleetCommandFsm.CompletedLedger
 
 def objFields (j : Json) : Except String (List (String × Json)) :=
   match j with
-  | Json.obj kvs => .ok (kvs.fold (fun acc k v => acc ++ [(k, v)]) [])
+  | Json.obj kvs => .ok kvs.toList
   | _ => .error "expected an object"
 
 def onlyKeys (j : Json) (allowed : List String) : Except String Unit := do
