@@ -1,8 +1,7 @@
 /-!
 InitiativeFsm: Lean model of the per-initiative zero-LLM wake decision (hybrid model: roles repo and lane).
 Transcribed from fleetkit/fsm4/initiative.py, which is only the executable oracle for the differential gate against
-the compiled fleet-kernel. Lean has never been run on this file (no toolchain in the authoring sandbox); the proofs
-are NOT checked. See docs/plans/initiative-fsm-interpretation.md for every ASSUMED meaning.
+the compiled fleet-kernel. See docs/plans/initiative-fsm-interpretation.md for every ASSUMED meaning.
 -/
 namespace FleetKitFsm.InitiativeFsm
 
@@ -160,7 +159,22 @@ def step (p : Params) (s : State) (e : Event) : State × List Effect :=
       else if s1.phase = Phase.Waiting || s1.phase = Phase.Escalated then ({ s1 with pending := false }, r.fx)
       else (s1, r.fx)
 
--- Theorem statements.
+private theorem settle_fields (s : State) :
+    (settle s).role = s.role ∧ (settle s).krs = s.krs ∧
+    (settle s).budgetUsed = s.budgetUsed ∧ (settle s).pending = s.pending := by
+  cases h : s.phase <;> simp [settle, h]
+
+private theorem awake_role (p : Params) (s : State) (e : Event) :
+    (coreAwake p s e).2.role = s.role := by
+  cases e <;> simp only [coreAwake, krEvent] <;> repeat' first | rfl | split
+
+private theorem not_done_of_not_quiet (s : State) (h : noOpen s = false) :
+    allDone s = false := by
+  simp [noOpen, hasOpen] at h
+  simp [allDone]
+  intro ne
+  obtain ⟨kr, mem⟩ := h ne
+  exact ⟨kr, .open, mem, by decide⟩
 
 /-- (1) Active, some KR open, no open dependency: the step leaves a future wake.
     Sleeping is EXCLUDED on purpose: it is the deliberate quiet state the owner asked for (no KR is open there),
@@ -169,18 +183,60 @@ theorem no_silent_idle_when_unblocked (p : Params) (s : State) (e : Event)
     (hA : s.phase = Phase.Active) (hD : s.deps = []) :
     let r := step p s e
     r.1.phase = Phase.Active → hasOpen r.1 = true → (r.1.pending = true ∨ hasFuture r.2 = true) := by
-  -- PENDING PROOF: no_silent_idle_when_unblocked -- unfold step; the liveness branch adds ScheduleSelfWake whenever Active, not pending, no future effect
-  sorry -- PENDING PROOF
+  -- Normalize the unblocked input before abstracting over the event result.
+  have input : { s with deps := [] } = s := by rw [← hD]
+  rw [← input]
+  simp only [step, core, hA, reduceCtorEq, ite_false, Bool.false_eq_true]
+  generalize coreAwake p { s with deps := [], phase := Phase.Active } e = r
+  generalize settle r.2 = t
+  split
+  · simp
+  split
+  · simp
+  split
+  · exact fun _ _ => Or.inl rfl
+  · rename_i noSchedule
+    split
+    · rename_i waiting
+      intro active
+      change t.phase = Phase.Active at active
+      simp [active] at waiting
+    · intro active _
+      cases hp : t.pending <;> cases hf : hasFuture r.1 <;> simp_all
 
 /-- (2) Role lane: every KR done (at least one): retire. (A Retired input already is Retired.) -/
 theorem auto_retire_when_all_krs_done (p : Params) (s : State) (e : Event)
     (hL : s.role = Role.lane) (hr : s.phase ≠ Phase.Retired) (hi : s.phase ≠ Phase.Sleeping)
     (h : allDone (core p s e).s = true) :
     (step p s e).1.phase = Phase.Retired ∧ (step p s e).2 = [Effect.Retire] := by
-  -- PENDING PROOF: auto_retire_when_all_krs_done -- settle keeps krs, so allDone holds and step takes the retire branch
-  sorry -- PENDING PROOF
+  simp only [core, hi, ite_false] at h
+  have done : allDone (settle (coreAwake p s e).2) = true := by
+    simpa only [allDone, (settle_fields _).2.1] using h
+  simp [step, hr, core, hi, (settle_fields _).1, awake_role, hL, done]
 
 def selfWakes (fx : List Effect) : Nat := (fx.filter (fun e => e = Effect.Wake Channel.SelfScheduled)).length
+
+private theorem sleeping_fields (s : State) (e : Event) :
+    (coreSleeping s e).s.budgetUsed ≤ s.budgetUsed ∧
+    (coreSleeping s e).s.pending = s.pending ∧
+    selfWakes (coreSleeping s e).fx = 0 ∧
+    Effect.ScheduleSelfWake ∉ (coreSleeping s e).fx := by
+  cases e <;> simp [coreSleeping, isKrEvent, krEvent, selfWakes] <;>
+    split <;> simp
+
+private theorem core_budget (p : Params) (s : State) (e : Event)
+    (h : s.budgetUsed ≤ p.selfWakeBudget) :
+    (core p s e).s.budgetUsed ≤ p.selfWakeBudget ∧
+    (selfWakes (core p s e).fx = 1 → s.budgetUsed < p.selfWakeBudget) := by
+  unfold core
+  split
+  · obtain ⟨le, _, zero, _⟩ := sleeping_fields s e
+    dsimp only
+    split <;> try split
+    all_goals simp [zero, Nat.le_trans le h]
+  · dsimp only
+    cases e <;> simp only [coreAwake, krEvent] <;>
+      repeat' first | (simp [selfWakes, h]; done) | split | exact ⟨by assumption, fun _ => by assumption⟩
 
 /-- (3) A step emits a SelfScheduled wake only if budgetUsed < budget, and then budgetUsed grows by one;
     only WindowRolled lowers it. -/
@@ -188,8 +244,26 @@ theorem bounded_self_wake_budget (p : Params) (s : State) (e : Event)
     (h : s.budgetUsed ≤ p.selfWakeBudget) :
     (step p s e).1.budgetUsed ≤ p.selfWakeBudget ∧
     (selfWakes (step p s e).2 = 1 → s.budgetUsed < p.selfWakeBudget) := by
-  -- PENDING PROOF: bounded_self_wake_budget -- case on e; only SelfWakeFired increments, guarded by the budget test
-  sorry -- PENDING PROOF
+  obtain ⟨bound, wake⟩ := core_budget p s e h
+  have append (fx : List Effect) : selfWakes (fx ++ [Effect.ScheduleSelfWake]) = selfWakes fx := by
+    simp [selfWakes]
+  unfold step
+  split
+  · simp [h, selfWakes]
+  · dsimp only
+    generalize core p s e = r at *
+    split
+    · exact ⟨bound, wake⟩
+    · have le : (if r.skip then r.s else settle r.s).budgetUsed ≤ p.selfWakeBudget := by
+        split <;> simp [bound, (settle_fields _).2.2.1]
+      generalize (if r.skip then r.s else settle r.s) = t at *
+      split
+      · simp [le, selfWakes]
+      split
+      · simp [le, selfWakes]
+      split
+      · exact ⟨le, fun h1 => wake ((append r.fx).symm.trans h1)⟩
+      split <;> exact ⟨le, wake⟩
 
 /-- (4) The strike that reaches the limit escalates once; an Escalated state emits no self wake
     for SelfWakeFired or ProgressObserved. -/
@@ -200,16 +274,24 @@ theorem escalation_terminates_stall_loop (p : Params) (s : State)
     (∀ s', s'.phase = Phase.Escalated → s'.krs = s.krs →
       (step p s' Event.SelfWakeFired).2 = [Effect.NoOp] ∧
       (step p s' (Event.ProgressObserved false)).2 = [Effect.NoOp]) := by
-  -- PENDING PROOF: escalation_terminates_stall_loop -- unfold step/coreAwake; the non-Active branch returns NoOp
-  sorry -- PENDING PROOF
+  have hd := not_done_of_not_quiet s hK
+  unfold noOpen hasOpen at hK
+  unfold allDone at hd
+  refine ⟨?_, ?_, ?_⟩
+  · simp [step, core, coreAwake, hA, hS, settle, allDone, noOpen, hasOpen, hd, hK]
+  · simp [step, core, coreAwake, hA, hS, settle, allDone, noOpen, hasOpen, hd, hK]
+  · intro t ht hk
+    simp [step, core, coreAwake, ht, settle, allDone, noOpen, hasOpen, hk, hd, hK]
 
 /-- (5) Resolving the last open dependency of a Waiting initiative activates it with a Targeted wake. -/
 theorem dep_event_unblocks_automatically (p : Params) (s : State) (d : Nat)
     (hW : s.phase = Phase.Waiting) (hD : s.deps = [d]) (hK : noOpen s = false) :
     (step p s (Event.DepResolved d)).1.phase = Phase.Active ∧
     Effect.Wake Channel.Targeted ∈ (step p s (Event.DepResolved d)).2 := by
-  -- PENDING PROOF: dep_event_unblocks_automatically -- deps becomes [], settle gives Active, effects start with the Targeted wake
-  sorry -- PENDING PROOF
+  have hd := not_done_of_not_quiet s hK
+  unfold noOpen hasOpen at hK
+  unfold allDone at hd
+  simp [step, core, coreAwake, hW, hD, settle, afterWait, allDone, noOpen, hasOpen, hd, hK, hasFuture]
 
 /-- (6) Role repo, at least one KR, none open: Sleeping with the Sleep effect, never Retired. -/
 theorem repo_sleeps_when_all_done_or_blocked (p : Params) (s : State) (e : Event)
@@ -217,8 +299,10 @@ theorem repo_sleeps_when_all_done_or_blocked (p : Params) (s : State) (e : Event
     (h : noOpen (core p s e).s = true) :
     (step p s e).1.phase = Phase.Sleeping ∧ (step p s e).2 = [Effect.Sleep] ∧
     (step p s e).1.phase ≠ Phase.Retired := by
-  -- PENDING PROOF: repo_sleeps_when_all_done_or_blocked -- the lane test fails for repo, so step takes the sleep branch
-  sorry -- PENDING PROOF
+  simp only [core, hi, ite_false] at h
+  have quiet : noOpen (settle (coreAwake p s e).2) = true := by
+    simpa only [noOpen, hasOpen, (settle_fields _).2.1] using h
+  simp [step, hr, core, hi, (settle_fields _).1, awake_role, hR, quiet]
 
 /-- (7) In Sleeping the state has no pending wake and no step from Sleeping that stays asleep produces a self wake
     (zero timer: no scheduled wake exists while Sleeping). -/
@@ -227,7 +311,25 @@ theorem sleeping_has_no_scheduled_wake (p : Params) (s : State) (e : Event)
     ((step p s e).1.phase = Phase.Sleeping →
       (step p s e).1.pending = false ∧ selfWakes (step p s e).2 = 0 ∧
       Effect.ScheduleSelfWake ∉ (step p s e).2) := by
-  -- PENDING PROOF: sleeping_has_no_scheduled_wake -- inert events return NoOp, the sleep branch sets pending false
-  sorry -- PENDING PROOF
+  obtain ⟨_, pending, zero, absent⟩ := sleeping_fields s e
+  have fields : (core p s e).s.pending = false ∧ selfWakes (core p s e).fx = 0 ∧
+      Effect.ScheduleSelfWake ∉ (core p s e).fx := by
+    simp only [core, hS, ite_true]
+    split <;> try split
+    all_goals exact ⟨pending.trans hP, zero, absent⟩
+  simp only [step, hS, reduceCtorEq, ite_false]
+  generalize core p s e = r at *
+  split
+  · exact fun _ => fields
+  · have hp : (if r.skip then r.s else settle r.s).pending = false := by
+      split <;> simp [fields.1, (settle_fields _).2.2.2]
+    generalize (if r.skip then r.s else settle r.s) = t at *
+    split
+    · simp
+    split
+    · simp [selfWakes]
+    split
+    · simp_all
+    split <;> simp [hp, fields.2.1, fields.2.2]
 
 end FleetKitFsm.InitiativeFsm
