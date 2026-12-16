@@ -73,7 +73,7 @@ def decodeState (j : Json) : Except String State := do
 
 def encodeState (s : State) : Json :=
   Json.mkObj [("queue", Json.arr (s.queue.map encodeItem).toArray),
-              ("seen", Json.arr (s.seen.map (fun n => Json.num n)).toArray)]
+              ("seen", Json.arr (s.seen.map (fun (n : Nat) => Json.num n)).toArray)]
 
 def decodeAction (j : Json) : Except String Action := do
   let kind ← strField j "kind"

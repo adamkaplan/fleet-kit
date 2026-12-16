@@ -59,7 +59,7 @@ def natListField (j : Json) (k : String) : Except String (List Nat) := do
   decodeList (← field j k) decodeNat
 
 def encodeNats (xs : List Nat) : Json :=
-  Json.arr (xs.map (fun n => Json.num n)).toArray
+  Json.arr (xs.map (fun (n : Nat) => Json.num n)).toArray
 
 -- Status is the exact lowercase string of the vectors.
 def decodeStatus (s : String) : Except String Status :=

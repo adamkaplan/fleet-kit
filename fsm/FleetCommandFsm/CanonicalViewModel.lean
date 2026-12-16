@@ -375,7 +375,7 @@ theorem ui_is_pure_projection (s : State) :
   | showHome => intro _; rfl
   | showGraph i =>
     intro _
-    unfold step
+    simp only [step]
     split <;> rfl
   | load m => intro h; exact absurd rfl (h m)
 

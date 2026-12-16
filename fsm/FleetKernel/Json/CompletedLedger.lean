@@ -80,7 +80,7 @@ def decodeState (j : Json) : Except String State := do
 
 def encodeState (s : State) : Json :=
   Json.mkObj [("ledger", Json.arr (s.ledger.map encodeEntry).toArray),
-              ("live", Json.arr (s.live.map (fun n => Json.num n)).toArray)]
+              ("live", Json.arr (s.live.map (fun (n : Nat) => Json.num n)).toArray)]
 
 def decodeAction (j : Json) : Except String Action := do
   let kind ← strField j "kind"
@@ -106,7 +106,7 @@ def idEffect (k : String) (i : Nat) : Json :=
   Json.mkObj [("id", Json.num i), ("kind", Json.str k)]
 
 def idsEffect (k : String) (ids : List Nat) : Json :=
-  Json.mkObj [("ids", Json.arr (ids.map (fun n => Json.num n)).toArray), ("kind", Json.str k)]
+  Json.mkObj [("ids", Json.arr (ids.map (fun (n : Nat) => Json.num n)).toArray), ("kind", Json.str k)]
 
 def encodeEffect : Effect → Json
   | .appended i => idEffect "appended" i
