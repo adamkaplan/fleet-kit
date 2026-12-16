@@ -4871,7 +4871,7 @@
     },
     {
       "action": {
-        "d": "zz",
+        "d": "d99",
         "kind": "DepResolved"
       },
       "expected": {
@@ -5419,7 +5419,7 @@
     },
     {
       "action": {
-        "k": "zz",
+        "k": "k99",
         "kind": "KrBlocked"
       },
       "expected": {
@@ -5821,7 +5821,7 @@
     },
     {
       "action": {
-        "k": "zz",
+        "k": "k99",
         "kind": "KrReopened"
       },
       "expected": {
@@ -6272,7 +6272,7 @@
     },
     {
       "action": {
-        "d": "zz",
+        "d": "d99",
         "kind": "DepResolved"
       },
       "expected": {
