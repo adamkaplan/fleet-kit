@@ -312,7 +312,7 @@ theorem step_refuse (s : State) (a : Action) (eff : Effect)
     (hr : react s a = (getSlot s a.tier, s.orders, eff)) : step s a = (s, [eff]) := by
   unfold step
   rw [hr]
-  simp [setSlot_getSlot, withOrders_self]
+  simp only [setSlot_getSlot]
 
 theorem submit_open (s : State) (t : Tier) (x : Exc) (v : Nat) (h : getSlot s t = some x)
     (hs : x.submitted = false) (hv : x.ver = v) :

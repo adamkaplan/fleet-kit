@@ -10,6 +10,7 @@ use fleet_command_core::initiativeprogress;
 use fleet_command_core::scopedcosthread;
 use fleet_command_views::Panel;
 
+pub mod fleet_kernel_client;
 pub mod snapshot_json;
 
 #[derive(Clone, Debug, PartialEq)]
