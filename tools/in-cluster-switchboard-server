@@ -1073,6 +1073,52 @@ class FloorHttpReceiptStore:
 
 FLOOR_DRAIN_LOCK = threading.Lock()
 FLOOR_ACK_MAX_PER_CALL = 50
+FLOOR_STAGED_RIDERS_MAX = 1000
+_THREAD_LOCK_STATE = threading.local()
+
+
+def _current_thread_holds_state_lock(state=None):
+    """True only if THIS thread holds STATE_LOCK (never leaks across ThreadingHTTPServer threads)."""
+    if getattr(_THREAD_LOCK_STATE, "in_state_lock", False):
+        return True
+    return (state is not None) and (state is not V1_STATE) and bool(state.get("_in_state_lock"))
+
+
+def _check_rider_delivered(eng, sender, full_fact_key, sdir):
+    """Check whether a staged rider's key is confirmed in supervisor delivered_keys without re-staging."""
+    if not hasattr(eng, "delivered_keys"):
+        return False
+    boss_sid = None
+    disc = getattr(eng, "discovery", None)
+    if disc is None and hasattr(eng, "discover"):
+        try:
+            disc = eng.discover(time.time())
+        except Exception:
+            disc = None
+    if disc is not None:
+        agents = getattr(disc, "agents", None) or {}
+        me = agents.get(sender)
+        boss_name = None
+        if me is not None and isinstance(getattr(me, "fleet", None), dict):
+            boss_name = me.fleet.get("reports_to")
+        if not boss_name:
+            crec_p = _safe_cloud_record_path(sdir, sender)
+            if crec_p is not None and crec_p.is_file():
+                try:
+                    loaded = json.loads(crec_p.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        boss_name = loaded.get("reports_to")
+                except (OSError, ValueError):
+                    boss_name = None
+        if boss_name and boss_name in agents:
+            boss_sid = getattr(agents[boss_name], "session_id", None)
+    if not boss_sid:
+        return False
+    try:
+        delivered, _complete = eng.delivered_keys(boss_sid, time.time() - REPORT_DEDUP_WINDOW_SECONDS)
+        return bool(delivered and full_fact_key in delivered)
+    except Exception:
+        return False
 
 
 def ack_floor_receipts_for_pane_messages(receipt_store, acked_messages, ack_fn=None, max_acks=None):
@@ -1080,9 +1126,13 @@ def ack_floor_receipts_for_pane_messages(receipt_store, acked_messages, ack_fn=N
     if receipt_store is None or not acked_messages:
         return 0
     cap = FLOOR_ACK_MAX_PER_CALL if max_acks is None else max(1, int(max_acks))
+    msgs = list(acked_messages)
+    if len(msgs) > cap:
+        log_line("floor_ack_cap_hit", total=len(msgs), cap=cap, cap_name="FLOOR_ACK_MAX_PER_CALL")
+        msgs = msgs[:cap]
     do_ack = ack_fn if ack_fn is not None else receipt_store.ack
     acked = 0
-    for m in list(acked_messages)[:cap]:
+    for m in msgs:
         fr = m.get("floor_receipt") if isinstance(m, dict) else None
         if not isinstance(fr, dict):
             continue
@@ -1122,10 +1172,8 @@ def drain_pending_floor_reports(receipt_store, eng, state_dir=None, v1_state=Non
             return {"drained": 0, "acked": 0, "enqueued": 0, "error": str(err)[:160]}
         if not isinstance(facts, list):
             return {"drained": 0, "acked": 0, "enqueued": 0, "error": "malformed pending_facts"}
-        if len(facts) > cap:
-            log_line("floor_drain_cap_hit", total=len(facts), cap=cap)
-            facts = facts[:cap]
         drained = acked = enqueued = 0
+        do_ack = ack_fn if ack_fn is not None else receipt_store.ack
         with STATE_LOCK:
             outbox = st.setdefault("pane_outbox", [])
             in_outbox = {
@@ -1133,7 +1181,52 @@ def drain_pending_floor_reports(receipt_store, eng, state_dir=None, v1_state=Non
                 for m in outbox if isinstance(m, dict) and isinstance(m.get("floor_receipt"), dict)
             }
             staged_riders = set(st.setdefault("staged_floor_riders", set()))
+        report_progress = tuple(getattr(ENGINE_REF.get("sb_mod"), "REPORT_PROGRESS", ("working", "paused", "withdrawn")))
+        # Partition before capping (ReceiverContinuity.lean `selectDrainBatch`) so >cap pending riders
+        # never starve later attention reports across the bounded fetch.
+        attn_facts = []
+        unstaged_rider_facts = []
+        staged_rider_facts = []
         for f in facts:
+            if not isinstance(f, dict):
+                continue
+            f_sender = str(f.get("sender") or "").strip()
+            f_session = str(f.get("session") or "").strip()
+            f_rid = str(f.get("id") or "").strip()
+            f_status = str(f.get("status") or "done").strip()
+            f_kind = str(f.get("kind") or "").strip()
+            is_rider = (f_kind == "rider") or (f_status in report_progress)
+            if (f_sender, f_session, f_rid) in staged_riders:
+                staged_rider_facts.append(f)
+            elif is_rider:
+                unstaged_rider_facts.append(f)
+            else:
+                attn_facts.append(f)
+        # 1) Reconcile already-staged riders: durably ack & evict ONLY on confirmed supervisor delivery
+        #    (ReceiverContinuity.lean `stagedRiderStep`). Lost ack leaves the rider un-evicted for retry.
+        for f in staged_rider_facts[:cap]:
+            sender = str(f.get("sender") or "").strip()
+            session = str(f.get("session") or "").strip()
+            rid = str(f.get("id") or "").strip()
+            if not sender or not rid:
+                continue
+            fk = str(f.get("fact_key") or hashlib.sha256(f"{sender}:{session}:{rid}".encode("utf-8")).hexdigest()[:16])
+            full_fact_key = f"report:{sender}:{fk}"
+            if _check_rider_delivered(eng, sender, full_fact_key, sdir):
+                try:
+                    do_ack(sender, session, rid)
+                    acked += 1
+                    with STATE_LOCK:
+                        st.setdefault("staged_floor_riders", set()).discard((sender, session, rid))
+                    staged_riders.discard((sender, session, rid))
+                except Exception as err:
+                    log_line("floor_report_ack_error", sender=sender, report_id=rid, error=str(err)[:160])
+        # 2) Prioritize attention facts ahead of unstaged riders under the per-pass cap.
+        active_facts = attn_facts + unstaged_rider_facts
+        if len(active_facts) > cap:
+            log_line("floor_drain_cap_hit", total=len(active_facts), cap=cap, cap_name="FLOOR_DRAIN_MAX_PER_PASS")
+            active_facts = active_facts[:cap]
+        for f in active_facts:
             if not isinstance(f, dict):
                 continue
             sender = str(f.get("sender") or "").strip()
@@ -1185,10 +1278,14 @@ def drain_pending_floor_reports(receipt_store, eng, state_dir=None, v1_state=Non
                 continue
             if not sent:
                 # Hold, rider, or defer_dedup_unavailable: NEVER ack in Floor PG!
-                # Track staged riders so subsequent 30s passes do not re-append duplicate report-riders.json entries.
+                # Track staged riders (bounded) so subsequent 30s passes do not re-append duplicate report-riders.json entries.
                 if action == "rider":
                     with STATE_LOCK:
-                        st.setdefault("staged_floor_riders", set()).add((sender, session, rid))
+                        sr = st.setdefault("staged_floor_riders", set())
+                        if len(sr) < FLOOR_STAGED_RIDERS_MAX:
+                            sr.add((sender, session, rid))
+                        else:
+                            log_line("floor_staged_riders_cap_hit", cap=FLOOR_STAGED_RIDERS_MAX)
                     staged_riders.add((sender, session, rid))
                 continue
             tagged = False
@@ -1241,7 +1338,12 @@ def configure_floor_continuity(v1_state, expected_secret, floor_url=None, state_
         receipt_store=store, binding_lookup_fn=store.lookup_binding,
     )
     def _on_pane_ack(acked_msgs):
-        if v1_state.get("_in_state_lock"):
+        if getattr(_THREAD_LOCK_STATE, "in_state_lock", False):
+            if getattr(_THREAD_LOCK_STATE, "pending_acks", None) is None:
+                _THREAD_LOCK_STATE.pending_acks = []
+            _THREAD_LOCK_STATE.pending_acks.append((store, list(acked_msgs)))
+            return 0
+        if v1_state is not V1_STATE and v1_state.get("_in_state_lock"):
             v1_state.setdefault("_pending_floor_acks", []).append((store, list(acked_msgs)))
             return 0
         return ack_floor_receipts_for_pane_messages(store, acked_msgs)
@@ -1323,11 +1425,8 @@ def handle_v1_report_durable(auth, body, headers, state, state_dir=None, eng=Non
     report_id = _header_ci(headers, "X-Switchboard-Report-Id")[:128]
     key = f"{sender}:{session}:{report_id}" if report_id else ""
     report_key = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16] if key else None
-    if state.get("_in_state_lock"):
-        pane_state = state.get("pane_state")
-    else:
-        with STATE_LOCK:
-            pane_state = dict(state.get("pane_state") or {}) if isinstance(state.get("pane_state"), dict) else None
+    with STATE_LOCK:
+        pane_state = dict(state.get("pane_state") or {}) if isinstance(state.get("pane_state"), dict) else None
     is_local_pane = (
         not crec_path.is_file()
         and isinstance(pane_state, dict)
@@ -1407,15 +1506,14 @@ def handle_v1_report_durable(auth, body, headers, state, state_dir=None, eng=Non
             log_line("v1_action_error", route="/v1/report", error="malformed receipt commit response")
             return 503, {"error": "malformed receipt commit response"}
         report_entry = {"from": sender, "session": session, "status": st, "text": text, "repo": (body or {}).get("repo")}
-        if state.get("_in_state_lock"):
+        with STATE_LOCK:
             state.setdefault("reports", []).append(report_entry)
-        else:
-            with STATE_LOCK:
-                state.setdefault("reports", []).append(report_entry)
-        # Lock-order safe immediate drain: if called inside Handler.do_POST (holding STATE_LOCK),
-        # defer drain until after STATE_LOCK is released to prevent STATE_LOCK <-> FLOOR_DRAIN_LOCK deadlock.
+        # Lock-order safe immediate drain: if THIS thread holds STATE_LOCK, defer drain until after
+        # STATE_LOCK is released to prevent STATE_LOCK <-> FLOOR_DRAIN_LOCK deadlock (R-CODE-4).
         if not state.get("_defer_auto_drain"):
-            if state.get("_in_state_lock"):
+            if getattr(_THREAD_LOCK_STATE, "in_state_lock", False):
+                _THREAD_LOCK_STATE.pending_drain = (receipt_store, eng, sdir, sup_hint)
+            elif state is not V1_STATE and state.get("_in_state_lock"):
                 state["_pending_immediate_drain"] = (receipt_store, eng, sdir, sup_hint)
             else:
                 try:
@@ -1501,11 +1599,8 @@ def handle_v1_report_durable(auth, body, headers, state, state_dir=None, eng=Non
                 log_line("v1_action_error", route="/v1/report", error=("receipt store write failed: " + str(err))[:200])
                 return 503, {"error": "durable receipt store write failed"}
         report_entry = {"from": sender, "session": session, "status": st, "text": text, "repo": (body or {}).get("repo")}
-        if state.get("_in_state_lock"):
+        with STATE_LOCK:
             state.setdefault("reports", []).append(report_entry)
-        else:
-            with STATE_LOCK:
-                state.setdefault("reports", []).append(report_entry)
         log_line("v1_report_executed", sender=sender, state=st, outcome=outcome)
         if sb_mod is not None and st in ("question", "blocked", "withdrawn") and getattr(eng, "discovery", None) is not None:
             refresh_decisions(eng, sb_mod)
@@ -2025,13 +2120,17 @@ def main():
             pending_drain = None
             pending_acks = []
             with STATE_LOCK:
-                V1_STATE["_in_state_lock"] = True
+                _THREAD_LOCK_STATE.in_state_lock = True
+                _THREAD_LOCK_STATE.pending_drain = None
+                _THREAD_LOCK_STATE.pending_acks = []
                 try:
                     code, ans = cf_mod.handle_switchboard_v1("POST", self.path, dict(self.headers), body, expected_secret, state=V1_STATE)
-                    pending_drain = V1_STATE.pop("_pending_immediate_drain", None)
-                    pending_acks = V1_STATE.pop("_pending_floor_acks", [])
+                    pending_drain = _THREAD_LOCK_STATE.pending_drain
+                    pending_acks = list(_THREAD_LOCK_STATE.pending_acks)
                 finally:
-                    V1_STATE["_in_state_lock"] = False
+                    _THREAD_LOCK_STATE.in_state_lock = False
+                    _THREAD_LOCK_STATE.pending_drain = None
+                    _THREAD_LOCK_STATE.pending_acks = []
                 if path in ("/v1/send", "/v1/pane-ack") and code == 200:
                     try:
                         caller = cf_mod.verify_switchboard_auth(dict(self.headers).get("X-Switchboard-Auth"), expected_secret)["agent"]

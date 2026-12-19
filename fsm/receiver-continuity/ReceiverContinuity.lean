@@ -574,6 +574,64 @@ def toDedupHistory : SyntheticStoreHistory -> DedupHistoryState
 theorem unsynced_wiped_history_defers (rows : List OutboxRow) (fk : FactKey) :
     drainDecision rows fk (toDedupHistory .unsynced) = (rows, .deferred) := rfl
 
+/-- Staged rider reconciliation outcome on a subsequent drain pass:
+    `(shouldRestage, shouldAck, shouldEvict)`.
+    - Undelivered staged rider: never re-staged, never acked, never evicted.
+    - Delivered staged rider with durable ack succeeding: acked and evicted.
+    - Delivered staged rider with lost/failed ack: ack attempted, NOT evicted (survives retry/restart). -/
+def stagedRiderStep (delivered ackSucceeded : Bool) : Bool × Bool × Bool :=
+  match delivered, ackSucceeded with
+  | false, _ => (false, false, false)
+  | true, true => (false, true, true)
+  | true, false => (false, true, false)
+
+theorem staged_rider_not_restaged_before_delivery (ackOk : Bool) :
+    stagedRiderStep false ackOk = (false, false, false) := rfl
+
+theorem delivered_rider_acks_and_evicts :
+    stagedRiderStep true true = (false, true, true) := rfl
+
+theorem rider_never_evicted_on_lost_ack :
+    stagedRiderStep true false = (false, true, false) := rfl
+
+/-- Bounded drain batch selection prioritizes attention facts ahead of staged riders so
+    >cap pending riders cannot starve later attention reports. -/
+inductive PendingKind where
+  | attention
+  | unstagedRider
+  | stagedRider
+  deriving DecidableEq, Repr
+
+def pendingPriority : PendingKind -> Nat
+  | .attention => 0
+  | .unstagedRider => 1
+  | .stagedRider => 2
+
+def selectDrainBatch (cap : Nat) (facts : List (FactKey × PendingKind)) : List (FactKey × PendingKind) :=
+  let attn := facts.filter (fun p => p.2 == .attention)
+  let unstaged := facts.filter (fun p => p.2 == .unstagedRider)
+  let staged := facts.filter (fun p => p.2 == .stagedRider)
+  (attn ++ unstaged ++ staged).take cap
+
+theorem attention_precedes_staged_riders_in_bounded_batch
+    (cap : Nat) (a : FactKey) (riders : List (FactKey × PendingKind))
+    (hcap : cap ≥ 1)
+    (hr : ∀ p ∈ riders, p.2 = .stagedRider) :
+    (a, .attention) ∈ selectDrainBatch cap (riders ++ [(a, .attention)]) := by
+  have hrf : riders.filter (fun p => p.2 == .attention) = [] := by
+    induction riders with
+    | nil => rfl
+    | cons hd tl ih =>
+      have hhd : hd.2 = .stagedRider := hr hd (List.mem_cons_self ..)
+      have htl : ∀ p ∈ tl, p.2 = .stagedRider := fun p hp => hr p (List.mem_cons_of_mem _ hp)
+      simp [List.filter, hhd, ih htl]
+      rfl
+  unfold selectDrainBatch
+  rw [List.filter_append, hrf]
+  cases cap with
+  | zero => omega
+  | succ k => simp
+
 end ReceiverContinuity
 
 end

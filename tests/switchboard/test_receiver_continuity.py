@@ -879,3 +879,172 @@ class TestReceiverContinuity(Base):
                 # handle_on_v1_action returns early on /v1/report when on_v1_report is callable.
                 sv_mod.handle_on_v1_action("/v1/report", {"agent": "w1"}, {"status": "done", "text": "x"}, wiped_state)
                 dummy_eng.report.assert_not_called()
+
+    def test_concurrent_thread_local_lock_state_no_leakage_or_stranded_drain(self):
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "cloud").mkdir(parents=True)
+            (Path(td) / "cloud" / "w-conc.json").write_text(json.dumps({
+                "worker": "w-conc", "backend": "floor", "session": "ses_conc", "reports_to": "cos",
+            }), encoding="utf-8")
+            a_holding = threading.Event()
+            b_in_commit = threading.Event()
+            b_saw_lock_flag = []
+            drain_called = []
+
+            class _ConcStore:
+                def claim(self, sender, session, rid, digest, fk, supervisor="", status="", text="", issue=""):
+                    # Wait until Thread A is actively holding STATE_LOCK with in_state_lock=True.
+                    self.assert_ok = a_holding.wait(timeout=5)
+                    b_saw_lock_flag.append(sv_mod._current_thread_holds_state_lock(sv_mod.V1_STATE))
+                    return {"outcome": "claimed", "receipt": {"id": rid, "digest": digest}}
+
+                def commit(self, sender, session, rid, digest, kind, supervisor=""):
+                    b_in_commit.set()
+                    return {"receipt": {"id": rid, "kind": kind, "committed": True}}
+
+                def pending_facts(self, sup=""):
+                    drain_called.append(sup)
+                    return []
+
+                def ack(self, *a):
+                    pass
+
+            def thread_a():
+                with sv_mod.STATE_LOCK:
+                    sv_mod._THREAD_LOCK_STATE.in_state_lock = True
+                    try:
+                        a_holding.set()
+                        b_in_commit.wait(timeout=5)
+                    finally:
+                        sv_mod._THREAD_LOCK_STATE.in_state_lock = False
+
+            orig_reports = list(sv_mod.V1_STATE.get("reports") or [])
+            orig_mode = sv_mod.SHADOW_SUMMARY.get("mode")
+            sv_mod.SHADOW_SUMMARY["mode"] = "active"
+            b_result = []
+            try:
+                t_a = threading.Thread(target=thread_a)
+                t_a.start()
+                eng = mock.MagicMock()
+                c, ans = sv_mod.handle_v1_report_durable(
+                    {"agent": "w-conc", "session": "ses_conc"},
+                    {"status": "done", "text": "concurrent ok"},
+                    {"X-Switchboard-Report-Id": "r-conc-tl"},
+                    sv_mod.V1_STATE, state_dir=td, eng=eng, sb_mod=sb_mod,
+                    receipt_store=_ConcStore(),
+                )
+                b_result.append((c, ans))
+                t_a.join(timeout=5)
+                self.assertFalse(t_a.is_alive())
+                self.assertEqual(b_result[0][0], 200)
+                self.assertEqual(b_saw_lock_flag, [False])  # zero cross-thread leakage!
+                self.assertEqual(drain_called, ["cos"])     # immediate drain ran, not stranded!
+                self.assertIsNone(sv_mod.V1_STATE.get("_pending_immediate_drain"))
+                self.assertTrue(any(r.get("from") == "w-conc" for r in sv_mod.V1_STATE.get("reports") or []))
+            finally:
+                sv_mod.V1_STATE["reports"] = orig_reports
+                sv_mod.SHADOW_SUMMARY["mode"] = orig_mode
+
+    def test_over_cap_pending_riders_never_starve_attention_and_reconcile_ack_lost_ack_restart(self):
+        now_ts = 1700100000.0
+        fresh_iso = dt.datetime.fromtimestamp(now_ts - 60, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "cloud").mkdir(parents=True)
+            (Path(td) / "cloud" / "w-r.json").write_text(json.dumps({"worker": "w-r", "session": "s-r", "reports_to": "cos"}))
+            (Path(td) / "cloud" / "w-a.json").write_text(json.dumps({"worker": "w-a", "session": "s-a", "reports_to": "cos"}))
+
+            # 55 pending riders (> FLOOR_DRAIN_MAX_PER_PASS=50) BEFORE 2 attention reports.
+            pending = [
+                {"sender": "w-r", "session": "s-r", "id": f"rid-{i}", "fact_key": f"fk-{i}",
+                 "updated_at": fresh_iso, "text": f"working {i}", "status": "working", "kind": "rider"}
+                for i in range(55)
+            ] + [
+                {"sender": "w-a", "session": "s-a", "id": "attn-1", "fact_key": "fka-1",
+                 "updated_at": fresh_iso, "text": "done 1", "status": "done", "kind": "attention"},
+                {"sender": "w-a", "session": "s-a", "id": "attn-2", "fact_key": "fka-2",
+                 "updated_at": fresh_iso, "text": "done 2", "status": "done", "kind": "attention"},
+            ]
+            acked_ids = []
+            fail_ack = [False]
+            delivered_set = set()
+            stage_counts = {}
+
+            class _Store:
+                def pending_facts(self, sup=""):
+                    return [f for f in pending if f["id"] not in acked_ids]
+
+                def ack(self, sender, session, rid):
+                    if fail_ack[0]:
+                        raise OSError("lost pg ack")
+                    acked_ids.append(rid)
+
+            class _Eng:
+                def __init__(self):
+                    self.discovery = _DummyDiscovery({
+                        "cos": _DummyObs("cos", "ses_cos", {"name": "cos", "role": "chief-of-staff"}),
+                        "w-r": _DummyObs("w-r", "s-r", {"name": "w-r", "reports_to": "cos"}),
+                        "w-a": _DummyObs("w-a", "s-a", {"name": "w-a", "reports_to": "cos"}),
+                    })
+
+                def delivered_keys(self, sid, since):
+                    return (set(delivered_set), True)
+
+                def report(self, sender, st, text, issue=None, report_key=None, require_dedup_history=False):
+                    full_k = f"report:{sender}:{report_key}"
+                    if full_k in delivered_set:
+                        return {"sent": True, "action": "dedup"}
+                    stage_counts[report_key] = stage_counts.get(report_key, 0) + 1
+                    if st == "working":
+                        return {"sent": False, "action": "rider"}
+                    return {"sent": True, "action": "wake"}
+
+            st_mem = {"pane_outbox": []}
+            store = _Store()
+            eng = _Eng()
+            with mock.patch.object(sv_mod.time, "time", return_value=now_ts):
+                # Pass 1: BOTH attention facts drained immediately despite 55 riders ahead of them!
+                r1 = sv_mod.drain_pending_floor_reports(store, eng, state_dir=td, v1_state=st_mem)
+                self.assertIn("attn-1", acked_ids)
+                self.assertIn("attn-2", acked_ids)
+                self.assertEqual(r1["acked"], 2)
+                self.assertEqual(stage_counts.get("fk-0"), 1)
+                self.assertIn(("w-r", "s-r", "rid-0"), st_mem["staged_floor_riders"])
+
+                # Pass 2 (before delivery): already-staged riders are NOT re-staged and NOT acked.
+                r2 = sv_mod.drain_pending_floor_reports(store, eng, state_dir=td, v1_state=st_mem)
+                self.assertEqual(stage_counts.get("fk-0"), 1)
+                self.assertEqual(r2["acked"], 0)
+
+                # Pass 3 (confirmed delivery of rid-0 + LOST ACK): NOT evicted from staged_floor_riders!
+                delivered_set.add("report:w-r:fk-0")
+                fail_ack[0] = True
+                r3 = sv_mod.drain_pending_floor_reports(store, eng, state_dir=td, v1_state=st_mem)
+                self.assertEqual(r3["acked"], 0)
+                self.assertIn(("w-r", "s-r", "rid-0"), st_mem["staged_floor_riders"])
+
+                # Pass 4 (ack succeeds): rid-0 IS durably acked AND evicted from staged_floor_riders!
+                fail_ack[0] = False
+                r4 = sv_mod.drain_pending_floor_reports(store, eng, state_dir=td, v1_state=st_mem)
+                self.assertEqual(r4["acked"], 1)
+                self.assertIn("rid-0", acked_ids)
+                self.assertNotIn(("w-r", "s-r", "rid-0"), st_mem["staged_floor_riders"])
+
+                # Pass 5 (simulated container restart: empty staged_floor_riders) with rid-1 delivered ->
+                # reconciles cleanly via action=="dedup" -> durably acked with 0 duplicate staging!
+                delivered_set.add("report:w-r:fk-1")
+                before_fk1 = stage_counts.get("fk-1", 0)
+                st_restart = {"pane_outbox": []}
+                r5 = sv_mod.drain_pending_floor_reports(store, eng, state_dir=td, v1_state=st_restart)
+                self.assertIn("rid-1", acked_ids)
+                self.assertEqual(stage_counts.get("fk-1", 0), before_fk1)
+                self.assertGreaterEqual(r5["acked"], 1)
+
+            # Cap diagnostic: ack_floor_receipts_for_pane_messages logs floor_ack_cap_hit naming FLOOR_ACK_MAX_PER_CALL.
+            logged = []
+            with mock.patch.object(sv_mod, "log_line", side_effect=lambda ev, **kw: logged.append((ev, kw))):
+                sv_mod.ack_floor_receipts_for_pane_messages(
+                    mock.MagicMock(),
+                    [{"id": i, "floor_receipt": {"sender": "w", "session": "s", "id": f"r{i}"}} for i in range(4)],
+                    max_acks=2,
+                )
+            self.assertTrue(any(ev == "floor_ack_cap_hit" and kw.get("cap_name") == "FLOOR_ACK_MAX_PER_CALL" for ev, kw in logged))
