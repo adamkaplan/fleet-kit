@@ -189,26 +189,19 @@ class Pg16FloorReceiverE2ETest(unittest.TestCase):
         cls._p1.start()
         cls._p2.start()
 
-        # Seed floor_live_sessions + floor_report_receipts in disposable PG16.
+        # Initialize schema via real startup DDL steps, then seed floor_live_sessions in disposable PG16.
+        for exec_sql, _ in fc._schema_ddl_steps():
+            r_ddl = fc._pg_run(exec_sql)
+            assert r_ddl.returncode == 0, r_ddl.stderr
         r = fc._pg_run("""
-            CREATE TABLE IF NOT EXISTS floor_live_sessions (
-              session_id TEXT PRIMARY KEY,
-              repo TEXT NOT NULL DEFAULT '',
-              ref TEXT NOT NULL DEFAULT 'main',
-              mode TEXT NOT NULL DEFAULT 'orchestrator',
-              state TEXT NOT NULL DEFAULT 'running',
-              owner TEXT NOT NULL DEFAULT 'default',
-              loop_state JSONB NOT NULL DEFAULT '{}'::jsonb,
-              updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-            );
             TRUNCATE floor_live_sessions;
-            INSERT INTO floor_live_sessions (session_id, repo, mode, state, owner, loop_state)
-            VALUES ('ct-demo-lane-p3ok', 'acme/demo-repo', 'orchestrator', 'running', 'default',
+            INSERT INTO floor_live_sessions (session_id, caller, repo, ref, mode, state, owner, loop_state)
+            VALUES ('ct-demo-lane-p3ok', 'fleet', 'acme/demo-repo', 'main', 'orchestrator', 'running', 'default',
                     '{"Lane":"demo-lane","Worker":"ct-demo-lane-p3ok","ReportsTo":"cos"}'::jsonb);
         """)
         assert r.returncode == 0, r.stderr
-        fc.ensure_report_receipts_table()
-        fc._pg_run("TRUNCATE floor_report_receipts;")
+        r_trunc = fc._pg_run("TRUNCATE floor_report_receipts;")
+        assert r_trunc.returncode == 0, r_trunc.stderr
         cls.floor_srv = FloorBoundaryServer()
         cls.floor_url = f"http://127.0.0.1:{cls.floor_srv.port}"
 
@@ -356,8 +349,8 @@ class Pg16FloorReceiverE2ETest(unittest.TestCase):
 
         # 3) Seed a REAL direct non-ct worker row in PG16 with persisted Worker + ReportsTo.
         fc._pg_run("""
-            INSERT INTO floor_live_sessions (session_id, repo, mode, state, owner, loop_state)
-            VALUES ('ses_0000000000000099', 'acme/demo-repo', 'research-assistant', 'running', 'default',
+            INSERT INTO floor_live_sessions (session_id, caller, repo, ref, mode, state, owner, loop_state)
+            VALUES ('ses_0000000000000099', 'fleet', 'acme/demo-repo', 'main', 'research-assistant', 'running', 'default',
                     '{"Lane":"research-assistant","Worker":"direct-worker-99","ReportsTo":"cos"}'::jsonb)
             ON CONFLICT (session_id) DO UPDATE SET loop_state = EXCLUDED.loop_state, state = 'running';
         """)
@@ -472,8 +465,8 @@ class Pg16FloorReceiverE2ETest(unittest.TestCase):
     def test_6_missing_inbox_defers_then_recovers_with_actual_pane_ack_and_fresh_delivery(self):
         # Seed direct non-ct worker 'direct-worker-101' in PG16.
         fc._pg_run("""
-            INSERT INTO floor_live_sessions (session_id, repo, mode, state, owner, loop_state)
-            VALUES ('ses_0000000000000101', 'acme/demo-repo', 'research-assistant', 'running', 'default',
+            INSERT INTO floor_live_sessions (session_id, caller, repo, ref, mode, state, owner, loop_state)
+            VALUES ('ses_0000000000000101', 'fleet', 'acme/demo-repo', 'main', 'research-assistant', 'running', 'default',
                     '{"Lane":"research-assistant","Worker":"direct-worker-101","ReportsTo":"cos"}'::jsonb)
             ON CONFLICT (session_id) DO UPDATE SET loop_state = EXCLUDED.loop_state, state = 'running';
         """)
