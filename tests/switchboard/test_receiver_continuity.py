@@ -870,10 +870,22 @@ class TestReceiverContinuity(Base):
                 sv_mod.load_synthetic_messages()
                 self.assertTrue(sv_mod.V1_STATE["synthetic_messages_synced"])
 
-            wiped_state = {"synthetic_messages": {}, "synthetic_messages_synced": False, "on_v1_report": lambda *a: (200, {})}
+            wiped_state = {"synthetic_messages": {}, "synthetic_messages_synced": False, "on_v1_report": lambda *a: (200, {}), "on_v1_action": sv_mod.handle_on_v1_action}
             dummy_eng = mock.MagicMock()
             with mock.patch.dict(sv_mod.ENGINE_REF, {"engine": dummy_eng, "sb_mod": sb_mod, "cf_mod": cf_mod}), \
                  mock.patch.object(sv_mod, "save_pane_state"):
+                # Unauthorized worker calling /v1/pane-state MUST be refused (403) and preserve state unchanged (R-SEC-8).
+                hdr_worker = {"X-Switchboard-Auth": "agent=worker-1;session=ses_0000000000000002;secret=sec1"}
+                forged_body = json.dumps({
+                    "agents": {"cos": {"session_id": "ses_1"}},
+                    "synthetic_messages": {"ses_1": [{"id": "forged"}]},
+                }).encode("utf-8")
+                c_unauth, _ = cf_mod.handle_switchboard_v1("POST", "/v1/pane-state", hdr_worker, forged_body, "sec1", state=wiped_state)
+                self.assertEqual(c_unauth, 403)
+                self.assertFalse(wiped_state["synthetic_messages_synced"])
+                self.assertEqual(wiped_state["synthetic_messages"], {})
+
+                # Authorized pane-relay recovers synthetic_messages_synced=True.
                 sv_mod.handle_on_v1_action("/v1/pane-state", {"agent": "pane-relay"}, {"agents": {"cos": {"session_id": "ses_1"}}}, wiped_state)
                 self.assertTrue(wiped_state["synthetic_messages_synced"])
                 # handle_on_v1_action returns early on /v1/report when on_v1_report is callable.
@@ -1079,3 +1091,43 @@ class TestReceiverContinuity(Base):
                     max_acks=2,
                 )
             self.assertTrue(any(ev == "floor_ack_cap_hit" and kw.get("cap_name") == "FLOOR_ACK_MAX_PER_CALL" for ev, kw in logged))
+
+            # Pane-less cloud worker with reports_to="chief-of-staff" resolves via sb_mod.resolve_boss to "cos"
+            # and automatically acks + evicts its delivered staged rider (R-CODE-8, R-TEST-1).
+            (Path(td) / "cloud" / "w-cloud-alias.json").write_text(json.dumps({
+                "worker": "w-cloud-alias", "backend": "floor", "session": "s-ca", "reports_to": "chief-of-staff",
+            }), encoding="utf-8")
+            alias_delivered = {"report:w-cloud-alias:fk-ca"}
+            alias_acked = []
+
+            class _AliasEng:
+                def __init__(self):
+                    # w-cloud-alias is intentionally ABSENT from disc.agents (pane-less cloud worker).
+                    self.discovery = _DummyDiscovery({
+                        "cos": _DummyObs("cos", "ses_cos_alias", {"name": "cos", "role": "chief-of-staff"}),
+                    })
+
+                def delivered_keys(self, sid, since):
+                    if sid == "ses_cos_alias":
+                        return (set(alias_delivered), True)
+                    return (set(), True)
+
+                def report(self, *a, **kw):
+                    return {"sent": False, "action": "rider"}
+
+            class _AliasStore:
+                def pending_facts(self, sup=""):
+                    return [{"sender": "w-cloud-alias", "session": "s-ca", "id": "rid-ca", "fact_key": "fk-ca",
+                             "updated_at": fresh_iso, "text": "working", "status": "working", "kind": "rider"}]
+
+                def ack(self, sender, session, rid):
+                    alias_acked.append((sender, session, rid))
+
+            alias_st = {"pane_outbox": [], "staged_floor_riders": {("w-cloud-alias", "s-ca", "rid-ca")}}
+            with mock.patch.dict(sv_mod.ENGINE_REF, {"sb_mod": sb_mod}), \
+                 mock.patch.object(sv_mod.time, "time", return_value=now_ts):
+                self.assertTrue(sv_mod._check_rider_delivered(_AliasEng(), "w-cloud-alias", "report:w-cloud-alias:fk-ca", Path(td)))
+                r_alias = sv_mod.drain_pending_floor_reports(_AliasStore(), _AliasEng(), state_dir=td, v1_state=alias_st)
+            self.assertEqual(r_alias["acked"], 1)
+            self.assertEqual(alias_acked, [("w-cloud-alias", "s-ca", "rid-ca")])
+            self.assertNotIn(("w-cloud-alias", "s-ca", "rid-ca"), alias_st["staged_floor_riders"])

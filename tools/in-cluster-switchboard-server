@@ -675,18 +675,22 @@ def handle_on_v1_action(route_path, auth, body, state):
     if eng is None or sb_mod is None:
         return
     try:
-        if route_path == "/v1/pane-state" and isinstance(body.get("agents"), dict):
-            save_pane_state(body["agents"])
-            if isinstance(body.get("synthetic_messages"), dict):
-                store = state.setdefault("synthetic_messages", {})
-                for sid, msgs in body["synthetic_messages"].items():
-                    if isinstance(sid, str) and isinstance(msgs, list):
-                        store[sid] = msgs[-500:]
-                save_synthetic_messages(store)
-            state["synthetic_messages_synced"] = True
-        if route_path == "/v1/pane-state" and cf_mod is not None:
-            if getattr(eng, "discovery", None) is not None and isinstance(body.get("agents"), dict):
-                cf_mod.apply_pane_state_to_discovery(body["agents"], eng.discovery)
+        if route_path == "/v1/pane-state":
+            # Enforce caller authorization before any state mutation (R-SEC-8, ReceiverContinuity.lean).
+            if auth.get("agent") not in ("pane-relay", "cos"):
+                log_line("v1_pane_state_unauthorized", agent=str(auth.get("agent") or "")[:40])
+                return
+            if isinstance(body.get("agents"), dict):
+                save_pane_state(body["agents"])
+                if isinstance(body.get("synthetic_messages"), dict):
+                    store = state.setdefault("synthetic_messages", {})
+                    for sid, msgs in body["synthetic_messages"].items():
+                        if isinstance(sid, str) and isinstance(msgs, list):
+                            store[sid] = msgs[-500:]
+                    save_synthetic_messages(store)
+                state["synthetic_messages_synced"] = True
+                if cf_mod is not None and getattr(eng, "discovery", None) is not None:
+                    cf_mod.apply_pane_state_to_discovery(body["agents"], eng.discovery)
         elif route_path == "/v1/retire":
             name = body.get("worker") or body.get("name")
             if name:
@@ -1111,13 +1115,18 @@ def _check_rider_delivered(eng, sender, full_fact_key, sdir):
                 except (OSError, ValueError):
                     boss_name = None
         sb_ref = ENGINE_REF.get("sb_mod")
-        if boss_name and sb_ref is not None and hasattr(sb_ref, "boss_name") and me is not None:
+        if boss_name and sb_ref is not None:
             try:
-                resolved = sb_ref.boss_name(disc, me)
-                if resolved:
-                    boss_name = resolved
-            except Exception:
-                pass
+                if hasattr(sb_ref, "resolve_boss"):
+                    resolved = sb_ref.resolve_boss(disc, boss_name)
+                    if resolved:
+                        boss_name = resolved
+                elif me is not None and hasattr(sb_ref, "boss_name"):
+                    resolved = sb_ref.boss_name(disc, me)
+                    if resolved:
+                        boss_name = resolved
+            except Exception as err:
+                log_line("floor_rider_boss_resolve_error", sender=sender, error=str(err)[:160])
         if boss_name and boss_name in agents:
             boss_sid = getattr(agents[boss_name], "session_id", None)
     if not boss_sid:

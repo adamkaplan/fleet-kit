@@ -632,6 +632,42 @@ theorem attention_precedes_staged_riders_in_bounded_batch
   | zero => omega
   | succ k => simp
 
+/-- Authorization gate for `/v1/pane-state` synthetic history sync (`R-SEC-8`):
+    only `pane-relay` or `cos` may mutate `synthetic_messages` or set `synthetic_messages_synced`.
+    Unauthorized callers preserve existing state unchanged. -/
+inductive PaneStateCaller where
+  | paneRelay
+  | cos
+  | worker
+  deriving DecidableEq, Repr
+
+def paneStateAuthorized : PaneStateCaller -> Bool
+  | .paneRelay => true
+  | .cos => true
+  | .worker => false
+
+def applyPaneStateSync (caller : PaneStateCaller) (st : SyntheticStoreHistory)
+    (incoming : List FactKey) : SyntheticStoreHistory × Bool :=
+  if paneStateAuthorized caller then (.synced incoming, true) else (st, false)
+
+theorem unauthorized_pane_state_preserves_state (st : SyntheticStoreHistory) (incoming : List FactKey) :
+    applyPaneStateSync .worker st incoming = (st, false) := rfl
+
+theorem authorized_pane_state_syncs (caller : PaneStateCaller) (st : SyntheticStoreHistory)
+    (incoming : List FactKey) (h : caller = .paneRelay ∨ caller = .cos) :
+    applyPaneStateSync caller st incoming = (.synced incoming, true) := by
+  rcases h with rfl | rfl <;> rfl
+
+/-- Supervisor role-alias resolution for rider delivery confirmation (`R-CODE-8`):
+    pane-less cloud workers resolve role aliases identically to pane-backed workers. -/
+def resolveSupervisor (_hasPane : Bool) (rawReportsTo : String) (aliasTarget : Option String) : String :=
+  match aliasTarget with
+  | some resolved => resolved
+  | none => rawReportsTo
+
+theorem paneless_worker_resolves_alias_same_as_pane_worker (raw : String) (aliasTarget : Option String) :
+    resolveSupervisor false raw aliasTarget = resolveSupervisor true raw aliasTarget := rfl
+
 end ReceiverContinuity
 
 end
