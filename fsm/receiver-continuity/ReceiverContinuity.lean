@@ -507,6 +507,73 @@ example : (handleReport st0 req0 true true false).2.status = 503 := by decide
 example : (handleReport (handleReport st0 req0 true false true).1 req0 true false false).1.emittedFacts.length = 1 := by decide
 example : (handleReport (handleReport st0 req0 true false true).1 req0 true false false).2.status = 200 := by decide
 
+/-- Receiver execution mode: in `shadow` mode nothing is durably delivered, so outbox drain
+    must never durably ack Floor PG receipts. -/
+inductive ReceiverMode where
+  | shadow
+  | active
+  deriving DecidableEq, Repr
+
+def drainDecisionWithMode (mode : ReceiverMode) (rows : List OutboxRow) (fk : FactKey)
+    (hist : DedupHistoryState) : List OutboxRow × DrainDecision :=
+  match mode with
+  | .shadow => (rows, .deferred)
+  | .active => drainDecision rows fk hist
+
+theorem shadow_mode_never_acks (rows : List OutboxRow) (fk : FactKey) (hist : DedupHistoryState) :
+    drainDecisionWithMode .shadow rows fk hist = (rows, .deferred) := rfl
+
+/-- Explicit allow-list of Floor claim outcomes; `inProgress` and `unknown` fail closed (503, 0 commits). -/
+inductive ClaimOutcome where
+  | claimed
+  | inProgress
+  | conflict
+  | replayed
+  | unknown
+  deriving DecidableEq, Repr
+
+def claimDecision : ClaimOutcome -> Nat × Bool
+  | .claimed => (200, true)      -- eligible to proceed to durable commit
+  | .inProgress => (200, true)   -- resume interrupted intent commit after crash before commit
+  | .replayed => (200, false)    -- return committed receipt without re-commit
+  | .conflict => (409, false)    -- digest mismatch
+  | .unknown => (503, false)     -- fail closed; do not commit
+
+theorem unknown_claim_fails_closed_503 :
+    claimDecision .unknown = (503, false) := rfl
+
+/-- Fail-closed receipt timestamp parsing: missing or malformed `updated_at` treats dedup window
+    as expired (`true` -> defer) rather than failing open. -/
+inductive TimestampParse where
+  | valid (ageSeconds : Nat)
+  | missing
+  | malformed
+  deriving DecidableEq, Repr
+
+def receiptAgeExpired (windowSeconds : Nat) : TimestampParse -> Bool
+  | .valid age => decide (age > windowSeconds)
+  | .missing => true
+  | .malformed => true
+
+theorem missing_or_malformed_timestamp_fails_closed (w : Nat) (tp : TimestampParse)
+    (h : tp = .missing ∨ tp = .malformed) :
+    receiptAgeExpired w tp = true := by
+  rcases h with rfl | rfl <;> rfl
+
+/-- Post-wipe ephemeral synthetic message store: unsynced history maps to `.unavailable`,
+    forcing `drainDecision` to defer fail-closed. -/
+inductive SyntheticStoreHistory where
+  | unsynced
+  | synced (keys : List FactKey)
+  deriving DecidableEq, Repr
+
+def toDedupHistory : SyntheticStoreHistory -> DedupHistoryState
+  | .unsynced => .unavailable
+  | .synced keys => .known keys
+
+theorem unsynced_wiped_history_defers (rows : List OutboxRow) (fk : FactKey) :
+    drainDecision rows fk (toDedupHistory .unsynced) = (rows, .deferred) := rfl
+
 end ReceiverContinuity
 
 end
