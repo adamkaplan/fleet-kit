@@ -1110,6 +1110,14 @@ def _check_rider_delivered(eng, sender, full_fact_key, sdir):
                         boss_name = loaded.get("reports_to")
                 except (OSError, ValueError):
                     boss_name = None
+        sb_ref = ENGINE_REF.get("sb_mod")
+        if boss_name and sb_ref is not None and hasattr(sb_ref, "boss_name") and me is not None:
+            try:
+                resolved = sb_ref.boss_name(disc, me)
+                if resolved:
+                    boss_name = resolved
+            except Exception:
+                pass
         if boss_name and boss_name in agents:
             boss_sid = getattr(agents[boss_name], "session_id", None)
     if not boss_sid:
@@ -2100,7 +2108,7 @@ def main():
                     report_hook = V1_STATE.get("on_v1_report")
                 if callable(report_hook):
                     try:
-                        auth = cf_mod.verify_switchboard_auth(dict(self.headers).get("X-Switchboard-Auth"), expected_secret)
+                        auth = cf_mod.verify_switchboard_auth(_header_ci(self.headers, "X-Switchboard-Auth"), expected_secret)
                     except Exception:
                         auth = None
                     if not isinstance(auth, dict) or not auth.get("agent"):

@@ -886,15 +886,19 @@ class TestReceiverContinuity(Base):
             (Path(td) / "cloud" / "w-conc.json").write_text(json.dumps({
                 "worker": "w-conc", "backend": "floor", "session": "ses_conc", "reports_to": "cos",
             }), encoding="utf-8")
+            b_in_claim = threading.Event()
             a_holding = threading.Event()
             b_in_commit = threading.Event()
+            wait_results = {}
             b_saw_lock_flag = []
             drain_called = []
 
             class _ConcStore:
                 def claim(self, sender, session, rid, digest, fk, supervisor="", status="", text="", issue=""):
-                    # Wait until Thread A is actively holding STATE_LOCK with in_state_lock=True.
-                    self.assert_ok = a_holding.wait(timeout=5)
+                    # Signal Thread A AFTER handle_v1_report_durable has released STATE_LOCK for pane_state,
+                    # then wait for Thread A to actively hold STATE_LOCK with in_state_lock=True.
+                    b_in_claim.set()
+                    wait_results["a_holding"] = a_holding.wait(timeout=5)
                     b_saw_lock_flag.append(sv_mod._current_thread_holds_state_lock(sv_mod.V1_STATE))
                     return {"outcome": "claimed", "receipt": {"id": rid, "digest": digest}}
 
@@ -910,11 +914,12 @@ class TestReceiverContinuity(Base):
                     pass
 
             def thread_a():
+                wait_results["b_in_claim"] = b_in_claim.wait(timeout=5)
                 with sv_mod.STATE_LOCK:
                     sv_mod._THREAD_LOCK_STATE.in_state_lock = True
                     try:
                         a_holding.set()
-                        b_in_commit.wait(timeout=5)
+                        wait_results["b_in_commit"] = b_in_commit.wait(timeout=5)
                     finally:
                         sv_mod._THREAD_LOCK_STATE.in_state_lock = False
 
@@ -936,11 +941,37 @@ class TestReceiverContinuity(Base):
                 b_result.append((c, ans))
                 t_a.join(timeout=5)
                 self.assertFalse(t_a.is_alive())
+                self.assertEqual(wait_results, {"b_in_claim": True, "a_holding": True, "b_in_commit": True})
                 self.assertEqual(b_result[0][0], 200)
-                self.assertEqual(b_saw_lock_flag, [False])  # zero cross-thread leakage!
+                self.assertEqual(b_saw_lock_flag, [False])  # zero cross-thread leakage while Thread A held STATE_LOCK!
                 self.assertEqual(drain_called, ["cos"])     # immediate drain ran, not stranded!
                 self.assertIsNone(sv_mod.V1_STATE.get("_pending_immediate_drain"))
                 self.assertTrue(any(r.get("from") == "w-conc" for r in sv_mod.V1_STATE.get("reports") or []))
+
+                # Same-thread _THREAD_LOCK_STATE.in_state_lock=True defers pending_drain and pending_acks.
+                drain_called.clear()
+                sv_mod._THREAD_LOCK_STATE.in_state_lock = True
+                sv_mod._THREAD_LOCK_STATE.pending_drain = None
+                sv_mod._THREAD_LOCK_STATE.pending_acks = []
+                try:
+                    c_same, _ = sv_mod.handle_v1_report_durable(
+                        {"agent": "w-conc", "session": "ses_conc"},
+                        {"status": "done", "text": "same thread deferred"},
+                        {"X-Switchboard-Report-Id": "r-same-tl"},
+                        sv_mod.V1_STATE, state_dir=td, eng=eng, sb_mod=sb_mod,
+                        receipt_store=_ConcStore(),
+                    )
+                    self.assertEqual(c_same, 200)
+                    self.assertEqual(drain_called, [])
+                    self.assertIsNotNone(sv_mod._THREAD_LOCK_STATE.pending_drain)
+                    st_ack = {"pane_outbox": []}
+                    sv_mod.configure_floor_continuity(st_ack, "sec1", floor_url="http://127.0.0.1:9", state_dir=td, eng=eng)
+                    st_ack["on_pane_ack"]([{"id": 1, "floor_receipt": {"sender": "w", "session": "s", "id": "r"}}])
+                    self.assertEqual(len(sv_mod._THREAD_LOCK_STATE.pending_acks), 1)
+                finally:
+                    sv_mod._THREAD_LOCK_STATE.in_state_lock = False
+                    sv_mod._THREAD_LOCK_STATE.pending_drain = None
+                    sv_mod._THREAD_LOCK_STATE.pending_acks = []
             finally:
                 sv_mod.V1_STATE["reports"] = orig_reports
                 sv_mod.SHADOW_SUMMARY["mode"] = orig_mode
