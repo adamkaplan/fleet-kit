@@ -640,3 +640,242 @@ class TestReceiverContinuity(Base):
                 boot_st,
             )
             self.assertEqual(c_pre, 503)
+
+            # 5) _on_pane_ack defers Floor HTTP acks into _pending_floor_acks when _in_state_lock=True,
+            #    and ack_floor_receipts_for_pane_messages enforces max_acks cap.
+            boot_st["_in_state_lock"] = True
+            boot_st["on_pane_ack"]([{"id": 9, "floor_receipt": {"sender": "w", "session": "s", "id": "r"}}])
+            self.assertEqual(len(boot_st.get("_pending_floor_acks") or []), 1)
+            acked.clear()
+            n_cap = sv_mod.ack_floor_receipts_for_pane_messages(_AckStore(), [
+                {"id": i, "floor_receipt": {"sender": f"w{i}", "session": f"s{i}", "id": f"r{i}"}} for i in range(5)
+            ], max_acks=2)
+            self.assertEqual(n_cap, 2)
+
+    def test_reconcile_incomplete_variants_binding_refresh_and_durable_failure_paths(self):
+        with tempfile.TemporaryDirectory() as td:
+            v1_st = {"needs_reconcile": True, "floor_sessions": {}, "pane_outbox": []}
+            # 1) All incomplete/malformed reconcile variants fail closed without clearing needs_reconcile.
+            for label, payload in (
+                ("unmarked", {"sessions": []}),
+                ("truncated", {"sessions": [], "complete": True, "truncated": True}),
+                ("has_more", {"sessions": [], "complete": True, "has_more": True}),
+                ("error", {"sessions": [], "complete": True, "error": "db_down"}),
+                ("non_dict", None),
+            ):
+                with self.subTest(reconcile_variant=label):
+                    res = sv_mod.reconcile_floor_sessions_from_authoritative(td, v1_st, payload)
+                    self.assertFalse(res["reconciled"])
+                    self.assertTrue(v1_st["needs_reconcile"])
+
+            # Valid reconcile populates floor_sessions, and a later incomplete poll preserves it.
+            r_ok = sv_mod.reconcile_floor_sessions_from_authoritative(
+                td, v1_st,
+                {"sessions": [{"session_id": "ct-keep", "work_id": "ct-keep", "state": "running", "reports_to": "cos"}], "complete": True},
+            )
+            self.assertTrue(r_ok["reconciled"])
+            self.assertIn("ct-keep", v1_st["floor_sessions"])
+            r_after = sv_mod.reconcile_floor_sessions_from_authoritative(td, v1_st, {"sessions": [], "truncated": True})
+            self.assertFalse(r_after["reconciled"])
+            self.assertIn("ct-keep", v1_st["floor_sessions"])
+
+            # 2) handle_v1_report_durable binding_lookup_fn for missing AND stale-session cloud records.
+            eng = mock.MagicMock()
+            eng.report = lambda sender, st, text, issue=None, report_key=None, require_dedup_history=False: {"sent": True, "action": "wake"}
+
+            # Missing cloud record: unavailable -> 503, absent -> 422, found -> materializes & 200.
+            c_m_unavail, _ = sv_mod.handle_v1_report_durable(
+                {"agent": "miss-w", "session": "ses_m"}, {"status": "done", "text": "ok"}, {}, {},
+                state_dir=td, eng=eng, sb_mod=sb_mod, binding_lookup_fn=mock.MagicMock(side_effect=OSError("down")),
+            )
+            self.assertEqual(c_m_unavail, 503)
+            c_m_abs, _ = sv_mod.handle_v1_report_durable(
+                {"agent": "miss-w", "session": "ses_m"}, {"status": "done", "text": "ok"}, {}, {},
+                state_dir=td, eng=eng, sb_mod=sb_mod, binding_lookup_fn=lambda w: {"authoritative": True, "found": False},
+            )
+            self.assertEqual(c_m_abs, 422)
+            c_m_ok, _ = sv_mod.handle_v1_report_durable(
+                {"agent": "miss-w", "session": "ses_m"}, {"status": "done", "text": "ok"}, {}, {},
+                state_dir=td, eng=eng, sb_mod=sb_mod,
+                binding_lookup_fn=lambda w: {"authoritative": True, "found": True, "binding": {"worker": w, "session_id": "ses_m", "work_id": "ses_m", "reports_to": "cos"}},
+            )
+            self.assertEqual(c_m_ok, 200)
+
+            # Stale-session cloud record: unavailable -> 503, absent -> 422, found-still-wrong -> 422, found-refreshed -> 200.
+            (Path(td) / "cloud" / "stale-w.json").write_text(json.dumps({"worker": "stale-w", "session": "ses_old", "reports_to": "cos"}))
+            c_s_unavail, _ = sv_mod.handle_v1_report_durable(
+                {"agent": "stale-w", "session": "ses_new"}, {"status": "done", "text": "ok"}, {}, {},
+                state_dir=td, eng=eng, sb_mod=sb_mod, binding_lookup_fn=mock.MagicMock(side_effect=OSError("down")),
+            )
+            self.assertEqual(c_s_unavail, 503)
+            c_s_abs, _ = sv_mod.handle_v1_report_durable(
+                {"agent": "stale-w", "session": "ses_new"}, {"status": "done", "text": "ok"}, {}, {},
+                state_dir=td, eng=eng, sb_mod=sb_mod, binding_lookup_fn=lambda w: {"authoritative": True, "found": False},
+            )
+            self.assertEqual(c_s_abs, 422)
+            c_s_mis, _ = sv_mod.handle_v1_report_durable(
+                {"agent": "stale-w", "session": "ses_new"}, {"status": "done", "text": "ok"}, {}, {},
+                state_dir=td, eng=eng, sb_mod=sb_mod,
+                binding_lookup_fn=lambda w: {"authoritative": True, "found": True, "binding": {"worker": w, "session_id": "ses_other", "work_id": "ses_other", "reports_to": "cos"}},
+            )
+            self.assertEqual(c_s_mis, 422)
+            c_s_ok, _ = sv_mod.handle_v1_report_durable(
+                {"agent": "stale-w", "session": "ses_new"}, {"status": "done", "text": "ok"}, {}, {},
+                state_dir=td, eng=eng, sb_mod=sb_mod,
+                binding_lookup_fn=lambda w: {"authoritative": True, "found": True, "binding": {"worker": w, "session_id": "ses_new", "work_id": "ses_new", "reports_to": "cos"}},
+            )
+            self.assertEqual(c_s_ok, 200)
+
+            # 3) Transactional-outbox claim exception (503), claim HTTP 422, and commit exception (503).
+            class _ErrStore:
+                def __init__(self, mode):
+                    self.mode = mode
+
+                def claim(self, *a, **kw):
+                    if self.mode == "claim_exc":
+                        raise OSError("pg down")
+                    if self.mode == "claim_422":
+                        return {"_http_status": 422, "error": "invalid sender"}
+                    return {"outcome": "claimed", "receipt": {"id": "r"}}
+
+                def commit(self, *a, **kw):
+                    raise OSError("commit failed")
+
+            for mode, want in (("claim_exc", 503), ("claim_422", 422), ("commit_exc", 503)):
+                with self.subTest(store_mode=mode):
+                    code, _ = sv_mod.handle_v1_report_durable(
+                        {"agent": "stale-w", "session": "ses_new"}, {"status": "done", "text": "ok"},
+                        {"X-Switchboard-Report-Id": f"r-{mode}"}, {"_defer_auto_drain": True},
+                        state_dir=td, eng=eng, sb_mod=sb_mod, receipt_store=_ErrStore(mode),
+                    )
+                    self.assertEqual(code, want)
+
+            # 4) Local write-ahead intent save failure -> 503 + 0 eng.report calls;
+            #    post-effect commit save failure -> 503, retry -> 200.
+            calls = []
+            eng_cnt = mock.MagicMock()
+            eng_cnt.report = lambda sender, st, text, issue=None, report_key=None, require_dedup_history=False: (
+                calls.append(report_key) or {"sent": True, "action": "wake"}
+            )
+            with mock.patch.object(sv_mod, "_save_receipts", side_effect=OSError("disk full")):
+                c_int, _ = sv_mod.handle_v1_report_durable(
+                    {"agent": "stale-w", "session": "ses_new"}, {"status": "done", "text": "ok"},
+                    {"X-Switchboard-Report-Id": "r-int-fail"}, {}, state_dir=td, eng=eng_cnt, sb_mod=sb_mod,
+                )
+            self.assertEqual(c_int, 503)
+            self.assertEqual(calls, [])
+
+            real_save = sv_mod._save_receipts
+            save_n = [0]
+
+            def _fail_second_save(sdir, recs, keep_key=None):
+                save_n[0] += 1
+                if save_n[0] == 2:
+                    raise OSError("post-effect save failed")
+                return real_save(sdir, recs, keep_key=keep_key)
+
+            with mock.patch.object(sv_mod, "_save_receipts", side_effect=_fail_second_save):
+                c_post, _ = sv_mod.handle_v1_report_durable(
+                    {"agent": "stale-w", "session": "ses_new"}, {"status": "done", "text": "ok"},
+                    {"X-Switchboard-Report-Id": "r-post-fail"}, {}, state_dir=td, eng=eng_cnt, sb_mod=sb_mod,
+                )
+            self.assertEqual(c_post, 503)
+            c_retry, _ = sv_mod.handle_v1_report_durable(
+                {"agent": "stale-w", "session": "ses_new"}, {"status": "done", "text": "ok"},
+                {"X-Switchboard-Report-Id": "r-post-fail"}, {}, state_dir=td, eng=eng_cnt, sb_mod=sb_mod,
+            )
+            self.assertEqual(c_retry, 200)
+
+            # 5) eng.report exception -> 503 when needs_reconcile=True, 422 when False.
+            eng_boom = mock.MagicMock()
+            eng_boom.report = mock.MagicMock(side_effect=RuntimeError("unknown agent"))
+            c_rec503, _ = sv_mod.handle_v1_report_durable(
+                {"agent": "stale-w", "session": "ses_new"}, {"status": "done", "text": "ok"},
+                {}, {"needs_reconcile": True}, state_dir=td, eng=eng_boom, sb_mod=sb_mod,
+            )
+            self.assertEqual(c_rec503, 503)
+            c_rec422, _ = sv_mod.handle_v1_report_durable(
+                {"agent": "stale-w", "session": "ses_new"}, {"status": "done", "text": "ok"},
+                {}, {"needs_reconcile": False}, state_dir=td, eng=eng_boom, sb_mod=sb_mod,
+            )
+            self.assertEqual(c_rec422, 422)
+
+            # 6) _save_receipts never evicts keep_key even if it sorts first alphabetically.
+            recs = {f"z{i:02d}": {"committed": True, "ts": f"2026-01-01T00:00:{i:02d}Z", "pad": "x" * 20000} for i in range(18)}
+            recs["a_newest"] = {"committed": True, "ts": "2026-01-01T00:00:00Z", "pad": "y" * 20000}
+            sv_mod._save_receipts(td, recs, keep_key="a_newest")
+            self.assertIn("a_newest", sv_mod._load_receipts(td))
+
+    def test_drain_expired_lookup_direct_ack_rider_dedup_and_fresh_boot_recovery(self):
+        now_ts = 1700100000.0
+        fresh_iso = dt.datetime.fromtimestamp(now_ts - 60, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        old_iso = dt.datetime.fromtimestamp(now_ts - 90000, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "cloud").mkdir(parents=True)
+            (Path(td) / "cloud" / "w-direct.json").write_text(json.dumps({"worker": "w-direct", "session": "s-dir", "reports_to": "cos"}))
+            (Path(td) / "cloud" / "w-rider.json").write_text(json.dumps({"worker": "w-rider", "session": "s-rid", "reports_to": "cos"}))
+            (Path(td) / "cloud" / "w-old.json").write_text(json.dumps({"worker": "w-old", "session": "s-old", "reports_to": "cos"}))
+
+            # 1) pending_facts exception returns error dict cleanly.
+            class _BoomStore:
+                def pending_facts(self, sup=""):
+                    raise OSError("floor unreachable")
+
+            err_res = sv_mod.drain_pending_floor_reports(_BoomStore(), mock.MagicMock(), state_dir=td, v1_state={"pane_outbox": []})
+            self.assertIn("error", err_res)
+
+            # 2) Expired fact deferred, missing binding resolved on-demand via lookup_binding,
+            #    direct durable delivery (no pane_outbox) acks immediately, and rider is staged once across 2 passes.
+            acked = []
+            seen_reports = []
+
+            class _Store:
+                def pending_facts(self, sup=""):
+                    return [
+                        {"sender": "w-old", "session": "s-old", "id": "r-old", "updated_at": old_iso, "text": "stale", "status": "done"},
+                        {"sender": "w-ondemand", "session": "s-od", "id": "r-od", "updated_at": fresh_iso, "text": "od", "status": "done", "issue": "#42"},
+                        {"sender": "w-direct", "session": "s-dir", "id": "r-dir", "updated_at": fresh_iso, "text": "direct", "status": "done"},
+                        {"sender": "w-rider", "session": "s-rid", "id": "r-rid", "updated_at": fresh_iso, "text": "working", "status": "working"},
+                    ]
+
+                def lookup_binding(self, w):
+                    return {"authoritative": True, "found": True, "binding": {"worker": w, "session_id": "s-od", "work_id": "s-od", "reports_to": "cos"}}
+
+                def ack(self, *a):
+                    acked.append(a)
+
+            class _Eng:
+                def report(self, sender, st, text, issue=None, report_key=None, require_dedup_history=False):
+                    seen_reports.append((sender, st, issue))
+                    if sender == "w-rider":
+                        return {"sent": False, "action": "rider"}
+                    return {"sent": True, "action": "wake"}
+
+            v1_st = {"pane_outbox": []}
+            with mock.patch.object(sv_mod.time, "time", return_value=now_ts):
+                r1 = sv_mod.drain_pending_floor_reports(_Store(), _Eng(), state_dir=td, v1_state=v1_st)
+                r2 = sv_mod.drain_pending_floor_reports(_Store(), _Eng(), state_dir=td, v1_state=v1_st)
+            self.assertEqual(r1["acked"], 2)  # w-ondemand + w-direct (direct durable delivery)
+            self.assertIn(("w-ondemand", "done", "#42"), seen_reports)
+            self.assertEqual(sum(1 for s, _, _ in seen_reports if s == "w-rider"), 1)  # NOT re-staged on pass 2!
+            self.assertEqual(sum(1 for s, _, _ in seen_reports if s == "w-old"), 0)  # expired deferred
+            self.assertEqual(r2["acked"], 2)
+
+            # 3) Fresh ephemeral boot: load_synthetic_messages sets synced=True when file exists,
+            #    and /v1/pane-state via handle_on_v1_action recovers synced=True after a wipe.
+            syn_file = Path(td) / "synthetic-messages.json"
+            syn_file.write_text(json.dumps({"ses_1": []}), encoding="utf-8")
+            with mock.patch.object(sv_mod, "SYNTHETIC_MESSAGES_FILE", syn_file), \
+                 mock.patch.dict(sv_mod.V1_STATE, {"synthetic_messages": {}, "synthetic_messages_synced": False}):
+                sv_mod.load_synthetic_messages()
+                self.assertTrue(sv_mod.V1_STATE["synthetic_messages_synced"])
+
+            wiped_state = {"synthetic_messages": {}, "synthetic_messages_synced": False, "on_v1_report": lambda *a: (200, {})}
+            dummy_eng = mock.MagicMock()
+            with mock.patch.dict(sv_mod.ENGINE_REF, {"engine": dummy_eng, "sb_mod": sb_mod, "cf_mod": cf_mod}), \
+                 mock.patch.object(sv_mod, "save_pane_state"):
+                sv_mod.handle_on_v1_action("/v1/pane-state", {"agent": "pane-relay"}, {"agents": {"cos": {"session_id": "ses_1"}}}, wiped_state)
+                self.assertTrue(wiped_state["synthetic_messages_synced"])
+                # handle_on_v1_action returns early on /v1/report when on_v1_report is callable.
+                sv_mod.handle_on_v1_action("/v1/report", {"agent": "w1"}, {"status": "done", "text": "x"}, wiped_state)
+                dummy_eng.report.assert_not_called()
