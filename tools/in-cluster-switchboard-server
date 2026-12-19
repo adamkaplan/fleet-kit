@@ -519,11 +519,10 @@ class ShadowV2:
 
     def message_pages(self, session_id, limit, type=None, max_pages=1):
         with STATE_LOCK:
-            store = V1_STATE.get("synthetic_messages") or {}
-            synced = bool(V1_STATE.get("synthetic_messages_synced")) or (session_id in store)
+            synced = bool(V1_STATE.get("synthetic_messages_synced"))
         msgs = self.message_list(session_id, limit=limit, type=type, order="desc")
-        # After an ephemeral container wipe with no authoritative synthetic history loaded for this
-        # session, report more=True (complete=False) so require_dedup_history=True fails closed.
+        # After an ephemeral container wipe with no authoritative synthetic history loaded,
+        # report more=True (complete=False) so require_dedup_history=True fails closed.
         yield msgs, (not synced)
 
     def inbox_update(self, session_id, inbox_id, delivery):
@@ -923,7 +922,21 @@ def _atomic_write_json(path, obj):
 
 
 def _save_receipts(state_dir, receipts):
-    _atomic_write_json(_receipts_path(state_dir), receipts)
+    pruned = dict(receipts)
+    encoded = json.dumps(pruned, sort_keys=True).encode("utf-8")
+    if len(encoded) > RECEIPTS_MAX_BYTES:
+        # Prune oldest committed entries first so local fallback never wedges at the 256 KiB cap.
+        committed_keys = sorted(
+            (k for k, v in pruned.items() if isinstance(v, dict) and v.get("committed") is True),
+            key=lambda k: str(pruned[k].get("ts") or ""),
+        )
+        for k in committed_keys:
+            pruned.pop(k, None)
+            if len(json.dumps(pruned, sort_keys=True).encode("utf-8")) <= RECEIPTS_MAX_BYTES:
+                break
+        if len(json.dumps(pruned, sort_keys=True).encode("utf-8")) > RECEIPTS_MAX_BYTES:
+            raise OSError("report-receipts.json exceeds RECEIPTS_MAX_BYTES after pruning")
+    _atomic_write_json(_receipts_path(state_dir), pruned)
 
 
 def _header_ci(headers, name):
@@ -1083,11 +1096,12 @@ def drain_pending_floor_reports(receipt_store, eng, state_dir=None, v1_state=Non
     sdir = STATE_DIR if state_dir is None else Path(state_dir)
     st = V1_STATE if v1_state is None else v1_state
     cap = FLOOR_DRAIN_MAX_PER_PASS if max_items is None else max(1, int(max_items))
-    # Shadow-mode truthful ack guard: production in-cluster server in shadow mode never durably delivers or acks.
-    if st is V1_STATE and SHADOW_SUMMARY.get("mode") != "active":
-        log_line("floor_report_drain_deferred", reason="shadow_mode")
-        return {"drained": 0, "acked": 0, "enqueued": 0, "deferred_shadow": True}
     with FLOOR_DRAIN_LOCK:
+        # Shadow-mode truthful ack guard checked under STATE_LOCK inside FLOOR_DRAIN_LOCK (R-CODE-4).
+        with STATE_LOCK:
+            if st is V1_STATE and SHADOW_SUMMARY.get("mode") != "active":
+                log_line("floor_report_drain_deferred", reason="shadow_mode")
+                return {"drained": 0, "acked": 0, "enqueued": 0, "deferred_shadow": True}
         try:
             facts = receipt_store.pending_facts(supervisor)
         except Exception as err:
@@ -1132,6 +1146,9 @@ def drain_pending_floor_reports(receipt_store, eng, state_dir=None, v1_state=Non
             issue = int(issue_raw) if issue_raw.isdigit() else None
             clean_text = _sanitize_report_text(f.get("text") or "")
             with STATE_LOCK:
+                if st is V1_STATE and SHADOW_SUMMARY.get("mode") != "active":
+                    log_line("floor_report_drain_deferred", reason="shadow_mode_mid_drain")
+                    return {"drained": drained, "acked": acked, "enqueued": enqueued, "deferred_shadow": True}
                 before_ids = {id(m) for m in st.setdefault("pane_outbox", [])}
             try:
                 outcome = _invoke_report_engine(
@@ -1156,7 +1173,10 @@ def drain_pending_floor_reports(receipt_store, eng, state_dir=None, v1_state=Non
                 # Hold, rider, or defer_dedup_unavailable: NEVER ack in Floor PG!
                 continue
             tagged = False
+            mode_switched_shadow = False
             with STATE_LOCK:
+                if st is V1_STATE and SHADOW_SUMMARY.get("mode") != "active":
+                    mode_switched_shadow = True
                 cur_outbox = st.setdefault("pane_outbox", [])
                 match_msg = next(
                     (m for m in reversed(cur_outbox)
@@ -1175,6 +1195,9 @@ def drain_pending_floor_reports(receipt_store, eng, state_dir=None, v1_state=Non
             if tagged:
                 in_outbox.add((sender, session, rid))
                 enqueued += 1
+            elif mode_switched_shadow:
+                # Concurrent /v1/mode switch to shadow skipped pane_outbox: NEVER ack in Floor PG.
+                log_line("floor_report_drain_deferred", sender=sender, report_id=rid, reason="shadow_mode_post_invoke")
             else:
                 # Direct durable delivery (not ephemeral pane_outbox): eligible for durable PG ack.
                 try:
@@ -1275,7 +1298,12 @@ def handle_v1_report_durable(auth, body, headers, state, state_dir=None, eng=Non
     report_id = _header_ci(headers, "X-Switchboard-Report-Id")[:128]
     key = f"{sender}:{session}:{report_id}" if report_id else ""
     report_key = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16] if key else None
-    if binding_lookup_fn is not None and not crec_path.is_file():
+    is_local_pane = (
+        not crec_path.is_file()
+        and isinstance(state.get("pane_state"), dict)
+        and sender in state["pane_state"]
+    )
+    if binding_lookup_fn is not None and not crec_path.is_file() and not is_local_pane:
         lk = lookup_authoritative_binding(sdir, state, sender, binding_lookup_fn)
         if lk["status"] == "unavailable":
             return 503, {"error": "authoritative binding lookup unavailable"}
@@ -1291,7 +1319,7 @@ def handle_v1_report_durable(auth, body, headers, state, state_dir=None, eng=Non
             return 503, {"error": "cloud binding record unreadable"}
     if isinstance(crec, dict):
         bound_session = str(crec.get("session") or "").strip()
-        if bound_session and bound_session != session:
+        if not bound_session or bound_session != session:
             if binding_lookup_fn is not None:
                 lk = lookup_authoritative_binding(sdir, state, sender, binding_lookup_fn)
                 if lk["status"] == "unavailable":
@@ -1300,13 +1328,13 @@ def handle_v1_report_durable(auth, body, headers, state, state_dir=None, eng=Non
                     return 422, {"error": f"{sender} not found in authoritative Floor bindings"}
                 crec = lk.get("binding") if isinstance(lk.get("binding"), dict) else {}
                 bound_session = str(crec.get("session") or "").strip()
-            if bound_session and bound_session != session:
+            if not bound_session or bound_session != session:
                 return 422, {"error": "authenticated session does not match bound session"}
     report_progress = tuple(getattr(sb_mod, "REPORT_PROGRESS", ("working", "paused", "withdrawn")))
     report_max = int(getattr(sb_mod, "REPORT_MAX", 300))
     # Transactional-outbox Floor-HTTP path: COMMIT TO FLOOR PG BEFORE EXTERNAL DELIVERY (no premature effects!),
     # then automatically drain with stable-key dedup and durable supervisor ack.
-    if receipt_store is not None and hasattr(receipt_store, "claim") and hasattr(receipt_store, "commit") and key:
+    if (not is_local_pane) and receipt_store is not None and hasattr(receipt_store, "claim") and hasattr(receipt_store, "commit") and key:
         if eng is None:
             return 503, {"error": "switchboard engine not ready"}
         if len(text) > report_max:
@@ -1341,10 +1369,13 @@ def handle_v1_report_durable(auth, body, headers, state, state_dir=None, eng=Non
         # c_out in ("claimed", "in_progress"): commit durably in Floor PG BEFORE any external supervisor delivery!
         try:
             committed = receipt_store.commit(sender, session, report_id, digest, kind, supervisor=sup_hint)
-            receipt = (committed.get("receipt") if isinstance(committed, dict) else None) or {}
+            receipt = committed.get("receipt") if isinstance(committed, dict) else None
         except Exception as err:
             log_line("v1_action_error", route="/v1/report", error=("atomic receipt commit failed: " + str(err))[:200])
             return 503, {"error": "atomic receipt commit failed"}
+        if not isinstance(receipt, dict) or not receipt:
+            log_line("v1_action_error", route="/v1/report", error="malformed receipt commit response")
+            return 503, {"error": "malformed receipt commit response"}
         state.setdefault("reports", []).append({"from": sender, "session": session, "status": st, "text": text, "repo": (body or {}).get("repo")})
         # Lock-order safe immediate drain: if called inside Handler.do_POST (holding STATE_LOCK),
         # defer drain until after STATE_LOCK is released to prevent STATE_LOCK <-> FLOOR_DRAIN_LOCK deadlock.
@@ -1356,15 +1387,18 @@ def handle_v1_report_durable(auth, body, headers, state, state_dir=None, eng=Non
                     drain_pending_floor_reports(receipt_store, eng, state_dir=sdir, v1_state=state, supervisor=sup_hint)
                 except Exception as err:
                     log_line("floor_report_drain_error", sender=sender, error=str(err)[:160])
+        if sb_mod is not None and st in ("question", "blocked", "withdrawn") and getattr(eng, "discovery", None) is not None:
+            refresh_decisions(eng, sb_mod)
         log_line("v1_report_executed", sender=sender, state=st, outcome={"action": kind, "recipient": sup_hint})
         return 200, {"recorded": True, "receipt": receipt}
-    local_guard = LOCAL_RECEIPTS_LOCK if receipt_store is None else None
+    fallback_store = receipt_store if (not is_local_pane and receipt_store is not None and hasattr(receipt_store, "get") and hasattr(receipt_store, "upsert")) else None
+    local_guard = LOCAL_RECEIPTS_LOCK if fallback_store is None else None
     if local_guard is not None:
         local_guard.acquire()
     try:
         try:
-            if receipt_store is not None:
-                existing = receipt_store.get(key) if key else None
+            if fallback_store is not None:
+                existing = fallback_store.get(key) if key else None
                 receipts = None
             else:
                 receipts = _load_receipts(sdir) if key else {}
@@ -1391,8 +1425,8 @@ def handle_v1_report_durable(auth, body, headers, state, state_dir=None, eng=Non
                 "fact_key": report_key,
             }
             try:
-                if receipt_store is not None:
-                    receipt_store.upsert(key, intent)
+                if fallback_store is not None:
+                    fallback_store.upsert(key, intent)
                 else:
                     receipts[key] = intent
                     _save_receipts(sdir, receipts)
@@ -1419,8 +1453,8 @@ def handle_v1_report_durable(auth, body, headers, state, state_dir=None, eng=Non
         }
         if key:
             try:
-                if receipt_store is not None:
-                    receipt_store.upsert(key, receipt)
+                if fallback_store is not None:
+                    fallback_store.upsert(key, receipt)
                 else:
                     receipts[key] = receipt
                     _save_receipts(sdir, receipts)
@@ -1451,7 +1485,11 @@ def reconcile_floor_sessions_from_authoritative(state_dir, v1_state, payload, co
     sessions_in = payload["sessions"]
     if len(sessions_in) > FLOOR_RECONCILE_MAX_SESSIONS:
         log_line("floor_reconcile_cap_hit", total=len(sessions_in), cap=FLOOR_RECONCILE_MAX_SESSIONS)
-        sessions_in = sessions_in[:FLOOR_RECONCILE_MAX_SESSIONS]
+        return {
+            "reconciled": False,
+            "reason": "session_list_exceeds_FLOOR_RECONCILE_MAX_SESSIONS",
+            "cap": FLOOR_RECONCILE_MAX_SESSIONS,
+        }
     written = 0
     for s in sessions_in:
         if not isinstance(s, dict):
@@ -1486,6 +1524,8 @@ def reconcile_floor_sessions_from_authoritative(state_dir, v1_state, payload, co
         written += 1
     if Path(state_dir) == STATE_DIR:
         sync_floor_sessions_from_disk()
+        with STATE_LOCK:
+            v1_state["needs_reconcile"] = False
     else:
         found = {}
         for fp in sorted(cloud_dir.glob("*.json")):
@@ -1495,8 +1535,9 @@ def reconcile_floor_sessions_from_authoritative(state_dir, v1_state, payload, co
                     found[fp.stem] = r
             except (OSError, ValueError):
                 pass
-        v1_state["floor_sessions"] = found
-    v1_state["needs_reconcile"] = False
+        with STATE_LOCK:
+            v1_state["floor_sessions"] = found
+            v1_state["needs_reconcile"] = False
     return {"reconciled": True, "written": written}
 
 
@@ -1938,6 +1979,10 @@ def main():
         def log_message(self, fmt, *args):
             pass
 
+    # Register durable /v1/report & /v1/pane-ack hooks BEFORE serve_forever() so pre-ready
+    # /v1/report requests fail closed with 503 instead of falling through to cloud_floor.py 200.
+    with STATE_LOCK:
+        configure_floor_continuity(V1_STATE, expected_secret, state_dir=STATE_DIR)
     srv = http.server.ThreadingHTTPServer(("0.0.0.0", 8080), Handler)
     log_line("server_started", port=8080, mode=SHADOW_SUMMARY["mode"])
     srv.serve_forever()

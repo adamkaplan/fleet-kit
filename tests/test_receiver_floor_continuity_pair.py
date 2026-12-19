@@ -243,10 +243,7 @@ class ReceiverFloorContinuityPairTest(unittest.TestCase):
 
     def test_conflicting_digest_same_report_id_returns_409_and_dead_letters(self):
         self._reconcile_default()
-        # First commit slot id "dup-1" with payload A.
-        pending_a = [{"id": "dup-1", "act": {"path": "/v1/report", "body": {"status": "done", "text": "payload-A"}}}]
-        st1, _ = self._run_floor_relay("ct-demo-lane-p3ok", "ct-demo-lane-p3ok", [], store=MemSlotStore(slot=pending_a))
-        # Deliver payload-A by passing a dummy action or directly calling handle_v1_report_durable.
+        # First commit slot id "dup-1" with payload A via handle_v1_report_durable.
         code1, ans1 = sb_srv.handle_v1_report_durable(
             {"agent": "ct-demo-lane-p3ok", "session": "ct-demo-lane-p3ok"},
             {"status": "done", "text": "payload-A"},

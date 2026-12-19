@@ -829,12 +829,10 @@ def handle_switchboard_v1(method, path, headers, body_bytes, expected_secret, st
         state["pane_outbox"].append(dict(message, id=len(state["pane_outbox"]) + 1 + len(state.get("acked", []))))
         return 200, {"queued": "pane"}
     if route == ("POST", "/v1/report"):
-        if callable(state.get("on_v1_report")):
-            return state["on_v1_report"](auth, body, headers or {}, state)
+        if callable(state.get("on_v1_report")): return state["on_v1_report"](auth, body, headers or {}, state)
         status = body.get("state") or body.get("status")
         if status not in REPORT_STATES: return 400, {"error": "status must be one of " + ", ".join(REPORT_STATES)}
-        state["reports"].append({"from": auth["agent"], "session": auth["session"], "status": status, "text": text, "repo": body.get("repo")})
-        return 200, {"recorded": True}
+        state["reports"].append({"from": auth["agent"], "session": auth["session"], "status": status, "text": text, "repo": body.get("repo")}); return 200, {"recorded": True}
     if route == ("POST", "/v1/remind"):
         when = body.get("when")
         action = body.get("action")
@@ -908,11 +906,8 @@ def handle_switchboard_v1(method, path, headers, body_bytes, expected_secret, st
         if not isinstance(ids, list): return 400, {"error": "ids is required"}
         mine = lambda m: m.get("id") in ids and (m.get("to") == auth["agent"] or auth["agent"] == "pane-relay")   # an agent acks only its own messages
         acked_now = [m for m in state["pane_outbox"] if mine(m)]
-        keep = [m for m in state["pane_outbox"] if not mine(m)]
-        state.setdefault("acked", []).extend(acked_now)
-        state["pane_outbox"][:] = keep
-        if acked_now and callable(state.get("on_pane_ack")):
-            state["on_pane_ack"](acked_now)
+        state.setdefault("acked", []).extend(acked_now); state["pane_outbox"][:] = [m for m in state["pane_outbox"] if not mine(m)]
+        if acked_now and callable(state.get("on_pane_ack")): state["on_pane_ack"](acked_now)
         return 200, {"acked": len(state["acked"])}
     return 404, {"error": "no such route"}
 

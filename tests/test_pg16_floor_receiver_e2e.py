@@ -305,7 +305,7 @@ class Pg16FloorReceiverE2ETest(unittest.TestCase):
 
     def test_4_concurrent_duplicate_pg_primary_key_atomic_single_winner(self):
         store = sb_srv.FloorHttpReceiptStore(self.floor_url, self.secret)
-        barrier = threading.Barrier(2)
+        barrier = threading.Barrier(2, timeout=15)
         outcomes = []
 
         def worker():
@@ -427,7 +427,7 @@ class Pg16FloorReceiverE2ETest(unittest.TestCase):
         eng2 = RealPaneOutboxEngine(e2.name, v1_2, mode="deliver")
         with mock.patch.dict(os.environ, {"CW_FLOOR_URL": self.floor_url}):
             store2 = sb_srv.configure_floor_continuity(v1_2, self.secret, state_dir=e2.name, eng=eng2)
-        b = threading.Barrier(2)
+        b = threading.Barrier(2, timeout=15)
         drain_results = []
         def run_drain():
             b.wait()
@@ -523,7 +523,7 @@ class Pg16FloorReceiverE2ETest(unittest.TestCase):
         self.assertEqual(len(store2.pending_facts()), 1)
 
         # Also verify expired dedup history (>24h updated_at) defers without delivery or ack:
-        self.assertTrue(sb_srv._receipt_age_expired({"updated_at": "2020-01-01T00:00:00Z"}))
+        self.assertTrue(sb_srv._receipt_age_expired({"updated_at": "2020-01-01T00:00:00Z"}, now_ts=1700000000.0))
 
         # Supervisor v2 inbox becomes available (empty = fresh delivery) -> automatic drain enqueues -> actual /v1/pane-ack succeeds -> PG acked!
         eng2.inbox_available = True

@@ -2436,7 +2436,7 @@ class Switchboard:
                     reached = True
                     break
                 keys.add_all(_fleet_keys(message), created)
-            if reached or len(page) < SYNTHETIC_PAGE or more is False:
+            if reached or (len(page) < SYNTHETIC_PAGE and more is not True) or more is False:
                 complete = True
             if complete:
                 break
@@ -3264,8 +3264,7 @@ class Switchboard:
         now = self.now()
         discovery = self.discover(now)
         me = discovery.agents.get(sender)
-        if me is None:
-            me = cloud_sender(self.state_dir, sender)   # #1478: a cloud pod has no pane; its own endpoint record (never the request) names it and its boss
+        if me is None: me = cloud_sender(self.state_dir, sender)   # #1478: a cloud pod has no pane; its own endpoint record (never the request) names it and its boss
         if me is None:
             raise ReportError(discovery.missing(sender))
         boss = boss_name(discovery, me)  # the role name chief-of-staff resolves to the registered cos agent (#102)
@@ -3277,21 +3276,14 @@ class Switchboard:
             self.check_issue_exists(repo, number, own_repo=(me.fleet or {}).get("repo"))
         if number is None:
             number, repo = _issue_of(me.fleet), _fleet_repo(me.fleet, self.config) if _issue_of(me.fleet) else None
-        fact_id = report_key if isinstance(report_key, str) and report_key else uuid.uuid4().hex[:16]
-        fact = Fact("%s:%s:%s" % (REPORT, sender, fact_id), boss, REPORT, "%s: %s" % (state, text),
+        fact = Fact("%s:%s:%s" % (REPORT, sender, report_key if isinstance(report_key, str) and report_key else uuid.uuid4().hex[:16]), boss, REPORT, "%s: %s" % (state, text),
                     now, issue=number, batch=False, sender=sender, repo=repo,
                     rider=state in REPORT_PROGRESS and not fault("no-rider"))
         if isinstance(report_key, str) and report_key:
-            boss_obs = discovery.agents.get(boss)
-            if boss_obs is None or not getattr(boss_obs, "session_id", None):
-                if require_dedup_history:
-                    return {"sent": False, "action": "defer_dedup_unavailable", "key": fact.key, "recipient": boss}
-            else:
-                delivered, complete = self.delivered_keys(boss_obs.session_id, now - 86400)
-                if fact.key in delivered:
-                    return {"sent": True, "action": "dedup", "key": fact.key, "recipient": boss}
-                if require_dedup_history and not complete:
-                    return {"sent": False, "action": "defer_dedup_unavailable", "key": fact.key, "recipient": boss}
+            boss_sid = getattr(discovery.agents.get(boss), "session_id", None)
+            delivered, complete = self.delivered_keys(boss_sid, now - 86400) if boss_sid else ((), False)
+            if fact.key in delivered: return {"sent": True, "action": "dedup", "key": fact.key, "recipient": boss}
+            if require_dedup_history and not complete: return {"sent": False, "action": "defer_dedup_unavailable", "key": fact.key, "recipient": boss}
         if fact.rider:
             if self.state_dir is not None and not record_last_report(self.state_dir, sender, state, now, text):
                 self._note("fleetpane.error", sender, {"error": "last-reports.json not written: %s's final report will not retire it automatically" % sender})
