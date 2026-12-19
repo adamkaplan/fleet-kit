@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import pwd
 import re
@@ -730,6 +731,8 @@ def handle_on_v1_action(route_path, auth, body, state):
                 log_line("v1_send_executed", sender=sender, to=to, outcome=outcome)
                 refresh_decisions(eng, sb_mod)
         elif route_path == "/v1/report":
+            if callable(state.get("on_v1_report")):
+                return  # handled synchronously with durable receipt & honest status by handle_v1_report_durable
             sender = body.get("sender") or body.get("from") or auth.get("agent")
             st = body.get("state") or body.get("status")
             text = body.get("text") or ""
@@ -835,6 +838,495 @@ def load_pane_state():
         V1_STATE["pane_state"] = loaded
 
 
+def _canonical_report_digest(body):
+    raw = json.dumps(body or {}, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _receipts_path(state_dir):
+    return Path(state_dir) / "report-receipts.json"
+
+
+def _load_receipts(state_dir):
+    p = _receipts_path(state_dir)
+    if not p.is_file():
+        return {}
+    data = json.loads(p.read_text(encoding="utf-8"))
+    return data if isinstance(data, dict) else {}
+
+
+def _save_receipts(state_dir, receipts):
+    base = Path(state_dir)
+    base.mkdir(parents=True, mode=0o700, exist_ok=True)
+    p = _receipts_path(base)
+    tmp = p.with_name(p.name + ".tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(receipts, fh, sort_keys=True)
+    os.replace(str(tmp), str(p))
+
+
+def _header_ci(headers, name):
+    low = name.lower()
+    for k, v in (headers or {}).items():
+        if str(k).lower() == low:
+            return str(v).strip()
+    return ""
+
+
+REPORT_DEDUP_WINDOW_SECONDS = 86400
+
+
+def _receipt_age_expired(fact_row, now_ts=None):
+    """True when a Floor PG receipt row's updated_at is older than REPORT_DEDUP_WINDOW_SECONDS (ambiguous dedup)."""
+    raw = str((fact_row or {}).get("updated_at") or "").strip()
+    if not raw:
+        return False
+    try:
+        ts = dt.datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return False
+    now_v = time.time() if now_ts is None else float(now_ts)
+    return (now_v - ts) > REPORT_DEDUP_WINDOW_SECONDS
+
+
+def _invoke_report_engine(eng, sender, st, text, issue, report_key, require_dedup_history=False):
+    """Call eng.report with deterministic report_key and optional fail-closed dedup-history requirement."""
+    try:
+        return eng.report(sender, st, text, issue=issue, report_key=report_key, require_dedup_history=require_dedup_history)
+    except TypeError:
+        try:
+            return eng.report(sender, st, text, issue=issue, report_key=report_key)
+        except TypeError:
+            return eng.report(sender, st, text, issue=issue)
+
+
+class FloorHttpReceiptStore:
+    """Receiver-side HTTP client for Floor's Postgres-backed atomic receipt + supervisor fact boundary.
+    Holds NO database credentials (authenticates via X-Switchboard-Auth; owner derived server-side)."""
+    def __init__(self, floor_url, auth_secret, timeout=10):
+        self.base = str(floor_url).rstrip("/")
+        self.secret = str(auth_secret).strip()
+        self.timeout = timeout
+
+    def _headers(self):
+        return {
+            "X-Switchboard-Auth": f"agent=switchboard;session=switchboard;secret={self.secret}",
+            "Content-Type": "application/json",
+        }
+
+    def _req(self, method, path, body=None):
+        data = None if body is None else json.dumps(body, sort_keys=True).encode("utf-8")
+        req = urllib.request.Request(self.base + path, data=data, headers=self._headers(), method=method)
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def lookup_binding(self, worker_key):
+        return self._req("GET", "/v1/floor/bindings/" + urllib.parse.quote(str(worker_key), safe=""))
+
+    def claim(self, sender, session, report_id, digest, fact_key, supervisor="", status="", text="", issue=""):
+        return self._req("POST", "/v1/floor/report-receipts/claim", {
+            "sender": sender, "session": session, "id": report_id, "digest": digest,
+            "fact_key": fact_key, "supervisor": supervisor, "status": status, "text": text, "issue": issue or "",
+        })
+
+    def commit(self, sender, session, report_id, digest, kind, supervisor=""):
+        return self._req("POST", "/v1/floor/report-receipts/commit", {
+            "sender": sender, "session": session, "id": report_id, "digest": digest,
+            "kind": kind, "supervisor": supervisor,
+        })
+
+    def ack(self, sender, session, report_id):
+        return self._req("POST", "/v1/floor/report-receipts/ack", {
+            "sender": sender, "session": session, "id": report_id,
+        })
+
+    def pending_facts(self, supervisor=""):
+        q = ("?supervisor=" + urllib.parse.quote(str(supervisor), safe="")) if supervisor else ""
+        return self._req("GET", "/v1/floor/report-receipts/pending" + q).get("facts") or []
+
+
+FLOOR_DRAIN_LOCK = threading.Lock()
+
+
+def ack_floor_receipts_for_pane_messages(receipt_store, acked_messages, ack_fn=None):
+    """Durably ack Floor PG receipts ONLY once supervisor/pane-relay confirms delivery via /v1/pane-ack."""
+    if receipt_store is None or not acked_messages:
+        return 0
+    do_ack = ack_fn if ack_fn is not None else receipt_store.ack
+    acked = 0
+    for m in acked_messages:
+        fr = m.get("floor_receipt") if isinstance(m, dict) else None
+        if not isinstance(fr, dict):
+            continue
+        sender, session, rid = fr.get("sender"), fr.get("session"), fr.get("id")
+        if not (sender and session and rid):
+            continue
+        try:
+            do_ack(sender, session, rid)
+            acked += 1
+        except Exception as err:
+            log_line("floor_report_ack_error", sender=sender, report_id=rid, error=str(err)[:160])
+    return acked
+
+
+def drain_pending_floor_reports(receipt_store, eng, state_dir=None, v1_state=None, supervisor="", ack_fn=None):
+    """Serialized automatic drain of committed unacked reports from Floor PG (ReceiverContinuity.lean).
+    NEVER acks on hold, rider, or mere ephemeral pane_outbox enqueue:
+      - `action == "dedup"` (already in supervisor's v2 inbox via delivered_keys) -> acks in Floor PG.
+      - `sent == True` and enqueued into ephemeral `pane_outbox` -> tags `floor_receipt` and waits for `/v1/pane-ack`.
+      - `sent == True` and NOT in `pane_outbox` (direct durable Floor delivery) -> acks in Floor PG.
+      - `sent == False` (`hold` or `rider`) -> leaves committed in Floor PG (no ack)."""
+    if receipt_store is None or eng is None:
+        return {"drained": 0, "acked": 0, "enqueued": 0}
+    sdir = STATE_DIR if state_dir is None else Path(state_dir)
+    st = V1_STATE if v1_state is None else v1_state
+    with FLOOR_DRAIN_LOCK:
+        try:
+            facts = receipt_store.pending_facts(supervisor)
+        except Exception as err:
+            log_line("floor_report_pending_fetch_error", error=str(err)[:160])
+            return {"drained": 0, "acked": 0, "enqueued": 0, "error": str(err)[:160]}
+        drained = acked = enqueued = 0
+        outbox = st.setdefault("pane_outbox", [])
+        in_outbox = {
+            (m["floor_receipt"].get("sender"), m["floor_receipt"].get("session"), m["floor_receipt"].get("id"))
+            for m in outbox if isinstance(m, dict) and isinstance(m.get("floor_receipt"), dict)
+        }
+        for f in facts:
+            if not isinstance(f, dict):
+                continue
+            sender = str(f.get("sender") or "").strip()
+            session = str(f.get("session") or "").strip()
+            rid = str(f.get("id") or "").strip()
+            if not sender or not rid:
+                continue
+            if (sender, session, rid) in in_outbox:
+                continue  # already queued in pane_outbox awaiting /v1/pane-ack
+            if not (sdir / "cloud" / (sender + ".json")).is_file() and hasattr(receipt_store, "lookup_binding"):
+                lk = lookup_authoritative_binding(sdir, st, sender, receipt_store.lookup_binding)
+                if lk.get("status") != "found":
+                    continue
+            if _receipt_age_expired(f):
+                log_line("floor_report_drain_deferred", sender=sender, report_id=rid, reason="dedup_history_expired")
+                continue
+            fk = str(f.get("fact_key") or hashlib.sha256(f"{sender}:{session}:{rid}".encode("utf-8")).hexdigest()[:16])
+            issue_raw = str(f.get("issue") or "").strip()
+            issue = int(issue_raw) if issue_raw.isdigit() else None
+            before_len = len(outbox)
+            outcome = _invoke_report_engine(
+                eng, sender, str(f.get("status") or "done"), str(f.get("text") or ""), issue, fk,
+                require_dedup_history=True,
+            )
+            drained += 1
+            action = outcome.get("action") if isinstance(outcome, dict) else None
+            sent = bool(outcome.get("sent")) if isinstance(outcome, dict) else False
+            do_ack = ack_fn if ack_fn is not None else receipt_store.ack
+            if action == "dedup":
+                try:
+                    do_ack(sender, session, rid)
+                    acked += 1
+                except Exception as err:
+                    log_line("floor_report_ack_error", sender=sender, report_id=rid, error=str(err)[:160])
+                continue
+            if not sent:
+                # Hold or rider: NEVER ack in Floor PG!
+                continue
+            if len(outbox) > before_len:
+                # Landed in ephemeral pane_outbox: tag receipt metadata and wait for /v1/pane-ack!
+                outbox[-1]["floor_receipt"] = {"sender": sender, "session": session, "id": rid}
+                in_outbox.add((sender, session, rid))
+                enqueued += 1
+            else:
+                # Direct durable delivery (not ephemeral pane_outbox): eligible for durable PG ack.
+                try:
+                    do_ack(sender, session, rid)
+                    acked += 1
+                except Exception as err:
+                    log_line("floor_report_ack_error", sender=sender, report_id=rid, error=str(err)[:160])
+        return {"drained": drained, "acked": acked, "enqueued": enqueued}
+
+
+def configure_floor_continuity(v1_state, expected_secret, floor_url=None, state_dir=None, eng=None, sb_mod=None):
+    """Wire FloorHttpReceiptStore + binding lookup + /v1/pane-ack Floor PG ack into actual receiver startup."""
+    url = (floor_url or os.environ.get("CW_FLOOR_URL") or os.environ.get("FLOOR_HTTP_URL") or "").strip()
+    sec = str(expected_secret or "").strip()
+    if not url or not sec:
+        v1_state["on_v1_report"] = handle_v1_report_durable
+        return None
+    store = FloorHttpReceiptStore(url, sec)
+    v1_state["floor_receipt_store"] = store
+    v1_state["on_v1_report"] = lambda auth, body, headers, st: handle_v1_report_durable(
+        auth, body, headers, st, state_dir=state_dir, eng=eng, sb_mod=sb_mod,
+        receipt_store=store, binding_lookup_fn=store.lookup_binding,
+    )
+    v1_state["on_pane_ack"] = lambda acked_msgs: ack_floor_receipts_for_pane_messages(store, acked_msgs)
+    return store
+
+
+def lookup_authoritative_binding(state_dir, v1_state, worker_key, fetch_fn):
+    """On-demand authoritative scoped binding lookup via Floor GET /v1/floor/bindings/<worker_key>.
+    Never infers absence from a capped list; preserves existing bindings on unavailable/error."""
+    try:
+        payload = fetch_fn(worker_key)
+    except Exception as err:
+        return {"status": "unavailable", "error": str(err)[:160]}
+    if not isinstance(payload, dict) or payload.get("authoritative") is not True:
+        return {"status": "unavailable", "error": "non-authoritative binding reply"}
+    if payload.get("found") is False:
+        return {"status": "absent"}
+    b = payload.get("binding")
+    if payload.get("found") is not True or not isinstance(b, dict):
+        return {"status": "unavailable", "error": "malformed binding payload"}
+    worker = str(b.get("worker") or "").strip()
+    sid = str(b.get("session_id") or b.get("work_id") or "").strip()
+    if not worker or not sid or worker != worker_key or "/" in worker or ".." in worker:
+        return {"status": "unavailable", "error": "binding key mismatch"}
+    cloud_dir = Path(state_dir) / "cloud"
+    cloud_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+    fp = cloud_dir / (worker + ".json")
+    rec = {
+        "worker": worker,
+        "backend": "floor",
+        "session": sid,
+        "work_id": str(b.get("work_id") or sid),
+        "repo": str(b.get("repo") or ""),
+        "seq": 1,
+    }
+    if b.get("reports_to"):
+        rec["reports_to"] = str(b["reports_to"])
+    tmp = fp.with_name(fp.name + ".tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(rec, fh, sort_keys=True)
+    os.replace(str(tmp), str(fp))
+    v1_state.setdefault("floor_sessions", {})[worker] = rec
+    v1_state["needs_reconcile"] = False
+    return {"status": "found", "binding": rec}
+
+
+def handle_v1_report_durable(auth, body, headers, state, state_dir=None, eng=None, sb_mod=None,
+                             receipt_store=None, binding_lookup_fn=None):
+    """Authenticated durable write-ahead idempotent /v1/report handler (ReceiverContinuity.lean).
+    1. If `binding_lookup_fn` is set and sender lacks a local cloud record, performs authoritative scoped
+       lookup on Floor (`unavailable` -> 503, `absent` -> 422, `found` -> materializes record).
+    2. Persists write-ahead `phase="intent"` BEFORE running `eng.report` (using external `receipt_store`
+       when supplied so receipts + fact-dedup survive total ephemeral container replacement).
+    3. Passes deterministic `report_key` derived from `(sender, session, report_id)` so a crash between
+       `eng.report` and final `phase="committed"` persistence emits 0 duplicate facts on retry."""
+    eng = ENGINE_REF.get("engine") if eng is None else eng
+    sb_mod = ENGINE_REF.get("sb_mod") if sb_mod is None else sb_mod
+    sdir = STATE_DIR if state_dir is None else Path(state_dir)
+    st = (body or {}).get("state") or (body or {}).get("status")
+    text = (body or {}).get("text") or ""
+    cf_mod = ENGINE_REF.get("cf_mod")
+    valid_states = getattr(cf_mod, "REPORT_STATES", ("done", "failed", "blocked", "question", "working", "paused", "withdrawn"))
+    if st not in valid_states:
+        return 400, {"error": "status must be one of " + ", ".join(valid_states)}
+    if not isinstance(text, str) or not text.strip():
+        return 400, {"error": "text is required"}
+    sender = (auth or {}).get("agent") or ""
+    session = (auth or {}).get("session") or ""
+    if not sender or not session:
+        return 401, {"error": "authenticated sender and session required"}
+    digest = _canonical_report_digest(body)
+    hdr_digest = _header_ci(headers, "X-Switchboard-Report-Digest")
+    if hdr_digest and hdr_digest != digest:
+        return 400, {"error": "report digest mismatch"}
+    report_id = _header_ci(headers, "X-Switchboard-Report-Id")
+    key = f"{sender}:{session}:{report_id}" if report_id else ""
+    report_key = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16] if key else None
+    if binding_lookup_fn is not None and not (sdir / "cloud" / (sender + ".json")).is_file():
+        lk = lookup_authoritative_binding(sdir, state, sender, binding_lookup_fn)
+        if lk["status"] == "unavailable":
+            return 503, {"error": "authoritative binding lookup unavailable"}
+        if lk["status"] == "absent":
+            return 422, {"error": f"{sender} not found in authoritative Floor bindings"}
+    # Transactional-outbox Floor-HTTP path: COMMIT TO FLOOR PG BEFORE EXTERNAL DELIVERY (no premature effects!),
+    # then automatically drain with stable-key dedup and durable supervisor ack.
+    if receipt_store is not None and hasattr(receipt_store, "claim") and hasattr(receipt_store, "commit") and key:
+        if eng is None:
+            return 503, {"error": "switchboard engine not ready"}
+        if len(" ".join(text.split())) > 300:
+            return 422, {"error": "report text exceeds 300 characters"}
+        sup_hint = ""
+        crec_path = sdir / "cloud" / (sender + ".json")
+        if crec_path.is_file():
+            try:
+                crec = json.loads(crec_path.read_text(encoding="utf-8"))
+                sup_hint = str(crec.get("reports_to") or "").strip()
+            except (OSError, ValueError):
+                sup_hint = ""
+        if not sup_hint:
+            return 422, {"error": f"{sender} reports to nobody"}
+        kind = "rider" if st in ("working", "paused") else "attention"
+        try:
+            claimed = receipt_store.claim(
+                sender, session, report_id, digest, report_key or "",
+                supervisor=sup_hint, status=st, text=text, issue=(body or {}).get("issue") or "",
+            )
+        except Exception as err:
+            log_line("v1_action_error", route="/v1/report", error=("atomic receipt claim failed: " + str(err))[:200])
+            return 503, {"error": "atomic receipt claim failed"}
+        c_out = claimed.get("outcome")
+        c_rec = claimed.get("receipt") or {}
+        if c_out == "conflict":
+            return 409, {"error": "conflicting report_id reuse"}
+        if c_out == "replayed":
+            # Ensure committed receipt is returned with committed=True even after supervisor acked it.
+            rep = dict(c_rec, committed=True)
+            return 200, {"recorded": True, "receipt": rep}
+        # Commit durably in Floor PG BEFORE any external supervisor delivery!
+        try:
+            committed = receipt_store.commit(sender, session, report_id, digest, kind, supervisor=sup_hint)
+            receipt = committed.get("receipt") or {}
+        except Exception as err:
+            log_line("v1_action_error", route="/v1/report", error=("atomic receipt commit failed: " + str(err))[:200])
+            return 503, {"error": "atomic receipt commit failed"}
+        state.setdefault("reports", []).append({"from": sender, "session": session, "status": st, "text": text, "repo": (body or {}).get("repo")})
+        # Best-effort immediate drain; if this crashes or ack is lost, replacement startup/pass drain delivers automatically.
+        if not state.get("_defer_auto_drain"):
+            try:
+                drain_pending_floor_reports(receipt_store, eng, state_dir=sdir, v1_state=state, supervisor=sup_hint)
+            except Exception as err:
+                log_line("floor_report_drain_error", sender=sender, error=str(err)[:160])
+        log_line("v1_report_executed", sender=sender, state=st, outcome={"action": kind, "recipient": sup_hint})
+        return 200, {"recorded": True, "receipt": receipt}
+    try:
+        if receipt_store is not None:
+            existing = receipt_store.get(key) if key else None
+            receipts = None
+        else:
+            receipts = _load_receipts(sdir) if key else {}
+            existing = receipts.get(key) if key else None
+    except (OSError, ValueError) as err:
+        log_line("v1_action_error", route="/v1/report", error=("receipt store read failed: " + str(err))[:200])
+        return 503, {"error": "durable receipt store unreadable"}
+    if isinstance(existing, dict):
+        if existing.get("digest") != digest:
+            return 409, {"error": "conflicting report_id reuse"}
+        if existing.get("committed") is True or existing.get("phase") == "committed":
+            return 200, {"recorded": True, "receipt": existing}
+    if eng is None:
+        return 503, {"error": "switchboard engine not ready"}
+    # Write-ahead intent commit BEFORE eng.report side effect: a store fault here emits 0 effects.
+    if key and not isinstance(existing, dict):
+        intent = {
+            "committed": False,
+            "phase": "intent",
+            "sender": sender,
+            "session": session,
+            "id": report_id,
+            "digest": digest,
+            "fact_key": report_key,
+        }
+        try:
+            if receipt_store is not None:
+                receipt_store.upsert(key, intent)
+            else:
+                receipts[key] = intent
+                _save_receipts(sdir, receipts)
+        except OSError as err:
+            log_line("v1_action_error", route="/v1/report", error=("receipt intent write failed: " + str(err))[:200])
+            return 503, {"error": "durable receipt intent write failed"}
+    try:
+        outcome = _invoke_report_engine(eng, sender, st, text, (body or {}).get("issue"), report_key)
+    except Exception as err:
+        log_line("v1_action_error", route="/v1/report", error=str(err)[:200])
+        is_reconciling = bool((state or {}).get("needs_reconcile"))
+        code = 503 if is_reconciling else 422
+        return code, {"error": str(err)[:200]}
+    kind = "rider" if (isinstance(outcome, dict) and outcome.get("action") == "rider") else "attention"
+    receipt = {
+        "committed": True,
+        "phase": "committed",
+        "sender": sender,
+        "session": session,
+        "id": report_id or digest[:12],
+        "digest": digest,
+        "kind": kind,
+        **({"fact_key": report_key} if report_key else {}),
+    }
+    if key:
+        try:
+            if receipt_store is not None:
+                receipt_store.upsert(key, receipt)
+            else:
+                receipts[key] = receipt
+                _save_receipts(sdir, receipts)
+        except OSError as err:
+            log_line("v1_action_error", route="/v1/report", error=("receipt store write failed: " + str(err))[:200])
+            return 503, {"error": "durable receipt store write failed"}
+    state.setdefault("reports", []).append({"from": sender, "session": session, "status": st, "text": text, "repo": (body or {}).get("repo")})
+    log_line("v1_report_executed", sender=sender, state=st, outcome=outcome)
+    if sb_mod is not None and st in ("question", "blocked", "withdrawn") and getattr(eng, "discovery", None) is not None:
+        refresh_decisions(eng, sb_mod)
+    return 200, {"recorded": True, "receipt": receipt}
+
+
+def reconcile_floor_sessions_from_authoritative(state_dir, v1_state, payload, complete=None):
+    """Authoritative restart recovery from GET /v1/floor/sessions (ReceiverContinuity.lean).
+    Fails closed unless `complete` is explicitly True (refuses unmarked capped-100, truncated, or error lists)."""
+    if not isinstance(payload, dict) or not isinstance(payload.get("sessions"), list):
+        return {"reconciled": False, "reason": "malformed_or_missing_sessions"}
+    explicit_complete = (complete is True) or (payload.get("complete") is True)
+    if (not explicit_complete or payload.get("error") or complete is False
+            or payload.get("complete") is False or payload.get("truncated") is True or payload.get("has_more") is True):
+        return {"reconciled": False, "reason": "incomplete_or_unmarked_session_list"}
+    cloud_dir = Path(state_dir) / "cloud"
+    cloud_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+    written = 0
+    for s in payload["sessions"]:
+        if not isinstance(s, dict):
+            continue
+        if s.get("state") in ("done", "failed", "retired"):
+            continue
+        sid = str(s.get("session_id") or s.get("session") or s.get("work_id") or "").strip()
+        if not sid:
+            continue
+        worker = sid if sid.startswith("ct-") else str(s.get("worker") or s.get("title") or sid).strip()
+        if not worker or "/" in worker or ".." in worker:
+            continue
+        fp = cloud_dir / (worker + ".json")
+        old = {}
+        if fp.is_file():
+            try:
+                old = json.loads(fp.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                old = {}
+        reports_to = s.get("reports_to") or old.get("reports_to") or ("cos" if sid.startswith("ct-") else None)
+        rec = {
+            "worker": worker,
+            "backend": "floor",
+            "session": sid,
+            "work_id": str(s.get("work_id") or sid),
+            "repo": s.get("repo") or old.get("repo") or "",
+            "seq": max(int(old.get("seq", 1) or 1), 1),
+        }
+        if reports_to:
+            rec["reports_to"] = reports_to
+        tmp = fp.with_name(fp.name + ".tmp")
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(rec, fh, sort_keys=True)
+        os.replace(str(tmp), str(fp))
+        written += 1
+    if Path(state_dir) == STATE_DIR:
+        sync_floor_sessions_from_disk()
+    else:
+        found = {}
+        for fp in sorted(cloud_dir.glob("*.json")):
+            try:
+                r = json.loads(fp.read_text(encoding="utf-8"))
+                if isinstance(r, dict) and r.get("backend") == "floor" and r.get("work_id"):
+                    found[fp.stem] = r
+            except (OSError, ValueError):
+                pass
+        v1_state["floor_sessions"] = found
+    v1_state["needs_reconcile"] = False
+    return {"reconciled": True, "written": written}
+
+
 def run_pass_loop(sb_mod, cf_mod):
     sync_floor_sessions_from_disk()
     load_pane_state()
@@ -883,8 +1375,20 @@ def run_pass_loop(sb_mod, cf_mod):
     ENGINE_REF["engine"] = engine
     ENGINE_REF["sb_mod"] = sb_mod
     ENGINE_REF["cf_mod"] = cf_mod
+    expected_secret = os.environ.get("SWITCHBOARD_AUTH_SECRET", "").strip()
+    if not expected_secret:
+        sf = Path("/etc/switchboard-auth/secret")
+        if sf.exists():
+            expected_secret = sf.read_text(encoding="utf-8").strip()
     with STATE_LOCK:
         V1_STATE["on_v1_action"] = handle_on_v1_action
+        floor_store = configure_floor_continuity(V1_STATE, expected_secret, state_dir=STATE_DIR, eng=engine, sb_mod=sb_mod)
+        V1_STATE.setdefault("needs_reconcile", not bool(V1_STATE.get("floor_sessions")))
+    if floor_store is not None:
+        try:
+            drain_pending_floor_reports(floor_store, engine, state_dir=STATE_DIR, v1_state=V1_STATE)
+        except Exception as derr:
+            log_line("floor_report_startup_drain_error", error=str(derr)[:160])
 
     def dummy_spawn(argv, log_path, **kwargs):
         with open(str(log_path), "w", encoding="utf-8") as fh:
@@ -910,6 +1414,11 @@ def run_pass_loop(sb_mod, cf_mod):
                 log_line("mode_mismatch", hint="SWITCHBOARD_MODE and switchboard-mode.json disagree; pass skipped")
                 time.sleep(5.0)
                 continue
+            if floor_store is not None:
+                try:
+                    drain_pending_floor_reports(floor_store, engine, state_dir=STATE_DIR, v1_state=V1_STATE)
+                except Exception as derr:
+                    log_line("floor_report_pass_drain_error", error=str(derr)[:160])
             report = engine.run_pass()
             elapsed_ms = int((time.time() - t0) * 1000)
             calls = list(engine.accounts.calls)
