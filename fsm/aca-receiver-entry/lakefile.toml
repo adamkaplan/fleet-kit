@@ -1,0 +1,6 @@
+name = "aca_receiver_entry"
+version = "0.1.0"
+defaultTargets = ["AcaReceiverEntry"]
+
+[[lean_lib]]
+name = "AcaReceiverEntry"

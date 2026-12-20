@@ -1,0 +1,107 @@
+{
+  "schema": "receiver-kernel-vectors-v1",
+  "vectors": [
+    {
+      "id": "D1_unavailable_defers_fail_closed",
+      "method": "receiver.drain_route",
+      "params": {"lookup_status": "unavailable", "active_session": "", "active_supervisor": "", "receipt_session": "ses_1", "receipt_supervisor": "cos"},
+      "expected": {"action": "defer_unavailable", "supervisor": "", "synthesize_disk_registration": false}
+    },
+    {
+      "id": "D2_absent_routes_in_memory_no_synthesis",
+      "method": "receiver.drain_route",
+      "params": {"lookup_status": "absent", "active_session": "", "active_supervisor": "", "receipt_session": "ses_old", "receipt_supervisor": "cos"},
+      "expected": {"action": "deliver_in_memory", "supervisor": "cos", "synthesize_disk_registration": false}
+    },
+    {
+      "id": "D3_found_same_session_same_supervisor_active",
+      "method": "receiver.drain_route",
+      "params": {"lookup_status": "found", "active_session": "ses_1", "active_supervisor": "cos", "receipt_session": "ses_1", "receipt_supervisor": "cos"},
+      "expected": {"action": "deliver_via_active", "supervisor": "cos", "synthesize_disk_registration": false}
+    },
+    {
+      "id": "D4_found_same_session_changed_supervisor_uses_exact_receipt_supervisor",
+      "method": "receiver.drain_route",
+      "params": {"lookup_status": "found", "active_session": "ses_1", "active_supervisor": "boss2", "receipt_session": "ses_1", "receipt_supervisor": "cos"},
+      "expected": {"action": "deliver_in_memory", "supervisor": "cos", "synthesize_disk_registration": false}
+    },
+    {
+      "id": "D5_found_reused_worker_different_session_uses_exact_receipt_supervisor",
+      "method": "receiver.drain_route",
+      "params": {"lookup_status": "found", "active_session": "ses_new", "active_supervisor": "boss2", "receipt_session": "ses_old", "receipt_supervisor": "cos"},
+      "expected": {"action": "deliver_in_memory", "supervisor": "cos", "synthesize_disk_registration": false}
+    },
+    {
+      "id": "D6_absent_missing_supervisor_refused",
+      "method": "receiver.drain_route",
+      "params": {"lookup_status": "absent", "active_session": "", "active_supervisor": "", "receipt_session": "ses_old", "receipt_supervisor": ""},
+      "expected": {"action": "refuse_invalid_supervisor", "supervisor": "", "synthesize_disk_registration": false}
+    },
+    {
+      "id": "D7_found_traversal_supervisor_refused",
+      "method": "receiver.drain_route",
+      "params": {"lookup_status": "found", "active_session": "ses_1", "active_supervisor": "cos", "receipt_session": "ses_1", "receipt_supervisor": "../evil"},
+      "expected": {"action": "refuse_invalid_supervisor", "supervisor": "", "synthesize_disk_registration": false}
+    },
+    {
+      "id": "E1_entry_valid_delimited_secret_immutable_parent_and_dir",
+      "method": "receiver.entry_policy",
+      "params": {"uid": 10001, "code_parent_is_dir": true, "code_parent_uid": 0, "code_parent_writable": false, "code_dir_is_dir": true, "code_dir_uid": 0, "code_dir_writable": false, "pinned_sha": "abcdef012345", "auth_secret_present": true, "auth_secret_raw": "agent=relay;secret=SYNTH_OK;role=test"},
+      "expected": {"allow": true, "secret": "SYNTH_OK", "reason": ""}
+    },
+    {
+      "id": "E2_entry_valid_bare_secret",
+      "method": "receiver.entry_policy",
+      "params": {"uid": 10001, "code_parent_is_dir": true, "code_parent_uid": 0, "code_parent_writable": false, "code_dir_is_dir": true, "code_dir_uid": 0, "code_dir_writable": false, "pinned_sha": "abcdef012345", "auth_secret_present": true, "auth_secret_raw": "  BARE_SYNTH  "},
+      "expected": {"allow": true, "secret": "BARE_SYNTH", "reason": ""}
+    },
+    {
+      "id": "E3_entry_root_uid_refused",
+      "method": "receiver.entry_policy",
+      "params": {"uid": 0, "code_parent_is_dir": true, "code_parent_uid": 0, "code_parent_writable": false, "code_dir_is_dir": true, "code_dir_uid": 0, "code_dir_writable": false, "pinned_sha": "abcdef012345", "auth_secret_present": false, "auth_secret_raw": ""},
+      "expected": {"allow": false, "secret": "", "reason": "must_not_run_as_root"}
+    },
+    {
+      "id": "E4_entry_nonroot_code_parent_refused",
+      "method": "receiver.entry_policy",
+      "params": {"uid": 10001, "code_parent_is_dir": true, "code_parent_uid": 10001, "code_parent_writable": false, "code_dir_is_dir": true, "code_dir_uid": 0, "code_dir_writable": false, "pinned_sha": "abcdef012345", "auth_secret_present": false, "auth_secret_raw": ""},
+      "expected": {"allow": false, "secret": "", "reason": "code_parent_not_immutable_root"}
+    },
+    {
+      "id": "E5_entry_writable_code_parent_refused",
+      "method": "receiver.entry_policy",
+      "params": {"uid": 10001, "code_parent_is_dir": true, "code_parent_uid": 0, "code_parent_writable": true, "code_dir_is_dir": true, "code_dir_uid": 0, "code_dir_writable": false, "pinned_sha": "abcdef012345", "auth_secret_present": false, "auth_secret_raw": ""},
+      "expected": {"allow": false, "secret": "", "reason": "code_parent_not_immutable_root"}
+    },
+    {
+      "id": "E6_entry_writable_code_dir_refused",
+      "method": "receiver.entry_policy",
+      "params": {"uid": 10001, "code_parent_is_dir": true, "code_parent_uid": 0, "code_parent_writable": false, "code_dir_is_dir": true, "code_dir_uid": 0, "code_dir_writable": true, "pinned_sha": "abcdef012345", "auth_secret_present": false, "auth_secret_raw": ""},
+      "expected": {"allow": false, "secret": "", "reason": "code_dir_not_immutable_root"}
+    },
+    {
+      "id": "E7_entry_missing_pinned_sha_refused",
+      "method": "receiver.entry_policy",
+      "params": {"uid": 10001, "code_parent_is_dir": true, "code_parent_uid": 0, "code_parent_writable": false, "code_dir_is_dir": true, "code_dir_uid": 0, "code_dir_writable": false, "pinned_sha": "   ", "auth_secret_present": false, "auth_secret_raw": ""},
+      "expected": {"allow": false, "secret": "", "reason": "missing_pinned_sha"}
+    },
+    {
+      "id": "E8_entry_empty_auth_secret_refused",
+      "method": "receiver.entry_policy",
+      "params": {"uid": 10001, "code_parent_is_dir": true, "code_parent_uid": 0, "code_parent_writable": false, "code_dir_is_dir": true, "code_dir_uid": 0, "code_dir_writable": false, "pinned_sha": "abcdef012345", "auth_secret_present": true, "auth_secret_raw": "agent=relay;secret="},
+      "expected": {"allow": false, "secret": "", "reason": "invalid_or_empty_auth_secret"}
+    },
+    {
+      "id": "E9_entry_nondir_code_parent_refused",
+      "method": "receiver.entry_policy",
+      "params": {"uid": 10001, "code_parent_is_dir": false, "code_parent_uid": 0, "code_parent_writable": false, "code_dir_is_dir": true, "code_dir_uid": 0, "code_dir_writable": false, "pinned_sha": "abcdef012345", "auth_secret_present": false, "auth_secret_raw": ""},
+      "expected": {"allow": false, "secret": "", "reason": "code_parent_not_immutable_root"}
+    },
+    {
+      "id": "E10_entry_nondir_code_dir_refused",
+      "method": "receiver.entry_policy",
+      "params": {"uid": 10001, "code_parent_is_dir": true, "code_parent_uid": 0, "code_parent_writable": false, "code_dir_is_dir": false, "code_dir_uid": 0, "code_dir_writable": false, "pinned_sha": "abcdef012345", "auth_secret_present": false, "auth_secret_raw": ""},
+      "expected": {"allow": false, "secret": "", "reason": "code_dir_not_immutable_root"}
+    }
+  ]
+}

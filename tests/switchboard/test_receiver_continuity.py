@@ -832,14 +832,16 @@ class TestReceiverContinuity(Base):
             class _Store:
                 def pending_facts(self, sup=""):
                     return [
-                        {"sender": "w-old", "session": "s-old", "id": "r-old", "updated_at": old_iso, "text": "stale", "status": "done"},
-                        {"sender": "w-ondemand", "session": "s-od", "id": "r-od", "updated_at": fresh_iso, "text": "od", "status": "done", "issue": "#42"},
-                        {"sender": "w-direct", "session": "s-dir", "id": "r-dir", "updated_at": fresh_iso, "text": "direct", "status": "done"},
-                        {"sender": "w-rider", "session": "s-rid", "id": "r-rid", "updated_at": fresh_iso, "text": "working", "status": "working"},
+                        {"sender": "w-old", "session": "s-old", "id": "r-old", "supervisor": "cos", "updated_at": old_iso, "text": "stale", "status": "done"},
+                        {"sender": "w-ondemand", "session": "s-od", "id": "r-od", "supervisor": "cos", "updated_at": fresh_iso, "text": "od", "status": "done", "issue": "#42"},
+                        {"sender": "w-direct", "session": "s-dir", "id": "r-dir", "supervisor": "cos", "updated_at": fresh_iso, "text": "direct", "status": "done"},
+                        {"sender": "w-rider", "session": "s-rid", "id": "r-rid", "supervisor": "cos", "updated_at": fresh_iso, "text": "working", "status": "working"},
                     ]
 
                 def lookup_binding(self, w):
-                    return {"authoritative": True, "found": True, "binding": {"worker": w, "session_id": "s-od", "work_id": "s-od", "reports_to": "cos"}}
+                    smap = {"w-old": "s-old", "w-ondemand": "s-od", "w-direct": "s-dir", "w-rider": "s-rid"}
+                    sid = smap.get(w, "s-od")
+                    return {"authoritative": True, "found": True, "binding": {"worker": w, "session_id": sid, "work_id": sid, "reports_to": "cos"}}
 
                 def ack(self, *a):
                     acked.append(a)

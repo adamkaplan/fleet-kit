@@ -1,0 +1,10 @@
+name = "receiver-kernel"
+version = "0.1.0"
+defaultTargets = ["ReceiverKernel", "fleet-receiver-kernel"]
+
+[[lean_lib]]
+name = "ReceiverKernel"
+
+[[lean_exe]]
+name = "fleet-receiver-kernel"
+root = "Main"
