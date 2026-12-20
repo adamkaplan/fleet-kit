@@ -1116,7 +1116,7 @@ def _current_thread_holds_state_lock(state=None):
     return (state is not None) and (state is not V1_STATE) and bool(state.get("_in_state_lock"))
 
 
-def _check_rider_delivered(eng, sender, full_fact_key, sdir, supervisor=""):
+def _check_rider_delivered(eng, sender, full_fact_key, sdir, supervisor="", allow_legacy_lookup=True):
     """Check whether a staged rider's key is confirmed in supervisor delivered_keys without re-staging."""
     if not hasattr(eng, "delivered_keys"):
         return False
@@ -1129,20 +1129,22 @@ def _check_rider_delivered(eng, sender, full_fact_key, sdir, supervisor=""):
             disc = None
     if disc is not None:
         agents = getattr(disc, "agents", None) or {}
-        boss_name = str(supervisor or "").strip() or None
-        if not boss_name:
+        explicit_sup = str(supervisor or "").strip()
+        me = None
+        boss_name = explicit_sup or None
+        if not explicit_sup and allow_legacy_lookup:
             me = agents.get(sender)
             if me is not None and isinstance(getattr(me, "fleet", None), dict):
                 boss_name = me.fleet.get("reports_to")
-        if not boss_name:
-            crec_p = _safe_cloud_record_path(sdir, sender)
-            if crec_p is not None and crec_p.is_file():
-                try:
-                    loaded = json.loads(crec_p.read_text(encoding="utf-8"))
-                    if isinstance(loaded, dict):
-                        boss_name = loaded.get("reports_to")
-                except (OSError, ValueError):
-                    boss_name = None
+            if not boss_name:
+                crec_p = _safe_cloud_record_path(sdir, sender)
+                if crec_p is not None and crec_p.is_file():
+                    try:
+                        loaded = json.loads(crec_p.read_text(encoding="utf-8"))
+                        if isinstance(loaded, dict):
+                            boss_name = loaded.get("reports_to")
+                    except (OSError, ValueError):
+                        boss_name = None
         sb_ref = ENGINE_REF.get("sb_mod")
         if boss_name and sb_ref is not None:
             try:
@@ -1150,7 +1152,7 @@ def _check_rider_delivered(eng, sender, full_fact_key, sdir, supervisor=""):
                     resolved = sb_ref.resolve_boss(disc, boss_name)
                     if resolved:
                         boss_name = resolved
-                elif me is not None and hasattr(sb_ref, "boss_name"):
+                elif not explicit_sup and me is not None and hasattr(sb_ref, "boss_name"):
                     resolved = sb_ref.boss_name(disc, me)
                     if resolved:
                         boss_name = resolved
@@ -1258,7 +1260,11 @@ def drain_pending_floor_reports(receipt_store, eng, state_dir=None, v1_state=Non
                 continue
             fk = str(f.get("fact_key") or hashlib.sha256(f"{sender}:{session}:{rid}".encode("utf-8")).hexdigest()[:16])
             full_fact_key = f"report:{sender}:{fk}"
-            if _check_rider_delivered(eng, sender, full_fact_key, sdir, supervisor=str(f.get("supervisor") or "").strip()):
+            if _check_rider_delivered(
+                eng, sender, full_fact_key, sdir,
+                supervisor=str(f.get("supervisor") or "").strip(),
+                allow_legacy_lookup=not hasattr(receipt_store, "lookup_binding"),
+            ):
                 try:
                     do_ack(sender, session, rid)
                     acked += 1
@@ -1332,7 +1338,7 @@ def drain_pending_floor_reports(receipt_store, eng, state_dir=None, v1_state=Non
             try:
                 if drain_action == "deliver_in_memory":
                     outcome = _deliver_historical_receipt_in_memory(
-                        eng, sender, str(f.get("status") or "done"), clean_text, issue, fk, historical_sup,
+                        eng, sender, f.get("status"), clean_text, issue, fk, historical_sup,
                     )
                 elif drain_action == "deliver_via_active":
                     outcome = _invoke_report_engine(

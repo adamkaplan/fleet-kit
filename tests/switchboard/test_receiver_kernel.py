@@ -390,6 +390,8 @@ class TestReceiverKernel(Base):
                     return [
                         {"sender": "w-bad-sup", "session": "s1", "id": "r1", "fact_key": "fk1", "supervisor": "../evil", "status": "done", "text": "x", "updated_at": now_iso},
                         {"sender": "w-bad-st", "session": "s2", "id": "r2", "fact_key": "fk2", "supervisor": "cos", "status": "done\x1b[31m", "text": "x", "updated_at": now_iso},
+                        {"sender": "w-empty-st", "session": "s2b", "id": "r2b", "fact_key": "fk2b", "supervisor": "cos", "status": "", "text": "x", "updated_at": now_iso},
+                        {"sender": "w-none-st", "session": "s2c", "id": "r2c", "fact_key": "fk2c", "supervisor": "cos", "text": "x", "updated_at": now_iso},
                     ]
 
                 def lookup_binding(self, w):
@@ -502,3 +504,21 @@ class TestReceiverKernel(Base):
                 self.assertEqual(r3["acked"], 2)
                 self.assertEqual(acked, [("w-absent", "ses_old", "r-p1"), ("w-reassigned", "ses_1", "r-p2")])
                 self.assertEqual(v1.get("staged_floor_riders"), set())
+
+                # Explicit supervisor with stub sb_mod lacking resolve_boss must not raise UnboundLocalError.
+                class _MinimalSb:
+                    pass
+
+                with mock.patch.dict(sv_mod.ENGINE_REF, {"sb_mod": _MinimalSb()}):
+                    self.assertTrue(
+                        sv_mod._check_rider_delivered(eng, "w-reassigned", "report:w-reassigned:fkp2", sdir, supervisor="cos", allow_legacy_lookup=False)
+                    )
+
+                # Missing supervisor with allow_legacy_lookup=False must NEVER fall back to reused worker binding (boss2).
+                class _Boss2Eng(_RiderEng):
+                    def delivered_keys(self, sid, since):
+                        return ({"report:w-reassigned:fkp_miss"}, True) if sid == "ses_boss2" else (set(), True)
+
+                self.assertFalse(
+                    sv_mod._check_rider_delivered(_Boss2Eng(sdir), "w-reassigned", "report:w-reassigned:fkp_miss", sdir, supervisor="", allow_legacy_lookup=False)
+                )
