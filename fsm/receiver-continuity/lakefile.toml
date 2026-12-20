@@ -1,0 +1,5 @@
+name = "receiver-continuity"
+defaultTargets = ["ReceiverContinuity"]
+
+[[lean_lib]]
+name = "ReceiverContinuity"
