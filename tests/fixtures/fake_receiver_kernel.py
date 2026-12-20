@@ -5,14 +5,14 @@ Used ONLY by unit tests when no compiled Lean `fleet-receiver-kernel` binary is 
 production code (`fleetkit/core/receiver_kernel.py`) never falls back to this fixture.
 """
 import json
+import re
 import sys
+
+_SAFE_AGENT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
 
 def _is_safe_supervisor(raw):
-    s = (raw or "").strip()
-    if not s or "/" in s or "\\" in s or ".." in s:
-        return False
-    return all(32 <= ord(ch) < 127 for ch in s)
+    return bool(_SAFE_AGENT_RE.fullmatch((raw or "").strip()))
 
 
 def _extract_secret(raw):

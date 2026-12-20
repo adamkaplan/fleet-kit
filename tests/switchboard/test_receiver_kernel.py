@@ -426,3 +426,79 @@ class TestReceiverKernel(Base):
             self.assertEqual(res_unexp["acked"], 0)
             self.assertEqual(acked, [])
             self.assertEqual(sent_facts, [])
+
+    def test_historical_progress_rider_reconciles_and_acks_for_absent_and_reassigned_workers(self):
+        fixed_now = 1700100000.0
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(fixed_now))
+        with tempfile.TemporaryDirectory() as td:
+            sdir = Path(td)
+            (sdir / "cloud").mkdir()
+            (sdir / "cloud" / "w-reassigned.json").write_text(json.dumps({
+                "agent": "w-reassigned", "session": "ses_1", "reports_to": "boss2",
+            }))
+
+            facts = [
+                {"sender": "w-absent", "session": "ses_old", "id": "r-p1", "fact_key": "fkp1", "supervisor": "cos", "status": "working", "kind": "rider", "text": "step 1", "updated_at": now_iso},
+                {"sender": "w-reassigned", "session": "ses_1", "id": "r-p2", "fact_key": "fkp2", "supervisor": "cos", "status": "paused", "kind": "rider", "text": "step 2", "updated_at": now_iso},
+            ]
+            acked = []
+            delivered_cos = set()
+            riders = []
+
+            class _RiderStore:
+                def pending_facts(self, sup=""):
+                    return [f for f in facts if f["id"] not in [a[2] for a in acked]]
+
+                def lookup_binding(self, w):
+                    if w == "w-absent":
+                        return {"authoritative": True, "found": False}
+                    return {"authoritative": True, "found": True, "binding": {"worker": "w-reassigned", "session_id": "ses_1", "work_id": "ses_1", "reports_to": "boss2"}}
+
+                def ack(self, s, sess, rid):
+                    acked.append((s, sess, rid))
+
+            class _RiderEng:
+                def __init__(self, state_dir):
+                    self.state_dir = state_dir
+
+                def now(self):
+                    return fixed_now
+
+                def discover(self, moment):
+                    return _DummyDiscovery({
+                        "cos": _DummyObs("cos", "ses_cos", {"name": "cos", "role": "chief-of-staff"}),
+                        "boss2": _DummyObs("boss2", "ses_boss2", {"name": "boss2", "role": "orchestrator"}),
+                    })
+
+                def delivered_keys(self, sid, since):
+                    return (set(delivered_cos) if sid == "ses_cos" else set(), True)
+
+                def send_fact(self, *a):
+                    raise AssertionError("historical progress riders must not wake supervisor")
+
+            v1 = {"pane_outbox": []}
+            eng = _RiderEng(sdir)
+            store = _RiderStore()
+            with mock.patch.dict(sv_mod.ENGINE_REF, {"sb_mod": sb_mod}), \
+                 mock.patch.object(sv_mod, "SHADOW_SUMMARY", {"mode": "active"}), \
+                 mock.patch.object(sv_mod.time, "time", return_value=fixed_now), \
+                 mock.patch.object(sb_mod, "record_report_rider", side_effect=lambda e, f: riders.append((f.sender, f.recipient, f.key))):
+                # Pass 1: stages both riders against exact supervisor cos; 0 acks, 0 wakes, 0 disk synthesis.
+                r1 = sv_mod.drain_pending_floor_reports(store, eng, state_dir=sdir, v1_state=v1)
+                self.assertEqual(r1["drained"], 2)
+                self.assertEqual(r1["acked"], 0)
+                self.assertEqual(len(riders), 2)
+                self.assertFalse((sdir / "cloud" / "w-absent.json").exists())
+
+                # Pass 2 (before delivery): neither duplicated nor acked.
+                r2 = sv_mod.drain_pending_floor_reports(store, eng, state_dir=sdir, v1_state=v1)
+                self.assertEqual(r2["drained"], 0)
+                self.assertEqual(r2["acked"], 0)
+                self.assertEqual(len(riders), 2)
+
+                # Pass 3 (after cos delivered_keys confirms both rider keys): reconciled, acked, and evicted!
+                delivered_cos.update({"report:w-absent:fkp1", "report:w-reassigned:fkp2"})
+                r3 = sv_mod.drain_pending_floor_reports(store, eng, state_dir=sdir, v1_state=v1)
+                self.assertEqual(r3["acked"], 2)
+                self.assertEqual(acked, [("w-absent", "ses_old", "r-p1"), ("w-reassigned", "ses_1", "r-p2")])
+                self.assertEqual(v1.get("staged_floor_riders"), set())

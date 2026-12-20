@@ -113,6 +113,8 @@ class TestAcaReceiverPackaging(Base):
             entry.evaluate_startup_policy("/nonexistent-aca-code-parent/app", "sha123", False, "", uid=10001)
 
     def test_main_fail_closed_and_success_paths(self):
+        orig_parse = entry.http.server.BaseHTTPRequestHandler.parse_request
+        self.addCleanup(setattr, entry.http.server.BaseHTTPRequestHandler, "parse_request", orig_parse)
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
             app_dir = td_path / "app"

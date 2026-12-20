@@ -1116,7 +1116,7 @@ def _current_thread_holds_state_lock(state=None):
     return (state is not None) and (state is not V1_STATE) and bool(state.get("_in_state_lock"))
 
 
-def _check_rider_delivered(eng, sender, full_fact_key, sdir):
+def _check_rider_delivered(eng, sender, full_fact_key, sdir, supervisor=""):
     """Check whether a staged rider's key is confirmed in supervisor delivered_keys without re-staging."""
     if not hasattr(eng, "delivered_keys"):
         return False
@@ -1129,10 +1129,11 @@ def _check_rider_delivered(eng, sender, full_fact_key, sdir):
             disc = None
     if disc is not None:
         agents = getattr(disc, "agents", None) or {}
-        me = agents.get(sender)
-        boss_name = None
-        if me is not None and isinstance(getattr(me, "fleet", None), dict):
-            boss_name = me.fleet.get("reports_to")
+        boss_name = str(supervisor or "").strip() or None
+        if not boss_name:
+            me = agents.get(sender)
+            if me is not None and isinstance(getattr(me, "fleet", None), dict):
+                boss_name = me.fleet.get("reports_to")
         if not boss_name:
             crec_p = _safe_cloud_record_path(sdir, sender)
             if crec_p is not None and crec_p.is_file():
@@ -1257,7 +1258,7 @@ def drain_pending_floor_reports(receipt_store, eng, state_dir=None, v1_state=Non
                 continue
             fk = str(f.get("fact_key") or hashlib.sha256(f"{sender}:{session}:{rid}".encode("utf-8")).hexdigest()[:16])
             full_fact_key = f"report:{sender}:{fk}"
-            if _check_rider_delivered(eng, sender, full_fact_key, sdir):
+            if _check_rider_delivered(eng, sender, full_fact_key, sdir, supervisor=str(f.get("supervisor") or "").strip()):
                 try:
                     do_ack(sender, session, rid)
                     acked += 1
