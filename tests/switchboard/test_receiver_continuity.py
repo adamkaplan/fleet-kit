@@ -57,6 +57,17 @@ class _DummyObs:
 
 
 class TestReceiverContinuity(Base):
+    def setUp(self):
+        super().setUp()
+        real_bin = REPO_ROOT / "fsm" / "receiver-kernel" / ".lake" / "build" / "bin" / "fleet-receiver-kernel"
+        fake_bin = REPO_ROOT / "tests" / "fixtures" / "fake_receiver_kernel.py"
+        env_bin = os.environ.get("FLEET_KERNEL_BIN")
+        chosen = env_bin if (env_bin and os.path.isfile(env_bin) and os.access(env_bin, os.X_OK)) else (
+            str(real_bin) if (real_bin.is_file() and os.access(str(real_bin), os.X_OK)) else str(fake_bin)
+        )
+        self._kpatch = mock.patch.dict(os.environ, {"FLEET_KERNEL_BIN": chosen})
+        self._kpatch.start()
+        self.addCleanup(self._kpatch.stop)
     def _make_switchboard_engine(self, tmpdir, delivered_keys_fn=None, boss_session="ses_0000000000000001", v2=None):
         agents = {
             "cos": _DummyObs("cos", boss_session, {"name": "cos", "role": "chief-of-staff"}),
@@ -832,14 +843,16 @@ class TestReceiverContinuity(Base):
             class _Store:
                 def pending_facts(self, sup=""):
                     return [
-                        {"sender": "w-old", "session": "s-old", "id": "r-old", "updated_at": old_iso, "text": "stale", "status": "done"},
-                        {"sender": "w-ondemand", "session": "s-od", "id": "r-od", "updated_at": fresh_iso, "text": "od", "status": "done", "issue": "#42"},
-                        {"sender": "w-direct", "session": "s-dir", "id": "r-dir", "updated_at": fresh_iso, "text": "direct", "status": "done"},
-                        {"sender": "w-rider", "session": "s-rid", "id": "r-rid", "updated_at": fresh_iso, "text": "working", "status": "working"},
+                        {"sender": "w-old", "session": "s-old", "id": "r-old", "supervisor": "cos", "updated_at": old_iso, "text": "stale", "status": "done"},
+                        {"sender": "w-ondemand", "session": "s-od", "id": "r-od", "supervisor": "cos", "updated_at": fresh_iso, "text": "od", "status": "done", "issue": "#42"},
+                        {"sender": "w-direct", "session": "s-dir", "id": "r-dir", "supervisor": "cos", "updated_at": fresh_iso, "text": "direct", "status": "done"},
+                        {"sender": "w-rider", "session": "s-rid", "id": "r-rid", "supervisor": "cos", "updated_at": fresh_iso, "text": "working", "status": "working"},
                     ]
 
                 def lookup_binding(self, w):
-                    return {"authoritative": True, "found": True, "binding": {"worker": w, "session_id": "s-od", "work_id": "s-od", "reports_to": "cos"}}
+                    smap = {"w-old": "s-old", "w-ondemand": "s-od", "w-direct": "s-dir", "w-rider": "s-rid"}
+                    sid = smap.get(w, "s-od")
+                    return {"authoritative": True, "found": True, "binding": {"worker": w, "session_id": sid, "work_id": sid, "reports_to": "cos"}}
 
                 def ack(self, *a):
                     acked.append(a)

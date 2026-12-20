@@ -1,0 +1,61 @@
+# Reproducible ACA cloud-switchboard receiver image with compiled Lean 4.36.0 policy kernel.
+# Build context is the repository root:
+#   docker build --platform=linux/amd64 --build-arg GIT_COMMIT=<sha> -f cloud/switchboard/Dockerfile.aca .
+FROM --platform=linux/amd64 ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18 AS kernel-build
+ARG LEAN_VERSION=4.36.0
+ARG LEAN_SHA256=2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl zstd tar \
+ && rm -rf /var/lib/apt/lists/* \
+ && curl -fsSL "https://github.com/leanprover/lean4/releases/download/v${LEAN_VERSION}/lean-${LEAN_VERSION}-linux.tar.zst" -o /tmp/lean.tar.zst \
+ && echo "${LEAN_SHA256}  /tmp/lean.tar.zst" | sha256sum -c - \
+ && mkdir -p /opt/lean \
+ && tar --zstd -xf /tmp/lean.tar.zst -C /opt/lean --strip-components=1 \
+ && rm -f /tmp/lean.tar.zst
+ENV PATH="/opt/lean/bin:${PATH}"
+WORKDIR /src/fsm/receiver-kernel
+COPY fsm/receiver-kernel/lean-toolchain fsm/receiver-kernel/lakefile.toml \
+     fsm/receiver-kernel/ReceiverKernel.lean fsm/receiver-kernel/Main.lean \
+     fsm/receiver-kernel/vectors.json ./
+RUN lake build -KleanOptions='[{"name":"warningAsError","value":true}]' \
+ && .lake/build/bin/fleet-receiver-kernel --replay vectors.json
+
+FROM --platform=linux/amd64 python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+ARG GIT_COMMIT=unknown
+LABEL org.opencontainers.image.revision="${GIT_COMMIT}" \
+      io.fleet-kit.git-sha="${GIT_COMMIT}"
+ENV PYTHONUNBUFFERED=1
+RUN [ -n "$GIT_COMMIT" ] && [ "$GIT_COMMIT" != "unknown" ] || { echo "GIT_COMMIT build-arg required" >&2; exit 1; } \
+ && useradd -m -u 10001 -d /run/home -s /usr/sbin/nologin switchboard \
+ && mkdir -p /run/home/.local/state/fleet-switchboard /run/home/.config/fleet-switchboard /run/home/app \
+ && chmod 0700 /run/home/.local/state/fleet-switchboard /run/home/.config/fleet-switchboard \
+ && chown -R 10001:10001 /run/home/.local /run/home/.config \
+ && chown 0:0 /run/home /run/home/app \
+ && chmod 0755 /run/home /run/home/app
+WORKDIR /run/home/app
+COPY --from=kernel-build /src/fsm/receiver-kernel/.lake/build/bin/fleet-receiver-kernel /usr/local/bin/fleet-kernel
+COPY fsm/receiver-kernel/vectors.json /tmp/receiver-kernel-vectors.json
+COPY bin/ /run/home/app/bin/
+COPY tools/ /run/home/app/tools/
+COPY fleetkit/ /run/home/app/fleetkit/
+COPY cloud/ /run/home/app/cloud/
+COPY docs/ /run/home/app/docs/
+COPY shims/ /run/home/app/shims/
+COPY cloud/switchboard/aca_switchboard_entry.py /usr/local/bin/aca-switchboard-entry.py
+RUN chmod 0755 /usr/local/bin/aca-switchboard-entry.py /usr/local/bin/fleet-kernel \
+ && chown 0:0 /usr/local/bin/aca-switchboard-entry.py /usr/local/bin/fleet-kernel \
+ && /usr/local/bin/fleet-kernel --version \
+ && /usr/local/bin/fleet-kernel --replay /tmp/receiver-kernel-vectors.json \
+ && rm -f /tmp/receiver-kernel-vectors.json \
+ && python3 -c 'import hashlib, importlib.machinery, importlib.util, json, os; spec = importlib.util.spec_from_loader("sb_srv", importlib.machinery.SourceFileLoader("sb_srv", "/run/home/app/tools/in-cluster-switchboard-server")); mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); csha = mod.compute_code_tree_hash("/run/home/app"); open("/run/home/app/CODE_SHA", "w").write(csha + "\n"); files = ["/usr/local/bin/fleet-kernel", "/usr/local/bin/aca-switchboard-entry.py", "/run/home/app/fleetkit/core/receiver_kernel.py", "/run/home/app/fleetkit/core/kernel_client.py", "/run/home/app/tools/in-cluster-switchboard-server", "/run/home/app/bin/cloud_floor.py", "/run/home/app/bin/fleet-switchboard"]; doc = {"git_sha": os.environ["GIT_COMMIT"], "code_tree_sha": csha, "files": {f: hashlib.sha256(open(f, "rb").read()).hexdigest() for f in files}}; open("/run/home/app/provenance.json", "w").write(json.dumps(doc, indent=2, sort_keys=True) + "\n")' \
+ && chmod 0644 /run/home/app/CODE_SHA /run/home/app/provenance.json
+ENV HOME=/run/home \
+    TMPDIR=/tmp \
+    PYTHONPATH=/run/home/app \
+    FLEET_KERNEL_BIN=/usr/local/bin/fleet-kernel \
+    SWITCHBOARD_MODE=active \
+    CW_CLOUD_NAMESPACE=cw
+USER 10001:10001
+EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=5s --retries=3 CMD ["python3", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=4).status == 200 else 1)"]
+ENTRYPOINT ["python3", "/usr/local/bin/aca-switchboard-entry.py"]

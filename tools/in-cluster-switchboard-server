@@ -992,6 +992,34 @@ def _invoke_report_engine(eng, sender, st, text, issue, report_key, require_dedu
     return eng.report(sender, st, text, **kwargs)
 
 
+def _deliver_historical_receipt_in_memory(eng, sender, st, text, issue, report_key, supervisor):
+    """Deliver one already-committed historical PG receipt directly to its recorded supervisor in-memory.
+    NEVER writes STATE_DIR/cloud/<sender>.json and NEVER alters or synthesizes any active registration."""
+    sb_mod = ENGINE_REF.get("sb_mod")
+    if sb_mod is None or not supervisor:
+        return {"sent": False, "action": "defer_engine_unavailable"}
+    if not isinstance(st, str) or st not in sb_mod.REPORT_STATES:
+        return {"sent": False, "action": "refuse_invalid_status"}
+    now = eng.now()
+    discovery = eng.discover(now)
+    boss = sb_mod.resolve_boss(discovery, supervisor)
+    boss_agent = discovery.agents.get(boss)
+    boss_sid = getattr(boss_agent, "session_id", None)
+    fk = "%s:%s:%s" % (sb_mod.REPORT, sender, report_key)
+    delivered, complete = eng.delivered_keys(boss_sid, now - 86400) if boss_sid else ((), False)
+    if fk in delivered:
+        return {"sent": True, "action": "dedup", "key": fk, "recipient": boss}
+    if not complete:
+        return {"sent": False, "action": "defer_dedup_unavailable", "key": fk, "recipient": boss}
+    is_rider = st in getattr(sb_mod, "REPORT_PROGRESS", ())
+    fact = sb_mod.Fact(fk, boss, sb_mod.REPORT, "%s: %s" % (st, text), now,
+                       issue=issue if isinstance(issue, int) else None, batch=False, sender=sender, rider=is_rider)
+    if is_rider:
+        sb_mod.record_report_rider(eng, fact)
+        return {"sent": False, "action": "rider", "key": fk, "recipient": boss}
+    return eng.send_fact(fact, discovery, now)
+
+
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -1088,7 +1116,7 @@ def _current_thread_holds_state_lock(state=None):
     return (state is not None) and (state is not V1_STATE) and bool(state.get("_in_state_lock"))
 
 
-def _check_rider_delivered(eng, sender, full_fact_key, sdir):
+def _check_rider_delivered(eng, sender, full_fact_key, sdir, supervisor="", allow_legacy_lookup=True):
     """Check whether a staged rider's key is confirmed in supervisor delivered_keys without re-staging."""
     if not hasattr(eng, "delivered_keys"):
         return False
@@ -1101,19 +1129,22 @@ def _check_rider_delivered(eng, sender, full_fact_key, sdir):
             disc = None
     if disc is not None:
         agents = getattr(disc, "agents", None) or {}
-        me = agents.get(sender)
-        boss_name = None
-        if me is not None and isinstance(getattr(me, "fleet", None), dict):
-            boss_name = me.fleet.get("reports_to")
-        if not boss_name:
-            crec_p = _safe_cloud_record_path(sdir, sender)
-            if crec_p is not None and crec_p.is_file():
-                try:
-                    loaded = json.loads(crec_p.read_text(encoding="utf-8"))
-                    if isinstance(loaded, dict):
-                        boss_name = loaded.get("reports_to")
-                except (OSError, ValueError):
-                    boss_name = None
+        explicit_sup = str(supervisor or "").strip()
+        me = None
+        boss_name = explicit_sup or None
+        if not explicit_sup and allow_legacy_lookup:
+            me = agents.get(sender)
+            if me is not None and isinstance(getattr(me, "fleet", None), dict):
+                boss_name = me.fleet.get("reports_to")
+            if not boss_name:
+                crec_p = _safe_cloud_record_path(sdir, sender)
+                if crec_p is not None and crec_p.is_file():
+                    try:
+                        loaded = json.loads(crec_p.read_text(encoding="utf-8"))
+                        if isinstance(loaded, dict):
+                            boss_name = loaded.get("reports_to")
+                    except (OSError, ValueError):
+                        boss_name = None
         sb_ref = ENGINE_REF.get("sb_mod")
         if boss_name and sb_ref is not None:
             try:
@@ -1121,7 +1152,7 @@ def _check_rider_delivered(eng, sender, full_fact_key, sdir):
                     resolved = sb_ref.resolve_boss(disc, boss_name)
                     if resolved:
                         boss_name = resolved
-                elif me is not None and hasattr(sb_ref, "boss_name"):
+                elif not explicit_sup and me is not None and hasattr(sb_ref, "boss_name"):
                     resolved = sb_ref.boss_name(disc, me)
                     if resolved:
                         boss_name = resolved
@@ -1229,7 +1260,11 @@ def drain_pending_floor_reports(receipt_store, eng, state_dir=None, v1_state=Non
                 continue
             fk = str(f.get("fact_key") or hashlib.sha256(f"{sender}:{session}:{rid}".encode("utf-8")).hexdigest()[:16])
             full_fact_key = f"report:{sender}:{fk}"
-            if _check_rider_delivered(eng, sender, full_fact_key, sdir):
+            if _check_rider_delivered(
+                eng, sender, full_fact_key, sdir,
+                supervisor=str(f.get("supervisor") or "").strip(),
+                allow_legacy_lookup=not hasattr(receipt_store, "lookup_binding"),
+            ):
                 try:
                     do_ack(sender, session, rid)
                     acked += 1
@@ -1257,10 +1292,36 @@ def drain_pending_floor_reports(receipt_store, eng, state_dir=None, v1_state=Non
                 continue
             if (sender, session, rid) in in_outbox or (sender, session, rid) in staged_riders:
                 continue  # already queued in pane_outbox or staged as a rider awaiting next wake
-            if not crec_path.is_file() and hasattr(receipt_store, "lookup_binding"):
+            drain_action = "deliver_via_active"
+            historical_sup = ""
+            if hasattr(receipt_store, "lookup_binding"):
                 lk = lookup_authoritative_binding(sdir, st, sender, receipt_store.lookup_binding)
-                if lk.get("status") != "found":
+                lk_st = str(lk.get("status") or "unavailable")
+                rec_obj = lk.get("binding") or lk.get("record") or {}
+                active_sid = str(rec_obj.get("session") or "") if lk_st == "found" and isinstance(rec_obj, dict) else ""
+                active_sup = str(rec_obj.get("reports_to") or "") if lk_st == "found" and isinstance(rec_obj, dict) else ""
+                try:
+                    if str(APP_ROOT) not in sys.path and (APP_ROOT / "fleetkit").is_dir():
+                        sys.path.insert(0, str(APP_ROOT))
+                    _repo_root = Path(__file__).resolve().parents[1]
+                    if str(_repo_root) not in sys.path and (_repo_root / "fleetkit").is_dir():
+                        sys.path.insert(0, str(_repo_root))
+                    from fleetkit.core import receiver_kernel as _rk
+                    k_dec = _rk.decide_drain_route(
+                        lk_st, active_sid, active_sup, session, str(f.get("supervisor") or "").strip(),
+                    )
+                except Exception as kerr:
+                    log_line("floor_drain_kernel_error", sender=sender, report_id=rid, error=str(kerr)[:160])
                     continue
+                drain_action = k_dec["action"]
+                if drain_action == "defer_unavailable":
+                    log_line("floor_report_drain_deferred", sender=sender, report_id=rid, reason="binding_lookup_unavailable")
+                    continue
+                if drain_action == "refuse_invalid_supervisor":
+                    log_line("floor_report_drain_rejected", sender=sender, report_id=rid, reason="invalid_receipt_supervisor")
+                    continue
+                if drain_action == "deliver_in_memory":
+                    historical_sup = k_dec["supervisor"]
             if _receipt_age_expired(f):
                 log_line("floor_report_drain_deferred", sender=sender, report_id=rid, reason="dedup_history_expired")
                 continue
@@ -1275,10 +1336,18 @@ def drain_pending_floor_reports(receipt_store, eng, state_dir=None, v1_state=Non
                     return {"drained": drained, "acked": acked, "enqueued": enqueued, "deferred_shadow": True}
                 before_ids = {id(m) for m in st.setdefault("pane_outbox", [])}
             try:
-                outcome = _invoke_report_engine(
-                    eng, sender, str(f.get("status") or "done"), clean_text, issue, fk,
-                    require_dedup_history=True,
-                )
+                if drain_action == "deliver_in_memory":
+                    outcome = _deliver_historical_receipt_in_memory(
+                        eng, sender, f.get("status"), clean_text, issue, fk, historical_sup,
+                    )
+                elif drain_action == "deliver_via_active":
+                    outcome = _invoke_report_engine(
+                        eng, sender, str(f.get("status") or "done"), clean_text, issue, fk,
+                        require_dedup_history=True,
+                    )
+                else:
+                    log_line("floor_drain_kernel_error", sender=sender, report_id=rid, error=f"unexpected drain_action: {drain_action}")
+                    continue
             except Exception as err:
                 log_line("floor_drain_fact_error", sender=sender, report_id=rid, error=str(err)[:160])
                 continue
