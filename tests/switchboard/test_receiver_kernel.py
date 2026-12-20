@@ -60,7 +60,26 @@ class _DummyObs:
         self.fleet = fleet
 
 
+_REAL_BIN = REPO_ROOT / "fsm" / "receiver-kernel" / ".lake" / "build" / "bin" / "fleet-receiver-kernel"
+_FAKE_BIN = REPO_ROOT / "tests" / "fixtures" / "fake_receiver_kernel.py"
+
+
+def _kernel_bin_for_test():
+    env_bin = os.environ.get("FLEET_KERNEL_BIN")
+    if env_bin and os.path.isfile(env_bin) and os.access(env_bin, os.X_OK):
+        return env_bin
+    if _REAL_BIN.is_file() and os.access(str(_REAL_BIN), os.X_OK):
+        return str(_REAL_BIN)
+    return str(_FAKE_BIN)
+
+
 class TestReceiverKernel(Base):
+    def setUp(self):
+        super().setUp()
+        self._kpatch = mock.patch.dict(os.environ, {"FLEET_KERNEL_BIN": _kernel_bin_for_test()})
+        self._kpatch.start()
+        self.addCleanup(self._kpatch.stop)
+
     def test_checked_in_golden_vectors_zero_diff_over_json_rpc(self):
         vectors = json.loads(VECTORS_PATH.read_text(encoding="utf-8"))["vectors"]
         self.assertGreaterEqual(len(vectors), 15)
@@ -104,8 +123,16 @@ class TestReceiverKernel(Base):
             with self.assertRaises(KernelError):
                 rk.decide_drain_route("absent", "", "", "ses_1", "cos", binary=str(bad_schema))
 
+            # Non-executable (0o644) kernel binary fails closed with KernelError.
+            noexec_bin = Path(td) / "noexec-kernel"
+            noexec_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(str(noexec_bin), 0o644)
+            with self.assertRaises(KernelError):
+                rk.resolve_kernel_bin(str(noexec_bin))
+
             # Drain with absent kernel fails closed: 0 deliveries, 0 acks.
-            now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            fixed_now = 1700100000.0
+            now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(fixed_now))
             acked = []
 
             class _Store:
@@ -120,7 +147,8 @@ class TestReceiverKernel(Base):
 
             eng = mock.Mock()
             with mock.patch.dict(os.environ, {"FLEET_KERNEL_BIN": "/nonexistent/fleet-kernel"}), \
-                 mock.patch.object(sv_mod, "SHADOW_SUMMARY", {"mode": "active"}):
+                 mock.patch.object(sv_mod, "SHADOW_SUMMARY", {"mode": "active"}), \
+                 mock.patch.object(sv_mod.time, "time", return_value=fixed_now):
                 res = sv_mod.drain_pending_floor_reports(_Store(), eng, state_dir=td, v1_state={"pane_outbox": []})
             self.assertEqual(res["drained"], 0)
             self.assertEqual(res["acked"], 0)
@@ -249,8 +277,12 @@ class TestReceiverKernel(Base):
             results = list(pool.map(_worker, range(64)))
         self.assertTrue(all(results), f"concurrent shared kernel calls failed: {results.count(False)} failures")
 
-        # 2) Malformed / missing / mismatched supervisor replies fail closed with KernelError (zero fallback).
+        # 2) Malformed / non-dict / unknown-action / missing / mismatched replies fail closed with KernelError.
         for bad_reply in (
+            "not-a-dict",
+            123,
+            {"action": "unknown_action", "supervisor": "cos", "synthesize_disk_registration": False},
+            {"action": "deliver_in_memory", "supervisor": 123, "synthesize_disk_registration": False},
             {"action": "deliver_in_memory", "supervisor": "", "synthesize_disk_registration": False},
             {"action": "deliver_via_active", "supervisor": "", "synthesize_disk_registration": False},
             {"action": "deliver_in_memory", "supervisor": "evil-boss", "synthesize_disk_registration": False},
@@ -261,7 +293,136 @@ class TestReceiverKernel(Base):
                 with self.assertRaises(KernelError):
                     rk.decide_drain_route("found", "ses_1", "cos", "ses_1", "cos")
 
-        # 3) Allowed entry_policy with empty secret when auth_secret_present=True fails closed with KernelError.
-        with mock.patch.object(rk, "_call_serialized", return_value={"allow": True, "secret": "", "reason": ""}):
-            with self.assertRaises(KernelError):
-                rk.decide_entry_policy(10001, 0, False, 0, False, "sha123", True, "secret=SYNTH")
+        # 3) Bad-type or empty-secret entry_policy replies fail closed with KernelError.
+        for bad_entry in (
+            "not-a-dict",
+            {"allow": "yes", "secret": "s", "reason": ""},
+            {"allow": True, "secret": 123, "reason": ""},
+            {"allow": False, "secret": "", "reason": None},
+            {"allow": True, "secret": "", "reason": ""},
+        ):
+            with mock.patch.object(rk, "_call_serialized", return_value=bad_entry):
+                with self.assertRaises(KernelError):
+                    rk.decide_entry_policy(10001, 0, False, 0, False, "sha123", True, "secret=SYNTH")
+
+    def test_historical_delivery_deferral_rejection_status_parity_and_progress_semantics(self):
+        fixed_now = 1700100000.0
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(fixed_now))
+
+        sent_facts = []
+        staged_riders = []
+        boss_state = {"sid": "ses_cos", "complete": True}
+
+        class _Eng:
+            def __init__(self, state_dir):
+                self.state_dir = state_dir
+
+            def now(self):
+                return fixed_now
+
+            def discover(self, moment):
+                if boss_state["sid"] is None:
+                    return _DummyDiscovery({})
+                return _DummyDiscovery({
+                    "cos": _DummyObs("cos", boss_state["sid"], {"name": "cos", "role": "chief-of-staff"}),
+                })
+
+            def delivered_keys(self, sid, since):
+                return (set(), boss_state["complete"])
+
+            def send_fact(self, fact, disc, now):
+                sent_facts.append((fact.sender, fact.recipient, fact.summary, fact.rider))
+                return {"sent": True, "action": "wake", "key": fact.key, "recipient": fact.recipient}
+
+        with tempfile.TemporaryDirectory() as td:
+            sdir = Path(td)
+            eng = _Eng(sdir)
+
+            # 1) sb_mod None or empty supervisor -> defer_engine_unavailable (0 sends).
+            with mock.patch.dict(sv_mod.ENGINE_REF, {"sb_mod": None}):
+                out_none = sv_mod._deliver_historical_receipt_in_memory(eng, "w1", "done", "ok", None, "fk1", "cos")
+            self.assertEqual(out_none, {"sent": False, "action": "defer_engine_unavailable"})
+
+            with mock.patch.dict(sv_mod.ENGINE_REF, {"sb_mod": sb_mod}):
+                out_nosup = sv_mod._deliver_historical_receipt_in_memory(eng, "w1", "done", "ok", None, "fk1", "")
+                self.assertEqual(out_nosup, {"sent": False, "action": "defer_engine_unavailable"})
+
+                # 2) Missing boss_sid and incomplete delivered_keys -> defer_dedup_unavailable (0 sends).
+                boss_state["sid"] = None
+                out_noboss = sv_mod._deliver_historical_receipt_in_memory(eng, "w1", "done", "ok", None, "fk1", "cos")
+                self.assertFalse(out_noboss["sent"])
+                self.assertEqual(out_noboss["action"], "defer_dedup_unavailable")
+
+                boss_state["sid"] = "ses_cos"
+                boss_state["complete"] = False
+                out_incomp = sv_mod._deliver_historical_receipt_in_memory(eng, "w1", "done", "ok", None, "fk1", "cos")
+                self.assertFalse(out_incomp["sent"])
+                self.assertEqual(out_incomp["action"], "defer_dedup_unavailable")
+
+                # 3) Control-bearing / invalid status rejected BEFORE delivery or ack!
+                boss_state["complete"] = True
+                for bad_st in ("", "bogus", "done\x1b[31m", "done\ninjected", "DONE", None):
+                    out_bad = sv_mod._deliver_historical_receipt_in_memory(eng, "w1", bad_st, "ok", None, "fk1", "cos")
+                    self.assertEqual(out_bad, {"sent": False, "action": "refuse_invalid_status"})
+                self.assertEqual(sent_facts, [])
+
+                # 4) Exact parity with sb_mod.REPORT_STATES: progress states stage riders; attention states wake.
+                with mock.patch.object(sb_mod, "record_report_rider", side_effect=lambda e, f: staged_riders.append((f.sender, f.recipient, f.summary, f.rider))):
+                    for st in sb_mod.REPORT_STATES:
+                        out_st = sv_mod._deliver_historical_receipt_in_memory(eng, "w1", st, "line1\nline2", None, f"fk_{st}", "cos")
+                        if st in sb_mod.REPORT_PROGRESS:
+                            self.assertFalse(out_st["sent"])
+                            self.assertEqual(out_st["action"], "rider")
+                        else:
+                            self.assertTrue(out_st["sent"])
+                            self.assertEqual(out_st["action"], "wake")
+                self.assertEqual(len(staged_riders), len(sb_mod.REPORT_PROGRESS))
+                self.assertTrue(all(r[3] is True for r in staged_riders))
+                self.assertEqual(len(sent_facts), len(sb_mod.REPORT_STATES) - len(sb_mod.REPORT_PROGRESS))
+                self.assertTrue(any("line1\nline2" in s[2] for s in sent_facts))
+
+            # 5) drain_pending_floor_reports rejects refuse_invalid_supervisor, invalid status, and unexpected action (0 sends, 0 acks, 0 disk files).
+            sent_facts.clear()
+            acked = []
+
+            class _RejectStore:
+                def pending_facts(self, sup=""):
+                    return [
+                        {"sender": "w-bad-sup", "session": "s1", "id": "r1", "fact_key": "fk1", "supervisor": "../evil", "status": "done", "text": "x", "updated_at": now_iso},
+                        {"sender": "w-bad-st", "session": "s2", "id": "r2", "fact_key": "fk2", "supervisor": "cos", "status": "done\x1b[31m", "text": "x", "updated_at": now_iso},
+                    ]
+
+                def lookup_binding(self, w):
+                    return {"authoritative": True, "found": False}
+
+                def ack(self, *a):
+                    acked.append(a)
+
+            with mock.patch.dict(sv_mod.ENGINE_REF, {"sb_mod": sb_mod}), \
+                 mock.patch.object(sv_mod, "SHADOW_SUMMARY", {"mode": "active"}), \
+                 mock.patch.object(sv_mod.time, "time", return_value=fixed_now):
+                res_rej = sv_mod.drain_pending_floor_reports(_RejectStore(), eng, state_dir=sdir, v1_state={"pane_outbox": []})
+            self.assertEqual(res_rej["acked"], 0)
+            self.assertEqual(acked, [])
+            self.assertEqual(sent_facts, [])
+            self.assertFalse((sdir / "cloud").exists())
+
+            # 6) Unexpected drain_action from receiver_kernel fails closed (0 sends, 0 acks).
+            class _OneStore:
+                def pending_facts(self, sup=""):
+                    return [{"sender": "w-unexp", "session": "s3", "id": "r3", "fact_key": "fk3", "supervisor": "cos", "status": "done", "text": "x", "updated_at": now_iso}]
+
+                def lookup_binding(self, w):
+                    return {"authoritative": True, "found": False}
+
+                def ack(self, *a):
+                    acked.append(a)
+
+            with mock.patch.dict(sv_mod.ENGINE_REF, {"sb_mod": sb_mod}), \
+                 mock.patch.object(sv_mod, "SHADOW_SUMMARY", {"mode": "active"}), \
+                 mock.patch.object(sv_mod.time, "time", return_value=fixed_now), \
+                 mock.patch.object(rk, "decide_drain_route", return_value={"action": "mystery_action", "supervisor": "cos", "synthesize_disk_registration": False}):
+                res_unexp = sv_mod.drain_pending_floor_reports(_OneStore(), eng, state_dir=sdir, v1_state={"pane_outbox": []})
+            self.assertEqual(res_unexp["acked"], 0)
+            self.assertEqual(acked, [])
+            self.assertEqual(sent_facts, [])

@@ -125,13 +125,25 @@ def bootstrap_config(home_dir, opencode_bin):
             raise
 
 
+def _read_bounded_code_sha(code_dir):
+    code_sha_file = Path(code_dir) / "CODE_SHA"
+    try:
+        st = os.lstat(str(code_sha_file))
+    except OSError:
+        return ""
+    if not stat.S_ISREG(st.st_mode):
+        return ""
+    with open(str(code_sha_file), "rb") as fh:
+        raw = fh.read(256)
+    return raw.decode("utf-8", errors="replace").strip()
+
+
 def main():
     code_dir = Path(os.environ.get("SWITCHBOARD_APP_DIR", "/run/home/app"))
     pinned_sha = (os.environ.get("SWITCHBOARD_PINNED_SHA") or "").strip()
     if not pinned_sha:
-        code_sha_file = code_dir / "CODE_SHA"
-        if code_sha_file.is_file():
-            pinned_sha = code_sha_file.read_text(encoding="utf-8").strip()
+        pinned_sha = _read_bounded_code_sha(code_dir)
+        if pinned_sha:
             os.environ["SWITCHBOARD_PINNED_SHA"] = pinned_sha
 
     auth_present = "SWITCHBOARD_AUTH_SECRET" in os.environ
@@ -144,7 +156,7 @@ def main():
             auth_secret_raw=auth_raw,
         )
     except Exception as err:
-        sys.stderr.write("fatal: receiver kernel entry check failed: %s\n" % err)
+        sys.stderr.write("fatal: receiver kernel entry check failed: %s\n" % type(err).__name__)
         sys.exit(1)
 
     if not decision.get("allow"):
@@ -169,13 +181,15 @@ def main():
     try:
         state_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
         os.chmod(str(state_dir), 0o700)
-    except OSError:
-        pass
+    except OSError as err:
+        sys.stderr.write("fatal: state dir setup failed (%s): %s\n" % (state_dir, err.strerror or type(err).__name__))
+        sys.exit(1)
 
     try:
         bootstrap_config(home, os.environ.get("OPENCODE_EXECUTABLE") or "/opt/homebrew/bin/opencode")
-    except OSError:
-        pass
+    except OSError as err:
+        sys.stderr.write("fatal: config bootstrap failed (%s): %s\n" % (home, err.strerror or type(err).__name__))
+        sys.exit(1)
 
     runpy.run_path(str(code_dir / "tools" / "in-cluster-switchboard-server"), run_name="__main__")
 

@@ -1,7 +1,7 @@
 # Reproducible ACA cloud-switchboard receiver image with compiled Lean 4.36.0 policy kernel.
 # Build context is the repository root:
 #   docker build --platform=linux/amd64 --build-arg GIT_COMMIT=<sha> -f cloud/switchboard/Dockerfile.aca .
-FROM --platform=linux/amd64 ubuntu:24.04 AS kernel-build
+FROM --platform=linux/amd64 ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18 AS kernel-build
 ARG LEAN_VERSION=4.36.0
 ARG LEAN_SHA256=2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb
 ENV DEBIAN_FRONTEND=noninteractive
@@ -20,7 +20,7 @@ COPY fsm/receiver-kernel/lean-toolchain fsm/receiver-kernel/lakefile.toml \
 RUN lake build -KleanOptions='[{"name":"warningAsError","value":true}]' \
  && .lake/build/bin/fleet-receiver-kernel --replay vectors.json
 
-FROM --platform=linux/amd64 python:3.12-slim
+FROM --platform=linux/amd64 python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 ARG GIT_COMMIT=unknown
 LABEL org.opencontainers.image.revision="${GIT_COMMIT}" \
       io.fleet-kit.git-sha="${GIT_COMMIT}"

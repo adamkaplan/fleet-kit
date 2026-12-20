@@ -1,6 +1,0 @@
-name = "historical_drain"
-version = "0.1.0"
-defaultTargets = ["HistoricalDrain"]
-
-[[lean_lib]]
-name = "HistoricalDrain"

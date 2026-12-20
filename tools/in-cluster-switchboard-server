@@ -998,6 +998,8 @@ def _deliver_historical_receipt_in_memory(eng, sender, st, text, issue, report_k
     sb_mod = ENGINE_REF.get("sb_mod")
     if sb_mod is None or not supervisor:
         return {"sent": False, "action": "defer_engine_unavailable"}
+    if not isinstance(st, str) or st not in sb_mod.REPORT_STATES:
+        return {"sent": False, "action": "refuse_invalid_status"}
     now = eng.now()
     discovery = eng.discover(now)
     boss = sb_mod.resolve_boss(discovery, supervisor)
@@ -1009,8 +1011,12 @@ def _deliver_historical_receipt_in_memory(eng, sender, st, text, issue, report_k
         return {"sent": True, "action": "dedup", "key": fk, "recipient": boss}
     if not complete:
         return {"sent": False, "action": "defer_dedup_unavailable", "key": fk, "recipient": boss}
+    is_rider = st in getattr(sb_mod, "REPORT_PROGRESS", ())
     fact = sb_mod.Fact(fk, boss, sb_mod.REPORT, "%s: %s" % (st, text), now,
-                       issue=issue if isinstance(issue, int) else None, batch=False, sender=sender, rider=False)
+                       issue=issue if isinstance(issue, int) else None, batch=False, sender=sender, rider=is_rider)
+    if is_rider:
+        sb_mod.record_report_rider(eng, fact)
+        return {"sent": False, "action": "rider", "key": fk, "recipient": boss}
     return eng.send_fact(fact, discovery, now)
 
 
