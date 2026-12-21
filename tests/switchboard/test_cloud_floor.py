@@ -815,6 +815,10 @@ class TestCloudFloorRolesAndBriefs(FloorCase):
             self.assertEqual(code, 0, (name, err))
             sent = self.fake.submitted
             self.assertEqual((sent["mode"], sent["env"]), (mode, {"FLOOR_WORKFLOW": mode}), name)
+            if mode == "verify-only":
+                self.assertEqual(sent.get("reports_to"), self.record(name)["reports_to"], name)
+            else:
+                self.assertNotIn("reports_to", sent, name)
             self.assertEqual(sent["brief"], brief, "a verify launch is not translated to author commits")
             self.assertNotIn("Floor Author Contract", sent["brief"])
             self.assertEqual(self.record(name)["mode"], mode)
@@ -864,7 +868,10 @@ class TestCloudFloorRolesAndBriefs(FloorCase):
             command = mini.commands[-1]
             merged = {**command, **mini.blobs[command["payload"]]}
             self.assertEqual(merged["session_id"], self.record(name)["session"])
-            self.assertEqual(merged.get("reports_to"), supervisor)
+            if supervisor is None:
+                self.assertNotIn("reports_to", merged)
+            else:
+                self.assertEqual(merged["reports_to"], supervisor)
             self.assertEqual(merged["brief"], self.brief)
 
 
