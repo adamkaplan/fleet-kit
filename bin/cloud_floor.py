@@ -331,48 +331,13 @@ def generic_roles_enabled(env=None):
     """True when FleetKit generic role-to-WorkSpec v1 translation is on (CW_FLOOR_GENERIC_ROLES is `1`, `true` or `yes`)."""
     return ((env_of() if env is None else env).get("CW_FLOOR_GENERIC_ROLES") or "").strip().lower() in ("1", "true", "yes")
 
-def translate_floor_workspec(args, brief, repo, branch="", base="main", operation_id=None, idempotency_key=None,
-                             deadline_epoch_s=None, landing_destination="", transport_kind="http", env=None, now=None):
-    """Translate a FleetKit role launch into a canonical `workspec.v1` object and transport envelope (fail closed)."""
-    from fleetkit.exec_client import (
-        CodecError, RoleCatalogError, make_child_file_envelope, make_http_envelope,
-        make_queue_inline_envelope, translate_role_to_workspec,
-    )
-    source = env_of() if env is None else env
-    role_name = getattr(args, "role", None) or getattr(args, "agent", None) or ""
-    cat_path = (source.get("CW_ROLE_CATALOG_PATH") or "").strip() or None
-    now_s = int(time.time() if now is None else now)
-    hard_s = _seconds(getattr(args, "hard", None), 8 * 3600)
-    dl = int(deadline_epoch_s) if deadline_epoch_s is not None else now_s + hard_s
-    name = str(getattr(args, "name", None) or "worker")
-    op_id = operation_id or ("op_" + _hash(name, repo, now_s, brief))
-    idem = idempotency_key or ("idem_" + _hash(name, repo, base))
-    try:
-        spec = translate_role_to_workspec(
-            role_name=str(role_name),
-            operation_id=op_id,
-            idempotency_key=idem,
-            repo=repo,
-            ref=base or "main",
-            brief_text=str(brief or ""),
-            deadline_epoch_s=dl,
-            branch=str(branch or ""),
-            landing_destination=str(landing_destination or ""),
-            supervisor_delivery_target=getattr(args, "reports_to", None) or None,
-            correlation_id=("issue-" + str(args.issue)) if getattr(args, "issue", None) is not None else None,
-            catalog_path=cat_path,
-        )
-        if transport_kind == "http":
-            envelope = make_http_envelope(spec)
-        elif transport_kind == "queue":
-            envelope = make_queue_inline_envelope(spec)
-        elif transport_kind == "child_file":
-            envelope = make_child_file_envelope([spec])
-        else:
-            raise CodecError("invalid_schema_version", "unsupported transport_kind")
+def translate_floor_workspec(args, brief, repo, *rest, **kwargs):
+    """Translate a FleetKit role launch into `(workspec.v1, workspec.envelope.v1)` via `fleetkit.exec_client`."""
+    from fleetkit.exec_client import CodecError, RoleCatalogError
+    from fleetkit.exec_client.floor_adapter import translate_floor_workspec as _translate
+    try: return _translate(args, brief, repo, *rest, **kwargs)
     except (RoleCatalogError, CodecError) as err:
         raise D["Refusal"]("refused: generic role translation failed (%s); nothing was created" % err.code) from None
-    return spec, envelope
 AGENT_MODES = ("research-assistant", "orchestrator", "caretaker")
 
 def verify_mode(args, brief):
