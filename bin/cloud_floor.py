@@ -225,10 +225,12 @@ class QueueBlobTransport:
     def _blob(self, session_id):
         status, raw = _request("GET", self._url(self.blob, "/msg/%s.json" % urllib.parse.quote(session_id, safe=""), self.blob_sas), None, [("Accept", "application/json")], missing_ok=True)
         return {} if status == 404 else _parse(raw)
-    def submit(self, caller, cmd_id, session_id=None, repo=None, ref=None, brief="", mode=None, env=None, priority_class=None, preview=False, project_id=None, **ignored):
+    def submit(self, caller, cmd_id, session_id=None, repo=None, ref=None, brief="", mode=None, env=None, priority_class=None, preview=False, project_id=None, reports_to=None, **ignored):
         pid = floor_project_id(project_id=project_id)
         pclass = priority_class or "production"
         extras = {"class": pclass, "priority_class": pclass} if pclass != "production" else {}
+        if reports_to:
+            extras["reports_to"] = reports_to
         command = self._command("launch", cmd_id, session_id, 1, repo="https://github.com/%s.git" % repo, ref=ref or "main", project_id=pid, **({"mode": mode} if mode else {}), **extras, **({"preview": True} if preview else {}))
         self._enqueue(command, dict({"brief": brief, "project_id": pid}, **({"env": env} if env else {})))
         return {"work_id": session_id, "session_id": session_id, "seq": 1}
@@ -468,6 +470,9 @@ def launch_floor(args, runner, now, reserve, repo, branch, inner):
     base = getattr(args, "base", None) or "main"
     mode = verify_mode(args, brief)
     extra = {"mode": mode, "env": {"FLOOR_WORKFLOW": mode}} if mode else {}
+    # Floor persists the supervisor at admission, before the local record exists.
+    if mode == "verify-only" and getattr(args, "reports_to", None):
+        extra["reports_to"] = args.reports_to
     if mode in AGENT_MODES:
         extra["env"]["FLOOR_PROFILE"] = mode
         cval = getattr(args, "charter", None) or getattr(args, "issue", None)
