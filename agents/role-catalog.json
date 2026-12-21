@@ -1,0 +1,97 @@
+{
+  "schema": "fleetkit.role_catalog.v1",
+  "roles": {
+    "coder": {
+      "client_label": "coder",
+      "description": "Implements bounded repository changes and delivers via gated landing.",
+      "authority": {
+        "effect_class": "land_gated",
+        "repo_access": "write",
+        "landing_policy": "main_gated",
+        "preview_access": "none",
+        "egress_profile": "standard",
+        "delegation": {
+          "allowed": false,
+          "max_depth": 0,
+          "max_children": 0
+        }
+      },
+      "proof_requirement": "landed_commit",
+      "require_task_output": true,
+      "default_limits": {
+        "timeout_seconds": 1800,
+        "max_seats": 1,
+        "max_brief_bytes": 65536
+      }
+    },
+    "tester": {
+      "client_label": "tester",
+      "description": "Runs read-only verification checks and emits a verified verdict receipt.",
+      "authority": {
+        "effect_class": "read_only",
+        "repo_access": "read",
+        "landing_policy": "verify_only",
+        "preview_access": "none",
+        "egress_profile": "read_only",
+        "delegation": {
+          "allowed": false,
+          "max_depth": 0,
+          "max_children": 0
+        }
+      },
+      "proof_requirement": "verify_verdict",
+      "require_task_output": true,
+      "default_limits": {
+        "timeout_seconds": 900,
+        "max_seats": 1,
+        "max_brief_bytes": 65536
+      }
+    },
+    "caretaker": {
+      "client_label": "caretaker",
+      "description": "Long-lived charter supervisor that delegates bounded child work.",
+      "authority": {
+        "effect_class": "artifact_only",
+        "repo_access": "read",
+        "landing_policy": "none",
+        "preview_access": "none",
+        "egress_profile": "standard",
+        "delegation": {
+          "allowed": true,
+          "max_depth": 2,
+          "max_children": 10
+        }
+      },
+      "proof_requirement": "turn_evidence",
+      "require_task_output": false,
+      "default_limits": {
+        "timeout_seconds": 3600,
+        "max_seats": 1,
+        "max_brief_bytes": 65536
+      }
+    },
+    "policy-auditor": {
+      "client_label": "policy-auditor",
+      "description": "Client-defined read-only auditor that emits turn-bound compliance report artifacts.",
+      "authority": {
+        "effect_class": "artifact_only",
+        "repo_access": "read",
+        "landing_policy": "none",
+        "preview_access": "none",
+        "egress_profile": "read_only",
+        "delegation": {
+          "allowed": false,
+          "max_depth": 0,
+          "max_children": 0
+        }
+      },
+      "proof_requirement": "turn_evidence",
+      "require_task_output": true,
+      "default_limits": {
+        "timeout_seconds": 600,
+        "max_seats": 1,
+        "max_brief_bytes": 65536
+      }
+    }
+  }
+}

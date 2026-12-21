@@ -1,0 +1,351 @@
+import Lean.Data.Json
+import GenericExecKernel
+
+/-! Native newline-delimited JSON-RPC 2.0 server for `fleet-generic-exec-kernel`.
+    Protocol-compatible with `fleetkit/core/kernel_client.py` (`KernelClient`):
+      - `kernel.hello`
+      - `kernel.shutdown`
+      - `exec.admit`
+      - `exec.admission_step`
+      - `exec.evaluate_completion`
+      - `exec.delivery_ack`
+    Also supports `--version` and `--replay <vectors.json>`. -/
+
+open Lean GenericExecKernel
+
+private def okResp (id : Json) (r : Json) : Json :=
+  Json.mkObj [("jsonrpc", Json.str "2.0"), ("id", id), ("result", r)]
+
+private def errResp (id : Json) (code : Int) (msg : String) (data : Option String := none) : Json :=
+  let base : List (String × Json) := [("code", Json.num code), ("message", Json.str msg)]
+  let e := match data with
+    | some d => Json.mkObj (base ++ [("data", Json.str d)])
+    | none => Json.mkObj base
+  Json.mkObj [("jsonrpc", Json.str "2.0"), ("id", id), ("error", e)]
+
+private def helloJson : Json :=
+  Json.mkObj [
+    ("kernel", Json.str "fleet-generic-exec-kernel"),
+    ("version", Json.str "0.1.0"),
+    ("lean", Json.str Lean.versionString),
+    ("methods", Json.arr #[
+      Json.str "exec.admit",
+      Json.str "exec.admission_step",
+      Json.str "exec.evaluate_completion",
+      Json.str "exec.delivery_ack"
+    ])
+  ]
+
+private def parseOrigin : String -> Except String Origin
+  | "direct" => pure .direct
+  | "delegated" => pure .delegated
+  | other => throw s!"invalid origin: {other}"
+
+private def parseEffectClass : String -> Except String EffectClass
+  | "read_only" => pure .readOnly
+  | "artifact_only" => pure .artifactOnly
+  | "workspace_write" => pure .workspaceWrite
+  | "land_gated" => pure .landGated
+  | other => throw s!"invalid effect_class: {other}"
+
+private def parseRepoAccess : String -> Except String RepoAccess
+  | "read" => pure .read
+  | "write" => pure .write
+  | other => throw s!"invalid repo_access: {other}"
+
+private def parseLandingPolicy : String -> Except String LandingPolicy
+  | "none" => pure .none
+  | "verify_only" => pure .verifyOnly
+  | "branch_gated" => pure .branchGated
+  | "main_gated" => pure .mainGated
+  | other => throw s!"invalid landing_policy: {other}"
+
+private def parsePreviewAccess : String -> Except String PreviewAccess
+  | "none" => pure .none
+  | "read" => pure .read
+  | other => throw s!"invalid preview_access: {other}"
+
+private def parseEgressProfile : String -> Except String EgressProfile
+  | "read_only" => pure .readOnly
+  | "standard" => pure .standard
+  | other => throw s!"invalid egress_profile: {other}"
+
+private def parseProofRequirement : String -> Except String ProofRequirement
+  | "turn_evidence" => pure .turnEvidence
+  | "verify_verdict" => pure .verifyVerdict
+  | "landed_commit" => pure .landedCommit
+  | other => throw s!"invalid proof_requirement: {other}"
+
+private def parseParentState : String -> Except String ParentState
+  | "admitted" => pure .admitted
+  | "running" => pure .running
+  | "cancelling" => pure .cancelling
+  | "indeterminate" => pure .indeterminate
+  | "done" => pure .done
+  | "failed" => pure .failed
+  | "cancelled" => pure .cancelled
+  | other => throw s!"invalid parent_state: {other}"
+
+private def parseSubmissionState : String -> Except String SubmissionState
+  | "not_submitted" => pure .notSubmitted
+  | "transport_queued" => pure .transportQueued
+  | "admitted" => pure .admitted
+  | "indeterminate" => pure .indeterminate
+  | "rejected" => pure .rejected
+  | other => throw s!"invalid submission_state: {other}"
+
+private def submissionStateStr : SubmissionState -> String
+  | .notSubmitted => "not_submitted"
+  | .transportQueued => "transport_queued"
+  | .admitted => "admitted"
+  | .indeterminate => "indeterminate"
+  | .rejected => "rejected"
+
+private def parseTurnClassification : String -> Except String TurnClassification
+  | "consumed_with_output" => pure .consumedWithOutput
+  | "consumed_valid_noop" => pure .consumedValidNoop
+  | "failed_after_consumption" => pure .failedAfterConsumption
+  | "failed_execution" => pure .failedExecution
+  | "unknown_outcome" => pure .unknownOutcome
+  | other => throw s!"invalid classification: {other}"
+
+private def parseStrList (j : Json) (field : String) : Except String (List String) := do
+  match j.getObjVal? field with
+  | .ok (.arr xs) =>
+      xs.toList.mapM (fun x => x.getStr?)
+  | .error _ => pure []
+  | _ => throw s!"{field} must be a string array"
+
+private def handleAdmit (p : Json) : Except String Json := do
+  let schema ← p.getObjValAs? String "schema"
+  let hasUnknownOrOriginField := (p.getObjValAs? Bool "has_unknown_or_origin_field").toOption.getD false
+  let operationId ← p.getObjValAs? String "operation_id"
+  let idempotencyKey ← p.getObjValAs? String "idempotency_key"
+  let clientLabel := (p.getObjValAs? String "client_label").toOption.getD ""
+  let repo ← p.getObjValAs? String "repo"
+  let ref ← p.getObjValAs? String "ref"
+  let branch := (p.getObjValAs? String "branch").toOption.getD ""
+  let landingDestination := (p.getObjValAs? String "landing_destination").toOption.getD ""
+  let briefSha256 ← p.getObjValAs? String "brief_sha256"
+  let briefBytes ← p.getObjValAs? Nat "brief_bytes"
+  let briefDigestMatches ← p.getObjValAs? Bool "brief_digest_matches"
+  let effectClass ← parseEffectClass (← p.getObjValAs? String "effect_class")
+  let repoAccess ← parseRepoAccess (← p.getObjValAs? String "repo_access")
+  let landingPolicy ← parseLandingPolicy (← p.getObjValAs? String "landing_policy")
+  let previewAccess ← parsePreviewAccess (← p.getObjValAs? String "preview_access")
+  let egressProfile ← parseEgressProfile (← p.getObjValAs? String "egress_profile")
+  let delegationAllowed ← p.getObjValAs? Bool "delegation_allowed"
+  let delegationMaxDepth ← p.getObjValAs? Nat "delegation_max_depth"
+  let delegationMaxChildren ← p.getObjValAs? Nat "delegation_max_children"
+  let deadlineEpochS ← p.getObjValAs? Nat "deadline_epoch_s"
+  let timeoutSeconds ← p.getObjValAs? Nat "timeout_seconds"
+  let maxSeats ← p.getObjValAs? Nat "max_seats"
+  let maxBriefBytes ← p.getObjValAs? Nat "max_brief_bytes"
+  let proofRequirement ← parseProofRequirement (← p.getObjValAs? String "proof_requirement")
+  let supervisorHintTarget := (p.getObjValAs? String "supervisor_hint_target").toOption.getD ""
+  let origin ← parseOrigin (← p.getObjValAs? String "origin")
+  let callerId := (p.getObjValAs? String "caller_id").toOption.getD ""
+  let owner ← p.getObjValAs? String "owner"
+  let parentWorkId := (p.getObjValAs? String "parent_work_id").toOption.getD ""
+  let parentState ← parseParentState ((p.getObjValAs? String "parent_state").toOption.getD "running")
+  let allowedSupervisors ← parseStrList p "allowed_supervisors"
+  let allowedRepos ← parseStrList p "allowed_repos"
+  let allowedLandingDestinations ← parseStrList p "allowed_landing_destinations"
+  let c ← p.getObjVal? "ceiling"
+  let ceiling : GrantCeiling := {
+    effectClass := ← parseEffectClass (← c.getObjValAs? String "effect_class")
+    repoAccess := ← parseRepoAccess (← c.getObjValAs? String "repo_access")
+    landingPolicy := ← parseLandingPolicy (← c.getObjValAs? String "landing_policy")
+    previewAccess := ← parsePreviewAccess (← c.getObjValAs? String "preview_access")
+    egressProfile := ← parseEgressProfile (← c.getObjValAs? String "egress_profile")
+    delegationAllowed := ← c.getObjValAs? Bool "delegation_allowed"
+    remainingDepth := ← c.getObjValAs? Nat "remaining_depth"
+    remainingChildren := ← c.getObjValAs? Nat "remaining_children"
+    minProofRequirement := ← parseProofRequirement (← c.getObjValAs? String "min_proof_requirement")
+    deadlineEpochS := ← c.getObjValAs? Nat "deadline_epoch_s"
+    remainingTimeoutSeconds := ← c.getObjValAs? Nat "remaining_timeout_seconds"
+    remainingSeats := ← c.getObjValAs? Nat "remaining_seats"
+    maxInflight := ← c.getObjValAs? Nat "max_inflight"
+    currentInflight := ← c.getObjValAs? Nat "current_inflight"
+    maxBriefBytes := ← c.getObjValAs? Nat "max_brief_bytes"
+  }
+  let nowEpochS ← p.getObjValAs? Nat "now_epoch_s"
+  let dec := decideAdmit {
+    schema, hasUnknownOrOriginField, operationId, idempotencyKey, clientLabel,
+    repo, ref, branch, landingDestination, briefSha256, briefBytes, briefDigestMatches,
+    effectClass, repoAccess, landingPolicy, previewAccess, egressProfile,
+    delegationAllowed, delegationMaxDepth, delegationMaxChildren,
+    deadlineEpochS, timeoutSeconds, maxSeats, maxBriefBytes,
+    proofRequirement, supervisorHintTarget,
+    origin, callerId, owner, parentWorkId, parentState,
+    allowedSupervisors, allowedRepos, allowedLandingDestinations, ceiling, nowEpochS
+  }
+  match dec with
+  | .admit dk =>
+      pure (Json.mkObj [("decision", Json.str "admit"), ("domain_key", Json.str dk), ("error_code", Json.str "")])
+  | .reject code =>
+      pure (Json.mkObj [("decision", Json.str "reject"), ("domain_key", Json.str ""), ("error_code", Json.str code)])
+
+private def handleAdmissionStep (p : Json) : Except String Json := do
+  let state ← parseSubmissionState (← p.getObjValAs? String "state")
+  let storedSpecSha256 := (p.getObjValAs? String "stored_spec_sha256").toOption.getD ""
+  let storedWorkId := (p.getObjValAs? String "stored_work_id").toOption.getD ""
+  let evName ← p.getObjValAs? String "event"
+  let event : AdmissionEvent ← match evName with
+    | "queue_enqueued" => pure .queueEnqueued
+    | "durable_admitted" => pure (.durableAdmitted (← p.getObjValAs? String "work_id"))
+    | "reply_lost" => pure .replyLost
+    | "submit_retry" => pure (.submitRetry (← p.getObjValAs? String "incoming_spec_sha256"))
+    | "lookup_confirmed" =>
+        pure (.lookupConfirmed (← p.getObjValAs? String "work_id") (← p.getObjValAs? String "found_spec_sha256"))
+    | "lookup_absent_or_unknown" => pure .lookupAbsentOrUnknown
+    | other => throw s!"invalid event: {other}"
+  let dec := decideAdmissionStep { state, storedSpecSha256, storedWorkId, event }
+  pure (Json.mkObj [
+    ("next_state", Json.str (submissionStateStr dec.nextState)),
+    ("action", Json.str dec.action),
+    ("error_code", Json.str dec.errorCode),
+    ("work_id", Json.str dec.workId),
+    ("allow_new_execution", Json.bool dec.allowNewExecution)
+  ])
+
+private def handleCompletion (p : Json) : Except String Json := do
+  let proofRequirement ← parseProofRequirement (← p.getObjValAs? String "proof_requirement")
+  let requireTaskOutput := (p.getObjValAs? Bool "require_task_output").toOption.getD true
+  let classification ← parseTurnClassification (← p.getObjValAs? String "classification")
+  let exitCode ← p.getObjValAs? Nat "exit_code"
+  let bindingValid ← p.getObjValAs? Bool "binding_valid"
+  let evidenceSha256Valid ← p.getObjValAs? Bool "evidence_sha256_valid"
+  let freshArtifactCount ← p.getObjValAs? Nat "fresh_artifact_count"
+  let noopReasonNonEmpty := (p.getObjValAs? Bool "noop_reason_non_empty").toOption.getD false
+  let verdictVerified := (p.getObjValAs? Bool "verdict_verified").toOption.getD false
+  let landedVerified := (p.getObjValAs? Bool "landed_verified").toOption.getD false
+  let landingDestExact := (p.getObjValAs? Bool "landing_dest_exact").toOption.getD false
+  let resolvedRevNonEmpty := (p.getObjValAs? Bool "resolved_rev_non_empty").toOption.getD false
+  let workCancellingOrCancelled := (p.getObjValAs? Bool "work_cancelling_or_cancelled").toOption.getD false
+  let dec := decideCompletion {
+    proofRequirement, requireTaskOutput, classification, exitCode,
+    bindingValid, evidenceSha256Valid, freshArtifactCount, noopReasonNonEmpty,
+    verdictVerified, landedVerified, landingDestExact, resolvedRevNonEmpty,
+    workCancellingOrCancelled
+  }
+  pure (Json.mkObj [
+    ("terminal_state", Json.str dec.terminalState),
+    ("proof_satisfied", Json.bool dec.proofSatisfied),
+    ("consumed", Json.bool dec.consumed),
+    ("publish_artifacts", Json.bool dec.publishArtifacts),
+    ("error_code", Json.str dec.errorCode)
+  ])
+
+private def handleDeliveryAck (p : Json) : Except String Json := do
+  let receiptSupervisor ← p.getObjValAs? String "receipt_supervisor"
+  let receiptSupervisorGen ← p.getObjValAs? Nat "receipt_supervisor_gen"
+  let activeSupervisorGen ← p.getObjValAs? Nat "active_supervisor_gen"
+  let receiptSeq ← p.getObjValAs? Nat "receipt_seq"
+  let receiptResultId := (p.getObjValAs? String "receipt_result_id").toOption.getD ""
+  let receiptWorkId := (p.getObjValAs? String "receipt_work_id").toOption.getD ""
+  let lastAckedSeq ← p.getObjValAs? Nat "last_acked_seq"
+  let committedResultId := (p.getObjValAs? String "committed_result_id").toOption.getD ""
+  let committedWorkId := (p.getObjValAs? String "committed_work_id").toOption.getD ""
+  let committedDisposition := (p.getObjValAs? String "committed_disposition").toOption.getD ""
+  let evName ← p.getObjValAs? String "event"
+  let event : AckEvent ← match evName with
+    | "transport_wake" => pure .transportWake
+    | "supervisor_ack" =>
+        pure (.supervisorAck
+          (← p.getObjValAs? String "ack_supervisor")
+          (← p.getObjValAs? Nat "ack_gen")
+          (← p.getObjValAs? Nat "ack_seq")
+          (← p.getObjValAs? String "ack_result_id")
+          (← p.getObjValAs? String "ack_work_id")
+          (← p.getObjValAs? String "disposition"))
+    | other => throw s!"invalid event: {other}"
+  let dec := decideDeliveryAck {
+    receiptSupervisor, receiptSupervisorGen, activeSupervisorGen,
+    receiptSeq, receiptResultId, receiptWorkId, lastAckedSeq,
+    committedResultId, committedWorkId, committedDisposition, event
+  }
+  pure (Json.mkObj [
+    ("acked", Json.bool dec.acked),
+    ("idempotent", Json.bool dec.idempotent),
+    ("new_last_acked_seq", Json.num dec.newLastAckedSeq),
+    ("error_code", Json.str dec.errorCode)
+  ])
+
+private def dispatchMethod (method : String) (params : Json) : Except String Json :=
+  if method == "exec.admit" then handleAdmit params
+  else if method == "exec.admission_step" then handleAdmissionStep params
+  else if method == "exec.evaluate_completion" then handleCompletion params
+  else if method == "exec.delivery_ack" then handleDeliveryAck params
+  else throw s!"unknown method: {method}"
+
+private def handleLine (line : String) : Json × Bool :=
+  match Json.parse line with
+  | .error _ => (errResp Json.null (-32700) "Parse error", false)
+  | .ok req =>
+      let id := (req.getObjVal? "id").toOption.getD Json.null
+      let ver := (req.getObjVal? "jsonrpc").toOption.bind (fun j => j.getStr?.toOption)
+      let meth := (req.getObjVal? "method").toOption.bind (fun j => j.getStr?.toOption)
+      match ver, meth with
+      | some "2.0", some method =>
+          let params := (req.getObjVal? "params").toOption.getD (Json.mkObj [])
+          if method == "kernel.hello" then (okResp id helloJson, false)
+          else if method == "kernel.shutdown" then (okResp id Json.null, true)
+          else if method == "exec.admit" || method == "exec.admission_step" ||
+                  method == "exec.evaluate_completion" || method == "exec.delivery_ack" then
+            match dispatchMethod method params with
+            | .ok r => (okResp id r, false)
+            | .error e => (errResp id (-32602) "Invalid params" (some e), false)
+          else (errResp id (-32601) "Method not found" (some method), false)
+      | _, _ => (errResp id (-32600) "Invalid Request", false)
+
+private def replayFile (path : String) : IO UInt32 := do
+  let raw ← IO.FS.readFile path
+  match Json.parse raw with
+  | .error e => IO.eprintln s!"parse error: {e}"; return 2
+  | .ok doc =>
+      match doc.getObjVal? "vectors" with
+      | .ok (.arr vs) =>
+          let mut passed : Nat := 0
+          let mut failures : Array Json := #[]
+          for v in vs do
+            let id := (v.getObjValAs? String "id").toOption.getD "unknown"
+            let method := (v.getObjValAs? String "method").toOption.getD ""
+            let params := (v.getObjVal? "params").toOption.getD (Json.mkObj [])
+            let expected := (v.getObjVal? "expected").toOption.getD Json.null
+            match dispatchMethod method params with
+            | .ok got =>
+                if got.compress == expected.compress then
+                  passed := passed + 1
+                else
+                  failures := failures.push (Json.mkObj [("id", Json.str id), ("got", got), ("expected", expected)])
+            | .error e =>
+                failures := failures.push (Json.mkObj [("id", Json.str id), ("error", Json.str e)])
+          let summary := Json.mkObj [
+            ("total", Json.num vs.size),
+            ("passed", Json.num passed),
+            ("failures", Json.arr failures)
+          ]
+          IO.println summary.compress
+          return (if failures.size == 0 then 0 else 1)
+      | _ => IO.eprintln "vectors must be an array"; return 2
+
+partial def serve (stdin : IO.FS.Stream) (stdout : IO.FS.Stream) : IO Unit := do
+  let line ← stdin.getLine
+  if line.isEmpty then return
+  let t := line.trimAscii.toString
+  if t.isEmpty then
+    serve stdin stdout
+  else
+    let (resp, stop) := handleLine t
+    stdout.putStrLn resp.compress
+    stdout.flush
+    if stop then return
+    serve stdin stdout
+
+def main (args : List String) : IO UInt32 := do
+  match args with
+  | ["--version"] => IO.println helloJson.compress; return 0
+  | ["--replay", path] => replayFile path
+  | [] => serve (← IO.getStdin) (← IO.getStdout); return 0
+  | _ => IO.eprintln "usage: fleet-generic-exec-kernel [--version | --replay <vectors.json>]"; return 2

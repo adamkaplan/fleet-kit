@@ -1,0 +1,732 @@
+"""Offline conformance, golden-parity, and fail-closed tests for the FleetKit generic execution client.
+
+Covers scenarios S1-S7 and U1 of plan #2589 (`workspec.v1` / `workspec.envelope.v1` /
+`turn_evidence.v1` / `workspec.result.v1` / `workspec.ack.v1`):
+  - Checked-in golden vector parity over JSON-RPC 2.0 (`fsm/generic-exec-kernel/vectors.json`).
+  - T1: Direct admission & proof for client-only `"policy-auditor"` and test-time-only `"compliance-scout"`,
+        plus ASCII and Unicode UTF-8 brief digest vectors.
+  - T2: Delegated caretaker parity (byte-identical `spec_sha256`, disjoint `work_id` domains,
+        inactive parent refused, identical `workspec.v1` across HTTP, Queue inline/blob, and `floor_launches.json`).
+  - T3: Total monotonic narrowing (repo, effect, repo_access, landing_policy, exact landing_destination,
+        preview_access, egress_profile, delegation, proof_requirement floor).
+  - T4: Transport receipt != durable admission, lost reply -> `indeterminate` (no blind replay),
+        absent lookup after uncertain send stays `indeterminate` with delayed arrival recovery,
+        duplicate replay vs `spec_digest_mismatch`.
+  - T5: Exit code 0 without task proof refused, `consumed_valid_noop` refused when output/verdict/landing
+        required, `failed_after_consumption` preserves `consumed=True`, restart-persistent durable
+        ResultReceipt automatic re-delivery, wake never acks, current-generation supervisor fence,
+        closed 4-disposition enum, and `ack_conflict` on mismatched duplicate ack.
+  - T6/T7/T8: Duplicate JSON keys, `workspec.v99`, client-asserted origin fields, missing/corrupt role catalog,
+        deadline/timeout/quota widening, secret redaction in error outputs, and fail-closed kernel checks.
+  - Opt-in `bin/cloud_floor.py` generic-role wiring (fails closed on unresolved roles; legacy unchanged when off).
+"""
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import sys
+import tempfile
+import types
+from pathlib import Path
+from unittest import mock
+
+TESTS_SWITCHBOARD_DIR = Path(__file__).resolve().parent
+REPO_ROOT = TESTS_SWITCHBOARD_DIR.parents[1]
+if str(TESTS_SWITCHBOARD_DIR) not in sys.path:
+    sys.path.insert(0, str(TESTS_SWITCHBOARD_DIR))
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+if str(REPO_ROOT / "bin") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "bin"))
+
+from support.core import Base
+from fleetkit.core.kernel_client import KernelError
+from fleetkit import exec_client as ec
+
+VECTORS_PATH = REPO_ROOT / "fsm" / "generic-exec-kernel" / "vectors.json"
+_REAL_BIN = REPO_ROOT / "fsm" / "generic-exec-kernel" / ".lake" / "build" / "bin" / "fleet-generic-exec-kernel"
+_FAKE_BIN = REPO_ROOT / "tests" / "fixtures" / "fake_generic_exec_kernel.py"
+
+ASCII_BRIEF = "Audit repository policy compliance and emit report."
+ASCII_SHA256 = "fdff6e5a1af0d6dbc99602310c3b64728d7cc31bd0036590f3ff320242ad41bf"
+ASCII_BYTES = 51
+
+UNICODE_BRIEF = "Audit policy: caf\u00e9 \u2014 \u65e5\u672c\u8a9e \u2713"
+UNICODE_SHA256 = "9e5457f096331f54ab474c6c02aa67827d4472f1098b7374b72edd444f6d9beb"
+UNICODE_BYTES = 37
+
+
+def _kernel_bin_for_test():
+    env_bin = os.environ.get("FLEET_EXEC_KERNEL_BIN")
+    if env_bin and os.path.isfile(env_bin) and os.access(env_bin, os.X_OK):
+        return env_bin
+    if _REAL_BIN.is_file() and os.access(str(_REAL_BIN), os.X_OK):
+        return str(_REAL_BIN)
+    return str(_FAKE_BIN)
+
+
+def _base_ceiling(**overrides):
+    base = {
+        "effect_class": "land_gated",
+        "repo_access": "write",
+        "landing_policy": "main_gated",
+        "preview_access": "none",
+        "egress_profile": "standard",
+        "delegation": {"allowed": True, "remaining_depth": 2, "remaining_children": 10},
+        "min_proof_requirement": "turn_evidence",
+        "deadline_epoch_s": 1797880000,
+        "remaining_timeout_seconds": 3600,
+        "remaining_seats": 10,
+        "max_inflight": 20,
+        "current_inflight": 3,
+        "max_brief_bytes": 65536,
+    }
+    base.update(overrides)
+    return base
+
+
+def _origin(kind="direct", **overrides):
+    base = {
+        "origin": kind,
+        "caller_id": "caller-alpha" if kind == "direct" else "",
+        "owner": "acme-owner",
+        "parent_work_id": "" if kind == "direct" else "wrk_parent01",
+        "parent_state": "running",
+        "supervisor_id": "supervisor-alpha",
+        "supervisor_generation": 1,
+        "allowed_supervisors": ["supervisor-alpha"],
+        "allowed_repos": ["acme-org/widget-service"],
+        "allowed_landing_destinations": ["refs/heads/main"],
+        "grant_ceiling": _base_ceiling(),
+        "now_epoch_s": 1797875000,
+    }
+    base.update(overrides)
+    return base
+
+
+class TestGenericExecClient(Base):
+    def setUp(self):
+        super().setUp()
+        self._kpatch = mock.patch.dict(os.environ, {"FLEET_EXEC_KERNEL_BIN": _kernel_bin_for_test()})
+        self._kpatch.start()
+        self.addCleanup(self._kpatch.stop)
+
+    def test_checked_in_golden_vectors_zero_diff_over_json_rpc(self):
+        vectors = json.loads(VECTORS_PATH.read_text(encoding="utf-8"))["vectors"]
+        self.assertTrue(vectors)
+        dispatch = {
+            "exec.admit": ec.decide_admit,
+            "exec.admission_step": ec.decide_admission_step,
+            "exec.evaluate_completion": ec.decide_completion,
+            "exec.delivery_ack": ec.decide_delivery_ack,
+        }
+        for vec in vectors:
+            with self.subTest(vector=vec["id"]):
+                got = dispatch[vec["method"]](vec["params"])
+                self.assertEqual(got, vec["expected"])
+
+    def test_t1_direct_invented_roles_and_utf8_brief_digests(self):
+        # Verify ASCII and Unicode shared brief digest vectors
+        self.assertEqual(ec.compute_brief_digest(ASCII_BRIEF), (ASCII_SHA256, ASCII_BYTES))
+        self.assertEqual(ec.compute_brief_digest(UNICODE_BRIEF), (UNICODE_SHA256, UNICODE_BYTES))
+
+        # Built-in client-only invented role "policy-auditor"
+        spec1 = ec.translate_role_to_workspec(
+            role_name="policy-auditor",
+            operation_id="op_direct_1",
+            idempotency_key="idem_audit_1",
+            repo="acme-org/widget-service",
+            ref="main",
+            brief_text=ASCII_BRIEF,
+            deadline_epoch_s=1797876000,
+            supervisor_delivery_target="supervisor-alpha",
+            correlation_id="ask-42",
+        )
+        res1 = ec.admit_workspec(spec1, _origin("direct"))
+        self.assertEqual(res1["decision"], "admit")
+        self.assertTrue(res1["work_id"].startswith("wrk_"))
+        self.assertEqual(len(res1["spec_sha256"]), 64)
+
+        # Dynamically defined test-time-only role (never registered in any platform/kernel table)
+        with tempfile.TemporaryDirectory() as td:
+            cat_path = Path(td) / "role-catalog.json"
+            cat_doc = {
+                "schema": "fleetkit.role_catalog.v1",
+                "roles": {
+                    "compliance-scout": {
+                        "client_label": "compliance-scout",
+                        "description": "Test-time invented role proving zero platform coupling.",
+                        "authority": {
+                            "effect_class": "artifact_only",
+                            "repo_access": "read",
+                            "landing_policy": "none",
+                            "preview_access": "none",
+                            "egress_profile": "read_only",
+                            "delegation": {"allowed": False, "max_depth": 0, "max_children": 0},
+                        },
+                        "proof_requirement": "turn_evidence",
+                        "require_task_output": True,
+                        "default_limits": {"timeout_seconds": 300, "max_seats": 1, "max_brief_bytes": 65536},
+                    }
+                },
+            }
+            cat_path.write_text(json.dumps(cat_doc), encoding="utf-8")
+            spec2 = ec.translate_role_to_workspec(
+                role_name="compliance-scout",
+                operation_id="op_dynamic_1",
+                idempotency_key="idem_dynamic_1",
+                repo="acme-org/widget-service",
+                ref="main",
+                brief_text=UNICODE_BRIEF,
+                deadline_epoch_s=1797876000,
+                catalog_path=cat_path,
+            )
+            self.assertEqual(spec2["brief"]["bytes"], UNICODE_BYTES)
+            self.assertEqual(spec2["brief"]["sha256"], UNICODE_SHA256)
+            res2 = ec.admit_workspec(spec2, _origin("direct"))
+            self.assertEqual(res2["decision"], "admit")
+            self.assertEqual(spec2["client_label"], "compliance-scout")
+
+    def test_t2_direct_vs_delegated_parity_envelopes_and_disjoint_domains(self):
+        direct_spec = ec.translate_role_to_workspec(
+            role_name="policy-auditor",
+            operation_id="op_direct_attempt",
+            idempotency_key="idem_shared_parity",
+            repo="acme-org/widget-service",
+            ref="main",
+            brief_text=UNICODE_BRIEF,
+            deadline_epoch_s=1797876000,
+        )
+        delegated_spec = ec.translate_role_to_workspec(
+            role_name="policy-auditor",
+            operation_id="op_caretaker_attempt",
+            idempotency_key="idem_shared_parity",
+            repo="acme-org/widget-service",
+            ref="main",
+            brief_text=UNICODE_BRIEF,
+            deadline_epoch_s=1797876000,
+        )
+        # Canonical capability payload digest is byte-identical across direct and delegated paths
+        self.assertEqual(ec.canonical_spec_sha256(direct_spec), ec.canonical_spec_sha256(delegated_spec))
+
+        # All three transport envelopes carry the exact same WorkSpec v1
+        http_env = ec.make_http_envelope(direct_spec)
+        queue_env = ec.make_queue_inline_envelope(direct_spec)
+        blob_env, blob_bytes = ec.make_queue_blob_envelope(direct_spec, "payload/op_direct_attempt.json")
+        child_env = ec.make_child_file_envelope([delegated_spec])
+
+        self.assertEqual(ec.validate_envelope(http_env, "http"), [direct_spec])
+        self.assertEqual(ec.validate_envelope(queue_env, "queue"), [direct_spec])
+        self.assertEqual(ec.validate_envelope(blob_env, "queue", blob_loader=lambda _p: blob_bytes), [direct_spec])
+        self.assertEqual(ec.validate_envelope(child_env, "child_file"), [delegated_spec])
+
+        # Disjoint key domains produce distinct work_id values for the same idempotency_key
+        r_direct = ec.admit_workspec(direct_spec, _origin("direct"))
+        r_deleg = ec.admit_workspec(delegated_spec, _origin("delegated"))
+        self.assertEqual(r_direct["decision"], "admit")
+        self.assertEqual(r_deleg["decision"], "admit")
+        self.assertNotEqual(r_direct["work_id"], r_deleg["work_id"])
+
+        # Inactive parent is refused fail-closed
+        for bad_state in ("done", "cancelled", "cancelling", "failed", "indeterminate"):
+            r_bad = ec.admit_workspec(delegated_spec, _origin("delegated", parent_state=bad_state))
+            self.assertEqual(r_bad["decision"], "reject")
+            self.assertEqual(r_bad["error_code"], "parent_not_active")
+
+    def test_t3_monotonic_narrowing_refuses_every_widening_dimension(self):
+        base_spec = ec.translate_role_to_workspec(
+            role_name="policy-auditor",
+            operation_id="op_narrow",
+            idempotency_key="idem_narrow",
+            repo="acme-org/widget-service",
+            ref="main",
+            brief_text=ASCII_BRIEF,
+            deadline_epoch_s=1797876000,
+        )
+
+        # 1. Disallowed repo
+        r = ec.admit_workspec(base_spec, _origin("delegated", allowed_repos=["acme-org/other-repo"]))
+        self.assertEqual((r["decision"], r["error_code"]), ("reject", "unauthorized_origin"))
+
+        # 2. Effect widening
+        r = ec.admit_workspec(base_spec, _origin("delegated", grant_ceiling=_base_ceiling(effect_class="read_only")))
+        self.assertEqual((r["decision"], r["error_code"]), ("reject", "authority_widening"))
+
+        # 3. Egress widening
+        w_egress = json.loads(json.dumps(base_spec))
+        w_egress["authority"]["egress_profile"] = "standard"
+        r = ec.admit_workspec(w_egress, _origin("delegated", grant_ceiling=_base_ceiling(egress_profile="read_only")))
+        self.assertEqual((r["decision"], r["error_code"]), ("reject", "authority_widening"))
+
+        # 4. Preview widening
+        w_prev = json.loads(json.dumps(base_spec))
+        w_prev["authority"]["preview_access"] = "read"
+        r = ec.admit_workspec(w_prev, _origin("delegated", grant_ceiling=_base_ceiling(preview_access="none")))
+        self.assertEqual((r["decision"], r["error_code"]), ("reject", "authority_widening"))
+
+        # 5. Exact landing destination bypass (main_gated does NOT grant arbitrary branch)
+        coder_spec = ec.translate_role_to_workspec(
+            role_name="coder",
+            operation_id="op_coder_1",
+            idempotency_key="idem_coder_1",
+            repo="acme-org/widget-service",
+            ref="main",
+            branch="feat/x",
+            landing_destination="refs/heads/unlisted-branch",
+            brief_text=ASCII_BRIEF,
+            deadline_epoch_s=1797876000,
+        )
+        r = ec.admit_workspec(coder_spec, _origin("direct", allowed_landing_destinations=["refs/heads/main"]))
+        self.assertEqual((r["decision"], r["error_code"]), ("reject", "landing_gate_bypass_forbidden"))
+
+        # 6. Delegation widening on delegated child (max_depth must be strictly < remaining_depth)
+        ct_spec = ec.translate_role_to_workspec(
+            role_name="caretaker",
+            operation_id="op_ct_1",
+            idempotency_key="idem_ct_1",
+            repo="acme-org/widget-service",
+            ref="main",
+            brief_text=ASCII_BRIEF,
+            deadline_epoch_s=1797876000,
+        )
+        r = ec.admit_workspec(
+            ct_spec,
+            _origin("delegated", grant_ceiling=_base_ceiling(delegation={"allowed": True, "remaining_depth": 2, "remaining_children": 10})),
+        )
+        self.assertEqual((r["decision"], r["error_code"]), ("reject", "delegation_forbidden"))
+
+        # 7. Proof requirement downgrade below ceiling floor
+        r = ec.admit_workspec(base_spec, _origin("direct", grant_ceiling=_base_ceiling(min_proof_requirement="verify_verdict")))
+        self.assertEqual((r["decision"], r["error_code"]), ("reject", "proof_downgrade_forbidden"))
+
+        # 8. Deadline & remaining timeout widening
+        r = ec.admit_workspec(base_spec, _origin("delegated", grant_ceiling=_base_ceiling(remaining_timeout_seconds=120)))
+        self.assertEqual((r["decision"], r["error_code"]), ("reject", "deadline_widening"))
+
+        # 9. Quota exceeded (inflight cap)
+        r = ec.admit_workspec(base_spec, _origin("delegated", grant_ceiling=_base_ceiling(max_inflight=5, current_inflight=5)))
+        self.assertEqual((r["decision"], r["error_code"]), ("reject", "quota_exceeded"))
+
+    def test_t4_transport_receipt_vs_admission_lost_reply_and_delayed_arrival(self):
+        with tempfile.TemporaryDirectory() as td:
+            store_path = Path(td) / "submissions.json"
+            store = ec.SubmissionStore(store_path)
+            dk = "direct:10:acme-owner:12:caller-alpha:10:idem_lost1"
+            sha1 = "a" * 64
+            sha2 = "b" * 64
+
+            # Queue enqueue is NOT durable admission
+            d1 = store.step(dk, sha1, "queue_enqueued")
+            self.assertEqual(d1["next_state"], "transport_queued")
+            self.assertFalse(d1["allow_new_execution"])
+
+            # Lost reply transitions to indeterminate
+            d2 = store.step(dk, sha1, "reply_lost")
+            self.assertEqual(d2["next_state"], "indeterminate")
+            self.assertEqual(d2["error_code"], "ambiguous_dispatch_no_replay")
+
+            # Restart store from disk: blind retry is refused
+            restarted = ec.SubmissionStore(store_path)
+            d3 = restarted.step(dk, sha1, "submit_retry", incoming_spec_sha256=sha1)
+            self.assertEqual(d3["action"], "reject")
+            self.assertEqual(d3["error_code"], "ambiguous_dispatch_no_replay")
+            self.assertFalse(d3["allow_new_execution"])
+
+            # Absent lookup after uncertain send is NOT proof of no queued request: stays indeterminate
+            d4 = restarted.step(dk, sha1, "lookup_absent_or_unknown")
+            self.assertEqual(d4["next_state"], "indeterminate")
+            self.assertFalse(d4["allow_new_execution"])
+
+            # Delayed arrival later confirmed via authenticated scoped lookup recovers admitted with 0 new executions
+            d5 = restarted.step(dk, sha1, "lookup_confirmed", work_id="wrk_delayed01", found_spec_sha256=sha1)
+            self.assertEqual(d5["next_state"], "admitted")
+            self.assertEqual(d5["action"], "recovered_admitted")
+            self.assertEqual(d5["work_id"], "wrk_delayed01")
+            self.assertFalse(d5["allow_new_execution"])
+
+            # Same idempotency_key + same digest -> idempotent_replay; altered digest -> spec_digest_mismatch
+            d6 = restarted.step(dk, sha1, "submit_retry", incoming_spec_sha256=sha1)
+            self.assertEqual(d6["action"], "idempotent_replay")
+            self.assertFalse(d6["allow_new_execution"])
+
+            d7 = restarted.step(dk, sha1, "submit_retry", incoming_spec_sha256=sha2)
+            self.assertEqual(d7["action"], "reject")
+            self.assertEqual(d7["error_code"], "spec_digest_mismatch")
+
+    def test_t5_task_proof_and_durable_generation_fenced_supervisor_ack_across_restart(self):
+        ev_sha = "c" * 64
+        prompt_sha = "d" * 64
+        base_te = {
+            "schema": "turn_evidence.v1",
+            "work_id": "wrk_01",
+            "session_id": "ses_01",
+            "turn_num": 1,
+            "cmd_id": "cmd_01",
+            "prompt_sha256": prompt_sha,
+            "turn_nonce": "nonce_01",
+            "consumed": True,
+            "classification": "consumed_with_output",
+            "exit_code": 0,
+            "noop_reason": "",
+            "failure_reason": "",
+            "fresh_artifacts": [],
+            "evidence_sha256": ev_sha,
+        }
+        common = dict(
+            expected_work_id="wrk_01", expected_session_id="ses_01", expected_turn_num=1,
+            expected_cmd_id="cmd_01", expected_prompt_sha256=prompt_sha, expected_turn_nonce="nonce_01",
+        )
+
+        # Exit code 0 with 0 fresh artifacts fails closed
+        c_empty = ec.evaluate_work_completion(proof_requirement="turn_evidence", require_task_output=True, turn_evidence=base_te, **common)
+        self.assertEqual(c_empty["terminal_state"], "failed")
+        self.assertFalse(c_empty["proof_satisfied"])
+        self.assertEqual(c_empty["error_code"], "proof_missing_or_invalid")
+
+        # Stale turn_nonce fails closed
+        stale_te = dict(base_te, turn_nonce="nonce_stale", fresh_artifacts=[{"path": "report.md", "sha256": ev_sha, "bytes": 42}])
+        c_stale = ec.evaluate_work_completion(proof_requirement="turn_evidence", require_task_output=True, turn_evidence=stale_te, **common)
+        self.assertEqual(c_stale["terminal_state"], "failed")
+        self.assertFalse(c_stale["proof_satisfied"])
+
+        # consumed_valid_noop refused for required output / verdict / landing
+        noop_te = dict(base_te, classification="consumed_valid_noop", noop_reason="nothing changed")
+        c_noop = ec.evaluate_work_completion(proof_requirement="verify_verdict", require_task_output=True, turn_evidence=noop_te, **common)
+        self.assertEqual(c_noop["terminal_state"], "failed")
+        self.assertFalse(c_noop["proof_satisfied"])
+
+        # failed_after_consumption preserves consumed=True and publishes 0 artifacts
+        fac_te = dict(base_te, classification="failed_after_consumption", exit_code=1, fresh_artifacts=[{"path": "partial.md", "sha256": ev_sha, "bytes": 10}])
+        c_fac = ec.evaluate_work_completion(proof_requirement="turn_evidence", require_task_output=True, turn_evidence=fac_te, **common)
+        self.assertEqual(c_fac["terminal_state"], "failed")
+        self.assertTrue(c_fac["consumed"])
+        self.assertFalse(c_fac["publish_artifacts"])
+
+        # Fresh bound artifact succeeds
+        good_te = dict(base_te, fresh_artifacts=[{"path": "report.md", "sha256": ev_sha, "bytes": 1024}])
+        c_good = ec.evaluate_work_completion(proof_requirement="turn_evidence", require_task_output=True, turn_evidence=good_te, **common)
+        self.assertEqual(c_good["terminal_state"], "done")
+        self.assertTrue(c_good["proof_satisfied"])
+        self.assertTrue(c_good["publish_artifacts"])
+
+        # Durable ResultReceipt persists across restart, wake never acks, generation-fenced ack across replacement
+        with tempfile.TemporaryDirectory() as td:
+            rpath = Path(td) / "receipts.json"
+            rstore = ec.ReceiptStore(rpath)
+            r1 = rstore.record_receipt(
+                work_id="wrk_01", operation_id="op_01", idempotency_key="idem_01",
+                origin="delegated", owner="acme-owner", parent_work_id="wrk_parent01",
+                supervisor_id="supervisor-alpha", supervisor_generation=1,
+                terminal_state="done", consumed=True, client_label="policy-auditor",
+                resolved_rev="0" * 40,
+                proof={"requirement": "turn_evidence", "satisfied": True, "evidence_sha256": ev_sha, "landed_sha": ""},
+                artifacts=good_te["fresh_artifacts"], summary="completed with fresh turn evidence",
+            )
+            self.assertTrue(r1["result_id"].startswith("res_"))
+
+            # Transport wake never marks receipt acknowledged
+            w = rstore.record_transport_wake("acme-owner", "supervisor-alpha", 1, active_supervisor_gen=1)
+            self.assertFalse(w["acked"])
+
+            # Restart store: receipt automatically pending for re-delivery
+            rstore2 = ec.ReceiptStore(rpath)
+            pending = rstore2.pending_for_supervisor("acme-owner", "supervisor-alpha")
+            self.assertEqual([p["result_id"] for p in pending], [r1["result_id"]])
+
+            # Supervisor replaced (gen 1 -> gen 2): stale gen 1 ack is REFUSED even though receipt_gen == 1
+            stale_ack = rstore2.submit_ack(
+                owner="acme-owner", ack_supervisor="supervisor-alpha",
+                ack_gen=1, active_supervisor_gen=2, ack_seq=1,
+                ack_result_id=r1["result_id"], ack_work_id="wrk_01", disposition="accepted",
+            )
+            self.assertFalse(stale_ack["acked"])
+            self.assertEqual(stale_ack["error_code"], "stale_supervisor_generation")
+
+            # Unregistered disposition "rejected" is refused (no implicit mapping)
+            bad_disp = rstore2.submit_ack(
+                owner="acme-owner", ack_supervisor="supervisor-alpha",
+                ack_gen=2, active_supervisor_gen=2, ack_seq=1,
+                ack_result_id=r1["result_id"], ack_work_id="wrk_01", disposition="rejected",
+            )
+            self.assertFalse(bad_disp["acked"])
+
+            # Replaced gen-2 supervisor acks with closed disposition "relaunch_requested"
+            ok_ack = rstore2.submit_ack(
+                owner="acme-owner", ack_supervisor="supervisor-alpha",
+                ack_gen=2, active_supervisor_gen=2, ack_seq=1,
+                ack_result_id=r1["result_id"], ack_work_id="wrk_01", disposition="relaunch_requested",
+            )
+            self.assertTrue(ok_ack["acked"])
+            self.assertFalse(ok_ack["idempotent"])
+            self.assertEqual(rstore2.pending_for_supervisor("acme-owner", "supervisor-alpha"), [])
+
+            # Duplicate matching ack is idempotent; conflicting disposition fails closed with ack_conflict
+            dup_ok = rstore2.submit_ack(
+                owner="acme-owner", ack_supervisor="supervisor-alpha",
+                ack_gen=2, active_supervisor_gen=2, ack_seq=1,
+                ack_result_id=r1["result_id"], ack_work_id="wrk_01", disposition="relaunch_requested",
+            )
+            self.assertTrue(dup_ok["acked"])
+            self.assertTrue(dup_ok["idempotent"])
+
+            dup_conflict = rstore2.submit_ack(
+                owner="acme-owner", ack_supervisor="supervisor-alpha",
+                ack_gen=2, active_supervisor_gen=2, ack_seq=1,
+                ack_result_id=r1["result_id"], ack_work_id="wrk_01", disposition="escalated",
+            )
+            self.assertFalse(dup_conflict["acked"])
+            self.assertEqual(dup_conflict["error_code"], "ack_conflict")
+
+    def test_t7_corrupt_inputs_origin_spoofing_and_no_secret_echo(self):
+        # Missing & corrupt role catalog fail closed
+        with self.assertRaises(ec.RoleCatalogError) as ctx:
+            ec.load_role_catalog("/nonexistent/role-catalog.json")
+        self.assertEqual(ctx.exception.code, "catalog_unreadable")
+
+        with tempfile.TemporaryDirectory() as td:
+            bad_cat = Path(td) / "dup.json"
+            bad_cat.write_text('{"schema":"fleetkit.role_catalog.v1","roles":{},"roles":{}}', encoding="utf-8")
+            with self.assertRaises(ec.RoleCatalogError) as ctx2:
+                ec.load_role_catalog(bad_cat)
+            self.assertEqual(ctx2.exception.code, "catalog_corrupt")
+
+        # Duplicate JSON key rejected
+        with self.assertRaises(ec.CodecError) as dctx:
+            ec.parse_strict_json('{"schema":"workspec.v1","schema":"workspec.v1"}')
+        self.assertEqual(dctx.exception.code, "unknown_field")
+
+        # Client-asserted origin fields & unsupported schema fail closed without echoing secret values
+        secret_val = "TOP_SECRET_VALUE_SHOULD_NOT_ECHO"
+        spec = ec.translate_role_to_workspec(
+            role_name="policy-auditor",
+            operation_id="op_sec",
+            idempotency_key="idem_sec",
+            repo="acme-org/widget-service",
+            ref="main",
+            brief_text=ASCII_BRIEF,
+            deadline_epoch_s=1797876000,
+        )
+        for bad_key in ("owner", "caller_id", "parent_work_id", "origin", "supervisor_generation"):
+            spoofed = dict(spec, **{bad_key: secret_val})
+            with self.assertRaises(ec.CodecError) as sctx:
+                ec.validate_workspec(spoofed)
+            self.assertEqual(sctx.exception.code, "unknown_field")
+            self.assertNotIn(secret_val, str(sctx.exception))
+
+        bad_ver = dict(spec, schema="workspec.v99")
+        res = ec.admit_workspec(bad_ver, _origin("direct"))
+        self.assertEqual((res["decision"], res["error_code"]), ("reject", "invalid_schema_version"))
+
+        # Blob digest mismatch fails closed
+        benv, _ = ec.make_queue_blob_envelope(spec, "payload/spec.json")
+        with self.assertRaises(ec.CodecError) as bctx:
+            ec.validate_envelope(benv, "queue", blob_loader=lambda _p: b"tampered-bytes")
+        self.assertEqual(bctx.exception.code, "invalid_brief_digest")
+
+    def test_absent_malformed_and_hash_mismatched_kernel_fail_closed(self):
+        sample_params = json.loads(VECTORS_PATH.read_text(encoding="utf-8"))["vectors"][0]["params"]
+
+        # Absent binary
+        with self.assertRaises(KernelError):
+            ec.decide_admit(sample_params, binary="/nonexistent/fleet-generic-exec-kernel")
+
+        # Tampered SHA-256 pin
+        with self.assertRaises(KernelError):
+            ec.decide_admit(sample_params, binary=_kernel_bin_for_test(), expected_sha256="0" * 64)
+
+        with tempfile.TemporaryDirectory() as td:
+            # Non-JSON output
+            bad_bin = Path(td) / "bad-kernel"
+            bad_bin.write_text("#!/bin/sh\necho 'not-json'\n", encoding="utf-8")
+            os.chmod(str(bad_bin), 0o755)
+            with self.assertRaises(KernelError):
+                ec.decide_admit(sample_params, binary=str(bad_bin))
+
+            # Unexpected decision value / extra keys
+            bad_dec = Path(td) / "bad-dec-kernel"
+            bad_dec.write_text(
+                '#!/bin/sh\nread line\necho \'{"jsonrpc":"2.0","id":1,"result":{"decision":"mystery","domain_key":"","error_code":""}}\'\n',
+                encoding="utf-8",
+            )
+            os.chmod(str(bad_dec), 0o755)
+            with self.assertRaises(KernelError):
+                ec.decide_admit(sample_params, binary=str(bad_dec))
+
+    def test_cloud_floor_opt_in_generic_role_wiring_fails_closed(self):
+        loader = importlib.machinery.SourceFileLoader("cf_generic_unit", str(REPO_ROOT / "bin" / "cloud_floor.py"))
+        cf = importlib.util.module_from_spec(importlib.util.spec_from_loader("cf_generic_unit", loader))
+        loader.exec_module(cf)
+
+        class _Refusal(Exception):
+            pass
+
+        cf.D = {
+            "Refusal": _Refusal,
+            "H": {"uses_spire_land": lambda _cfg, _repo: True},
+        }
+        args_pa = types.SimpleNamespace(
+            name="acme-42-audit", agent="policy-auditor", role="policy-auditor",
+            stack=False, persistent=False, no_commit=False, reports_to="supervisor-alpha", issue=42, hard=600,
+        )
+        # When CW_FLOOR_GENERIC_ROLES is OFF, legacy check_floor_admission refuses unknown author role as before
+        with mock.patch.dict(os.environ, {"CW_REMOTE_BACKEND": "floor", "CW_FLOOR_GENERIC_ROLES": ""}):
+            with self.assertRaises(_Refusal):
+                cf.check_floor_admission(args_pa, "acme-org/widget-service", ASCII_BRIEF, {})
+
+        # When CW_FLOOR_GENERIC_ROLES is ON, "policy-auditor" is admitted and translates to canonical workspec.v1
+        with mock.patch.dict(os.environ, {"CW_REMOTE_BACKEND": "floor", "CW_FLOOR_GENERIC_ROLES": "1"}):
+            cf.check_floor_admission(args_pa, "acme-org/widget-service", ASCII_BRIEF, {})
+            spec, env = cf.translate_floor_workspec(
+                args_pa, ASCII_BRIEF, "acme-org/widget-service", base="main",
+                operation_id="op_cf_1", idempotency_key="idem_cf_1", deadline_epoch_s=1797876000, now=1797875000,
+            )
+            self.assertEqual(spec["client_label"], "policy-auditor")
+            self.assertEqual(env["schema"], "workspec.envelope.v1")
+            self.assertEqual(ec.validate_envelope(env, "http"), [spec])
+
+            # Unresolved role fails closed (never falls back to legacy coder authority)
+            args_unknown = types.SimpleNamespace(
+                name="acme-42-bad", agent="nonexistent-role", role="nonexistent-role",
+                stack=False, persistent=False, no_commit=False, reports_to="supervisor-alpha", issue=42, hard=600,
+            )
+            with self.assertRaises(_Refusal) as uctx:
+                cf.check_floor_admission(args_unknown, "acme-org/widget-service", ASCII_BRIEF, {})
+            self.assertIn("unknown_role", str(uctx.exception))
+
+    def test_paired_offline_direct_and_caretaker_child_e2e_with_automatic_return_and_ack(self):
+        """Paired offline execution through BOTH actual adapters (direct cloud_floor + caretaker child_file),
+        producing verifiable task results and automatic generation-fenced return/ack to the bound supervisor."""
+        loader = importlib.machinery.SourceFileLoader("cf_e2e_unit", str(REPO_ROOT / "bin" / "cloud_floor.py"))
+        cf = importlib.util.module_from_spec(importlib.util.spec_from_loader("cf_e2e_unit", loader))
+        loader.exec_module(cf)
+
+        class _Refusal(Exception):
+            pass
+
+        cf.D = {"Refusal": _Refusal, "H": {"uses_spire_land": lambda _cfg, _repo: True}}
+
+        args_direct = types.SimpleNamespace(
+            name="acme-77-direct", agent="policy-auditor", role="policy-auditor",
+            stack=False, persistent=False, no_commit=False, reports_to="supervisor-alpha", issue=77, hard=600,
+        )
+        args_child = types.SimpleNamespace(
+            name="acme-77-child", agent="policy-auditor", role="policy-auditor",
+            stack=False, persistent=False, no_commit=False, reports_to="supervisor-alpha", issue=77, hard=600,
+        )
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(
+            os.environ, {"CW_REMOTE_BACKEND": "floor", "CW_FLOOR_GENERIC_ROLES": "1"}
+        ):
+            sub_store = ec.SubmissionStore(Path(td) / "submissions.json")
+            rec_store = ec.ReceiptStore(Path(td) / "receipts.json")
+
+            # 1) Direct path via bin/cloud_floor.py HTTP envelope adapter
+            cf.check_floor_admission(args_direct, "acme-org/widget-service", UNICODE_BRIEF, {})
+            d_spec, d_env = cf.translate_floor_workspec(
+                args_direct, UNICODE_BRIEF, "acme-org/widget-service", base="main",
+                operation_id="op_e2e_direct", idempotency_key="idem_e2e_77",
+                deadline_epoch_s=1797876000, transport_kind="http", now=1797875000,
+            )
+            [d_unwrapped] = ec.validate_envelope(d_env, "http")
+
+            # 2) Caretaker delegated child path via bin/cloud_floor.py child_file (floor_launches.json) adapter
+            cf.check_floor_admission(args_child, "acme-org/widget-service", UNICODE_BRIEF, {})
+            c_spec, c_env = cf.translate_floor_workspec(
+                args_child, UNICODE_BRIEF, "acme-org/widget-service", base="main",
+                operation_id="op_e2e_child", idempotency_key="idem_e2e_77",
+                deadline_epoch_s=1797876000, transport_kind="child_file", now=1797875000,
+            )
+            child_file = Path(td) / "floor_launches.json"
+            child_file.write_text(json.dumps(c_env, sort_keys=True, ensure_ascii=False), encoding="utf-8")
+            [c_unwrapped] = ec.validate_envelope(ec.parse_strict_json(child_file.read_text(encoding="utf-8")), "child_file")
+
+            # Canonical payload parity + disjoint direct/delegated work_id domains
+            self.assertEqual(ec.canonical_spec_sha256(d_unwrapped), ec.canonical_spec_sha256(c_unwrapped))
+            d_adm = ec.admit_workspec(d_unwrapped, _origin("direct"))
+            c_adm = ec.admit_workspec(c_unwrapped, _origin("delegated"))
+            self.assertEqual((d_adm["decision"], c_adm["decision"]), ("admit", "admit"))
+            self.assertNotEqual(d_adm["work_id"], c_adm["work_id"])
+
+            # 3) Durable admission + real verifiable task result artifact + automatic return for BOTH runs
+            for idx, (adm, spec, origin_kind, parent_wid) in enumerate(
+                [(d_adm, d_unwrapped, "direct", ""), (c_adm, c_unwrapped, "delegated", "wrk_parent01")], start=1
+            ):
+                step = sub_store.step(adm["domain_key"], adm["spec_sha256"], "durable_admitted", work_id=adm["work_id"])
+                self.assertEqual(step["next_state"], "admitted")
+                art_bytes = f"policy audit report #{idx} for {adm['work_id']}\n".encode("utf-8")
+                art_sha = hashlib.sha256(art_bytes).hexdigest()
+                ev_sha = hashlib.sha256(f"{adm['work_id']}:{art_sha}".encode("utf-8")).hexdigest()
+                te = {
+                    "schema": "turn_evidence.v1",
+                    "work_id": adm["work_id"],
+                    "session_id": f"ses_e2e_{idx}",
+                    "turn_num": 1,
+                    "cmd_id": f"cmd_e2e_{idx}",
+                    "prompt_sha256": spec["brief"]["sha256"],
+                    "turn_nonce": f"nonce_e2e_{idx}",
+                    "consumed": True,
+                    "classification": "consumed_with_output",
+                    "exit_code": 0,
+                    "noop_reason": "",
+                    "failure_reason": "",
+                    "fresh_artifacts": [{"path": f"audit-{idx}.md", "sha256": art_sha, "bytes": len(art_bytes)}],
+                    "evidence_sha256": ev_sha,
+                }
+                comp = ec.evaluate_work_completion(
+                    proof_requirement=spec["proof_requirement"],
+                    require_task_output=True,
+                    turn_evidence=te,
+                    expected_work_id=adm["work_id"],
+                    expected_session_id=f"ses_e2e_{idx}",
+                    expected_turn_num=1,
+                    expected_cmd_id=f"cmd_e2e_{idx}",
+                    expected_prompt_sha256=spec["brief"]["sha256"],
+                    expected_turn_nonce=f"nonce_e2e_{idx}",
+                )
+                self.assertEqual((comp["terminal_state"], comp["proof_satisfied"]), ("done", True))
+                rec_store.record_receipt(
+                    work_id=adm["work_id"], operation_id=spec["operation_id"],
+                    idempotency_key=spec["idempotency_key"], origin=origin_kind,
+                    owner="acme-owner", parent_work_id=parent_wid,
+                    supervisor_id="supervisor-alpha", supervisor_generation=1,
+                    terminal_state=comp["terminal_state"], consumed=comp["consumed"],
+                    client_label=spec["client_label"], resolved_rev="a" * 40,
+                    proof={"requirement": spec["proof_requirement"], "satisfied": True, "evidence_sha256": ev_sha, "landed_sha": ""},
+                    artifacts=te["fresh_artifacts"], summary=f"verified {origin_kind} audit",
+                )
+
+            # 4) Restart receipt store: both direct and child receipts automatically re-delivered in seq order
+            restarted = ec.ReceiptStore(Path(td) / "receipts.json")
+            pending = restarted.pending_for_supervisor("acme-owner", "supervisor-alpha")
+            self.assertEqual([r["seq"] for r in pending], [1, 2])
+
+            # Negative r4 §7 checks: future generation, wrong identity, sequence gap
+            fut = restarted.submit_ack(
+                owner="acme-owner", ack_supervisor="supervisor-alpha", ack_gen=3, active_supervisor_gen=2,
+                ack_seq=1, ack_result_id=pending[0]["result_id"], ack_work_id=pending[0]["work_id"], disposition="accepted",
+            )
+            self.assertEqual((fut["acked"], fut["error_code"]), (False, "stale_supervisor_generation"))
+
+            wrong_id = restarted.submit_ack(
+                owner="acme-owner", ack_supervisor="supervisor-other", ack_gen=2, active_supervisor_gen=2,
+                ack_seq=1, ack_result_id=pending[0]["result_id"], ack_work_id=pending[0]["work_id"], disposition="accepted",
+                target_supervisor="supervisor-alpha",
+            )
+            self.assertEqual((wrong_id["acked"], wrong_id["error_code"]), (False, "unauthorized_origin"))
+
+            gap = restarted.submit_ack(
+                owner="acme-owner", ack_supervisor="supervisor-alpha", ack_gen=2, active_supervisor_gen=2,
+                ack_seq=2, ack_result_id=pending[1]["result_id"], ack_work_id=pending[1]["work_id"], disposition="accepted",
+            )
+            self.assertEqual((gap["acked"], gap["error_code"]), (False, "invalid_ack_sequence"))
+
+            # Valid contiguous acks across supervisor replacement (gen 2) clear both obligations
+            for r in pending:
+                ack = restarted.submit_ack(
+                    owner="acme-owner", ack_supervisor="supervisor-alpha", ack_gen=2, active_supervisor_gen=2,
+                    ack_seq=r["seq"], ack_result_id=r["result_id"], ack_work_id=r["work_id"], disposition="accepted",
+                )
+                self.assertTrue(ack["acked"])
+            self.assertEqual(restarted.pending_for_supervisor("acme-owner", "supervisor-alpha"), [])
+

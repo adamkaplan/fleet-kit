@@ -1,0 +1,322 @@
+"""Strict `workspec.v1` wire codec, canonical digests, and transport envelopes.
+
+Enforces `onlyKeys`, duplicate JSON key rejection, exact UTF-8 brief byte length
+and SHA-256 digests, canonical `spec_sha256` (excluding `operation_id`),
+deterministic `work_id` / `result_id`, and strict transport envelopes
+(`http`, `queue` inline/blob, and `floor_launches.json` child-file).
+Never echoes rejected field values in error messages.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+
+WORKSPEC_SCHEMA = "workspec.v1"
+ENVELOPE_SCHEMA = "workspec.envelope.v1"
+LOOKUP_SCHEMA = "workspec.lookup.v1"
+RESULT_SCHEMA = "workspec.result.v1"
+ACK_SCHEMA = "workspec.ack.v1"
+TURN_EVIDENCE_SCHEMA = "turn_evidence.v1"
+
+_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+_LABEL_RE = re.compile(r"^[A-Za-z0-9._-]{0,64}$")
+_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+_WORKSPEC_REQUIRED_KEYS = frozenset({
+    "schema",
+    "operation_id",
+    "idempotency_key",
+    "target",
+    "brief",
+    "authority",
+    "limits",
+    "proof_requirement",
+})
+_WORKSPEC_OPTIONAL_KEYS = frozenset({"client_label", "supervisor_hint"})
+_WORKSPEC_ALL_KEYS = _WORKSPEC_REQUIRED_KEYS | _WORKSPEC_OPTIONAL_KEYS
+
+_FORBIDDEN_ORIGIN_KEYS = frozenset({
+    "owner",
+    "namespace",
+    "caller_id",
+    "parent_work_id",
+    "origin",
+    "supervisor_generation",
+})
+
+_TARGET_REQUIRED = frozenset({"repo", "ref"})
+_TARGET_OPTIONAL = frozenset({"branch", "landing_destination"})
+_TARGET_ALL = _TARGET_REQUIRED | _TARGET_OPTIONAL
+
+_BRIEF_KEYS = frozenset({"text", "sha256", "bytes"})
+_AUTHORITY_KEYS = frozenset({"effect_class", "repo_access", "landing_policy", "preview_access", "egress_profile", "delegation"})
+_DELEGATION_KEYS = frozenset({"allowed", "max_depth", "max_children"})
+_LIMITS_KEYS = frozenset({"deadline_epoch_s", "timeout_seconds", "max_seats", "max_brief_bytes"})
+_SUPERVISOR_HINT_REQUIRED = frozenset({"delivery_target"})
+_SUPERVISOR_HINT_ALL = frozenset({"delivery_target", "correlation_id"})
+
+_HTTP_ENVELOPE_KEYS = frozenset({"schema", "transport", "spec"})
+_QUEUE_INLINE_ENVELOPE_KEYS = frozenset({"schema", "op", "spec"})
+_QUEUE_BLOB_ENVELOPE_KEYS = frozenset({"schema", "op", "spec_blob", "spec_blob_sha256"})
+_CHILD_FILE_ENVELOPE_KEYS = frozenset({"schema", "launches"})
+
+
+class CodecError(Exception):
+    """Typed wire-codec error (never echoes raw input values)."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+def _no_duplicate_keys_hook(pairs: list[tuple[str, object]]) -> dict:
+    out: dict = {}
+    for k, v in pairs:
+        if k in out:
+            raise CodecError("unknown_field", "duplicate JSON object key")
+        out[k] = v
+    return out
+
+
+def parse_strict_json(raw: str | bytes) -> object:
+    """Parse UTF-8 JSON while rejecting duplicate object keys."""
+    if isinstance(raw, bytes):
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            raise CodecError("invalid_brief_digest", "payload is not valid UTF-8") from None
+    elif isinstance(raw, str):
+        text = raw
+    else:
+        raise CodecError("missing_required_field", "JSON input must be str or bytes")
+    try:
+        return json.loads(text, object_pairs_hook=_no_duplicate_keys_hook)
+    except CodecError:
+        raise
+    except ValueError:
+        raise CodecError("unknown_field", "malformed JSON payload") from None
+
+
+def compute_brief_digest(text: str) -> tuple[str, int]:
+    """Return `(lowercase_sha256_hex, exact_utf8_byte_length)` for `text`."""
+    if not isinstance(text, str):
+        raise CodecError("missing_required_field", "brief text must be a string")
+    raw = text.encode("utf-8")
+    return hashlib.sha256(raw).hexdigest(), len(raw)
+
+
+def canonical_spec_sha256(spec: dict) -> str:
+    """Canonical UTF-8 SHA-256 of `WorkSpec v1` excluding `operation_id`."""
+    if not isinstance(spec, dict):
+        raise CodecError("missing_required_field", "spec must be an object")
+    semantic = {k: v for k, v in spec.items() if k != "operation_id"}
+    encoded = json.dumps(semantic, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def compute_work_id(domain_key: str) -> str:
+    """Deterministic `wrk_<24-hex>` derived from the kernel's disjoint domain key."""
+    if not isinstance(domain_key, str) or not domain_key:
+        raise CodecError("missing_required_field", "domain_key is required")
+    return "wrk_" + hashlib.sha256(domain_key.encode("utf-8")).hexdigest()[:24]
+
+
+def compute_result_id(work_id: str, seq: int, terminal_state: str, evidence_sha256: str) -> str:
+    """Immutable `res_<24-hex>` identity for a `ResultReceipt v1`."""
+    raw = f"{work_id}:{int(seq)}:{terminal_state}:{evidence_sha256}".encode("utf-8")
+    return "res_" + hashlib.sha256(raw).hexdigest()[:24]
+
+
+def _check_nat(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def validate_workspec(spec: object) -> dict:
+    """Validate `WorkSpec v1` structure (`onlyKeys`, digests, required fields).
+
+    Returns a normalized dict `{spec_sha256, brief_digest_matches, has_unknown_or_origin_field}`.
+    Raises `CodecError` with a closed typed error code on structural failure.
+    """
+    if not isinstance(spec, dict):
+        raise CodecError("missing_required_field", "workspec must be a JSON object")
+    schema = spec.get("schema")
+    if schema != WORKSPEC_SCHEMA:
+        raise CodecError("invalid_schema_version", "unsupported workspec schema")
+    keys = set(spec.keys())
+    if keys & _FORBIDDEN_ORIGIN_KEYS or (keys - _WORKSPEC_ALL_KEYS):
+        raise CodecError("unknown_field", "unknown or client-asserted origin field in workspec")
+    missing = _WORKSPEC_REQUIRED_KEYS - keys
+    if missing:
+        raise CodecError("missing_required_field", "missing required workspec field")
+
+    op_id = spec["operation_id"]
+    idem = spec["idempotency_key"]
+    if not (isinstance(op_id, str) and _ID_RE.fullmatch(op_id) and isinstance(idem, str) and _ID_RE.fullmatch(idem)):
+        raise CodecError("missing_required_field", "invalid operation_id or idempotency_key")
+
+    label = spec.get("client_label", "")
+    if not (isinstance(label, str) and _LABEL_RE.fullmatch(label)):
+        raise CodecError("unknown_field", "invalid client_label")
+
+    target = spec["target"]
+    if not isinstance(target, dict):
+        raise CodecError("missing_required_field", "target must be an object")
+    tkeys = set(target.keys())
+    if tkeys - _TARGET_ALL:
+        raise CodecError("unknown_field", "unknown field in target")
+    if _TARGET_REQUIRED - tkeys:
+        raise CodecError("missing_required_field", "missing required field in target")
+    if not (isinstance(target["repo"], str) and _REPO_RE.fullmatch(target["repo"])):
+        raise CodecError("missing_required_field", "invalid target.repo")
+    if not (isinstance(target["ref"], str) and 1 <= len(target["ref"]) <= 128):
+        raise CodecError("missing_required_field", "invalid target.ref")
+    branch = target.get("branch", "")
+    dest = target.get("landing_destination", "")
+    if not (isinstance(branch, str) and len(branch) <= 128 and isinstance(dest, str) and len(dest) <= 128):
+        raise CodecError("missing_required_field", "invalid target branch or landing_destination")
+
+    brief = spec["brief"]
+    if not isinstance(brief, dict) or set(brief.keys()) != _BRIEF_KEYS:
+        raise CodecError("missing_required_field", "brief must carry exact keys text, sha256, bytes")
+    if not (isinstance(brief["text"], str) and isinstance(brief["sha256"], str) and _check_nat(brief["bytes"])):
+        raise CodecError("invalid_brief_digest", "invalid brief field types")
+    actual_sha, actual_bytes = compute_brief_digest(brief["text"])
+    if not _SHA256_RE.fullmatch(brief["sha256"]) or brief["sha256"] != actual_sha or brief["bytes"] != actual_bytes:
+        raise CodecError("invalid_brief_digest", "brief digest or UTF-8 byte length mismatch")
+
+    auth = spec["authority"]
+    if not isinstance(auth, dict):
+        raise CodecError("missing_required_field", "authority must be an object")
+    if set(auth.keys()) - _AUTHORITY_KEYS:
+        raise CodecError("unknown_field", "unknown field in authority")
+    if _AUTHORITY_KEYS - set(auth.keys()):
+        raise CodecError("missing_required_field", "missing required field in authority")
+    deleg = auth["delegation"]
+    if not isinstance(deleg, dict) or set(deleg.keys()) != _DELEGATION_KEYS:
+        raise CodecError("missing_required_field", "invalid delegation object")
+    if not (isinstance(deleg["allowed"], bool) and _check_nat(deleg["max_depth"]) and _check_nat(deleg["max_children"])):
+        raise CodecError("missing_required_field", "invalid delegation field types")
+
+    limits = spec["limits"]
+    if not isinstance(limits, dict):
+        raise CodecError("missing_required_field", "limits must be an object")
+    if set(limits.keys()) - _LIMITS_KEYS:
+        raise CodecError("unknown_field", "unknown field in limits")
+    if _LIMITS_KEYS - set(limits.keys()):
+        raise CodecError("missing_required_field", "missing required field in limits")
+    if not all(_check_nat(limits[k]) for k in _LIMITS_KEYS):
+        raise CodecError("missing_required_field", "invalid limits field types")
+
+    if not isinstance(spec["proof_requirement"], str) or not spec["proof_requirement"]:
+        raise CodecError("missing_required_field", "proof_requirement is required")
+
+    if "supervisor_hint" in spec:
+        hint = spec["supervisor_hint"]
+        if not isinstance(hint, dict):
+            raise CodecError("missing_required_field", "supervisor_hint must be an object")
+        hkeys = set(hint.keys())
+        if hkeys - _SUPERVISOR_HINT_ALL:
+            raise CodecError("unknown_field", "unknown field in supervisor_hint")
+        if _SUPERVISOR_HINT_REQUIRED - hkeys:
+            raise CodecError("missing_required_field", "missing delivery_target in supervisor_hint")
+        if not isinstance(hint["delivery_target"], str) or not hint["delivery_target"].strip():
+            raise CodecError("missing_required_field", "invalid supervisor_hint.delivery_target")
+        if "correlation_id" in hint and not isinstance(hint["correlation_id"], str):
+            raise CodecError("missing_required_field", "invalid supervisor_hint.correlation_id")
+
+    return {
+        "spec_sha256": canonical_spec_sha256(spec),
+        "brief_digest_matches": True,
+        "has_unknown_or_origin_field": False,
+    }
+
+
+def make_http_envelope(spec: dict) -> dict:
+    validate_workspec(spec)
+    return {"schema": ENVELOPE_SCHEMA, "transport": "http", "spec": spec}
+
+
+def make_queue_inline_envelope(spec: dict) -> dict:
+    validate_workspec(spec)
+    return {"schema": ENVELOPE_SCHEMA, "op": "admit", "spec": spec}
+
+
+def make_queue_blob_envelope(spec: dict, blob_path: str) -> tuple[dict, bytes]:
+    validate_workspec(spec)
+    if not isinstance(blob_path, str) or not blob_path.strip():
+        raise CodecError("missing_required_field", "blob_path is required")
+    blob_bytes = json.dumps(spec, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    blob_sha = hashlib.sha256(blob_bytes).hexdigest()
+    env = {
+        "schema": ENVELOPE_SCHEMA,
+        "op": "admit",
+        "spec_blob": blob_path,
+        "spec_blob_sha256": blob_sha,
+    }
+    return env, blob_bytes
+
+
+def make_child_file_envelope(specs: list[dict]) -> dict:
+    if not isinstance(specs, list):
+        raise CodecError("missing_required_field", "launches must be a list")
+    for s in specs:
+        validate_workspec(s)
+    return {"schema": ENVELOPE_SCHEMA, "launches": list(specs)}
+
+
+def validate_envelope(envelope: object, transport_kind: str, blob_loader=None) -> list[dict]:
+    """Strictly validate a transport envelope and return its contained `WorkSpec v1` list."""
+    if not isinstance(envelope, dict):
+        raise CodecError("missing_required_field", "envelope must be a JSON object")
+    if envelope.get("schema") != ENVELOPE_SCHEMA:
+        raise CodecError("invalid_schema_version", "unsupported envelope schema")
+    keys = set(envelope.keys())
+    if keys & _FORBIDDEN_ORIGIN_KEYS:
+        raise CodecError("unknown_field", "client-asserted origin field forbidden in envelope")
+
+    if transport_kind == "http":
+        if keys != _HTTP_ENVELOPE_KEYS:
+            raise CodecError("unknown_field" if (keys - _HTTP_ENVELOPE_KEYS) else "missing_required_field", "invalid http envelope keys")
+        if envelope.get("transport") != "http":
+            raise CodecError("invalid_schema_version", "http envelope transport mismatch")
+        validate_workspec(envelope["spec"])
+        return [envelope["spec"]]
+
+    if transport_kind == "queue":
+        if envelope.get("op") != "admit":
+            raise CodecError("invalid_schema_version", "unsupported queue envelope op")
+        if keys == _QUEUE_INLINE_ENVELOPE_KEYS:
+            validate_workspec(envelope["spec"])
+            return [envelope["spec"]]
+        if keys == _QUEUE_BLOB_ENVELOPE_KEYS:
+            bpath = envelope["spec_blob"]
+            bsha = envelope["spec_blob_sha256"]
+            if not (isinstance(bpath, str) and bpath.strip() and isinstance(bsha, str) and _SHA256_RE.fullmatch(bsha)):
+                raise CodecError("invalid_brief_digest", "invalid spec_blob reference or digest")
+            if blob_loader is None:
+                raise CodecError("missing_required_field", "blob_loader required to verify spec_blob")
+            raw_blob = blob_loader(bpath)
+            if not isinstance(raw_blob, bytes):
+                raise CodecError("invalid_brief_digest", "blob_loader must return bytes")
+            if hashlib.sha256(raw_blob).hexdigest() != bsha:
+                raise CodecError("invalid_brief_digest", "spec_blob sha256 mismatch")
+            parsed = parse_strict_json(raw_blob)
+            validate_workspec(parsed)
+            return [parsed]
+        if keys - (_QUEUE_INLINE_ENVELOPE_KEYS | _QUEUE_BLOB_ENVELOPE_KEYS):
+            raise CodecError("unknown_field", "unknown field in queue envelope")
+        raise CodecError("missing_required_field", "queue envelope missing spec or spec_blob")
+
+    if transport_kind == "child_file":
+        if keys != _CHILD_FILE_ENVELOPE_KEYS:
+            raise CodecError("unknown_field" if (keys - _CHILD_FILE_ENVELOPE_KEYS) else "missing_required_field", "invalid child_file envelope keys")
+        launches = envelope.get("launches")
+        if not isinstance(launches, list):
+            raise CodecError("missing_required_field", "launches must be a list")
+        for item in launches:
+            validate_workspec(item)
+        return list(launches)
+
+    raise CodecError("invalid_schema_version", "unknown transport_kind")

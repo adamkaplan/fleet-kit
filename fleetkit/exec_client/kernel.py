@@ -1,0 +1,130 @@
+"""Thin JSON-RPC 2.0 client for the compiled Lean `fleet-generic-exec-kernel`.
+
+IO shell only: never implements policy in Python and never falls back silently.
+Absent, non-executable, hash-mismatched, crashed, timed-out, or invalid-response
+kernels raise `KernelError` (fail closed).
+"""
+from __future__ import annotations
+
+import hashlib
+import os
+import threading
+from pathlib import Path
+
+from fleetkit.core.kernel_client import KernelClient, KernelError
+
+_REPO = Path(__file__).resolve().parents[2]
+_DEFAULT_BIN = _REPO / "fsm" / "generic-exec-kernel" / ".lake" / "build" / "bin" / "fleet-generic-exec-kernel"
+_LOCK = threading.Lock()
+_CLIENTS: dict[str, tuple[KernelClient, threading.Lock]] = {}
+
+_ADMIT_DECISIONS = frozenset({"admit", "reject"})
+_SUBMISSION_STATES = frozenset({"not_submitted", "transport_queued", "admitted", "indeterminate", "rejected"})
+_TERMINAL_STATES = frozenset({"done", "failed", "cancelled", "indeterminate"})
+
+
+def _sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def resolve_exec_kernel_bin(binary: str | None = None, expected_sha256: str | None = None) -> str:
+    cand = binary or os.environ.get("FLEET_EXEC_KERNEL_BIN") or str(_DEFAULT_BIN)
+    if not cand or not os.path.isfile(cand) or not os.access(cand, os.X_OK):
+        raise KernelError("generic exec kernel binary missing or not executable")
+    pin = (expected_sha256 or os.environ.get("FLEET_EXEC_KERNEL_SHA256") or "").strip().lower()
+    if pin:
+        actual = _sha256_file(cand)
+        if actual != pin:
+            raise KernelError("generic exec kernel binary sha256 mismatch")
+    return cand
+
+
+def _client_and_lock(binary: str | None = None, expected_sha256: str | None = None):
+    path = resolve_exec_kernel_bin(binary=binary, expected_sha256=expected_sha256)
+    with _LOCK:
+        entry = _CLIENTS.get(path)
+        if entry is None:
+            entry = (KernelClient(binary=path, timeout=5.0), threading.Lock())
+            _CLIENTS[path] = entry
+        return entry
+
+
+def _call_serialized(method: str, params: dict, binary: str | None = None, expected_sha256: str | None = None) -> dict:
+    client, call_lock = _client_and_lock(binary=binary, expected_sha256=expected_sha256)
+    with call_lock:
+        res = client.call(method, params)
+    if not isinstance(res, dict):
+        raise KernelError(f"invalid {method} response type")
+    return res
+
+
+def decide_admit(params: dict, binary: str | None = None, expected_sha256: str | None = None) -> dict:
+    """Call compiled Lean `exec.admit` and validate the response shape strictly."""
+    res = _call_serialized("exec.admit", params, binary=binary, expected_sha256=expected_sha256)
+    if set(res.keys()) != {"decision", "domain_key", "error_code"}:
+        raise KernelError("unexpected keys in exec.admit response")
+    decision = res.get("decision")
+    domain_key = res.get("domain_key")
+    error_code = res.get("error_code")
+    if decision not in _ADMIT_DECISIONS or not isinstance(domain_key, str) or not isinstance(error_code, str):
+        raise KernelError("invalid exec.admit response shape")
+    if decision == "admit" and (not domain_key or error_code):
+        raise KernelError("inconsistent admit response from exec.admit")
+    if decision == "reject" and (domain_key or not error_code):
+        raise KernelError("inconsistent reject response from exec.admit")
+    return {"decision": decision, "domain_key": domain_key, "error_code": error_code}
+
+
+def decide_admission_step(params: dict, binary: str | None = None, expected_sha256: str | None = None) -> dict:
+    """Call compiled Lean `exec.admission_step` and validate the response shape strictly."""
+    res = _call_serialized("exec.admission_step", params, binary=binary, expected_sha256=expected_sha256)
+    if set(res.keys()) != {"next_state", "action", "error_code", "work_id", "allow_new_execution"}:
+        raise KernelError("unexpected keys in exec.admission_step response")
+    if (
+        res.get("next_state") not in _SUBMISSION_STATES
+        or not isinstance(res.get("action"), str)
+        or not isinstance(res.get("error_code"), str)
+        or not isinstance(res.get("work_id"), str)
+        or not isinstance(res.get("allow_new_execution"), bool)
+    ):
+        raise KernelError("invalid exec.admission_step response shape")
+    return dict(res)
+
+
+def decide_completion(params: dict, binary: str | None = None, expected_sha256: str | None = None) -> dict:
+    """Call compiled Lean `exec.evaluate_completion` and validate the response shape strictly."""
+    res = _call_serialized("exec.evaluate_completion", params, binary=binary, expected_sha256=expected_sha256)
+    if set(res.keys()) != {"terminal_state", "proof_satisfied", "consumed", "publish_artifacts", "error_code"}:
+        raise KernelError("unexpected keys in exec.evaluate_completion response")
+    if (
+        res.get("terminal_state") not in _TERMINAL_STATES
+        or not isinstance(res.get("proof_satisfied"), bool)
+        or not isinstance(res.get("consumed"), bool)
+        or not isinstance(res.get("publish_artifacts"), bool)
+        or not isinstance(res.get("error_code"), str)
+    ):
+        raise KernelError("invalid exec.evaluate_completion response shape")
+    if res["terminal_state"] == "done" and not res["proof_satisfied"]:
+        raise KernelError("inconsistent done without proof_satisfied")
+    return dict(res)
+
+
+def decide_delivery_ack(params: dict, binary: str | None = None, expected_sha256: str | None = None) -> dict:
+    """Call compiled Lean `exec.delivery_ack` and validate the response shape strictly."""
+    res = _call_serialized("exec.delivery_ack", params, binary=binary, expected_sha256=expected_sha256)
+    if set(res.keys()) != {"acked", "idempotent", "new_last_acked_seq", "error_code"}:
+        raise KernelError("unexpected keys in exec.delivery_ack response")
+    if (
+        not isinstance(res.get("acked"), bool)
+        or not isinstance(res.get("idempotent"), bool)
+        or isinstance(res.get("new_last_acked_seq"), bool)
+        or not isinstance(res.get("new_last_acked_seq"), int)
+        or res["new_last_acked_seq"] < 0
+        or not isinstance(res.get("error_code"), str)
+    ):
+        raise KernelError("invalid exec.delivery_ack response shape")
+    return dict(res)
