@@ -815,6 +815,10 @@ class TestCloudFloorRolesAndBriefs(FloorCase):
             self.assertEqual(code, 0, (name, err))
             sent = self.fake.submitted
             self.assertEqual((sent["mode"], sent["env"]), (mode, {"FLOOR_WORKFLOW": mode}), name)
+            if mode == "verify-only":
+                self.assertEqual(sent.get("reports_to"), self.record(name)["reports_to"], name)
+            else:
+                self.assertNotIn("reports_to", sent, name)
             self.assertEqual(sent["brief"], brief, "a verify launch is not translated to author commits")
             self.assertNotIn("Floor Author Contract", sent["brief"])
             self.assertEqual(self.record(name)["mode"], mode)
@@ -842,12 +846,33 @@ class TestCloudFloorRolesAndBriefs(FloorCase):
         self.assertEqual(self.verify_launch("v5", role="tester")[0], 0)
         command = mini.commands[0]
         self.assertEqual((command["mode"], command["env"], command["brief"]), ("verify-only", {"FLOOR_WORKFLOW": "verify-only"}, BRIEF))
+        self.assertEqual(command.get("reports_to"), self.record("v5")["reports_to"])
         sid = self.record("v5")["session"]
         mini.texts[sid] = {"text": "", "manifest": {"ok": True}, "log_tail": ["a", "b"]}
         code, out, err = self.read("v5")
         self.assertEqual(code, 0, err)
         self.assertIn('manifest: {"ok": true}', out)
         self.assertIn("log_tail: b", out)
+
+    def test_verify_supervisor_survives_payload_offload_and_is_never_invented(self):
+        mini = MiniFloor()
+        self.addCleanup(mini.close)
+        self.floor.TRANSPORT = None
+        os.environ.update({"CW_FLOOR_VERIFY_ENABLED": "1", "CW_FLOOR_QUEUE_URL": mini.base + "/q",
+                           "CW_FLOOR_QUEUE_SAS": MiniFloor.QUEUE_SAS, "CW_FLOOR_BLOB_URL": mini.base + "/b",
+                           "CW_FLOOR_BLOB_SAS": MiniFloor.BLOB_SAS})
+        self.brief = BRIEF + "\n" + "x" * 70000
+        for name, supervisor in (("v6", "review-lead"), ("v7", None)):
+            code, _, err = self.verify_launch(name, role="tester", reports_to=supervisor)
+            self.assertEqual(code, 0, err)
+            command = mini.commands[-1]
+            merged = {**command, **mini.blobs[command["payload"]]}
+            self.assertEqual(merged["session_id"], self.record(name)["session"])
+            if supervisor is None:
+                self.assertNotIn("reports_to", merged)
+            else:
+                self.assertEqual(merged["reports_to"], supervisor)
+            self.assertEqual(merged["brief"], self.brief)
 
 
 
