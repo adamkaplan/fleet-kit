@@ -31,11 +31,14 @@ def _sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
-def resolve_exec_kernel_bin(binary: str | None = None, expected_sha256: str | None = None) -> str:
+def resolve_exec_kernel_bin(binary: str | None = None, expected_sha256: str | None = None, require_pin: bool = False) -> str:
     cand = binary or os.environ.get("FLEET_EXEC_KERNEL_BIN") or str(_DEFAULT_BIN)
     if not cand or not os.path.isfile(cand) or not os.access(cand, os.X_OK):
         raise KernelError("generic exec kernel binary missing or not executable")
     pin = (expected_sha256 or os.environ.get("FLEET_EXEC_KERNEL_SHA256") or "").strip().lower()
+    must_pin = require_pin or ((os.environ.get("FLEET_EXEC_KERNEL_REQUIRE_PIN") or "").strip().lower() in ("1", "true", "yes"))
+    if must_pin and not pin:
+        raise KernelError("generic exec kernel sha256 pin required but not configured")
     if pin:
         actual = _sha256_file(cand)
         if actual != pin:

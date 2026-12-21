@@ -114,73 +114,93 @@ def translate_role_to_workspec(
     return spec
 
 
+def _require_str(obj: dict, key: str) -> str:
+    val = obj.get(key)
+    if not isinstance(val, str):
+        raise CodecError("unauthorized_origin", f"missing or invalid authenticated origin field: {key}")
+    return val
+
+
+def _require_nat(obj: dict, key: str) -> int:
+    val = obj.get(key)
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        raise CodecError("unauthorized_origin", f"missing or invalid authenticated origin integer: {key}")
+    return val
+
+
 def _admit_params_from_spec(spec: dict, auth_origin: dict, has_unknown: bool = False) -> dict:
-    target = spec.get("target") or {}
-    brief = spec.get("brief") or {}
-    auth = spec.get("authority") or {}
-    deleg = auth.get("delegation") or {}
-    limits = spec.get("limits") or {}
+    """Build Lean `exec.admit` params. `auth_origin` MUST come from authenticated server/parent state, never client payload."""
+    if not isinstance(auth_origin, dict):
+        raise CodecError("unauthorized_origin", "authenticated origin context is required")
+    ceiling = auth_origin.get("grant_ceiling")
+    if not isinstance(ceiling, dict):
+        raise CodecError("unauthorized_origin", "authenticated grant_ceiling is required")
+    c_deleg = ceiling.get("delegation")
+    if not isinstance(c_deleg, dict) or not isinstance(c_deleg.get("allowed"), bool):
+        raise CodecError("unauthorized_origin", "authenticated grant_ceiling.delegation is required")
+    origin_val = _require_str(auth_origin, "origin")
+    parent_state = _require_str(auth_origin, "parent_state") if origin_val == "delegated" else str(auth_origin.get("parent_state") or "running")
+    target = spec["target"]
+    brief = spec["brief"]
+    auth = spec["authority"]
+    deleg = auth["delegation"]
+    limits = spec["limits"]
     hint = spec.get("supervisor_hint") or {}
-    ceiling = auth_origin.get("grant_ceiling") or {}
-    c_deleg = ceiling.get("delegation") or {}
-    brief_text = brief.get("text")
-    digest_ok = False
-    if isinstance(brief_text, str):
-        sha, bcount = compute_brief_digest(brief_text)
-        digest_ok = (brief.get("sha256") == sha and brief.get("bytes") == bcount)
+    sha, bcount = compute_brief_digest(brief["text"])
+    digest_ok = (brief["sha256"] == sha and brief["bytes"] == bcount)
     return {
-        "schema": str(spec.get("schema") or ""),
+        "schema": spec["schema"],
         "has_unknown_or_origin_field": bool(has_unknown),
-        "operation_id": str(spec.get("operation_id") or ""),
-        "idempotency_key": str(spec.get("idempotency_key") or ""),
+        "operation_id": spec["operation_id"],
+        "idempotency_key": spec["idempotency_key"],
         "client_label": str(spec.get("client_label") or ""),
-        "repo": str(target.get("repo") or ""),
-        "ref": str(target.get("ref") or ""),
+        "repo": target["repo"],
+        "ref": target["ref"],
         "branch": str(target.get("branch") or ""),
         "landing_destination": str(target.get("landing_destination") or ""),
-        "brief_sha256": str(brief.get("sha256") or ""),
-        "brief_bytes": int(brief.get("bytes") or 0),
+        "brief_sha256": brief["sha256"],
+        "brief_bytes": int(brief["bytes"]),
         "brief_digest_matches": digest_ok,
-        "effect_class": str(auth.get("effect_class") or ""),
-        "repo_access": str(auth.get("repo_access") or ""),
-        "landing_policy": str(auth.get("landing_policy") or ""),
-        "preview_access": str(auth.get("preview_access") or ""),
-        "egress_profile": str(auth.get("egress_profile") or ""),
-        "delegation_allowed": bool(deleg.get("allowed", False)),
-        "delegation_max_depth": int(deleg.get("max_depth") or 0),
-        "delegation_max_children": int(deleg.get("max_children") or 0),
-        "deadline_epoch_s": int(limits.get("deadline_epoch_s") or 0),
-        "timeout_seconds": int(limits.get("timeout_seconds") or 0),
-        "max_seats": int(limits.get("max_seats") or 0),
-        "max_brief_bytes": int(limits.get("max_brief_bytes") or 0),
-        "proof_requirement": str(spec.get("proof_requirement") or ""),
+        "effect_class": auth["effect_class"],
+        "repo_access": auth["repo_access"],
+        "landing_policy": auth["landing_policy"],
+        "preview_access": auth["preview_access"],
+        "egress_profile": auth["egress_profile"],
+        "delegation_allowed": bool(deleg["allowed"]),
+        "delegation_max_depth": int(deleg["max_depth"]),
+        "delegation_max_children": int(deleg["max_children"]),
+        "deadline_epoch_s": int(limits["deadline_epoch_s"]),
+        "timeout_seconds": int(limits["timeout_seconds"]),
+        "max_seats": int(limits["max_seats"]),
+        "max_brief_bytes": int(limits["max_brief_bytes"]),
+        "proof_requirement": spec["proof_requirement"],
         "supervisor_hint_target": str(hint.get("delivery_target") or ""),
-        "origin": str(auth_origin.get("origin") or ""),
+        "origin": origin_val,
         "caller_id": str(auth_origin.get("caller_id") or ""),
-        "owner": str(auth_origin.get("owner") or ""),
+        "owner": _require_str(auth_origin, "owner"),
         "parent_work_id": str(auth_origin.get("parent_work_id") or ""),
-        "parent_state": str(auth_origin.get("parent_state") or "running"),
+        "parent_state": parent_state,
         "allowed_supervisors": list(auth_origin.get("allowed_supervisors") or []),
         "allowed_repos": list(auth_origin.get("allowed_repos") or []),
         "allowed_landing_destinations": list(auth_origin.get("allowed_landing_destinations") or []),
         "ceiling": {
-            "effect_class": str(ceiling.get("effect_class") or ""),
-            "repo_access": str(ceiling.get("repo_access") or ""),
-            "landing_policy": str(ceiling.get("landing_policy") or ""),
-            "preview_access": str(ceiling.get("preview_access") or ""),
-            "egress_profile": str(ceiling.get("egress_profile") or ""),
-            "delegation_allowed": bool(c_deleg.get("allowed", False)),
-            "remaining_depth": int(c_deleg.get("remaining_depth") or 0),
-            "remaining_children": int(c_deleg.get("remaining_children") or 0),
-            "min_proof_requirement": str(ceiling.get("min_proof_requirement") or "turn_evidence"),
-            "deadline_epoch_s": int(ceiling.get("deadline_epoch_s") or 0),
-            "remaining_timeout_seconds": int(ceiling.get("remaining_timeout_seconds") or 0),
-            "remaining_seats": int(ceiling.get("remaining_seats") or 0),
-            "max_inflight": int(ceiling.get("max_inflight") or 0),
-            "current_inflight": int(ceiling.get("current_inflight") or 0),
-            "max_brief_bytes": int(ceiling.get("max_brief_bytes") or 0),
+            "effect_class": _require_str(ceiling, "effect_class"),
+            "repo_access": _require_str(ceiling, "repo_access"),
+            "landing_policy": _require_str(ceiling, "landing_policy"),
+            "preview_access": _require_str(ceiling, "preview_access"),
+            "egress_profile": _require_str(ceiling, "egress_profile"),
+            "delegation_allowed": bool(c_deleg["allowed"]),
+            "remaining_depth": _require_nat(c_deleg, "remaining_depth"),
+            "remaining_children": _require_nat(c_deleg, "remaining_children"),
+            "min_proof_requirement": _require_str(ceiling, "min_proof_requirement"),
+            "deadline_epoch_s": _require_nat(ceiling, "deadline_epoch_s"),
+            "remaining_timeout_seconds": _require_nat(ceiling, "remaining_timeout_seconds"),
+            "remaining_seats": _require_nat(ceiling, "remaining_seats"),
+            "max_inflight": _require_nat(ceiling, "max_inflight"),
+            "current_inflight": _require_nat(ceiling, "current_inflight"),
+            "max_brief_bytes": _require_nat(ceiling, "max_brief_bytes"),
         },
-        "now_epoch_s": int(auth_origin.get("now_epoch_s") or 0),
+        "now_epoch_s": _require_nat(auth_origin, "now_epoch_s"),
     }
 
 
@@ -188,9 +208,9 @@ def admit_workspec(spec: dict, auth_origin: dict, binary: str | None = None, exp
     """Validate `WorkSpec v1` and delegate admission/narrowing to the compiled Lean kernel."""
     try:
         meta = validate_workspec(spec)
+        params = _admit_params_from_spec(spec, auth_origin, has_unknown=meta["has_unknown_or_origin_field"])
     except CodecError as err:
         return {"decision": "reject", "error_code": err.code, "work_id": "", "domain_key": "", "spec_sha256": ""}
-    params = _admit_params_from_spec(spec, auth_origin, has_unknown=meta["has_unknown_or_origin_field"])
     dec = decide_admit(params, binary=binary, expected_sha256=expected_sha256)
     if dec["decision"] == "admit":
         wid = compute_work_id(dec["domain_key"])

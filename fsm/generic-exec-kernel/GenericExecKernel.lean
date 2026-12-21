@@ -487,6 +487,77 @@ def decideDeliveryAck (inp : DeliveryAckInput) : DeliveryAckDecision :=
 theorem role_label_irrelevant (inp : AdmitInput) (lbl : String) :
     decideAdmit { inp with clientLabel := lbl } = decideAdmit inp := rfl
 
+private theorem ite_reject_eq_admit {c : Prop} [Decidable c] {e dk : String} {rest : AdmitDecision}
+    (h : (if c then AdmitDecision.reject e else rest) = AdmitDecision.admit dk) :
+    ¬ c ∧ rest = AdmitDecision.admit dk := by
+  by_cases hc : c
+  · simp [hc] at h
+  · simp [hc] at h; exact ⟨hc, h⟩
+
+/-- Total monotonic narrowing soundness: any admitted request satisfies every authority,
+    proof-floor, deadline, timeout, quota, and active-parent invariant against `inp.ceiling`. -/
+theorem total_narrowing_sound (inp : AdmitInput) (dk : String)
+    (h : decideAdmit inp = .admit dk) :
+    inp.schema = "workspec.v1"
+    ∧ inp.hasUnknownOrOriginField = false
+    ∧ inp.effectClass.rank <= inp.ceiling.effectClass.rank
+    ∧ inp.repoAccess.rank <= inp.ceiling.repoAccess.rank
+    ∧ inp.landingPolicy.rank <= inp.ceiling.landingPolicy.rank
+    ∧ inp.previewAccess.rank <= inp.ceiling.previewAccess.rank
+    ∧ inp.egressProfile.rank <= inp.ceiling.egressProfile.rank
+    ∧ inp.proofRequirement.rank >= inp.ceiling.minProofRequirement.rank
+    ∧ inp.nowEpochS < inp.deadlineEpochS
+    ∧ inp.deadlineEpochS <= inp.ceiling.deadlineEpochS
+    ∧ 0 < inp.timeoutSeconds
+    ∧ inp.timeoutSeconds <= inp.ceiling.remainingTimeoutSeconds
+    ∧ 0 < inp.maxSeats
+    ∧ inp.maxSeats <= inp.ceiling.remainingSeats
+    ∧ inp.ceiling.currentInflight + inp.maxSeats <= inp.ceiling.maxInflight
+    ∧ inp.briefBytes <= inp.maxBriefBytes
+    ∧ inp.maxBriefBytes <= inp.ceiling.maxBriefBytes
+    ∧ (inp.origin = .delegated -> inp.parentState.isActive = true) := by
+  unfold decideAdmit at h
+  have ⟨h1, h⟩ := ite_reject_eq_admit h
+  have ⟨h2, h⟩ := ite_reject_eq_admit h
+  have ⟨_, h⟩ := ite_reject_eq_admit h
+  have ⟨_, h⟩ := ite_reject_eq_admit h
+  have ⟨_, h⟩ := ite_reject_eq_admit h
+  have ⟨_, h⟩ := ite_reject_eq_admit h
+  have ⟨h7, h⟩ := ite_reject_eq_admit h
+  have ⟨_, h⟩ := ite_reject_eq_admit h
+  have ⟨_, h⟩ := ite_reject_eq_admit h
+  have ⟨h10, h⟩ := ite_reject_eq_admit h
+  have ⟨h11, h⟩ := ite_reject_eq_admit h
+  have ⟨_, h⟩ := ite_reject_eq_admit h
+  have ⟨h13, h⟩ := ite_reject_eq_admit h
+  have ⟨_, h⟩ := ite_reject_eq_admit h
+  have ⟨_, h⟩ := ite_reject_eq_admit h
+  have ⟨_, h⟩ := ite_reject_eq_admit h
+  have ⟨h17, h⟩ := ite_reject_eq_admit h
+  have ⟨h18, h⟩ := ite_reject_eq_admit h
+  have ⟨_, h⟩ := ite_reject_eq_admit h
+  have ⟨_, h⟩ := ite_reject_eq_admit h
+  have ⟨_, h⟩ := ite_reject_eq_admit h
+  have ⟨_, h⟩ := ite_reject_eq_admit h
+  have ⟨_, h⟩ := ite_reject_eq_admit h
+  have ⟨_, h⟩ := ite_reject_eq_admit h
+  have ⟨h25, h⟩ := ite_reject_eq_admit h
+  have ⟨_, h⟩ := ite_reject_eq_admit h
+  have ⟨_, h⟩ := ite_reject_eq_admit h
+  have ⟨h28, h⟩ := ite_reject_eq_admit h
+  have ⟨h29, h⟩ := ite_reject_eq_admit h
+  have ⟨h30, h⟩ := ite_reject_eq_admit h
+  have ⟨h31, _⟩ := ite_reject_eq_admit h
+  simp only [bne_iff_ne, beq_iff_eq, Bool.or_eq_true, Bool.and_eq_true, Bool.not_eq_true',
+             decide_eq_true_eq, not_or, Classical.not_not] at h1 h2 h7 h10 h11 h13 h17 h18 h25 h28 h29 h30 h31
+  refine ⟨h1, Bool.eq_false_iff.mpr h2, by omega, by omega, by omega, by omega, by omega, by omega,
+          by omega, by omega, by omega, by omega, by omega, by omega, by omega,
+          by omega, by omega, ?_⟩
+  intro hDel
+  cases hps : inp.parentState.isActive with
+  | true => rfl
+  | false => exact False.elim (h7 ⟨hDel, hps⟩)
+
 /-- Direct and delegated domain keys are always disjoint. -/
 theorem direct_and_delegated_domains_disjoint (o1 s1 k1 o2 s2 k2 : String) :
     domainKey .direct o1 s1 k1 ≠ domainKey .delegated o2 s2 k2 := by

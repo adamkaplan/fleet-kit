@@ -22,6 +22,16 @@ _ROLE_KEYS = frozenset({"client_label", "description", "authority", "proof_requi
 _AUTHORITY_KEYS = frozenset({"effect_class", "repo_access", "landing_policy", "preview_access", "egress_profile", "delegation"})
 _DELEGATION_KEYS = frozenset({"allowed", "max_depth", "max_children"})
 _LIMITS_KEYS = frozenset({"timeout_seconds", "max_seats", "max_brief_bytes"})
+_EFFECT_VALUES = frozenset({"read_only", "artifact_only", "workspace_write", "land_gated"})
+_REPO_ACCESS_VALUES = frozenset({"read", "write"})
+_LANDING_VALUES = frozenset({"none", "verify_only", "branch_gated", "main_gated"})
+_PREVIEW_VALUES = frozenset({"none", "read"})
+_EGRESS_VALUES = frozenset({"read_only", "standard"})
+_PROOF_VALUES = frozenset({"turn_evidence", "verify_verdict", "landed_commit"})
+
+
+def _is_nat(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
 class RoleCatalogError(Exception):
@@ -71,12 +81,27 @@ def _validate_role_entry(name: str, entry: object) -> dict:
     auth = entry.get("authority")
     if not isinstance(auth, dict) or set(auth.keys()) != _AUTHORITY_KEYS:
         raise RoleCatalogError("catalog_corrupt", "invalid authority keys in role catalog")
+    if (
+        auth.get("effect_class") not in _EFFECT_VALUES
+        or auth.get("repo_access") not in _REPO_ACCESS_VALUES
+        or auth.get("landing_policy") not in _LANDING_VALUES
+        or auth.get("preview_access") not in _PREVIEW_VALUES
+        or auth.get("egress_profile") not in _EGRESS_VALUES
+        or entry.get("proof_requirement") not in _PROOF_VALUES
+    ):
+        raise RoleCatalogError("catalog_corrupt", "invalid authority or proof enum value in role catalog")
     deleg = auth.get("delegation")
     if not isinstance(deleg, dict) or set(deleg.keys()) != _DELEGATION_KEYS:
         raise RoleCatalogError("catalog_corrupt", "invalid delegation keys in role catalog")
+    if not (isinstance(deleg.get("allowed"), bool) and _is_nat(deleg.get("max_depth")) and _is_nat(deleg.get("max_children"))):
+        raise RoleCatalogError("catalog_corrupt", "invalid delegation value types in role catalog")
     limits = entry.get("default_limits")
     if not isinstance(limits, dict) or set(limits.keys()) != _LIMITS_KEYS:
         raise RoleCatalogError("catalog_corrupt", "invalid default_limits keys in role catalog")
+    if not (_is_nat(limits.get("timeout_seconds")) and _is_nat(limits.get("max_seats")) and _is_nat(limits.get("max_brief_bytes"))):
+        raise RoleCatalogError("catalog_corrupt", "invalid default_limits value types in role catalog")
+    if limits["timeout_seconds"] == 0 or limits["max_seats"] == 0 or limits["max_brief_bytes"] == 0:
+        raise RoleCatalogError("catalog_corrupt", "default_limits values must be positive")
     return {
         "client_label": name,
         "description": entry["description"],

@@ -491,6 +491,39 @@ class TestGenericExecClient(Base):
                 ec.load_role_catalog(bad_cat)
             self.assertEqual(ctx2.exception.code, "catalog_corrupt")
 
+            bad_enum_cat = Path(td) / "bad-enum.json"
+            bad_enum_cat.write_text(json.dumps({
+                "schema": "fleetkit.role_catalog.v1",
+                "roles": {
+                    "bad-role": {
+                        "client_label": "bad-role",
+                        "description": "Invalid enum value.",
+                        "authority": {
+                            "effect_class": "super_admin",
+                            "repo_access": "read",
+                            "landing_policy": "none",
+                            "preview_access": "none",
+                            "egress_profile": "read_only",
+                            "delegation": {"allowed": False, "max_depth": 0, "max_children": 0},
+                        },
+                        "proof_requirement": "turn_evidence",
+                        "require_task_output": True,
+                        "default_limits": {"timeout_seconds": 60, "max_seats": 1, "max_brief_bytes": 1024},
+                    }
+                },
+            }), encoding="utf-8")
+            with self.assertRaises(ec.RoleCatalogError) as ctx3:
+                ec.load_role_catalog(bad_enum_cat)
+            self.assertEqual(ctx3.exception.code, "catalog_corrupt")
+
+        # Missing authenticated origin ceiling fails closed (no silent defaults)
+        spec_tmp = ec.translate_role_to_workspec(
+            role_name="policy-auditor", operation_id="op_no_orig", idempotency_key="idem_no_orig",
+            repo="acme-org/widget-service", ref="main", brief_text=ASCII_BRIEF, deadline_epoch_s=1797876000,
+        )
+        no_ceil = ec.admit_workspec(spec_tmp, {"origin": "direct", "owner": "acme-owner"})
+        self.assertEqual((no_ceil["decision"], no_ceil["error_code"]), ("reject", "unauthorized_origin"))
+
         # Duplicate JSON key rejected
         with self.assertRaises(ec.CodecError) as dctx:
             ec.parse_strict_json('{"schema":"workspec.v1","schema":"workspec.v1"}')
@@ -531,9 +564,12 @@ class TestGenericExecClient(Base):
         with self.assertRaises(KernelError):
             ec.decide_admit(sample_params, binary="/nonexistent/fleet-generic-exec-kernel")
 
-        # Tampered SHA-256 pin
+        # Tampered SHA-256 pin & required-pin fail-closed
         with self.assertRaises(KernelError):
             ec.decide_admit(sample_params, binary=_kernel_bin_for_test(), expected_sha256="0" * 64)
+        with mock.patch.dict(os.environ, {"FLEET_EXEC_KERNEL_REQUIRE_PIN": "1", "FLEET_EXEC_KERNEL_SHA256": ""}):
+            with self.assertRaises(KernelError):
+                ec.resolve_exec_kernel_bin(binary=_kernel_bin_for_test())
 
         with tempfile.TemporaryDirectory() as td:
             # Non-JSON output
