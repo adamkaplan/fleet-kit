@@ -47,7 +47,9 @@ def live_sessions(get, err_out=None):
                         "issue": row.get("issue"), "branch": f["ref"], "busy": row.get("busy", f["state"] not in _FINISHED),
                         "agent": row.get("agent"), "mode": row.get("mode"), "rounds": f["round"],
                         "started_at": row.get("started_at") or row.get("updated_at"),
-                        "landed_sha": row.get("landed_sha"), "error": row.get("reason") if f["state"] == "failed" else None, "session": key}
+                        "landed_sha": row.get("landed_sha"), "error": row.get("reason") if f["state"] == "failed" else None,
+                        "session": key, "session_id": row.get("session_id") or key,
+                        "work_id": row.get("work_id"), "owner": row.get("owner")}
     return out
 
 

@@ -1877,6 +1877,81 @@ class TestFloorAuthority(FloorCase):
         self.assertEqual([r["name"] for r in body["sessions"]], ["widget-api-1-auth"])
         self.assertEqual(err.getvalue().count("session list was not read"), 1)
 
+    def test_watch_sync_matches_platform_caretaker_by_session_work_id_and_owner_without_observe(self):
+        self.floor.TRANSPORT = types.SimpleNamespace()   # HTTP-style: no _state, no works
+        rows = [
+            {"session_id": "ct-widget-api-p3ok", "work_id": "wrk_care_1", "owner": "fleet", "repo": "acme-org/widget-service",
+             "ref": "main", "mode": "orchestrator", "state": "running", "round_num": 4, "updated_at": "2026-12-22T04:00:00Z"},
+            {"session_id": "ct-widget-ops-p9ab", "owner": "widget-ops", "repo": "acme-org/widget-ops",
+             "ref": "main", "mode": "orchestrator", "state": "running", "round_num": 2, "updated_at": "2026-12-22T04:00:00Z"},
+            {"session_id": "ct-widget-core-p1cd", "owner": "fleet", "repo": "acme-org/widget-core",
+             "ref": "main", "mode": "orchestrator", "state": "running", "round_num": 1, "updated_at": "2026-12-22T04:00:00Z"},
+        ]
+        records = [
+            {"worker": "widget-api", "backend": "floor", "session": "ses_local_1", "work_id": "wrk_care_1",
+             "repo": "acme-org/widget-service", "agent": "caretaker", "mode": "orchestrator"},
+            {"worker": "widget-ops", "backend": "floor", "session": "ses_local_2", "work_id": "ses_local_2",
+             "repo": "acme-org/widget-ops", "agent": "caretaker", "mode": "orchestrator"},
+            {"worker": "widget-core", "backend": "floor", "session": "ct-widget-core-p1cd", "work_id": "ses_old_3",
+             "repo": "acme-org/widget-core", "agent": "caretaker", "mode": "orchestrator"},
+        ]
+        observed = []
+
+        def fail_observe(record):
+            observed.append(record["worker"])
+            raise self.m.CloudError("Floor: Floor answered HTTP 404")
+
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), \
+             mock.patch.object(self.m, "save_record", lambda *a: None), \
+             mock.patch.object(self.floor, "_observe", fail_observe), \
+             mock.patch.object(sb, "floor_get", lambda path: {"sessions": rows}):
+            self.floor.floor_watch_sync(self.state, records, None)
+
+        self.assertEqual(observed, [])
+        self.assertEqual(err.getvalue(), "")
+        body = json.loads((Path(str(self.state)) / "floor-live.json").read_text())
+        by_name = {r["name"]: r for r in body["sessions"]}
+        self.assertEqual(sorted(by_name), ["widget-api", "widget-core", "widget-ops"])
+        for name in ("widget-api", "widget-core", "widget-ops"):
+            self.assertEqual(by_name[name]["state"], "running")
+        self.assertEqual(len(records), 3)   # no duplicate virtual records added
+
+    def test_watch_sync_logs_read_failure_once_per_change_and_stays_visible_on_new_failure(self):
+        self.floor.TRANSPORT = types.SimpleNamespace()
+        rec = {"worker": "widget-missing", "backend": "floor", "session": "ses_miss", "work_id": "wrk_miss",
+               "repo": "acme-org/widget-service", "agent": "caretaker", "mode": "orchestrator"}
+        outcomes = [
+            self.m.CloudError("Floor: HTTP 404"),
+            self.m.CloudError("Floor: HTTP 404"),
+            self.m.CloudError("Floor: HTTP 404"),
+            OSError("connection reset"),
+            {"state": "running", "busy": True, "rounds": 2},
+            self.m.CloudError("Floor: HTTP 502"),
+        ]
+        idx = [0]
+
+        def step_observe(record):
+            val = outcomes[idx[0]]
+            idx[0] += 1
+            if isinstance(val, BaseException):
+                raise val
+            return val
+
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), \
+             mock.patch.object(self.m, "save_record", lambda *a: None), \
+             mock.patch.object(self.floor, "_observe", step_observe), \
+             mock.patch.object(sb, "floor_get", lambda path: {"sessions": []}):
+            for _ in range(len(outcomes)):
+                self.floor.floor_watch_sync(self.state, [dict(rec)], None)
+
+        lines = [l for l in err.getvalue().splitlines() if "was not read" in l]
+        self.assertEqual(len(lines), 3, lines)
+        self.assertIn("(CloudError)", lines[0])
+        self.assertIn("(OSError)", lines[1])
+        self.assertIn("(CloudError)", lines[2])
+
     def test_watch_sync_writes_only_live_sessions_to_floor_live(self):
         class T:
             works = {"w-1": {"state": "done"}, "w-2": {"state": "running", "title": "Fix the auth flow", "busy": True},

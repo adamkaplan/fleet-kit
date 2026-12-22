@@ -1545,6 +1545,52 @@ def _live_row(record, found, state):
             "mode": r("mode") or ("orchestrator" if r("agent") in NOT_AUTHORS else "author"), "agent": r("agent") or g("agent"),
             "state": state or r("floor_state") or "running", "busy": bool(g("busy", True)), "rounds": g("rounds") if isinstance(g("rounds"), int) else 1,
             "started_at": g("started_at") or r("started_at"), "last_output_at": g("last_output_at"), "summary": brief_summary(g("title") or r("summary"), r("branch") or g("branch") or "")}
+_FLOOR_WATCH_READ_STATE = {}
+
+def _norm_repo(value):
+    text = str(value or "").strip().lower()
+    for prefix in ("https://", "http://", "ssh://", "git@"):
+        if text.startswith(prefix):
+            text = text[len(prefix):]
+    text = text.rstrip("/")
+    if text.endswith(".git"):
+        text = text[:-4]
+    if "/" in text and (text.split("/", 1)[0] == "github.com" or "." in text.split("/", 1)[0] or ":" in text.split("/", 1)[0]):
+        text = text.split("/", 1)[1]
+    return text.replace(":", "/", 1) if text.count("/") == 0 and ":" in text else text
+
+def _match_floor_session(record, sessions):
+    """Match a local Floor cloud record against the controller's session map by session id, work id, or owner."""
+    rec_wid = str(record.get("work_id") or "").strip()
+    rec_sid = str(record.get("session") or "").strip()
+    for key in (rec_wid, rec_sid):
+        if key and key in sessions:
+            return key, sessions[key]
+    want_ids = {x for x in (rec_wid, rec_sid) if x}
+    if want_ids:
+        for k, row in sessions.items():
+            row_ids = {str(row.get(f) or "").strip() for f in ("session_id", "session", "work_id")} - {""}
+            if want_ids & row_ids:
+                return k, row
+    want_owners = {str(record.get(f) or "").strip().lower() for f in ("worker", "owner")} - {""}
+    rec_repo = _norm_repo(record.get("repo"))
+    if want_owners:
+        matches = []
+        for k, row in sessions.items():
+            row_owner = str(row.get("owner") or "").strip().lower()
+            if not row_owner or row_owner not in want_owners:
+                continue
+            row_repo = _norm_repo(row.get("repo"))
+            if rec_repo and row_repo and rec_repo != row_repo:
+                continue
+            matches.append((k, row))
+        active = [m for m in matches if m[1].get("state") not in FINISHED_STATES]
+        if len(active) == 1:
+            return active[0]
+        if len(matches) == 1:
+            return matches[0]
+    return None, None
+
 def floor_watch_sync(state_dir, records, engine=None):
     """Read the Floor controller's sessions (the source of truth for backend=floor): audit `cloud.stopped` once for a finished session and add a virtual record for a session no local file holds. Never raises: an offline pass is not broken by it."""
     try:
@@ -1574,21 +1620,33 @@ def floor_watch_sync(state_dir, records, engine=None):
         woken = {}
     known = set()
     live_rows = []
+    seen_log_keys = set()
+    sdir_key = str(state_dir)
     for record in list(records):
         if not isinstance(record, dict) or record.get("backend") != "floor":
             continue
-        known.add(record.get("work_id") or record.get("session"))
-        found = sessions.get(record.get("work_id")) or sessions.get(record.get("session"))
+        for kid in (record.get("work_id"), record.get("session")):
+            if kid:
+                known.add(kid)
+        log_key = (sdir_key, str(record.get("worker") or record.get("session") or ""))
+        seen_log_keys.add(log_key)
+        matched_key, found = _match_floor_session(record, sessions)
+        if matched_key:
+            known.add(matched_key)
         if found is None and not hasattr(held, "_state"):
             try:
                 found = _observe(record)
             except Exception as err:
-                print("floor_watch_sync: the Floor session of %s was not read (%s)" % (scrub(record.get("worker"), 40), type(err).__name__), file=sys.stderr)
+                err_sig = type(err).__name__
+                if _FLOOR_WATCH_READ_STATE.get(log_key) != err_sig:
+                    _FLOOR_WATCH_READ_STATE[log_key] = err_sig
+                    print("floor_watch_sync: the Floor session of %s was not read (%s)" % (scrub(record.get("worker"), 40), err_sig), file=sys.stderr)
                 found = None
         found = found if isinstance(found, dict) else {}
         s_state = found.get("state")
         if s_state is None:
             continue
+        _FLOOR_WATCH_READ_STATE.pop(log_key, None)
         record["floor_state"] = s_state
         record["landed_sha"] = found.get("landed_sha")
         record["floor_error"] = found.get("error")
@@ -1631,6 +1689,8 @@ def floor_watch_sync(state_dir, records, engine=None):
         records.append({"worker": name, "backend": "floor", "work_id": work_id, "session": found.get("session", work_id), "repo": repo, "floor_state": found.get("state"), "virtual": True})
         if found.get("state") not in (None,) + FINISHED_STATES and not _not_author(found.get("mode"), found.get("agent")):
             live_rows.append(_live_row(records[-1], found, found["state"]))
+    for k in [k for k in _FLOOR_WATCH_READ_STATE if k[0] == sdir_key and k not in seen_log_keys]:
+        _FLOOR_WATCH_READ_STATE.pop(k, None)
     _write_floor_live(state_dir, {"sessions": live_rows})
     return records
 
