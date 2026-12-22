@@ -473,23 +473,38 @@ def _verify_exec_kernel(binary=None, expected_sha256=None):
         raise D["Refusal"]("refused: generic execution kernel unavailable (%s); nothing was sent" % scrub(err, 120)) from None
 AGENT_MODES = ("research-assistant", "orchestrator", "caretaker")
 
+def _role_skips_land(role):
+    """True when a role writes to the repository without gated landing (`main_gated`/`branch_gated` + `landed_commit`)."""
+    auth = (role or {}).get("authority") if isinstance(role, dict) else {}
+    if not isinstance(auth, dict):
+        return False
+    writes_repo = auth.get("repo_access") == "write" or auth.get("effect_class") in ("workspace_write", "land_gated")
+    if not writes_repo:
+        return False
+    policy = str(auth.get("landing_policy") or "none")
+    proof = str((role or {}).get("proof_requirement") or "")
+    return policy not in ("main_gated", "branch_gated") or proof != "landed_commit"
+
 def verify_mode(args, brief):
-    """`research-assistant` or `orchestrator` for those profiles (agents enabled), `verify-only` for a tester, `rehearse` for --no-commit or a rehearsal brief, else None (an author launch)."""
+    """`research-assistant` or `orchestrator` for those profiles (agents enabled), `verify-only` for a tester, else None (an author launch)."""
     if agents_enabled():
         for profile in AGENT_MODES:
             if getattr(args, "role", None) == profile or getattr(args, "agent", None) == profile: return "orchestrator" if profile == "caretaker" else profile
     if getattr(args, "role", None) == "tester": return "verify-only"
-    if getattr(args, "no_commit", False) or str(brief or "").lstrip().startswith("REHEARSAL BRIEF"): return "rehearse"
     return None
 
 def check_floor_admission(args, repo, brief, config):
-    """Refuse (exit 2, nothing created) what Floor cannot work: a repository outside `land_repos`, and every role that is not a coder or worker author. With CW_FLOOR_VERIFY_ENABLED a tester, --no-commit or rehearsal launch is admitted as a verify mode (see `verify_mode`)."""
+    """Refuse (exit 2, nothing created) what Floor cannot work: a repository outside `land_repos`, any option/brief/role that skips Land, and unmapped roles."""
     if route_repo(repo, config) != "floor": return
     Refusal = D["Refusal"]
     if not D["H"]["uses_spire_land"](config, repo):
         raise Refusal("refused: %s lands through pull requests and gates (not in land_repos): Floor only supports spire land repositories until a "
                       "PR-and-gates workflow exists; nothing was created" % repo)
     agent, text = getattr(args, "agent", None), str(brief or "")
+    if getattr(args, "no_commit", False):
+        raise Refusal("refused: %s routes to Floor: --no-commit skips Land and is not allowed on Floor; nothing was created" % repo)
+    if text.lstrip().startswith("REHEARSAL BRIEF"):
+        raise Refusal("refused: %s routes to Floor: REHEARSAL BRIEF skips Land and is not allowed on Floor; nothing was created" % repo)
     exec_mode = exec_transport_mode()
     if generic_roles_enabled() and exec_mode == "legacy":
         raise Refusal(
@@ -504,9 +519,11 @@ def check_floor_admission(args, repo, brief, config):
         role_name = getattr(args, "role", None) or agent or ""
         cat_path = (env_of().get("CW_ROLE_CATALOG_PATH") or "").strip() or None
         try:
-            resolve_role(str(role_name), path=cat_path)
+            role_def = resolve_role(str(role_name), path=cat_path)
         except RoleCatalogError as err:
             raise Refusal("refused: %s routes to Floor: role could not be resolved (%s); nothing was created" % (repo, err.code)) from None
+        if _role_skips_land(role_def):
+            raise Refusal("refused: %s routes to Floor: role %s writes to the repository without gated landing (coding work must enter Land); nothing was created" % (repo, scrub(role_name, 48)))
         return   # admitted via FleetKit role catalog without hardcoded platform role branches
     profile = verify_mode(args, brief) if agents_enabled() else None
     if profile in AGENT_MODES:
@@ -802,6 +819,8 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
         role_def = resolve_role(role_name, path=cat_path)
     except RoleCatalogError as err:
         raise D["Refusal"]("refused: generic role translation failed (%s); nothing was sent" % err.code) from None
+    if _role_skips_land(role_def):
+        raise D["Refusal"]("refused: role %s writes to the repository without gated landing (coding work must enter Land); nothing was sent" % scrub(role_name, 48))
     preview = bool(getattr(args, "preview", False))
     if preview and (role_def.get("authority") or {}).get("preview_access") != "read":
         raise D["Refusal"]("refused: --preview requires a role grant with preview_access=read; nothing was sent")

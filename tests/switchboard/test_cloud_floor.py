@@ -808,8 +808,13 @@ class TestCloudFloorRolesAndBriefs(FloorCase):
     def test_verify_modes_are_routed_to_floor_when_the_setting_is_on_and_the_manifest_is_readable(self):
         os.environ["CW_FLOOR_VERIFY_ENABLED"] = "1"
         raw = "REHEARSAL BRIEF\nrun the checks: git push origin HEAD would be here"
-        for name, over, brief, mode in (("v1", dict(role="tester", agent="scribe"), BRIEF, "verify-only"), ("v2", dict(no_commit=True), BRIEF, "rehearse"),
-                                        ("v3", {}, raw, "rehearse")):
+        for label, over, brief in (("no-commit", dict(no_commit=True), BRIEF), ("rehearsal", {}, raw)):
+            self.brief = brief
+            code, out, err = self.verify_launch("v_refuse", **over)
+            self.assertEqual(code, 2, (label, err))
+            self.assertIn("skips Land", err, label)
+            self.assertIn("nothing was created", err, label)
+        for name, over, brief, mode in (("v1", dict(role="tester", agent="scribe"), BRIEF, "verify-only"),):
             self.brief = brief
             code, out, err = self.verify_launch(name, **over)
             self.assertEqual(code, 0, (name, err))
