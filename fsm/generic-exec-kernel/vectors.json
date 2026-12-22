@@ -1579,7 +1579,7 @@
           "effect_class": "land_gated",
           "repo_access": "write",
           "landing_policy": "main_gated",
-          "landing_destinations": [
+          "allowed_landing_destinations": [
             "refs/heads/main"
           ],
           "preview_access": "none",
@@ -1662,7 +1662,7 @@
           "effect_class": "land_gated",
           "repo_access": "write",
           "landing_policy": "main_gated",
-          "landing_destinations": [
+          "allowed_landing_destinations": [
             "refs/heads/main"
           ],
           "preview_access": "none",
@@ -1745,7 +1745,7 @@
           "effect_class": "land_gated",
           "repo_access": "write",
           "landing_policy": "main_gated",
-          "landing_destinations": [
+          "allowed_landing_destinations": [
             "refs/heads/main"
           ],
           "preview_access": "read",
@@ -1828,7 +1828,7 @@
           "effect_class": "land_gated",
           "repo_access": "write",
           "landing_policy": "main_gated",
-          "landing_destinations": [
+          "allowed_landing_destinations": [
             "refs/heads/rogue"
           ],
           "preview_access": "none",

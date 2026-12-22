@@ -64,8 +64,8 @@ _EGRESS_PROFILE_VALUES = frozenset({"read_only", "standard"})
 _DELEGATION_REQUIRED_KEYS = frozenset({"allowed", "max_depth", "max_children"})
 _DELEGATION_OPTIONAL_KEYS = frozenset({"child_ceiling"})
 _DELEGATION_KEYS = _DELEGATION_REQUIRED_KEYS | _DELEGATION_OPTIONAL_KEYS
-_CHILD_CEILING_REQUIRED_KEYS = frozenset({"effect_class", "repo_access", "landing_policy", "preview_access", "egress_profile"})
-_CHILD_CEILING_OPTIONAL_KEYS = frozenset({"landing_destinations", "github_api_access"})
+_CHILD_CEILING_REQUIRED_KEYS = frozenset({"effect_class", "repo_access", "landing_policy", "allowed_landing_destinations", "preview_access", "egress_profile"})
+_CHILD_CEILING_OPTIONAL_KEYS = frozenset({"github_api_access"})
 _CHILD_CEILING_ALL_KEYS = _CHILD_CEILING_REQUIRED_KEYS | _CHILD_CEILING_OPTIONAL_KEYS
 _LIMITS_KEYS = frozenset({"deadline_epoch_s", "timeout_seconds", "max_seats", "max_brief_bytes"})
 _SUPERVISOR_HINT_REQUIRED = frozenset({"delivery_target"})
@@ -223,20 +223,19 @@ def validate_child_ceiling(cc: object) -> dict:
         gh_api = cc["github_api_access"]
         if not isinstance(gh_api, str) or gh_api not in GITHUB_API_ACCESS_VALUES:
             raise CodecError("authority_widening", "invalid github_api_access in child_ceiling")
-    if "landing_destinations" in cc:
-        dests = cc["landing_destinations"]
-        if not isinstance(dests, list) or len(dests) > 32:
-            raise CodecError("missing_required_field", "child_ceiling.landing_destinations must be a bounded string list")
-        seen: set[str] = set()
-        for item in dests:
-            if (
-                not isinstance(item, str)
-                or not (1 <= len(item) <= 128)
-                or any(ord(c) < 0x20 or ord(c) == 0x7f or c.isspace() for c in item)
-                or item in seen
-            ):
-                raise CodecError("missing_required_field", "invalid entry in child_ceiling.landing_destinations")
-            seen.add(item)
+    dests = cc["allowed_landing_destinations"]
+    if not isinstance(dests, list) or len(dests) > 32:
+        raise CodecError("missing_required_field", "child_ceiling.allowed_landing_destinations must be a bounded string list")
+    seen: set[str] = set()
+    for item in dests:
+        if (
+            not isinstance(item, str)
+            or not (1 <= len(item) <= 128)
+            or any(ord(c) < 0x20 or ord(c) == 0x7f or c.isspace() for c in item)
+            or item in seen
+        ):
+            raise CodecError("missing_required_field", "invalid entry in child_ceiling.allowed_landing_destinations")
+        seen.add(item)
     return dict(cc)
 
 

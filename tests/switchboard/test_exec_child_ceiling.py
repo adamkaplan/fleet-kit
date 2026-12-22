@@ -107,7 +107,7 @@ class TestExecChildCeiling(Base):
             "effect_class": "land_gated",
             "repo_access": "write",
             "landing_policy": "main_gated",
-            "landing_destinations": ["refs/heads/main"],
+            "allowed_landing_destinations": ["refs/heads/main"],
             "preview_access": "none",
             "egress_profile": "standard",
             "github_api_access": "none",  # caretaker has write, but children don't need it -> stays none!
@@ -154,7 +154,7 @@ class TestExecChildCeiling(Base):
                 "egress_profile": parent_cc["egress_profile"],
                 "github_api_access": parent_cc["github_api_access"],
             },
-            allowed_landing_destinations=parent_cc["landing_destinations"],
+            allowed_landing_destinations=parent_cc["allowed_landing_destinations"],
         )
 
         # 1) Delegated coder child is ADMITTED under parent's child_ceiling!
@@ -199,6 +199,7 @@ class TestExecChildCeiling(Base):
             "effect_class": "read_only",
             "repo_access": "read",
             "landing_policy": "verify_only",
+            "allowed_landing_destinations": [],
             "preview_access": "none",
             "egress_profile": "read_only",
             "github_api_access": "none",
@@ -240,7 +241,7 @@ class TestExecChildCeiling(Base):
         self.assertEqual(cm3.exception.code, "authority_widening")
 
         s_bad_dest = copy.deepcopy(base_spec)
-        s_bad_dest["authority"]["delegation"]["child_ceiling"]["landing_destinations"] = ["refs/heads/main", "refs/heads/main"]
+        s_bad_dest["authority"]["delegation"]["child_ceiling"]["allowed_landing_destinations"] = ["refs/heads/main", "refs/heads/main"]
         with self.assertRaises(ec.CodecError):
             ec.validate_workspec(s_bad_dest)
 
@@ -269,8 +270,8 @@ class TestExecChildCeiling(Base):
                 s["authority"]["delegation"]["child_ceiling"] = copy.deepcopy(vec_doc["child_ceilings"][name])
             ec.validate_workspec(s)
             self.assertEqual(ec.canonical_spec_sha256(s), expected_sha, name)
-        # All three vectors produce distinct hashes -> child_ceiling is bound into spec_sha256!
-        self.assertEqual(len(set(vec_doc["vectors"].values())), 3)
+        # All four vectors produce distinct hashes -> child_ceiling is bound into spec_sha256!
+        self.assertEqual(len(set(vec_doc["vectors"].values())), 4)
 
 
 if __name__ == "__main__":

@@ -214,12 +214,11 @@ def compute_child_ceiling(
         "effect_class": _max_by_order((a["effect_class"] for a in child_auths), _EFFECT_ORDER),
         "repo_access": _max_by_order((a["repo_access"] for a in child_auths), _REPO_ACCESS_ORDER),
         "landing_policy": landing_policy,
+        "allowed_landing_destinations": dests,
         "preview_access": _max_by_order((a["preview_access"] for a in child_auths), _PREVIEW_ORDER),
         "egress_profile": _max_by_order((a["egress_profile"] for a in child_auths), _EGRESS_ORDER),
         "github_api_access": gh_api,
     }
-    if dests:
-        cc["landing_destinations"] = dests
     return cc
 
 

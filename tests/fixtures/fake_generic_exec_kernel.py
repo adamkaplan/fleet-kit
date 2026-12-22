@@ -136,7 +136,7 @@ def _handle_admit(p):
         cc_pa = cc["preview_access"]
         cc_ep = cc["egress_profile"]
         cc_gh = cc.get("github_api_access", "none")
-        cc_dests = list(cc.get("landing_destinations") or [])
+        cc_dests = list(cc.get("allowed_landing_destinations") or [])
         cc_gated = cc_lp in ("branch_gated", "main_gated")
         if cc_ec in ("read_only", "artifact_only") and (cc_ra != "read" or cc_gated):
             return rej("authority_widening")

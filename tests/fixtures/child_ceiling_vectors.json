@@ -3,7 +3,7 @@
   "base_spec": {
     "schema": "workspec.v1",
     "idempotency_key": "idem_cc_vec",
-    "client_label": "caretaker",
+    "client_label": "policy-caretaker",
     "target": {
       "repo": "acme-org/widget-service",
       "ref": "main",
@@ -11,9 +11,9 @@
       "landing_destination": ""
     },
     "brief": {
-      "text": "Supervise charter work.",
+      "text": "Coordinate coding work.",
       "bytes": 23,
-      "sha256": "1c9942d3e3aecaadcc62f05422140001efd0e4fe6b3f5ea0d9d299d4d8c65bcd"
+      "sha256": "7edae1637b612996ecf30417da26b66589182bf09e9a2326a60f183e0cbf4c0c"
     },
     "authority": {
       "effect_class": "artifact_only",
@@ -25,45 +25,57 @@
       "delegation": {
         "allowed": true,
         "max_depth": 2,
-        "max_children": 10
+        "max_children": 5
       }
     },
     "limits": {
       "deadline_epoch_s": 1797876000,
-      "timeout_seconds": 3600,
+      "timeout_seconds": 600,
       "max_seats": 1,
       "max_brief_bytes": 65536
     },
     "proof_requirement": "turn_evidence",
     "supervisor_hint": {
       "delivery_target": "supervisor-alpha",
-      "correlation_id": "ask-2589"
+      "correlation_id": "ask-42"
     }
   },
   "child_ceilings": {
-    "coder_caretaker": {
+    "coding_default_gh": {
       "effect_class": "land_gated",
       "repo_access": "write",
       "landing_policy": "main_gated",
-      "landing_destinations": [
+      "allowed_landing_destinations": [
+        "refs/heads/main"
+      ],
+      "preview_access": "none",
+      "egress_profile": "standard"
+    },
+    "coding_gh_none": {
+      "effect_class": "land_gated",
+      "repo_access": "write",
+      "landing_policy": "main_gated",
+      "allowed_landing_destinations": [
         "refs/heads/main"
       ],
       "preview_access": "none",
       "egress_profile": "standard",
       "github_api_access": "none"
     },
-    "verify_only": {
-      "effect_class": "read_only",
-      "repo_access": "read",
-      "landing_policy": "verify_only",
+    "narrow_ws_write": {
+      "effect_class": "workspace_write",
+      "repo_access": "write",
+      "landing_policy": "none",
+      "allowed_landing_destinations": [],
       "preview_access": "none",
-      "egress_profile": "read_only",
-      "github_api_access": "none"
+      "egress_profile": "standard",
+      "github_api_access": "read"
     }
   },
   "vectors": {
-    "missing": "6aff163418e73875bce0d445dcc77ede3bc27bfe68c42cc3df73a3757ac553ba",
-    "coder_caretaker": "8aaf5d1bdad08a8d0f24c8934cfbd53f7559aed132f80e071fa4b77e217a0b2b",
-    "verify_only": "2b0bf55aa22e94b4b0fdb9a7d1305e6815838636e4887f09f19928a2fd7bf916"
+    "missing": "c64000abc5a0523930325d6fdf1b8802fa46eeb94c3439980a51f604eee6ed44",
+    "coding_default_gh": "dfa9e0c1eb10ca20c28fa95f8c9e713baf7f8a10f76e12485dbb5f79ce7116c1",
+    "coding_gh_none": "766a3f9944c7de6d63346ddd54d285358bc74a15e7abf8610e71650ea351c1ac",
+    "narrow_ws_write": "592b5465c8ec735ddc6352dc6c7473d2328c617f26e5eb838ef9c1f40ebb44c6"
   }
 }

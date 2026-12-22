@@ -162,9 +162,7 @@ private def handleAdmit (p : Json) : Except String Json := do
       pure defaultChildCeiling
     else do
       let cc ← p.getObjVal? "child_ceiling"
-      let ldests ← match cc.getObjVal? "landing_destinations" with
-        | .ok _ => parseStrList cc "landing_destinations"
-        | .error _ => pure []
+      let ldests ← parseStrList cc "allowed_landing_destinations"
       pure {
         effectClass := ← parseEffectClass (← cc.getObjValAs? String "effect_class")
         repoAccess := ← parseRepoAccess (← cc.getObjValAs? String "repo_access")
