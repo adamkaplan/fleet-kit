@@ -9,7 +9,8 @@ The App id and key are read by the commands CW_APP_ID_CMD and CW_APP_KEY_CMD (de
 Refusals: 400 bad body or role, 401 no usable caller token, 403 repository or caller not allowed, 413 body too large, 502 GitHub or the
 review could not be asked. Each has ONE line naming the reason and no value. The log has the method, the status and the reason only.
 GET /healthz (query string ignored) is the one unauthenticated route: 200 {"ok": true}, never logged, no review or mint; every other GET and PUT/DELETE/PATCH is 405.
-Static bearer (ACA): when TOKEN_MINT_BEARER is set, a shared secret replaces the TokenReview (operator account only, no lander); the full contract is in cloud/launcher/README.md, section "Static bearer (ACA)".
+Static bearer (ACA): when TOKEN_MINT_BEARER is set, a shared secret replaces the TokenReview (operator account only, no lander).
+Cloud identity (aca-lander): when TOKEN_MINT_LANDER_JWKS_URL, TOKEN_MINT_LANDER_ISSUER, TOKEN_MINT_LANDER_TENANT_ID, TOKEN_MINT_LANDER_AUDIENCE, TOKEN_MINT_LANDER_OID, and TOKEN_MINT_LANDER_REPOS are set, RS256 OIDC JWTs are verified against the fixed HTTPS JWKS for the lander role on listed repositories only; the full contract is in cloud/launcher/README.md, section "Static bearer (ACA)".
 No file is written. Python standard library only.
 """
 import base64
@@ -18,12 +19,12 @@ import hashlib
 import hmac
 import http.server
 import json
+import math
 import os
 import re
 import ssl
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import urllib.parse
@@ -96,17 +97,21 @@ def static_bearer(env):
 JWKS_TIMEOUT_S = 10
 JWKS_MAX_BYTES = 256 * 1024
 JWKS_CACHE_TTL_S = 300
+JWKS_REFRESH_COOLDOWN_S = 30.0
 JWT_MAX_BYTES = 8192
 JWT_CLOCK_SKEW_S = 60
-MIN_RSA_MODULUS_BYTES = 256   # 2048-bit minimum RSA key size
+MIN_RSA_MODULUS_BITS = 2048   # exact 2048-bit minimum RSA key size
 _JWKS_LOCK = threading.Lock()
 _JWKS_CACHE = {}              # jwks_url -> (fetched_at_monotonic, {kid: pub_pem_bytes})
+_JWKS_REFRESH_AT = {}         # jwks_url -> last_unknown_kid_or_failed_refresh_monotonic
+_JWKS_FETCH_LOCKS = {}        # jwks_url -> threading.Lock (single-flight coalescing)
 _JWKS_SSL_CONTEXT = None      # None -> ssl.create_default_context()
 
 
 def clear_jwks_cache():
     with _JWKS_LOCK:
         _JWKS_CACHE.clear()
+        _JWKS_REFRESH_AT.clear()
 
 
 def _valid_https_jwks_url(url):
@@ -163,10 +168,19 @@ def lander_allowed_repos(env):
 
 
 def _b64url_decode(segment):
-    if not isinstance(segment, str) or not segment or any(ch not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_" for ch in segment):
+    if (
+        not isinstance(segment, str)
+        or not segment
+        or (len(segment) % 4) == 1
+        or any(ch not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_" for ch in segment)
+    ):
         raise ValueError("invalid base64url")
     pad = "=" * (-len(segment) % 4)
     return base64.urlsafe_b64decode(segment + pad)
+
+
+def _reject_json_constant(token):
+    raise ValueError("non-finite JSON constant")
 
 
 def _strict_json_loads(raw_bytes):
@@ -177,7 +191,7 @@ def _strict_json_loads(raw_bytes):
                 raise ValueError("duplicate key")
             out[k] = v
         return out
-    obj = json.loads(raw_bytes.decode("utf-8"), object_pairs_hook=_no_dups)
+    obj = json.loads(raw_bytes.decode("utf-8"), object_pairs_hook=_no_dups, parse_constant=_reject_json_constant)
     if not isinstance(obj, dict):
         raise ValueError("not object")
     return obj
@@ -211,8 +225,9 @@ def _rsa_jwk_to_pem(jwk):
     except Exception:
         return None
     n_trimmed = n_bytes.lstrip(b"\x00")
+    n_int = int.from_bytes(n_trimmed, "big")
     e_int = int.from_bytes(e_bytes, "big")
-    if len(n_trimmed) < MIN_RSA_MODULUS_BYTES or e_int < 3 or (e_int % 2) == 0:
+    if n_int.bit_length() < MIN_RSA_MODULUS_BITS or e_int < 3 or (e_int % 2) == 0:
         return None
     rsa_body = _der_int(n_trimmed) + _der_int(e_bytes)
     rsa_seq = b"\x30" + _der_len(len(rsa_body)) + rsa_body
@@ -263,7 +278,7 @@ def _fetch_jwks(jwks_url):
 
 
 def _get_jwks_key(jwks_url, kid):
-    """Look up `kid` in cached JWKS; refresh ONCE on cache miss/expiry or unknown `kid`."""
+    """Look up `kid` in cached JWKS with single-flight coalescing and per-URL unknown-`kid` refresh cooldown."""
     now_m = time.monotonic()
     with _JWKS_LOCK:
         cached = _JWKS_CACHE.get(jwks_url)
@@ -271,40 +286,93 @@ def _get_jwks_key(jwks_url, kid):
             pem = cached[1].get(kid)
             if pem is not None:
                 return pem
-    # Cache miss, expired, or unknown kid -> refresh once from fixed HTTPS address.
-    fresh = _fetch_jwks(jwks_url)
-    if fresh is None:
-        return None
-    with _JWKS_LOCK:
-        _JWKS_CACHE[jwks_url] = (time.monotonic(), fresh)
-    return fresh.get(kid)
+        fetch_lock = _JWKS_FETCH_LOCKS.setdefault(jwks_url, threading.Lock())
+
+    with fetch_lock:
+        now_m = time.monotonic()
+        with _JWKS_LOCK:
+            cached = _JWKS_CACHE.get(jwks_url)
+            fresh_cache = cached is not None and (now_m - cached[0]) < JWKS_CACHE_TTL_S
+            if fresh_cache:
+                pem = cached[1].get(kid)
+                if pem is not None:
+                    return pem
+            last_ref = _JWKS_REFRESH_AT.get(jwks_url)
+            if last_ref is not None and (now_m - last_ref) < JWKS_REFRESH_COOLDOWN_S:
+                return cached[1].get(kid) if fresh_cache else None
+        was_unknown_kid_refresh = fresh_cache
+        fresh = _fetch_jwks(jwks_url)
+        done_m = time.monotonic()
+        with _JWKS_LOCK:
+            if fresh is None:
+                _JWKS_REFRESH_AT[jwks_url] = done_m
+                return None
+            _JWKS_CACHE[jwks_url] = (done_m, fresh)
+            found = fresh.get(kid)
+            if was_unknown_kid_refresh or found is None:
+                _JWKS_REFRESH_AT[jwks_url] = done_m
+            return found
 
 
-def _verify_rs256_signature(signing_input, signature, pub_pem):
-    """Verify RSASSA-PKCS1-v1_5 SHA-256 signature using the service's own `CW_OPENSSL` binary."""
-    openssl_bin = os.environ.get("CW_OPENSSL", "openssl")
+def _verify_rs256_signature(signing_input, signature, pub_pem, env=None):
+    """Verify RSASSA-PKCS1-v1_5 SHA-256 signature via pipes (`/dev/fd/N`, zero files written) using `CW_OPENSSL`."""
+    openssl_bin = (env or os.environ).get("CW_OPENSSL") or os.environ.get("CW_OPENSSL", "openssl")
+    pub_r = pub_w = sig_r = sig_w = None
+    threads = []
     try:
-        with tempfile.TemporaryDirectory() as td:
-            os.chmod(td, 0o700)
-            pub_path = os.path.join(td, "pub.pem")
-            sig_path = os.path.join(td, "sig.bin")
-            with open(pub_path, "wb") as fh:
-                fh.write(pub_pem)
-            with open(sig_path, "wb") as fh:
-                fh.write(signature)
-            p = subprocess.run(
-                [openssl_bin, "dgst", "-sha256", "-verify", pub_path, "-signature", sig_path],
-                input=signing_input,
-                capture_output=True,
-                timeout=5,
-            )
-            return p.returncode == 0
+        pub_r, pub_w = os.pipe()
+        sig_r, sig_w = os.pipe()
+
+        def _feed(fd, data):
+            with os.fdopen(fd, "wb") as fh:
+                try:
+                    fh.write(data)
+                except OSError:
+                    pass
+
+        t_pub = threading.Thread(target=_feed, args=(pub_w, pub_pem), daemon=True)
+        t_sig = threading.Thread(target=_feed, args=(sig_w, signature), daemon=True)
+        pub_w = sig_w = None
+        threads = [t_pub, t_sig]
+        t_pub.start()
+        t_sig.start()
+        p = subprocess.run(
+            [openssl_bin, "dgst", "-sha256", "-verify", "/dev/fd/%d" % pub_r, "-signature", "/dev/fd/%d" % sig_r],
+            input=signing_input,
+            capture_output=True,
+            pass_fds=(pub_r, sig_r),
+            timeout=5,
+        )
+        return p.returncode == 0 and p.stdout.strip() == b"Verified OK"
     except Exception:
         return False
+    finally:
+        for fd in (pub_r, pub_w, sig_r, sig_w):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        for t in threads:
+            t.join(timeout=2.0)
 
 
-def verify_lander_jwt(token, cfg, now=None):
-    """Verify an RS256 OIDC JWT for aca-lander against fixed HTTPS JWKS and exact iss/tid/aud/oid/exp/nbf claims."""
+def _finite_time_claim(payload, key):
+    val = payload.get(key)
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    fval = float(val)
+    if not math.isfinite(fval):
+        return None
+    return fval
+
+
+def verify_lander_jwt(token, cfg, now=None, env=None):
+    """Verify an RS256 OIDC JWT for aca-lander against exact iss/tid/aud/oid/exp/nbf/iat claims and fixed HTTPS JWKS.
+
+    Checks header, exact iss/tid/aud/oid, and exp/nbf/iat BEFORE any JWKS fetch so non-matching tokens
+    (including Kubernetes ServiceAccount JWTs) never touch the JWKS endpoint.
+    """
     if not isinstance(token, str) or not token or len(token) > JWT_MAX_BYTES:
         return False
     parts = token.split(".")
@@ -323,13 +391,8 @@ def verify_lander_jwt(token, cfg, now=None):
     kid = header.get("kid")
     if not isinstance(kid, str) or not kid.strip():
         return False
-    pub_pem = _get_jwks_key(cfg["jwks_url"], kid)
-    if pub_pem is None:
-        return False
-    signing_input = ("%s.%s" % (h_b64, p_b64)).encode("ascii")
-    if not _verify_rs256_signature(signing_input, signature, pub_pem):
-        return False
 
+    # Check exact issuer, tenant, audience, object id, and required finite time claims BEFORE any JWKS fetch.
     if payload.get("iss") != cfg["issuer"]:
         return False
     if payload.get("tid") != cfg["tenant_id"]:
@@ -340,24 +403,23 @@ def verify_lander_jwt(token, cfg, now=None):
         return False
 
     now_s = float(time.time() if now is None else now)
-    exp = payload.get("exp")
-    if isinstance(exp, bool) or not isinstance(exp, (int, float)):
+    exp = _finite_time_claim(payload, "exp")
+    nbf = _finite_time_claim(payload, "nbf")
+    iat = _finite_time_claim(payload, "iat")
+    if exp is None or nbf is None or iat is None:
         return False
-    if now_s > float(exp) + JWT_CLOCK_SKEW_S:
+    if now_s > exp + JWT_CLOCK_SKEW_S:
         return False
-    if "nbf" in payload:
-        nbf = payload["nbf"]
-        if isinstance(nbf, bool) or not isinstance(nbf, (int, float)):
-            return False
-        if now_s + JWT_CLOCK_SKEW_S < float(nbf):
-            return False
-    if "iat" in payload:
-        iat = payload["iat"]
-        if isinstance(iat, bool) or not isinstance(iat, (int, float)):
-            return False
-        if float(iat) > now_s + JWT_CLOCK_SKEW_S:
-            return False
-    return True
+    if now_s + JWT_CLOCK_SKEW_S < nbf:
+        return False
+    if iat > now_s + JWT_CLOCK_SKEW_S:
+        return False
+
+    pub_pem = _get_jwks_key(cfg["jwks_url"], kid)
+    if pub_pem is None:
+        return False
+    signing_input = ("%s.%s" % (h_b64, p_b64)).encode("ascii")
+    return _verify_rs256_signature(signing_input, signature, pub_pem, env=env)
 
 
 def mint_answer(target, role):
@@ -406,23 +468,37 @@ def handle(headers, body_length, read_body, review, env=None, mint_fn=None, audi
     if body_length > MAX_BODY:
         return 413, None, "the body is larger than %d bytes" % MAX_BODY
     raw = read_body(body_length)
-    auth = headers.get("X-Caller-Token") or ""
+    x_caller = headers.get("X-Caller-Token") or ""
+    auth_hdr = headers.get("Authorization") or ""
+    auth = x_caller
     is_aca_lander = False
     is_aca_controller = False
     base_review = review
-    if static is not None or oidc_cfg is not None:
-        auth = headers.get("Authorization") or auth
-        want_ctrl = hashlib.sha256(static.encode()).digest() if static is not None else None
+    if static is not None:
+        auth = auth_hdr or x_caller
+        want_ctrl = hashlib.sha256(static.encode()).digest()
 
         def review(token):
             nonlocal is_aca_lander, is_aca_controller
-            if want_ctrl is not None and hmac.compare_digest(hashlib.sha256(token.encode()).digest(), want_ctrl):
+            if hmac.compare_digest(hashlib.sha256(token.encode()).digest(), want_ctrl):
                 is_aca_controller = True
                 return True, "system:serviceaccount:%s:cw-operator" % (env.get("CW_CLOUD_NAMESPACE") or "cw")
-            if oidc_cfg is not None and verify_lander_jwt(token, oidc_cfg):
+            if oidc_cfg is not None and verify_lander_jwt(token, oidc_cfg, env=env):
                 is_aca_lander = True
                 return True, executor_sa
-            if want_ctrl is None and base_review is not None:
+            return False, None
+    elif oidc_cfg is not None:
+        # TokenReview mode: X-Caller-Token stays the ONLY header for base_review; Authorization is checked
+        # ONLY against aca-lander OIDC (and never shadows X-Caller-Token or reaches base_review).
+        auth_from_x_caller = bool(x_caller)
+        auth = x_caller if auth_from_x_caller else auth_hdr
+
+        def review(token):
+            nonlocal is_aca_lander
+            if verify_lander_jwt(token, oidc_cfg, env=env):
+                is_aca_lander = True
+                return True, executor_sa
+            if auth_from_x_caller and base_review is not None:
                 return base_review(token)
             return False, None
     scheme, _, token = auth.partition(" ")

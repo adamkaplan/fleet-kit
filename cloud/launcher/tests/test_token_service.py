@@ -660,6 +660,9 @@ class AcaLanderOidc(unittest.TestCase):
         self.jwks_keys = [self.key1["jwk"]]
         self.jwks_hits = 0
         self.jwks_fail = False
+        self.jwks_redirect = False
+        self.jwks_oversize = False
+        self.jwks_delay_s = 0.0
         parent = self
 
         class _JwksHandler(http.server.BaseHTTPRequestHandler):
@@ -667,16 +670,29 @@ class AcaLanderOidc(unittest.TestCase):
                 pass
             def do_GET(self):
                 parent.jwks_hits += 1
+                if parent.jwks_delay_s > 0:
+                    time.sleep(parent.jwks_delay_s)
+                if parent.jwks_redirect:
+                    self.send_response(302)
+                    self.send_header("Location", "https://example.invalid/keys")
+                    self.end_headers()
+                    return
                 if parent.jwks_fail:
                     self.send_response(503)
                     self.end_headers()
                     return
-                body = json.dumps({"keys": parent.jwks_keys}).encode("utf-8")
+                if parent.jwks_oversize:
+                    body = b'{"keys":[],"pad":"' + (b"x" * (300 * 1024)) + b'"}'
+                else:
+                    body = json.dumps({"keys": parent.jwks_keys}).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
-                self.wfile.write(body)
+                try:
+                    self.wfile.write(body)
+                except BrokenPipeError:
+                    pass
 
         self.jwks_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _JwksHandler)
         srv_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -860,6 +876,134 @@ class AcaLanderOidc(unittest.TestCase):
         self.assertIn("caller=aca-lander", log[2])
         self.assertIn("role=lander", log[2])
         self.assertIn("repo=acme-org/other-repo", log[2])
+
+    def test_must_fix_4_tokenreview_callers_isolated_from_oidc_and_hanging_jwks(self):
+        # Must-fix #4: in TokenReview mode (TOKEN_MINT_BEARER unset) with OIDC configured and a hanging JWKS:
+        # 1) Existing K8s RS256 JWT on X-Caller-Token succeeds promptly with 0 JWKS hits.
+        # 2) Authorization-only request with K8s token is refused 401 and never reaches base_review or JWKS.
+        e_tr = dict(self.env)
+        e_tr.pop("TOKEN_MINT_BEARER", None)
+        k8s_jwt = self._make_jwt(
+            header_overrides={"kid": "k8s-sa-key-99"},
+            claim_overrides={"iss": "https://kubernetes.default.svc", "tid": "other", "aud": "k8s", "oid": "other"},
+        )
+        review_calls = []
+
+        def fake_k8s_review(tok):
+            review_calls.append(tok)
+            return (tok == k8s_jwt), (OPERATOR_USER if tok == k8s_jwt else None)
+
+        self.jwks_delay_s = 2.0
+        self.addCleanup(setattr, self, "jwks_delay_s", 0.0)
+        raw = json.dumps({"repo": "acme-org/widget-service", "role": "worker"}).encode()
+        with mock.patch.object(token_service, "_JWKS_SSL_CONTEXT", self.ssl_ctx, create=True):
+            t0 = time.monotonic()
+            st_ok, _, _ = token_service.handle(
+                {"X-Caller-Token": "Bearer " + k8s_jwt}, len(raw), lambda n: raw,
+                fake_k8s_review, e_tr, lambda r, ro: {"token": "t"},
+            )
+            elapsed = time.monotonic() - t0
+            self.assertEqual(st_ok, 200)
+            self.assertLess(elapsed, 0.5)
+            self.assertEqual(self.jwks_hits, 0)
+            self.assertEqual(len(review_calls), 1)
+
+            # Authorization-only K8s token MUST be refused 401 and never touch base_review or JWKS!
+            st_auth_only, _, _ = token_service.handle(
+                {"Authorization": "Bearer " + k8s_jwt}, len(raw), lambda n: raw,
+                fake_k8s_review, e_tr, lambda r, ro: {"token": "t"},
+            )
+            self.assertEqual(st_auth_only, 401)
+            self.assertEqual(self.jwks_hits, 0)
+            self.assertEqual(len(review_calls), 1)
+
+    def test_must_fix_1_unknown_kid_cooldown_prevents_jwks_flood(self):
+        # Must-fix #1: repeated unknown-kid JWTs trigger at most 1 JWKS fetch per cooldown window.
+        tok_unknown = self._make_jwt(header_overrides={"kid": "unknown-kid-1"})
+        tok_unknown2 = self._make_jwt(header_overrides={"kid": "unknown-kid-2"})
+        self.assertEqual(self._call(tok_unknown)[0], 401)
+        self.assertEqual(self.jwks_hits, 1)
+        for _ in range(5):
+            self.assertEqual(self._call(tok_unknown2)[0], 401)
+        self.assertEqual(self.jwks_hits, 1)
+
+    def test_must_fix_2_and_3_verified_ok_stdout_and_no_temp_files_written(self):
+        # Must-fix #3: works even when tempfile.TemporaryDirectory raises EROFS (readOnlyRootFilesystem: true)
+        tok = self._make_jwt()
+        import errno
+        with mock.patch("tempfile.TemporaryDirectory", side_effect=OSError(errno.EROFS, "read-only filesystem")):
+            self.assertEqual(self._call(tok)[0], 200)
+
+        # Must-fix #2: stub CW_OPENSSL exiting 0 WITHOUT "Verified OK" MUST be refused 401!
+        stub = os.path.join(self.td, "fake-openssl.sh")
+        with open(stub, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\necho 'not verified'\nexit 0\n")
+        os.chmod(stub, 0o700)
+        e_stub = dict(self.env, CW_OPENSSL=stub)
+        with mock.patch.dict(os.environ, {"CW_OPENSSL": stub}):
+            self.assertEqual(self._call(tok, env=e_stub)[0], 401)
+
+    def test_must_fix_5_and_6_strict_claims_json_b64_and_jwks_edge_cases(self):
+        now = int(time.time())
+        base_claims = {
+            "iss": self.ISSUER, "tid": self.TENANT_ID, "aud": self.AUDIENCE, "oid": self.OID,
+            "iat": now - 10, "nbf": now - 10, "exp": now + 300,
+        }
+        # Missing required claims (iss, tid, aud, oid, exp, nbf, iat) -> all 401
+        for drop_key in ("iss", "tid", "aud", "oid", "exp", "nbf", "iat"):
+            c = dict(base_claims)
+            c.pop(drop_key)
+            tok = _sign_rs256_jwt(self.key1["priv"], {"alg": "RS256", "typ": "JWT", "kid": self.key1["jwk"]["kid"]}, c)
+            self.assertEqual(self._call(tok)[0], 401, f"missing {drop_key}")
+
+        # Boolean time claims and list-valued aud -> 401
+        for bad_override in (
+            {"exp": True}, {"nbf": False}, {"iat": True},
+            {"aud": [self.AUDIENCE]}, {"aud": [self.AUDIENCE, "api://other"]},
+        ):
+            self.assertEqual(self._call(self._make_jwt(claim_overrides=bad_override))[0], 401, repr(bad_override))
+
+        # JSON NaN / Infinity time claims & duplicate keys in header/payload -> 401
+        def raw_jwt(hdr_json: bytes, pay_json: bytes) -> str:
+            h = _b64u(hdr_json)
+            p = _b64u(pay_json)
+            with open(self.key1["priv"], encoding="utf-8") as fh:
+                priv_pem = fh.read()
+            sig = _b64u(token_service.app_token.sign(priv_pem, f"{h}.{p}".encode("ascii")))
+            return f"{h}.{p}.{sig}"
+
+        good_hdr = json.dumps({"alg": "RS256", "typ": "JWT", "kid": self.key1["jwk"]["kid"]}).encode()
+        good_pay = json.dumps(base_claims).encode()
+        nan_pay = good_pay.replace(str(now + 300).encode(), b"NaN")
+        inf_pay = good_pay.replace(str(now + 300).encode(), b"Infinity")
+        dup_hdr = b'{"alg":"HS256","alg":"RS256","kid":"' + self.key1["jwk"]["kid"].encode() + b'"}'
+        dup_pay = b'{"iss":"https://evil.example","iss":"' + self.ISSUER.encode() + b'",' + good_pay[1:]
+        for label, bad_tok in (
+            ("nan_exp", raw_jwt(good_hdr, nan_pay)),
+            ("inf_exp", raw_jwt(good_hdr, inf_pay)),
+            ("dup_hdr", raw_jwt(dup_hdr, good_pay)),
+            ("dup_pay", raw_jwt(good_hdr, dup_pay)),
+            ("odd_b64", "a.b.c"),
+            ("padded_b64", self._make_jwt() + "="),
+            ("four_parts", self._make_jwt() + ".extra"),
+            ("trailing_text", self._make_jwt() + " extra"),
+            ("oversized", "a" * 3000 + "." + "b" * 3000 + "." + "c" * 3000),
+        ):
+            self.assertEqual(self._call(bad_tok)[0], 401, label)
+
+        # JWKS 302 redirect, oversized > 256 KiB, and timeout -> aca-lander 401, aca-controller 200
+        tok = self._make_jwt()
+        for fault in ("redirect", "oversize", "timeout"):
+            token_service.clear_jwks_cache()
+            self.jwks_redirect = (fault == "redirect")
+            self.jwks_oversize = (fault == "oversize")
+            self.jwks_delay_s = 0.6 if fault == "timeout" else 0.0
+            with mock.patch.object(token_service, "JWKS_TIMEOUT_S", 0.2 if fault == "timeout" else 10):
+                self.assertEqual(self._call(tok)[0], 401, fault)
+                self.assertEqual(self._call(self.CTRL_SECRET, role="worker")[0], 200, fault)
+        self.jwks_redirect = False
+        self.jwks_oversize = False
+        self.jwks_delay_s = 0.0
 
 
 class Manifest(unittest.TestCase):
