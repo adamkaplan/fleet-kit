@@ -289,7 +289,9 @@ class _MockAzureQueueBlobServer:
         self.server.server_close()
 
 
-class TestThinQueueBlobTransportWithSupervisorLoop(unittest.TestCase):
+from support.core import Base
+
+class TestThinQueueBlobTransportWithSupervisorLoop(Base):
     def setUp(self):
         self._env_patch = mock.patch.dict(os.environ, {"FLEET_EXEC_KERNEL_BIN": _exec_kernel_bin()})
         self._env_patch.start()

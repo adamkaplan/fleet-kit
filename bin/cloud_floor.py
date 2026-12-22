@@ -159,8 +159,8 @@ def is_floor(record):
     return isinstance(record, dict) and record.get("backend") == "floor"
 
 def is_exec_http(record):
-    """True when a Floor record was launched through the generic `workspec.v1` HTTP transport."""
-    return is_floor(record) and record.get("exec_transport") == "http"
+    """True when a Floor record was launched through the generic `workspec.v1` transport (`http` or `queue`)."""
+    return is_floor(record) and record.get("exec_transport") in ("http", "queue")
 
 def require_legacy_floor_record(record, operation, name=None):
     """ONE shared guard: refuse legacy Floor operations on `exec_transport == 'http'` records."""
@@ -383,6 +383,19 @@ def generic_roles_enabled(env=None):
 def exec_http_enabled(env=None):
     """True when opt-in generic execution HTTP transport mode is on (CW_FLOOR_EXEC_HTTP is `1`, `true` or `yes`). Off by default."""
     return ((env_of() if env is None else env).get("CW_FLOOR_EXEC_HTTP") or "").strip().lower() in ("1", "true", "yes")
+
+def exec_queue_enabled(env=None):
+    """True when opt-in generic execution Queue+Blob transport mode is on (CW_FLOOR_EXEC_QUEUE is `1`, `true` or `yes`). Off by default."""
+    return ((env_of() if env is None else env).get("CW_FLOOR_EXEC_QUEUE") or "").strip().lower() in ("1", "true", "yes")
+
+def exec_transport_mode(env=None):
+    """Return 'queue', 'http', or 'legacy'; refuse when both CW_FLOOR_EXEC_HTTP and CW_FLOOR_EXEC_QUEUE are enabled."""
+    from fleetkit.exec_client.floor_adapter import resolve_exec_transport_mode
+    from fleetkit.exec_client.http_transport import TransportError
+    try:
+        return resolve_exec_transport_mode(env_of() if env is None else env)
+    except TransportError as err:
+        raise D["Refusal"]("refused: %s; nothing was sent" % scrub(err, 160)) from None
 
 def translate_floor_workspec(args, brief, repo, *rest, **kwargs):
     """Translate a FleetKit role launch into `(workspec.v1, workspec.envelope.v1)` via `fleetkit.exec_client`."""
@@ -767,17 +780,17 @@ def _prune_acked_exec_specs(state, acked_work_ids):
     except (FloorError, OSError, ValueError):
         pass
 
-def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base, who, session_id, existing, brief, pclass):
-    """Opt-in generic execution HTTP launch (`CW_FLOOR_EXEC_HTTP=1`): check existing, verify kernel, translate role, submit/reconcile durably, write cloud record."""
+def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base, who, session_id, existing, brief, pclass, exec_mode="http"):
+    """Opt-in generic execution launch (`CW_FLOOR_EXEC_HTTP=1` or `CW_FLOOR_EXEC_QUEUE=1`): check existing, verify kernel, translate role, submit/reconcile durably, write cloud record."""
     from fleetkit.core.kernel_client import KernelError
     from fleetkit.exec_client import CodecError, ExecHttpClient, RoleCatalogError, SubmissionStore, TransportError, resolve_role
     from fleetkit.exec_client.codec import validate_workspec
-    from fleetkit.exec_client.floor_adapter import build_exec_http_transport
+    from fleetkit.exec_client.floor_adapter import build_exec_transport
 
     LaunchError, name = D["H"]["LaunchError"], args.name
-    # Never cross legacy Floor -> HTTP transport for the same worker.
+    # Never cross legacy Floor -> generic exec transport for the same worker.
     if existing is not None and not is_exec_http(existing):
-        raise D["Refusal"]("refused: worker %s already exists on legacy Floor transport; cannot relaunch with CW_FLOOR_EXEC_HTTP=1; nothing was sent" % name)
+        raise D["Refusal"]("refused: worker %s already exists on legacy Floor transport; cannot relaunch with exec_transport=%s; nothing was sent" % (name, exec_mode))
 
     owner, supervisor_id = _exec_supervisor_identity()
     if not supervisor_id or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", supervisor_id):
@@ -859,9 +872,9 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
         return D["H"]["EXIT_OK"]
 
     _verify_exec_kernel()
-    token_provider, auth_scheme = _exec_http_token_and_scheme()
+    token_provider, auth_scheme = (_exec_http_token_and_scheme() if exec_mode == "http" else (None, "Bearer"))
     try:
-        exec_transport = build_exec_http_transport(token_provider=token_provider, auth_scheme=auth_scheme)
+        exec_transport = build_exec_transport(token_provider=token_provider, auth_scheme=auth_scheme, env=env_of())
     except (TransportError, CodecError) as err:
         raise D["Refusal"]("refused: generic execution transport misconfigured (%s); nothing was sent" % scrub(err, 120)) from None
     try:
@@ -905,16 +918,19 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
             work_id = submitted.get("work_id") or dec.get("work_id") or ""
             if next_state == "indeterminate":
                 raise D["CloudError"]("Floor: submission %s is indeterminate (lost reply; never resent; re-run launch to reconcile)" % idem_key)
-            if next_state != "admitted" or not work_id:
+            if exec_mode == "queue" and next_state == "transport_queued":
+                work_id = work_id or ""
+            elif next_state != "admitted" or not work_id:
                 raise D["CloudError"]("Floor: admission rejected (%s)" % scrub(err_code or "rejected", 80))
     except KernelError as err:
         raise D["CloudError"]("Floor: generic execution kernel failed during submission (%s); check submission state before retrying" % scrub(err, 120)) from None
     except (TransportError, CodecError, RoleCatalogError) as err:
         raise D["CloudError"]("Floor: %s" % scrub(err, 120)) from None
 
-    _record_exec_spec_work_id(state, domain_key, work_id)
+    if work_id:
+        _record_exec_spec_work_id(state, domain_key, work_id)
 
-    record = {"worker": name, "backend": "floor", "exec_transport": "http", "exec_role": role_name,
+    record = {"worker": name, "backend": "floor", "exec_transport": exec_mode, "exec_role": role_name,
               "exec_idempotency_key": idem_key, "exec_spec_sha256": spec_sha256,
               "exec_deadline_epoch_s": int(spec["limits"]["deadline_epoch_s"]), "exec_domain_key": domain_key,
               "session": session_id, "work_id": work_id, "runtime_id": "floor/" + session_id, "url": ENDPOINT_URL,
@@ -933,7 +949,7 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
         if switchboard_authority() == "cluster": call_switchboard_v1("/v1/cloud-record", {"worker": record["worker"], "record": record})
     except (D["CloudError"], FloorError, OSError) as err:
         raise LaunchError("Floor accepted the work %s but its record could not be stored (%s); launch again to finish: the same work is returned" % (work_id, scrub(err, 80))) from None
-    D["_audit"](engine, "cloud.created", name, {"runtime_id": record["runtime_id"], "backend": "floor", "exec_transport": "http", "idle_deadline": record["idle_deadline"], "hard_deadline": record["hard_deadline"]})
+    D["_audit"](engine, "cloud.created", name, {"runtime_id": record["runtime_id"], "backend": "floor", "exec_transport": exec_mode, "idle_deadline": record["idle_deadline"], "hard_deadline": record["hard_deadline"]})
     D["_registry_note"](engine, "upsert", state, name, {"session": session_id, "repo": repo, "role": getattr(args, "role", None), "kind": "cloud", "run_id": work_id, "state": "working"}, address=ENDPOINT_URL)
     print(_json(D["cloud_launch_again"]._launch_line(record)))
     return D["H"]["EXIT_OK"]
@@ -958,10 +974,11 @@ def launch_floor(args, runner, now, reserve, repo, branch, inner):
     session_id = existing.get("session") if existing else None
     session_id = session_id if isinstance(session_id, str) and session_id else session_key(who, name, repo)
     base = getattr(args, "base", None) or "main"
-    if exec_http_enabled():
-        return _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base, who, session_id, existing, brief, pclass)
+    exec_mode = exec_transport_mode()
+    if exec_mode in ("http", "queue"):
+        return _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base, who, session_id, existing, brief, pclass, exec_mode=exec_mode)
     if existing is not None and is_exec_http(existing):
-        raise D["Refusal"]("refused: worker %s already exists on exec_transport=http; cannot relaunch with CW_FLOOR_EXEC_HTTP off; nothing was sent" % name)
+        raise D["Refusal"]("refused: worker %s already exists on exec_transport=%s; cannot relaunch with CW_FLOOR_EXEC_HTTP/CW_FLOOR_EXEC_QUEUE off; nothing was sent" % (name, existing.get("exec_transport")))
     mode = verify_mode(args, brief)
     extra = {"mode": mode, "env": {"FLOOR_WORKFLOW": mode}} if mode else {}
     # Floor persists the supervisor at admission, before the local record exists.
@@ -1101,12 +1118,13 @@ def _ensure_floor_settings(env=None):
 
 
 def _exec_http_lifecycle_transport(env=None):
-    """Build `(ExecHttpTransport, SupervisorReceiptStore|None, owner, supervisor_id)` when `CW_FLOOR_EXEC_HTTP` is on."""
+    """Build `(transport, SupervisorReceiptStore|None, owner, supervisor_id)` when `CW_FLOOR_EXEC_HTTP` or `CW_FLOOR_EXEC_QUEUE` is on."""
     from fleetkit.exec_client import SupervisorReceiptStore
-    from fleetkit.exec_client.floor_adapter import build_exec_http_transport
+    from fleetkit.exec_client.floor_adapter import build_exec_transport, resolve_exec_transport_mode
     source = _ensure_floor_settings(env)
-    token_provider, auth_scheme = _exec_http_token_and_scheme(source)
-    tr = build_exec_http_transport(token_provider=token_provider, auth_scheme=auth_scheme, env=source)
+    mode = resolve_exec_transport_mode(source)
+    token_provider, auth_scheme = (_exec_http_token_and_scheme(source) if mode == "http" else (None, "Bearer"))
+    tr = build_exec_transport(token_provider=token_provider, auth_scheme=auth_scheme, env=source)
     owner, supervisor_id = _exec_supervisor_identity(source)
     sup_store = None
     try:
@@ -1123,8 +1141,8 @@ def _exec_http_lifecycle_transport(env=None):
 
 def _read_floor(args, record):
     if is_exec_http(record):
-        from fleetkit.exec_client.floor_adapter import exec_http_transport_enabled
-        if not exec_http_transport_enabled(_ensure_floor_settings()):
+        from fleetkit.exec_client.floor_adapter import resolve_exec_transport_mode
+        if resolve_exec_transport_mode(_ensure_floor_settings()) == "legacy":
             require_legacy_floor_record(record, "read/observe", args.name)
         from fleetkit.core.kernel_client import KernelError
         from fleetkit.exec_client import CodecError, TransportError, observe_http_work
@@ -1175,11 +1193,11 @@ def _status_floor(records):
         row = {"worker": record["worker"], "backend": "floor", "runtime_id": record.get("runtime_id"), "session": record.get("session"),
                "idle_deadline": record.get("idle_deadline"), "hard_deadline": record.get("hard_deadline")}
         if is_exec_http(record):
-            row["exec_transport"] = "http"
-            from fleetkit.exec_client.floor_adapter import exec_http_transport_enabled
-            if not exec_http_transport_enabled(_ensure_floor_settings()):
+            row["exec_transport"] = record.get("exec_transport") or "http"
+            from fleetkit.exec_client.floor_adapter import resolve_exec_transport_mode
+            if resolve_exec_transport_mode(_ensure_floor_settings()) == "legacy":
                 row["state"] = "exec_http_unsupported"
-                lines.append("      cloud %s: Floor exec_transport=http session %s (observe is not supported yet)" % (record["worker"], record.get("session")))
+                lines.append("      cloud %s: Floor exec_transport=%s session %s (observe is not supported yet)" % (record["worker"], row["exec_transport"], record.get("session")))
                 rows.append(row)
                 continue
             from fleetkit.core.kernel_client import KernelError
@@ -1223,8 +1241,8 @@ def _retire_floor(args, runner, now, record):
     H = D["H"]
     LaunchError = H["LaunchError"]
     if is_exec_http(record):
-        from fleetkit.exec_client.floor_adapter import exec_http_transport_enabled
-        if not exec_http_transport_enabled(_ensure_floor_settings()):
+        from fleetkit.exec_client.floor_adapter import resolve_exec_transport_mode
+        if resolve_exec_transport_mode(_ensure_floor_settings()) == "legacy":
             require_legacy_floor_record(record, "retire/cancel", args.name)
         engine, state, _ = H["build_engine"](runner, now, "cli")
         kind = H["gates_caller_kind"](runner, now)
@@ -1364,9 +1382,9 @@ def rollback_to_pane(state, name, pane_id, cancel_fn=None):
     """Rollback of a cloud orchestrator to a local pane: cancel its Floor session, remove the record once retired, name the pane."""
     record = D["load_record"](state, name)
     if record is not None and is_exec_http(record):
-        from fleetkit.exec_client.floor_adapter import exec_http_transport_enabled
-        if cancel_fn is None and not exec_http_transport_enabled(_ensure_floor_settings()):
-            return {"worker": name, "pane": pane_id, "rolled_back": False, "error": "cancel is not supported yet for exec_transport=http"}
+        from fleetkit.exec_client.floor_adapter import resolve_exec_transport_mode
+        if cancel_fn is None and resolve_exec_transport_mode(_ensure_floor_settings()) == "legacy":
+            return {"worker": name, "pane": pane_id, "rolled_back": False, "error": "cancel is not supported yet for exec_transport=%s" % (record.get("exec_transport") or "http")}
         from fleetkit.core.kernel_client import KernelError
         from fleetkit.exec_client import CodecError, TransportError, cancel_http_work, reconcile_cancel_http_work
         try:
@@ -2860,6 +2878,11 @@ class ExecSupervisorRunner:
         if self._active_generation is not None:
             return True
         from fleetkit.exec_client import TransportError
+        if not hasattr(exec_transport, "register_supervisor"):
+            cursor = exec_transport.read_ack_cursor(supervisor_id=self.supervisor_id)
+            gen = int(cursor.get("active_generation") or 1) if isinstance(cursor, dict) else 1
+            self._active_generation = max(1, gen)
+            return True
         state_doc, state_path = self._load_or_create_state()
         reg_id = state_doc["registration_id"]
         # Never call takeover_supervisor automatically (cos decision): register_supervisor sends takeover=False.
@@ -2883,7 +2906,14 @@ class ExecSupervisorRunner:
     def tick(self, engine=None, env=None):
         """Run one bounded, non-blocking supervisor poll/deliver/ack pass. Never raises."""
         source = self._env if env is None else env
-        if not exec_http_enabled(source):
+        from fleetkit.exec_client import TransportError
+        from fleetkit.exec_client.floor_adapter import resolve_exec_transport_mode
+        try:
+            mode = resolve_exec_transport_mode(source)
+        except TransportError as err:
+            print("exec_supervisor: %s" % scrub(err, 160), file=sys.stderr)
+            return {"enabled": True, "error": err.code, "delivered": 0, "acked": []}
+        if mode == "legacy":
             return {"enabled": False}
         if not self.supervisor_id:
             print("exec_supervisor: supervisor_id is not configured (set CW_FLOOR_EXEC_SUPERVISOR_ID or CW_FLOOR_CALLER)", file=sys.stderr)
@@ -2895,7 +2925,7 @@ class ExecSupervisorRunner:
 
         from fleetkit.core.kernel_client import KernelError
         from fleetkit.exec_client import CodecError, SupervisorLockError, SupervisorLoop, SupervisorReceiptStore, TransportError
-        from fleetkit.exec_client.floor_adapter import build_exec_http_transport
+        from fleetkit.exec_client.floor_adapter import build_exec_transport
 
         max_per_tick = _bounded_int_env(source, "CW_FLOOR_EXEC_MAX_PER_TICK", 16, 1, 64)
         tick_timeout_s = _bounded_float_env(source, "CW_FLOOR_EXEC_TICK_TIMEOUT_S", 5.0, 0.5, 10.0)
@@ -2927,8 +2957,8 @@ class ExecSupervisorRunner:
         if rem_s <= 0.05:
             return {"enabled": True, "error": "tick_budget_exhausted", "delivered": 0, "acked": []}
         try:
-            token_provider, auth_scheme = _exec_http_token_and_scheme(source)
-            exec_transport = build_exec_http_transport(
+            token_provider, auth_scheme = (_exec_http_token_and_scheme(source) if mode == "http" else (None, "Bearer"))
+            exec_transport = build_exec_transport(
                 token_provider=token_provider,
                 env=source,
                 auth_scheme=auth_scheme,
@@ -2974,7 +3004,7 @@ class ExecSupervisorRunner:
             rem_fetch = min(_EXEC_ARTIFACT_FETCH_TIMEOUT_S, deadline - time.monotonic(), tick_deadline - time.monotonic())
             if rem_fetch <= 0.05:
                 return None
-            return build_exec_http_transport(
+            return build_exec_transport(
                 token_provider=token_provider,
                 env=source,
                 auth_scheme=auth_scheme,
@@ -3114,8 +3144,18 @@ class ExecSupervisorRunner:
         except (TransportError, CodecError, KernelError, OSError) as err:
             if isinstance(err, KernelError):
                 self._verified_kernel_key = None
+            err_code = scrub(getattr(err, "code", type(err).__name__), 60)
             print("exec_supervisor: poll failed (%s)" % scrub(err, 160), file=sys.stderr)
-            return {"enabled": True, "error": scrub(getattr(err, "code", type(err).__name__), 60), "delivered": 0, "acked": []}
+            if isinstance(err, CodecError) and err.code == "invalid_delivery_disposition":
+                self._disabled_reason = "invalid_delivery_disposition"
+                self._report_disabled(engine, "invalid_delivery_disposition", scrub(err, 160))
+                if engine is not None and hasattr(engine, "send"):
+                    try:
+                        engine.send("switchboard", cos_agent, "[exec_supervisor error] invalid delivery disposition (%s); poller paused to prevent endless retries" % scrub(err, 160))
+                    except Exception:
+                        pass
+                return {"enabled": True, "disabled": True, "error": "invalid_delivery_disposition", "delivered": 0, "acked": []}
+            return {"enabled": True, "error": err_code, "delivered": 0, "acked": []}
 
         # Step 2: Pending artifact retries come AFTER new wakes, at most ONE per tick,
         # guarded per entry so damaged fields or kernel/network/disk errors never raise out of tick().
