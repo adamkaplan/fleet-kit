@@ -733,6 +733,7 @@ class TestGhShimMergeGate(Base):
                            "if [ \"$1\" = whoami ]; then\n  echo '{\"name\": \"worker\", \"repo\": \"acme/app\"}'; exit 0; fi\n"
                            "if [ \"$1\" = gates-check ]; then echo '{\"verdict\": \"allow\", \"mode\": \"shadow\"}'; exit 0; fi\n"
                            "if [ \"$1\" = review ]; then exit 0; fi\n"
+                           "if [ \"$1\" = land-gate ]; then exit 0; fi\n"
                            "if [ \"$1\" = merge-gate ]; then\n  echo \"$@ own=$FLEET_SWITCHBOARD_OWN_GH\" >> %r\n"
                            "  echo \"state=$XDG_STATE_HOME cfg=$XDG_CONFIG_HOME fsb=$FLEET_SWITCHBOARD_STATE bin=$FLEET_SWITCHBOARD_BIN home=$HOME\" >> %r\n"
                            "  [ -n \"$FAKE_MG_SLEEP\" ] && sleep $FAKE_MG_SLEEP\n  [ \"$3\" = --release ] && exit 0\n"
@@ -1340,7 +1341,7 @@ class TestGhShimMergeGate(Base):
     def test_every_switchboard_the_shim_starts_is_started_with_the_fixed_environment_and_isolated(self):
         import ast
         calls = self.start_calls()
-        self.assertEqual(len(calls), 6, "whoami --json, whoami, review blockers, gates-check, merge-gate check, merge-gate release")
+        self.assertEqual(len(calls), 7, "whoami --json, whoami, review blockers, gates-check, merge-gate check, land-gate check, merge-gate release")
         for call, env in calls:
             self.assertTrue(isinstance(env, ast.Call) and getattr(env.func, "id", "") == "sb_env")
         shim = self.shim_module()
@@ -1351,21 +1352,21 @@ class TestGhShimMergeGate(Base):
         self.assertEqual(shim.sb_argv(str(script), "x")[1:], ["-I", str(script), "x"], "a Python program is started isolated, with the python of the FIXED path")
         self.assertEqual(shim.sb_argv(str(other), "x"), [str(other), "x"])
 
-    SITES = ("whoami|--json", "whoami", "review|blockers|acme/app#12", "gates-check|acme/app#12|--for", "merge-gate|acme/app#12|--check", "merge-gate|acme/app#12|--release")
+    SITES = ("whoami|--json", "whoami", "review|blockers|acme/app#12", "gates-check|acme/app#12|--for", "merge-gate|acme/app#12|--check", "land-gate|check|--name", "merge-gate|acme/app#12|--release")
     HOSTILE_SITE = {"PYTHONPATH": "/tmp/evil-py", "LD_LIBRARY_PATH": "/tmp/evil-lib", "DYLD_LIBRARY_PATH": "/tmp/evil-dy",   # loader PATHS, not preloads: a bogus preload would stop the test's own shim process
                     "XDG_STATE_HOME": "/tmp/evil-state", "FLEET_SWITCHBOARD_STATE": "/tmp/evil-fsb", "MADE_UP_VARIABLE": "1"}
 
     def observe_sites(self):
-        """{site: the row the switchboard logged for it} for the six calls, with the hostile families set in the shim's environment (two runs: the second makes
-        `whoami --json` fail so the plain `whoami` is asked)."""
+        """{site: the row the switchboard logged for it} for all seven calls, with the hostile families set in the shim's environment (three runs: normal,
+        `whoami --json` failing so plain `whoami` is asked, and `land_repos` so `land-gate check` is asked)."""
         log = Path(str(self.calls) + ".all")
         rows = {}
-        for json_fails in (False, True):
+        land_mg = {"FAKE_MG_JSON": json.dumps({"allowed": True, "reason": "land_repos repository", "head": None, "locked": False})}
+        for extra in ({}, {"FAKE_WHOAMI_JSON_FAIL": "1"}, land_mg):
             if log.exists():
                 log.unlink()
             env = dict(self.allowed(), **self.HOSTILE_SITE)
-            if json_fails:
-                env["FAKE_WHOAMI_JSON_FAIL"] = "1"
+            env.update(extra)
             done, _ = self.run_shim(*self.MERGE, env=env)
             self.assertTrue(log.exists(), "the switchboard was never started: rc %s, %s" % (done.returncode, done.stderr[-300:]))
             for line in log.read_text().splitlines():
