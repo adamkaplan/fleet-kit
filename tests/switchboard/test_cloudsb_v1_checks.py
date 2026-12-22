@@ -341,3 +341,58 @@ class TestCloudSwitchboardV1Checks(Base):
         with mock.patch.object(self.sv, "floor_proxy", return_value=(200, {"sessions": []})):
             st_fl, fl = self._req("GET", "/v1/floor/sessions", agent="pane-relay")
             self.assertEqual((st_fl, fl), (200, {"sessions": []}))
+
+    def test_workspec_wrk_session_accepted_on_report_and_send(self):
+        good_wrk = "wrk_" + "0123456789abcdef01234567"
+        st_rep, body_rep = self._req(
+            "POST", "/v1/report",
+            {"state": "done", "text": "workspec notice"},
+            agent="widget-worker", session=good_wrk,
+        )
+        self.assertEqual(st_rep, 200)
+        self.assertTrue(body_rep.get("recorded"))
+        self.assertEqual(self.report_calls[-1], ("widget-worker", "done", "workspec notice"))
+
+        st_send, body_send = self._req(
+            "POST", "/v1/send",
+            {"to": "cos", "text": "workspec update"},
+            agent="widget-worker", session=good_wrk,
+        )
+        self.assertEqual(st_send, 200)
+        self.assertTrue(body_send.get("sent") or body_send.get("queued"))
+        self.assertEqual(self.sent_calls[-1], ("widget-worker", "cos", "workspec update"))
+
+    def test_workspec_wrk_session_invalid_shapes_and_wrong_secret_refused(self):
+        good_wrk = "wrk_" + "0123456789abcdef01234567"
+        bad_sessions = (
+            "wrk_",
+            "wrk_" + "0123456789abcdef",               # 16 hex (too short)
+            "wrk_" + "0123456789abcdef0123456",        # 23 hex (too short)
+            "wrk_" + "0123456789abcdef012345678",      # 25 hex (too long)
+            "wrk_" + "0123456789ABCDEF01234567",       # uppercase hex
+            "WRK_" + "0123456789abcdef01234567",       # uppercase prefix
+            "wrk_" + "0123456789abcdef0123456g",       # non-hex
+            good_wrk + "-extra",                       # trailing text
+            good_wrk + " ",                            # trailing space
+            "x" + good_wrk,                            # leading text
+        )
+        for bad_sid in bad_sessions:
+            for route, payload in (
+                ("/v1/report", {"state": "done", "text": "should fail"}),
+                ("/v1/send", {"to": "cos", "text": "should fail"}),
+            ):
+                with self.subTest(route=route, session=bad_sid):
+                    st, _ = self._req("POST", route, payload, agent="widget-worker", session=bad_sid)
+                    self.assertEqual(st, 401)
+        for route, payload in (
+            ("/v1/report", {"state": "done", "text": "wrong secret"}),
+            ("/v1/send", {"to": "cos", "text": "wrong secret"}),
+        ):
+            with self.subTest(route=route, case="wrong_secret"):
+                st, _ = self._req(
+                    "POST", route, payload,
+                    header=_auth_header("widget-worker", session=good_wrk, secret="wrong-secret-0000"),
+                )
+                self.assertEqual(st, 401)
+        self.assertEqual(self.report_calls, [])
+        self.assertEqual(self.sent_calls, [])
