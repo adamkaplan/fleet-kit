@@ -589,7 +589,7 @@ def check_priority_tier(args, engine, runner, now, repo=None, config=None):
     if pclass == "outage":
         kind = D["H"]["gates_caller_kind"](runner, now)
         by = kind[1] if len(kind) > 1 else "?"
-        ok = kind[0] == "person" or (kind[0] == "agent" and (kind[1] == "cos" or (len(kind) > 2 and str(kind[2]).startswith("chief-of-"))))
+        ok = kind[0] == "person" or (kind[0] == "agent" and (kind[1] == "cos" or (len(kind) > 2 and kind[2] == "chief-of-staff")))
         body = {"caller": by, "kind": kind[0], "priority_class": pclass}
         if not ok:
             D["_audit"](engine, "cloud.outage_refused", getattr(args, "name", "?"), body)
@@ -1474,10 +1474,98 @@ def ensure_switchboard_auth_file(env=None, fetch_secret=None):
     os.replace(tmp, path)
     return path
 
+FLOOR_SESSION_SUBROUTE_RE = re.compile(r"\A/v1/floor/sessions/(?!\.\.?(?:/|\Z))([A-Za-z0-9_.-]{1,128})/(findings|console)\Z")
+CALLER_KIND_RELAY = "relay"
+CALLER_KIND_COS = "cos"
+CALLER_KIND_AGENT = "agent"
+COS_AGENT_NAMES = frozenset(("cos", "chief-of-staff"))
+OPERATOR_CALLER_KINDS = frozenset((CALLER_KIND_RELAY, CALLER_KIND_COS))
+ALL_CALLER_KINDS = frozenset((CALLER_KIND_RELAY, CALLER_KIND_COS, CALLER_KIND_AGENT))
+
+# Single authoritative route policy for every /v1 route on the cloud switchboard.
+# Any (method, route) absent from this table is refused before any handler runs.
+SWITCHBOARD_V1_ROUTE_POLICY = {
+    ("GET", "/v1/mode"): OPERATOR_CALLER_KINDS,
+    ("POST", "/v1/mode"): OPERATOR_CALLER_KINDS,
+    ("POST", "/v1/cloud-sync"): OPERATOR_CALLER_KINDS,
+    ("POST", "/v1/cloud-record"): OPERATOR_CALLER_KINDS,
+    ("POST", "/v1/pane-state"): OPERATOR_CALLER_KINDS,
+    ("POST", "/v1/pane-command"): OPERATOR_CALLER_KINDS,
+    ("GET", "/v1/shadow-status"): ALL_CALLER_KINDS,
+    ("GET", "/v1/pane-outbox"): ALL_CALLER_KINDS,
+    ("POST", "/v1/pane-ack"): ALL_CALLER_KINDS,
+    ("POST", "/v1/send"): ALL_CALLER_KINDS,
+    ("POST", "/v1/report"): ALL_CALLER_KINDS,
+    ("POST", "/v1/remind"): ALL_CALLER_KINDS,
+    ("POST", "/v1/talk"): ALL_CALLER_KINDS,
+    ("POST", "/v1/retire"): ALL_CALLER_KINDS,
+    ("GET", "/v1/intent"): ALL_CALLER_KINDS,
+    ("POST", "/v1/intent"): ALL_CALLER_KINDS,
+    ("GET", "/v1/decisions"): ALL_CALLER_KINDS,
+    ("POST", "/v1/decisions"): ALL_CALLER_KINDS,
+    ("POST", "/v1/orders"): ALL_CALLER_KINDS,
+    ("POST", "/v1/artifact"): ALL_CALLER_KINDS,
+    ("POST", "/v1/waiting-on/event"): ALL_CALLER_KINDS,
+    ("GET", "/v1/floor/sessions"): ALL_CALLER_KINDS,
+    ("GET", "/v1/floor/sessions/<id>/findings"): ALL_CALLER_KINDS,
+    ("GET", "/v1/floor/sessions/<id>/console"): ALL_CALLER_KINDS,
+}
+
+
+def caller_kind_of(auth):
+    """Classify a verified X-Switchboard-Auth identity into 'relay', 'cos', or 'agent'."""
+    agent = (auth or {}).get("agent") or ""
+    if agent == "pane-relay":
+        return CALLER_KIND_RELAY
+    if agent in COS_AGENT_NAMES:
+        return CALLER_KIND_COS
+    return CALLER_KIND_AGENT
+
+
+def canonical_switchboard_v1_route(path):
+    """Normalize a /v1 path (stripping query string and parameterized Floor session ids)."""
+    clean = (path or "").split("?", 1)[0]
+    match = FLOOR_SESSION_SUBROUTE_RE.fullmatch(clean)
+    if match:
+        return "/v1/floor/sessions/<id>/" + match.group(2)
+    return clean
+
+
+def authorize_switchboard_v1_route(method, path, auth):
+    """Single pre-handler authorization gate against SWITCHBOARD_V1_ROUTE_POLICY.
+
+    Returns (allowed, status, error_message, canonical_route, caller_kind).
+    Any route absent from SWITCHBOARD_V1_ROUTE_POLICY is refused (405 if another
+    method is defined for the route, else 404). Disallowed caller kinds get 403.
+    """
+    method_up = (method or "").upper()
+    canonical = canonical_switchboard_v1_route(path)
+    kind = caller_kind_of(auth)
+    allowed = SWITCHBOARD_V1_ROUTE_POLICY.get((method_up, canonical))
+    if allowed is None:
+        if any(route == canonical for _, route in SWITCHBOARD_V1_ROUTE_POLICY):
+            return False, 405, "method not allowed", canonical, kind
+        return False, 404, "no such route", canonical, kind
+    if kind not in allowed:
+        return False, 403, "route restricted to relay and cos", canonical, kind
+    return True, 200, None, canonical, kind
+
+
+def _header_ci(headers, name):
+    target = name.lower()
+    for k, v in (headers or {}).items():
+        if isinstance(k, str) and k.lower() == target:
+            return v
+    return None
+
+
 def handle_switchboard_v1(method, path, headers, body_bytes, expected_secret, state=None, artifact_put=None):
     """One request to the in-cluster switchboard: returns (status, body). The sender is the proxy-injected header's agent, never a body field."""
-    try: auth = verify_switchboard_auth((headers or {}).get("X-Switchboard-Auth"), expected_secret)
+    try: auth = verify_switchboard_auth(_header_ci(headers, "X-Switchboard-Auth"), expected_secret)
     except FloorError as err: return err.status, {"error": str(err)}
+    allowed, status, err_msg, _, _ = authorize_switchboard_v1_route(method, path, auth)
+    if not allowed:
+        return status, {"error": err_msg}
     state = state if state is not None else {}
     for key in ("pane_outbox", "reports", "reminders", "audit"): state.setdefault(key, [])
     route = (method.upper(), path.split("?", 1)[0])
@@ -1604,7 +1692,6 @@ def handle_switchboard_v1(method, path, headers, body_bytes, expected_secret, st
             orders.append({"action": action or "cos", "charter": body.get("charter"), "source": body.get("source"), "text": text, "number": body.get("number"), "from": auth["agent"]})
         return 200, {"recorded": True, "orders": orders}
     if route == ("POST", "/v1/pane-state"):
-        if auth["agent"] not in ("pane-relay", "cos"): return 403, {"error": "pane-state is for the pane relay"}
         agents = body.get("agents")
         if not isinstance(agents, dict): return 400, {"error": "agents is required"}
         wanted = ("status", "errored", "turn_error", "turn_error_id", "idle_at", "permission_waiting", "form_waiting", "pane", "session_id", "fleet")

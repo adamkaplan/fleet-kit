@@ -677,7 +677,8 @@ def handle_on_v1_action(route_path, auth, body, state):
     try:
         if route_path == "/v1/pane-state":
             # Enforce caller authorization before any state mutation (R-SEC-8, ReceiverContinuity.lean).
-            if auth.get("agent") not in ("pane-relay", "cos"):
+            allowed_op = (cf_mod.caller_kind_of(auth) in cf_mod.OPERATOR_CALLER_KINDS) if cf_mod is not None else (auth.get("agent") in ("pane-relay", "cos", "chief-of-staff"))
+            if not allowed_op:
                 log_line("v1_pane_state_unauthorized", agent=str(auth.get("agent") or "")[:40])
                 return
             if isinstance(body.get("agents"), dict):
@@ -1963,7 +1964,7 @@ def verify_mode_agreement(state_dir=STATE_DIR, env=None, app_root=APP_ROOT):
 
 
 FLOOR_HTTP_URL = os.environ.get("FLOOR_HTTP_URL", "http://floor-controller.cw.svc.cluster.local:8080").rstrip("/")
-FLOOR_ROUTE_RE = re.compile(r"^/v1/floor/sessions(?:/([A-Za-z0-9_.-]{1,128})/(?:findings|console))?$")
+FLOOR_ROUTE_RE = re.compile(r"\A/v1/floor/sessions(?:/(?!\.\.?(?:/|\Z))([A-Za-z0-9_.-]{1,128})/(?:findings|console))?\Z")
 FLOOR_BODY_CAP = 256 * 1024
 FLOOR_LIMIT_MAX = 200
 
@@ -2017,24 +2018,8 @@ def floor_proxy(method, raw_path, incoming_auth, secret, verify):
         return 502, {"error": "floor controller unavailable or returned non-JSON"}
 
 
-def main():
-    verify_pinned_code_sha()
-    verify_mode_agreement()
-    if not mint_tokens():
-        log_line("startup_token_mint_failed", hint="check the ServiceAccount token, token-mint service and config.json accounts")
-    sb_mod = load_switchboard_module()
-    cf_mod = load_cloud_floor_module(sb_mod)
-    expected_secret = os.environ.get("SWITCHBOARD_AUTH_SECRET", "").strip()
-    if not expected_secret:
-        secret_file = Path("/etc/switchboard-auth/secret")
-        if secret_file.exists():
-            expected_secret = secret_file.read_text(encoding="utf-8").strip()
-    V1_STATE["state_dir"] = STATE_DIR
-    with STATE_LOCK:
-        SHADOW_SUMMARY["mode"] = verify_mode_agreement()
-
-    pass_thread = threading.Thread(target=run_pass_loop, args=(sb_mod, cf_mod), daemon=True)
-    pass_thread.start()
+def make_http_server(sb_mod, cf_mod, expected_secret, host="0.0.0.0", port=8080):
+    """Build the in-cluster switchboard ThreadingHTTPServer with single-table /v1 authorization."""
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def _send(self, code, payload):
@@ -2043,14 +2028,28 @@ def main():
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
-            self.wfile.write(raw)
+            if getattr(self, "command", None) != "HEAD":
+                self.wfile.write(raw)
 
-        def _auth_error(self):
+        def _authorize_v1(self, method):
+            """Single pre-handler gate: authenticate and authorize every /v1 route against SWITCHBOARD_V1_ROUTE_POLICY.
+
+            Refusals are logged with caller and route only, never request body contents.
+            """
+            raw_path = self.path.split("?", 1)[0]
             try:
-                cf_mod.verify_switchboard_auth(self.headers.get("X-Switchboard-Auth"), expected_secret)
+                auth = cf_mod.verify_switchboard_auth(_header_ci(self.headers, "X-Switchboard-Auth"), expected_secret)
             except Exception as err:
-                return self._send(getattr(err, "status", 401) or 401, {"error": str(err)})
-            return None
+                status = getattr(err, "status", 401) or 401
+                log_line("v1_route_refused", method=method, route=raw_path, caller=None, caller_kind="unauthenticated", status=status)
+                self._send(status, {"error": str(err)})
+                return None
+            allowed, status, err_msg, canonical, kind = cf_mod.authorize_switchboard_v1_route(method, self.path, auth)
+            if not allowed:
+                log_line("v1_route_refused", method=method, route=canonical, caller=auth.get("agent"), caller_kind=kind, status=status)
+                self._send(status, {"error": err_msg})
+                return None
+            return auth
 
         def do_GET(self):
             path = self.path.split("?", 1)[0]
@@ -2061,9 +2060,10 @@ def main():
                     except SystemExit:
                         return self._send(500, {"ok": False, "error": "switchboard mode mismatch"})
                     return self._send(200, {"ok": True, "mode": SHADOW_SUMMARY["mode"], "passes": SHADOW_SUMMARY["passes"]})
+            auth = self._authorize_v1("GET")
+            if auth is None:
+                return None
             if path == "/v1/mode":
-                if self._auth_error() is not None:
-                    return None
                 with STATE_LOCK:
                     try:
                         SHADOW_SUMMARY["mode"] = verify_mode_agreement()
@@ -2071,8 +2071,23 @@ def main():
                         return self._send(500, {"ok": False, "error": "switchboard mode mismatch"})
                     return self._send(200, {"mode": SHADOW_SUMMARY["mode"]})
             if path == "/v1/shadow-status":
-                if self._auth_error() is not None:
-                    return None
+                if cf_mod.caller_kind_of(auth) not in cf_mod.OPERATOR_CALLER_KINDS:
+                    with STATE_LOCK:
+                        return self._send(200, {
+                            "mode": SHADOW_SUMMARY.get("mode"),
+                            "passes": SHADOW_SUMMARY.get("passes"),
+                            "v1_counts": {
+                                "pane_state_agents_len": len(V1_STATE.get("pane_state") or {}),
+                                "pane_outbox_len": len(V1_STATE["pane_outbox"]),
+                                "pane_commands_len": len(V1_STATE.get("pane_commands") or []),
+                                "acked_len": len(V1_STATE["acked"]),
+                                "reports_len": len(V1_STATE["reports"]),
+                                "reminders_len": len(V1_STATE["reminders"]),
+                                "orders_len": len(V1_STATE.get("orders") or []),
+                                "intents_len": len(V1_STATE.get("intents") or []),
+                                "decisions_len": len(V1_STATE.get("decisions") or []),
+                            },
+                        })
                 held_file = STATE_DIR / "held-sends.json"
                 blocked_file = STATE_DIR / "blocked-alert.json"
                 held_disk = json.loads(held_file.read_text()) if held_file.exists() else {}
@@ -2096,25 +2111,24 @@ def main():
                         "audit": V1_STATE["audit"][-20:],
                     }))
             if path.startswith("/v1/floor/"):
-                return self._send(*floor_proxy("GET", self.path, self.headers.get("X-Switchboard-Auth"), expected_secret, cf_mod.verify_switchboard_auth))
+                return self._send(*floor_proxy("GET", self.path, _header_ci(self.headers, "X-Switchboard-Auth"), expected_secret, cf_mod.verify_switchboard_auth))
             with STATE_LOCK:
                 code, ans = cf_mod.handle_switchboard_v1("GET", self.path, dict(self.headers), b"", expected_secret, state=V1_STATE)
             return self._send(code, ans)
 
         def do_POST(self):
+            auth = self._authorize_v1("POST")
+            if auth is None:
+                return None
             length = int(self.headers.get("Content-Length", "0") or "0")
-            if self.path.split("?", 1)[0] == "/v1/waiting-on/event":
+            path = self.path.split("?", 1)[0]
+            if path == "/v1/waiting-on/event":
                 with STATE_LOCK:
-                    code, ans = waiting_on_event(self.headers.get("X-Switchboard-Auth"), length, self.rfile.read, expected_secret, cf_mod.verify_switchboard_auth)
+                    code, ans = waiting_on_event(_header_ci(self.headers, "X-Switchboard-Auth"), length, self.rfile.read, expected_secret, cf_mod.verify_switchboard_auth)
                 log_line("v1_waiting_on_event", status=code)
                 return self._send(code, ans)
             body = self.rfile.read(min(length, 16 << 20)) if length > 0 else b""
-            path = self.path.split("?", 1)[0]
-            if path.startswith("/v1/floor/"):
-                return self._send(*floor_proxy("POST", self.path, self.headers.get("X-Switchboard-Auth"), expected_secret, cf_mod.verify_switchboard_auth))
             if path == "/v1/cloud-sync":
-                if self._auth_error() is not None:
-                    return None
                 try:
                     data = json.loads(body.decode("utf-8") or "{}")
                 except ValueError as err:
@@ -2156,8 +2170,6 @@ def main():
                         print("floor-live.json is unreadable (%s)" % type(err).__name__, file=sys.stderr)
                 return self._send(200, out)
             if path == "/v1/cloud-record":
-                if self._auth_error() is not None:
-                    return None
                 try:
                     data = json.loads(body.decode("utf-8") or "{}")
                 except ValueError as err:
@@ -2186,13 +2198,6 @@ def main():
                     report_hook = V1_STATE.get("on_v1_report")
                 if callable(report_hook):
                     try:
-                        auth = cf_mod.verify_switchboard_auth(_header_ci(self.headers, "X-Switchboard-Auth"), expected_secret)
-                    except Exception:
-                        auth = None
-                    if not isinstance(auth, dict) or not auth.get("agent"):
-                        log_line("v1_request", method="POST", path=path, status=401)
-                        return self._send(401, {"error": "unauthorized"})
-                    try:
                         parsed = json.loads(body.decode("utf-8") or "{}")
                     except ValueError:
                         log_line("v1_request", method="POST", path=path, status=400)
@@ -2218,11 +2223,7 @@ def main():
                     _THREAD_LOCK_STATE.pending_drain = None
                     _THREAD_LOCK_STATE.pending_acks = []
                 if path in ("/v1/send", "/v1/pane-ack") and code == 200:
-                    try:
-                        caller = cf_mod.verify_switchboard_auth(dict(self.headers).get("X-Switchboard-Auth"), expected_secret)["agent"]
-                    except Exception:
-                        caller = None
-                    V1_STATE.setdefault("audit", []).append({"ts": iso_now(), "route": path, "agent": caller})
+                    V1_STATE.setdefault("audit", []).append({"ts": iso_now(), "route": path, "agent": auth.get("agent")})
                     V1_STATE["audit"] = V1_STATE["audit"][-200:]
                 if path == "/v1/mode" and code == 200 and isinstance(ans, dict):
                     SHADOW_SUMMARY["mode"] = ans.get("mode", SHADOW_SUMMARY["mode"])
@@ -2242,14 +2243,45 @@ def main():
             log_line("v1_request", method="POST", path=path, status=code)
             return self._send(code, ans)
 
+        def _refuse_unsupported_method(self):
+            self._authorize_v1(self.command)
+
+        do_PUT = _refuse_unsupported_method
+        do_DELETE = _refuse_unsupported_method
+        do_PATCH = _refuse_unsupported_method
+        do_OPTIONS = _refuse_unsupported_method
+        do_HEAD = _refuse_unsupported_method
+
         def log_message(self, fmt, *args):
             pass
+
+    return http.server.ThreadingHTTPServer((host, port), Handler)
+
+
+def main():
+    verify_pinned_code_sha()
+    verify_mode_agreement()
+    if not mint_tokens():
+        log_line("startup_token_mint_failed", hint="check the ServiceAccount token, token-mint service and config.json accounts")
+    sb_mod = load_switchboard_module()
+    cf_mod = load_cloud_floor_module(sb_mod)
+    expected_secret = os.environ.get("SWITCHBOARD_AUTH_SECRET", "").strip()
+    if not expected_secret:
+        secret_file = Path("/etc/switchboard-auth/secret")
+        if secret_file.exists():
+            expected_secret = secret_file.read_text(encoding="utf-8").strip()
+    V1_STATE["state_dir"] = STATE_DIR
+    with STATE_LOCK:
+        SHADOW_SUMMARY["mode"] = verify_mode_agreement()
+
+    pass_thread = threading.Thread(target=run_pass_loop, args=(sb_mod, cf_mod), daemon=True)
+    pass_thread.start()
 
     # Register durable /v1/report & /v1/pane-ack hooks BEFORE serve_forever() so pre-ready
     # /v1/report requests fail closed with 503 instead of falling through to cloud_floor.py 200.
     with STATE_LOCK:
         configure_floor_continuity(V1_STATE, expected_secret, state_dir=STATE_DIR)
-    srv = http.server.ThreadingHTTPServer(("0.0.0.0", 8080), Handler)
+    srv = make_http_server(sb_mod, cf_mod, expected_secret, host="0.0.0.0", port=8080)
     log_line("server_started", port=8080, mode=SHADOW_SUMMARY["mode"])
     srv.serve_forever()
 
