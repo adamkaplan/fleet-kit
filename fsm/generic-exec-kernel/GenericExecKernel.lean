@@ -555,6 +555,111 @@ def decideSupervisorRegister (inp : SupervisorRegisterInput) : SupervisorRegiste
   else
     { decision := "reject", activeGeneration := inp.currentGen, newRegistrationId := inp.currentRegistrationId, errorCode := "stale_supervisor_generation", takeoverApplied := false }
 
+-- ---- 6. Cancel/retire lifecycle (lost reply -> unknown, never assumed cancelled) ----
+
+inductive CancelState where
+  | active
+  | cancelling
+  | cancelUnknown
+  | cancelled
+  | terminalPreserved
+  deriving DecidableEq, Repr
+
+inductive CancelEvent where
+  | cancelConfirmed (platformState : String) (terminalPreserved : Bool)
+  | cancelReplyLost
+  | cancelRejected (errorCode : String)
+  | lookupObserved (lookupStatus : String) (platformState : String)
+  deriving DecidableEq, Repr
+
+structure CancelStepInput where
+  state : CancelState
+  event : CancelEvent
+  deriving DecidableEq, Repr
+
+structure CancelStepDecision where
+  nextState : CancelState
+  markRecordCancelled : Bool
+  allowRemoveRecord : Bool
+  label : String
+  errorCode : String
+  deriving DecidableEq, Repr
+
+def decideCancelStep (inp : CancelStepInput) : CancelStepDecision :=
+  match inp.event with
+  | .cancelReplyLost =>
+      { nextState := .cancelUnknown, markRecordCancelled := false, allowRemoveRecord := false, label := "unknown", errorCode := "cancel_outcome_unknown" }
+  | .cancelRejected err =>
+      let code := if err.isEmpty then "unauthorized_origin" else err
+      { nextState := inp.state, markRecordCancelled := false, allowRemoveRecord := false, label := "unknown", errorCode := code }
+  | .cancelConfirmed pstate termPres =>
+      if pstate == "cancelled" then
+        { nextState := .cancelled, markRecordCancelled := true, allowRemoveRecord := true, label := "cancelled", errorCode := "" }
+      else if termPres && pstate == "done" then
+        { nextState := .terminalPreserved, markRecordCancelled := false, allowRemoveRecord := true, label := "finished", errorCode := "" }
+      else if termPres && pstate == "failed" then
+        { nextState := .terminalPreserved, markRecordCancelled := false, allowRemoveRecord := true, label := "failed", errorCode := "" }
+      else if pstate == "cancelling" then
+        { nextState := .cancelling, markRecordCancelled := false, allowRemoveRecord := false, label := "cancelling", errorCode := "" }
+      else
+        { nextState := .cancelUnknown, markRecordCancelled := false, allowRemoveRecord := false, label := "unknown", errorCode := "invalid_state_transition" }
+  | .lookupObserved lstatus pstate =>
+      if lstatus != "admitted" then
+        { nextState := .cancelUnknown, markRecordCancelled := false, allowRemoveRecord := false, label := "unknown", errorCode := "cancel_outcome_unknown" }
+      else if pstate == "cancelled" then
+        { nextState := .cancelled, markRecordCancelled := true, allowRemoveRecord := true, label := "cancelled", errorCode := "" }
+      else if pstate == "done" then
+        { nextState := .terminalPreserved, markRecordCancelled := false, allowRemoveRecord := true, label := "finished", errorCode := "" }
+      else if pstate == "failed" then
+        { nextState := .terminalPreserved, markRecordCancelled := false, allowRemoveRecord := true, label := "failed", errorCode := "" }
+      else if pstate == "cancelling" then
+        { nextState := .cancelling, markRecordCancelled := false, allowRemoveRecord := false, label := "cancelling", errorCode := "" }
+      else if pstate == "admitted" || pstate == "running" then
+        { nextState := .active, markRecordCancelled := false, allowRemoveRecord := false, label := "running", errorCode := "" }
+      else
+        { nextState := .cancelUnknown, markRecordCancelled := false, allowRemoveRecord := false, label := "unknown", errorCode := "cancel_outcome_unknown" }
+
+-- ---- 7. Observe/read status words (running | finished | failed | cancelled | unknown) ----
+
+structure ObserveInput where
+  lookupStatus : String
+  platformState : String
+  hasReceipt : Bool
+  receiptTerminalState : String
+  receiptProofSatisfied : Bool
+  deriving DecidableEq, Repr
+
+structure ObserveDecision where
+  statusWord : String
+  isTerminal : Bool
+  deriving DecidableEq, Repr
+
+def decideObserveState (inp : ObserveInput) : ObserveDecision :=
+  if inp.hasReceipt then
+    if inp.receiptTerminalState == "done" then
+      if inp.receiptProofSatisfied then
+        { statusWord := "finished", isTerminal := true }
+      else
+        { statusWord := "failed", isTerminal := true }
+    else if inp.receiptTerminalState == "failed" then
+      { statusWord := "failed", isTerminal := true }
+    else if inp.receiptTerminalState == "cancelled" then
+      { statusWord := "cancelled", isTerminal := true }
+    else
+      { statusWord := "unknown", isTerminal := false }
+  else if inp.lookupStatus != "admitted" then
+    { statusWord := "unknown", isTerminal := false }
+  else if inp.platformState == "admitted" || inp.platformState == "running" || inp.platformState == "cancelling" then
+    { statusWord := "running", isTerminal := false }
+  else if inp.platformState == "done" then
+    { statusWord := "finished", isTerminal := true }
+  else if inp.platformState == "failed" then
+    { statusWord := "failed", isTerminal := true }
+  else if inp.platformState == "cancelled" then
+    { statusWord := "cancelled", isTerminal := true }
+  else
+    { statusWord := "unknown", isTerminal := false }
+
 -- ---- Machine-checked Invariants (zero sorry, zero admit, zero custom axiom) ----
 
 /-- Changing `clientLabel` never alters admission or authority decisions. -/
@@ -817,5 +922,54 @@ theorem replaced_registration_id_always_refused (hasEx takeover hasExp : Bool) (
       isReplacedRegistrationId := true, takeover := takeover, hasExpectedGen := hasExp, expectedGen := expGen
     } = { decision := "reject", activeGeneration := gen, newRegistrationId := curRid, errorCode := "stale_supervisor_generation", takeoverApplied := false } := by
   simp [decideSupervisorRegister, hNonEmpty]
+
+/-- Lost cancel reply ALWAYS stays unknown and NEVER marks the local record cancelled or removable. -/
+theorem cancel_lost_reply_never_marks_cancelled (st : CancelState) :
+    decideCancelStep { state := st, event := .cancelReplyLost } =
+      { nextState := .cancelUnknown, markRecordCancelled := false, allowRemoveRecord := false, label := "unknown", errorCode := "cancel_outcome_unknown" } := rfl
+
+/-- Local record is marked cancelled ONLY when the platform explicitly confirmed `"cancelled"`. -/
+theorem cancel_only_platform_cancelled_marks_cancelled (inp : CancelStepInput)
+    (h : (decideCancelStep inp).markRecordCancelled = true) :
+    (∃ tp, inp.event = .cancelConfirmed "cancelled" tp) ∨ inp.event = .lookupObserved "admitted" "cancelled" := by
+  cases he : inp.event with
+  | cancelReplyLost => simp [decideCancelStep, he] at h
+  | cancelRejected e => simp [decideCancelStep, he] at h
+  | cancelConfirmed ps tp =>
+      by_cases hps : ps == "cancelled"
+      · left; exact ⟨tp, by rw [beq_iff_eq.mp hps]⟩
+      · simp [decideCancelStep, he, hps] at h
+        split at h
+        · simp at h
+        · split at h
+          · simp at h
+          · split at h <;> simp at h
+  | lookupObserved ls ps =>
+      by_cases hls : ls == "admitted"
+      · have hls_eq : ls = "admitted" := beq_iff_eq.mp hls
+        by_cases hps : ps == "cancelled"
+        · right; rw [hls_eq, beq_iff_eq.mp hps]
+        · simp [decideCancelStep, he, hls_eq, hps] at h
+          split at h
+          · simp at h
+          · split at h
+            · simp at h
+            · split at h
+              · simp at h
+              · split at h <;> simp at h
+      · have hne : (ls != "admitted") = true := by simp [bne, hls]
+        simp [decideCancelStep, he, hne] at h
+
+/-- Absent/unknown lookup without a receipt ALWAYS yields statusWord `"unknown"`. -/
+theorem observe_non_admitted_without_receipt_is_unknown (ls ps rts : String) (rps : Bool)
+    (hNe : ls ≠ "admitted") :
+    (decideObserveState { lookupStatus := ls, platformState := ps, hasReceipt := false, receiptTerminalState := rts, receiptProofSatisfied := rps }).statusWord = "unknown" := by
+  have hBne : (ls != "admitted") = true := bne_iff_ne.mpr hNe
+  simp [decideObserveState, hBne]
+
+/-- A `"done"` receipt with `receiptProofSatisfied = false` NEVER yields `"finished"`. -/
+theorem observe_done_without_proof_is_failed (ls ps : String) :
+    decideObserveState { lookupStatus := ls, platformState := ps, hasReceipt := true, receiptTerminalState := "done", receiptProofSatisfied := false } =
+      { statusWord := "failed", isTerminal := true } := rfl
 
 end GenericExecKernel

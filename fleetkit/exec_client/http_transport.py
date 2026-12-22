@@ -35,6 +35,7 @@ from fleetkit.exec_client.codec import (
     make_http_envelope,
     make_supervisor_register_envelope,
     parse_strict_json,
+    validate_cancel_response,
     validate_idempotency_key,
     validate_lookup_response,
     validate_result_receipt,
@@ -406,6 +407,75 @@ class ExecHttpTransport:
             raise TransportError(err_code, f"lookup failed with HTTP {status}", status_code=status)
         parsed = parse_strict_json(raw)
         return validate_lookup_response(parsed)
+
+    def cancel_admission(self, work_id: str) -> dict:
+        """Request cancellation via `POST /v1/work/admissions/<work_id>/cancel` (single attempt).
+
+        Pre-send validation/token errors raise `CodecError`/`TransportError`.
+        Post-send lost replies, timeouts, 5xx, redirects, or malformed responses return
+        `outcome="unknown"` so Lean `cancel_reply_lost` keeps the record un-cancelled until checked.
+        """
+        wid = validate_idempotency_key(work_id)
+        encoded_wid = urllib.parse.quote(wid, safe="._-:")
+        token = self._get_bearer_token()
+        try:
+            status, raw = self._request_once("POST", f"/v1/work/admissions/{encoded_wid}/cancel", body_bytes=b"", token=token)
+        except TransportError as err:
+            if err.code in ("request_too_large", "token_unavailable"):
+                raise
+            return {
+                "outcome": "unknown",
+                "status_code": err.status_code,
+                "work_id": wid,
+                "state": "",
+                "terminal_preserved": False,
+                "cancelled_ids": [],
+                "error_code": "cancel_outcome_unknown",
+                "reason": err.code,
+            }
+        try:
+            parsed = validate_cancel_response(parse_strict_json(raw))
+        except CodecError:
+            return {
+                "outcome": "unknown",
+                "status_code": status,
+                "work_id": wid,
+                "state": "",
+                "terminal_preserved": False,
+                "cancelled_ids": [],
+                "error_code": "cancel_outcome_unknown",
+                "reason": "malformed_cancel_response",
+            }
+        if status == 200 and parsed["decision"] == "apply_cancel":
+            return {
+                "outcome": "confirmed",
+                "status_code": status,
+                "work_id": parsed["work_id"],
+                "state": parsed["state"],
+                "terminal_preserved": parsed["terminal_preserved"],
+                "cancelled_ids": parsed["cancelled_ids"],
+                "error_code": "",
+            }
+        if status in _DEFINITE_REJECT_HTTP_STATUS and parsed["decision"] == "reject":
+            return {
+                "outcome": "rejected",
+                "status_code": status,
+                "work_id": wid,
+                "state": "",
+                "terminal_preserved": False,
+                "cancelled_ids": [],
+                "error_code": parsed["error_code"],
+            }
+        return {
+            "outcome": "unknown",
+            "status_code": status,
+            "work_id": wid,
+            "state": "",
+            "terminal_preserved": False,
+            "cancelled_ids": [],
+            "error_code": "cancel_outcome_unknown",
+            "reason": f"ambiguous_http_status_{status}",
+        }
 
     def fetch_pending_receipts_with_quarantine(self, *, supervisor_id: str | None = None) -> tuple[list[dict], list[dict]]:
         """Fetch unacked `ResultReceipt v1` records, quarantining invalid items without discarding valid ones."""

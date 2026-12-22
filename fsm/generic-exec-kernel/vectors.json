@@ -1204,6 +1204,128 @@
         "domain_key": "",
         "error_code": "authority_widening"
       }
+    },
+    {
+      "id": "cancel-lost-reply-stays-unknown",
+      "method": "exec.cancel_step",
+      "params": {
+        "state": "active",
+        "event": "cancel_reply_lost"
+      },
+      "expected": {
+        "next_state": "cancel_unknown",
+        "mark_record_cancelled": false,
+        "allow_remove_record": false,
+        "label": "unknown",
+        "error_code": "cancel_outcome_unknown"
+      }
+    },
+    {
+      "id": "cancel-confirmed-cancelled-marks-record",
+      "method": "exec.cancel_step",
+      "params": {
+        "state": "active",
+        "event": "cancel_confirmed",
+        "platform_state": "cancelled",
+        "terminal_preserved": false
+      },
+      "expected": {
+        "next_state": "cancelled",
+        "mark_record_cancelled": true,
+        "allow_remove_record": true,
+        "label": "cancelled",
+        "error_code": ""
+      }
+    },
+    {
+      "id": "cancel-terminal-preserved-done-allows-retire-not-cancelled",
+      "method": "exec.cancel_step",
+      "params": {
+        "state": "active",
+        "event": "cancel_confirmed",
+        "platform_state": "done",
+        "terminal_preserved": true
+      },
+      "expected": {
+        "next_state": "terminal_preserved",
+        "mark_record_cancelled": false,
+        "allow_remove_record": true,
+        "label": "finished",
+        "error_code": ""
+      }
+    },
+    {
+      "id": "cancel-lookup-cancelling-not-yet-cancelled",
+      "method": "exec.cancel_step",
+      "params": {
+        "state": "cancel_unknown",
+        "event": "lookup_observed",
+        "lookup_status": "admitted",
+        "platform_state": "cancelling"
+      },
+      "expected": {
+        "next_state": "cancelling",
+        "mark_record_cancelled": false,
+        "allow_remove_record": false,
+        "label": "cancelling",
+        "error_code": ""
+      }
+    },
+    {
+      "id": "observe-running-from-lookup",
+      "method": "exec.observe_state",
+      "params": {
+        "lookup_status": "admitted",
+        "platform_state": "running",
+        "has_receipt": false
+      },
+      "expected": {
+        "status_word": "running",
+        "is_terminal": false
+      }
+    },
+    {
+      "id": "observe-finished-from-verified-receipt",
+      "method": "exec.observe_state",
+      "params": {
+        "lookup_status": "admitted",
+        "platform_state": "done",
+        "has_receipt": true,
+        "receipt_terminal_state": "done",
+        "receipt_proof_satisfied": true
+      },
+      "expected": {
+        "status_word": "finished",
+        "is_terminal": true
+      }
+    },
+    {
+      "id": "observe-done-without-proof-is-failed",
+      "method": "exec.observe_state",
+      "params": {
+        "lookup_status": "admitted",
+        "platform_state": "done",
+        "has_receipt": true,
+        "receipt_terminal_state": "done",
+        "receipt_proof_satisfied": false
+      },
+      "expected": {
+        "status_word": "failed",
+        "is_terminal": true
+      }
+    },
+    {
+      "id": "observe-absent-lookup-is-unknown",
+      "method": "exec.observe_state",
+      "params": {
+        "lookup_status": "absent",
+        "platform_state": "",
+        "has_receipt": false
+      },
+      "expected": {
+        "status_word": "unknown",
+        "is_terminal": false
+      }
     }
   ]
 }

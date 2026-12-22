@@ -282,12 +282,82 @@ def _handle_supervisor_register(p):
     return {"decision": "reject", "active_generation": cgen, "new_registration_id": crid, "error_code": "stale_supervisor_generation", "takeover_applied": False}
 
 
+def _handle_cancel_step(p):
+    st = str(p.get("state") or "active")
+    if st not in ("active", "cancelling", "cancel_unknown", "cancelled", "terminal_preserved"):
+        raise ValueError(f"invalid cancel_state: {st}")
+    ev = p["event"]
+    if ev == "cancel_reply_lost":
+        return {"next_state": "cancel_unknown", "mark_record_cancelled": False, "allow_remove_record": False, "label": "unknown", "error_code": "cancel_outcome_unknown"}
+    if ev == "cancel_rejected":
+        code = str(p.get("error_code") or "") or "unauthorized_origin"
+        return {"next_state": st, "mark_record_cancelled": False, "allow_remove_record": False, "label": "unknown", "error_code": code}
+    if ev == "cancel_confirmed":
+        ps = str(p["platform_state"])
+        tp = bool(p.get("terminal_preserved", False))
+        if ps == "cancelled":
+            return {"next_state": "cancelled", "mark_record_cancelled": True, "allow_remove_record": True, "label": "cancelled", "error_code": ""}
+        if tp and ps == "done":
+            return {"next_state": "terminal_preserved", "mark_record_cancelled": False, "allow_remove_record": True, "label": "finished", "error_code": ""}
+        if tp and ps == "failed":
+            return {"next_state": "terminal_preserved", "mark_record_cancelled": False, "allow_remove_record": True, "label": "failed", "error_code": ""}
+        if ps == "cancelling":
+            return {"next_state": "cancelling", "mark_record_cancelled": False, "allow_remove_record": False, "label": "cancelling", "error_code": ""}
+        return {"next_state": "cancel_unknown", "mark_record_cancelled": False, "allow_remove_record": False, "label": "unknown", "error_code": "invalid_state_transition"}
+    if ev == "lookup_observed":
+        ls = str(p["lookup_status"])
+        ps = str(p.get("platform_state") or "")
+        if ls != "admitted":
+            return {"next_state": "cancel_unknown", "mark_record_cancelled": False, "allow_remove_record": False, "label": "unknown", "error_code": "cancel_outcome_unknown"}
+        if ps == "cancelled":
+            return {"next_state": "cancelled", "mark_record_cancelled": True, "allow_remove_record": True, "label": "cancelled", "error_code": ""}
+        if ps == "done":
+            return {"next_state": "terminal_preserved", "mark_record_cancelled": False, "allow_remove_record": True, "label": "finished", "error_code": ""}
+        if ps == "failed":
+            return {"next_state": "terminal_preserved", "mark_record_cancelled": False, "allow_remove_record": True, "label": "failed", "error_code": ""}
+        if ps == "cancelling":
+            return {"next_state": "cancelling", "mark_record_cancelled": False, "allow_remove_record": False, "label": "cancelling", "error_code": ""}
+        if ps in ("admitted", "running"):
+            return {"next_state": "active", "mark_record_cancelled": False, "allow_remove_record": False, "label": "running", "error_code": ""}
+        return {"next_state": "cancel_unknown", "mark_record_cancelled": False, "allow_remove_record": False, "label": "unknown", "error_code": "cancel_outcome_unknown"}
+    raise ValueError(f"invalid cancel event: {ev}")
+
+
+def _handle_observe_state(p):
+    ls = str(p.get("lookup_status") or "pending_or_unknown")
+    ps = str(p.get("platform_state") or "")
+    has_r = bool(p.get("has_receipt", False))
+    rts = str(p.get("receipt_terminal_state") or "")
+    rps = bool(p.get("receipt_proof_satisfied", False))
+    if has_r:
+        if rts == "done":
+            return {"status_word": "finished" if rps else "failed", "is_terminal": True}
+        if rts == "failed":
+            return {"status_word": "failed", "is_terminal": True}
+        if rts == "cancelled":
+            return {"status_word": "cancelled", "is_terminal": True}
+        return {"status_word": "unknown", "is_terminal": False}
+    if ls != "admitted":
+        return {"status_word": "unknown", "is_terminal": False}
+    if ps in ("admitted", "running", "cancelling"):
+        return {"status_word": "running", "is_terminal": False}
+    if ps == "done":
+        return {"status_word": "finished", "is_terminal": True}
+    if ps == "failed":
+        return {"status_word": "failed", "is_terminal": True}
+    if ps == "cancelled":
+        return {"status_word": "cancelled", "is_terminal": True}
+    return {"status_word": "unknown", "is_terminal": False}
+
+
 _HANDLERS = {
     "exec.admit": _handle_admit,
     "exec.admission_step": _handle_admission_step,
     "exec.evaluate_completion": _handle_completion,
     "exec.delivery_ack": _handle_delivery_ack,
     "exec.supervisor_register": _handle_supervisor_register,
+    "exec.cancel_step": _handle_cancel_step,
+    "exec.observe_state": _handle_observe_state,
 }
 
 

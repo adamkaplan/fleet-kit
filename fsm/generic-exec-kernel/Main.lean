@@ -33,7 +33,9 @@ private def helloJson : Json :=
       Json.str "exec.admission_step",
       Json.str "exec.evaluate_completion",
       Json.str "exec.delivery_ack",
-      Json.str "exec.supervisor_register"
+      Json.str "exec.supervisor_register",
+      Json.str "exec.cancel_step",
+      Json.str "exec.observe_state"
     ])
   ]
 
@@ -316,12 +318,67 @@ private def handleSupervisorRegister (p : Json) : Except String Json := do
     ("takeover_applied", Json.bool dec.takeoverApplied)
   ])
 
+private def parseCancelState : String -> Except String CancelState
+  | "active" => pure .active
+  | "cancelling" => pure .cancelling
+  | "cancel_unknown" => pure .cancelUnknown
+  | "cancelled" => pure .cancelled
+  | "terminal_preserved" => pure .terminalPreserved
+  | other => throw s!"invalid cancel_state: {other}"
+
+private def cancelStateStr : CancelState -> String
+  | .active => "active"
+  | .cancelling => "cancelling"
+  | .cancelUnknown => "cancel_unknown"
+  | .cancelled => "cancelled"
+  | .terminalPreserved => "terminal_preserved"
+
+private def handleCancelStep (p : Json) : Except String Json := do
+  let state ← parseCancelState ((p.getObjValAs? String "state").toOption.getD "active")
+  let evName ← p.getObjValAs? String "event"
+  let event : CancelEvent ← match evName with
+    | "cancel_reply_lost" => pure .cancelReplyLost
+    | "cancel_rejected" => pure (.cancelRejected ((p.getObjValAs? String "error_code").toOption.getD ""))
+    | "cancel_confirmed" =>
+        pure (.cancelConfirmed
+          (← p.getObjValAs? String "platform_state")
+          ((p.getObjValAs? Bool "terminal_preserved").toOption.getD false))
+    | "lookup_observed" =>
+        pure (.lookupObserved
+          (← p.getObjValAs? String "lookup_status")
+          ((p.getObjValAs? String "platform_state").toOption.getD ""))
+    | other => throw s!"invalid cancel event: {other}"
+  let dec := decideCancelStep { state, event }
+  pure (Json.mkObj [
+    ("next_state", Json.str (cancelStateStr dec.nextState)),
+    ("mark_record_cancelled", Json.bool dec.markRecordCancelled),
+    ("allow_remove_record", Json.bool dec.allowRemoveRecord),
+    ("label", Json.str dec.label),
+    ("error_code", Json.str dec.errorCode)
+  ])
+
+private def handleObserveState (p : Json) : Except String Json := do
+  let lookupStatus := (p.getObjValAs? String "lookup_status").toOption.getD "pending_or_unknown"
+  let platformState := (p.getObjValAs? String "platform_state").toOption.getD ""
+  let hasReceipt := (p.getObjValAs? Bool "has_receipt").toOption.getD false
+  let receiptTerminalState := (p.getObjValAs? String "receipt_terminal_state").toOption.getD ""
+  let receiptProofSatisfied := (p.getObjValAs? Bool "receipt_proof_satisfied").toOption.getD false
+  let dec := decideObserveState {
+    lookupStatus, platformState, hasReceipt, receiptTerminalState, receiptProofSatisfied
+  }
+  pure (Json.mkObj [
+    ("status_word", Json.str dec.statusWord),
+    ("is_terminal", Json.bool dec.isTerminal)
+  ])
+
 private def dispatchMethod (method : String) (params : Json) : Except String Json :=
   if method == "exec.admit" then handleAdmit params
   else if method == "exec.admission_step" then handleAdmissionStep params
   else if method == "exec.evaluate_completion" then handleCompletion params
   else if method == "exec.delivery_ack" then handleDeliveryAck params
   else if method == "exec.supervisor_register" then handleSupervisorRegister params
+  else if method == "exec.cancel_step" then handleCancelStep params
+  else if method == "exec.observe_state" then handleObserveState params
   else throw s!"unknown method: {method}"
 
 private def handleLine (line : String) : Json × Bool :=
@@ -338,7 +395,8 @@ private def handleLine (line : String) : Json × Bool :=
           else if method == "kernel.shutdown" then (okResp id Json.null, true)
           else if method == "exec.admit" || method == "exec.admission_step" ||
                   method == "exec.evaluate_completion" || method == "exec.delivery_ack" ||
-                  method == "exec.supervisor_register" then
+                  method == "exec.supervisor_register" || method == "exec.cancel_step" ||
+                  method == "exec.observe_state" then
             match dispatchMethod method params with
             | .ok r => (okResp id r, false)
             | .error e => (errResp id (-32602) "Invalid params" (some e), false)

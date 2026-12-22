@@ -121,6 +121,8 @@ class TestGenericExecClient(Base):
             "exec.evaluate_completion": ec.decide_completion,
             "exec.delivery_ack": ec.decide_delivery_ack,
             "exec.supervisor_register": ec.decide_supervisor_register,
+            "exec.cancel_step": ec.decide_cancel_step,
+            "exec.observe_state": ec.decide_observe_state,
         }
         for vec in vectors:
             with self.subTest(vector=vec["id"]):

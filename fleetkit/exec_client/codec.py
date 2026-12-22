@@ -606,3 +606,37 @@ def validate_result_receipt(obj: object) -> dict:
         ):
             raise CodecError("invalid_brief_digest", "invalid artifact field values in result receipt")
     return dict(obj)
+
+
+def validate_cancel_response(obj: object) -> dict:
+    """Strictly validate a `POST /v1/work/admissions/<work_id>/cancel` response."""
+    if not isinstance(obj, dict):
+        raise CodecError("missing_required_field", "cancel response must be a JSON object")
+    decision = obj.get("decision")
+    if decision == "apply_cancel":
+        wid = obj.get("work_id")
+        state = obj.get("state")
+        tp = obj.get("terminal_preserved")
+        cids = obj.get("cancelled_ids")
+        if not (isinstance(wid, str) and _ID_RE.fullmatch(wid)):
+            raise CodecError("missing_required_field", "invalid work_id in cancel response")
+        if not (isinstance(state, str) and state in _WORK_LIFECYCLE_STATES):
+            raise CodecError("invalid_state_transition", "invalid state in cancel response")
+        if not isinstance(tp, bool):
+            raise CodecError("missing_required_field", "terminal_preserved must be boolean in cancel response")
+        if not isinstance(cids, list) or not all(isinstance(x, str) for x in cids):
+            raise CodecError("missing_required_field", "cancelled_ids must be a list of strings")
+        return {
+            "decision": "apply_cancel",
+            "work_id": wid,
+            "state": state,
+            "terminal_preserved": tp,
+            "cancelled_ids": list(cids),
+            "error_code": str(obj.get("error_code") or ""),
+        }
+    if decision == "reject":
+        err = obj.get("error_code")
+        if not isinstance(err, str) or not err.strip():
+            raise CodecError("missing_required_field", "missing error_code in reject cancel response")
+        return {"decision": "reject", "error_code": err}
+    raise CodecError("invalid_state_transition", "invalid decision in cancel response")

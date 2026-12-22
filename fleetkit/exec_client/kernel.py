@@ -149,3 +149,33 @@ def decide_supervisor_register(params: dict, binary: str | None = None, expected
     ):
         raise KernelError("invalid exec.supervisor_register response shape")
     return dict(res)
+
+
+_CANCEL_STATES = frozenset({"active", "cancelling", "cancel_unknown", "cancelled", "terminal_preserved"})
+_OBSERVE_WORDS = frozenset({"running", "finished", "failed", "cancelled", "unknown"})
+
+
+def decide_cancel_step(params: dict, binary: str | None = None, expected_sha256: str | None = None) -> dict:
+    """Call compiled Lean `exec.cancel_step` and validate the response shape strictly."""
+    res = _call_serialized("exec.cancel_step", params, binary=binary, expected_sha256=expected_sha256)
+    if set(res.keys()) != {"next_state", "mark_record_cancelled", "allow_remove_record", "label", "error_code"}:
+        raise KernelError("unexpected keys in exec.cancel_step response")
+    if (
+        res.get("next_state") not in _CANCEL_STATES
+        or not isinstance(res.get("mark_record_cancelled"), bool)
+        or not isinstance(res.get("allow_remove_record"), bool)
+        or not isinstance(res.get("label"), str)
+        or not isinstance(res.get("error_code"), str)
+    ):
+        raise KernelError("invalid exec.cancel_step response shape")
+    return dict(res)
+
+
+def decide_observe_state(params: dict, binary: str | None = None, expected_sha256: str | None = None) -> dict:
+    """Call compiled Lean `exec.observe_state` and validate the response shape strictly."""
+    res = _call_serialized("exec.observe_state", params, binary=binary, expected_sha256=expected_sha256)
+    if set(res.keys()) != {"status_word", "is_terminal"}:
+        raise KernelError("unexpected keys in exec.observe_state response")
+    if res.get("status_word") not in _OBSERVE_WORDS or not isinstance(res.get("is_terminal"), bool):
+        raise KernelError("invalid exec.observe_state response shape")
+    return dict(res)
