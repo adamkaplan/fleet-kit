@@ -616,6 +616,8 @@ Lane sums after ask #1695 (31 Oct 2026, computed from the macOS seconds above, n
 
 When `TOKEN_MINT_BEARER` (>= 32 characters) is set on the token service, the caller is authenticated by that shared secret (`Authorization: Bearer <secret>`, or `X-Caller-Token`) instead of the cluster TokenReview, which is not called. The static caller is the operator account only: it cannot mint the `lander` role. The secret is compared in constant time and never logged. A shorter value fails closed (503; the service exits at startup). Unset keeps the TokenReview.
 
+For the `aca-lander` cloud-identity caller (no shared secret), set `TOKEN_MINT_LANDER_JWKS_URL` (fixed `https://` URL), `TOKEN_MINT_LANDER_ISSUER`, `TOKEN_MINT_LANDER_TENANT_ID`, `TOKEN_MINT_LANDER_AUDIENCE`, `TOKEN_MINT_LANDER_OID`, and `TOKEN_MINT_LANDER_REPOS` (comma-separated `OWNER/NAME` allowlist; any empty/malformed/wildcard entry fails closed). Tokens must be `RS256` with exact `iss`, `tid`, `aud`, `oid`, and finite `exp`/`nbf`/`iat`, verified via `openssl` over pipes (no files written) against the cached HTTPS JWKS (with single-flight coalescing and refresh cooldown). Missing/invalid settings or a JWKS outage refuse `aca-lander` only; existing callers are unchanged.
+
 ## The vault block (ask #1427)
 
 Cause: when the vault's firewall refused this machine's address, every caller started its own `az keyvault secret show`. The three callers are the cluster launch, each pass of the reaper loop (every minute) and each token mint. Nothing told a later caller that the answer was already known, so about ten vault calls were in flight at once, each took tens of seconds to fail, and the same refusals were repeated for hours.

@@ -12,7 +12,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 
 # git-lfs: the binary only, no system-wide LFS filter (a global LFS filter is required-mode and breaks clones made before lfs.url is set; repos register LFS locally).
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl gnupg git openssh-client python3 python3-pip python3-venv \
+      ca-certificates curl gnupg git openssh-client openssl python3 python3-pip python3-venv \
       xz-utils sudo iptables jq procps git-lfs \
  && install -m 0755 -d /etc/apt/keyrings \
  && curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc \

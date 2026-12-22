@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from support.core import Base   # noqa: E402
 from support.loader import sb   # noqa: E402
 from test_stop_final_message import StopWorld, TOKEN   # noqa: E402
 
@@ -19,7 +20,7 @@ NAME = "cp-2393r"
 LIMIT = sb.load_module("cloud_worker").bind(sb.__dict__)._retired().END_LOG_CHARS   # the clip under test, never a number of this file
 
 
-class TestEndOnAsk(unittest.TestCase):
+class TestEndOnAsk(Base):
     def end(self, code=0, log=None, record_extra=None, post=None, mutant=False, run_json=True, final="my final words", run_logs=None, notes=None, visibility=({"private": True},)):
         """(the posts made as [(issue, body, repo)], the audit events) of cmd_retire for a fake pod."""
         w = StopWorld(self)
@@ -411,7 +412,7 @@ class TestEndOnAsk(unittest.TestCase):
         self.assertIn("cloud.end_post_failed", events)
 
 
-class TestLaunchRecordsTheAsk(unittest.TestCase):
+class TestLaunchRecordsTheAsk(Base):
     """The launch is what gives the end post its ask: the cloud record carries `issue` (the real `_launch`, stubbed at its edges as test_first_push_notice does)."""
 
     def launched(self, issue):
@@ -436,7 +437,7 @@ if __name__ == "__main__":
     unittest.main()
 
 
-class TestNotesAndRunLogsTogether(unittest.TestCase):
+class TestNotesAndRunLogsTogether(Base):
     """A pod with BOTH a notes tail (#2426/#2435, in the last message) and run logs: each part is posted once."""
     end = TestEndOnAsk.end   # the same fake pod
     HEADER = "[last lines of /work/.pod-notes.log, untrusted text]"
