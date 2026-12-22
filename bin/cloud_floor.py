@@ -2387,13 +2387,15 @@ def floor_watch_sync(state_dir, records, engine=None):
         sid = found.get("session", work_id)
         records.append({"worker": name, "backend": "floor", "work_id": work_id, "session": sid, "repo": repo, "floor_state": v_state, "virtual": True})
         if v_state != "unknown" and v_state not in FINISHED_STATES:
-            if not _not_author(found.get("mode"), found.get("agent")):
-                live_rows.append(_live_row(records[-1], found, v_state))
-            elif str(work_id).startswith("ct-") or str(sid).startswith("ct-"):
+            if str(work_id).startswith("ct-") or str(sid).startswith("ct-"):
                 row = _live_row(records[-1], found, v_state)
+                raw_mode = found.get("mode")
+                row["mode"] = raw_mode.strip() if isinstance(raw_mode, str) and raw_mode.strip() else "unknown"
                 row["untracked"] = True
                 row["summary"] = "%s, not tracked here" % v_state
                 live_rows.append(row)
+            elif not _not_author(found.get("mode"), found.get("agent")):
+                live_rows.append(_live_row(records[-1], found, v_state))
     _write_floor_live(state_dir, {"sessions": live_rows})
     return records
 

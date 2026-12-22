@@ -2026,6 +2026,8 @@ class TestFloorAuthority(FloorCase):
         rows = [
             {"session_id": "ct-widget-api-p7xy", "repo": "acme-org/widget-service", "ref": "main",
              "mode": "orchestrator", "state": "running", "round_num": 5, "updated_at": "2026-12-22T04:00:00Z"},
+            {"session_id": "ct-widget-nomode-p2cd", "repo": "acme-org/widget-service", "ref": "main",
+             "state": "running", "round_num": 2, "updated_at": "2026-12-22T04:00:00Z"},
             {"session_id": "ct-widget-old-p1ab", "repo": "acme-org/widget-service", "ref": "main",
              "mode": "orchestrator", "state": "retired", "round_num": 1, "updated_at": "2026-12-21T04:00:00Z"},
         ]
@@ -2034,12 +2036,18 @@ class TestFloorAuthority(FloorCase):
              mock.patch.object(sb, "floor_get", lambda path: {"sessions": rows}):
             self.floor.floor_watch_sync(self.state, records, None)
         body = json.loads((Path(str(self.state)) / "floor-live.json").read_text())
-        self.assertEqual([r["name"] for r in body["sessions"]], ["ct-widget-api-p7xy"])
-        row = body["sessions"][0]
+        by_name = {r["name"]: r for r in body["sessions"]}
+        self.assertEqual(sorted(by_name), ["ct-widget-api-p7xy", "ct-widget-nomode-p2cd"])
+        row = by_name["ct-widget-api-p7xy"]
         self.assertEqual(row["session"], "ct-widget-api-p7xy")
         self.assertEqual(row["state"], "running")
+        self.assertEqual(row["mode"], "orchestrator")
         self.assertTrue(row.get("untracked"))
         self.assertEqual(row["summary"], "running, not tracked here")
+        row_nm = by_name["ct-widget-nomode-p2cd"]
+        self.assertEqual(row_nm["mode"], "unknown")
+        self.assertTrue(row_nm.get("untracked"))
+        self.assertEqual(row_nm["summary"], "running, not tracked here")
 
         # 2. Running bin/fleet-switchboard by path from another directory (no PYTHONPATH) loads cloud_floor cleanly
         sb_path = str((REPO / "bin" / "fleet-switchboard").resolve())
