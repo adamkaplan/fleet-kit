@@ -40,7 +40,7 @@ if str(REPO_ROOT) not in sys.path:
 if str(REPO_ROOT / "bin") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "bin"))
 
-from support.core import Base
+from support.core import Base, sb
 from fleetkit import exec_client as ec
 
 _REAL_BIN = REPO_ROOT / "fsm" / "generic-exec-kernel" / ".lake" / "build" / "bin" / "fleet-generic-exec-kernel"
@@ -750,3 +750,87 @@ class TestExecClientLifecycle(Base):
 
             # Absent key -> "unknown"
             self.assertEqual(ec.observe_http_work(transport=transport, idempotency_key="idem_obs_absent")["status"], "unknown")
+
+    def test_cloud_floor_http_hooks_read_status_retire_and_rollback(self):
+        import importlib.machinery
+        import importlib.util
+
+        plat, base_url = self._start_platform()
+        transport = ec.ExecHttpTransport(base_url=base_url, token_provider=lambda: TEST_TOKEN, max_retries=0)
+        with tempfile.TemporaryDirectory() as td:
+            sub_store = ec.SubmissionStore(Path(td) / "submissions.json")
+            client = ec.ExecHttpClient(transport=transport, store=sub_store)
+            spec, _ = ec.prepare_direct_launch(
+                role_name="policy-auditor",
+                operation_id="op_cf_1",
+                idempotency_key="idem_cf_1",
+                repo="acme-org/widget-service",
+                ref="main",
+                brief_text="Cloud floor lifecycle test.",
+                deadline_epoch_s=1797876000,
+                supervisor_delivery_target="supervisor-alpha",
+            )
+            sub = client.submit(spec, "direct:10:acme-owner:12:caller-alpha:9:idem_cf_1")
+            wid = sub["work_id"]
+
+            tok_file = Path(td) / "floor.token"
+            tok_file.write_text(TEST_TOKEN + "\n", encoding="utf-8")
+            os.chmod(tok_file, 0o600)
+
+            cw = sb.load_module("cloud_worker").bind(vars(sb))
+            cf = cw.cloud_floor
+            state_dir = Path(td) / "state"
+            state_dir.mkdir()
+
+            rec = {
+                "worker": "w-http-1",
+                "backend": "floor",
+                "exec_transport": "http",
+                "exec_idempotency_key": "idem_cf_1",
+                "work_id": wid,
+                "session": "ses_0123456789abcdef",
+                "runtime_id": "floor/ses_0123456789abcdef",
+                "url": cf.ENDPOINT_URL,
+                "repo": "acme-org/widget-service",
+                "branch": "",
+                "base": "main",
+                "agent": "coder",
+                "idle_deadline": "2026-12-22T05:00:00Z",
+                "hard_deadline": "2026-12-22T12:00:00Z",
+            }
+            cw.save_record(str(state_dir), rec)
+            env = {
+                "CW_FLOOR_EXEC_HTTP": "1",
+                "CW_FLOOR_EXEC_BASE_URL": base_url,
+                "CW_FLOOR_TOKEN_FILE": str(tok_file),
+            }
+            with mock.patch.dict(os.environ, env), \
+                 mock.patch.object(cf, "env_of", return_value=env):
+                # 1. _status_floor reports clear word "running"
+                lines, rows = cf._status_floor([rec])
+                self.assertEqual(rows[0]["state"], "running")
+                self.assertIn("state running", lines[0])
+
+                # 2. _read_floor prints clear word "running"
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = cf._read_floor(types.SimpleNamespace(name="w-http-1", limit=20), rec)
+                self.assertEqual(rc, 0)
+                self.assertIn("state running", buf.getvalue())
+
+                # 3. rollback_to_pane on lost cancel reply keeps record & sets cancel_unknown
+                plat.keep_cancelling_on_next_cancel = True
+                plat.drop_next_cancel_reply = True
+                rb1 = cf.rollback_to_pane(str(state_dir), "w-http-1", "pane-1")
+                self.assertFalse(rb1["rolled_back"])
+                self.assertEqual(rb1["state"], "unknown")
+                kept = cw.load_record(str(state_dir), "w-http-1")
+                self.assertIsNotNone(kept)
+                self.assertEqual(kept["exec_cancel_state"], "cancel_unknown")
+
+                # 4. Once platform confirms cancelled, rollback_to_pane checks lookup & removes record
+                plat.admissions[wid]["state"] = "cancelled"
+                rb2 = cf.rollback_to_pane(str(state_dir), "w-http-1", "pane-1")
+                self.assertTrue(rb2["rolled_back"])
+                self.assertEqual(rb2["state"], "cancelled")
+                self.assertIsNone(cw.load_record(str(state_dir), "w-http-1"))

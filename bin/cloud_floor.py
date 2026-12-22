@@ -1000,7 +1000,50 @@ def _line(message, limit=4000):
     if not isinstance(message, dict): return scrub(message, limit)
     return scrub("%s: %s" % (str(message.get("role") or message.get("type") or "?")[:20], message.get("text") or ""), limit)
 
+def _exec_http_lifecycle_transport(env=None):
+    """Build an `ExecHttpTransport` and optional `SupervisorReceiptStore` when `CW_FLOOR_EXEC_HTTP` is on."""
+    from fleetkit.exec_client import SupervisorReceiptStore
+    from fleetkit.exec_client.floor_adapter import build_exec_http_transport
+    source = env_of() if env is None else env
+    token_provider, auth_scheme = _exec_http_token_and_scheme(source)
+    tr = build_exec_http_transport(token_provider=token_provider, auth_scheme=auth_scheme, env=source)
+    sup_store = None
+    try:
+        state_dir = Path(str(D["H"]["state_dir_path"]()))
+        store_path = state_dir / "exec_supervisor_receipts.json"
+        if store_path.is_file() or (state_dir / "exec_supervisor_receipts.archive.jsonl").is_file():
+            sup_store = SupervisorReceiptStore(store_path)
+    except Exception:
+        sup_store = None
+    return tr, sup_store
+
+
 def _read_floor(args, record):
+    if is_exec_http(record):
+        from fleetkit.exec_client.floor_adapter import exec_http_transport_enabled
+        if not exec_http_transport_enabled(env_of()):
+            require_legacy_floor_record(record, "read/observe", args.name)
+        from fleetkit.core.kernel_client import KernelError
+        from fleetkit.exec_client import CodecError, TransportError, observe_http_work
+        try:
+            tr, sup_store = _exec_http_lifecycle_transport()
+            obs = observe_http_work(
+                transport=tr,
+                idempotency_key=str(record.get("exec_idempotency_key") or ""),
+                receipt_store=sup_store,
+                work_id=str(record.get("work_id") or ""),
+            )
+        except (D["Refusal"], TransportError, CodecError, KernelError) as err:
+            raise D["H"]["LaunchError"]("%s: %s" % (args.name, scrub(err, 120))) from None
+        print(scrub("floor: state %s, resolved_rev %s" % (obs["status"], obs.get("resolved_rev") or "")))
+        if obs.get("summary"):
+            print(scrub("summary: " + str(obs["summary"]), 4000))
+        if obs.get("error_code"):
+            print(scrub("error: " + str(obs["error_code"]), 4000))
+        rcpt = obs.get("receipt")
+        if isinstance(rcpt, dict) and rcpt.get("artifacts"):
+            print("artifacts: " + scrub(json.dumps(rcpt["artifacts"], sort_keys=True), 4000))
+        return D["H"]["EXIT_OK"]
     require_legacy_floor_record(record, "read/observe", args.name)
     limit = max(1, min(int(args.limit), 200))
     who = floor_who()
@@ -1028,8 +1071,31 @@ def _status_floor(records):
                "idle_deadline": record.get("idle_deadline"), "hard_deadline": record.get("hard_deadline")}
         if is_exec_http(record):
             row["exec_transport"] = "http"
-            row["state"] = "exec_http_unsupported"
-            lines.append("      cloud %s: Floor exec_transport=http session %s (observe is not supported yet)" % (record["worker"], record.get("session")))
+            from fleetkit.exec_client.floor_adapter import exec_http_transport_enabled
+            if not exec_http_transport_enabled(env_of()):
+                row["state"] = "exec_http_unsupported"
+                lines.append("      cloud %s: Floor exec_transport=http session %s (observe is not supported yet)" % (record["worker"], record.get("session")))
+                rows.append(row)
+                continue
+            from fleetkit.core.kernel_client import KernelError
+            from fleetkit.exec_client import CodecError, TransportError, observe_http_work
+            try:
+                tr, sup_store = _exec_http_lifecycle_transport()
+                obs = observe_http_work(
+                    transport=tr,
+                    idempotency_key=str(record.get("exec_idempotency_key") or ""),
+                    receipt_store=sup_store,
+                    work_id=str(record.get("work_id") or ""),
+                )
+                row["state"] = obs["status"]
+                row["resolved_rev"] = obs.get("resolved_rev") or ""
+                row["result_id"] = obs.get("result_id") or ""
+                lines.append("      cloud %s: Floor session %s, state %s, resolved_rev %s" % (
+                    record["worker"], record.get("session"), scrub(obs["status"], 40), scrub(obs.get("resolved_rev") or "-", 40)))
+            except (D["Refusal"], TransportError, CodecError, KernelError) as err:
+                row["state"] = "unknown"
+                row["problem"] = scrub(err, 100)
+                lines.append("      cloud %s: Floor session %s, state unknown (%s)" % (record["worker"], record.get("session"), scrub(err, 100)))
             rows.append(row)
             continue
         try:
@@ -1049,6 +1115,49 @@ def _status_floor(records):
 def _retire_floor(args, runner, now, record):
     H = D["H"]
     LaunchError = H["LaunchError"]
+    if is_exec_http(record):
+        from fleetkit.exec_client.floor_adapter import exec_http_transport_enabled
+        if not exec_http_transport_enabled(env_of()):
+            require_legacy_floor_record(record, "retire/cancel", args.name)
+        engine, state, _ = H["build_engine"](runner, now, "cli")
+        kind = H["gates_caller_kind"](runner, now)
+        if not D["_may_retire"](kind, record):
+            D["_audit"](engine, "cloud.retire_refused", args.name, {"why": scrub(kind[1], 120)})
+            raise LaunchError("refused: only the operator, the Chief of Staff or %s's own boss may retire it" % args.name)
+        if args.undo:
+            raise LaunchError("a Floor worker's session is cancelled once retired: there is nothing to undo")
+        reason = " ".join(re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", args.reason or "").split())[:200] or "finished"
+        from fleetkit.core.kernel_client import KernelError
+        from fleetkit.exec_client import CodecError, TransportError, cancel_http_work, reconcile_cancel_http_work
+        try:
+            tr, _ = _exec_http_lifecycle_transport()
+            prior_cancel = str(record.get("exec_cancel_state") or "active")
+            idem_key = str(record.get("exec_idempotency_key") or "")
+            if prior_cancel in ("cancel_unknown", "cancelling") and idem_key:
+                res = reconcile_cancel_http_work(transport=tr, idempotency_key=idem_key, prior_state=prior_cancel)
+            else:
+                res = cancel_http_work(transport=tr, work_id=str(record.get("work_id") or ""), idempotency_key=idem_key, prior_state=prior_cancel)
+        except (D["Refusal"], TransportError, CodecError, KernelError) as err:
+            raise LaunchError("%s: %s" % (args.name, scrub(err, 120))) from None
+        dec = res["decision"]
+        if not dec["allow_remove_record"]:
+            record["exec_cancel_state"] = dec["next_state"]
+            D["save_record"](state, record)
+            D["_audit"](engine, "cloud.cancel_recorded", args.name, {"state": dec["next_state"], "backend": "floor", "exec_transport": "http"})
+            print("%s: cancellation state is %s (not confirmed cancelled): record kept; `%s retire %s` again to check" % (args.name, dec["label"], H["PROG"], args.name))
+            return H["EXIT_ERROR"]
+        if dec["mark_record_cancelled"]:
+            record["exec_cancel_state"] = "cancelled"
+        D["_audit"](engine, "cloud.stopped", args.name, {"exit": 0, "reason": reason, "runtime_id": record.get("runtime_id"), "backend": "floor", "exec_transport": "http", "final_state": dec["label"]})
+        D["_final_message"](engine, state, record, args.name, reason, None)
+        D["_registry_note"](engine, "retire", state, args.name, reason)
+        D["_keep_boss"](state, record)
+        D["remove_record"](state, args.name)
+        if switchboard_authority() == "cluster":
+            try: call_switchboard_v1("/v1/cloud-record", {"worker": args.name, "delete": True, "reason": reason})
+            except FloorError as err: _warn("cluster copy of the %s record was not deleted" % args.name, err)
+        print("%s is retired (Floor session %s %s)" % (args.name, record.get("session"), dec["label"]))
+        return H["EXIT_OK"]
     require_legacy_floor_record(record, "retire/cancel", args.name)
     engine, state, _ = H["build_engine"](runner, now, "cli")
     kind = H["gates_caller_kind"](runner, now)
@@ -1134,7 +1243,38 @@ def rollback_to_pane(state, name, pane_id, cancel_fn=None):
     """Rollback of a cloud orchestrator to a local pane: cancel its Floor session, remove the record once retired, name the pane."""
     record = D["load_record"](state, name)
     if record is not None and is_exec_http(record):
-        return {"worker": name, "pane": pane_id, "rolled_back": False, "error": "cancel is not supported yet for exec_transport=http"}
+        from fleetkit.exec_client.floor_adapter import exec_http_transport_enabled
+        if cancel_fn is None and not exec_http_transport_enabled(env_of()):
+            return {"worker": name, "pane": pane_id, "rolled_back": False, "error": "cancel is not supported yet for exec_transport=http"}
+        from fleetkit.core.kernel_client import KernelError
+        from fleetkit.exec_client import CodecError, TransportError, cancel_http_work, reconcile_cancel_http_work
+        try:
+            if cancel_fn is not None:
+                res = cancel_fn(record)
+            else:
+                tr, _ = _exec_http_lifecycle_transport()
+                prior_cancel = str(record.get("exec_cancel_state") or "active")
+                idem_key = str(record.get("exec_idempotency_key") or "")
+                if prior_cancel in ("cancel_unknown", "cancelling") and idem_key:
+                    res = reconcile_cancel_http_work(transport=tr, idempotency_key=idem_key, prior_state=prior_cancel)
+                else:
+                    res = cancel_http_work(transport=tr, work_id=str(record.get("work_id") or ""), idempotency_key=idem_key, prior_state=prior_cancel)
+        except (D["Refusal"], TransportError, CodecError, KernelError) as err:
+            return {"worker": name, "pane": pane_id, "rolled_back": False, "error": scrub(err, 120)}
+        dec = (res or {}).get("decision") if isinstance(res, dict) else None
+        if not isinstance(dec, dict) or not dec.get("allow_remove_record"):
+            if isinstance(dec, dict) and dec.get("next_state"):
+                record["exec_cancel_state"] = dec["next_state"]
+                D["save_record"](state, record)
+            return {
+                "worker": name,
+                "pane": pane_id,
+                "rolled_back": False,
+                "state": (dec or {}).get("label", "unknown"),
+                "error": (dec or {}).get("error_code", "cancel_outcome_unknown"),
+            }
+        D["remove_record"](state, name)
+        return {"worker": name, "pane": pane_id, "rolled_back": True, "state": dec.get("label", "cancelled")}
     if record is not None and is_floor(record):
         cancel = cancel_fn or (lambda rec: _call(transport().cancel, floor_who(), rec["work_id"], cancel_key(rec["session"], int(rec.get("seq", 1)) + 1),
                                                  int(rec.get("seq", 1)) + 1))
