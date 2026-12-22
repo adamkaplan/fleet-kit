@@ -309,7 +309,8 @@ class TestExecMultiArtifact(Base):
         # Make candidate.bundle fail transiently (503) on tick 1; report.md succeeds on tick 1!
         self.srv.fail_path_transient.add(cb["expected_blob_path"])
 
-        rcpt = self._receipt([cb["artifact"], rm["artifact"]], resolved_rev=cb["artifact"]["head_sha"])
+        # Receipt resolved_rev is base_sha (!= head_sha): wake MUST prefer git_bundle.head_sha!
+        rcpt = self._receipt([cb["artifact"], rm["artifact"]], resolved_rev=cb["artifact"]["base_sha"])
         from fleetkit.exec_client.codec import blob_receipt_path
         self.srv.blobs[blob_receipt_path("sup-laptop-main", 1)] = json.dumps(rcpt).encode("utf-8")
 
@@ -347,7 +348,8 @@ class TestExecMultiArtifact(Base):
         self.assertEqual(t1["delivered"], 1)
         self.assertEqual(sent[0][0], "req-lane")
         self.assertIn("report.md", sent[0][1])
-        self.assertIn(cb["artifact"]["head_sha"], sent[0][1])
+        self.assertIn(f"commit={cb['artifact']['head_sha']}", sent[0][1])
+        self.assertIn(f"base={cb['artifact']['base_sha']}", sent[0][1])
         # Pending artifacts file should contain ONLY candidate.bundle (not already-fetched report.md).
         pdoc = json.loads((state_dir / "exec-pending-artifacts.json").read_text(encoding="utf-8"))
         pent = pdoc["pending"][rcpt["result_id"]]

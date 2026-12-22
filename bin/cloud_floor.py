@@ -3084,7 +3084,7 @@ class ExecSupervisorRunner:
             pending_arts = []
             omitted_arts = []
             arts = rcpt.get("artifacts") if isinstance(rcpt.get("artifacts"), list) else []
-            commit_sha = str(rcpt.get("resolved_rev") or "")
+            commit_sha = ""
             base_sha = ""
             for a in arts:
                 if isinstance(a, dict) and a.get("kind") == "git_bundle":
@@ -3092,6 +3092,8 @@ class ExecSupervisorRunner:
                         commit_sha = str(a.get("head_sha") or "")
                     if not base_sha and a.get("base_sha"):
                         base_sha = str(a.get("base_sha") or "")
+            if not commit_sha:
+                commit_sha = str(rcpt.get("resolved_rev") or "")
             if arts and time.monotonic() < batch_fetch_deadline:
                 art_tr = _short_artifact_transport(batch_fetch_deadline)
                 if art_tr is not None:
@@ -3107,6 +3109,10 @@ class ExecSupervisorRunner:
                     omitted_arts = list(multi_res["omitted"])
                 else:
                     pending_arts = [a for a in arts if isinstance(a, dict) and a.get("omitted") is not True]
+                    omitted_arts = [
+                        {"artifact_path": str(a.get("path") or ""), "reason": str(a.get("omitted_reason") or "omitted")}
+                        for a in arts if isinstance(a, dict) and a.get("omitted") is True
+                    ]
             elif arts:
                 pending_arts = [a for a in arts if isinstance(a, dict) and a.get("omitted") is not True]
                 omitted_arts = [
@@ -3296,12 +3302,14 @@ class ExecSupervisorRunner:
                         rem_p = list(multi_res["pending"])
                         om_p = list(multi_res["omitted"])
                         if saved_p or dmg_p or om_p:
-                            c_sha = str(p_rcpt.get("resolved_rev") or "")
+                            c_sha = ""
                             b_sha = ""
                             for x in multi_res["fetched"]:
                                 if x.get("kind") == "git_bundle":
                                     c_sha = c_sha or str(x.get("head_sha") or "")
                                     b_sha = b_sha or str(x.get("base_sha") or "")
+                            if not c_sha:
+                                c_sha = str(p_rcpt.get("resolved_rev") or "")
                             follow_msg = _format_exec_result_wake(
                                 p_rcpt,
                                 p_rec,
