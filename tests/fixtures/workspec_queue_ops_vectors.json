@@ -1,0 +1,177 @@
+{
+  "schema": "workspec.queue_ops_vectors.v2",
+  "description": "Shared wire-format vectors between FleetKit (kit-exec-proxy) and Floor (floor-queue-ops) for #2589 pure Queue+Blob laptop generic execution.",
+  "queue_inline_admit": {
+    "envelope": {
+      "op": "admit",
+      "schema": "workspec.envelope.v1",
+      "spec": {
+        "authority": {
+          "delegation": {
+            "allowed": false,
+            "max_children": 0,
+            "max_depth": 0
+          },
+          "effect_class": "read_only",
+          "egress_profile": "llm_only",
+          "landing_policy": "none",
+          "preview_access": false,
+          "repo_access": "read"
+        },
+        "brief": {
+          "bytes": 11,
+          "sha256": "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9",
+          "text": "hello world"
+        },
+        "client_label": "policy-auditor",
+        "idempotency_key": "idem_vec_001",
+        "limits": {
+          "deadline_epoch_s": 1900000000,
+          "max_brief_bytes": 65536,
+          "max_seats": 1,
+          "timeout_seconds": 1800
+        },
+        "operation_id": "op_vec_001",
+        "proof_requirement": "turn_evidence",
+        "schema": "workspec.v1",
+        "target": {
+          "ref": "main",
+          "repo": "acme-org/widget-service"
+        }
+      }
+    }
+  },
+  "queue_blob_admit": {
+    "blob_path": "work/specs/op_vec_002.json",
+    "envelope_keys": [
+      "op",
+      "schema",
+      "spec_blob",
+      "spec_blob_sha256"
+    ]
+  },
+  "queue_cancel": {
+    "work_id": "wrk_vec_001",
+    "operation_id": "op_cancel_001",
+    "envelope": {
+      "op": "cancel",
+      "operation_id": "op_cancel_001",
+      "schema": "workspec.envelope.v1",
+      "work_id": "wrk_vec_001"
+    }
+  },
+  "queue_ack": {
+    "envelope": {
+      "ack": {
+        "disposition": "accepted",
+        "result_id": "res_vec_001",
+        "schema": "workspec.ack.v1",
+        "seq": 1,
+        "supervisor_generation": 1,
+        "supervisor_id": "laptop-owner",
+        "work_id": "wrk_vec_001"
+      },
+      "op": "ack",
+      "schema": "workspec.envelope.v1"
+    }
+  },
+  "blob_lookup": {
+    "idempotency_key": "idem_vec_001",
+    "expected_path": "work/by-key/e0859c9b6908f6d882ed7f03a12b59551f8c9d562039e769f2818dbc94afa3f2.json",
+    "admitted_snapshot": {
+      "error_code": "",
+      "first_operation_id": "op_vec_001",
+      "idempotency_key": "idem_vec_001",
+      "last_operation_id": "op_vec_001",
+      "lookup_seq": 1,
+      "lookup_status": "admitted",
+      "resolved_rev": "",
+      "result_id": "",
+      "schema": "workspec.lookup.v1",
+      "spec_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "state": "running",
+      "updated_at": "2026-12-21T12:00:00Z",
+      "updated_epoch_s": 1797854400,
+      "work_id": "wrk_vec_001"
+    },
+    "cancelled_snapshot": {
+      "error_code": "",
+      "first_operation_id": "op_vec_001",
+      "idempotency_key": "idem_vec_001",
+      "last_operation_id": "op_cancel_001",
+      "lookup_seq": 2,
+      "lookup_status": "admitted",
+      "resolved_rev": "",
+      "result_id": "res_vec_001",
+      "schema": "workspec.lookup.v1",
+      "spec_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "state": "cancelled",
+      "updated_at": "2026-12-21T12:01:00Z",
+      "updated_epoch_s": 1797854460,
+      "work_id": "wrk_vec_001"
+    },
+    "rejected_snapshot": {
+      "error_code": "authority_widened",
+      "first_operation_id": "op_vec_001",
+      "idempotency_key": "idem_vec_001",
+      "last_operation_id": "op_vec_001",
+      "lookup_seq": 1,
+      "lookup_status": "rejected",
+      "resolved_rev": "",
+      "result_id": "",
+      "schema": "workspec.lookup.v1",
+      "spec_sha256": "",
+      "state": "rejected",
+      "updated_at": "2026-12-21T12:00:00Z",
+      "updated_epoch_s": 1797854400,
+      "work_id": ""
+    }
+  },
+  "blob_receipt": {
+    "supervisor_id": "laptop-owner",
+    "seq": 1,
+    "expected_prefix": "work/receipts/6e1b2f3f0f8f7a6c25b19b2e5b6e82e7b9e6c1a2e45f4f0e1f2a3b4c5d6e7f80/",
+    "expected_path_suffix": "/00000000000000000001.json"
+  },
+  "blob_ack_cursor": {
+    "supervisor_id": "laptop-owner",
+    "record": {
+      "active_generation": 1,
+      "last_acked_seq": 1,
+      "schema": "workspec.ack_cursor.v1",
+      "supervisor_id": "laptop-owner",
+      "updated_at": "2026-12-21T12:02:00Z",
+      "updated_epoch_s": 1797854520
+    }
+  },
+  "artifact_blob": {
+    "work_id": "wrk_vec_001",
+    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "cases": [
+      {
+        "artifact_path": "report.md",
+        "expected_blob_path": "wrk_vec_001/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-report.md"
+      },
+      {
+        "artifact_path": "reports/sub dir/answer.md",
+        "expected_blob_path": "wrk_vec_001/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-reports__sub_dir__answer.md"
+      }
+    ],
+    "invalid_work_ids": [
+      "",
+      ".",
+      "..",
+      "...",
+      "a/b"
+    ],
+    "invalid_paths": [
+      "",
+      "/abs/path.txt",
+      "../escape.txt",
+      "a/../b.txt",
+      "a/./b.txt",
+      "a\\b.txt",
+      "bad\nname.txt"
+    ]
+  }
+}

@@ -782,6 +782,20 @@ class ExecHttpClient:
             }
 
         res = self.transport.submit_admission(spec, prepared=prepared)
+        if res["outcome"] == "queued":
+            return {
+                "decision": {
+                    "next_state": "transport_queued",
+                    "action": "transport_queued",
+                    "error_code": "",
+                    "work_id": "",
+                    "allow_new_execution": False,
+                },
+                "http_called": True,
+                "work_id": "",
+                "spec_sha256": spec_sha,
+                "http": res,
+            }
         if res["outcome"] == "admitted":
             dec = self.store.step(domain_key, spec_sha, "durable_admitted", work_id=res["work_id"])
             return {

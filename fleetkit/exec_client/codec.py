@@ -17,10 +17,12 @@ ENVELOPE_SCHEMA = "workspec.envelope.v1"
 LOOKUP_SCHEMA = "workspec.lookup.v1"
 RESULT_SCHEMA = "workspec.result.v1"
 ACK_SCHEMA = "workspec.ack.v1"
+ACK_CURSOR_SCHEMA = "workspec.ack_cursor.v1"
 SUPERVISOR_REGISTER_SCHEMA = "workspec.supervisor_register.v1"
 TURN_EVIDENCE_SCHEMA = "turn_evidence.v1"
 
 _ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+_SAFE_ART_CHAR_RE = re.compile(r"[^A-Za-z0-9_.-]")
 _LABEL_RE = re.compile(r"^[A-Za-z0-9._-]{0,64}$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -82,8 +84,8 @@ _ORIGIN_VALUES = frozenset({"direct", "delegated"})
 _PROOF_REQUIREMENTS = frozenset({"turn_evidence", "verify_verdict", "landed_commit"})
 _PROOF_REQUIRED_KEYS = frozenset({"requirement", "satisfied", "evidence_sha256", "landed_sha"})
 _ARTIFACT_REQUIRED_KEYS = frozenset({"path", "sha256", "bytes"})
-_LOOKUP_STATUS_VALUES = frozenset({"absent", "pending_or_unknown", "admitted"})
-_WORK_LIFECYCLE_STATES = frozenset({"admitted", "running", "cancelling", "indeterminate", "done", "failed", "cancelled"})
+_LOOKUP_STATUS_VALUES = frozenset({"absent", "pending_or_unknown", "admitted", "rejected"})
+_WORK_LIFECYCLE_STATES = frozenset({"admitted", "running", "cancelling", "indeterminate", "done", "completed", "failed", "cancelled", "rejected", "expired"})
 _TERMINAL_RECEIPT_STATES = frozenset({"done", "failed", "cancelled", "indeterminate"})
 _LOOKUP_REQUIRED_KEYS = frozenset({
     "schema",
@@ -96,6 +98,21 @@ _LOOKUP_REQUIRED_KEYS = frozenset({
     "last_operation_id",
     "resolved_rev",
     "result_id",
+})
+_LOOKUP_OPTIONAL_KEYS = frozenset({
+    "error_code",
+    "lookup_seq",
+    "updated_at",
+    "updated_epoch_s",
+})
+_LOOKUP_ALL_KEYS = _LOOKUP_REQUIRED_KEYS | _LOOKUP_OPTIONAL_KEYS
+_ACK_CURSOR_KEYS = frozenset({
+    "schema",
+    "supervisor_id",
+    "active_generation",
+    "last_acked_seq",
+    "updated_at",
+    "updated_epoch_s",
 })
 _RESULT_REQUIRED_KEYS = frozenset({
     "schema",
@@ -321,6 +338,96 @@ def make_queue_blob_envelope(spec: dict, blob_path: str) -> tuple[dict, bytes]:
     return env, blob_bytes
 
 
+def make_queue_cancel_envelope(work_id: str, operation_id: str) -> dict:
+    """Build a strict 4-key `workspec.envelope.v1` `op="cancel"` message for the Azure Queue."""
+    wid = validate_idempotency_key(work_id)
+    op_id = validate_idempotency_key(operation_id)
+    return {
+        "schema": ENVELOPE_SCHEMA,
+        "op": "cancel",
+        "work_id": wid,
+        "operation_id": op_id,
+    }
+
+
+def make_queue_ack_envelope(ack: dict) -> dict:
+    """Build a strict `workspec.envelope.v1` `op="ack"` message wrapping a validated `workspec.ack.v1`."""
+    validated = validate_ack_envelope(ack)
+    return {
+        "schema": ENVELOPE_SCHEMA,
+        "op": "ack",
+        "ack": validated,
+    }
+
+
+def blob_lookup_path_for_key(idempotency_key: str) -> str:
+    """Deterministic Blob lookup path `work/by-key/<sha256(key)>.json` in the queue/blob container."""
+    key = validate_idempotency_key(idempotency_key)
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+    return f"work/by-key/{digest}.json"
+
+
+def blob_receipt_prefix(supervisor_id: str) -> str:
+    """Deterministic Blob prefix `work/receipts/<sha256(supervisor_id)>/` in the queue/blob container."""
+    sup = validate_supervisor_id(supervisor_id)
+    digest = hashlib.sha256(sup.encode("utf-8")).hexdigest()
+    return f"work/receipts/{digest}/"
+
+
+def blob_receipt_path(supervisor_id: str, seq: int) -> str:
+    """Deterministic 20-digit zero-padded Blob path `work/receipts/<sha256(sup)>/<seq:020d>.json`."""
+    if not _check_nat(seq) or int(seq) < 1:
+        raise CodecError("invalid_ack_sequence", "receipt seq must be an integer >= 1")
+    return f"{blob_receipt_prefix(supervisor_id)}{int(seq):020d}.json"
+
+
+def blob_ack_cursor_path(supervisor_id: str) -> str:
+    """Deterministic Blob path `work/acks/<sha256(supervisor_id)>.json` for acknowledged-up-to cursor."""
+    sup = validate_supervisor_id(supervisor_id)
+    digest = hashlib.sha256(sup.encode("utf-8")).hexdigest()
+    return f"work/acks/{digest}.json"
+
+
+def validate_ack_cursor(obj: object) -> dict:
+    """Strictly validate a `workspec.ack_cursor.v1` Blob cursor record."""
+    if not isinstance(obj, dict):
+        raise CodecError("missing_required_field", "ack cursor must be a JSON object")
+    if obj.get("schema") != ACK_CURSOR_SCHEMA:
+        raise CodecError("invalid_schema_version", "unsupported ack cursor schema")
+    keys = set(obj.keys())
+    if keys - _ACK_CURSOR_KEYS:
+        raise CodecError("unknown_field", "unknown field in ack cursor")
+    if _ACK_CURSOR_KEYS - keys:
+        raise CodecError("missing_required_field", "missing required field in ack cursor")
+    validate_supervisor_id(obj["supervisor_id"])
+    if not _check_nat(obj["active_generation"]):
+        raise CodecError("stale_supervisor_generation", "invalid active_generation in ack cursor")
+    if not _check_nat(obj["last_acked_seq"]):
+        raise CodecError("invalid_ack_sequence", "invalid last_acked_seq in ack cursor")
+    if not isinstance(obj["updated_at"], str):
+        raise CodecError("missing_required_field", "invalid updated_at in ack cursor")
+    if not _check_nat(obj["updated_epoch_s"]):
+        raise CodecError("missing_required_field", "invalid updated_epoch_s in ack cursor")
+    return dict(obj)
+
+
+def work_artifact_blob_path(work_id: str, artifact_path: str, sha256_hex: str) -> str:
+    """Shared Floor #116 artifact blob layout: `{work_id}/{sha256}-{safe_rel}` (`/` -> `__`, non-[A-Za-z0-9_.-] -> `_`)."""
+    wid = validate_idempotency_key(work_id)
+    if not isinstance(sha256_hex, str) or not _SHA256_RE.fullmatch(sha256_hex):
+        raise CodecError("invalid_brief_digest", "invalid artifact sha256")
+    if not isinstance(artifact_path, str) or not artifact_path or artifact_path.startswith("/") or "\\" in artifact_path:
+        raise CodecError("unknown_field", "invalid artifact_path")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in artifact_path):
+        raise CodecError("unknown_field", "artifact_path contains control characters")
+    segments = artifact_path.split("/")
+    if any(not seg or seg in (".", "..") or all(ch == "." for ch in seg) for seg in segments):
+        raise CodecError("unknown_field", "artifact_path contains invalid path segment")
+    safe_segments = [_SAFE_ART_CHAR_RE.sub("_", seg) for seg in segments]
+    safe_rel = "__".join(safe_segments)
+    return f"{wid}/{sha256_hex}-{safe_rel}"
+
+
 def make_child_file_envelope(specs: list[dict]) -> dict:
     if not isinstance(specs, list):
         raise CodecError("missing_required_field", "launches must be a list")
@@ -386,15 +493,15 @@ def validate_envelope(envelope: object, transport_kind: str, blob_loader=None) -
 
 
 def validate_idempotency_key(idempotency_key: object) -> str:
-    """Validate a `workspec.v1` idempotency_key token (`[A-Za-z0-9._:-]{1,128}`)."""
-    if not isinstance(idempotency_key, str) or not _ID_RE.fullmatch(idempotency_key):
+    """Validate a `workspec.v1` identifier (`[A-Za-z0-9._:-]{1,128}`, never dot-only like `.` or `..`)."""
+    if not isinstance(idempotency_key, str) or not _ID_RE.fullmatch(idempotency_key) or all(ch == "." for ch in idempotency_key):
         raise CodecError("missing_required_field", "invalid idempotency_key")
     return idempotency_key
 
 
 def validate_supervisor_id(supervisor_id: object) -> str:
-    """Validate a supervisor identifier (`[A-Za-z0-9._:-]{1,128}`)."""
-    if not isinstance(supervisor_id, str) or not _ID_RE.fullmatch(supervisor_id):
+    """Validate a supervisor identifier (`[A-Za-z0-9._:-]{1,128}`, never dot-only)."""
+    if not isinstance(supervisor_id, str) or not _ID_RE.fullmatch(supervisor_id) or all(ch == "." for ch in supervisor_id):
         raise CodecError("unauthorized_origin", "invalid supervisor_id")
     return supervisor_id
 
@@ -526,7 +633,7 @@ def validate_lookup_response(obj: object) -> dict:
     if obj.get("schema") != LOOKUP_SCHEMA:
         raise CodecError("invalid_schema_version", "unsupported lookup response schema")
     keys = set(obj.keys())
-    if keys - _LOOKUP_REQUIRED_KEYS:
+    if keys - _LOOKUP_ALL_KEYS:
         raise CodecError("unknown_field", "unknown field in lookup response")
     if _LOOKUP_REQUIRED_KEYS - keys:
         raise CodecError("missing_required_field", "missing required field in lookup response")
@@ -537,8 +644,16 @@ def validate_lookup_response(obj: object) -> dict:
     for str_key in ("work_id", "state", "spec_sha256", "first_operation_id", "last_operation_id", "resolved_rev", "result_id"):
         if not isinstance(obj[str_key], str):
             raise CodecError("missing_required_field", "invalid string field in lookup response")
+    if "error_code" in obj and not isinstance(obj["error_code"], str):
+        raise CodecError("missing_required_field", "invalid error_code in lookup response")
+    if "updated_at" in obj and not isinstance(obj["updated_at"], str):
+        raise CodecError("missing_required_field", "invalid updated_at in lookup response")
+    if "lookup_seq" in obj and (not _check_nat(obj["lookup_seq"]) or obj["lookup_seq"] < 1):
+        raise CodecError("invalid_state_transition", "lookup_seq must be an integer >= 1")
+    if "updated_epoch_s" in obj and not _check_nat(obj["updated_epoch_s"]):
+        raise CodecError("invalid_state_transition", "updated_epoch_s must be a non-negative integer")
     if status == "admitted":
-        if not _ID_RE.fullmatch(obj["work_id"]):
+        if not _ID_RE.fullmatch(obj["work_id"]) or all(ch == "." for ch in obj["work_id"]):
             raise CodecError("missing_required_field", "admitted lookup missing valid work_id")
         if not _SHA256_RE.fullmatch(obj["spec_sha256"]):
             raise CodecError("invalid_brief_digest", "admitted lookup missing valid spec_sha256")

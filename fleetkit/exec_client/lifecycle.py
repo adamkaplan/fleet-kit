@@ -134,12 +134,16 @@ def cancel_http_work(
     transport: ExecHttpTransport,
     work_id: str,
     idempotency_key: str = "",
+    operation_id: str | None = None,
     prior_state: str = "active",
     binary: str | None = None,
     expected_sha256: str | None = None,
 ) -> dict:
-    """Cancel an HTTP-admitted work item; routes outcome through compiled Lean `exec.cancel_step`."""
-    res = transport.cancel_admission(work_id)
+    """Cancel an admitted work item; routes outcome through compiled Lean `exec.cancel_step`."""
+    try:
+        res = transport.cancel_admission(work_id, operation_id=operation_id, idempotency_key=idempotency_key)
+    except TypeError:
+        res = transport.cancel_admission(work_id)
     if res["outcome"] == "confirmed":
         dec = decide_cancel_step(
             {
@@ -178,6 +182,8 @@ def reconcile_cancel_http_work(
     transport: ExecHttpTransport,
     idempotency_key: str,
     work_id: str = "",
+    cancel_operation_id: str = "",
+    prior_lookup_seq: int = 0,
     prior_state: str = "cancel_unknown",
     binary: str | None = None,
     expected_sha256: str | None = None,
@@ -237,12 +243,34 @@ def reconcile_cancel_http_work(
         )
         return {"decision": dec, "lookup": lk, "error_code": "work_id_mismatch"}
 
+    # Stale lookup guard: for asynchronous queue cancels, a pre-cancel non-terminal snapshot
+    # (older last_operation_id or non-advancing lookup_seq) must remain cancel_unknown.
+    lk_state = str(lk.get("state") or "")
+    lk_seq = int(lk.get("lookup_seq") or 0) if isinstance(lk.get("lookup_seq"), int) else 0
+    is_non_terminal = lk_state in ("admitted", "running", "cancelling", "")
+    if lk["lookup_status"] == "admitted" and is_non_terminal:
+        if (cancel_operation_id and lk.get("last_operation_id") != cancel_operation_id) or (
+            prior_lookup_seq > 0 and lk_seq <= prior_lookup_seq
+        ):
+            dec = decide_cancel_step(
+                {
+                    "state": prior_state,
+                    "event": "lookup_observed",
+                    "lookup_status": "pending_or_unknown",
+                    "platform_state": "",
+                },
+                binary=binary,
+                expected_sha256=expected_sha256,
+            )
+            return {"decision": dec, "lookup": lk, "error_code": "stale_lookup_snapshot"}
+
+    platform_state = "done" if lk_state == "completed" else lk_state
     dec = decide_cancel_step(
         {
             "state": prior_state,
             "event": "lookup_observed",
             "lookup_status": lk["lookup_status"],
-            "platform_state": lk["state"],
+            "platform_state": platform_state,
         },
         binary=binary,
         expected_sha256=expected_sha256,
@@ -553,6 +581,7 @@ def format_exec_result_wake(
     *,
     artifact_path: str = "",
     artifact_pending: bool = False,
+    artifact_note: str = "",
     binary: str | None = None,
     expected_sha256: str | None = None,
 ) -> str:
@@ -582,6 +611,8 @@ def format_exec_result_wake(
         header_parts.append(f"error={err}")
     if artifact_path:
         header_parts.append(f"full_answer={_safe_header_token(artifact_path, 256)}")
+    elif artifact_note:
+        header_parts.append(f"full_answer=pending ({_safe_header_token(artifact_note, 160)})")
     elif artifact_pending:
         header_parts.append("full_answer=pending (full text not here yet; retrying)")
     header = "; ".join(header_parts)
