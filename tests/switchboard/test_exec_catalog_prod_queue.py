@@ -20,9 +20,8 @@ from fleetkit.exec_client.codec import validate_workspec
 
 def _kernel_bin() -> str:
     installed = Path.home() / ".local" / "share" / "fleet-switchboard" / "bin" / "fleet-generic-exec-kernel"
-    scratch = Path("/private/var/folders/5t/l33kb7497x915hxyzs6x_3700000gq/T/opencode/exec-kernel-arm64/build/generic-exec-kernel/.lake/build/bin/fleet-generic-exec-kernel")
     repo_bin = REPO_ROOT / "fsm" / "generic-exec-kernel" / ".lake" / "build" / "bin" / "fleet-generic-exec-kernel"
-    for cand in (os.environ.get("FLEET_EXEC_KERNEL_BIN"), str(installed), str(scratch), str(repo_bin)):
+    for cand in (os.environ.get("FLEET_EXEC_KERNEL_BIN"), str(installed), str(repo_bin)):
         if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
             return cand
     return ""
@@ -47,6 +46,31 @@ NON_LANDING_QUEUE_CEILING = {
 
 
 class TestExecCatalogProdQueueParity(Base):
+    def test_non_landing_catalog_invariants_without_kernel(self):
+        """Unconditional check (runs even in CI without a compiled kernel): draft-coder & draft-caretaker fit non-landing ceiling."""
+        import json
+        cat = json.loads((REPO_ROOT / "agents" / "role-catalog.json").read_text(encoding="utf-8"))["roles"]
+        dc = cat["draft-coder"]
+        self.assertEqual(dc["authority"]["effect_class"], "workspace_write")
+        self.assertEqual(dc["authority"]["repo_access"], "write")
+        self.assertEqual(dc["authority"]["landing_policy"], "none")
+        self.assertEqual(dc["authority"]["github_api_access"], "none")
+        self.assertFalse(dc["authority"]["delegation"]["allowed"])
+        self.assertEqual(dc["proof_requirement"], "turn_evidence")
+        self.assertLessEqual(dc["default_limits"]["timeout_seconds"], NON_LANDING_QUEUE_CEILING["remaining_timeout_seconds"])
+
+        dct = cat["draft-caretaker"]
+        self.assertEqual(dct["authority"]["effect_class"], "artifact_only")
+        self.assertEqual(dct["authority"]["repo_access"], "read")
+        self.assertEqual(dct["authority"]["landing_policy"], "none")
+        self.assertEqual(dct["authority"]["github_api_access"], "none")
+        self.assertTrue(dct["authority"]["delegation"]["allowed"])
+        self.assertLessEqual(dct["authority"]["delegation"]["max_depth"], NON_LANDING_QUEUE_CEILING["delegation"]["remaining_depth"])
+        self.assertLessEqual(dct["authority"]["delegation"]["max_children"], NON_LANDING_QUEUE_CEILING["delegation"]["remaining_children"])
+        self.assertEqual(dct["authority"]["delegation"]["delegatable_roles"], ["draft-coder", "policy-auditor"])
+        self.assertEqual(dct["proof_requirement"], "turn_evidence")
+        self.assertLessEqual(dct["default_limits"]["timeout_seconds"], NON_LANDING_QUEUE_CEILING["remaining_timeout_seconds"])
+
     def test_non_landing_roles_admitted_without_custom_catalog_file(self):
         kbin = _kernel_bin()
         if not kbin:
