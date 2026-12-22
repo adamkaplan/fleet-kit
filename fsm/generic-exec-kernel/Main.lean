@@ -35,7 +35,9 @@ private def helloJson : Json :=
       Json.str "exec.delivery_ack",
       Json.str "exec.supervisor_register",
       Json.str "exec.cancel_step",
-      Json.str "exec.observe_state"
+      Json.str "exec.observe_state",
+      Json.str "exec.artifact_read_auth",
+      Json.str "exec.format_summary"
     ])
   ]
 
@@ -371,6 +373,32 @@ private def handleObserveState (p : Json) : Except String Json := do
     ("is_terminal", Json.bool dec.isTerminal)
   ])
 
+private def handleArtifactReadAuth (p : Json) : Except String Json := do
+  let workExists ← p.getObjValAs? Bool "work_exists"
+  let artifactListed ← p.getObjValAs? Bool "artifact_listed"
+  let ownerMatch ← p.getObjValAs? Bool "owner_match"
+  let isSubmitter := (p.getObjValAs? Bool "is_submitter").toOption.getD false
+  let isAncestorSubmitter := (p.getObjValAs? Bool "is_ancestor_submitter").toOption.getD false
+  let isBoundSupervisor := (p.getObjValAs? Bool "is_bound_supervisor").toOption.getD false
+  let dec := decideArtifactReadAuth {
+    workExists, artifactListed, ownerMatch, isSubmitter, isAncestorSubmitter, isBoundSupervisor
+  }
+  pure (Json.mkObj [
+    ("allowed", Json.bool dec.allowed),
+    ("error_code", Json.str dec.errorCode)
+  ])
+
+private def handleFormatSummary (p : Json) : Except String Json := do
+  let hasAnswer := (p.getObjValAs? Bool "has_answer").toOption.getD true
+  let verified := (p.getObjValAs? Bool "verified").toOption.getD true
+  let rawSummary := (p.getObjValAs? String "raw_summary").toOption.getD ""
+  let maxChars := (p.getObjValAs? Nat "max_chars").toOption.getD 1000
+  let dec := decideSummary { hasAnswer, verified, rawSummary, maxChars }
+  pure (Json.mkObj [
+    ("summary", Json.str dec.summary),
+    ("truncated", Json.bool dec.truncated)
+  ])
+
 private def dispatchMethod (method : String) (params : Json) : Except String Json :=
   if method == "exec.admit" then handleAdmit params
   else if method == "exec.admission_step" then handleAdmissionStep params
@@ -379,6 +407,8 @@ private def dispatchMethod (method : String) (params : Json) : Except String Jso
   else if method == "exec.supervisor_register" then handleSupervisorRegister params
   else if method == "exec.cancel_step" then handleCancelStep params
   else if method == "exec.observe_state" then handleObserveState params
+  else if method == "exec.artifact_read_auth" then handleArtifactReadAuth params
+  else if method == "exec.format_summary" then handleFormatSummary params
   else throw s!"unknown method: {method}"
 
 private def handleLine (line : String) : Json × Bool :=
@@ -396,7 +426,8 @@ private def handleLine (line : String) : Json × Bool :=
           else if method == "exec.admit" || method == "exec.admission_step" ||
                   method == "exec.evaluate_completion" || method == "exec.delivery_ack" ||
                   method == "exec.supervisor_register" || method == "exec.cancel_step" ||
-                  method == "exec.observe_state" then
+                  method == "exec.observe_state" || method == "exec.artifact_read_auth" ||
+                  method == "exec.format_summary" then
             match dispatchMethod method params with
             | .ok r => (okResp id r, false)
             | .error e => (errResp id (-32602) "Invalid params" (some e), false)

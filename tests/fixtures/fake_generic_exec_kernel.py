@@ -350,6 +350,31 @@ def _handle_observe_state(p):
     return {"status_word": "unknown", "is_terminal": False}
 
 
+def _handle_artifact_read_auth(p):
+    ok = (
+        bool(p["work_exists"])
+        and bool(p["artifact_listed"])
+        and bool(p["owner_match"])
+        and (bool(p.get("is_submitter", False)) or bool(p.get("is_ancestor_submitter", False)) or bool(p.get("is_bound_supervisor", False)))
+    )
+    return {"allowed": ok, "error_code": "" if ok else "not_found"}
+
+
+def _handle_format_summary(p):
+    has_ans = bool(p.get("has_answer", True))
+    verified = bool(p.get("verified", True))
+    raw = str(p.get("raw_summary") or "")
+    mc = int(p.get("max_chars", 1000))
+    if not verified:
+        return {"summary": "unverified result (no verified answer)", "truncated": False}
+    if not has_ans or not raw.strip():
+        return {"summary": "no answer provided", "truncated": False}
+    lim = 1000 if (mc == 0 or mc > 1000) else mc
+    if len(raw) <= lim:
+        return {"summary": raw, "truncated": False}
+    return {"summary": raw[: lim - 1] + "…", "truncated": True}
+
+
 _HANDLERS = {
     "exec.admit": _handle_admit,
     "exec.admission_step": _handle_admission_step,
@@ -358,6 +383,8 @@ _HANDLERS = {
     "exec.supervisor_register": _handle_supervisor_register,
     "exec.cancel_step": _handle_cancel_step,
     "exec.observe_state": _handle_observe_state,
+    "exec.artifact_read_auth": _handle_artifact_read_auth,
+    "exec.format_summary": _handle_format_summary,
 }
 
 

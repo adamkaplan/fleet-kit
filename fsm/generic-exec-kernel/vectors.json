@@ -1326,6 +1326,96 @@
         "status_word": "unknown",
         "is_terminal": false
       }
+    },
+    {
+      "id": "artifact-read-allowed-bound-supervisor",
+      "method": "exec.artifact_read_auth",
+      "params": {
+        "work_exists": true,
+        "artifact_listed": true,
+        "owner_match": true,
+        "is_submitter": false,
+        "is_ancestor_submitter": false,
+        "is_bound_supervisor": true
+      },
+      "expected": {
+        "allowed": true,
+        "error_code": ""
+      }
+    },
+    {
+      "id": "artifact-read-denied-unlisted-same-as-unknown",
+      "method": "exec.artifact_read_auth",
+      "params": {
+        "work_exists": true,
+        "artifact_listed": false,
+        "owner_match": true,
+        "is_submitter": true,
+        "is_ancestor_submitter": false,
+        "is_bound_supervisor": false
+      },
+      "expected": {
+        "allowed": false,
+        "error_code": "not_found"
+      }
+    },
+    {
+      "id": "artifact-read-denied-foreign-owner-same-as-unknown",
+      "method": "exec.artifact_read_auth",
+      "params": {
+        "work_exists": true,
+        "artifact_listed": true,
+        "owner_match": false,
+        "is_submitter": false,
+        "is_ancestor_submitter": false,
+        "is_bound_supervisor": true
+      },
+      "expected": {
+        "allowed": false,
+        "error_code": "not_found"
+      }
+    },
+    {
+      "id": "summary-cut-at-char-boundary-with-ellipsis",
+      "method": "exec.format_summary",
+      "params": {
+        "has_answer": true,
+        "verified": true,
+        "raw_summary": "café日本語abcdefghij",
+        "max_chars": 8
+      },
+      "expected": {
+        "summary": "café日本語…",
+        "truncated": true
+      }
+    },
+    {
+      "id": "summary-unverified-refuses-raw-text",
+      "method": "exec.format_summary",
+      "params": {
+        "has_answer": true,
+        "verified": false,
+        "raw_summary": "should never appear",
+        "max_chars": 1000
+      },
+      "expected": {
+        "summary": "unverified result (no verified answer)",
+        "truncated": false
+      }
+    },
+    {
+      "id": "summary-no-answer-plain-message",
+      "method": "exec.format_summary",
+      "params": {
+        "has_answer": false,
+        "verified": true,
+        "raw_summary": "",
+        "max_chars": 1000
+      },
+      "expected": {
+        "summary": "no answer provided",
+        "truncated": false
+      }
     }
   ]
 }

@@ -179,3 +179,23 @@ def decide_observe_state(params: dict, binary: str | None = None, expected_sha25
     if res.get("status_word") not in _OBSERVE_WORDS or not isinstance(res.get("is_terminal"), bool):
         raise KernelError("invalid exec.observe_state response shape")
     return dict(res)
+
+
+def decide_artifact_read_auth(params: dict, binary: str | None = None, expected_sha256: str | None = None) -> dict:
+    """Call compiled Lean `exec.artifact_read_auth` and validate the response shape strictly."""
+    res = _call_serialized("exec.artifact_read_auth", params, binary=binary, expected_sha256=expected_sha256)
+    if set(res.keys()) != {"allowed", "error_code"}:
+        raise KernelError("unexpected keys in exec.artifact_read_auth response")
+    if not isinstance(res.get("allowed"), bool) or not isinstance(res.get("error_code"), str):
+        raise KernelError("invalid exec.artifact_read_auth response shape")
+    return dict(res)
+
+
+def decide_summary(params: dict, binary: str | None = None, expected_sha256: str | None = None) -> dict:
+    """Call compiled Lean `exec.format_summary` and validate the response shape strictly."""
+    res = _call_serialized("exec.format_summary", params, binary=binary, expected_sha256=expected_sha256)
+    if set(res.keys()) != {"summary", "truncated"}:
+        raise KernelError("unexpected keys in exec.format_summary response")
+    if not isinstance(res.get("summary"), str) or not isinstance(res.get("truncated"), bool):
+        raise KernelError("invalid exec.format_summary response shape")
+    return dict(res)

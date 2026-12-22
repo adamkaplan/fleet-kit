@@ -2278,15 +2278,9 @@ def _exec_supervisor_identity(env=None):
         supervisor_id = ""
     return owner, supervisor_id
 
-def _format_exec_result_wake(rcpt, record):
-    worker = (record or {}).get("worker") or rcpt.get("work_id") or "worker"
-    state = str(rcpt.get("terminal_state") or "unknown")
-    rid = str(rcpt.get("result_id") or "")
-    proof = rcpt.get("proof") if isinstance(rcpt.get("proof"), dict) else {}
-    ev = str(proof.get("evidence_sha256") or "")[:16]
-    err = str(rcpt.get("error_code") or "")
-    detail = ("evidence=" + ev) if state == "done" and ev else (("error=" + err) if err else "no detail")
-    return scrub("Floor worker %s finished (%s, result_id=%s): %s" % (worker, state, rid, detail), 300)
+def _format_exec_result_wake(rcpt, record, *, artifact_path="", artifact_pending=False):
+    from fleetkit.exec_client.lifecycle import format_exec_result_wake
+    return format_exec_result_wake(rcpt, record, artifact_path=artifact_path, artifact_pending=artifact_pending)
 
 class ExecSupervisorRunner:
     """Single-instance, non-blocking, bounded supervisor runner for the switchboard daemon tick.
@@ -2358,6 +2352,20 @@ class ExecSupervisorRunner:
         if len(delivered) > _EXEC_DELIVERED_MAX_ENTRIES:
             ordered = sorted(delivered.items(), key=lambda kv: int((kv[1] or {}).get("delivered_at", 0)))
             doc["delivered"] = dict(ordered[-_EXEC_DELIVERED_MAX_ENTRIES:])
+        _write_private(path, json.dumps(doc, sort_keys=True))
+
+    def _load_pending_artifacts(self):
+        path = os.path.join(self.state_dir, "exec-pending-artifacts.json")
+        doc = _read_safe_json_obj(path, max_bytes=512 * 1024) or {"pending": {}}
+        if not isinstance(doc.get("pending"), dict):
+            doc = {"pending": {}}
+        return doc, path
+
+    def _save_pending_artifacts(self, doc, path):
+        pending = doc.get("pending") or {}
+        if len(pending) > 128:
+            ordered = sorted(pending.items(), key=lambda kv: int((kv[1] or {}).get("queued_at", 0)))
+            doc["pending"] = dict(ordered[-128:])
         _write_private(path, json.dumps(doc, sort_keys=True))
 
     def _lookup_record_for_work(self, work_id):
@@ -2491,8 +2499,36 @@ class ExecSupervisorRunner:
                 return False
             return isinstance(outcome, dict) and (outcome.get("sent") is True or outcome.get("held") is True)
 
+        from fleetkit.exec_client.lifecycle import fetch_and_save_receipt_artifact
+        results_dir = os.path.join(self.state_dir, "exec-results")
+        pending_art_doc, pending_art_path = self._load_pending_artifacts()
+        if pending_art_doc["pending"] and engine is not None and hasattr(engine, "send"):
+            resolved_rids = []
+            for p_rid, p_entry in list(pending_art_doc["pending"].items())[:4]:
+                if time.monotonic() >= tick_deadline:
+                    break
+                p_rcpt = p_entry.get("rcpt")
+                if not isinstance(p_rcpt, dict):
+                    resolved_rids.append(p_rid)
+                    continue
+                fetched = fetch_and_save_receipt_artifact(
+                    transport=exec_transport,
+                    rcpt=p_rcpt,
+                    dest_dir=results_dir,
+                )
+                if fetched["fetched"]:
+                    follow_msg = _format_exec_result_wake(p_rcpt, p_entry.get("record"), artifact_path=fetched["path"])
+                    p_target = str(p_entry.get("target") or cos_agent)
+                    if _send_and_confirm(p_target, follow_msg, p_entry.get("issue"), p_entry.get("repo")):
+                        resolved_rids.append(p_rid)
+            if resolved_rids:
+                for p_rid in resolved_rids:
+                    pending_art_doc["pending"].pop(p_rid, None)
+                self._save_pending_artifacts(pending_art_doc, pending_art_path)
+
         def deliver_fn(rcpt):
-            # Order is always: tell the agent, confirm sent or durably held, record it, then ack.
+            # Order is always: fetch verified artifact (best-effort, non-blocking), tell the agent,
+            # confirm sent or durably held, record it, then ack.
             if engine is None or not hasattr(engine, "send"):
                 return ""
             if delivered_budget[0] >= max_per_tick or time.monotonic() >= tick_deadline:
@@ -2511,7 +2547,27 @@ class ExecSupervisorRunner:
             reports_to = raw_boss.strip() if isinstance(raw_boss, str) and raw_boss.strip() else ""
             issue = (record or {}).get("issue")
             repo = (record or {}).get("repo")
-            msg = _format_exec_result_wake(rcpt, record)
+
+            artifact_path = ""
+            artifact_pending = False
+            arts = rcpt.get("artifacts") if isinstance(rcpt.get("artifacts"), list) else []
+            if arts:
+                art_res = fetch_and_save_receipt_artifact(
+                    transport=exec_transport,
+                    rcpt=rcpt,
+                    dest_dir=results_dir,
+                )
+                if art_res["fetched"]:
+                    artifact_path = art_res["path"]
+                else:
+                    artifact_pending = True
+
+            msg = _format_exec_result_wake(
+                rcpt,
+                record,
+                artifact_path=artifact_path,
+                artifact_pending=artifact_pending,
+            )
 
             if disp == "escalated":
                 # Failed / indeterminate: tell reports_to AND chief-of-staff; escalated ONLY if CoS received/held it.
@@ -2530,6 +2586,17 @@ class ExecSupervisorRunner:
                 if not ok:
                     return ""
                 primary_target = target
+
+            if artifact_pending:
+                pending_art_doc["pending"][rid] = {
+                    "rcpt": rcpt,
+                    "record": {"worker": (record or {}).get("worker") or rcpt.get("work_id") or "worker"},
+                    "target": primary_target,
+                    "issue": issue,
+                    "repo": repo,
+                    "queued_at": int(time.time()),
+                }
+                runner_self._save_pending_artifacts(pending_art_doc, pending_art_path)
 
             journal_doc["delivered"][rid] = {
                 "disposition": disp,

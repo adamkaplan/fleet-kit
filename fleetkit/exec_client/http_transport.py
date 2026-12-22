@@ -18,9 +18,11 @@ Safety invariants:
 """
 from __future__ import annotations
 
+import hashlib
 import http.client
 import ipaddress
 import json
+import re
 import socket
 import ssl
 import time
@@ -50,6 +52,8 @@ DEFAULT_MAX_REQUEST_BYTES = 256 * 1024
 MAX_REQUEST_BYTES_LIMIT = 1024 * 1024
 DEFAULT_MAX_RESPONSE_BYTES = 1024 * 1024
 MAX_RESPONSE_BYTES_LIMIT = 4 * 1024 * 1024
+MAX_ARTIFACT_BYTES = 4 * 1024 * 1024
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 DEFAULT_MAX_RETRIES = 3
 MAX_RETRIES_LIMIT = 5
 DEFAULT_BACKOFF_BASE_S = 0.1
@@ -217,13 +221,15 @@ class ExecHttpTransport:
         body_bytes: bytes | None = None,
         *,
         token: str | None = None,
+        accept: str = "application/json",
+        max_response_bytes: int | None = None,
     ) -> tuple[int, bytes]:
         if body_bytes is not None and len(body_bytes) > self._max_request_bytes:
             raise TransportError("request_too_large", "HTTP request exceeds maximum byte limit")
         auth_token = self._get_bearer_token() if token is None else token
         url = f"{self._base_url}{path}"
         headers = {
-            "Accept": "application/json",
+            "Accept": accept,
         }
         if self._auth_scheme == "switchboard":
             headers["X-Switchboard-Auth"] = f"secret={auth_token}"
@@ -232,12 +238,13 @@ class ExecHttpTransport:
         if body_bytes is not None:
             headers["Content-Type"] = "application/json"
         req = urllib.request.Request(url=url, data=body_bytes, headers=headers, method=method)
+        resp_limit = self._max_response_bytes if max_response_bytes is None else min(int(max_response_bytes), MAX_RESPONSE_BYTES_LIMIT)
         try:
             with self._opener.open(req, timeout=self._timeout_s) as resp:
                 status = int(resp.getcode() or 0)
                 if 300 <= status < 400:
                     raise TransportError("redirect_forbidden", f"HTTP redirect ({status}) is forbidden", status_code=status)
-                raw = _read_bounded(resp, self._max_response_bytes)
+                raw = _read_bounded(resp, resp_limit)
                 return status, raw
         except TransportError:
             raise
@@ -246,7 +253,7 @@ class ExecHttpTransport:
             if 300 <= status < 400:
                 raise TransportError("redirect_forbidden", f"HTTP redirect ({status}) is forbidden", status_code=status) from None
             try:
-                raw = _read_bounded(err, self._max_response_bytes)
+                raw = _read_bounded(err, resp_limit)
             except TransportError:
                 raise
             except Exception:
@@ -255,13 +262,27 @@ class ExecHttpTransport:
         except (urllib.error.URLError, http.client.HTTPException, socket.timeout, TimeoutError, OSError) as err:
             raise TransportError("transport_io_error", f"HTTP transport error ({type(err).__name__})") from None
 
-    def _request_idempotent(self, method: str, path: str, body_bytes: bytes | None = None) -> tuple[int, bytes]:
+    def _request_idempotent(
+        self,
+        method: str,
+        path: str,
+        body_bytes: bytes | None = None,
+        *,
+        accept: str = "application/json",
+        max_response_bytes: int | None = None,
+    ) -> tuple[int, bytes]:
         """Execute an idempotent request with bounded retries and exponential backoff."""
         attempts = 1 + self._max_retries
         last_err: TransportError | None = None
         for attempt in range(attempts):
             try:
-                status, raw = self._request_once(method, path, body_bytes=body_bytes)
+                status, raw = self._request_once(
+                    method,
+                    path,
+                    body_bytes=body_bytes,
+                    accept=accept,
+                    max_response_bytes=max_response_bytes,
+                )
                 if status in _RETRYABLE_HTTP_STATUS and attempt + 1 < attempts:
                     delay = min(self._backoff_cap_s, self._backoff_base_s * (2 ** attempt))
                     self._sleep_fn(delay)
@@ -505,6 +526,47 @@ class ExecHttpTransport:
                 })
         valid.sort(key=lambda r: int(r["seq"]))
         return valid, quarantined
+
+    def fetch_work_artifact(
+        self,
+        *,
+        work_id: str,
+        artifact_path: str,
+        expected_sha256: str,
+        expected_bytes: int,
+        max_bytes: int = MAX_ARTIFACT_BYTES,
+    ) -> bytes:
+        """Fetch a receipt-listed artifact via `GET /v1/work/{work_id}/artifacts/{path}` and verify sha256 + length.
+
+        Reuses the configured transport (host, token, ProxyHandler({}), no redirects, timeout, bounded size).
+        """
+        wid = validate_idempotency_key(work_id)
+        if not isinstance(artifact_path, str) or not artifact_path or artifact_path.startswith("/") or "\\" in artifact_path:
+            raise CodecError("unknown_field", "invalid artifact_path")
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in artifact_path):
+            raise CodecError("unknown_field", "artifact_path contains control characters")
+        segments = artifact_path.split("/")
+        if any(not seg or seg in (".", "..") for seg in segments):
+            raise CodecError("unknown_field", "artifact_path contains invalid path segment")
+        if not isinstance(expected_sha256, str) or not _SHA256_HEX_RE.fullmatch(expected_sha256):
+            raise CodecError("invalid_brief_digest", "invalid expected_sha256")
+        limit = min(int(max_bytes), MAX_ARTIFACT_BYTES)
+        if isinstance(expected_bytes, bool) or not isinstance(expected_bytes, int) or expected_bytes < 0 or expected_bytes > limit:
+            raise TransportError("response_too_large", "artifact expected_bytes exceeds maximum limit")
+        encoded_wid = urllib.parse.quote(wid, safe="._-:")
+        encoded_path = "/".join(urllib.parse.quote(seg, safe="._-") for seg in segments)
+        status, raw = self._request_idempotent(
+            "GET",
+            f"/v1/work/{encoded_wid}/artifacts/{encoded_path}",
+            accept="*/*",
+            max_response_bytes=limit,
+        )
+        if status != 200:
+            err_code = _extract_error_code(raw) or ("not_found" if status == 404 else "transport_http_error")
+            raise TransportError(err_code, f"artifact fetch failed with HTTP {status}", status_code=status)
+        if len(raw) != expected_bytes or hashlib.sha256(raw).hexdigest() != expected_sha256:
+            raise CodecError("invalid_brief_digest", "fetched artifact sha256 or byte length mismatch")
+        return raw
 
     def fetch_pending_receipts(self, *, supervisor_id: str | None = None) -> list[dict]:
         """Fetch unacked `ResultReceipt v1` records via `GET /v1/work/receipts/pending`."""

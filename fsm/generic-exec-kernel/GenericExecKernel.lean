@@ -660,6 +660,53 @@ def decideObserveState (inp : ObserveInput) : ObserveDecision :=
   else
     { statusWord := "unknown", isTerminal := false }
 
+-- ---- 8. Artifact read permission & summary formatting (fullresult Rules 2, 4, 8) ----
+
+structure ArtifactReadAuthInput where
+  workExists : Bool
+  artifactListed : Bool
+  ownerMatch : Bool
+  isSubmitter : Bool
+  isAncestorSubmitter : Bool
+  isBoundSupervisor : Bool
+  deriving DecidableEq, Repr
+
+structure ArtifactReadAuthDecision where
+  allowed : Bool
+  errorCode : String
+  deriving DecidableEq, Repr
+
+def decideArtifactReadAuth (inp : ArtifactReadAuthInput) : ArtifactReadAuthDecision :=
+  if inp.workExists && inp.artifactListed && inp.ownerMatch &&
+     (inp.isSubmitter || inp.isAncestorSubmitter || inp.isBoundSupervisor) then
+    { allowed := true, errorCode := "" }
+  else
+    { allowed := false, errorCode := "not_found" }
+
+structure SummaryInput where
+  hasAnswer : Bool
+  verified : Bool
+  rawSummary : String
+  maxChars : Nat := 1000
+  deriving DecidableEq, Repr
+
+structure SummaryDecision where
+  summary : String
+  truncated : Bool
+  deriving DecidableEq, Repr
+
+def decideSummary (inp : SummaryInput) : SummaryDecision :=
+  if !inp.verified then
+    { summary := "unverified result (no verified answer)", truncated := false }
+  else if !inp.hasAnswer || inp.rawSummary.trimAscii.toString.isEmpty then
+    { summary := "no answer provided", truncated := false }
+  else
+    let lim := if inp.maxChars == 0 || inp.maxChars > 1000 then 1000 else inp.maxChars
+    if inp.rawSummary.length <= lim then
+      { summary := inp.rawSummary, truncated := false }
+    else
+      { summary := String.ofList (inp.rawSummary.toList.take (lim - 1)) ++ "…", truncated := true }
+
 -- ---- Machine-checked Invariants (zero sorry, zero admit, zero custom axiom) ----
 
 /-- Changing `clientLabel` never alters admission or authority decisions. -/
@@ -971,5 +1018,36 @@ theorem observe_non_admitted_without_receipt_is_unknown (ls ps rts : String) (rp
 theorem observe_done_without_proof_is_failed (ls ps : String) :
     decideObserveState { lookupStatus := ls, platformState := ps, hasReceipt := true, receiptTerminalState := "done", receiptProofSatisfied := false } =
       { statusWord := "failed", isTerminal := true } := rfl
+
+/-- Artifact read is allowed iff work exists, artifact is listed, owner matches, and caller is submitter/ancestor/bound supervisor. -/
+theorem artifact_read_requires_listed_and_authorized (inp : ArtifactReadAuthInput)
+    (h : (decideArtifactReadAuth inp).allowed = true) :
+    inp.workExists = true ∧ inp.artifactListed = true ∧ inp.ownerMatch = true ∧
+    (inp.isSubmitter = true ∨ inp.isAncestorSubmitter = true ∨ inp.isBoundSupervisor = true) := by
+  unfold decideArtifactReadAuth at h
+  split at h
+  · rename_i hc
+    simp only [Bool.and_eq_true, Bool.or_eq_true] at hc
+    rcases hc with ⟨⟨⟨hw, hl⟩, ho⟩, hrole⟩
+    rcases hrole with (hs | ha) | hb
+    · exact ⟨hw, hl, ho, Or.inl hs⟩
+    · exact ⟨hw, hl, ho, Or.inr (Or.inl ha)⟩
+    · exact ⟨hw, hl, ho, Or.inr (Or.inr hb)⟩
+  · simp at h
+
+/-- Every denied artifact read returns the exact same opaque `"not_found"` error as unknown work (no existence oracle). -/
+theorem artifact_read_denied_same_as_unknown (inp : ArtifactReadAuthInput)
+    (h : (decideArtifactReadAuth inp).allowed = false) :
+    decideArtifactReadAuth inp = { allowed := false, errorCode := "not_found" } := by
+  unfold decideArtifactReadAuth at h ⊢
+  split at h
+  · simp at h
+  · rename_i hc
+    simp [hc]
+
+/-- Unverified results never leak raw worker summary text. -/
+theorem summary_unverified_never_leaks (hasAns : Bool) (raw : String) (mc : Nat) :
+    decideSummary { hasAnswer := hasAns, verified := false, rawSummary := raw, maxChars := mc } =
+      { summary := "unverified result (no verified answer)", truncated := false } := rfl
 
 end GenericExecKernel
