@@ -1,15 +1,21 @@
 """Ask #2002, scenarios S2 and S8: the token service's handler with a fake GitHub (loopback) and a fake review. No cluster, no network."""
+import base64
 import contextlib
+import hashlib
+import hmac
 import http.client
+import http.server
 import io
 import json
 import os
 import re
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -586,114 +592,274 @@ class StaticBearer(unittest.TestCase):
         self.assertEqual(err.getvalue().strip(), "token-service: TOKEN_MINT_BEARER is set but shorter than 32 characters")
 
 
-class AcaLanderBearer(unittest.TestCase):
-    """Second ACA static caller (aca-lander): lander role only, explicit TOKEN_MINT_LANDER_REPOS allowlist; aca-controller unchanged."""
-    CTRL_SECRET = "c" + "0" * 39
-    LANDER_SECRET = "l" + "1" * 39
-    ENV = {
-        "CW_ALLOWED_REPOS": ALLOWED,
-        "CW_CLOUD_NAMESPACE": "cw",
-        "TOKEN_MINT_BEARER": CTRL_SECRET,
-        "TOKEN_MINT_LANDER_BEARER": LANDER_SECRET,
-        "TOKEN_MINT_LANDER_REPOS": "acme-org/widget-service",
+def _b64u(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _gen_rsa_keypair(td: str, name: str):
+    """Generate a real 2048-bit RSA keypair + JWK (n, e) + PEM pubkey via openssl."""
+    priv = os.path.join(td, f"{name}.priv.pem")
+    pub = os.path.join(td, f"{name}.pub.pem")
+    subprocess.run(["openssl", "genrsa", "-out", priv, "2048"], check=True, capture_output=True)
+    subprocess.run(["openssl", "rsa", "-in", priv, "-pubout", "-out", pub], check=True, capture_output=True)
+    mod_out = subprocess.run(["openssl", "rsa", "-in", priv, "-modulus", "-noout"], check=True, capture_output=True, text=True).stdout.strip()
+    n_int = int(mod_out.split("=", 1)[1], 16)
+    n_bytes = n_int.to_bytes((n_int.bit_length() + 7) // 8, "big")
+    e_bytes = (65537).to_bytes(3, "big")
+    with open(pub, "rb") as fh:
+        pub_pem = fh.read()
+    return {
+        "priv": priv,
+        "pub": pub,
+        "pub_pem": pub_pem,
+        "jwk": {"kty": "RSA", "use": "sig", "alg": "RS256", "kid": name, "n": _b64u(n_bytes), "e": _b64u(e_bytes)},
     }
 
-    def call(self, token, role="lander", repo="acme-org/widget-service", env=None, body=None):
+
+def _sign_rs256_jwt(priv_path: str, header: dict, payload: dict) -> str:
+    h = _b64u(json.dumps(header, separators=(",", ":")).encode("utf-8"))
+    p = _b64u(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+    signing = f"{h}.{p}".encode("ascii")
+    sig = subprocess.run(["openssl", "dgst", "-sha256", "-sign", priv_path], input=signing, check=True, capture_output=True).stdout
+    return f"{h}.{p}.{_b64u(sig)}"
+
+
+class AcaLanderOidc(unittest.TestCase):
+    """RS256 OIDC/JWKS caller (aca-lander): lander role only, explicit fail-closed repo allowlist; no static secret."""
+    CTRL_SECRET = "c" + "0" * 39
+    ISSUER = "https://issuer.example.test/tenant-1111/v2.0"
+    TENANT_ID = "11111111-1111-1111-1111-111111111111"
+    AUDIENCE = "api://token-mint-test"
+    OID = "22222222-2222-2222-2222-222222222222"
+
+    @classmethod
+    def setUpClass(cls):
+        cls._td_obj = tempfile.TemporaryDirectory()
+        cls.td = cls._td_obj.name
+        cls.key1 = _gen_rsa_keypair(cls.td, "kid-1")
+        cls.key2 = _gen_rsa_keypair(cls.td, "kid-2")
+        cls.rogue_key = _gen_rsa_keypair(cls.td, "kid-rogue")
+        # Self-signed TLS cert for local HTTPS JWKS server
+        cls.cert_pem = os.path.join(cls.td, "jwks.crt")
+        cls.key_pem = os.path.join(cls.td, "jwks.key")
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+             "-keyout", cls.key_pem, "-out", cls.cert_pem,
+             "-days", "1", "-subj", "/CN=127.0.0.1"],
+            check=True, capture_output=True,
+        )
+        cls.ssl_ctx = ssl.create_default_context(cafile=cls.cert_pem)
+        cls.ssl_ctx.check_hostname = False
+        cls.ssl_ctx.verify_flags &= ~getattr(ssl, "VERIFY_X509_STRICT", 0)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._td_obj.cleanup()
+
+    def setUp(self):
+        self.jwks_keys = [self.key1["jwk"]]
+        self.jwks_hits = 0
+        self.jwks_fail = False
+        parent = self
+
+        class _JwksHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+            def do_GET(self):
+                parent.jwks_hits += 1
+                if parent.jwks_fail:
+                    self.send_response(503)
+                    self.end_headers()
+                    return
+                body = json.dumps({"keys": parent.jwks_keys}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        self.jwks_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _JwksHandler)
+        srv_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        srv_ctx.load_cert_chain(certfile=self.cert_pem, keyfile=self.key_pem)
+        self.jwks_srv.socket = srv_ctx.wrap_socket(self.jwks_srv.socket, server_side=True)
+        self.jwks_thread = threading.Thread(target=self.jwks_srv.serve_forever, daemon=True)
+        self.jwks_thread.start()
+        self.addCleanup(lambda: (self.jwks_srv.shutdown(), self.jwks_srv.server_close(), self.jwks_thread.join(5)))
+        self.jwks_url = f"https://127.0.0.1:{self.jwks_srv.server_port}/discovery/v2.0/keys"
+        if hasattr(token_service, "clear_jwks_cache"):
+            token_service.clear_jwks_cache()
+        self.env = {
+            "CW_ALLOWED_REPOS": ALLOWED,
+            "CW_CLOUD_NAMESPACE": "cw",
+            "TOKEN_MINT_BEARER": self.CTRL_SECRET,
+            "TOKEN_MINT_LANDER_JWKS_URL": self.jwks_url,
+            "TOKEN_MINT_LANDER_ISSUER": self.ISSUER,
+            "TOKEN_MINT_LANDER_TENANT_ID": self.TENANT_ID,
+            "TOKEN_MINT_LANDER_AUDIENCE": self.AUDIENCE,
+            "TOKEN_MINT_LANDER_OID": self.OID,
+            "TOKEN_MINT_LANDER_REPOS": "acme-org/widget-service",
+        }
+
+    def _make_jwt(self, key=None, header_overrides=None, claim_overrides=None):
+        k = key or self.key1
+        now = int(time.time())
+        hdr = {"alg": "RS256", "typ": "JWT", "kid": k["jwk"]["kid"]}
+        if header_overrides:
+            hdr.update(header_overrides)
+        claims = {
+            "iss": self.ISSUER,
+            "tid": self.TENANT_ID,
+            "aud": self.AUDIENCE,
+            "oid": self.OID,
+            "iat": now - 10,
+            "nbf": now - 10,
+            "exp": now + 300,
+        }
+        if claim_overrides:
+            claims.update(claim_overrides)
+        return _sign_rs256_jwt(k["priv"], hdr, claims)
+
+    def _call(self, token, role="lander", repo="acme-org/widget-service", env=None, body=None, header_name="X-Caller-Token"):
         def boom(_t):
             raise AssertionError("review called")
-        e = dict(self.ENV) if env is None else dict(env)
+        e = dict(self.env) if env is None else dict(env)
         payload = body if body is not None else {"repo": repo, "role": role}
         raw = json.dumps(payload).encode()
-        headers = {"X-Caller-Token": "Bearer " + token} if token else {}
-        return token_service.handle(headers, len(raw), lambda n: raw, boom, e, lambda r, ro: {"token": "t", "role": ro, "repo": r})
+        headers = {header_name: "Bearer " + token} if token else {}
+        with mock.patch.object(token_service, "_JWKS_SSL_CONTEXT", self.ssl_ctx, create=True):
+            return token_service.handle(headers, len(raw), lambda n: raw, boom, e, lambda r, ro: {"token": "t", "role": ro, "repo": r})
 
-    def test_lander_mints_only_lander_on_configured_repo(self):
-        st, ans, _ = self.call(self.LANDER_SECRET, role="lander", repo="acme-org/widget-service")
-        self.assertEqual((st, ans["role"], ans["repo"]), (200, "lander", "acme-org/widget-service"))
-        # Another repo on CW_ALLOWED_REPOS but NOT on TOKEN_MINT_LANDER_REPOS is refused 403
-        self.assertEqual(self.call(self.LANDER_SECRET, role="lander", repo="acme-org/other-repo")[0], 403)
-        # Every non-lander role is refused 403
+    def test_static_lander_bearer_removed_no_fallback(self):
+        self.assertFalse(hasattr(token_service, "static_lander_bearer"))
+        e = {
+            "CW_ALLOWED_REPOS": ALLOWED,
+            "CW_CLOUD_NAMESPACE": "cw",
+            "TOKEN_MINT_BEARER": self.CTRL_SECRET,
+            "TOKEN_MINT_LANDER_BEARER": "l" * 40,
+            "TOKEN_MINT_LANDER_REPOS": "acme-org/widget-service",
+        }
+        self.assertEqual(self._call("l" * 40, env=e)[0], 401)
+
+    def test_valid_rs256_mints_only_lander_on_configured_repo_via_both_headers(self):
+        tok = self._make_jwt()
+        for hdr in ("X-Caller-Token", "Authorization"):
+            st, ans, _ = self._call(tok, role="lander", repo="acme-org/widget-service", header_name=hdr)
+            self.assertEqual((st, ans["role"], ans["repo"]), (200, "lander", "acme-org/widget-service"), hdr)
+        # Case-insensitive repo match works
+        self.assertEqual(self._call(tok, role="lander", repo="ACME-ORG/Widget-Service")[0], 200)
+        # Repo in CW_ALLOWED_REPOS but NOT in TOKEN_MINT_LANDER_REPOS -> 403
+        self.assertEqual(self._call(tok, role="lander", repo="acme-org/other-repo")[0], 403)
+        # Non-lander roles refused 403; unknown role refused 400; multi-repo refused 400
         for role in ("worker", "orchestrator", "reader", "switchboard"):
-            self.assertEqual(self.call(self.LANDER_SECRET, role=role, repo="acme-org/widget-service")[0], 403, role)
-        # Multi-repo body is refused 400
-        self.assertEqual(self.call(self.LANDER_SECRET, body={"repos": ["acme-org/widget-service"], "role": "lander"})[0], 400)
+            self.assertEqual(self._call(tok, role=role)[0], 403, role)
+        self.assertEqual(self._call(tok, role="author")[0], 400)
+        self.assertEqual(self._call(tok, body={"repos": ["acme-org/widget-service"], "role": "lander"})[0], 400)
+        # Bad repo edge cases refused 400
+        for bad_repo in ("*", "acme-org/*", "acme-org/widget-service ", "acme-org/widget-service\n", "acme-org/widget-service/"):
+            self.assertEqual(self._call(tok, role="lander", repo=bad_repo)[0], 400, repr(bad_repo))
 
-    def test_lander_empty_or_unset_repos_refuses_everything(self):
-        for val in (None, "", "   ", ","):
-            e = dict(self.ENV)
-            if val is None:
+    def test_jwt_attack_matrix_all_refused(self):
+        now = int(time.time())
+        # 1. Wrong signing key (not in JWKS)
+        self.assertEqual(self._call(self._make_jwt(key=self.rogue_key))[0], 401)
+        # 2. alg="none"
+        h_none = _b64u(json.dumps({"alg": "none", "typ": "JWT", "kid": "kid-1"}, separators=(",", ":")).encode())
+        p_ok = _b64u(json.dumps({"iss": self.ISSUER, "tid": self.TENANT_ID, "aud": self.AUDIENCE, "oid": self.OID, "exp": now + 300}, separators=(",", ":")).encode())
+        self.assertEqual(self._call(f"{h_none}.{p_ok}.")[0], 401)
+        # 3. HS256 signed with the RSA public key PEM (algorithm confusion attack!)
+        h_hs = _b64u(json.dumps({"alg": "HS256", "typ": "JWT", "kid": "kid-1"}, separators=(",", ":")).encode())
+        hs_sig = _b64u(hmac.new(self.key1["pub_pem"], f"{h_hs}.{p_ok}".encode("ascii"), hashlib.sha256).digest())
+        self.assertEqual(self._call(f"{h_hs}.{p_ok}.{hs_sig}")[0], 401)
+        # 4. Wrong iss, tid, aud, oid
+        self.assertEqual(self._call(self._make_jwt(claim_overrides={"iss": "https://evil.example.test/"}))[0], 401)
+        self.assertEqual(self._call(self._make_jwt(claim_overrides={"tid": "99999999-9999-9999-9999-999999999999"}))[0], 401)
+        self.assertEqual(self._call(self._make_jwt(claim_overrides={"aud": "api://wrong-aud"}))[0], 401)
+        self.assertEqual(self._call(self._make_jwt(claim_overrides={"oid": "99999999-9999-9999-9999-999999999999"}))[0], 401)
+        # 5. Expired (> 60s skew) vs within skew (30s)
+        self.assertEqual(self._call(self._make_jwt(claim_overrides={"exp": now - 120}))[0], 401)
+        self.assertEqual(self._call(self._make_jwt(claim_overrides={"exp": now - 20}))[0], 200)
+        # 6. Not yet valid (nbf > now + 60)
+        self.assertEqual(self._call(self._make_jwt(claim_overrides={"nbf": now + 120}))[0], 401)
+        # 7. Token carrying jku pointing elsewhere is ignored (never fetched)
+        self.assertEqual(self._call(self._make_jwt(key=self.rogue_key, header_overrides={"jku": "https://127.0.0.1:1/evil.json"}))[0], 401)
+
+    def test_jwks_cache_single_refresh_on_unknown_kid_and_outage_isolation(self):
+        tok1 = self._make_jwt(key=self.key1)
+        self.assertEqual(self._call(tok1)[0], 200)
+        self.assertEqual(self._call(tok1)[0], 200)
+        self.assertEqual(self.jwks_hits, 1)  # cached!
+
+        # Key rotation: publish key2, send token signed with key2 -> refreshes ONCE and succeeds!
+        self.jwks_keys = [self.key1["jwk"], self.key2["jwk"]]
+        tok2 = self._make_jwt(key=self.key2)
+        self.assertEqual(self._call(tok2)[0], 200)
+        self.assertEqual(self.jwks_hits, 2)
+
+        # JWKS outage: aca-lander fails closed (401), aca-controller STILL works 200!
+        token_service.clear_jwks_cache()
+        self.jwks_fail = True
+        self.assertEqual(self._call(tok1)[0], 401)
+        for role in ("worker", "orchestrator", "reader", "switchboard"):
+            self.assertEqual(self._call(self.CTRL_SECRET, role=role, repo="acme-org/other-repo")[0], 200, role)
+        self.assertEqual(self._call(self.CTRL_SECRET, role="lander")[0], 403)
+
+        # Non-HTTPS JWKS URL or missing any OIDC setting refuses aca-lander only; aca-controller unaffected
+        for key in ("TOKEN_MINT_LANDER_JWKS_URL", "TOKEN_MINT_LANDER_ISSUER", "TOKEN_MINT_LANDER_TENANT_ID", "TOKEN_MINT_LANDER_AUDIENCE", "TOKEN_MINT_LANDER_OID"):
+            e = dict(self.env)
+            e[key] = ""
+            self.assertEqual(self._call(tok1, env=e)[0], 401, key)
+            self.assertEqual(self._call(self.CTRL_SECRET, role="worker", env=e)[0], 200, key)
+        e_http = dict(self.env, TOKEN_MINT_LANDER_JWKS_URL="http://127.0.0.1:8080/keys")
+        self.assertEqual(self._call(tok1, env=e_http)[0], 401)
+        self.assertEqual(self._call(self.CTRL_SECRET, role="worker", env=e_http)[0], 200)
+
+    def test_malformed_or_mixed_lander_repos_fails_closed(self):
+        tok = self._make_jwt()
+        for bad in (
+            None, "", "   ", ",",
+            "acme-org/widget-service,acme-org/*",
+            "acme-org/widget-service,not-a-repo",
+            "acme-org/widget-service,",
+            ",acme-org/widget-service",
+            "acme-org/widget-service,acme-org/other.git",
+        ):
+            e = dict(self.env)
+            if bad is None:
                 e.pop("TOKEN_MINT_LANDER_REPOS", None)
             else:
-                e["TOKEN_MINT_LANDER_REPOS"] = val
-            self.assertEqual(self.call(self.LANDER_SECRET, role="lander", repo="acme-org/widget-service", env=e)[0], 403, repr(val))
+                e["TOKEN_MINT_LANDER_REPOS"] = bad
+            self.assertEqual(self._call(tok, env=e)[0], 403, repr(bad))
 
-    def test_aca_controller_stays_unchanged_when_lander_configured(self):
-        for role in ("worker", "orchestrator", "reader", "switchboard"):
-            self.assertEqual(self.call(self.CTRL_SECRET, role=role, repo="acme-org/other-repo")[0], 200, role)
-        self.assertEqual(self.call(self.CTRL_SECRET, role="lander", repo="acme-org/widget-service")[0], 403)
-        self.assertEqual(self.call("z" * 40, role="lander", repo="acme-org/widget-service")[0], 401)
-
-    def test_short_or_duplicate_lander_bearer_is_503_and_not_echoed(self):
-        short = "x" * 31
-        e_short = dict(self.ENV, TOKEN_MINT_LANDER_BEARER=short)
-        st, _, reason = self.call(short, env=e_short)
-        self.assertEqual(st, 503)
-        self.assertNotIn(short, reason)
-
-        e_dup = dict(self.ENV, TOKEN_MINT_LANDER_BEARER=self.CTRL_SECRET)
-        st2, _, reason2 = self.call(self.CTRL_SECRET, env=e_dup)
-        self.assertEqual(st2, 503)
-        self.assertNotIn(self.CTRL_SECRET, reason2)
-
-        # Whitespace-only or whitespace-padded duplicate secrets are also refused 503
-        for bad_val in (" " * 40, self.CTRL_SECRET + " "):
-            e_bad = dict(self.ENV, TOKEN_MINT_LANDER_BEARER=bad_val)
-            st_b, _, reason_b = self.call(self.CTRL_SECRET, env=e_bad)
-            self.assertEqual(st_b, 503, repr(bad_val))
-            self.assertNotIn(self.CTRL_SECRET, reason_b)
-
-    def test_blank_controller_bearer_never_lets_lander_or_blank_act_as_controller(self):
-        e = dict(self.ENV, TOKEN_MINT_BEARER="")
-        # Blank caller token is 401
-        self.assertEqual(self.call("", role="worker", env=e)[0], 401)
-        self.assertEqual(self.call("   ", role="worker", env=e)[0], 401)
-        # Lander secret cannot mint controller roles even when controller bearer is blank
-        for role in ("worker", "orchestrator", "reader", "switchboard"):
-            self.assertEqual(self.call(self.LANDER_SECRET, role=role, env=e)[0], 403, role)
-        self.assertEqual(self.call(self.LANDER_SECRET, role="lander", env=e)[0], 200)
-
-        # Even if CW_HEAVY_EXECUTOR_SA were misconfigured to cw-operator, aca-lander stays lander-only
-        e_sa = dict(self.ENV, CW_HEAVY_EXECUTOR_SA="system:serviceaccount:cw:cw-operator")
-        self.assertEqual(self.call(self.LANDER_SECRET, role="worker", env=e_sa)[0], 403)
-
-    def test_main_exits_on_misconfigured_lander_bearer(self):
-        for env_patch in ({"TOKEN_MINT_LANDER_BEARER": "s" * 31},
-                          {"TOKEN_MINT_BEARER": self.CTRL_SECRET, "TOKEN_MINT_LANDER_BEARER": self.CTRL_SECRET}):
-            err = io.StringIO()
-            with mock.patch.dict(os.environ, env_patch, clear=False), \
-                    mock.patch.object(token_service, "make_server") as ms, \
-                    contextlib.redirect_stderr(err):
-                with self.assertRaises(SystemExit) as cm:
-                    token_service.main()
-            self.assertNotEqual(cm.exception.code, 0)
-            self.assertFalse(ms.called)
-            self.assertNotIn(self.CTRL_SECRET, err.getvalue())
-
-    def test_lander_secret_never_logged(self):
+    def test_audit_log_carries_caller_role_repo_and_never_logs_jwt(self):
+        tok = self._make_jwt()
         log = []
-        srv = token_service.make_server(None, port=0, host="127.0.0.1", log=log.append,
-                                        env=self.ENV, mint_fn=lambda r, ro: {"token": "t"})
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
-        t.start()
-        self.addCleanup(lambda: (srv.shutdown(), srv.server_close(), t.join(5)))
-        for tok in (self.LANDER_SECRET, "z" * 40):
-            c = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=30)
-            c.request("POST", "/mint", json.dumps({"repo": "acme-org/widget-service", "role": "lander"}),
-                      {"X-Caller-Token": "Bearer " + tok})
-            c.getresponse().read()
-            c.close()
-        self.assertEqual(len(log), 2)
-        self.assertFalse(any(self.LANDER_SECRET in l for l in log))
+        with mock.patch.object(token_service, "_JWKS_SSL_CONTEXT", self.ssl_ctx, create=True):
+            srv = token_service.make_server(None, port=0, host="127.0.0.1", log=log.append,
+                                            env=self.env, mint_fn=lambda r, ro: {"token": "t"})
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            self.addCleanup(lambda: (srv.shutdown(), srv.server_close(), t.join(5)))
+            cases = [
+                (tok, {"repo": "acme-org/widget-service", "role": "lander"}, 200),
+                (tok, {"repo": "acme-org/widget-service", "role": "worker"}, 403),
+                (tok, {"repo": "acme-org/other-repo", "role": "lander"}, 403),
+                ("z" * 40, {"repo": "acme-org/widget-service", "role": "lander"}, 401),
+            ]
+            for bearer, body, want_status in cases:
+                c = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=30)
+                c.request("POST", "/mint", json.dumps(body), {"Authorization": "Bearer " + bearer})
+                resp = c.getresponse()
+                resp.read()
+                c.close()
+                self.assertEqual(resp.status, want_status)
+        self.assertEqual(len(log), 4)
+        self.assertFalse(any(tok in line for line in log))
+        self.assertIn("caller=aca-lander", log[1])
+        self.assertIn("role=worker", log[1])
+        self.assertIn("repo=acme-org/widget-service", log[1])
+        self.assertIn("caller=aca-lander", log[2])
+        self.assertIn("role=lander", log[2])
+        self.assertIn("repo=acme-org/other-repo", log[2])
 
 
 class Manifest(unittest.TestCase):
