@@ -1548,7 +1548,7 @@ class TestFloorAuthority(FloorCase):
             disc = types.SimpleNamespace(agents={})
             self.floor.apply_pane_state_to_discovery({"widget-api": {"status": "idle", "pane": "%1"}}, disc)
             self.assertIn("widget-api", disc.agents)
-        state = {}
+        state = {"pane_state": {"widget-api": {"fleet": {"reports_to": "service-ops"}}}}
         self.assertEqual(self.call("/v1/retire", {"worker": "widget-api"}, agent="service-ops", state=state)[0], 200)
 
     def test_cluster_mode_persists_across_restart_and_delivers_canary(self):

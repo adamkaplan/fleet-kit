@@ -807,6 +807,68 @@ def caller_kind_of(auth):
     return CALLER_KIND_AGENT
 
 
+def effective_v1_sender(auth, body):
+    """Sender identity for a /v1 action: always auth['agent'], except when the caller is
+    the laptop relay (older laptops that do not rewrite X-Switchboard-Auth) and body provides
+    a valid CALLER_RE name."""
+    agent = (auth or {}).get("agent") or ""
+    if caller_kind_of(auth) == CALLER_KIND_RELAY and isinstance(body, dict):
+        claimed = body.get("sender") or body.get("from")
+        if isinstance(claimed, str) and CALLER_RE.fullmatch(claimed):
+            return claimed
+    return agent
+
+
+def is_caretaker_caller(auth, state=None):
+    """True when the verified caller is a Caretaker (ct-* session or caretaker session record)."""
+    if not isinstance(auth, dict):
+        return False
+    if str(auth.get("session") or "").startswith("ct-"):
+        return True
+    agent = auth.get("agent") or ""
+    rec = ((state or {}).get("floor_sessions") or {}).get(agent)
+    if isinstance(rec, dict) and (rec.get("mode") == "caretaker" or rec.get("agent") == "caretaker" or rec.get("role") == "caretaker"):
+        return True
+    p_rec = ((state or {}).get("pane_state") or {}).get(agent)
+    if isinstance(p_rec, dict) and isinstance(p_rec.get("fleet"), dict) and p_rec["fleet"].get("role") == "caretaker":
+        return True
+    return False
+
+
+def may_retire_v1(auth, name, state=None):
+    """True when auth may retire or un-retire `name` (cloud session or any other name).
+
+    Rule: relay and cos may retire any name; an agent may retire itself or a worker it launched
+    (reports_to in floor_sessions, pane_state, or registry.json); everyone else is refused.
+    """
+    if not isinstance(auth, dict) or not name:
+        return False
+    if caller_kind_of(auth) in OPERATOR_CALLER_KINDS:
+        return True
+    agent = auth.get("agent") or ""
+    if agent == name:
+        return True
+    target = ((state or {}).get("floor_sessions") or {}).get(name)
+    if isinstance(target, dict) and target.get("reports_to") == agent:
+        return True
+    p_rec = ((state or {}).get("pane_state") or {}).get(name)
+    if isinstance(p_rec, dict) and isinstance(p_rec.get("fleet"), dict) and p_rec["fleet"].get("reports_to") == agent:
+        return True
+    state_dir = (state or {}).get("state_dir")
+    if state_dir:
+        try:
+            rfile = os.path.join(str(state_dir), "registry.json")
+            if os.path.isfile(rfile):
+                with open(rfile, encoding="utf-8") as handle:
+                    reg = json.loads(handle.read() or "{}")
+                entry = (reg.get("agents") or {}).get(name) if isinstance(reg, dict) else None
+                if isinstance(entry, dict) and agent in (entry.get("reports_to"), entry.get("boss")):
+                    return True
+        except (OSError, ValueError):
+            pass
+    return False
+
+
 def canonical_switchboard_v1_route(path):
     """Normalize a /v1 path (stripping query string and parameterized Floor session ids)."""
     clean = (path or "").split("?", 1)[0]
@@ -867,9 +929,11 @@ def handle_switchboard_v1(method, path, headers, body_bytes, expected_secret, st
     def _emit_action():
         if route[0] == "POST" and callable(state.get("on_v1_action")):
             state["on_v1_action"](route[1], auth, body, state)
-    for spoof in ("sender", "from"):
-        if spoof in body and body[spoof] != auth["agent"]:
-            state["audit"].append({"event": "spoofed_sender", "agent": auth["agent"], "session": auth["session"], "claimed": scrub(body[spoof], 40)})
+    sender = effective_v1_sender(auth, body)
+    if caller_kind_of(auth) != CALLER_KIND_RELAY:
+        for spoof in ("sender", "from"):
+            if spoof in body and body[spoof] != auth["agent"]:
+                state["audit"].append({"event": "spoofed_sender", "agent": auth["agent"], "session": auth["session"], "claimed": scrub(body[spoof], 40)})
     text = scrub(body.get("text", ""), 4000) if isinstance(body.get("text", ""), str) else ""
     if route in (("POST", "/v1/intent"), ("GET", "/v1/intent")):
         if route[0] == "GET" or body.get("action") in ("list", "show"): return 200, {"intents": state.get("intents") or []}
@@ -882,8 +946,26 @@ def handle_switchboard_v1(method, path, headers, body_bytes, expected_secret, st
             out = {"decisions": state.get("decisions") or []}
             if isinstance(state.get("decisions_file"), dict): out["decisions_file"] = state["decisions_file"]
             return 200, out
-        if body.get("action") == "promote" and caller_kind_of(auth) != CALLER_KIND_COS:
-            return 403, {"error": "only the Chief of Staff may promote a decision"}
+        if body.get("action") == "promote":
+            is_op = caller_kind_of(auth) in OPERATOR_CALLER_KINDS
+            if not is_op and not is_caretaker_caller(auth, state):
+                return 403, {"error": "only the Chief of Staff, relay, or a Caretaker may promote a decision"}
+            if not is_op:
+                claimed_from = body.get("from") or body.get("sender")
+                if claimed_from is not None and claimed_from != auth["agent"]:
+                    return 403, {"error": "a Caretaker may only promote decisions under its own name"}
+                pid = body.get("id")
+                if pid and state.get("state_dir"):
+                    try:
+                        dfile = os.path.join(str(state["state_dir"]), "decisions.json")
+                        if os.path.isfile(dfile):
+                            with open(dfile, encoding="utf-8") as handle:
+                                cur = json.loads(handle.read() or "{}")
+                            for existing in (cur.get("decisions") or []) if isinstance(cur, dict) else []:
+                                if isinstance(existing, dict) and existing.get("id") == pid and existing.get("from") not in (None, auth["agent"]):
+                                    return 403, {"error": "a Caretaker may not overwrite another caller's decision"}
+                    except (OSError, ValueError):
+                        pass
         _emit_action()
         title = body.get("title", "")
         cal = {k: scrub(body.get(k) or (body["calibration"] if isinstance(body.get("calibration"), dict) else {}).get(k) or "", 400) for k in ("proposal", "predicted_ruling", "date")}
@@ -915,7 +997,7 @@ def handle_switchboard_v1(method, path, headers, body_bytes, expected_secret, st
         to = body.get("to")
         if not isinstance(to, str) or not CALLER_RE.fullmatch(to) or not text: return 400, {"error": "to and text are required"}
         _emit_action()
-        message = {"from": auth["agent"], "session": auth["session"], "to": to, "text": text, "issue": body.get("issue"), "repo": body.get("repo")}
+        message = {"from": sender, "session": auth["session"], "to": to, "text": text, "issue": body.get("issue"), "repo": body.get("repo")}
         if isinstance(body.get("oversize_files"), dict):
             message["oversize_files"] = {k: str(v) for k, v in body["oversize_files"].items() if isinstance(k, str) and re.fullmatch(r"send-[A-Za-z0-9_.-]+\.txt", k)}
         if is_canary(dict(message, canary=body.get("canary"))):
@@ -934,22 +1016,22 @@ def handle_switchboard_v1(method, path, headers, body_bytes, expected_secret, st
         status = body.get("state") or body.get("status")
         if status not in REPORT_STATES: return 400, {"error": "status must be one of " + ", ".join(REPORT_STATES)}
         _emit_action()
-        state["reports"].append({"from": auth["agent"], "session": auth["session"], "status": status, "text": text, "repo": body.get("repo")}); return 200, {"recorded": True}
+        state["reports"].append({"from": sender, "session": auth["session"], "status": status, "text": text, "repo": body.get("repo")}); return 200, {"recorded": True}
     if route == ("POST", "/v1/remind"):
         when = body.get("when")
         action = body.get("action")
         manage = action in ("list", "cancel", "cancel_key")
         if not manage and (not isinstance(when, (str, int, float)) or not text): return 400, {"error": "when and text are required"}
-        to = body.get("to") or body.get("name") or auth["agent"]
+        to = body.get("to") or body.get("name") or sender
         if not isinstance(to, str) or not CALLER_RE.fullmatch(to): return 400, {"error": "bad recipient"}
         if action == "list":
-            return 200, {"recorded": False, "reminders": [r for r in state["reminders"] if auth["agent"] in (r.get("to"), r.get("from"))]}
+            return 200, {"recorded": False, "reminders": [r for r in state["reminders"] if sender in (r.get("to"), r.get("from"))]}
         if manage:
             target, field = (body.get("cancel"), "id") if action == "cancel" else (body.get("cancel_key"), "key")
-            is_cos = caller_kind_of(auth) == CALLER_KIND_COS
+            is_op = caller_kind_of(auth) in OPERATOR_CALLER_KINDS
             def _owns_reminder(r):
-                return is_cos or auth["agent"] in (r.get("from"), r.get("to"))
-            if target is not None and not is_cos:
+                return is_op or sender in (r.get("from"), r.get("to"))
+            if target is not None and not is_op:
                 disk_items = []
                 if state.get("state_dir"):
                     try:
@@ -970,7 +1052,7 @@ def handle_switchboard_v1(method, path, headers, body_bytes, expected_secret, st
             return 200, {"recorded": True, "cancelled": removed}
         _emit_action()
         keys = ("issue", "repo", "key", "ttl", "every", "until_closed", "until_merged", "keep_if_closed", "action", "cancel", "cancel_key")
-        entry = {"to": to, "from": auth["agent"], "when": when, "text": text}
+        entry = {"to": to, "from": sender, "when": when, "text": text}
         entry.update({k: body.get(k) for k in keys})
         state["reminders"].append(entry)
         return 200, {"recorded": True, **(state.pop("last_remind", None) or {})}
@@ -987,9 +1069,9 @@ def handle_switchboard_v1(method, path, headers, body_bytes, expected_secret, st
     if route == ("POST", "/v1/retire"):
         name, reason = body.get("worker") or body.get("name"), scrub(body.get("reason", ""), 200) if isinstance(body.get("reason", ""), str) else ""
         if not isinstance(name, str) or not CALLER_RE.fullmatch(name): return 400, {"error": "worker is required"}
+        if not may_retire_v1(auth, name, state):
+            return 403, {"error": "only the Chief of Staff, relay, the agent itself, or the worker's own boss may retire it"}
         target = (state.get("floor_sessions") or {}).get(name)
-        if target is not None and not D["_may_retire"](("agent", auth["agent"], "chief-of-staff" if caller_kind_of(auth) == CALLER_KIND_COS else None), target):   # the one caller rule of a removal
-            return 403, {"error": "only the Chief of Staff or the worker's own boss may retire it"}
         _emit_action()
         state.setdefault("retires", []).append({"worker": name, "reason": reason, "undo": bool(body.get("undo")), "from": auth["agent"]})
         if target:
@@ -1000,11 +1082,12 @@ def handle_switchboard_v1(method, path, headers, body_bytes, expected_secret, st
     if route == ("POST", "/v1/orders"):
         action = body.get("action")
         if action not in ("list", "add", "remove", "copy", "cos", None): return 400, {"error": "action must be list, add, remove or copy"}
-        if action != "list" and caller_kind_of(auth) != CALLER_KIND_COS:
-            return 403, {"error": "only the Chief of Staff may write standing orders"}
+        if action in ("add", "remove", "copy") and caller_kind_of(auth) not in OPERATOR_CALLER_KINDS:
+            return 403, {"error": "only the Chief of Staff or the relay may write standing orders"}
         orders = state.setdefault("orders", [])
         if action != "list":
-            _emit_action()
+            if action in ("add", "remove", "copy"):
+                _emit_action()
             orders.append({"action": action or "cos", "charter": body.get("charter"), "source": body.get("source"), "text": text, "number": body.get("number"), "from": auth["agent"]})
         return 200, {"recorded": True, "orders": orders}
     if route == ("POST", "/v1/pane-state"):

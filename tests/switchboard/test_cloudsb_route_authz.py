@@ -224,7 +224,7 @@ class TestCloudSwitchboardRouteAuthz(Base):
             ("POST", "/v1/report"): {"state": "working", "text": "ok"},
             ("POST", "/v1/remind"): {"when": "5m", "text": "ping"},
             ("POST", "/v1/talk"): {"to": "cos", "text": "hi"},
-            ("POST", "/v1/retire"): {"worker": "worker-two", "reason": "done"},
+            ("POST", "/v1/retire"): {"worker": "worker-one", "reason": "done"},
             ("GET", "/v1/intent"): None,
             ("POST", "/v1/intent"): {"action": "list"},
             ("GET", "/v1/decisions"): None,
