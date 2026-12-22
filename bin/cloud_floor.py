@@ -616,8 +616,14 @@ class _ExecSpecCacheLock:
     def __enter__(self):
         os.makedirs(self._state, exist_ok=True)
         lock_path = os.path.join(self._state, "exec-spec-cache.lock")
-        self._fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
-        fcntl.flock(self._fd, fcntl.LOCK_EX)
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(lock_path, flags, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except BaseException:
+            os.close(fd)
+            raise
+        self._fd = fd
         return self
 
     def __exit__(self, exc_type, exc, tb):
@@ -677,7 +683,8 @@ def _load_or_save_exec_spec(state, domain_key, idem_key, build_spec_fn, default_
             "work_id": "",
         }
         serialized = json.dumps(doc, sort_keys=True)
-        if len(serialized.encode("utf-8")) > _EXEC_SPEC_CACHE_MAX_BYTES:
+        # Reserve 64 bytes of headroom so binding `work_id` after admission never exceeds `_EXEC_SPEC_CACHE_MAX_BYTES`.
+        if len(serialized.encode("utf-8")) > _EXEC_SPEC_CACHE_MAX_BYTES - 64:
             raise D["Refusal"](
                 "refused: exec-spec-cache.json would exceed %d bytes of in-flight/unacknowledged submissions; wait for results to be acknowledged; nothing was sent"
                 % _EXEC_SPEC_CACHE_MAX_BYTES
@@ -698,7 +705,9 @@ def _record_exec_spec_work_id(state, domain_key, work_id):
             entry = doc["specs"].get(domain_key)
             if isinstance(entry, dict) and entry.get("work_id") != work_id:
                 entry["work_id"] = str(work_id)
-                _write_private(path, json.dumps(doc, sort_keys=True))
+                serialized = json.dumps(doc, sort_keys=True)
+                if len(serialized.encode("utf-8")) <= _EXEC_SPEC_CACHE_MAX_BYTES:
+                    _write_private(path, serialized)
     except (FloorError, OSError, ValueError):
         pass
 
@@ -778,12 +787,36 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
         validate_workspec(built)
         return built
 
-    # Compare the full translated request against the cached spec BEFORE returning an existing record (0 HTTP calls).
+    # Compare the full translated request against the cached spec (or saved record digest+deadline when pruned) BEFORE returning existing.
     if existing is not None:
+        from fleetkit.exec_client.codec import canonical_spec_sha256
         try:
-            _load_or_save_exec_spec(state, domain_key, idem_key, _build_spec, int(stamp) + hard_s, allow_create=False)
+            cached_spec, _cached_sha = _load_or_save_exec_spec(state, domain_key, idem_key, _build_spec, int(stamp) + hard_s, allow_create=False)
         except (CodecError, FloorError, OSError) as err:
             raise D["Refusal"]("refused: could not verify existing launch spec (%s); nothing was sent" % scrub(err, 120)) from None
+        if cached_spec is None:
+            saved_deadline = existing.get("exec_deadline_epoch_s")
+            saved_sha = existing.get("exec_spec_sha256")
+            if (
+                isinstance(saved_deadline, bool)
+                or not isinstance(saved_deadline, int)
+                or saved_deadline <= 0
+                or not isinstance(saved_sha, str)
+                or len(saved_sha) != 64
+            ):
+                raise D["Refusal"](
+                    "refused: existing exec_transport=http record for %s is missing exec_deadline_epoch_s or exec_spec_sha256; cannot verify re-run; nothing was sent"
+                    % name
+                )
+            saved_dk = existing.get("exec_domain_key")
+            if isinstance(saved_dk, str) and saved_dk and saved_dk != domain_key:
+                raise D["Refusal"]("refused: launch inputs changed for existing submission key %s (spec_digest_mismatch); nothing was sent" % idem_key)
+            try:
+                candidate = _build_spec(int(saved_deadline))
+            except (CodecError, FloorError, OSError) as err:
+                raise D["Refusal"]("refused: could not verify existing launch spec (%s); nothing was sent" % scrub(err, 120)) from None
+            if canonical_spec_sha256(candidate) != saved_sha:
+                raise D["Refusal"]("refused: launch inputs changed for existing submission key %s (spec_digest_mismatch); nothing was sent" % idem_key)
         D["cloud_launch_again"].RETURNED.add(name)
         print("exists: returned worker %s (Floor session %s)" % (name, session_id), file=sys.stderr)
         print(_json(D["cloud_launch_again"]._launch_line(existing, existing=True)))
@@ -842,7 +875,8 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
     _record_exec_spec_work_id(state, domain_key, work_id)
 
     record = {"worker": name, "backend": "floor", "exec_transport": "http", "exec_role": role_name,
-              "exec_idempotency_key": idem_key, "exec_spec_sha256": spec_sha256, "exec_domain_key": domain_key,
+              "exec_idempotency_key": idem_key, "exec_spec_sha256": spec_sha256,
+              "exec_deadline_epoch_s": int(spec["limits"]["deadline_epoch_s"]), "exec_domain_key": domain_key,
               "session": session_id, "work_id": work_id, "runtime_id": "floor/" + session_id, "url": ENDPOINT_URL,
               "seq": 1, "repo": repo, "branch": branch, "base": base, "agent": args.agent, "priority_class": pclass,
               **({"preview": True} if preview else {}),

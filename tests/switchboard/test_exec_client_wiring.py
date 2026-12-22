@@ -1157,8 +1157,11 @@ class TestExecClientWiring(Base):
             self.assertEqual(code, 0)
             self.assertEqual(self.server.count("POST", "/v1/work/admissions"), 1)
 
-            # Same inputs with advancing clock (+40s) -> returns existing cleanly, 0 extra POSTs
+            # Same inputs with advancing clock (+40s) and harmless catalog edits -> returns existing cleanly, 0 extra POSTs
             self.clock[0] += 40.0
+            cat["roles"]["policy-auditor"]["description"] = "Updated harmless description text."
+            cat["roles"]["unrelated-role"] = dict(cat["roles"]["policy-auditor"], client_label="unrelated-role")
+            custom_cat.write_text(json.dumps(cat), encoding="utf-8")
             code_same, _, _ = self._call_launch_floor(args)
             self.assertEqual(code_same, 0)
             self.assertEqual(self.server.count("POST", "/v1/work/admissions"), 1)
@@ -1206,6 +1209,25 @@ class TestExecClientWiring(Base):
             # Now 3rd launch succeeds because c1 was finished & acked!
             self.assertEqual(self._call_launch_floor(self._args(name="fk-2589-c3", role="policy-auditor"))[0], 0)
             self.assertEqual(self.server.count("POST", "/v1/work/admissions"), 3)
+
+            # High #1 (3rd review): c1 is now finished, acknowledged, and PRUNED from exec-spec-cache.json,
+            # while its cloud record still exists on disk.
+            # 1) Same request (even with advancing clock) still returns existing (0 extra POSTs).
+            self.clock[0] += 55.0
+            self.assertEqual(self._call_launch_floor(self._args(name="fk-2589-c1", role="policy-auditor"))[0], 0)
+            self.assertEqual(self.server.count("POST", "/v1/work/admissions"), 3)
+            # 2) Changed request after prune MUST be refused with spec_digest_mismatch!
+            with self.assertRaises(self.m.Refusal) as cm_pruned:
+                self._call_launch_floor(self._args(name="fk-2589-c1", role="policy-auditor", issue=7777))
+            self.assertIn("spec_digest_mismatch", str(cm_pruned.exception).lower())
+            self.assertEqual(self.server.count("POST", "/v1/work/admissions"), 3)
+            # 3) Missing exec_deadline_epoch_s or exec_spec_sha256 on existing record fails closed!
+            rec1 = self.m.load_record(str(self.state), "fk-2589-c1")
+            rec1.pop("exec_deadline_epoch_s", None)
+            self.m.save_record(str(self.state), rec1)
+            with self.assertRaises(self.m.Refusal) as cm_miss:
+                self._call_launch_floor(self._args(name="fk-2589-c1", role="policy-auditor"))
+            self.assertIn("nothing was sent", str(cm_miss.exception).lower())
 
     def test_journal_save_failure_after_send_repeats_and_crash_between_inflight_and_post_reconciles(self):
         # Item #5a: _save_delivered_journal raises OSError AFTER engine.send succeeds -> NOT acked, repeats next tick!
