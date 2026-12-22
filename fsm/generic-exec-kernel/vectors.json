@@ -658,6 +658,42 @@
       }
     },
     {
+      "id": "t4-durable-rejected-from-not-submitted",
+      "method": "exec.admission_step",
+      "params": {
+        "state": "not_submitted",
+        "stored_spec_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "stored_work_id": "",
+        "event": "durable_rejected",
+        "error_code": "authority_widening"
+      },
+      "expected": {
+        "next_state": "rejected",
+        "action": "reject",
+        "error_code": "authority_widening",
+        "work_id": "",
+        "allow_new_execution": false
+      }
+    },
+    {
+      "id": "t4-durable-rejected-on-admitted-invalid-transition",
+      "method": "exec.admission_step",
+      "params": {
+        "state": "admitted",
+        "stored_spec_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "stored_work_id": "wrk_existing01",
+        "event": "durable_rejected",
+        "error_code": "authority_widening"
+      },
+      "expected": {
+        "next_state": "admitted",
+        "action": "reject",
+        "error_code": "invalid_state_transition",
+        "work_id": "wrk_existing01",
+        "allow_new_execution": false
+      }
+    },
+    {
       "id": "t1-completion-exit-zero-no-artifacts-refused",
       "method": "exec.evaluate_completion",
       "params": {

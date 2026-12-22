@@ -13,6 +13,28 @@ from fleetkit.exec_client.codec import (
     make_queue_inline_envelope,
 )
 from fleetkit.exec_client.client import translate_role_to_workspec
+from fleetkit.exec_client.http_transport import ExecHttpTransport, TransportError, validate_base_url
+
+
+def exec_http_transport_enabled(env=None) -> bool:
+    """True only when opt-in HTTP transport mode is enabled (`CW_FLOOR_EXEC_HTTP` in 1/true/yes). Off by default."""
+    source = os.environ if env is None else env
+    return (source.get("CW_FLOOR_EXEC_HTTP") or "").strip().lower() in ("1", "true", "yes")
+
+
+def resolve_trusted_exec_base_url(env=None) -> str:
+    """Read and validate the execution-platform base URL strictly from trusted config (`CW_FLOOR_EXEC_BASE_URL`)."""
+    source = os.environ if env is None else env
+    raw = (source.get("CW_FLOOR_EXEC_BASE_URL") or "").strip()
+    return validate_base_url(raw)
+
+
+def build_exec_http_transport(*, token_provider, env=None, **kwargs) -> ExecHttpTransport:
+    """Construct an `ExecHttpTransport` only when opt-in mode is enabled, using trusted config base URL."""
+    if not exec_http_transport_enabled(env=env):
+        raise TransportError("transport_disabled", "generic execution HTTP transport is disabled by default (set CW_FLOOR_EXEC_HTTP=1)")
+    base_url = resolve_trusted_exec_base_url(env=env)
+    return ExecHttpTransport(base_url=base_url, token_provider=token_provider, **kwargs)
 
 
 def _short_hash(*parts) -> str:

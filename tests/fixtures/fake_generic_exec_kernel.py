@@ -145,6 +145,11 @@ def _handle_admission_step(p):
         if st == "admitted" and nwid == wid:
             return {"next_state": "admitted", "action": "idempotent_replay", "error_code": "", "work_id": nwid, "allow_new_execution": False}
         return {"next_state": st, "action": "reject", "error_code": "invalid_state_transition", "work_id": wid, "allow_new_execution": False}
+    if ev == "durable_rejected":
+        code = str(p.get("error_code") or "") or "unknown_field"
+        if st in ("not_submitted", "transport_queued"):
+            return {"next_state": "rejected", "action": "reject", "error_code": code, "work_id": "", "allow_new_execution": False}
+        return {"next_state": st, "action": "reject", "error_code": "invalid_state_transition", "work_id": wid, "allow_new_execution": False}
     if ev == "reply_lost":
         if st in ("not_submitted", "transport_queued"):
             return {"next_state": "indeterminate", "action": "indeterminate", "error_code": "ambiguous_dispatch_no_replay", "work_id": "", "allow_new_execution": False}

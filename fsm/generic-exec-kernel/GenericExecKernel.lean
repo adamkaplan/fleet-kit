@@ -270,6 +270,7 @@ inductive SubmissionState where
 inductive AdmissionEvent where
   | queueEnqueued
   | durableAdmitted (workId : String)
+  | durableRejected (errorCode : String)
   | replyLost
   | submitRetry (incomingSpecSha256 : String)
   | lookupConfirmed (workId : String) (foundSpecSha256 : String)
@@ -315,6 +316,13 @@ def decideAdmissionStep (inp : AdmissionStepInput) : AdmissionStepDecision :=
               { nextState := .admitted, action := "reject", errorCode := "invalid_state_transition", workId := inp.storedWorkId, allowNewExecution := false }
         | other =>
             { nextState := other, action := "reject", errorCode := "invalid_state_transition", workId := inp.storedWorkId, allowNewExecution := false }
+  | .durableRejected errCode =>
+      let code := if errCode.isEmpty then "unknown_field" else errCode
+      match inp.state with
+      | .notSubmitted | .transportQueued =>
+          { nextState := .rejected, action := "reject", errorCode := code, workId := "", allowNewExecution := false }
+      | other =>
+          { nextState := other, action := "reject", errorCode := "invalid_state_transition", workId := inp.storedWorkId, allowNewExecution := false }
   | .replyLost =>
       match inp.state with
       | .notSubmitted | .transportQueued =>
@@ -588,6 +596,12 @@ theorem digest_conflict_always_refused (sha wid incoming : String) (hDiff : inco
 theorem lookup_absent_keeps_indeterminate (sha wid : String) :
     (decideAdmissionStep { state := .indeterminate, storedSpecSha256 := sha, storedWorkId := wid, event := .lookupAbsentOrUnknown }).nextState = .indeterminate
     ∧ (decideAdmissionStep { state := .indeterminate, storedSpecSha256 := sha, storedWorkId := wid, event := .lookupAbsentOrUnknown }).allowNewExecution = false := by
+  simp [decideAdmissionStep]
+
+/-- Definitive server rejection transitions `notSubmitted` to `rejected` with zero new executions. -/
+theorem durable_rejected_no_execution (sha wid err : String) :
+    (decideAdmissionStep { state := .notSubmitted, storedSpecSha256 := sha, storedWorkId := wid, event := .durableRejected err }).nextState = .rejected
+    ∧ (decideAdmissionStep { state := .notSubmitted, storedSpecSha256 := sha, storedWorkId := wid, event := .durableRejected err }).allowNewExecution = false := by
   simp [decideAdmissionStep]
 
 /-- Agent exit code 0 with invalid binding or 0 fresh artifacts never satisfies proof. -/

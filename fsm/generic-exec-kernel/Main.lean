@@ -194,6 +194,7 @@ private def handleAdmissionStep (p : Json) : Except String Json := do
   let event : AdmissionEvent ← match evName with
     | "queue_enqueued" => pure .queueEnqueued
     | "durable_admitted" => pure (.durableAdmitted (← p.getObjValAs? String "work_id"))
+    | "durable_rejected" => pure (.durableRejected ((p.getObjValAs? String "error_code").toOption.getD ""))
     | "reply_lost" => pure .replyLost
     | "submit_retry" => pure (.submitRetry (← p.getObjValAs? String "incoming_spec_sha256"))
     | "lookup_confirmed" =>

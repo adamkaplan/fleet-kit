@@ -1,0 +1,520 @@
+"""Thin, fail-closed HTTP transport for the FleetKit generic execution client (`workspec.v1`).
+
+Implements the four authenticated HTTP operations against the execution platform:
+  - `POST /v1/work/admissions`               (submit WorkSpec v1 envelope; never blind-replayed)
+  - `GET  /v1/work/admissions/by-key/<key>`  (authenticated scoped point-read lookup)
+  - `GET  /v1/work/receipts/pending`         (fetch unacked durable ResultReceipts)
+  - `POST /v1/work/receipts/ack`             (explicit generation-fenced contiguous ack)
+
+Safety invariants:
+  - Base URL comes strictly from trusted configuration (never from untrusted payloads).
+  - HTTPS required for all non-loopback hosts (`http://` allowed only for loopback).
+  - HTTP redirects are strictly refused (never followed).
+  - Bounded request/response sizes, timeouts, and retries with exponential backoff
+    (idempotent operations only; `POST /v1/work/admissions` NEVER blind-retries on lost reply).
+  - Bearer token comes from an injected callable provider and is never stored or logged.
+  - All submission/lost-reply/recovery state transitions execute in the compiled Lean
+    `fleet-generic-exec-kernel` via `SubmissionStore`.
+"""
+from __future__ import annotations
+
+import http.client
+import ipaddress
+import json
+import socket
+import ssl
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Callable
+
+from fleetkit.exec_client.codec import (
+    CodecError,
+    make_ack_envelope,
+    make_http_envelope,
+    parse_strict_json,
+    validate_idempotency_key,
+    validate_lookup_response,
+    validate_result_receipt,
+    validate_workspec,
+)
+from fleetkit.exec_client.client import SubmissionStore
+
+DEFAULT_TIMEOUT_S = 10.0
+MAX_TIMEOUT_S = 60.0
+DEFAULT_MAX_REQUEST_BYTES = 256 * 1024
+MAX_REQUEST_BYTES_LIMIT = 1024 * 1024
+DEFAULT_MAX_RESPONSE_BYTES = 1024 * 1024
+MAX_RESPONSE_BYTES_LIMIT = 4 * 1024 * 1024
+DEFAULT_MAX_RETRIES = 3
+MAX_RETRIES_LIMIT = 5
+DEFAULT_BACKOFF_BASE_S = 0.1
+DEFAULT_BACKOFF_CAP_S = 2.0
+
+_RETRYABLE_HTTP_STATUS = frozenset({429, 502, 503, 504})
+_DEFINITE_REJECT_HTTP_STATUS = frozenset({400, 403, 409, 429})
+
+
+class TransportError(Exception):
+    """Typed HTTP transport error (never includes bearer tokens or raw payload secrets)."""
+
+    def __init__(self, code: str, message: str, status_code: int = 0):
+        super().__init__(message)
+        self.code = code
+        self.status_code = int(status_code)
+
+
+def _is_loopback_host(host: str) -> bool:
+    h = host.strip().lower()
+    if h == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def validate_base_url(base_url: object) -> str:
+    """Validate a trusted execution-platform base URL (HTTPS required except loopback)."""
+    if not isinstance(base_url, str) or not base_url.strip():
+        raise TransportError("invalid_base_url", "base_url must be a non-empty string")
+    raw = base_url.strip()
+    if any(ch in raw for ch in ("\r", "\n", "\x00", " ", "\t")):
+        raise TransportError("invalid_base_url", "base_url contains forbidden control or whitespace characters")
+    parsed = urllib.parse.urlsplit(raw)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("https", "http"):
+        raise TransportError("invalid_base_url", "base_url scheme must be https (or http for loopback only)")
+    if parsed.username is not None or parsed.password is not None:
+        raise TransportError("invalid_base_url", "base_url must not contain embedded credentials")
+    if parsed.query or parsed.fragment:
+        raise TransportError("invalid_base_url", "base_url must not contain query or fragment")
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise TransportError("invalid_base_url", "base_url must include a host")
+    try:
+        _ = parsed.port
+    except ValueError:
+        raise TransportError("invalid_base_url", "base_url has an invalid port") from None
+    if scheme == "http" and not _is_loopback_host(host):
+        raise TransportError("insecure_base_url", "plain http is forbidden for non-loopback base_url")
+    path_parts = [seg for seg in (parsed.path or "").split("/") if seg]
+    if ".." in path_parts:
+        raise TransportError("invalid_base_url", "base_url path must not contain traversal segments")
+    return raw.rstrip("/")
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Fail-closed redirect handler: never follows HTTP 3xx responses."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise TransportError("redirect_forbidden", f"HTTP redirect ({code}) is forbidden", status_code=code)
+
+
+def _read_bounded(stream, max_bytes: int) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = stream.read(min(65536, max_bytes - total + 1))
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise TransportError("response_too_large", "HTTP response exceeds maximum byte limit")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _encode_json_bounded(obj: dict, max_bytes: int) -> bytes:
+    raw = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    if len(raw) > max_bytes:
+        raise TransportError("request_too_large", "HTTP request exceeds maximum byte limit")
+    return raw
+
+
+class ExecHttpTransport:
+    """Thin stdlib HTTP transport for `workspec.v1` admission, lookup, pending receipts, and ack."""
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        token_provider: Callable[[], str],
+        timeout_s: float = DEFAULT_TIMEOUT_S,
+        max_request_bytes: int = DEFAULT_MAX_REQUEST_BYTES,
+        max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
+        max_retries: int = DEFAULT_MAX_RETRIES,
+        backoff_base_s: float = DEFAULT_BACKOFF_BASE_S,
+        backoff_cap_s: float = DEFAULT_BACKOFF_CAP_S,
+        ssl_context: ssl.SSLContext | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ):
+        self._base_url = validate_base_url(base_url)
+        if not callable(token_provider):
+            raise TransportError("invalid_token_provider", "token_provider must be callable")
+        if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or not (0 < float(timeout_s) <= MAX_TIMEOUT_S):
+            raise TransportError("invalid_config", "timeout_s must be within (0, 60]")
+        if isinstance(max_request_bytes, bool) or not isinstance(max_request_bytes, int) or not (1 <= max_request_bytes <= MAX_REQUEST_BYTES_LIMIT):
+            raise TransportError("invalid_config", "max_request_bytes out of bounds")
+        if isinstance(max_response_bytes, bool) or not isinstance(max_response_bytes, int) or not (1 <= max_response_bytes <= MAX_RESPONSE_BYTES_LIMIT):
+            raise TransportError("invalid_config", "max_response_bytes out of bounds")
+        if isinstance(max_retries, bool) or not isinstance(max_retries, int) or not (0 <= max_retries <= MAX_RETRIES_LIMIT):
+            raise TransportError("invalid_config", "max_retries must be within [0, 5]")
+        if isinstance(backoff_base_s, bool) or not isinstance(backoff_base_s, (int, float)) or float(backoff_base_s) < 0:
+            raise TransportError("invalid_config", "backoff_base_s must be non-negative")
+        if isinstance(backoff_cap_s, bool) or not isinstance(backoff_cap_s, (int, float)) or float(backoff_cap_s) < float(backoff_base_s):
+            raise TransportError("invalid_config", "backoff_cap_s must be >= backoff_base_s")
+
+        self._token_provider = token_provider
+        self._timeout_s = float(timeout_s)
+        self._max_request_bytes = int(max_request_bytes)
+        self._max_response_bytes = int(max_response_bytes)
+        self._max_retries = int(max_retries)
+        self._backoff_base_s = float(backoff_base_s)
+        self._backoff_cap_s = float(backoff_cap_s)
+        self._sleep_fn = sleep_fn
+
+        ctx = ssl_context if ssl_context is not None else ssl.create_default_context()
+        self._opener = urllib.request.build_opener(
+            _NoRedirectHandler(),
+            urllib.request.HTTPSHandler(context=ctx),
+        )
+
+    @property
+    def base_url(self) -> str:
+        return self._base_url
+
+    def __repr__(self) -> str:
+        return f"ExecHttpTransport(base_url={self._base_url!r}, timeout_s={self._timeout_s!r})"
+
+    def _get_bearer_token(self) -> str:
+        try:
+            tok = self._token_provider()
+        except Exception as err:
+            raise TransportError("token_unavailable", f"token provider failed ({type(err).__name__})") from None
+        if not isinstance(tok, str) or not tok.strip():
+            raise TransportError("token_unavailable", "token provider returned empty token")
+        if any(ch in tok for ch in ("\r", "\n", "\x00")):
+            raise TransportError("token_unavailable", "token contains forbidden header characters")
+        return tok.strip()
+
+    def _request_once(self, method: str, path: str, body_bytes: bytes | None = None) -> tuple[int, bytes]:
+        if body_bytes is not None and len(body_bytes) > self._max_request_bytes:
+            raise TransportError("request_too_large", "HTTP request exceeds maximum byte limit")
+        token = self._get_bearer_token()
+        url = f"{self._base_url}{path}"
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json",
+        }
+        if body_bytes is not None:
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(url=url, data=body_bytes, headers=headers, method=method)
+        try:
+            with self._opener.open(req, timeout=self._timeout_s) as resp:
+                status = int(resp.getcode() or 0)
+                if 300 <= status < 400:
+                    raise TransportError("redirect_forbidden", f"HTTP redirect ({status}) is forbidden", status_code=status)
+                raw = _read_bounded(resp, self._max_response_bytes)
+                return status, raw
+        except TransportError:
+            raise
+        except urllib.error.HTTPError as err:
+            status = int(err.code or 0)
+            if 300 <= status < 400:
+                raise TransportError("redirect_forbidden", f"HTTP redirect ({status}) is forbidden", status_code=status) from None
+            try:
+                raw = _read_bounded(err, self._max_response_bytes)
+            except TransportError:
+                raise
+            except Exception:
+                raw = b""
+            return status, raw
+        except (urllib.error.URLError, http.client.HTTPException, socket.timeout, TimeoutError, OSError) as err:
+            raise TransportError("transport_io_error", f"HTTP transport error ({type(err).__name__})") from None
+
+    def _request_idempotent(self, method: str, path: str, body_bytes: bytes | None = None) -> tuple[int, bytes]:
+        """Execute an idempotent request with bounded retries and exponential backoff."""
+        attempts = 1 + self._max_retries
+        last_err: TransportError | None = None
+        for attempt in range(attempts):
+            try:
+                status, raw = self._request_once(method, path, body_bytes=body_bytes)
+                if status in _RETRYABLE_HTTP_STATUS and attempt + 1 < attempts:
+                    delay = min(self._backoff_cap_s, self._backoff_base_s * (2 ** attempt))
+                    self._sleep_fn(delay)
+                    continue
+                return status, raw
+            except TransportError as err:
+                if err.code in ("redirect_forbidden", "request_too_large", "response_too_large", "token_unavailable", "invalid_base_url", "insecure_base_url"):
+                    raise
+                last_err = err
+                if attempt + 1 < attempts:
+                    delay = min(self._backoff_cap_s, self._backoff_base_s * (2 ** attempt))
+                    self._sleep_fn(delay)
+                    continue
+                raise last_err
+        assert last_err is not None
+        raise last_err
+
+    def submit_admission(self, spec: dict) -> dict:
+        """Submit `WorkSpec v1` via `POST /v1/work/admissions` (single attempt; NEVER blind-retries).
+
+        Pre-send validation/encoding/token failures raise `CodecError`/`TransportError`.
+        Post-send lost replies, timeouts, 5xx, redirects, or malformed responses return
+        `outcome="indeterminate"` so the caller transitions via Lean `reply_lost`.
+        """
+        envelope = make_http_envelope(spec)
+        body_bytes = _encode_json_bounded(envelope, self._max_request_bytes)
+        # Validate token before sending so missing credentials fail cleanly before dispatch.
+        _ = self._get_bearer_token()
+        try:
+            status, raw = self._request_once("POST", "/v1/work/admissions", body_bytes=body_bytes)
+        except TransportError as err:
+            if err.code in ("request_too_large", "token_unavailable"):
+                raise
+            return {
+                "outcome": "indeterminate",
+                "status_code": err.status_code,
+                "decision": "",
+                "work_id": "",
+                "state": "indeterminate",
+                "error_code": "ambiguous_dispatch_no_replay",
+                "reason": err.code,
+            }
+
+        try:
+            parsed = parse_strict_json(raw)
+        except CodecError:
+            return {
+                "outcome": "indeterminate",
+                "status_code": status,
+                "decision": "",
+                "work_id": "",
+                "state": "indeterminate",
+                "error_code": "ambiguous_dispatch_no_replay",
+                "reason": "malformed_response_json",
+            }
+        if not isinstance(parsed, dict):
+            return {
+                "outcome": "indeterminate",
+                "status_code": status,
+                "decision": "",
+                "work_id": "",
+                "state": "indeterminate",
+                "error_code": "ambiguous_dispatch_no_replay",
+                "reason": "non_object_response",
+            }
+
+        decision = parsed.get("decision")
+        if status in (200, 201) and decision in ("admit", "idempotent_replay"):
+            work_id = parsed.get("work_id")
+            if isinstance(work_id, str) and work_id.strip():
+                return {
+                    "outcome": "admitted",
+                    "status_code": status,
+                    "decision": decision,
+                    "work_id": work_id,
+                    "state": str(parsed.get("state") or "admitted"),
+                    "error_code": "",
+                    "body": parsed,
+                }
+            return {
+                "outcome": "indeterminate",
+                "status_code": status,
+                "decision": "",
+                "work_id": "",
+                "state": "indeterminate",
+                "error_code": "ambiguous_dispatch_no_replay",
+                "reason": "missing_work_id",
+            }
+
+        if status in _DEFINITE_REJECT_HTTP_STATUS and decision == "reject":
+            err_code = parsed.get("error_code")
+            if isinstance(err_code, str) and err_code.strip():
+                return {
+                    "outcome": "rejected",
+                    "status_code": status,
+                    "decision": "reject",
+                    "work_id": "",
+                    "state": "rejected",
+                    "error_code": err_code,
+                    "body": parsed,
+                }
+
+        return {
+            "outcome": "indeterminate",
+            "status_code": status,
+            "decision": "",
+            "work_id": "",
+            "state": "indeterminate",
+            "error_code": "ambiguous_dispatch_no_replay",
+            "reason": f"ambiguous_http_status_{status}",
+        }
+
+    def lookup_by_idempotency_key(self, idempotency_key: str) -> dict:
+        """Query `GET /v1/work/admissions/by-key/<key>` with strict key and response validation."""
+        key = validate_idempotency_key(idempotency_key)
+        encoded_key = urllib.parse.quote(key, safe="")
+        status, raw = self._request_idempotent("GET", f"/v1/work/admissions/by-key/{encoded_key}")
+        if status != 200:
+            err_code = _extract_error_code(raw) or "transport_http_error"
+            raise TransportError(err_code, f"lookup failed with HTTP {status}", status_code=status)
+        parsed = parse_strict_json(raw)
+        return validate_lookup_response(parsed)
+
+    def fetch_pending_receipts(self) -> list[dict]:
+        """Fetch unacked `ResultReceipt v1` records via `GET /v1/work/receipts/pending`."""
+        status, raw = self._request_idempotent("GET", "/v1/work/receipts/pending")
+        if status != 200:
+            err_code = _extract_error_code(raw) or "transport_http_error"
+            raise TransportError(err_code, f"fetch pending receipts failed with HTTP {status}", status_code=status)
+        parsed = parse_strict_json(raw)
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("receipts"), list):
+            raise CodecError("missing_required_field", "pending receipts response missing receipts list")
+        receipts = [validate_result_receipt(item) for item in parsed["receipts"]]
+        receipts.sort(key=lambda r: int(r["seq"]))
+        return receipts
+
+    def ack_receipt(
+        self,
+        *,
+        supervisor_id: str,
+        supervisor_generation: int,
+        result_id: str,
+        work_id: str,
+        seq: int,
+        disposition: str,
+    ) -> dict:
+        """Submit explicit `workspec.ack.v1` via `POST /v1/work/receipts/ack` (idempotent, bounded retry)."""
+        envelope = make_ack_envelope(
+            supervisor_id=supervisor_id,
+            supervisor_generation=supervisor_generation,
+            result_id=result_id,
+            work_id=work_id,
+            seq=seq,
+            disposition=disposition,
+        )
+        body_bytes = _encode_json_bounded(envelope, self._max_request_bytes)
+        status, raw = self._request_idempotent("POST", "/v1/work/receipts/ack", body_bytes=body_bytes)
+        parsed = parse_strict_json(raw)
+        if not isinstance(parsed, dict):
+            raise CodecError("missing_required_field", "ack response must be a JSON object")
+        decision = parsed.get("decision")
+        if status == 200 and decision in ("acked", "idempotent_acked"):
+            new_cursor = parsed.get("new_cursor", 0)
+            if isinstance(new_cursor, bool) or not isinstance(new_cursor, int) or new_cursor < 0:
+                raise CodecError("invalid_ack_sequence", "invalid new_cursor in ack response")
+            return {
+                "acked": True,
+                "idempotent": decision == "idempotent_acked",
+                "decision": decision,
+                "new_cursor": new_cursor,
+                "error_code": "",
+                "status_code": status,
+            }
+        err_code = parsed.get("error_code")
+        if not isinstance(err_code, str) or not err_code.strip():
+            err_code = "invalid_ack_sequence"
+        return {
+            "acked": False,
+            "idempotent": False,
+            "decision": "reject",
+            "new_cursor": 0,
+            "error_code": err_code,
+            "status_code": status,
+        }
+
+
+def _extract_error_code(raw: bytes) -> str:
+    try:
+        parsed = parse_strict_json(raw)
+    except CodecError:
+        return ""
+    if isinstance(parsed, dict) and isinstance(parsed.get("error_code"), str):
+        return parsed["error_code"].strip()
+    return ""
+
+
+class ExecHttpClient:
+    """Lean-backed HTTP submission and lookup reconciliation client.
+
+    Every submission state transition (`not_submitted -> admitted | indeterminate | rejected`,
+    duplicate replay vs `spec_digest_mismatch`, and `indeterminate` recovery via lookup)
+    executes in the compiled Lean `fleet-generic-exec-kernel` via `SubmissionStore`.
+    """
+
+    def __init__(self, *, transport: ExecHttpTransport, store: SubmissionStore):
+        self.transport = transport
+        self.store = store
+
+    def submit(self, spec: dict, domain_key: str) -> dict:
+        """Submit `spec` safely; refuses blind replay when `indeterminate`."""
+        meta = validate_workspec(spec)
+        spec_sha = meta["spec_sha256"]
+        pre = self.store.step(domain_key, spec_sha, "submit_retry", incoming_spec_sha256=spec_sha)
+        if pre["action"] != "allow_initial_submit":
+            return {
+                "decision": pre,
+                "http_called": False,
+                "work_id": pre["work_id"],
+                "spec_sha256": spec_sha,
+            }
+
+        res = self.transport.submit_admission(spec)
+        if res["outcome"] == "admitted":
+            dec = self.store.step(domain_key, spec_sha, "durable_admitted", work_id=res["work_id"])
+            return {
+                "decision": dec,
+                "http_called": True,
+                "work_id": dec["work_id"],
+                "spec_sha256": spec_sha,
+                "http": res,
+            }
+        if res["outcome"] == "rejected":
+            if res["status_code"] == 429 and res["error_code"] == "quota_exceeded":
+                return {
+                    "decision": {
+                        "next_state": "not_submitted",
+                        "action": "reject",
+                        "error_code": "quota_exceeded",
+                        "work_id": "",
+                        "allow_new_execution": False,
+                    },
+                    "http_called": True,
+                    "work_id": "",
+                    "spec_sha256": spec_sha,
+                    "http": res,
+                }
+            dec = self.store.step(domain_key, spec_sha, "durable_rejected", error_code=res["error_code"])
+            return {
+                "decision": dec,
+                "http_called": True,
+                "work_id": "",
+                "spec_sha256": spec_sha,
+                "http": res,
+            }
+        dec = self.store.step(domain_key, spec_sha, "reply_lost")
+        return {
+            "decision": dec,
+            "http_called": True,
+            "work_id": "",
+            "spec_sha256": spec_sha,
+            "http": res,
+        }
+
+    def reconcile(self, idempotency_key: str, domain_key: str, spec_sha256: str) -> dict:
+        """Resolve an `indeterminate` submission exclusively via authenticated point-read lookup."""
+        lk = self.transport.lookup_by_idempotency_key(idempotency_key)
+        if lk["lookup_status"] == "admitted":
+            dec = self.store.step(
+                domain_key,
+                spec_sha256,
+                "lookup_confirmed",
+                work_id=lk["work_id"],
+                found_spec_sha256=lk["spec_sha256"],
+            )
+        else:
+            dec = self.store.step(domain_key, spec_sha256, "lookup_absent_or_unknown")
+        return {"decision": dec, "lookup": lk}

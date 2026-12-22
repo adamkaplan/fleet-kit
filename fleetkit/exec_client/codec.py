@@ -62,6 +62,55 @@ _QUEUE_INLINE_ENVELOPE_KEYS = frozenset({"schema", "op", "spec"})
 _QUEUE_BLOB_ENVELOPE_KEYS = frozenset({"schema", "op", "spec_blob", "spec_blob_sha256"})
 _CHILD_FILE_ENVELOPE_KEYS = frozenset({"schema", "launches"})
 
+ACK_DISPOSITIONS = frozenset({"accepted", "relaunch_requested", "escalated", "retired"})
+_ACK_ENVELOPE_KEYS = frozenset({
+    "schema",
+    "supervisor_id",
+    "supervisor_generation",
+    "result_id",
+    "work_id",
+    "seq",
+    "disposition",
+})
+_LOOKUP_STATUS_VALUES = frozenset({"absent", "pending_or_unknown", "admitted"})
+_WORK_LIFECYCLE_STATES = frozenset({"admitted", "running", "cancelling", "indeterminate", "done", "failed", "cancelled"})
+_TERMINAL_RECEIPT_STATES = frozenset({"done", "failed", "cancelled", "indeterminate"})
+_LOOKUP_REQUIRED_KEYS = frozenset({
+    "schema",
+    "lookup_status",
+    "idempotency_key",
+    "work_id",
+    "state",
+    "spec_sha256",
+    "first_operation_id",
+    "last_operation_id",
+    "resolved_rev",
+    "result_id",
+})
+_RESULT_REQUIRED_KEYS = frozenset({
+    "schema",
+    "result_id",
+    "work_id",
+    "operation_id",
+    "idempotency_key",
+    "origin",
+    "owner",
+    "parent_work_id",
+    "supervisor_id",
+    "supervisor_generation",
+    "seq",
+    "terminal_state",
+    "consumed",
+    "client_label",
+    "resolved_rev",
+    "proof",
+    "artifacts",
+    "error_code",
+    "summary",
+})
+_RESULT_OPTIONAL_KEYS = frozenset({"acked", "ack_disposition", "ack_generation", "result_sha256"})
+_RESULT_ALL_KEYS = _RESULT_REQUIRED_KEYS | _RESULT_OPTIONAL_KEYS
+
 
 class CodecError(Exception):
     """Typed wire-codec error (never echoes raw input values)."""
@@ -320,3 +369,128 @@ def validate_envelope(envelope: object, transport_kind: str, blob_loader=None) -
         return list(launches)
 
     raise CodecError("invalid_schema_version", "unknown transport_kind")
+
+
+def validate_idempotency_key(idempotency_key: object) -> str:
+    """Validate a `workspec.v1` idempotency_key token (`[A-Za-z0-9._:-]{1,128}`)."""
+    if not isinstance(idempotency_key, str) or not _ID_RE.fullmatch(idempotency_key):
+        raise CodecError("missing_required_field", "invalid idempotency_key")
+    return idempotency_key
+
+
+def make_ack_envelope(
+    *,
+    supervisor_id: str,
+    supervisor_generation: int,
+    result_id: str,
+    work_id: str,
+    seq: int,
+    disposition: str,
+) -> dict:
+    """Build and strictly validate a `workspec.ack.v1` supervisor acknowledgment envelope."""
+    env = {
+        "schema": ACK_SCHEMA,
+        "supervisor_id": supervisor_id,
+        "supervisor_generation": supervisor_generation,
+        "result_id": result_id,
+        "work_id": work_id,
+        "seq": seq,
+        "disposition": disposition,
+    }
+    return validate_ack_envelope(env)
+
+
+def validate_ack_envelope(ack: object) -> dict:
+    """Strictly validate a `workspec.ack.v1` object (`onlyKeys`, positive gen/seq, closed disposition)."""
+    if not isinstance(ack, dict):
+        raise CodecError("missing_required_field", "ack envelope must be a JSON object")
+    if ack.get("schema") != ACK_SCHEMA:
+        raise CodecError("invalid_schema_version", "unsupported ack envelope schema")
+    keys = set(ack.keys())
+    if keys != _ACK_ENVELOPE_KEYS:
+        raise CodecError("unknown_field" if (keys - _ACK_ENVELOPE_KEYS) else "missing_required_field", "invalid ack envelope keys")
+    sup_id = ack["supervisor_id"]
+    res_id = ack["result_id"]
+    work_id = ack["work_id"]
+    if not (isinstance(sup_id, str) and _ID_RE.fullmatch(sup_id)):
+        raise CodecError("unauthorized_origin", "invalid supervisor_id in ack envelope")
+    if not (isinstance(res_id, str) and _ID_RE.fullmatch(res_id) and isinstance(work_id, str) and _ID_RE.fullmatch(work_id)):
+        raise CodecError("invalid_ack_sequence", "invalid result_id or work_id in ack envelope")
+    sup_gen = ack["supervisor_generation"]
+    if not _check_nat(sup_gen) or sup_gen < 1:
+        raise CodecError("stale_supervisor_generation", "supervisor_generation must be a positive integer")
+    seq = ack["seq"]
+    if not _check_nat(seq) or seq < 1:
+        raise CodecError("invalid_ack_sequence", "seq must be a positive integer")
+    disp = ack["disposition"]
+    if not isinstance(disp, str) or disp not in ACK_DISPOSITIONS:
+        raise CodecError("invalid_ack_sequence", "invalid ack disposition")
+    return {
+        "schema": ACK_SCHEMA,
+        "supervisor_id": sup_id,
+        "supervisor_generation": int(sup_gen),
+        "result_id": res_id,
+        "work_id": work_id,
+        "seq": int(seq),
+        "disposition": disp,
+    }
+
+
+def validate_lookup_response(obj: object) -> dict:
+    """Strictly validate a `workspec.lookup.v1` point-read lookup response."""
+    if not isinstance(obj, dict):
+        raise CodecError("missing_required_field", "lookup response must be a JSON object")
+    if obj.get("schema") != LOOKUP_SCHEMA:
+        raise CodecError("invalid_schema_version", "unsupported lookup response schema")
+    keys = set(obj.keys())
+    if keys - _LOOKUP_REQUIRED_KEYS:
+        raise CodecError("unknown_field", "unknown field in lookup response")
+    if _LOOKUP_REQUIRED_KEYS - keys:
+        raise CodecError("missing_required_field", "missing required field in lookup response")
+    status = obj["lookup_status"]
+    if not isinstance(status, str) or status not in _LOOKUP_STATUS_VALUES:
+        raise CodecError("invalid_schema_version", "invalid lookup_status value")
+    validate_idempotency_key(obj["idempotency_key"])
+    for str_key in ("work_id", "state", "spec_sha256", "first_operation_id", "last_operation_id", "resolved_rev", "result_id"):
+        if not isinstance(obj[str_key], str):
+            raise CodecError("missing_required_field", "invalid string field in lookup response")
+    if status == "admitted":
+        if not _ID_RE.fullmatch(obj["work_id"]):
+            raise CodecError("missing_required_field", "admitted lookup missing valid work_id")
+        if not _SHA256_RE.fullmatch(obj["spec_sha256"]):
+            raise CodecError("invalid_brief_digest", "admitted lookup missing valid spec_sha256")
+        if obj["state"] not in _WORK_LIFECYCLE_STATES:
+            raise CodecError("invalid_state_transition", "admitted lookup has invalid work state")
+    return dict(obj)
+
+
+def validate_result_receipt(obj: object) -> dict:
+    """Strictly validate a `workspec.result.v1` durable result receipt."""
+    if not isinstance(obj, dict):
+        raise CodecError("missing_required_field", "result receipt must be a JSON object")
+    if obj.get("schema") != RESULT_SCHEMA:
+        raise CodecError("invalid_schema_version", "unsupported result receipt schema")
+    keys = set(obj.keys())
+    if keys - _RESULT_ALL_KEYS:
+        raise CodecError("unknown_field", "unknown field in result receipt")
+    if _RESULT_REQUIRED_KEYS - keys:
+        raise CodecError("missing_required_field", "missing required field in result receipt")
+    if not (isinstance(obj["result_id"], str) and _ID_RE.fullmatch(obj["result_id"])):
+        raise CodecError("missing_required_field", "invalid result_id in result receipt")
+    if not (isinstance(obj["work_id"], str) and _ID_RE.fullmatch(obj["work_id"])):
+        raise CodecError("missing_required_field", "invalid work_id in result receipt")
+    if not (isinstance(obj["owner"], str) and obj["owner"].strip()):
+        raise CodecError("unauthorized_origin", "invalid owner in result receipt")
+    if not (isinstance(obj["supervisor_id"], str) and _ID_RE.fullmatch(obj["supervisor_id"])):
+        raise CodecError("unauthorized_origin", "invalid supervisor_id in result receipt")
+    if not _check_nat(obj["supervisor_generation"]) or obj["supervisor_generation"] < 1:
+        raise CodecError("stale_supervisor_generation", "invalid supervisor_generation in result receipt")
+    if not _check_nat(obj["seq"]) or obj["seq"] < 1:
+        raise CodecError("invalid_ack_sequence", "invalid seq in result receipt")
+    if obj["terminal_state"] not in _TERMINAL_RECEIPT_STATES:
+        raise CodecError("invalid_state_transition", "invalid terminal_state in result receipt")
+    if not isinstance(obj["consumed"], bool):
+        raise CodecError("missing_required_field", "consumed must be a boolean in result receipt")
+    if not isinstance(obj["proof"], dict) or not isinstance(obj["artifacts"], list):
+        raise CodecError("missing_required_field", "proof and artifacts must have valid types in result receipt")
+    return dict(obj)
