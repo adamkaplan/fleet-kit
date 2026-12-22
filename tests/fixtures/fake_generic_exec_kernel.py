@@ -258,6 +258,7 @@ def _handle_supervisor_register(p):
     cgen = int(p["current_gen"])
     crid = str(p.get("current_registration_id") or "")
     rrid = str(p["request_registration_id"])
+    is_replaced = bool(p.get("is_replaced_registration_id", False))
     takeover = bool(p.get("takeover", False))
     exp_raw = p.get("expected_generation")
     has_exp = exp_raw is not None
@@ -266,6 +267,8 @@ def _handle_supervisor_register(p):
         return {"decision": "reject", "active_generation": cgen, "new_registration_id": crid, "error_code": "unauthorized_origin", "takeover_applied": False}
     if not rrid:
         return {"decision": "reject", "active_generation": cgen, "new_registration_id": crid, "error_code": "missing_required_field", "takeover_applied": False}
+    if is_replaced:
+        return {"decision": "reject", "active_generation": cgen, "new_registration_id": crid, "error_code": "stale_supervisor_generation", "takeover_applied": False}
     if not has_ex:
         if takeover:
             return {"decision": "reject", "active_generation": 0, "new_registration_id": "", "error_code": "stale_supervisor_generation", "takeover_applied": False}

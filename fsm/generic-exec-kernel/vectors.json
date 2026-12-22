@@ -1044,13 +1044,35 @@
         "current_gen": 2,
         "current_registration_id": "reg_inst_2",
         "request_registration_id": "reg_inst_1",
+        "is_replaced_registration_id": true,
         "takeover": false
       },
       "expected": {
         "decision": "reject",
         "active_generation": 2,
         "new_registration_id": "reg_inst_2",
-        "error_code": "supervisor_already_registered",
+        "error_code": "stale_supervisor_generation",
+        "takeover_applied": false
+      }
+    },
+    {
+      "id": "sup-reg-rule6-replaced-old-id-takeover-also-refused",
+      "method": "exec.supervisor_register",
+      "params": {
+        "requester_authorized": true,
+        "has_existing": true,
+        "current_gen": 2,
+        "current_registration_id": "reg_inst_2",
+        "request_registration_id": "reg_inst_1",
+        "is_replaced_registration_id": true,
+        "takeover": true,
+        "expected_generation": 2
+      },
+      "expected": {
+        "decision": "reject",
+        "active_generation": 2,
+        "new_registration_id": "reg_inst_2",
+        "error_code": "stale_supervisor_generation",
         "takeover_applied": false
       }
     },

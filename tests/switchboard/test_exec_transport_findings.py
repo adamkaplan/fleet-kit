@@ -10,6 +10,7 @@ import http.server
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import threading
@@ -201,11 +202,11 @@ class TestExecTransportFindings(Base):
             orig_submit = transport.submit_admission
             state_seen_at_send = []
 
-            def _crash_after_send(s):
+            def _crash_after_send(s, **_kw):
                 # State MUST ALREADY be persisted as transport_queued before/at send!
                 on_disk = ec.SubmissionStore(store_path).get(dk)
                 state_seen_at_send.append(on_disk["state"] if on_disk else None)
-                orig_submit(s)
+                orig_submit(s, **_kw)
                 raise RuntimeError("simulated hard crash after HTTP send")
 
             with mock.patch.object(transport, "submit_admission", side_effect=_crash_after_send):
@@ -655,3 +656,276 @@ class TestExecTransportFindings(Base):
         auditor_bad["authority"]["github_api_access"] = "admin"
         with self.assertRaises(ec.CodecError):
             ec.validate_workspec(auditor_bad)
+
+    def test_r2_01_github_api_access_refuses_falsy_and_invalid_values_in_ceiling_and_request(self):
+        spec = _sample_spec(op_id="op_gh_ceil", idem_key="idem_gh_ceil")
+        base_ceiling = {
+            "effect_class": "land_gated",
+            "repo_access": "write",
+            "landing_policy": "main_gated",
+            "preview_access": "none",
+            "egress_profile": "standard",
+            "delegation": {"allowed": True, "remaining_depth": 2, "remaining_children": 10},
+            "min_proof_requirement": "turn_evidence",
+            "deadline_epoch_s": 1797880000,
+            "remaining_timeout_seconds": 3600,
+            "remaining_seats": 10,
+            "max_inflight": 20,
+            "current_inflight": 0,
+            "max_brief_bytes": 65536,
+        }
+        base_origin = {
+            "origin": "direct",
+            "caller_id": "caller-alpha",
+            "owner": "acme-owner",
+            "parent_work_id": "",
+            "parent_state": "running",
+            "supervisor_id": "supervisor-alpha",
+            "supervisor_generation": 1,
+            "allowed_supervisors": ["supervisor-alpha"],
+            "allowed_repos": ["acme-org/widget-service"],
+            "allowed_landing_destinations": ["refs/heads/main"],
+            "grant_ceiling": base_ceiling,
+            "now_epoch_s": 1797875000,
+        }
+        # Missing github_api_access in ceiling means "none" -> admitted
+        ok_res = ec.admit_workspec(spec, base_origin)
+        self.assertEqual(ok_res["decision"], "admit")
+
+        # Present-but-falsy or invalid values in ceiling MUST be refused (not coerced to "none")
+        for bad_val in ("", None, False, 0, "admin"):
+            with self.subTest(ceiling_github_api_access=bad_val):
+                bad_ceil = dict(base_ceiling, github_api_access=bad_val)
+                bad_origin = dict(base_origin, grant_ceiling=bad_ceil)
+                res = ec.admit_workspec(spec, bad_origin)
+                self.assertEqual(res["decision"], "reject")
+                self.assertTrue(res["error_code"])
+
+        # Present-but-falsy or invalid values in request authority MUST be refused
+        for bad_val in ("", None, False, 0, "admin"):
+            with self.subTest(request_github_api_access=bad_val):
+                bad_spec = json.loads(json.dumps(spec))
+                bad_spec["authority"]["github_api_access"] = bad_val
+                res = ec.admit_workspec(bad_spec, base_origin)
+                self.assertEqual(res["decision"], "reject")
+                self.assertTrue(res["error_code"])
+
+    def test_r2_02_github_api_access_shared_digest_vectors_exact_parity(self):
+        vec_path = REPO_ROOT / "tests" / "fixtures" / "github_api_access_vectors.json"
+        self.assertTrue(vec_path.is_file(), "shared github_api_access_vectors.json fixture missing")
+        doc = json.loads(vec_path.read_text(encoding="utf-8"))
+        self.assertEqual(doc["schema"], "workspec.github_api_access_vectors.v1")
+        base = doc["base_spec"]
+        expected = doc["vectors"]
+        self.assertEqual(set(expected.keys()), {"missing", "none", "read", "write"})
+        for variant, exp_sha in expected.items():
+            with self.subTest(variant=variant):
+                spec = json.loads(json.dumps(base))
+                spec["operation_id"] = f"op_vec_{variant}"
+                if variant != "missing":
+                    spec["authority"]["github_api_access"] = variant
+                ec.validate_workspec(spec)
+                self.assertEqual(ec.canonical_spec_sha256(spec), exp_sha)
+
+    def test_r2_03_acked_records_bounded_and_archived_old_duplicates_still_recognized(self):
+        with tempfile.TemporaryDirectory() as td:
+            store_path = Path(td) / "sup.json"
+            store = ec.SupervisorReceiptStore(store_path, max_acked_records=2)
+            receipts = [_contract_receipt(seq=i, work_id=f"wrk_{i:024d}") for i in range(1, 6)]
+            store.persist_fetched(receipts, "acme-owner", "supervisor-alpha")
+            for i in range(1, 6):
+                store.record_local_delivery("acme-owner", "supervisor-alpha", i, "accepted")
+                store.commit_remote_ack(
+                    owner="acme-owner",
+                    supervisor_id="supervisor-alpha",
+                    seq=i,
+                    ack_gen=1,
+                    new_last_acked_seq=i,
+                    disposition="accepted",
+                )
+            raw_doc = json.loads(store_path.read_text(encoding="utf-8"))
+            self.assertLessEqual(len(raw_doc["acked_records"]), 2)
+            # Archive holds all 5 entries (never silently deleted)
+            archive_lines = [json.loads(ln) for ln in store.archive_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(archive_lines), 5)
+
+            # Matching duplicate of old pruned seq=1 is STILL recognized as idempotent!
+            valid, quar = store.persist_fetched_with_quarantine([receipts[0]], "acme-owner", "supervisor-alpha")
+            self.assertEqual(len(valid), 1)
+            self.assertEqual(quar, [])
+            dec_dup = store.check_ack_with_kernel(
+                owner="acme-owner",
+                supervisor_id="supervisor-alpha",
+                seq=1,
+                ack_gen=1,
+                active_supervisor_gen=1,
+                disposition="accepted",
+            )
+            self.assertTrue(dec_dup["acked"])
+            self.assertTrue(dec_dup["idempotent"])
+
+            # Conflicting duplicate of old pruned seq=1 is STILL caught as ack_conflict!
+            tampered_1 = _contract_receipt(seq=1, work_id=f"wrk_{1:024d}", evidence_sha256="9" * 64)
+            valid2, quar2 = store.persist_fetched_with_quarantine([tampered_1], "acme-owner", "supervisor-alpha")
+            self.assertEqual(valid2, [])
+            self.assertEqual(len(quar2), 1)
+            self.assertEqual(quar2[0]["error_code"], "ack_conflict")
+
+    def test_r2_04_pre_send_token_and_size_errors_do_not_burn_transport_queued(self):
+        srv, base_url = _start_contract_server(
+            lambda m, p, h, b: (201, {"decision": "admit", "work_id": "wrk_after_tok_fix", "state": "running", "error_code": ""})
+        )
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        spec = _sample_spec(op_id="op_presend", idem_key="idem_presend")
+        dk = "direct:10:acme-owner:12:caller-alpha:12:idem_presend"
+
+        with tempfile.TemporaryDirectory() as td:
+            store = ec.SubmissionStore(Path(td) / "sub.json")
+            # 1. Missing token fails BEFORE persisting transport_queued -> key is NOT burned!
+            tok_box = [""]
+            tr = ec.ExecHttpTransport(base_url=base_url, token_provider=lambda: tok_box[0])
+            client = ec.ExecHttpClient(transport=tr, store=store)
+            with self.assertRaises(ec.TransportError) as ctx_tok:
+                client.submit(spec, dk)
+            self.assertEqual(ctx_tok.exception.code, "token_unavailable")
+            entry = store.get(dk)
+            self.assertTrue(entry is None or entry["state"] == "not_submitted")
+
+            # 2. Oversized request fails BEFORE persisting transport_queued -> key is NOT burned!
+            tiny_tr = ec.ExecHttpTransport(base_url=base_url, token_provider=lambda: TEST_TOKEN, max_request_bytes=64)
+            tiny_client = ec.ExecHttpClient(transport=tiny_tr, store=store)
+            with self.assertRaises(ec.TransportError) as ctx_sz:
+                tiny_client.submit(spec, dk)
+            self.assertEqual(ctx_sz.exception.code, "request_too_large")
+            entry2 = store.get(dk)
+            self.assertTrue(entry2 is None or entry2["state"] == "not_submitted")
+
+            # 3. Once token is available, the same domain_key submits and admits cleanly!
+            tok_box[0] = TEST_TOKEN
+            res = client.submit(spec, dk)
+            self.assertEqual(res["decision"]["next_state"], "admitted")
+            self.assertEqual(res["work_id"], "wrk_after_tok_fix")
+
+    def test_r2_05_html_and_empty_5xx_on_register_and_ack_return_transport_error(self):
+        body_mode = ["html"]
+
+        class RawHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format, *args):  # noqa: A002
+                return
+
+            def do_POST(self):  # noqa: N802
+                clen = int(self.headers.get("Content-Length") or 0)
+                if clen > 0:
+                    self.rfile.read(clen)
+                raw = b"<html><body>502 Bad Gateway</body></html>" if body_mode[0] == "html" else b""
+                self.send_response(502)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                if raw:
+                    self.wfile.write(raw)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RawHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        tr = ec.ExecHttpTransport(
+            base_url=f"http://127.0.0.1:{srv.server_port}",
+            token_provider=lambda: TEST_TOKEN,
+            max_retries=0,
+            sleep_fn=lambda _: None,
+        )
+        for mode in ("html", "empty"):
+            body_mode[0] = mode
+            with self.subTest(endpoint="ack", mode=mode):
+                with self.assertRaises(ec.TransportError) as ctx_ack:
+                    tr.ack_receipt(
+                        supervisor_id="supervisor-alpha",
+                        supervisor_generation=1,
+                        result_id="res_0123456789abcdef012345",
+                        work_id="wrk_0123456789abcdef012345",
+                        seq=1,
+                        disposition="accepted",
+                    )
+                self.assertEqual(ctx_ack.exception.status_code, 502)
+            with self.subTest(endpoint="register", mode=mode):
+                with self.assertRaises(ec.TransportError) as ctx_reg:
+                    tr.register_supervisor(supervisor_id="supervisor-alpha", registration_id="reg_1")
+                self.assertEqual(ctx_reg.exception.status_code, 502)
+
+    def test_r2_06_real_two_process_flock_on_supervisor_loop_and_stores(self):
+        srv, base_url = _start_contract_server(
+            lambda m, p, h, b: (200, {"owner": "acme-owner", "supervisor_id": "supervisor-alpha", "receipts": []})
+        )
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        tr = ec.ExecHttpTransport(base_url=base_url, token_provider=lambda: TEST_TOKEN)
+
+        with tempfile.TemporaryDirectory() as td:
+            sup_path = Path(td) / "sup.json"
+            sub_path = Path(td) / "sub.json"
+            env = dict(os.environ, PYTHONPATH=str(REPO_ROOT))
+
+            # 1. Parent process holds SupervisorLoop lock; real second OS process MUST fail with SupervisorLockError!
+            loop1 = ec.SupervisorLoop(
+                transport=tr,
+                store=ec.SupervisorReceiptStore(sup_path),
+                owner="acme-owner",
+                supervisor_id="supervisor-alpha",
+                generation_provider=1,
+                deliver_fn=lambda r: "accepted",
+            )
+            self.addCleanup(loop1.close)
+            probe_code = (
+                "import sys\n"
+                "from fleetkit import exec_client as ec\n"
+                f"tr = ec.ExecHttpTransport(base_url={base_url!r}, token_provider=lambda: {TEST_TOKEN!r})\n"
+                "try:\n"
+                f"  ec.SupervisorLoop(transport=tr, store=ec.SupervisorReceiptStore({str(sup_path)!r}), "
+                "owner='acme-owner', supervisor_id='supervisor-alpha', generation_provider=1, deliver_fn=lambda r: 'accepted')\n"
+                "  sys.exit(0)\n"
+                "except ec.SupervisorLockError:\n"
+                "  sys.exit(42)\n"
+            )
+            proc = subprocess.run([sys.executable, "-c", probe_code], env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(proc.returncode, 42, f"expected SupervisorLockError (42), got {proc.returncode}: {proc.stderr}")
+
+            # 2. Two real OS processes racing on SubmissionStore.try_begin_submit for the same domain_key:
+            #    exactly ONE gets allow_initial_submit, the other gets ambiguous_dispatch_no_replay!
+            race_code = (
+                "import json, sys; from fleetkit import exec_client as ec; "
+                f"st = ec.SubmissionStore({str(sub_path)!r}); "
+                "dec = st.try_begin_submit('dk_race_2proc', 'a' * 64); "
+                "print(json.dumps(dec))\n"
+            )
+            p1 = subprocess.Popen([sys.executable, "-c", race_code], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            p2 = subprocess.Popen([sys.executable, "-c", race_code], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            out1, err1 = p1.communicate(timeout=15)
+            out2, err2 = p2.communicate(timeout=15)
+            self.assertEqual(p1.returncode, 0, err1)
+            self.assertEqual(p2.returncode, 0, err2)
+            actions = sorted([json.loads(out1)["action"], json.loads(out2)["action"]])
+            self.assertEqual(actions, ["allow_initial_submit", "reject"])
+
+    def test_r2_07_replaced_registration_id_always_refused_stale_generation(self):
+        # Lean kernel Rule 6: replaced registration_id is ALWAYS refused with stale_supervisor_generation,
+        # even with takeover=True and matching expected_generation!
+        for takeover in (False, True):
+            with self.subTest(takeover=takeover):
+                dec = ec.decide_supervisor_register({
+                    "requester_authorized": True,
+                    "has_existing": True,
+                    "current_gen": 2,
+                    "current_registration_id": "reg_inst_2",
+                    "request_registration_id": "reg_inst_1",
+                    "is_replaced_registration_id": True,
+                    "takeover": takeover,
+                    "expected_generation": 2,
+                })
+                self.assertEqual(dec["decision"], "reject")
+                self.assertEqual(dec["error_code"], "stale_supervisor_generation")
+                self.assertEqual(dec["active_generation"], 2)
+                self.assertFalse(dec["takeover_applied"])

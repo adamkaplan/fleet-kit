@@ -520,6 +520,7 @@ structure SupervisorRegisterInput where
   currentGen : Nat
   currentRegistrationId : String
   requestRegistrationId : String
+  isReplacedRegistrationId : Bool := false
   takeover : Bool
   hasExpectedGen : Bool
   expectedGen : Nat
@@ -538,6 +539,8 @@ def decideSupervisorRegister (inp : SupervisorRegisterInput) : SupervisorRegiste
     { decision := "reject", activeGeneration := inp.currentGen, newRegistrationId := inp.currentRegistrationId, errorCode := "unauthorized_origin", takeoverApplied := false }
   else if inp.requestRegistrationId.isEmpty then
     { decision := "reject", activeGeneration := inp.currentGen, newRegistrationId := inp.currentRegistrationId, errorCode := "missing_required_field", takeoverApplied := false }
+  else if inp.isReplacedRegistrationId then
+    { decision := "reject", activeGeneration := inp.currentGen, newRegistrationId := inp.currentRegistrationId, errorCode := "stale_supervisor_generation", takeoverApplied := false }
   else if !inp.hasExisting then
     if inp.takeover then
       { decision := "reject", activeGeneration := 0, newRegistrationId := "", errorCode := "stale_supervisor_generation", takeoverApplied := false }
@@ -803,5 +806,16 @@ theorem stale_supervisor_generation_refused (sup rid wid crid cwid cdisp disp : 
   · by_cases hd : isValidDisposition disp = true
     · simp [decideDeliveryAck, hs, hd, hNe]
     · simp [decideDeliveryAck, hs, hd]
+
+/-- Rule 6 (replaced id): a previously replaced `registration_id` is ALWAYS refused with
+    `stale_supervisor_generation`, checked before anything else, even with `takeover = true`. -/
+theorem replaced_registration_id_always_refused (hasEx takeover hasExp : Bool) (gen expGen : Nat) (curRid reqRid : String)
+    (hNonEmpty : reqRid.isEmpty = false) :
+    decideSupervisorRegister {
+      requesterAuthorized := true, hasExisting := hasEx, currentGen := gen,
+      currentRegistrationId := curRid, requestRegistrationId := reqRid,
+      isReplacedRegistrationId := true, takeover := takeover, hasExpectedGen := hasExp, expectedGen := expGen
+    } = { decision := "reject", activeGeneration := gen, newRegistrationId := curRid, errorCode := "stale_supervisor_generation", takeoverApplied := false } := by
+  simp [decideSupervisorRegister, hNonEmpty]
 
 end GenericExecKernel
