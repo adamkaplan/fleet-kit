@@ -96,7 +96,8 @@ Kinds (the number is exact, except `size`, a ceiling with headroom: see rule 7):
 | `impact_hold.py` | `-` | size | 2,000 | the brief-bound clear (#1215) took it past the limit; to be split (ceiling = the test's own formula: 1510 lines, plus 500, rounded up to a multiple of 500) |
 | `delegated_clear.py` | `-` | size | 1,900 | the registrar lint lives with the clear it protects; a follow-up slice moves it to its own part and lowers the ceiling |
 | `cloud_worker.py` | `-` | size | 1,567 | #1619: the module loader and three call sites of bin/cloud_launch_again.py; the launch-again code itself lives there; #2135 (the inspect command, +48) and #1572 (the registry note, +26) took it from 1490 to 1564 (limit 1500); a ceiling = largest measured 1564 plus a small margin; the inspect section moved to bin/cloud_inspect.py; #2259 moved the shape-M count and the hard-deadline test to bin/cloud_lane_cap.py (1596 to 1592); #2269: one call of _load_part |
-| `cloud_floor.py` | `-` | size | 1,750 | the relayed reminder receipt (#34) and the local audit of a relayed reminder and of a delivered synthetic message took it past the limit of 1500; the relay helpers are to move to their own part and the row goes; the Caretaker talk route, ACP bridge, and floor-live mirror (#2577, #2578) added about 65 lines, raised in the same diff |
+| `cloud_floor.py` | `-` | size | 4,000 | the relayed reminder receipt (#34) and the local audit of a relayed reminder and of a delivered synthetic message took it past the limit of 1500; the relay helpers are to move to their own part and the row goes; the Caretaker talk route, ACP bridge, floor-live mirror (#2577, #2578), generic execution client wiring (#2603), and /v1 route authz (#2602, #2605) raised the ceiling |
+| `tests/switchboard/test_cloud_floor.py` | `-` | size | 3,000 | #2603 and #2605 added Floor watch and /v1 tests that took the file slightly over 2,500 lines; to be split in a follow-up |
 | `switchboard/agents_verify.py` | `fleet-switchboard` | entry-import | 6 | the part relies on a standard-library module the entry imported; it gets its own import line |
 | `switchboard/agents_verify.py` | `fleet-switchboard` | namespace | 8 | one namespace: the part was cut out of the entry unchanged and reads the entry's names; its rewiring gives it imports |
 | `switchboard/alert_labels.py` | `fleet-switchboard` | entry-import | 5 | the part relies on a standard-library module the entry imported; it gets its own import line |
@@ -147,7 +148,7 @@ Kinds (the number is exact, except `size`, a ceiling with headroom: see rule 7):
 | `switchboard/claims_note.py` | `switchboard/plan_input.py` | namespace | 2 | one namespace: the part reads `parse_plan_source` and `governing_done_when` |
 | `switchboard/v2_transport.py` | `fleet-switchboard` | entry-import | 15 | the part relies on a standard-library module the entry imported; it gets its own import line |
 | `switchboard/v2_transport.py` | `fleet-switchboard` | namespace | 2 | one namespace: the part was cut out of the entry unchanged and reads the entry's names; its rewiring gives it imports |
-| `fleet-switchboard` | `-` | size | 25,210 | the entry still holds every section not yet moved to a part; each move slice lowers the ceiling |
+| `fleet-switchboard` | `-` | size | 26,000 | the entry still holds every section not yet moved to a part; each move slice lowers the ceiling |
 | `switchboard/facts.py` | `switchboard/worktree_lifecycle.py` | namespace | 1 | one namespace: the part was cut out of the entry unchanged and reads the entry's names; its rewiring gives it imports |
 | `switchboard/faults.py` | `fleet-switchboard` | entry-import | 1 | the part relies on a standard-library module the entry imported; it gets its own import line |
 | `switchboard/job_runs.py` | `fleet-switchboard` | entry-import | 11 | the part relies on a standard-library module the entry imported; it gets its own import line |
@@ -221,6 +222,8 @@ A site is listed by the function it sits in and its kind, with a count: `import(
 | `cloud_cluster.py` | `_walk:exec_module` | 1 | uses an identifier of the import machinery (exec_module) |
 | `cloud_cluster.py` | `_walk:importlib` | 2 | uses the module object (a call, an attribute, an argument) |
 | `cloud_cluster.py` | `unknown_report_to:load_module(string)` | 1 | names a loading builtin by a string (a name in a list counts: over-counting by design) |
+| `cloud_floor.py` | `_load_floor_status:__import__(relative)` | 1 | loads `floor_status` relative to `bin/` when imported outside `bin/fleet-switchboard` |
+| `cloud_floor.py` | `_under_test_runner:sys.modules` | 2 | checks whether `unittest` or `pytest` is loaded to block live relay access under test runners (#2607) |
 | `cloud_retired.py` | `_name_terms:exec_module` | 1 | uses an identifier of the import machinery (exec_module): `bin/check-public-names` is a script without a `.py` name, loaded by path, read-only; only its parser is used and it does nothing at import time beyond defining it |
 | `cloud_retired.py` | `_name_terms:import(importlib)` | 2 | imports a module that can load code by name, or one of its identifiers (`importlib.machinery`, `importlib.util`), for the same path load |
 | `cloud_retired.py` | `_name_terms:importlib` | 3 | uses the module object (a call, an attribute, an argument) for the same path load |
