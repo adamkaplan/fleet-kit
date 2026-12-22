@@ -158,8 +158,12 @@ class _MockExecStatusServer:
         self.server.server_close()
 
 
-class TestCombo2603Fixes(unittest.TestCase):
+from support.core import Base
+
+
+class TestCombo2603Fixes(Base):
     def setUp(self):
+        super().setUp()
         self._env_patch = mock.patch.dict(os.environ, {"FLEET_EXEC_KERNEL_BIN": _exec_kernel_bin()})
         self._env_patch.start()
         self.addCleanup(self._env_patch.stop)
