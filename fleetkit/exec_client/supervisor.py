@@ -742,8 +742,10 @@ class SupervisorLoop:
                 if not disp:
                     break
                 if disp not in ACK_DISPOSITIONS:
-                    errors.append("invalid_ack_sequence")
-                    break
+                    raise CodecError(
+                        "invalid_delivery_disposition",
+                        f"deliver_fn returned invalid disposition {disp!r} for seq={next_seq} work_id={rcpt.get('work_id')!r}; expected one of {sorted(ACK_DISPOSITIONS)}",
+                    )
                 # Persist local delivery disposition durably BEFORE sending remote ack.
                 self.store.record_local_delivery(self.owner, self.supervisor_id, next_seq, disp)
                 delivered_count += 1
