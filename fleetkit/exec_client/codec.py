@@ -52,7 +52,10 @@ _TARGET_OPTIONAL = frozenset({"branch", "landing_destination"})
 _TARGET_ALL = _TARGET_REQUIRED | _TARGET_OPTIONAL
 
 _BRIEF_KEYS = frozenset({"text", "sha256", "bytes"})
-_AUTHORITY_KEYS = frozenset({"effect_class", "repo_access", "landing_policy", "preview_access", "egress_profile", "delegation"})
+_AUTHORITY_REQUIRED_KEYS = frozenset({"effect_class", "repo_access", "landing_policy", "preview_access", "egress_profile", "delegation"})
+_AUTHORITY_OPTIONAL_KEYS = frozenset({"github_api_access"})
+_AUTHORITY_KEYS = _AUTHORITY_REQUIRED_KEYS | _AUTHORITY_OPTIONAL_KEYS
+GITHUB_API_ACCESS_VALUES = frozenset({"none", "read", "write"})
 _DELEGATION_KEYS = frozenset({"allowed", "max_depth", "max_children"})
 _LIMITS_KEYS = frozenset({"deadline_epoch_s", "timeout_seconds", "max_seats", "max_brief_bytes"})
 _SUPERVISOR_HINT_REQUIRED = frozenset({"delivery_target"})
@@ -73,8 +76,12 @@ _ACK_ENVELOPE_KEYS = frozenset({
     "seq",
     "disposition",
 })
-_SUPERVISOR_REGISTER_REQUIRED_KEYS = frozenset({"schema", "supervisor_id"})
-_SUPERVISOR_REGISTER_ALL_KEYS = frozenset({"schema", "supervisor_id", "generation"})
+_SUPERVISOR_REGISTER_REQUIRED_KEYS = frozenset({"schema", "supervisor_id", "registration_id"})
+_SUPERVISOR_REGISTER_ALL_KEYS = frozenset({"schema", "supervisor_id", "registration_id", "takeover", "expected_generation"})
+_ORIGIN_VALUES = frozenset({"direct", "delegated"})
+_PROOF_REQUIREMENTS = frozenset({"turn_evidence", "verify_verdict", "landed_commit"})
+_PROOF_REQUIRED_KEYS = frozenset({"requirement", "satisfied", "evidence_sha256", "landed_sha"})
+_ARTIFACT_REQUIRED_KEYS = frozenset({"path", "sha256", "bytes"})
 _LOOKUP_STATUS_VALUES = frozenset({"absent", "pending_or_unknown", "admitted"})
 _WORK_LIFECYCLE_STATES = frozenset({"admitted", "running", "cancelling", "indeterminate", "done", "failed", "cancelled"})
 _TERMINAL_RECEIPT_STATES = frozenset({"done", "failed", "cancelled", "indeterminate"})
@@ -243,8 +250,12 @@ def validate_workspec(spec: object) -> dict:
         raise CodecError("missing_required_field", "authority must be an object")
     if set(auth.keys()) - _AUTHORITY_KEYS:
         raise CodecError("unknown_field", "unknown field in authority")
-    if _AUTHORITY_KEYS - set(auth.keys()):
+    if _AUTHORITY_REQUIRED_KEYS - set(auth.keys()):
         raise CodecError("missing_required_field", "missing required field in authority")
+    if "github_api_access" in auth:
+        gh_api = auth["github_api_access"]
+        if not isinstance(gh_api, str) or gh_api not in GITHUB_API_ACCESS_VALUES:
+            raise CodecError("authority_widening", "invalid github_api_access value")
     deleg = auth["delegation"]
     if not isinstance(deleg, dict) or set(deleg.keys()) != _DELEGATION_KEYS:
         raise CodecError("missing_required_field", "invalid delegation object")
@@ -381,11 +392,35 @@ def validate_idempotency_key(idempotency_key: object) -> str:
     return idempotency_key
 
 
-def make_supervisor_register_envelope(*, supervisor_id: str, generation: int | None = None) -> dict:
-    """Build and strictly validate a `workspec.supervisor_register.v1` envelope."""
-    env: dict = {"schema": SUPERVISOR_REGISTER_SCHEMA, "supervisor_id": supervisor_id}
-    if generation is not None:
-        env["generation"] = generation
+def validate_supervisor_id(supervisor_id: object) -> str:
+    """Validate a supervisor identifier (`[A-Za-z0-9._:-]{1,128}`)."""
+    if not isinstance(supervisor_id, str) or not _ID_RE.fullmatch(supervisor_id):
+        raise CodecError("unauthorized_origin", "invalid supervisor_id")
+    return supervisor_id
+
+
+def make_supervisor_register_envelope(
+    *,
+    supervisor_id: str,
+    registration_id: str,
+    takeover: bool = False,
+    expected_generation: int | None = None,
+) -> dict:
+    """Build and strictly validate a `workspec.supervisor_register.v1` envelope.
+
+    Clients cannot choose a generation (`generation` is forbidden). `registration_id`
+    is required and stable per supervisor installation; `takeover=True` requires
+    `expected_generation` equal to the current active generation.
+    """
+    env: dict = {
+        "schema": SUPERVISOR_REGISTER_SCHEMA,
+        "supervisor_id": supervisor_id,
+        "registration_id": registration_id,
+    }
+    if takeover:
+        env["takeover"] = True
+    if expected_generation is not None:
+        env["expected_generation"] = expected_generation
     return validate_supervisor_register_envelope(env)
 
 
@@ -400,15 +435,29 @@ def validate_supervisor_register_envelope(obj: object) -> dict:
         raise CodecError("unknown_field", "unknown field in supervisor register envelope")
     if _SUPERVISOR_REGISTER_REQUIRED_KEYS - keys:
         raise CodecError("missing_required_field", "missing required field in supervisor register envelope")
-    sup_id = obj["supervisor_id"]
-    if not (isinstance(sup_id, str) and _ID_RE.fullmatch(sup_id)):
-        raise CodecError("unauthorized_origin", "invalid supervisor_id in supervisor register envelope")
-    out: dict = {"schema": SUPERVISOR_REGISTER_SCHEMA, "supervisor_id": sup_id}
-    if "generation" in obj:
-        gen = obj["generation"]
-        if not _check_nat(gen):
-            raise CodecError("stale_supervisor_generation", "generation must be a non-negative integer")
-        out["generation"] = int(gen)
+    sup_id = validate_supervisor_id(obj["supervisor_id"])
+    reg_id = obj["registration_id"]
+    if not (isinstance(reg_id, str) and _ID_RE.fullmatch(reg_id)):
+        raise CodecError("missing_required_field", "invalid registration_id in supervisor register envelope")
+    takeover = obj.get("takeover", False)
+    if not isinstance(takeover, bool):
+        raise CodecError("unknown_field", "takeover must be a boolean")
+    out: dict = {
+        "schema": SUPERVISOR_REGISTER_SCHEMA,
+        "supervisor_id": sup_id,
+        "registration_id": reg_id,
+    }
+    if "takeover" in obj:
+        out["takeover"] = takeover
+    if "expected_generation" in obj:
+        exp_gen = obj["expected_generation"]
+        if not _check_nat(exp_gen):
+            raise CodecError("stale_supervisor_generation", "expected_generation must be a non-negative integer")
+        if takeover and exp_gen < 1:
+            raise CodecError("stale_supervisor_generation", "takeover requires expected_generation >= 1")
+        out["expected_generation"] = int(exp_gen)
+    elif takeover:
+        raise CodecError("stale_supervisor_generation", "takeover requires expected_generation")
     return out
 
 
@@ -493,7 +542,7 @@ def validate_lookup_response(obj: object) -> dict:
             raise CodecError("missing_required_field", "admitted lookup missing valid work_id")
         if not _SHA256_RE.fullmatch(obj["spec_sha256"]):
             raise CodecError("invalid_brief_digest", "admitted lookup missing valid spec_sha256")
-        if obj["state"] not in _WORK_LIFECYCLE_STATES:
+        if obj["state"] not in _WORK_LIFECYCLE_STATES or obj["state"] == "indeterminate":
             raise CodecError("invalid_state_transition", "admitted lookup has invalid work state")
     return dict(obj)
 
@@ -513,6 +562,8 @@ def validate_result_receipt(obj: object) -> dict:
         raise CodecError("missing_required_field", "invalid result_id in result receipt")
     if not (isinstance(obj["work_id"], str) and _ID_RE.fullmatch(obj["work_id"])):
         raise CodecError("missing_required_field", "invalid work_id in result receipt")
+    if obj["origin"] not in _ORIGIN_VALUES:
+        raise CodecError("unauthorized_origin", "invalid origin in result receipt")
     if not (isinstance(obj["owner"], str) and obj["owner"].strip()):
         raise CodecError("unauthorized_origin", "invalid owner in result receipt")
     if not (isinstance(obj["supervisor_id"], str) and _ID_RE.fullmatch(obj["supervisor_id"])):
@@ -525,6 +576,33 @@ def validate_result_receipt(obj: object) -> dict:
         raise CodecError("invalid_state_transition", "invalid terminal_state in result receipt")
     if not isinstance(obj["consumed"], bool):
         raise CodecError("missing_required_field", "consumed must be a boolean in result receipt")
-    if not isinstance(obj["proof"], dict) or not isinstance(obj["artifacts"], list):
-        raise CodecError("missing_required_field", "proof and artifacts must have valid types in result receipt")
+    proof = obj["proof"]
+    if not isinstance(proof, dict) or _PROOF_REQUIRED_KEYS - set(proof.keys()):
+        raise CodecError("missing_required_field", "invalid proof object in result receipt")
+    if (
+        proof.get("requirement") not in _PROOF_REQUIREMENTS
+        or not isinstance(proof.get("satisfied"), bool)
+        or not isinstance(proof.get("evidence_sha256"), str)
+        or not isinstance(proof.get("landed_sha"), str)
+    ):
+        raise CodecError("proof_missing_or_invalid", "invalid proof field types in result receipt")
+    ev_sha = proof["evidence_sha256"]
+    if ev_sha and not _SHA256_RE.fullmatch(ev_sha):
+        raise CodecError("proof_missing_or_invalid", "invalid proof.evidence_sha256 in result receipt")
+    expected_rid = compute_result_id(obj["work_id"], int(obj["seq"]), obj["terminal_state"], ev_sha)
+    if obj["result_id"] != expected_rid:
+        raise CodecError("ack_conflict", "result_id does not match derived receipt identity")
+    artifacts = obj["artifacts"]
+    if not isinstance(artifacts, list):
+        raise CodecError("missing_required_field", "artifacts must be a list in result receipt")
+    for art in artifacts:
+        if not isinstance(art, dict) or _ARTIFACT_REQUIRED_KEYS - set(art.keys()):
+            raise CodecError("missing_required_field", "invalid artifact entry in result receipt")
+        if (
+            not isinstance(art["path"], str)
+            or not isinstance(art["sha256"], str)
+            or not _SHA256_RE.fullmatch(art["sha256"])
+            or not _check_nat(art["bytes"])
+        ):
+            raise CodecError("invalid_brief_digest", "invalid artifact field values in result receipt")
     return dict(obj)

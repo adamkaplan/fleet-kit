@@ -131,3 +131,21 @@ def decide_delivery_ack(params: dict, binary: str | None = None, expected_sha256
     ):
         raise KernelError("invalid exec.delivery_ack response shape")
     return dict(res)
+
+
+def decide_supervisor_register(params: dict, binary: str | None = None, expected_sha256: str | None = None) -> dict:
+    """Call compiled Lean `exec.supervisor_register` and validate the response shape strictly."""
+    res = _call_serialized("exec.supervisor_register", params, binary=binary, expected_sha256=expected_sha256)
+    if set(res.keys()) != {"decision", "active_generation", "new_registration_id", "error_code", "takeover_applied"}:
+        raise KernelError("unexpected keys in exec.supervisor_register response")
+    if (
+        res.get("decision") not in ("registered", "idempotent_registered", "reject")
+        or isinstance(res.get("active_generation"), bool)
+        or not isinstance(res.get("active_generation"), int)
+        or res["active_generation"] < 0
+        or not isinstance(res.get("new_registration_id"), str)
+        or not isinstance(res.get("error_code"), str)
+        or not isinstance(res.get("takeover_applied"), bool)
+    ):
+        raise KernelError("invalid exec.supervisor_register response shape")
+    return dict(res)

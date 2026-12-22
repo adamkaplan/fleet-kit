@@ -14,13 +14,16 @@ Exercises every requirement of #2589 over a real local loopback `ThreadingHTTPSe
 """
 from __future__ import annotations
 
+import hashlib
 import http.server
 import json
 import os
+import re
 import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 from pathlib import Path
 from unittest import mock
 
@@ -112,8 +115,33 @@ def _make_receipt(
     }
 
 
+_CONTRACT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+_CONTRACT_ACK_DISPOSITIONS = frozenset({"accepted", "relaunch_requested", "escalated", "retired"})
+_CONTRACT_ACK_KEYS = frozenset({"schema", "supervisor_id", "supervisor_generation", "result_id", "work_id", "seq", "disposition"})
+_CONTRACT_REG_ALLOWED = frozenset({"schema", "supervisor_id", "registration_id", "takeover", "expected_generation"})
+
+
+def _contract_parse_json(raw: bytes) -> dict:
+    def _no_dups(pairs):
+        out = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError("unknown_field")
+            out[k] = v
+        return out
+    parsed = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_dups)
+    if not isinstance(parsed, dict):
+        raise ValueError("unknown_field")
+    return parsed
+
+
+def _contract_spec_sha256(spec: dict) -> str:
+    sem = {k: v for k, v in spec.items() if k != "operation_id"}
+    return hashlib.sha256(json.dumps(sem, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
 class _LocalExecPlatformState:
-    """In-memory PR #101-compatible HTTP server state with deterministic fault injection."""
+    """Independent execution-platform HTTP contract server state with deterministic fault injection."""
 
     def __init__(self, expected_token: str = TEST_SECRET_TOKEN):
         self.lock = threading.Lock()
@@ -121,6 +149,7 @@ class _LocalExecPlatformState:
         self.owner = "acme-owner"
         self.supervisor_id = "supervisor-alpha"
         self.active_generation = 1
+        self.registered_id = ""
         self.last_acked_seq = 0
         self.admissions: dict[str, dict] = {}
         self.receipts: dict[int, dict] = {}
@@ -164,7 +193,9 @@ def _start_local_server(state: _LocalExecPlatformState):
             return hdr == f"Bearer {state.expected_token}" or sb_hdr == f"secret={state.expected_token}"
 
         def _handle(self, method: str) -> None:
-            path = self.path.split("?", 1)[0]
+            parsed_url = urllib.parse.urlparse(self.path)
+            path = parsed_url.path.rstrip("/") or "/"
+            qs = urllib.parse.parse_qs(parsed_url.query)
             content_len = int(self.headers.get("Content-Length") or 0)
             body = self.rfile.read(content_len) if content_len > 0 else b""
             with state.lock:
@@ -210,19 +241,24 @@ def _start_local_server(state: _LocalExecPlatformState):
                     self._send_json(forced[0], forced[1])
                     return
                 try:
-                    env = ec.parse_strict_json(body)
-                    specs = ec.validate_envelope(env, "http")
-                    spec = specs[0]
-                    spec_sha = ec.canonical_spec_sha256(spec)
-                except ec.CodecError as err:
-                    self._send_json(400, {"decision": "reject", "error_code": err.code})
+                    env = _contract_parse_json(body)
+                    if env.get("schema") != "workspec.envelope.v1" or env.get("transport") != "http" or set(env.keys()) != {"schema", "transport", "spec"}:
+                        raise ValueError("invalid_schema_version")
+                    spec = env["spec"]
+                    if not isinstance(spec, dict) or spec.get("schema") != "workspec.v1":
+                        raise ValueError("invalid_schema_version")
+                    spec_sha = _contract_spec_sha256(spec)
+                except Exception as err:
+                    code_s = str(err) if str(err) in ("unknown_field", "invalid_schema_version") else "unknown_field"
+                    self._send_json(400, {"decision": "reject", "error_code": code_s})
                     return
                 idem = spec["idempotency_key"]
                 drop_reply = False
                 with state.lock:
                     existing = state.admissions.get(idem)
                     if existing is None:
-                        wid = ec.compute_work_id(f"direct:10:{state.owner}:12:caller-alpha:{len(idem)}:{idem}")
+                        dk = f"direct:{len(state.owner)}:{state.owner}:12:caller-alpha:{len(idem)}:{idem}"
+                        wid = "wrk_" + hashlib.sha256(dk.encode("utf-8")).hexdigest()[:24]
                         state.admissions[idem] = {
                             "work_id": wid,
                             "state": "running",
@@ -254,7 +290,10 @@ def _start_local_server(state: _LocalExecPlatformState):
                 return
 
             if method == "GET" and path.startswith("/v1/work/admissions/by-key/"):
-                idem = path[len("/v1/work/admissions/by-key/"):]
+                idem = urllib.parse.unquote(path[len("/v1/work/admissions/by-key/"):])
+                if not _CONTRACT_ID_RE.fullmatch(idem):
+                    self._send_json(400, {"decision": "reject", "error_code": "missing_required_field"})
+                    return
                 with state.lock:
                     if idem in state.lookup_override:
                         self._send_json(200, state.lookup_override[idem])
@@ -291,22 +330,42 @@ def _start_local_server(state: _LocalExecPlatformState):
 
             if method == "POST" and path == "/v1/work/supervisors/register":
                 try:
-                    reg = ec.validate_supervisor_register_envelope(ec.parse_strict_json(body))
-                except ec.CodecError as err:
-                    self._send_json(400, {"decision": "reject", "error_code": err.code})
+                    reg = _contract_parse_json(body)
+                    if reg.get("schema") != "workspec.supervisor_register.v1":
+                        raise ValueError("invalid_schema_version")
+                    if not set(reg.keys()).issubset(_CONTRACT_REG_ALLOWED) or "supervisor_id" not in reg or "registration_id" not in reg:
+                        raise ValueError("unknown_field")
+                    if not _CONTRACT_ID_RE.fullmatch(str(reg["supervisor_id"])) or not _CONTRACT_ID_RE.fullmatch(str(reg["registration_id"])):
+                        raise ValueError("missing_required_field")
+                except Exception as err:
+                    self._send_json(400, {"decision": "reject", "error_code": str(err) if str(err) else "unknown_field"})
                     return
                 with state.lock:
                     if reg["supervisor_id"] != state.supervisor_id:
                         self._send_json(403, {"decision": "reject", "error_code": "unauthorized_origin"})
                         return
-                    req_gen = reg.get("generation")
-                    if req_gen is not None and req_gen > 0:
-                        if req_gen < state.active_generation:
-                            self._send_json(409, {"decision": "reject", "error_code": "stale_supervisor_generation"})
+                    rid = reg["registration_id"]
+                    takeover = bool(reg.get("takeover", False))
+                    exp_gen = reg.get("expected_generation")
+                    if not state.registered_id:
+                        if takeover:
+                            self._send_json(409, {"decision": "reject", "error_code": "stale_supervisor_generation", "active_generation": 0})
                             return
-                        state.active_generation = req_gen
-                    else:
-                        state.active_generation += 1
+                        state.registered_id = rid
+                        state.active_generation = 1
+                        self._send_json(200, {"decision": "registered", "owner": state.owner, "supervisor_id": state.supervisor_id, "active_generation": 1, "error_code": ""})
+                        return
+                    if rid == state.registered_id:
+                        self._send_json(200, {"decision": "idempotent_registered", "owner": state.owner, "supervisor_id": state.supervisor_id, "active_generation": state.active_generation, "error_code": ""})
+                        return
+                    if not takeover:
+                        self._send_json(409, {"decision": "reject", "error_code": "supervisor_already_registered", "active_generation": state.active_generation})
+                        return
+                    if exp_gen != state.active_generation:
+                        self._send_json(409, {"decision": "reject", "error_code": "stale_supervisor_generation", "active_generation": state.active_generation})
+                        return
+                    state.active_generation += 1
+                    state.registered_id = rid
                     self._send_json(200, {
                         "decision": "registered",
                         "owner": state.owner,
@@ -317,23 +376,31 @@ def _start_local_server(state: _LocalExecPlatformState):
                 return
 
             if method == "GET" and path == "/v1/work/receipts/pending":
+                req_sup = (qs.get("supervisor_id") or [state.supervisor_id])[0]
                 with state.lock:
+                    if req_sup != state.supervisor_id:
+                        self._send_json(403, {"decision": "reject", "error_code": "unauthorized_origin"})
+                        return
                     items = [
                         dict(r) for seq, r in sorted(state.receipts.items())
-                        if (not r.get("acked", False)) or (seq in state.always_include_acked_seqs)
+                        if r["supervisor_id"] == req_sup and ((not r.get("acked", False)) or (seq in state.always_include_acked_seqs))
                     ]
                     self._send_json(200, {
                         "owner": state.owner,
-                        "supervisor_id": state.supervisor_id,
+                        "supervisor_id": req_sup,
                         "receipts": items,
                     })
                     return
 
             if method == "POST" and path == "/v1/work/receipts/ack":
                 try:
-                    ack = ec.validate_ack_envelope(ec.parse_strict_json(body))
-                except ec.CodecError as err:
-                    self._send_json(400, {"decision": "reject", "error_code": err.code})
+                    ack = _contract_parse_json(body)
+                    if ack.get("schema") != "workspec.ack.v1":
+                        raise ValueError("invalid_schema_version")
+                    if set(ack.keys()) != _CONTRACT_ACK_KEYS or ack.get("disposition") not in _CONTRACT_ACK_DISPOSITIONS:
+                        raise ValueError("unknown_field")
+                except Exception as err:
+                    self._send_json(400, {"decision": "reject", "error_code": str(err) if str(err) else "unknown_field"})
                     return
                 drop_ack = False
                 with state.lock:
@@ -789,6 +856,7 @@ class TestExecHttpTransportAndSupervisor(Base):
             self.assertEqual(state.last_acked_seq, 1)  # server committed before dropping reply
 
             # 3. Restart supervisor from disk: MUST NOT re-deliver seq=1 locally, MUST idempotently ack & advance cursor!
+            loop.close()
             restarted_loop = _make_loop()
             t3 = restarted_loop.poll_once()
             self.assertEqual(t3["delivered"], 0)  # no duplicate local delivery!
@@ -840,8 +908,10 @@ class TestExecHttpTransportAndSupervisor(Base):
             self.assertIn("stale_supervisor_generation", t7["errors"])
 
             # Supervisor restarts / updates to generation 2 -> acks seq=5 (gen=1 receipt) and seq=6 (gen=2 receipt) cleanly!
+            restarted_loop.close()
             current_gen[0] = 2
             gen2_loop = _make_loop()
+            self.addCleanup(gen2_loop.close)
             t8 = gen2_loop.poll_once()
             self.assertEqual(t8["acked"], [5, 6])
             self.assertEqual(t8["last_acked_seq"], 6)
@@ -850,7 +920,7 @@ class TestExecHttpTransportAndSupervisor(Base):
             self.assertEqual(state.receipts[6]["ack_generation"], 2)
 
             # 7. Conflicting duplicate receipt on same seq fails closed with ack_conflict
-            tampered_r6 = _make_receipt(seq=6, supervisor_generation=2, result_id="res_tampered_999999999999")
+            tampered_r6 = _make_receipt(seq=6, supervisor_generation=2, evidence_sha256="9" * 64)
             with self.assertRaises(ec.CodecError) as ctx_conf:
                 ec.SupervisorReceiptStore(store_path).persist_fetched([tampered_r6], "acme-owner", "supervisor-alpha")
             self.assertEqual(ctx_conf.exception.code, "ack_conflict")
@@ -867,27 +937,41 @@ class TestExecHttpTransportAndSupervisor(Base):
             token_provider=lambda: TEST_SECRET_TOKEN,
             auth_scheme="switchboard",
         )
-        # Register supervisor -> advances active_generation from 1 to 2
-        reg1 = sb_transport.register_supervisor(supervisor_id="supervisor-alpha")
+        # Initial registration binds generation 1; repeating same registration_id is idempotent
+        reg1 = sb_transport.register_supervisor(supervisor_id="supervisor-alpha", registration_id="reg_alpha_1")
         self.assertTrue(reg1["registered"])
-        self.assertEqual(reg1["active_generation"], 2)
+        self.assertEqual(reg1["active_generation"], 1)
 
-        # Stale explicit generation -> 409 stale_supervisor_generation
-        reg_stale = sb_transport.register_supervisor(supervisor_id="supervisor-alpha", generation=1)
-        self.assertFalse(reg_stale["registered"])
-        self.assertEqual(reg_stale["error_code"], "stale_supervisor_generation")
+        reg1_again = sb_transport.register_supervisor(supervisor_id="supervisor-alpha", registration_id="reg_alpha_1")
+        self.assertTrue(reg1_again["registered"])
+        self.assertEqual(reg1_again["active_generation"], 1)
 
-        # Explicit newer generation -> 200 registered at 3
-        reg3 = sb_transport.register_supervisor(supervisor_id="supervisor-alpha", generation=3)
-        self.assertTrue(reg3["registered"])
-        self.assertEqual(reg3["active_generation"], 3)
+        # Different registration_id without takeover -> 409 supervisor_already_registered
+        reg_conflict = sb_transport.register_supervisor(supervisor_id="supervisor-alpha", registration_id="reg_alpha_2")
+        self.assertFalse(reg_conflict["registered"])
+        self.assertEqual(reg_conflict["error_code"], "supervisor_already_registered")
+        self.assertEqual(reg_conflict["active_generation"], 1)
+
+        # Explicit takeover with matching expected_generation=1 advances by +1 to 2
+        tk_ok = sb_transport.takeover_supervisor(
+            supervisor_id="supervisor-alpha",
+            registration_id="reg_alpha_2",
+            expected_generation=1,
+        )
+        self.assertTrue(tk_ok["registered"])
+        self.assertEqual(tk_ok["active_generation"], 2)
 
         # Pending receipts with optional supervisor_id query param
-        r1 = _make_receipt(seq=1, supervisor_generation=3)
+        r1 = _make_receipt(seq=1, supervisor_generation=2)
         state.add_receipt(r1)
         fetched = sb_transport.fetch_pending_receipts(supervisor_id="supervisor-alpha")
         self.assertEqual(len(fetched), 1)
         self.assertEqual(fetched[0]["result_id"], r1["result_id"])
+
+        # Unauthorized supervisor_id query param -> 403 unauthorized_origin
+        with self.assertRaises(ec.TransportError) as ctx_unauth:
+            sb_transport.fetch_pending_receipts(supervisor_id="supervisor-other")
+        self.assertEqual(ctx_unauth.exception.code, "unauthorized_origin")
 
         # Invalid auth_scheme fails closed
         with self.assertRaises(ec.TransportError):

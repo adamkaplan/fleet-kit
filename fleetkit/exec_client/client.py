@@ -7,9 +7,12 @@ and persists durable local submission & result-receipt state across restarts.
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import os
 import tempfile
+import threading
 from pathlib import Path
 
 from fleetkit.exec_client.catalog import resolve_role
@@ -29,6 +32,37 @@ from fleetkit.exec_client.kernel import (
     decide_completion,
     decide_delivery_ack,
 )
+
+
+_PROCESS_LOCKS_GUARD = threading.Lock()
+_PROCESS_LOCKS: dict[str, threading.Lock] = {}
+
+
+@contextlib.contextmanager
+def _file_lock(path: Path):
+    """Acquire an exclusive thread + cross-process lock on a sibling `.lock` file."""
+    lock_path = path.parent / f"{path.name}.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    key = str(lock_path.resolve())
+    with _PROCESS_LOCKS_GUARD:
+        tlock = _PROCESS_LOCKS.get(key)
+        if tlock is None:
+            tlock = threading.Lock()
+            _PROCESS_LOCKS[key] = tlock
+    with tlock:
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            os.chmod(lock_path, 0o600)
+        except OSError:
+            pass
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 
 def _atomic_write_json(path: Path, data: dict) -> None:
@@ -105,6 +139,8 @@ def translate_role_to_workspec(
         },
         "proof_requirement": role["proof_requirement"],
     }
+    if "github_api_access" in role["authority"]:
+        spec["authority"]["github_api_access"] = role["authority"]["github_api_access"]
     if supervisor_delivery_target:
         hint: dict = {"delivery_target": supervisor_delivery_target}
         if correlation_id:
@@ -166,6 +202,7 @@ def _admit_params_from_spec(spec: dict, auth_origin: dict, has_unknown: bool = F
         "landing_policy": auth["landing_policy"],
         "preview_access": auth["preview_access"],
         "egress_profile": auth["egress_profile"],
+        "github_api_access": str(auth.get("github_api_access") or "none"),
         "delegation_allowed": bool(deleg["allowed"]),
         "delegation_max_depth": int(deleg["max_depth"]),
         "delegation_max_children": int(deleg["max_children"]),
@@ -189,6 +226,7 @@ def _admit_params_from_spec(spec: dict, auth_origin: dict, has_unknown: bool = F
             "landing_policy": _require_str(ceiling, "landing_policy"),
             "preview_access": _require_str(ceiling, "preview_access"),
             "egress_profile": _require_str(ceiling, "egress_profile"),
+            "github_api_access": str(ceiling.get("github_api_access") or "none"),
             "delegation_allowed": bool(c_deleg["allowed"]),
             "remaining_depth": _require_nat(c_deleg, "remaining_depth"),
             "remaining_children": _require_nat(c_deleg, "remaining_children"),
@@ -302,10 +340,10 @@ class SubmissionStore:
         _atomic_write_json(self.path, doc)
 
     def get(self, domain_key: str) -> dict | None:
-        return self._load()["entries"].get(domain_key)
+        with _file_lock(self.path):
+            return self._load()["entries"].get(domain_key)
 
-    def step(self, domain_key: str, spec_sha256: str, event: str, **event_fields) -> dict:
-        doc = self._load()
+    def _step_unlocked(self, doc: dict, domain_key: str, spec_sha256: str, event: str, **event_fields) -> dict:
         cur = doc["entries"].get(domain_key) or {
             "state": "not_submitted",
             "spec_sha256": spec_sha256,
@@ -324,8 +362,24 @@ class SubmissionStore:
             "spec_sha256": cur["spec_sha256"],
             "work_id": dec["work_id"] or cur["work_id"],
         }
-        self._save(doc)
         return dec
+
+    def step(self, domain_key: str, spec_sha256: str, event: str, **event_fields) -> dict:
+        with _file_lock(self.path):
+            doc = self._load()
+            dec = self._step_unlocked(doc, domain_key, spec_sha256, event, **event_fields)
+            self._save(doc)
+            return dec
+
+    def try_begin_submit(self, domain_key: str, spec_sha256: str) -> dict:
+        """Atomically check `submit_retry` and transition `not_submitted -> transport_queued` under lock."""
+        with _file_lock(self.path):
+            doc = self._load()
+            pre = self._step_unlocked(doc, domain_key, spec_sha256, "submit_retry", incoming_spec_sha256=spec_sha256)
+            if pre["action"] == "allow_initial_submit":
+                self._step_unlocked(doc, domain_key, spec_sha256, "queue_enqueued")
+            self._save(doc)
+            return pre
 
 
 class ReceiptStore:

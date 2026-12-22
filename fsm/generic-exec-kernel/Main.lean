@@ -32,7 +32,8 @@ private def helloJson : Json :=
       Json.str "exec.admit",
       Json.str "exec.admission_step",
       Json.str "exec.evaluate_completion",
-      Json.str "exec.delivery_ack"
+      Json.str "exec.delivery_ack",
+      Json.str "exec.supervisor_register"
     ])
   ]
 
@@ -69,6 +70,19 @@ private def parseEgressProfile : String -> Except String EgressProfile
   | "read_only" => pure .readOnly
   | "standard" => pure .standard
   | other => throw s!"invalid egress_profile: {other}"
+
+private def parseGithubApiAccess : String -> Except String GithubApiAccess
+  | "none" => pure .none
+  | "read" => pure .read
+  | "write" => pure .write
+  | other => throw s!"invalid github_api_access: {other}"
+
+private def parseOptionalGithubApiAccess (j : Json) (field : String) : Except String GithubApiAccess := do
+  match j.getObjVal? field with
+  | .error _ => pure .none
+  | .ok val =>
+      let s ← val.getStr?
+      parseGithubApiAccess s
 
 private def parseProofRequirement : String -> Except String ProofRequirement
   | "turn_evidence" => pure .turnEvidence
@@ -134,6 +148,7 @@ private def handleAdmit (p : Json) : Except String Json := do
   let landingPolicy ← parseLandingPolicy (← p.getObjValAs? String "landing_policy")
   let previewAccess ← parsePreviewAccess (← p.getObjValAs? String "preview_access")
   let egressProfile ← parseEgressProfile (← p.getObjValAs? String "egress_profile")
+  let githubApiAccess ← parseOptionalGithubApiAccess p "github_api_access"
   let delegationAllowed ← p.getObjValAs? Bool "delegation_allowed"
   let delegationMaxDepth ← p.getObjValAs? Nat "delegation_max_depth"
   let delegationMaxChildren ← p.getObjValAs? Nat "delegation_max_children"
@@ -158,6 +173,7 @@ private def handleAdmit (p : Json) : Except String Json := do
     landingPolicy := ← parseLandingPolicy (← c.getObjValAs? String "landing_policy")
     previewAccess := ← parsePreviewAccess (← c.getObjValAs? String "preview_access")
     egressProfile := ← parseEgressProfile (← c.getObjValAs? String "egress_profile")
+    githubApiAccess := ← parseOptionalGithubApiAccess c "github_api_access"
     delegationAllowed := ← c.getObjValAs? Bool "delegation_allowed"
     remainingDepth := ← c.getObjValAs? Nat "remaining_depth"
     remainingChildren := ← c.getObjValAs? Nat "remaining_children"
@@ -173,7 +189,7 @@ private def handleAdmit (p : Json) : Except String Json := do
   let dec := decideAdmit {
     schema, hasUnknownOrOriginField, operationId, idempotencyKey, clientLabel,
     repo, ref, branch, landingDestination, briefSha256, briefBytes, briefDigestMatches,
-    effectClass, repoAccess, landingPolicy, previewAccess, egressProfile,
+    effectClass, repoAccess, landingPolicy, previewAccess, egressProfile, githubApiAccess,
     delegationAllowed, delegationMaxDepth, delegationMaxChildren,
     deadlineEpochS, timeoutSeconds, maxSeats, maxBriefBytes,
     proofRequirement, supervisorHintTarget,
@@ -195,6 +211,7 @@ private def handleAdmissionStep (p : Json) : Except String Json := do
     | "queue_enqueued" => pure .queueEnqueued
     | "durable_admitted" => pure (.durableAdmitted (← p.getObjValAs? String "work_id"))
     | "durable_rejected" => pure (.durableRejected ((p.getObjValAs? String "error_code").toOption.getD ""))
+    | "retryable_rejected" => pure (.retryableRejected ((p.getObjValAs? String "error_code").toOption.getD ""))
     | "reply_lost" => pure .replyLost
     | "submit_retry" => pure (.submitRetry (← p.getObjValAs? String "incoming_spec_sha256"))
     | "lookup_confirmed" =>
@@ -273,11 +290,37 @@ private def handleDeliveryAck (p : Json) : Except String Json := do
     ("error_code", Json.str dec.errorCode)
   ])
 
+private def handleSupervisorRegister (p : Json) : Except String Json := do
+  let requesterAuthorized ← p.getObjValAs? Bool "requester_authorized"
+  let hasExisting ← p.getObjValAs? Bool "has_existing"
+  let currentGen ← p.getObjValAs? Nat "current_gen"
+  let currentRegistrationId := (p.getObjValAs? String "current_registration_id").toOption.getD ""
+  let requestRegistrationId ← p.getObjValAs? String "request_registration_id"
+  let takeover := (p.getObjValAs? Bool "takeover").toOption.getD false
+  let (hasExpectedGen, expectedGen) ← match p.getObjVal? "expected_generation" with
+    | .error _ => pure (false, 0)
+    | .ok .null => pure (false, 0)
+    | .ok val =>
+        let n ← val.getNat?
+        pure (true, n)
+  let dec := decideSupervisorRegister {
+    requesterAuthorized, hasExisting, currentGen, currentRegistrationId,
+    requestRegistrationId, takeover, hasExpectedGen, expectedGen
+  }
+  pure (Json.mkObj [
+    ("decision", Json.str dec.decision),
+    ("active_generation", Json.num dec.activeGeneration),
+    ("new_registration_id", Json.str dec.newRegistrationId),
+    ("error_code", Json.str dec.errorCode),
+    ("takeover_applied", Json.bool dec.takeoverApplied)
+  ])
+
 private def dispatchMethod (method : String) (params : Json) : Except String Json :=
   if method == "exec.admit" then handleAdmit params
   else if method == "exec.admission_step" then handleAdmissionStep params
   else if method == "exec.evaluate_completion" then handleCompletion params
   else if method == "exec.delivery_ack" then handleDeliveryAck params
+  else if method == "exec.supervisor_register" then handleSupervisorRegister params
   else throw s!"unknown method: {method}"
 
 private def handleLine (line : String) : Json × Bool :=
@@ -293,7 +336,8 @@ private def handleLine (line : String) : Json × Bool :=
           if method == "kernel.hello" then (okResp id helloJson, false)
           else if method == "kernel.shutdown" then (okResp id Json.null, true)
           else if method == "exec.admit" || method == "exec.admission_step" ||
-                  method == "exec.evaluate_completion" || method == "exec.delivery_ack" then
+                  method == "exec.evaluate_completion" || method == "exec.delivery_ack" ||
+                  method == "exec.supervisor_register" then
             match dispatchMethod method params with
             | .ok r => (okResp id r, false)
             | .error e => (errResp id (-32602) "Invalid params" (some e), false)

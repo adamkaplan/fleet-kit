@@ -56,6 +56,7 @@
         "landing_policy": "none",
         "preview_access": "none",
         "egress_profile": "standard",
+        "github_api_access": "write",
         "delegation": {
           "allowed": true,
           "max_depth": 2,

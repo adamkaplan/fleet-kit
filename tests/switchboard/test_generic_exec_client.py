@@ -120,6 +120,7 @@ class TestGenericExecClient(Base):
             "exec.admission_step": ec.decide_admission_step,
             "exec.evaluate_completion": ec.decide_completion,
             "exec.delivery_ack": ec.decide_delivery_ack,
+            "exec.supervisor_register": ec.decide_supervisor_register,
         }
         for vec in vectors:
             with self.subTest(vector=vec["id"]):
@@ -292,9 +293,19 @@ class TestGenericExecClient(Base):
         )
         r = ec.admit_workspec(
             ct_spec,
-            _origin("delegated", grant_ceiling=_base_ceiling(delegation={"allowed": True, "remaining_depth": 2, "remaining_children": 10})),
+            _origin(
+                "delegated",
+                grant_ceiling=_base_ceiling(
+                    github_api_access="write",
+                    delegation={"allowed": True, "remaining_depth": 2, "remaining_children": 10},
+                ),
+            ),
         )
         self.assertEqual((r["decision"], r["error_code"]), ("reject", "delegation_forbidden"))
+
+        # 6b. github_api_access widening above missing/read ceiling refused
+        r = ec.admit_workspec(ct_spec, _origin("direct", grant_ceiling=_base_ceiling(github_api_access="read")))
+        self.assertEqual((r["decision"], r["error_code"]), ("reject", "authority_widening"))
 
         # 7. Proof requirement downgrade below ceiling floor
         r = ec.admit_workspec(base_spec, _origin("direct", grant_ceiling=_base_ceiling(min_proof_requirement="verify_verdict")))

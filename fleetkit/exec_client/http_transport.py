@@ -38,6 +38,7 @@ from fleetkit.exec_client.codec import (
     validate_idempotency_key,
     validate_lookup_response,
     validate_result_receipt,
+    validate_supervisor_id,
     validate_workspec,
 )
 from fleetkit.exec_client.client import SubmissionStore
@@ -82,8 +83,8 @@ def validate_base_url(base_url: object) -> str:
     if not isinstance(base_url, str) or not base_url.strip():
         raise TransportError("invalid_base_url", "base_url must be a non-empty string")
     raw = base_url.strip()
-    if any(ch in raw for ch in ("\r", "\n", "\x00", " ", "\t")):
-        raise TransportError("invalid_base_url", "base_url contains forbidden control or whitespace characters")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch in (" ", "\t", "\\") for ch in raw):
+        raise TransportError("invalid_base_url", "base_url contains forbidden control, backslash, or whitespace characters")
     parsed = urllib.parse.urlsplit(raw)
     scheme = (parsed.scheme or "").lower()
     if scheme not in ("https", "http"):
@@ -182,7 +183,9 @@ class ExecHttpTransport:
         self._sleep_fn = sleep_fn
 
         ctx = ssl_context if ssl_context is not None else ssl.create_default_context()
+        # ProxyHandler({}) disables environment/OS proxies so credentials go only to the configured host.
         self._opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
             _NoRedirectHandler(),
             urllib.request.HTTPSHandler(context=ctx),
         )
@@ -201,22 +204,30 @@ class ExecHttpTransport:
             raise TransportError("token_unavailable", f"token provider failed ({type(err).__name__})") from None
         if not isinstance(tok, str) or not tok.strip():
             raise TransportError("token_unavailable", "token provider returned empty token")
-        if any(ch in tok for ch in ("\r", "\n", "\x00")):
-            raise TransportError("token_unavailable", "token contains forbidden header characters")
-        return tok.strip()
+        stripped = tok.strip()
+        if any(ord(ch) < 0x21 or ord(ch) > 0x7E or ch == ";" for ch in stripped):
+            raise TransportError("token_unavailable", "token contains forbidden non-ASCII, whitespace, or delimiter characters")
+        return stripped
 
-    def _request_once(self, method: str, path: str, body_bytes: bytes | None = None) -> tuple[int, bytes]:
+    def _request_once(
+        self,
+        method: str,
+        path: str,
+        body_bytes: bytes | None = None,
+        *,
+        token: str | None = None,
+    ) -> tuple[int, bytes]:
         if body_bytes is not None and len(body_bytes) > self._max_request_bytes:
             raise TransportError("request_too_large", "HTTP request exceeds maximum byte limit")
-        token = self._get_bearer_token()
+        auth_token = self._get_bearer_token() if token is None else token
         url = f"{self._base_url}{path}"
         headers = {
             "Accept": "application/json",
         }
         if self._auth_scheme == "switchboard":
-            headers["X-Switchboard-Auth"] = f"secret={token}"
+            headers["X-Switchboard-Auth"] = f"secret={auth_token}"
         else:
-            headers["Authorization"] = f"Bearer {token}"
+            headers["Authorization"] = f"Bearer {auth_token}"
         if body_bytes is not None:
             headers["Content-Type"] = "application/json"
         req = urllib.request.Request(url=url, data=body_bytes, headers=headers, method=method)
@@ -276,10 +287,10 @@ class ExecHttpTransport:
         """
         envelope = make_http_envelope(spec)
         body_bytes = _encode_json_bounded(envelope, self._max_request_bytes)
-        # Validate token before sending so missing credentials fail cleanly before dispatch.
-        _ = self._get_bearer_token()
+        # Validate token once before sending so missing credentials fail cleanly before dispatch.
+        token = self._get_bearer_token()
         try:
-            status, raw = self._request_once("POST", "/v1/work/admissions", body_bytes=body_bytes)
+            status, raw = self._request_once("POST", "/v1/work/admissions", body_bytes=body_bytes, token=token)
         except TransportError as err:
             if err.code in ("request_too_large", "token_unavailable"):
                 raise
@@ -342,6 +353,17 @@ class ExecHttpTransport:
         if status in _DEFINITE_REJECT_HTTP_STATUS and decision == "reject":
             err_code = parsed.get("error_code")
             if isinstance(err_code, str) and err_code.strip():
+                if err_code == "ambiguous_dispatch_no_replay":
+                    return {
+                        "outcome": "indeterminate",
+                        "status_code": status,
+                        "decision": "reject",
+                        "work_id": "",
+                        "state": "indeterminate",
+                        "error_code": "ambiguous_dispatch_no_replay",
+                        "reason": "server_reported_indeterminate",
+                        "body": parsed,
+                    }
                 return {
                     "outcome": "rejected",
                     "status_code": status,
@@ -365,7 +387,7 @@ class ExecHttpTransport:
     def lookup_by_idempotency_key(self, idempotency_key: str) -> dict:
         """Query `GET /v1/work/admissions/by-key/<key>` with strict key and response validation."""
         key = validate_idempotency_key(idempotency_key)
-        encoded_key = urllib.parse.quote(key, safe="")
+        encoded_key = urllib.parse.quote(key, safe="._-:")
         status, raw = self._request_idempotent("GET", f"/v1/work/admissions/by-key/{encoded_key}")
         if status != 200:
             err_code = _extract_error_code(raw) or "transport_http_error"
@@ -373,11 +395,11 @@ class ExecHttpTransport:
         parsed = parse_strict_json(raw)
         return validate_lookup_response(parsed)
 
-    def fetch_pending_receipts(self, *, supervisor_id: str | None = None) -> list[dict]:
-        """Fetch unacked `ResultReceipt v1` records via `GET /v1/work/receipts/pending`."""
+    def fetch_pending_receipts_with_quarantine(self, *, supervisor_id: str | None = None) -> tuple[list[dict], list[dict]]:
+        """Fetch unacked `ResultReceipt v1` records, quarantining invalid items without discarding valid ones."""
         path = "/v1/work/receipts/pending"
         if supervisor_id is not None:
-            sup = validate_idempotency_key(supervisor_id)
+            sup = validate_supervisor_id(supervisor_id)
             path = f"{path}?supervisor_id={urllib.parse.quote(sup, safe='')}"
         status, raw = self._request_idempotent("GET", path)
         if status != 200:
@@ -386,26 +408,71 @@ class ExecHttpTransport:
         parsed = parse_strict_json(raw)
         if not isinstance(parsed, dict) or not isinstance(parsed.get("receipts"), list):
             raise CodecError("missing_required_field", "pending receipts response missing receipts list")
-        receipts = [validate_result_receipt(item) for item in parsed["receipts"]]
-        receipts.sort(key=lambda r: int(r["seq"]))
-        return receipts
+        valid: list[dict] = []
+        quarantined: list[dict] = []
+        for idx, item in enumerate(parsed["receipts"]):
+            try:
+                valid.append(validate_result_receipt(item))
+            except CodecError as err:
+                quarantined.append({
+                    "index": idx,
+                    "error_code": err.code,
+                    "seq": item.get("seq") if isinstance(item, dict) and isinstance(item.get("seq"), int) and not isinstance(item.get("seq"), bool) else 0,
+                    "result_id": str(item.get("result_id") or "")[:64] if isinstance(item, dict) else "",
+                    "work_id": str(item.get("work_id") or "")[:64] if isinstance(item, dict) else "",
+                })
+        valid.sort(key=lambda r: int(r["seq"]))
+        return valid, quarantined
 
-    def register_supervisor(self, *, supervisor_id: str, generation: int | None = None) -> dict:
-        """Register or advance supervisor generation via `POST /v1/work/supervisors/register`."""
-        envelope = make_supervisor_register_envelope(supervisor_id=supervisor_id, generation=generation)
+    def fetch_pending_receipts(self, *, supervisor_id: str | None = None) -> list[dict]:
+        """Fetch unacked `ResultReceipt v1` records via `GET /v1/work/receipts/pending`."""
+        valid, quarantined = self.fetch_pending_receipts_with_quarantine(supervisor_id=supervisor_id)
+        if quarantined:
+            raise CodecError(quarantined[0]["error_code"], "invalid receipt in pending receipts response")
+        return valid
+
+    def _post_supervisor_register(
+        self,
+        *,
+        supervisor_id: str,
+        registration_id: str,
+        takeover: bool,
+        expected_generation: int | None,
+    ) -> dict:
+        envelope = make_supervisor_register_envelope(
+            supervisor_id=supervisor_id,
+            registration_id=registration_id,
+            takeover=takeover,
+            expected_generation=expected_generation,
+        )
         body_bytes = _encode_json_bounded(envelope, self._max_request_bytes)
-        status, raw = self._request_idempotent("POST", "/v1/work/supervisors/register", body_bytes=body_bytes)
+        token = self._get_bearer_token()
+        # Single-attempt: never auto-retry supervisor registration or takeover.
+        try:
+            status, raw = self._request_once("POST", "/v1/work/supervisors/register", body_bytes=body_bytes, token=token)
+        except TransportError as err:
+            if err.code in ("request_too_large", "token_unavailable"):
+                raise
+            return {
+                "registered": False,
+                "decision": "reject",
+                "owner": "",
+                "supervisor_id": supervisor_id,
+                "active_generation": 0,
+                "error_code": err.code,
+                "status_code": err.status_code,
+            }
         parsed = parse_strict_json(raw)
         if not isinstance(parsed, dict):
             raise CodecError("missing_required_field", "supervisor register response must be a JSON object")
         decision = parsed.get("decision")
-        if status == 200 and decision == "registered":
+        if status == 200 and decision in ("registered", "idempotent_registered"):
             active_gen = parsed.get("active_generation")
             if isinstance(active_gen, bool) or not isinstance(active_gen, int) or active_gen < 1:
                 raise CodecError("stale_supervisor_generation", "invalid active_generation in supervisor register response")
             return {
                 "registered": True,
-                "decision": "registered",
+                "decision": decision,
                 "owner": str(parsed.get("owner") or ""),
                 "supervisor_id": str(parsed.get("supervisor_id") or supervisor_id),
                 "active_generation": active_gen,
@@ -415,15 +482,42 @@ class ExecHttpTransport:
         err_code = parsed.get("error_code")
         if not isinstance(err_code, str) or not err_code.strip():
             err_code = "stale_supervisor_generation"
+        cur_gen = parsed.get("active_generation", 0)
+        if isinstance(cur_gen, bool) or not isinstance(cur_gen, int) or cur_gen < 0:
+            cur_gen = 0
         return {
             "registered": False,
             "decision": "reject",
-            "owner": "",
+            "owner": str(parsed.get("owner") or ""),
             "supervisor_id": supervisor_id,
-            "active_generation": 0,
+            "active_generation": cur_gen,
             "error_code": err_code,
             "status_code": status,
         }
+
+    def register_supervisor(self, *, supervisor_id: str, registration_id: str) -> dict:
+        """Register this supervisor installation (`takeover=False`, single-attempt, never takes over)."""
+        return self._post_supervisor_register(
+            supervisor_id=supervisor_id,
+            registration_id=registration_id,
+            takeover=False,
+            expected_generation=None,
+        )
+
+    def takeover_supervisor(
+        self,
+        *,
+        supervisor_id: str,
+        registration_id: str,
+        expected_generation: int,
+    ) -> dict:
+        """Explicitly take over a supervisor registration (`takeover=True`, CAS `expected_generation`, single-attempt)."""
+        return self._post_supervisor_register(
+            supervisor_id=supervisor_id,
+            registration_id=registration_id,
+            takeover=True,
+            expected_generation=expected_generation,
+        )
 
     def ack_receipt(
         self,
@@ -498,10 +592,12 @@ class ExecHttpClient:
         self.store = store
 
     def submit(self, spec: dict, domain_key: str) -> dict:
-        """Submit `spec` safely; refuses blind replay when `indeterminate`."""
+        """Submit `spec` safely; persists in-flight state BEFORE sending and refuses blind replay."""
         meta = validate_workspec(spec)
         spec_sha = meta["spec_sha256"]
-        pre = self.store.step(domain_key, spec_sha, "submit_retry", incoming_spec_sha256=spec_sha)
+        # Atomically check `submit_retry` and persist `transport_queued` under cross-process lock
+        # BEFORE any network send, so neither concurrent callers nor crashes can blind-replay.
+        pre = self.store.try_begin_submit(domain_key, spec_sha)
         if pre["action"] != "allow_initial_submit":
             return {
                 "decision": pre,
@@ -522,14 +618,9 @@ class ExecHttpClient:
             }
         if res["outcome"] == "rejected":
             if res["status_code"] == 429 and res["error_code"] == "quota_exceeded":
+                dec = self.store.step(domain_key, spec_sha, "retryable_rejected", error_code=res["error_code"])
                 return {
-                    "decision": {
-                        "next_state": "not_submitted",
-                        "action": "reject",
-                        "error_code": "quota_exceeded",
-                        "work_id": "",
-                        "allow_new_execution": False,
-                    },
+                    "decision": dec,
                     "http_called": True,
                     "work_id": "",
                     "spec_sha256": spec_sha,
@@ -553,8 +644,10 @@ class ExecHttpClient:
         }
 
     def reconcile(self, idempotency_key: str, domain_key: str, spec_sha256: str) -> dict:
-        """Resolve an `indeterminate` submission exclusively via authenticated point-read lookup."""
+        """Resolve an `indeterminate` or `transport_queued` submission exclusively via authenticated point-read lookup."""
         lk = self.transport.lookup_by_idempotency_key(idempotency_key)
+        if lk["idempotency_key"] != idempotency_key:
+            raise CodecError("invalid_state_transition", "lookup response idempotency_key mismatch")
         if lk["lookup_status"] == "admitted":
             dec = self.store.step(
                 domain_key,

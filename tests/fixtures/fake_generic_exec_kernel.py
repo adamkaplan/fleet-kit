@@ -14,6 +14,7 @@ _REPO_RANK = {"read": 0, "write": 1}
 _LAND_RANK = {"none": 0, "verify_only": 1, "branch_gated": 2, "main_gated": 3}
 _PREVIEW_RANK = {"none": 0, "read": 1}
 _EGRESS_RANK = {"read_only": 0, "standard": 1}
+_GH_API_RANK = {"none": 0, "read": 1, "write": 2}
 _PROOF_RANK = {"turn_evidence": 0, "verify_verdict": 1, "landed_commit": 2}
 _ACTIVE_PARENT = frozenset({"admitted", "running"})
 _VALID_PARENT = frozenset({"admitted", "running", "cancelling", "indeterminate", "done", "failed", "cancelled"})
@@ -32,14 +33,17 @@ def _handle_admit(p):
         raise ValueError(f"invalid origin: {origin}")
     ec, ra, lp_ = p["effect_class"], p["repo_access"], p["landing_policy"]
     pa, ep, pr = p["preview_access"], p["egress_profile"], p["proof_requirement"]
+    gh_api = p.get("github_api_access", "none")
     pstate = p.get("parent_state", "running")
     c = p["ceiling"]
+    c_gh_api = c.get("github_api_access", "none")
     for val, tbl, name in (
         (ec, _EFFECT_RANK, "effect_class"), (c["effect_class"], _EFFECT_RANK, "ceiling.effect_class"),
         (ra, _REPO_RANK, "repo_access"), (c["repo_access"], _REPO_RANK, "ceiling.repo_access"),
         (lp_, _LAND_RANK, "landing_policy"), (c["landing_policy"], _LAND_RANK, "ceiling.landing_policy"),
         (pa, _PREVIEW_RANK, "preview_access"), (c["preview_access"], _PREVIEW_RANK, "ceiling.preview_access"),
         (ep, _EGRESS_RANK, "egress_profile"), (c["egress_profile"], _EGRESS_RANK, "ceiling.egress_profile"),
+        (gh_api, _GH_API_RANK, "github_api_access"), (c_gh_api, _GH_API_RANK, "ceiling.github_api_access"),
         (pr, _PROOF_RANK, "proof_requirement"), (c["min_proof_requirement"], _PROOF_RANK, "ceiling.min_proof_requirement"),
     ):
         if val not in tbl:
@@ -90,6 +94,8 @@ def _handle_admit(p):
     if _PREVIEW_RANK[pa] > _PREVIEW_RANK[c["preview_access"]]:
         return rej("authority_widening")
     if _EGRESS_RANK[ep] > _EGRESS_RANK[c["egress_profile"]]:
+        return rej("authority_widening")
+    if _GH_API_RANK[gh_api] > _GH_API_RANK[c_gh_api]:
         return rej("authority_widening")
     d_allow, d_depth, d_ch = bool(p["delegation_allowed"]), int(p["delegation_max_depth"]), int(p["delegation_max_children"])
     if not d_allow and (d_depth != 0 or d_ch != 0):
@@ -150,6 +156,11 @@ def _handle_admission_step(p):
         if st in ("not_submitted", "transport_queued"):
             return {"next_state": "rejected", "action": "reject", "error_code": code, "work_id": "", "allow_new_execution": False}
         return {"next_state": st, "action": "reject", "error_code": "invalid_state_transition", "work_id": wid, "allow_new_execution": False}
+    if ev == "retryable_rejected":
+        code = str(p.get("error_code") or "") or "quota_exceeded"
+        if st in ("not_submitted", "transport_queued"):
+            return {"next_state": "not_submitted", "action": "retryable_reject", "error_code": code, "work_id": "", "allow_new_execution": False}
+        return {"next_state": st, "action": "reject", "error_code": "invalid_state_transition", "work_id": wid, "allow_new_execution": False}
     if ev == "reply_lost":
         if st in ("not_submitted", "transport_queued"):
             return {"next_state": "indeterminate", "action": "indeterminate", "error_code": "ambiguous_dispatch_no_replay", "work_id": "", "allow_new_execution": False}
@@ -167,7 +178,7 @@ def _handle_admission_step(p):
         return {"next_state": "rejected", "action": "reject", "error_code": "invalid_state_transition", "work_id": "", "allow_new_execution": False}
     if ev == "lookup_confirmed":
         fwid, fsha = p["work_id"], p["found_spec_sha256"]
-        if st == "indeterminate":
+        if st in ("indeterminate", "transport_queued"):
             if fwid and fsha == sha:
                 return {"next_state": "admitted", "action": "recovered_admitted", "error_code": "", "work_id": fwid, "allow_new_execution": False}
             if fwid and fsha != sha:
@@ -175,7 +186,7 @@ def _handle_admission_step(p):
             return {"next_state": "indeterminate", "action": "remain_indeterminate", "error_code": "ambiguous_dispatch_no_replay", "work_id": "", "allow_new_execution": False}
         return {"next_state": st, "action": "unchanged", "error_code": "", "work_id": wid, "allow_new_execution": False}
     if ev == "lookup_absent_or_unknown":
-        if st == "indeterminate":
+        if st in ("indeterminate", "transport_queued"):
             return {"next_state": "indeterminate", "action": "remain_indeterminate", "error_code": "ambiguous_dispatch_no_replay", "work_id": "", "allow_new_execution": False}
         return {"next_state": st, "action": "unchanged", "error_code": "", "work_id": wid, "allow_new_execution": False}
     raise ValueError(f"invalid event: {ev}")
@@ -241,11 +252,39 @@ def _handle_delivery_ack(p):
     return {"acked": False, "idempotent": False, "new_last_acked_seq": lseq, "error_code": "invalid_ack_sequence"}
 
 
+def _handle_supervisor_register(p):
+    auth = bool(p["requester_authorized"])
+    has_ex = bool(p["has_existing"])
+    cgen = int(p["current_gen"])
+    crid = str(p.get("current_registration_id") or "")
+    rrid = str(p["request_registration_id"])
+    takeover = bool(p.get("takeover", False))
+    exp_raw = p.get("expected_generation")
+    has_exp = exp_raw is not None
+    exp_gen = int(exp_raw) if has_exp else 0
+    if not auth:
+        return {"decision": "reject", "active_generation": cgen, "new_registration_id": crid, "error_code": "unauthorized_origin", "takeover_applied": False}
+    if not rrid:
+        return {"decision": "reject", "active_generation": cgen, "new_registration_id": crid, "error_code": "missing_required_field", "takeover_applied": False}
+    if not has_ex:
+        if takeover:
+            return {"decision": "reject", "active_generation": 0, "new_registration_id": "", "error_code": "stale_supervisor_generation", "takeover_applied": False}
+        return {"decision": "registered", "active_generation": 1, "new_registration_id": rrid, "error_code": "", "takeover_applied": False}
+    if rrid == crid:
+        return {"decision": "idempotent_registered", "active_generation": cgen, "new_registration_id": crid, "error_code": "", "takeover_applied": False}
+    if not takeover:
+        return {"decision": "reject", "active_generation": cgen, "new_registration_id": crid, "error_code": "supervisor_already_registered", "takeover_applied": False}
+    if has_exp and exp_gen == cgen:
+        return {"decision": "registered", "active_generation": cgen + 1, "new_registration_id": rrid, "error_code": "", "takeover_applied": True}
+    return {"decision": "reject", "active_generation": cgen, "new_registration_id": crid, "error_code": "stale_supervisor_generation", "takeover_applied": False}
+
+
 _HANDLERS = {
     "exec.admit": _handle_admit,
     "exec.admission_step": _handle_admission_step,
     "exec.evaluate_completion": _handle_completion,
     "exec.delivery_ack": _handle_delivery_ack,
+    "exec.supervisor_register": _handle_supervisor_register,
 }
 
 

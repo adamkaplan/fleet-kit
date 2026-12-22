@@ -20,6 +20,8 @@ ROLE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _CATALOG_KEYS = frozenset({"schema", "roles"})
 _ROLE_KEYS = frozenset({"client_label", "description", "authority", "proof_requirement", "require_task_output", "default_limits"})
 _AUTHORITY_KEYS = frozenset({"effect_class", "repo_access", "landing_policy", "preview_access", "egress_profile", "delegation"})
+_AUTHORITY_OPTIONAL_KEYS = frozenset({"github_api_access"})
+_AUTHORITY_ALL_KEYS = _AUTHORITY_KEYS | _AUTHORITY_OPTIONAL_KEYS
 _DELEGATION_KEYS = frozenset({"allowed", "max_depth", "max_children"})
 _LIMITS_KEYS = frozenset({"timeout_seconds", "max_seats", "max_brief_bytes"})
 _EFFECT_VALUES = frozenset({"read_only", "artifact_only", "workspace_write", "land_gated"})
@@ -27,6 +29,7 @@ _REPO_ACCESS_VALUES = frozenset({"read", "write"})
 _LANDING_VALUES = frozenset({"none", "verify_only", "branch_gated", "main_gated"})
 _PREVIEW_VALUES = frozenset({"none", "read"})
 _EGRESS_VALUES = frozenset({"read_only", "standard"})
+_GITHUB_API_VALUES = frozenset({"none", "read", "write"})
 _PROOF_VALUES = frozenset({"turn_evidence", "verify_verdict", "landed_commit"})
 
 
@@ -79,7 +82,7 @@ def _validate_role_entry(name: str, entry: object) -> dict:
     if not isinstance(entry.get("require_task_output"), bool):
         raise RoleCatalogError("catalog_corrupt", "role require_task_output must be boolean")
     auth = entry.get("authority")
-    if not isinstance(auth, dict) or set(auth.keys()) != _AUTHORITY_KEYS:
+    if not isinstance(auth, dict) or not (_AUTHORITY_KEYS <= set(auth.keys()) <= _AUTHORITY_ALL_KEYS):
         raise RoleCatalogError("catalog_corrupt", "invalid authority keys in role catalog")
     if (
         auth.get("effect_class") not in _EFFECT_VALUES
@@ -87,6 +90,7 @@ def _validate_role_entry(name: str, entry: object) -> dict:
         or auth.get("landing_policy") not in _LANDING_VALUES
         or auth.get("preview_access") not in _PREVIEW_VALUES
         or auth.get("egress_profile") not in _EGRESS_VALUES
+        or ("github_api_access" in auth and auth.get("github_api_access") not in _GITHUB_API_VALUES)
         or entry.get("proof_requirement") not in _PROOF_VALUES
     ):
         raise RoleCatalogError("catalog_corrupt", "invalid authority or proof enum value in role catalog")
@@ -102,21 +106,24 @@ def _validate_role_entry(name: str, entry: object) -> dict:
         raise RoleCatalogError("catalog_corrupt", "invalid default_limits value types in role catalog")
     if limits["timeout_seconds"] == 0 or limits["max_seats"] == 0 or limits["max_brief_bytes"] == 0:
         raise RoleCatalogError("catalog_corrupt", "default_limits values must be positive")
+    out_auth = {
+        "effect_class": auth["effect_class"],
+        "repo_access": auth["repo_access"],
+        "landing_policy": auth["landing_policy"],
+        "preview_access": auth["preview_access"],
+        "egress_profile": auth["egress_profile"],
+        "delegation": {
+            "allowed": deleg["allowed"],
+            "max_depth": deleg["max_depth"],
+            "max_children": deleg["max_children"],
+        },
+    }
+    if "github_api_access" in auth:
+        out_auth["github_api_access"] = auth["github_api_access"]
     return {
         "client_label": name,
         "description": entry["description"],
-        "authority": {
-            "effect_class": auth["effect_class"],
-            "repo_access": auth["repo_access"],
-            "landing_policy": auth["landing_policy"],
-            "preview_access": auth["preview_access"],
-            "egress_profile": auth["egress_profile"],
-            "delegation": {
-                "allowed": deleg["allowed"],
-                "max_depth": deleg["max_depth"],
-                "max_children": deleg["max_children"],
-            },
-        },
+        "authority": out_auth,
         "proof_requirement": entry["proof_requirement"],
         "require_task_output": entry["require_task_output"],
         "default_limits": {

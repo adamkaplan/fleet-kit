@@ -78,6 +78,17 @@ def EgressProfile.rank : EgressProfile -> Nat
   | .readOnly => 0
   | .standard => 1
 
+inductive GithubApiAccess where
+  | none
+  | read
+  | write
+  deriving DecidableEq, Repr
+
+def GithubApiAccess.rank : GithubApiAccess -> Nat
+  | .none => 0
+  | .read => 1
+  | .write => 2
+
 inductive ProofRequirement where
   | turnEvidence
   | verifyVerdict
@@ -125,6 +136,7 @@ structure GrantCeiling where
   landingPolicy : LandingPolicy
   previewAccess : PreviewAccess
   egressProfile : EgressProfile
+  githubApiAccess : GithubApiAccess := .none
   delegationAllowed : Bool
   remainingDepth : Nat
   remainingChildren : Nat
@@ -155,6 +167,7 @@ structure AdmitInput where
   landingPolicy : LandingPolicy
   previewAccess : PreviewAccess
   egressProfile : EgressProfile
+  githubApiAccess : GithubApiAccess := .none
   delegationAllowed : Bool
   delegationMaxDepth : Nat
   delegationMaxChildren : Nat
@@ -225,6 +238,8 @@ def decideAdmit (inp : AdmitInput) : AdmitDecision :=
     .reject "authority_widening"
   else if inp.egressProfile.rank > inp.ceiling.egressProfile.rank then
     .reject "authority_widening"
+  else if inp.githubApiAccess.rank > inp.ceiling.githubApiAccess.rank then
+    .reject "authority_widening"
   else if !inp.delegationAllowed && (inp.delegationMaxDepth != 0 || inp.delegationMaxChildren != 0) then
     .reject "delegation_forbidden"
   else if inp.origin == .delegated && (!inp.ceiling.delegationAllowed || inp.ceiling.remainingDepth == 0) then
@@ -271,6 +286,7 @@ inductive AdmissionEvent where
   | queueEnqueued
   | durableAdmitted (workId : String)
   | durableRejected (errorCode : String)
+  | retryableRejected (errorCode : String)
   | replyLost
   | submitRetry (incomingSpecSha256 : String)
   | lookupConfirmed (workId : String) (foundSpecSha256 : String)
@@ -323,6 +339,13 @@ def decideAdmissionStep (inp : AdmissionStepInput) : AdmissionStepDecision :=
           { nextState := .rejected, action := "reject", errorCode := code, workId := "", allowNewExecution := false }
       | other =>
           { nextState := other, action := "reject", errorCode := "invalid_state_transition", workId := inp.storedWorkId, allowNewExecution := false }
+  | .retryableRejected errCode =>
+      let code := if errCode.isEmpty then "quota_exceeded" else errCode
+      match inp.state with
+      | .notSubmitted | .transportQueued =>
+          { nextState := .notSubmitted, action := "retryable_reject", errorCode := code, workId := "", allowNewExecution := false }
+      | other =>
+          { nextState := other, action := "reject", errorCode := "invalid_state_transition", workId := inp.storedWorkId, allowNewExecution := false }
   | .replyLost =>
       match inp.state with
       | .notSubmitted | .transportQueued =>
@@ -346,7 +369,7 @@ def decideAdmissionStep (inp : AdmissionStepInput) : AdmissionStepDecision :=
           { nextState := .rejected, action := "reject", errorCode := "invalid_state_transition", workId := "", allowNewExecution := false }
   | .lookupConfirmed wid foundSha =>
       match inp.state with
-      | .indeterminate =>
+      | .indeterminate | .transportQueued =>
           if !wid.isEmpty && foundSha == inp.storedSpecSha256 then
             { nextState := .admitted, action := "recovered_admitted", errorCode := "", workId := wid, allowNewExecution := false }
           else if !wid.isEmpty && foundSha != inp.storedSpecSha256 then
@@ -357,7 +380,7 @@ def decideAdmissionStep (inp : AdmissionStepInput) : AdmissionStepDecision :=
           { nextState := other, action := "unchanged", errorCode := "", workId := inp.storedWorkId, allowNewExecution := false }
   | .lookupAbsentOrUnknown =>
       match inp.state with
-      | .indeterminate =>
+      | .indeterminate | .transportQueued =>
           { nextState := .indeterminate, action := "remain_indeterminate", errorCode := "ambiguous_dispatch_no_replay", workId := "", allowNewExecution := false }
       | other =>
           { nextState := other, action := "unchanged", errorCode := "", workId := inp.storedWorkId, allowNewExecution := false }
@@ -489,6 +512,46 @@ def decideDeliveryAck (inp : DeliveryAckInput) : DeliveryAckDecision :=
       else
         { acked := false, idempotent := false, newLastAckedSeq := inp.lastAckedSeq, errorCode := "invalid_ack_sequence" }
 
+-- ---- 5. Supervisor registration & explicit CAS takeover (Rules 1-6) ----
+
+structure SupervisorRegisterInput where
+  requesterAuthorized : Bool
+  hasExisting : Bool
+  currentGen : Nat
+  currentRegistrationId : String
+  requestRegistrationId : String
+  takeover : Bool
+  hasExpectedGen : Bool
+  expectedGen : Nat
+  deriving DecidableEq, Repr
+
+structure SupervisorRegisterDecision where
+  decision : String
+  activeGeneration : Nat
+  newRegistrationId : String
+  errorCode : String
+  takeoverApplied : Bool
+  deriving DecidableEq, Repr
+
+def decideSupervisorRegister (inp : SupervisorRegisterInput) : SupervisorRegisterDecision :=
+  if !inp.requesterAuthorized then
+    { decision := "reject", activeGeneration := inp.currentGen, newRegistrationId := inp.currentRegistrationId, errorCode := "unauthorized_origin", takeoverApplied := false }
+  else if inp.requestRegistrationId.isEmpty then
+    { decision := "reject", activeGeneration := inp.currentGen, newRegistrationId := inp.currentRegistrationId, errorCode := "missing_required_field", takeoverApplied := false }
+  else if !inp.hasExisting then
+    if inp.takeover then
+      { decision := "reject", activeGeneration := 0, newRegistrationId := "", errorCode := "stale_supervisor_generation", takeoverApplied := false }
+    else
+      { decision := "registered", activeGeneration := 1, newRegistrationId := inp.requestRegistrationId, errorCode := "", takeoverApplied := false }
+  else if inp.requestRegistrationId == inp.currentRegistrationId then
+    { decision := "idempotent_registered", activeGeneration := inp.currentGen, newRegistrationId := inp.currentRegistrationId, errorCode := "", takeoverApplied := false }
+  else if !inp.takeover then
+    { decision := "reject", activeGeneration := inp.currentGen, newRegistrationId := inp.currentRegistrationId, errorCode := "supervisor_already_registered", takeoverApplied := false }
+  else if inp.hasExpectedGen && inp.expectedGen == inp.currentGen then
+    { decision := "registered", activeGeneration := inp.currentGen + 1, newRegistrationId := inp.requestRegistrationId, errorCode := "", takeoverApplied := true }
+  else
+    { decision := "reject", activeGeneration := inp.currentGen, newRegistrationId := inp.currentRegistrationId, errorCode := "stale_supervisor_generation", takeoverApplied := false }
+
 -- ---- Machine-checked Invariants (zero sorry, zero admit, zero custom axiom) ----
 
 /-- Changing `clientLabel` never alters admission or authority decisions. -/
@@ -513,6 +576,7 @@ theorem total_narrowing_sound (inp : AdmitInput) (dk : String)
     ∧ inp.landingPolicy.rank <= inp.ceiling.landingPolicy.rank
     ∧ inp.previewAccess.rank <= inp.ceiling.previewAccess.rank
     ∧ inp.egressProfile.rank <= inp.ceiling.egressProfile.rank
+    ∧ inp.githubApiAccess.rank <= inp.ceiling.githubApiAccess.rank
     ∧ inp.proofRequirement.rank >= inp.ceiling.minProofRequirement.rank
     ∧ inp.nowEpochS < inp.deadlineEpochS
     ∧ inp.deadlineEpochS <= inp.ceiling.deadlineEpochS
@@ -543,6 +607,7 @@ theorem total_narrowing_sound (inp : AdmitInput) (dk : String)
   have ⟨_, h⟩ := ite_reject_eq_admit h
   have ⟨h17, h⟩ := ite_reject_eq_admit h
   have ⟨h18, h⟩ := ite_reject_eq_admit h
+  have ⟨h19, h⟩ := ite_reject_eq_admit h
   have ⟨_, h⟩ := ite_reject_eq_admit h
   have ⟨_, h⟩ := ite_reject_eq_admit h
   have ⟨_, h⟩ := ite_reject_eq_admit h
@@ -557,8 +622,8 @@ theorem total_narrowing_sound (inp : AdmitInput) (dk : String)
   have ⟨h30, h⟩ := ite_reject_eq_admit h
   have ⟨h31, _⟩ := ite_reject_eq_admit h
   simp only [bne_iff_ne, beq_iff_eq, Bool.or_eq_true, Bool.and_eq_true, Bool.not_eq_true',
-             decide_eq_true_eq, not_or, Classical.not_not] at h1 h2 h7 h10 h11 h13 h17 h18 h25 h28 h29 h30 h31
-  refine ⟨h1, Bool.eq_false_iff.mpr h2, by omega, by omega, by omega, by omega, by omega, by omega,
+             decide_eq_true_eq, not_or, Classical.not_not] at h1 h2 h7 h10 h11 h13 h17 h18 h19 h25 h28 h29 h30 h31
+  refine ⟨h1, Bool.eq_false_iff.mpr h2, by omega, by omega, by omega, by omega, by omega, by omega, by omega,
           by omega, by omega, by omega, by omega, by omega, by omega, by omega,
           by omega, by omega, ?_⟩
   intro hDel
@@ -603,6 +668,74 @@ theorem durable_rejected_no_execution (sha wid err : String) :
     (decideAdmissionStep { state := .notSubmitted, storedSpecSha256 := sha, storedWorkId := wid, event := .durableRejected err }).nextState = .rejected
     ∧ (decideAdmissionStep { state := .notSubmitted, storedSpecSha256 := sha, storedWorkId := wid, event := .durableRejected err }).allowNewExecution = false := by
   simp [decideAdmissionStep]
+
+/-- Retryable server rejection (e.g. quota_exceeded) returns to `notSubmitted` with zero new executions. -/
+theorem retryable_rejected_keeps_not_submitted (sha wid err : String) :
+    (decideAdmissionStep { state := .transportQueued, storedSpecSha256 := sha, storedWorkId := wid, event := .retryableRejected err }).nextState = .notSubmitted
+    ∧ (decideAdmissionStep { state := .transportQueued, storedSpecSha256 := sha, storedWorkId := wid, event := .retryableRejected err }).allowNewExecution = false := by
+  simp [decideAdmissionStep]
+
+/-- In-flight (`transportQueued`) state ALWAYS refuses blind replay with zero new executions. -/
+theorem transport_queued_never_blind_replays (sha wid incoming : String) :
+    decideAdmissionStep { state := .transportQueued, storedSpecSha256 := sha, storedWorkId := wid, event := .submitRetry incoming } =
+      { nextState := .indeterminate, action := "reject", errorCode := "ambiguous_dispatch_no_replay", workId := "", allowNewExecution := false } := rfl
+
+/-- Rule 1 & 6: repeating registration with the same `registration_id` returns the same active generation with no advance. -/
+theorem register_same_id_idempotent (gen : Nat) (rid : String) (takeover hasExp : Bool) (expGen : Nat)
+    (hNonEmpty : rid.isEmpty = false) :
+    decideSupervisorRegister {
+      requesterAuthorized := true, hasExisting := true, currentGen := gen,
+      currentRegistrationId := rid, requestRegistrationId := rid,
+      takeover := takeover, hasExpectedGen := hasExp, expectedGen := expGen
+    } = { decision := "idempotent_registered", activeGeneration := gen, newRegistrationId := rid, errorCode := "", takeoverApplied := false } := by
+  simp [decideSupervisorRegister, hNonEmpty]
+
+/-- Rule 2: when no registration exists yet and `takeover = false`, initial registration binds generation 1. -/
+theorem register_initial_is_gen_one (rid : String) (hasExp : Bool) (expGen : Nat)
+    (hNonEmpty : rid.isEmpty = false) :
+    decideSupervisorRegister {
+      requesterAuthorized := true, hasExisting := false, currentGen := 0,
+      currentRegistrationId := "", requestRegistrationId := rid,
+      takeover := false, hasExpectedGen := hasExp, expectedGen := expGen
+    } = { decision := "registered", activeGeneration := 1, newRegistrationId := rid, errorCode := "", takeoverApplied := false } := by
+  simp [decideSupervisorRegister, hNonEmpty]
+
+/-- Rule 3 & 6: a different `registration_id` with `takeover = false` is ALWAYS refused with `supervisor_already_registered`, even if `expectedGen == currentGen`. -/
+theorem register_different_id_without_takeover_always_refused (gen expGen : Nat) (curRid reqRid : String) (hasExp : Bool)
+    (hNonEmpty : reqRid.isEmpty = false) (hDiff : reqRid ≠ curRid) :
+    decideSupervisorRegister {
+      requesterAuthorized := true, hasExisting := true, currentGen := gen,
+      currentRegistrationId := curRid, requestRegistrationId := reqRid,
+      takeover := false, hasExpectedGen := hasExp, expectedGen := expGen
+    } = { decision := "reject", activeGeneration := gen, newRegistrationId := curRid, errorCode := "supervisor_already_registered", takeoverApplied := false } := by
+  have hNe : (reqRid == curRid) = false := beq_false_of_ne hDiff
+  simp [decideSupervisorRegister, hNonEmpty, hNe]
+
+/-- Rule 4 (success): explicit `takeover = true` with matching `expectedGen == currentGen` advances by exactly 1. -/
+theorem takeover_matching_expected_gen_advances_by_one (gen : Nat) (curRid reqRid : String)
+    (hNonEmpty : reqRid.isEmpty = false) (hDiff : reqRid ≠ curRid) :
+    decideSupervisorRegister {
+      requesterAuthorized := true, hasExisting := true, currentGen := gen,
+      currentRegistrationId := curRid, requestRegistrationId := reqRid,
+      takeover := true, hasExpectedGen := true, expectedGen := gen
+    } = { decision := "registered", activeGeneration := gen + 1, newRegistrationId := reqRid, errorCode := "", takeoverApplied := true } := by
+  have hNe : (reqRid == curRid) = false := beq_false_of_ne hDiff
+  simp [decideSupervisorRegister, hNonEmpty, hNe]
+
+/-- Rule 4 (mismatch): explicit `takeover = true` with missing or mismatched `expectedGen` is refused with `stale_supervisor_generation`. -/
+theorem takeover_mismatched_expected_gen_refused (gen expGen : Nat) (curRid reqRid : String) (hasExp : Bool)
+    (hNonEmpty : reqRid.isEmpty = false) (hDiff : reqRid ≠ curRid)
+    (hBad : hasExp = false ∨ expGen ≠ gen) :
+    decideSupervisorRegister {
+      requesterAuthorized := true, hasExisting := true, currentGen := gen,
+      currentRegistrationId := curRid, requestRegistrationId := reqRid,
+      takeover := true, hasExpectedGen := hasExp, expectedGen := expGen
+    } = { decision := "reject", activeGeneration := gen, newRegistrationId := curRid, errorCode := "stale_supervisor_generation", takeoverApplied := false } := by
+  have hNe : (reqRid == curRid) = false := beq_false_of_ne hDiff
+  rcases hBad with hf | hne
+  · simp [decideSupervisorRegister, hNonEmpty, hNe, hf]
+  · have hGenNe : (expGen == gen) = false := beq_false_of_ne hne
+    simp [decideSupervisorRegister, hNonEmpty, hNe, hGenNe]
 
 /-- Agent exit code 0 with invalid binding or 0 fresh artifacts never satisfies proof. -/
 theorem exit_zero_without_proof_refused (inp : CompletionInput)

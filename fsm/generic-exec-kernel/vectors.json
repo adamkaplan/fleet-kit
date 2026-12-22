@@ -879,6 +879,309 @@
         "new_last_acked_seq": 0,
         "error_code": "invalid_ack_sequence"
       }
+    },
+    {
+      "id": "t4-retryable-rejected-from-transport-queued",
+      "method": "exec.admission_step",
+      "params": {
+        "state": "transport_queued",
+        "stored_spec_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "stored_work_id": "",
+        "event": "retryable_rejected",
+        "error_code": "quota_exceeded"
+      },
+      "expected": {
+        "next_state": "not_submitted",
+        "action": "retryable_reject",
+        "error_code": "quota_exceeded",
+        "work_id": "",
+        "allow_new_execution": false
+      }
+    },
+    {
+      "id": "t4-lookup-confirmed-from-transport-queued-recovers",
+      "method": "exec.admission_step",
+      "params": {
+        "state": "transport_queued",
+        "stored_spec_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "stored_work_id": "",
+        "event": "lookup_confirmed",
+        "work_id": "wrk_recovered_inflight",
+        "found_spec_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "expected": {
+        "next_state": "admitted",
+        "action": "recovered_admitted",
+        "error_code": "",
+        "work_id": "wrk_recovered_inflight",
+        "allow_new_execution": false
+      }
+    },
+    {
+      "id": "sup-reg-rule2-initial-gen1",
+      "method": "exec.supervisor_register",
+      "params": {
+        "requester_authorized": true,
+        "has_existing": false,
+        "current_gen": 0,
+        "current_registration_id": "",
+        "request_registration_id": "reg_inst_1",
+        "takeover": false
+      },
+      "expected": {
+        "decision": "registered",
+        "active_generation": 1,
+        "new_registration_id": "reg_inst_1",
+        "error_code": "",
+        "takeover_applied": false
+      }
+    },
+    {
+      "id": "sup-reg-rule1-same-id-idempotent",
+      "method": "exec.supervisor_register",
+      "params": {
+        "requester_authorized": true,
+        "has_existing": true,
+        "current_gen": 1,
+        "current_registration_id": "reg_inst_1",
+        "request_registration_id": "reg_inst_1",
+        "takeover": false
+      },
+      "expected": {
+        "decision": "idempotent_registered",
+        "active_generation": 1,
+        "new_registration_id": "reg_inst_1",
+        "error_code": "",
+        "takeover_applied": false
+      }
+    },
+    {
+      "id": "sup-reg-rule3-different-id-no-takeover-refused",
+      "method": "exec.supervisor_register",
+      "params": {
+        "requester_authorized": true,
+        "has_existing": true,
+        "current_gen": 1,
+        "current_registration_id": "reg_inst_1",
+        "request_registration_id": "reg_inst_2",
+        "takeover": false,
+        "expected_generation": 1
+      },
+      "expected": {
+        "decision": "reject",
+        "active_generation": 1,
+        "new_registration_id": "reg_inst_1",
+        "error_code": "supervisor_already_registered",
+        "takeover_applied": false
+      }
+    },
+    {
+      "id": "sup-reg-rule4-takeover-matching-expected-gen-advances",
+      "method": "exec.supervisor_register",
+      "params": {
+        "requester_authorized": true,
+        "has_existing": true,
+        "current_gen": 1,
+        "current_registration_id": "reg_inst_1",
+        "request_registration_id": "reg_inst_2",
+        "takeover": true,
+        "expected_generation": 1
+      },
+      "expected": {
+        "decision": "registered",
+        "active_generation": 2,
+        "new_registration_id": "reg_inst_2",
+        "error_code": "",
+        "takeover_applied": true
+      }
+    },
+    {
+      "id": "sup-reg-rule4-takeover-mismatched-expected-gen-refused",
+      "method": "exec.supervisor_register",
+      "params": {
+        "requester_authorized": true,
+        "has_existing": true,
+        "current_gen": 2,
+        "current_registration_id": "reg_inst_2",
+        "request_registration_id": "reg_inst_3",
+        "takeover": true,
+        "expected_generation": 1
+      },
+      "expected": {
+        "decision": "reject",
+        "active_generation": 2,
+        "new_registration_id": "reg_inst_2",
+        "error_code": "stale_supervisor_generation",
+        "takeover_applied": false
+      }
+    },
+    {
+      "id": "sup-reg-rule6-repeat-completed-takeover-idempotent",
+      "method": "exec.supervisor_register",
+      "params": {
+        "requester_authorized": true,
+        "has_existing": true,
+        "current_gen": 2,
+        "current_registration_id": "reg_inst_2",
+        "request_registration_id": "reg_inst_2",
+        "takeover": true,
+        "expected_generation": 1
+      },
+      "expected": {
+        "decision": "idempotent_registered",
+        "active_generation": 2,
+        "new_registration_id": "reg_inst_2",
+        "error_code": "",
+        "takeover_applied": false
+      }
+    },
+    {
+      "id": "sup-reg-rule6-replaced-old-id-refused",
+      "method": "exec.supervisor_register",
+      "params": {
+        "requester_authorized": true,
+        "has_existing": true,
+        "current_gen": 2,
+        "current_registration_id": "reg_inst_2",
+        "request_registration_id": "reg_inst_1",
+        "takeover": false
+      },
+      "expected": {
+        "decision": "reject",
+        "active_generation": 2,
+        "new_registration_id": "reg_inst_2",
+        "error_code": "supervisor_already_registered",
+        "takeover_applied": false
+      }
+    },
+    {
+      "id": "gh-api-write-within-ceiling-admit",
+      "method": "exec.admit",
+      "params": {
+        "schema": "workspec.v1",
+        "has_unknown_or_origin_field": false,
+        "operation_id": "op_gh_1",
+        "idempotency_key": "idem_gh_1",
+        "client_label": "caretaker",
+        "repo": "acme-org/widget-service",
+        "ref": "main",
+        "branch": "",
+        "landing_destination": "",
+        "brief_sha256": "fdff6e5a1af0d6dbc99602310c3b64728d7cc31bd0036590f3ff320242ad41bf",
+        "brief_bytes": 51,
+        "brief_digest_matches": true,
+        "effect_class": "artifact_only",
+        "repo_access": "read",
+        "landing_policy": "none",
+        "preview_access": "none",
+        "egress_profile": "read_only",
+        "github_api_access": "write",
+        "delegation_allowed": true,
+        "delegation_max_depth": 1,
+        "delegation_max_children": 2,
+        "deadline_epoch_s": 1797876000,
+        "timeout_seconds": 600,
+        "max_seats": 1,
+        "max_brief_bytes": 65536,
+        "proof_requirement": "turn_evidence",
+        "supervisor_hint_target": "supervisor-alpha",
+        "origin": "direct",
+        "caller_id": "caller-alpha",
+        "owner": "acme-owner",
+        "parent_work_id": "",
+        "parent_state": "running",
+        "allowed_supervisors": ["supervisor-alpha"],
+        "allowed_repos": ["acme-org/widget-service"],
+        "allowed_landing_destinations": ["refs/heads/main"],
+        "ceiling": {
+          "effect_class": "land_gated",
+          "repo_access": "write",
+          "landing_policy": "main_gated",
+          "preview_access": "none",
+          "egress_profile": "standard",
+          "github_api_access": "write",
+          "delegation_allowed": true,
+          "remaining_depth": 2,
+          "remaining_children": 10,
+          "min_proof_requirement": "turn_evidence",
+          "deadline_epoch_s": 1797880000,
+          "remaining_timeout_seconds": 3600,
+          "remaining_seats": 10,
+          "max_inflight": 20,
+          "current_inflight": 3,
+          "max_brief_bytes": 65536
+        },
+        "now_epoch_s": 1797875000
+      },
+      "expected": {
+        "decision": "admit",
+        "domain_key": "direct:10:acme-owner:12:caller-alpha:9:idem_gh_1",
+        "error_code": ""
+      }
+    },
+    {
+      "id": "gh-api-write-exceeds-missing-ceiling-rejected",
+      "method": "exec.admit",
+      "params": {
+        "schema": "workspec.v1",
+        "has_unknown_or_origin_field": false,
+        "operation_id": "op_gh_2",
+        "idempotency_key": "idem_gh_2",
+        "client_label": "caretaker",
+        "repo": "acme-org/widget-service",
+        "ref": "main",
+        "branch": "",
+        "landing_destination": "",
+        "brief_sha256": "fdff6e5a1af0d6dbc99602310c3b64728d7cc31bd0036590f3ff320242ad41bf",
+        "brief_bytes": 51,
+        "brief_digest_matches": true,
+        "effect_class": "artifact_only",
+        "repo_access": "read",
+        "landing_policy": "none",
+        "preview_access": "none",
+        "egress_profile": "read_only",
+        "github_api_access": "write",
+        "delegation_allowed": false,
+        "delegation_max_depth": 0,
+        "delegation_max_children": 0,
+        "deadline_epoch_s": 1797876000,
+        "timeout_seconds": 600,
+        "max_seats": 1,
+        "max_brief_bytes": 65536,
+        "proof_requirement": "turn_evidence",
+        "supervisor_hint_target": "supervisor-alpha",
+        "origin": "direct",
+        "caller_id": "caller-alpha",
+        "owner": "acme-owner",
+        "parent_work_id": "",
+        "parent_state": "running",
+        "allowed_supervisors": ["supervisor-alpha"],
+        "allowed_repos": ["acme-org/widget-service"],
+        "allowed_landing_destinations": ["refs/heads/main"],
+        "ceiling": {
+          "effect_class": "land_gated",
+          "repo_access": "write",
+          "landing_policy": "main_gated",
+          "preview_access": "none",
+          "egress_profile": "standard",
+          "delegation_allowed": true,
+          "remaining_depth": 2,
+          "remaining_children": 10,
+          "min_proof_requirement": "turn_evidence",
+          "deadline_epoch_s": 1797880000,
+          "remaining_timeout_seconds": 3600,
+          "remaining_seats": 10,
+          "max_inflight": 20,
+          "current_inflight": 3,
+          "max_brief_bytes": 65536
+        },
+        "now_epoch_s": 1797875000
+      },
+      "expected": {
+        "decision": "reject",
+        "domain_key": "",
+        "error_code": "authority_widening"
+      }
     }
   ]
 }

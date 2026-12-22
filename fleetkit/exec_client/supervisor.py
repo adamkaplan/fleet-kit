@@ -1,29 +1,43 @@
 """Durable supervisor result-delivery and generation-fenced ack loop (`workspec.result.v1`).
 
-Lifecycle invariant (persist-before-ack):
-  1. Fetch pending `workspec.result.v1` receipts over HTTP (`GET /v1/work/receipts/pending`).
-  2. Persist every fetched receipt durably to local disk (`fsync` + atomic rename) BEFORE
-     local delivery or remote acknowledgment.
-  3. Deliver locally in strictly contiguous `seq` order (`last_acked_seq + 1`) and durably
-     record the returned closed disposition BEFORE sending the remote HTTP ack.
-  4. Verify the ack transition through the compiled Lean `fleet-generic-exec-kernel`
-     (`exec.delivery_ack`), then send `POST /v1/work/receipts/ack` with the current
-     `supervisor_generation`.
-  5. Advance the durable local cursor ONLY after the remote ack succeeds (`acked` or
-     `idempotent_acked`).
+Delivery semantics (at-least-once, persist-before-ack):
+  1. Acquire an exclusive cross-process supervisor instance lock for the lifetime of
+     `SupervisorLoop` so two loops never race on the same store.
+  2. Fetch pending `workspec.result.v1` receipts over HTTP
+     (`GET /v1/work/receipts/pending?supervisor_id=<id>`). Invalid or foreign-owner
+     receipts are quarantined visibly without discarding valid receipts in the batch.
+  3. Persist every valid fetched receipt durably to local disk (`fsync` + atomic rename
+     under cross-process `fcntl.flock`) BEFORE local delivery or remote acknowledgment.
+  4. Verify generation and sequence readiness via compiled Lean `exec.delivery_ack`
+     BEFORE calling `deliver_fn`. Local delivery is **at-least-once**: if the process
+     crashes after `deliver_fn` runs and before `record_local_delivery` fsyncs, restart
+     will invoke `deliver_fn` again; callers MUST deduplicate on `receipt["result_id"]`.
+  5. Send `POST /v1/work/receipts/ack` with the current `supervisor_generation`.
+  6. Advance the durable local cursor ONLY after the remote ack succeeds (`acked` or
+     `idempotent_acked`), archiving the acknowledged receipt to `<stem>.archive.jsonl`
+     (never silently deleted).
 
-Survives process restart, dropped/lost replies, duplicate deliveries, sequence gaps,
-and supervisor generation replacement without losing receipts or duplicating local delivery.
+Static-to-registered supervisor migration:
+  A supervisor bound by static configuration and never registered continues working at
+  generation 1. To migrate to explicit registration, persist a stable `registration_id`
+  via `SupervisorReceiptStore.get_or_create_registration_id(...)` and call
+  `transport.register_supervisor(...)` (binds generation 1 if unregistered), or
+  perform one explicit `transport.takeover_supervisor(..., expected_generation=...)`
+  when replacing a previously registered installation.
 """
 from __future__ import annotations
 
+import fcntl
+import json
 import os
+import secrets
 import stat
+import threading
 import time
 from pathlib import Path
 from typing import Callable
 
-from fleetkit.exec_client.client import _atomic_write_json
+from fleetkit.exec_client.client import _atomic_write_json, _file_lock
 from fleetkit.exec_client.codec import (
     ACK_DISPOSITIONS,
     CodecError,
@@ -35,6 +49,22 @@ from fleetkit.exec_client.kernel import decide_delivery_ack
 
 SUPERVISOR_STORE_SCHEMA = "fleetkit.supervisor_receipts.v1"
 MAX_STORE_BYTES = 8 * 1024 * 1024
+MAX_QUARANTINE_ITEMS = 256
+
+_ACTIVE_SUPERVISOR_LOCKS_GUARD = threading.Lock()
+_ACTIVE_SUPERVISOR_LOCKS: set[str] = set()
+
+
+class SupervisorLockError(RuntimeError):
+    """Raised when another `SupervisorLoop` instance already holds the exclusive supervisor lock."""
+
+    def __init__(self, message: str = "supervisor loop lock is already held by another instance"):
+        super().__init__(message)
+        self.code = "supervisor_lock_held"
+
+
+def _lp(value: str) -> str:
+    return f"{len(value)}:{value}"
 
 
 def _read_regular_json_file(path: Path, max_bytes: int = MAX_STORE_BYTES) -> dict | None:
@@ -51,33 +81,69 @@ def _read_regular_json_file(path: Path, max_bytes: int = MAX_STORE_BYTES) -> dic
             raise CodecError("unknown_field", "supervisor receipt store is not a regular file")
         if st.st_size > max_bytes:
             raise CodecError("unknown_field", "supervisor receipt store exceeds maximum size")
-        raw = os.read(fd, max_bytes + 1)
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, max_bytes - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise CodecError("unknown_field", "supervisor receipt store exceeds maximum size")
+            chunks.append(chunk)
+        raw = b"".join(chunks)
     finally:
         os.close(fd)
-    if len(raw) > max_bytes:
-        raise CodecError("unknown_field", "supervisor receipt store exceeds maximum size")
     doc = parse_strict_json(raw)
     if not isinstance(doc, dict):
         raise CodecError("unknown_field", "corrupt supervisor receipt store")
     return doc
 
 
+def _append_archive_jsonl(archive_path: Path, record: dict) -> None:
+    archive_path.parent.mkdir(parents=True, exist_ok=True)
+    line = (json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
+    fd = os.open(str(archive_path), os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
+    try:
+        os.chmod(archive_path, 0o600)
+        written = 0
+        while written < len(line):
+            written += os.write(fd, line[written:])
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 class SupervisorReceiptStore:
-    """Durable restart-persistent local store for fetched receipts, local dispositions, and ack cursors."""
+    """Durable restart-persistent local store for fetched receipts, quarantine, archive, and ack cursors."""
 
     def __init__(self, path: str | Path, binary: str | None = None, expected_sha256: str | None = None):
         self.path = Path(path)
         self.binary = binary
         self.expected_sha256 = expected_sha256
 
+    @property
+    def archive_path(self) -> Path:
+        return self.path.parent / f"{self.path.stem}.archive.jsonl"
+
     def _load(self) -> dict:
         doc = _read_regular_json_file(self.path)
         if doc is None:
-            return {"schema": SUPERVISOR_STORE_SCHEMA, "cursors": {}, "receipts": {}}
+            return {
+                "schema": SUPERVISOR_STORE_SCHEMA,
+                "cursors": {},
+                "receipts": {},
+                "acked_records": {},
+                "quarantined": [],
+                "registrations": {},
+            }
         if doc.get("schema") != SUPERVISOR_STORE_SCHEMA:
             raise CodecError("invalid_schema_version", "unsupported supervisor receipt store schema")
         if not isinstance(doc.get("cursors"), dict) or not isinstance(doc.get("receipts"), dict):
             raise CodecError("unknown_field", "corrupt supervisor receipt store structure")
+        doc.setdefault("acked_records", {})
+        doc.setdefault("quarantined", [])
+        doc.setdefault("registrations", {})
         return doc
 
     def _save(self, doc: dict) -> None:
@@ -85,77 +151,174 @@ class SupervisorReceiptStore:
 
     @staticmethod
     def _sup_key(owner: str, supervisor_id: str) -> str:
-        return f"{owner}:{supervisor_id}"
+        return f"{_lp(owner)}:{_lp(supervisor_id)}"
 
     @staticmethod
     def _entry_key(owner: str, supervisor_id: str, seq: int) -> str:
-        return f"{owner}:{supervisor_id}:{int(seq)}"
+        return f"{_lp(owner)}:{_lp(supervisor_id)}:{int(seq)}"
+
+    def get_or_create_registration_id(self, owner: str, supervisor_id: str) -> str:
+        """Return the stable persisted `registration_id` for `(owner, supervisor_id)`, creating it once."""
+        with _file_lock(self.path):
+            doc = self._load()
+            skey = self._sup_key(owner, supervisor_id)
+            existing = doc["registrations"].get(skey)
+            if isinstance(existing, str) and existing.strip():
+                return existing
+            reg_id = "reg_" + secrets.token_hex(12)
+            doc["registrations"][skey] = reg_id
+            self._save(doc)
+            return reg_id
 
     def last_acked_seq(self, owner: str, supervisor_id: str) -> int:
-        doc = self._load()
-        return int(doc["cursors"].get(self._sup_key(owner, supervisor_id), 0))
+        with _file_lock(self.path):
+            doc = self._load()
+            return int(doc["cursors"].get(self._sup_key(owner, supervisor_id), 0))
 
     def get_entry(self, owner: str, supervisor_id: str, seq: int) -> dict | None:
-        doc = self._load()
-        entry = doc["receipts"].get(self._entry_key(owner, supervisor_id, seq))
-        return dict(entry) if entry is not None else None
+        with _file_lock(self.path):
+            doc = self._load()
+            ekey = self._entry_key(owner, supervisor_id, seq)
+            entry = doc["receipts"].get(ekey)
+            if entry is not None:
+                return dict(entry)
+            acked = doc["acked_records"].get(ekey)
+            if acked is not None:
+                return dict(acked)
+            return None
 
     def pending_entries(self, owner: str, supervisor_id: str) -> list[dict]:
-        """Return all locally persisted entries not yet remotely acked, sorted by `seq`."""
-        doc = self._load()
-        prefix = f"{owner}:{supervisor_id}:"
-        items = [
-            dict(entry)
-            for key, entry in doc["receipts"].items()
-            if key.startswith(prefix) and not entry.get("remote_acked", False)
-        ]
-        items.sort(key=lambda e: int(e["receipt"]["seq"]))
-        return items
+        """Return all locally persisted entries for exact `(owner, supervisor_id)` not yet remotely acked."""
+        with _file_lock(self.path):
+            doc = self._load()
+            items = [
+                dict(entry)
+                for entry in doc["receipts"].values()
+                if (
+                    entry.get("receipt", {}).get("owner") == owner
+                    and entry.get("receipt", {}).get("supervisor_id") == supervisor_id
+                    and not entry.get("remote_acked", False)
+                )
+            ]
+            items.sort(key=lambda e: int(e["receipt"]["seq"]))
+            return items
+
+    def quarantined_entries(self) -> list[dict]:
+        """Return all quarantined malformed, foreign-owner, or conflicting receipts."""
+        with _file_lock(self.path):
+            doc = self._load()
+            return [dict(q) for q in doc.get("quarantined", [])]
+
+    def record_quarantined(self, items: list[dict]) -> None:
+        if not items:
+            return
+        with _file_lock(self.path):
+            doc = self._load()
+            qlist = doc["quarantined"]
+            for item in items:
+                qlist.append(dict(item))
+            if len(qlist) > MAX_QUARANTINE_ITEMS:
+                doc["quarantined"] = qlist[-MAX_QUARANTINE_ITEMS:]
+            self._save(doc)
+
+    def persist_fetched_with_quarantine(
+        self,
+        receipts: list[dict],
+        expected_owner: str,
+        expected_supervisor_id: str,
+    ) -> tuple[list[dict], list[dict]]:
+        """Validate and durably persist valid receipts BEFORE delivery/ack; quarantine bad/foreign ones."""
+        with _file_lock(self.path):
+            doc = self._load()
+            changed = False
+            validated: list[dict] = []
+            quarantined: list[dict] = []
+            for raw in receipts:
+                try:
+                    rcpt = validate_result_receipt(raw)
+                except CodecError as err:
+                    quarantined.append({
+                        "error_code": err.code,
+                        "seq": raw.get("seq") if isinstance(raw, dict) and isinstance(raw.get("seq"), int) and not isinstance(raw.get("seq"), bool) else 0,
+                        "result_id": str(raw.get("result_id") or "")[:64] if isinstance(raw, dict) else "",
+                        "work_id": str(raw.get("work_id") or "")[:64] if isinstance(raw, dict) else "",
+                    })
+                    changed = True
+                    continue
+                if rcpt["owner"] != expected_owner or rcpt["supervisor_id"] != expected_supervisor_id:
+                    quarantined.append({
+                        "error_code": "unauthorized_origin",
+                        "seq": int(rcpt["seq"]),
+                        "result_id": rcpt["result_id"],
+                        "work_id": rcpt["work_id"],
+                    })
+                    changed = True
+                    continue
+                ekey = self._entry_key(rcpt["owner"], rcpt["supervisor_id"], int(rcpt["seq"]))
+                existing = doc["receipts"].get(ekey)
+                acked_rec = doc["acked_records"].get(ekey)
+                if existing is not None:
+                    prev = existing["receipt"]
+                    if prev["result_id"] != rcpt["result_id"] or prev["work_id"] != rcpt["work_id"]:
+                        quarantined.append({
+                            "error_code": "ack_conflict",
+                            "seq": int(rcpt["seq"]),
+                            "result_id": rcpt["result_id"],
+                            "work_id": rcpt["work_id"],
+                        })
+                        changed = True
+                        continue
+                elif acked_rec is not None:
+                    if acked_rec["result_id"] != rcpt["result_id"] or acked_rec["work_id"] != rcpt["work_id"]:
+                        quarantined.append({
+                            "error_code": "ack_conflict",
+                            "seq": int(rcpt["seq"]),
+                            "result_id": rcpt["result_id"],
+                            "work_id": rcpt["work_id"],
+                        })
+                        changed = True
+                        continue
+                else:
+                    doc["receipts"][ekey] = {
+                        "receipt": rcpt,
+                        "local_disposition": "",
+                        "remote_acked": False,
+                        "ack_gen": 0,
+                    }
+                    changed = True
+                validated.append(rcpt)
+            if quarantined:
+                doc["quarantined"].extend(quarantined)
+                if len(doc["quarantined"]) > MAX_QUARANTINE_ITEMS:
+                    doc["quarantined"] = doc["quarantined"][-MAX_QUARANTINE_ITEMS:]
+            if changed or (validated and not self.path.exists()):
+                self._save(doc)
+            return validated, quarantined
 
     def persist_fetched(self, receipts: list[dict], expected_owner: str, expected_supervisor_id: str) -> list[dict]:
-        """Validate and durably persist fetched receipts BEFORE any delivery or remote ack."""
-        doc = self._load()
-        changed = False
-        validated: list[dict] = []
-        for raw in receipts:
-            rcpt = validate_result_receipt(raw)
-            if rcpt["owner"] != expected_owner or rcpt["supervisor_id"] != expected_supervisor_id:
-                raise CodecError("unauthorized_origin", "fetched receipt owner or supervisor_id mismatch")
-            ekey = self._entry_key(rcpt["owner"], rcpt["supervisor_id"], int(rcpt["seq"]))
-            existing = doc["receipts"].get(ekey)
-            if existing is None:
-                doc["receipts"][ekey] = {
-                    "receipt": rcpt,
-                    "local_disposition": "",
-                    "remote_acked": False,
-                    "ack_gen": 0,
-                }
-                changed = True
-            else:
-                prev = existing["receipt"]
-                if prev["result_id"] != rcpt["result_id"] or prev["work_id"] != rcpt["work_id"]:
-                    raise CodecError("ack_conflict", "conflicting duplicate receipt for seq")
-            validated.append(rcpt)
-        if changed or (validated and not self.path.exists()):
-            self._save(doc)
+        """Strict wrapper: persists valid receipts and raises `CodecError` if any receipt was quarantined."""
+        validated, quarantined = self.persist_fetched_with_quarantine(receipts, expected_owner, expected_supervisor_id)
+        if quarantined:
+            raise CodecError(quarantined[0]["error_code"], "invalid, foreign, or conflicting receipt quarantined")
         return validated
 
     def record_local_delivery(self, owner: str, supervisor_id: str, seq: int, disposition: str) -> dict:
         """Durably record the local delivery disposition BEFORE sending the remote HTTP ack."""
         if not isinstance(disposition, str) or disposition not in ACK_DISPOSITIONS:
             raise CodecError("invalid_ack_sequence", "invalid local delivery disposition")
-        doc = self._load()
-        ekey = self._entry_key(owner, supervisor_id, seq)
-        entry = doc["receipts"].get(ekey)
-        if entry is None:
-            raise CodecError("invalid_ack_sequence", "cannot record local delivery for unpersisted receipt")
-        existing_disp = str(entry.get("local_disposition") or "")
-        if existing_disp and existing_disp != disposition:
-            raise CodecError("ack_conflict", "conflicting local delivery disposition for seq")
-        if not existing_disp:
-            entry["local_disposition"] = disposition
-            self._save(doc)
-        return dict(entry)
+        with _file_lock(self.path):
+            doc = self._load()
+            ekey = self._entry_key(owner, supervisor_id, seq)
+            entry = doc["receipts"].get(ekey)
+            if entry is None:
+                raise CodecError("invalid_ack_sequence", "cannot record local delivery for unpersisted receipt")
+            existing_disp = str(entry.get("local_disposition") or "")
+            if existing_disp and existing_disp != disposition:
+                raise CodecError("ack_conflict", "conflicting local delivery disposition for seq")
+            if not existing_disp:
+                entry["local_disposition"] = disposition
+                self._save(doc)
+            return dict(entry)
 
     def check_ack_with_kernel(
         self,
@@ -168,34 +331,51 @@ class SupervisorReceiptStore:
         disposition: str,
     ) -> dict:
         """Delegate the delivery-ack transition decision to the compiled Lean kernel."""
-        doc = self._load()
-        ekey = self._entry_key(owner, supervisor_id, seq)
-        entry = doc["receipts"].get(ekey)
-        if entry is None:
-            raise CodecError("invalid_ack_sequence", "receipt not found in local store")
-        rcpt = entry["receipt"]
-        last_acked = int(doc["cursors"].get(self._sup_key(owner, supervisor_id), 0))
-        committed_rid = rcpt["result_id"] if entry.get("remote_acked") else ""
-        committed_wid = rcpt["work_id"] if entry.get("remote_acked") else ""
-        committed_disp = str(entry.get("local_disposition") or "") if entry.get("remote_acked") else ""
+        with _file_lock(self.path):
+            doc = self._load()
+            ekey = self._entry_key(owner, supervisor_id, seq)
+            entry = doc["receipts"].get(ekey)
+            acked_rec = doc["acked_records"].get(ekey)
+            last_acked = int(doc["cursors"].get(self._sup_key(owner, supervisor_id), 0))
+            if entry is not None:
+                rcpt = entry["receipt"]
+                rsup = rcpt["supervisor_id"]
+                rgen = int(rcpt["supervisor_generation"])
+                rseq = int(rcpt["seq"])
+                rrid = rcpt["result_id"]
+                rwid = rcpt["work_id"]
+                crid = rrid if entry.get("remote_acked") else ""
+                cwid = rwid if entry.get("remote_acked") else ""
+                cdisp = str(entry.get("local_disposition") or "") if entry.get("remote_acked") else ""
+            elif acked_rec is not None:
+                rsup = str(acked_rec["supervisor_id"])
+                rgen = int(acked_rec["receipt_supervisor_gen"])
+                rseq = int(acked_rec["seq"])
+                rrid = str(acked_rec["result_id"])
+                rwid = str(acked_rec["work_id"])
+                crid = rrid
+                cwid = rwid
+                cdisp = str(acked_rec["local_disposition"])
+            else:
+                raise CodecError("invalid_ack_sequence", "receipt not found in local store")
         return decide_delivery_ack(
             {
-                "receipt_supervisor": rcpt["supervisor_id"],
-                "receipt_supervisor_gen": int(rcpt["supervisor_generation"]),
+                "receipt_supervisor": rsup,
+                "receipt_supervisor_gen": rgen,
                 "active_supervisor_gen": int(active_supervisor_gen),
-                "receipt_seq": int(rcpt["seq"]),
-                "receipt_result_id": rcpt["result_id"],
-                "receipt_work_id": rcpt["work_id"],
+                "receipt_seq": rseq,
+                "receipt_result_id": rrid,
+                "receipt_work_id": rwid,
                 "last_acked_seq": last_acked,
-                "committed_result_id": committed_rid,
-                "committed_work_id": committed_wid,
-                "committed_disposition": committed_disp,
+                "committed_result_id": crid,
+                "committed_work_id": cwid,
+                "committed_disposition": cdisp,
                 "event": "supervisor_ack",
                 "ack_supervisor": supervisor_id,
                 "ack_gen": int(ack_gen),
-                "ack_seq": int(rcpt["seq"]),
-                "ack_result_id": rcpt["result_id"],
-                "ack_work_id": rcpt["work_id"],
+                "ack_seq": rseq,
+                "ack_result_id": rrid,
+                "ack_work_id": rwid,
                 "disposition": disposition,
             },
             binary=self.binary,
@@ -212,24 +392,47 @@ class SupervisorReceiptStore:
         new_last_acked_seq: int,
         disposition: str,
     ) -> None:
-        """Persist remote ack confirmation and advance contiguous cursor monotonically."""
-        doc = self._load()
-        ekey = self._entry_key(owner, supervisor_id, seq)
-        entry = doc["receipts"].get(ekey)
-        if entry is None:
-            raise CodecError("invalid_ack_sequence", "receipt not found in local store")
-        entry["local_disposition"] = disposition
-        entry["remote_acked"] = True
-        entry["ack_gen"] = int(ack_gen)
-        skey = self._sup_key(owner, supervisor_id)
-        prev = int(doc["cursors"].get(skey, 0))
-        if int(new_last_acked_seq) > prev:
-            doc["cursors"][skey] = int(new_last_acked_seq)
-        self._save(doc)
+        """Archive the acknowledged receipt to `<stem>.archive.jsonl` and advance contiguous cursor."""
+        with _file_lock(self.path):
+            doc = self._load()
+            ekey = self._entry_key(owner, supervisor_id, seq)
+            entry = doc["receipts"].get(ekey)
+            if entry is None:
+                raise CodecError("invalid_ack_sequence", "receipt not found in local store")
+            rcpt = entry["receipt"]
+            # Durably append to sibling archive BEFORE removing full payload from hot store.
+            _append_archive_jsonl(
+                self.archive_path,
+                {
+                    "owner": owner,
+                    "supervisor_id": supervisor_id,
+                    "seq": int(seq),
+                    "ack_gen": int(ack_gen),
+                    "disposition": disposition,
+                    "receipt": rcpt,
+                },
+            )
+            doc["acked_records"][ekey] = {
+                "owner": owner,
+                "supervisor_id": supervisor_id,
+                "seq": int(seq),
+                "receipt_supervisor_gen": int(rcpt["supervisor_generation"]),
+                "result_id": rcpt["result_id"],
+                "work_id": rcpt["work_id"],
+                "local_disposition": disposition,
+                "remote_acked": True,
+                "ack_gen": int(ack_gen),
+            }
+            doc["receipts"].pop(ekey, None)
+            skey = self._sup_key(owner, supervisor_id)
+            prev = int(doc["cursors"].get(skey, 0))
+            if int(new_last_acked_seq) > prev:
+                doc["cursors"][skey] = int(new_last_acked_seq)
+            self._save(doc)
 
 
 class SupervisorLoop:
-    """Durable supervisor poll loop: fetch -> persist -> deliver locally -> Lean check -> remote ack."""
+    """Durable supervisor poll loop holding an exclusive cross-process supervisor instance lock."""
 
     def __init__(
         self,
@@ -262,6 +465,62 @@ class SupervisorLoop:
         self.supervisor_id = supervisor_id
         self.deliver_fn = deliver_fn
         self._sleep_fn = sleep_fn
+        self._lock_fd: int | None = None
+        self._lock_key: str = ""
+        self._acquire_instance_lock()
+
+    def _acquire_instance_lock(self) -> None:
+        lock_path = self.store.path.parent / f"{self.store.path.name}.supervisor.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_key = str(lock_path.resolve())
+        with _ACTIVE_SUPERVISOR_LOCKS_GUARD:
+            if lock_key in _ACTIVE_SUPERVISOR_LOCKS:
+                raise SupervisorLockError()
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                os.chmod(lock_path, 0o600)
+            except OSError:
+                pass
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(fd)
+                raise SupervisorLockError() from None
+            except BaseException:
+                os.close(fd)
+                raise
+            _ACTIVE_SUPERVISOR_LOCKS.add(lock_key)
+            self._lock_fd = fd
+            self._lock_key = lock_key
+
+    def close(self) -> None:
+        """Release the exclusive supervisor instance lock."""
+        fd = self._lock_fd
+        key = self._lock_key
+        if fd is None:
+            return
+        self._lock_fd = None
+        self._lock_key = ""
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+        finally:
+            with _ACTIVE_SUPERVISOR_LOCKS_GUARD:
+                _ACTIVE_SUPERVISOR_LOCKS.discard(key)
+
+    def __enter__(self) -> SupervisorLoop:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def _current_generation(self) -> int:
         gen = self._get_generation()
@@ -270,19 +529,33 @@ class SupervisorLoop:
         return int(gen)
 
     def poll_once(self) -> dict:
-        """Execute one durable fetch -> persist -> deliver -> Lean-verified ack cycle."""
+        """Execute one durable fetch -> persist -> Lean pre-check -> deliver -> remote ack cycle."""
         current_gen = self._current_generation()
         errors: list[str] = []
         acked_seqs: list[int] = []
         delivered_count = 0
 
-        fetched = self.transport.fetch_pending_receipts()
-        # Step 1: Persist durably BEFORE any local delivery or remote acknowledgment.
-        validated = self.store.persist_fetched(fetched, self.owner, self.supervisor_id)
+        try:
+            fetched, fetch_quarantined = self.transport.fetch_pending_receipts_with_quarantine(
+                supervisor_id=self.supervisor_id,
+            )
+        except TransportError as err:
+            errors.append(err.code)
+            return self._summary(0, 0, acked_seqs, errors, current_gen)
+
+        if fetch_quarantined:
+            self.store.record_quarantined(fetch_quarantined)
+            errors.extend(item["error_code"] for item in fetch_quarantined)
+
+        # Step 1: Persist valid receipts durably BEFORE any local delivery or remote ack.
+        validated, store_quarantined = self.store.persist_fetched_with_quarantine(
+            fetched, self.owner, self.supervisor_id,
+        )
+        if store_quarantined:
+            errors.extend(item["error_code"] for item in store_quarantined)
         server_pending_seqs = {int(r["seq"]) for r in validated}
 
-        # Step 2: Re-ack any already-committed receipt the server still reports as pending
-        # (e.g. if a previous remote ack response was lost after local commit or server rolled back).
+        # Step 2: Re-ack any already-committed receipt the server still reports as pending.
         last_acked = self.store.last_acked_seq(self.owner, self.supervisor_id)
         for seq in sorted(s for s in server_pending_seqs if s <= last_acked):
             entry = self.store.get_entry(self.owner, self.supervisor_id, seq)
@@ -300,13 +573,14 @@ class SupervisorLoop:
             if not dec["acked"]:
                 errors.append(dec["error_code"] or "ack_conflict")
                 return self._summary(len(validated), delivered_count, acked_seqs, errors, current_gen)
-            rcpt = entry["receipt"]
+            rid = entry["receipt"]["result_id"] if "receipt" in entry else entry["result_id"]
+            wid = entry["receipt"]["work_id"] if "receipt" in entry else entry["work_id"]
             try:
                 ack_res = self.transport.ack_receipt(
                     supervisor_id=self.supervisor_id,
                     supervisor_generation=current_gen,
-                    result_id=rcpt["result_id"],
-                    work_id=rcpt["work_id"],
+                    result_id=rid,
+                    work_id=wid,
                     seq=seq,
                     disposition=disp,
                 )
@@ -322,8 +596,7 @@ class SupervisorLoop:
         next_seq = self.store.last_acked_seq(self.owner, self.supervisor_id) + 1
         while True:
             entry = self.store.get_entry(self.owner, self.supervisor_id, next_seq)
-            if entry is None:
-                # If higher-seq receipts are persisted, verify via Lean that out-of-order ack is refused.
+            if entry is None or "receipt" not in entry:
                 higher = [e for e in self.store.pending_entries(self.owner, self.supervisor_id) if int(e["receipt"]["seq"]) > next_seq]
                 if higher:
                     gap_seq = int(higher[0]["receipt"]["seq"])
@@ -342,10 +615,20 @@ class SupervisorLoop:
             rcpt = entry["receipt"]
             disp = str(entry.get("local_disposition") or "")
             if not disp:
-                # Verify generation/sequence readiness with Lean before delivering or acking.
+                # Verify generation & sequence readiness with compiled Lean BEFORE calling deliver_fn!
+                pre_dec = self.store.check_ack_with_kernel(
+                    owner=self.owner,
+                    supervisor_id=self.supervisor_id,
+                    seq=next_seq,
+                    ack_gen=current_gen,
+                    active_supervisor_gen=current_gen,
+                    disposition="accepted",
+                )
+                if not pre_dec["acked"]:
+                    errors.append(pre_dec["error_code"] or "stale_supervisor_generation")
+                    break
                 disp = str(self.deliver_fn(dict(rcpt)) or "").strip()
                 if not disp:
-                    # Local delivery not yet confirmed: do NOT acknowledge and preserve order.
                     break
                 if disp not in ACK_DISPOSITIONS:
                     errors.append("invalid_ack_sequence")

@@ -24,6 +24,7 @@ from fleetkit.exec_client.codec import (
     validate_idempotency_key,
     validate_lookup_response,
     validate_result_receipt,
+    validate_supervisor_id,
     validate_supervisor_register_envelope,
     validate_workspec,
 )
@@ -38,6 +39,7 @@ from fleetkit.exec_client.kernel import (
     decide_admit,
     decide_completion,
     decide_delivery_ack,
+    decide_supervisor_register,
     resolve_exec_kernel_bin,
 )
 from fleetkit.exec_client.client import (
@@ -48,6 +50,7 @@ from fleetkit.exec_client.client import (
     translate_role_to_workspec,
 )
 from fleetkit.exec_client.supervisor import (
+    SupervisorLockError,
     SupervisorLoop,
     SupervisorReceiptStore,
 )
@@ -60,6 +63,7 @@ __all__ = [
     "ReceiptStore",
     "RoleCatalogError",
     "SubmissionStore",
+    "SupervisorLockError",
     "SupervisorLoop",
     "SupervisorReceiptStore",
     "TransportError",
@@ -72,6 +76,7 @@ __all__ = [
     "decide_admit",
     "decide_completion",
     "decide_delivery_ack",
+    "decide_supervisor_register",
     "evaluate_work_completion",
     "load_role_catalog",
     "make_ack_envelope",
@@ -90,6 +95,7 @@ __all__ = [
     "validate_idempotency_key",
     "validate_lookup_response",
     "validate_result_receipt",
+    "validate_supervisor_id",
     "validate_supervisor_register_envelope",
     "validate_workspec",
 ]
