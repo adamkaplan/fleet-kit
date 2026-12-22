@@ -17,6 +17,7 @@ ENVELOPE_SCHEMA = "workspec.envelope.v1"
 LOOKUP_SCHEMA = "workspec.lookup.v1"
 RESULT_SCHEMA = "workspec.result.v1"
 ACK_SCHEMA = "workspec.ack.v1"
+SUPERVISOR_REGISTER_SCHEMA = "workspec.supervisor_register.v1"
 TURN_EVIDENCE_SCHEMA = "turn_evidence.v1"
 
 _ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
@@ -72,6 +73,8 @@ _ACK_ENVELOPE_KEYS = frozenset({
     "seq",
     "disposition",
 })
+_SUPERVISOR_REGISTER_REQUIRED_KEYS = frozenset({"schema", "supervisor_id"})
+_SUPERVISOR_REGISTER_ALL_KEYS = frozenset({"schema", "supervisor_id", "generation"})
 _LOOKUP_STATUS_VALUES = frozenset({"absent", "pending_or_unknown", "admitted"})
 _WORK_LIFECYCLE_STATES = frozenset({"admitted", "running", "cancelling", "indeterminate", "done", "failed", "cancelled"})
 _TERMINAL_RECEIPT_STATES = frozenset({"done", "failed", "cancelled", "indeterminate"})
@@ -376,6 +379,37 @@ def validate_idempotency_key(idempotency_key: object) -> str:
     if not isinstance(idempotency_key, str) or not _ID_RE.fullmatch(idempotency_key):
         raise CodecError("missing_required_field", "invalid idempotency_key")
     return idempotency_key
+
+
+def make_supervisor_register_envelope(*, supervisor_id: str, generation: int | None = None) -> dict:
+    """Build and strictly validate a `workspec.supervisor_register.v1` envelope."""
+    env: dict = {"schema": SUPERVISOR_REGISTER_SCHEMA, "supervisor_id": supervisor_id}
+    if generation is not None:
+        env["generation"] = generation
+    return validate_supervisor_register_envelope(env)
+
+
+def validate_supervisor_register_envelope(obj: object) -> dict:
+    """Strictly validate a `workspec.supervisor_register.v1` registration request."""
+    if not isinstance(obj, dict):
+        raise CodecError("missing_required_field", "supervisor register envelope must be a JSON object")
+    if obj.get("schema") != SUPERVISOR_REGISTER_SCHEMA:
+        raise CodecError("invalid_schema_version", "unsupported supervisor register schema")
+    keys = set(obj.keys())
+    if keys - _SUPERVISOR_REGISTER_ALL_KEYS:
+        raise CodecError("unknown_field", "unknown field in supervisor register envelope")
+    if _SUPERVISOR_REGISTER_REQUIRED_KEYS - keys:
+        raise CodecError("missing_required_field", "missing required field in supervisor register envelope")
+    sup_id = obj["supervisor_id"]
+    if not (isinstance(sup_id, str) and _ID_RE.fullmatch(sup_id)):
+        raise CodecError("unauthorized_origin", "invalid supervisor_id in supervisor register envelope")
+    out: dict = {"schema": SUPERVISOR_REGISTER_SCHEMA, "supervisor_id": sup_id}
+    if "generation" in obj:
+        gen = obj["generation"]
+        if not _check_nat(gen):
+            raise CodecError("stale_supervisor_generation", "generation must be a non-negative integer")
+        out["generation"] = int(gen)
+    return out
 
 
 def make_ack_envelope(

@@ -17,12 +17,14 @@ from fleetkit.exec_client.codec import (
     make_http_envelope,
     make_queue_blob_envelope,
     make_queue_inline_envelope,
+    make_supervisor_register_envelope,
     parse_strict_json,
     validate_ack_envelope,
     validate_envelope,
     validate_idempotency_key,
     validate_lookup_response,
     validate_result_receipt,
+    validate_supervisor_register_envelope,
     validate_workspec,
 )
 from fleetkit.exec_client.http_transport import (
@@ -77,6 +79,7 @@ __all__ = [
     "make_http_envelope",
     "make_queue_blob_envelope",
     "make_queue_inline_envelope",
+    "make_supervisor_register_envelope",
     "parse_strict_json",
     "resolve_exec_kernel_bin",
     "resolve_role",
@@ -87,5 +90,6 @@ __all__ = [
     "validate_idempotency_key",
     "validate_lookup_response",
     "validate_result_receipt",
+    "validate_supervisor_register_envelope",
     "validate_workspec",
 ]

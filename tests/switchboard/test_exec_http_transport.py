@@ -160,7 +160,8 @@ def _start_local_server(state: _LocalExecPlatformState):
 
         def _check_auth(self) -> bool:
             hdr = self.headers.get("Authorization") or ""
-            return hdr == f"Bearer {state.expected_token}"
+            sb_hdr = self.headers.get("X-Switchboard-Auth") or ""
+            return hdr == f"Bearer {state.expected_token}" or sb_hdr == f"secret={state.expected_token}"
 
         def _handle(self, method: str) -> None:
             path = self.path.split("?", 1)[0]
@@ -287,6 +288,33 @@ def _start_local_server(state: _LocalExecPlatformState):
                         "result_id": row["result_id"],
                     })
                     return
+
+            if method == "POST" and path == "/v1/work/supervisors/register":
+                try:
+                    reg = ec.validate_supervisor_register_envelope(ec.parse_strict_json(body))
+                except ec.CodecError as err:
+                    self._send_json(400, {"decision": "reject", "error_code": err.code})
+                    return
+                with state.lock:
+                    if reg["supervisor_id"] != state.supervisor_id:
+                        self._send_json(403, {"decision": "reject", "error_code": "unauthorized_origin"})
+                        return
+                    req_gen = reg.get("generation")
+                    if req_gen is not None and req_gen > 0:
+                        if req_gen < state.active_generation:
+                            self._send_json(409, {"decision": "reject", "error_code": "stale_supervisor_generation"})
+                            return
+                        state.active_generation = req_gen
+                    else:
+                        state.active_generation += 1
+                    self._send_json(200, {
+                        "decision": "registered",
+                        "owner": state.owner,
+                        "supervisor_id": state.supervisor_id,
+                        "active_generation": state.active_generation,
+                        "error_code": "",
+                    })
+                return
 
             if method == "GET" and path == "/v1/work/receipts/pending":
                 with state.lock:
@@ -831,3 +859,36 @@ class TestExecHttpTransportAndSupervisor(Base):
             ticks = gen2_loop.run_forever(poll_interval_s=0.0, max_ticks=2)
             self.assertEqual(len(ticks), 2)
             self.assertEqual(ticks[-1]["last_acked_seq"], 6)
+
+    def test_real_http_switchboard_auth_supervisor_register_and_pending_query_param(self):
+        state, base_url = self._start_server()
+        sb_transport = ec.ExecHttpTransport(
+            base_url=base_url,
+            token_provider=lambda: TEST_SECRET_TOKEN,
+            auth_scheme="switchboard",
+        )
+        # Register supervisor -> advances active_generation from 1 to 2
+        reg1 = sb_transport.register_supervisor(supervisor_id="supervisor-alpha")
+        self.assertTrue(reg1["registered"])
+        self.assertEqual(reg1["active_generation"], 2)
+
+        # Stale explicit generation -> 409 stale_supervisor_generation
+        reg_stale = sb_transport.register_supervisor(supervisor_id="supervisor-alpha", generation=1)
+        self.assertFalse(reg_stale["registered"])
+        self.assertEqual(reg_stale["error_code"], "stale_supervisor_generation")
+
+        # Explicit newer generation -> 200 registered at 3
+        reg3 = sb_transport.register_supervisor(supervisor_id="supervisor-alpha", generation=3)
+        self.assertTrue(reg3["registered"])
+        self.assertEqual(reg3["active_generation"], 3)
+
+        # Pending receipts with optional supervisor_id query param
+        r1 = _make_receipt(seq=1, supervisor_generation=3)
+        state.add_receipt(r1)
+        fetched = sb_transport.fetch_pending_receipts(supervisor_id="supervisor-alpha")
+        self.assertEqual(len(fetched), 1)
+        self.assertEqual(fetched[0]["result_id"], r1["result_id"])
+
+        # Invalid auth_scheme fails closed
+        with self.assertRaises(ec.TransportError):
+            ec.ExecHttpTransport(base_url=base_url, token_provider=lambda: TEST_SECRET_TOKEN, auth_scheme="basic")

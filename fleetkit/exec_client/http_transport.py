@@ -33,6 +33,7 @@ from fleetkit.exec_client.codec import (
     CodecError,
     make_ack_envelope,
     make_http_envelope,
+    make_supervisor_register_envelope,
     parse_strict_json,
     validate_idempotency_key,
     validate_lookup_response,
@@ -54,6 +55,7 @@ DEFAULT_BACKOFF_CAP_S = 2.0
 
 _RETRYABLE_HTTP_STATUS = frozenset({429, 502, 503, 504})
 _DEFINITE_REJECT_HTTP_STATUS = frozenset({400, 403, 409, 429})
+_AUTH_SCHEMES = frozenset({"bearer", "switchboard"})
 
 
 class TransportError(Exception):
@@ -141,6 +143,7 @@ class ExecHttpTransport:
         *,
         base_url: str,
         token_provider: Callable[[], str],
+        auth_scheme: str = "bearer",
         timeout_s: float = DEFAULT_TIMEOUT_S,
         max_request_bytes: int = DEFAULT_MAX_REQUEST_BYTES,
         max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
@@ -153,6 +156,8 @@ class ExecHttpTransport:
         self._base_url = validate_base_url(base_url)
         if not callable(token_provider):
             raise TransportError("invalid_token_provider", "token_provider must be callable")
+        if not isinstance(auth_scheme, str) or auth_scheme not in _AUTH_SCHEMES:
+            raise TransportError("invalid_config", "auth_scheme must be 'bearer' or 'switchboard'")
         if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or not (0 < float(timeout_s) <= MAX_TIMEOUT_S):
             raise TransportError("invalid_config", "timeout_s must be within (0, 60]")
         if isinstance(max_request_bytes, bool) or not isinstance(max_request_bytes, int) or not (1 <= max_request_bytes <= MAX_REQUEST_BYTES_LIMIT):
@@ -167,6 +172,7 @@ class ExecHttpTransport:
             raise TransportError("invalid_config", "backoff_cap_s must be >= backoff_base_s")
 
         self._token_provider = token_provider
+        self._auth_scheme = auth_scheme
         self._timeout_s = float(timeout_s)
         self._max_request_bytes = int(max_request_bytes)
         self._max_response_bytes = int(max_response_bytes)
@@ -205,9 +211,12 @@ class ExecHttpTransport:
         token = self._get_bearer_token()
         url = f"{self._base_url}{path}"
         headers = {
-            "Authorization": f"Bearer {token}",
             "Accept": "application/json",
         }
+        if self._auth_scheme == "switchboard":
+            headers["X-Switchboard-Auth"] = f"secret={token}"
+        else:
+            headers["Authorization"] = f"Bearer {token}"
         if body_bytes is not None:
             headers["Content-Type"] = "application/json"
         req = urllib.request.Request(url=url, data=body_bytes, headers=headers, method=method)
@@ -364,9 +373,13 @@ class ExecHttpTransport:
         parsed = parse_strict_json(raw)
         return validate_lookup_response(parsed)
 
-    def fetch_pending_receipts(self) -> list[dict]:
+    def fetch_pending_receipts(self, *, supervisor_id: str | None = None) -> list[dict]:
         """Fetch unacked `ResultReceipt v1` records via `GET /v1/work/receipts/pending`."""
-        status, raw = self._request_idempotent("GET", "/v1/work/receipts/pending")
+        path = "/v1/work/receipts/pending"
+        if supervisor_id is not None:
+            sup = validate_idempotency_key(supervisor_id)
+            path = f"{path}?supervisor_id={urllib.parse.quote(sup, safe='')}"
+        status, raw = self._request_idempotent("GET", path)
         if status != 200:
             err_code = _extract_error_code(raw) or "transport_http_error"
             raise TransportError(err_code, f"fetch pending receipts failed with HTTP {status}", status_code=status)
@@ -376,6 +389,41 @@ class ExecHttpTransport:
         receipts = [validate_result_receipt(item) for item in parsed["receipts"]]
         receipts.sort(key=lambda r: int(r["seq"]))
         return receipts
+
+    def register_supervisor(self, *, supervisor_id: str, generation: int | None = None) -> dict:
+        """Register or advance supervisor generation via `POST /v1/work/supervisors/register`."""
+        envelope = make_supervisor_register_envelope(supervisor_id=supervisor_id, generation=generation)
+        body_bytes = _encode_json_bounded(envelope, self._max_request_bytes)
+        status, raw = self._request_idempotent("POST", "/v1/work/supervisors/register", body_bytes=body_bytes)
+        parsed = parse_strict_json(raw)
+        if not isinstance(parsed, dict):
+            raise CodecError("missing_required_field", "supervisor register response must be a JSON object")
+        decision = parsed.get("decision")
+        if status == 200 and decision == "registered":
+            active_gen = parsed.get("active_generation")
+            if isinstance(active_gen, bool) or not isinstance(active_gen, int) or active_gen < 1:
+                raise CodecError("stale_supervisor_generation", "invalid active_generation in supervisor register response")
+            return {
+                "registered": True,
+                "decision": "registered",
+                "owner": str(parsed.get("owner") or ""),
+                "supervisor_id": str(parsed.get("supervisor_id") or supervisor_id),
+                "active_generation": active_gen,
+                "error_code": "",
+                "status_code": status,
+            }
+        err_code = parsed.get("error_code")
+        if not isinstance(err_code, str) or not err_code.strip():
+            err_code = "stale_supervisor_generation"
+        return {
+            "registered": False,
+            "decision": "reject",
+            "owner": "",
+            "supervisor_id": supervisor_id,
+            "active_generation": 0,
+            "error_code": err_code,
+            "status_code": status,
+        }
 
     def ack_receipt(
         self,
