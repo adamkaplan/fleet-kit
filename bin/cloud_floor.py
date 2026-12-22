@@ -5,6 +5,7 @@ decides by the RECORD (`backend` is `floor` or a pod), never by the setting of t
 live in cloud.env or the environment. The transport has six calls (submit, message, act, cancel, observe, result); commands are idempotent by key.
 """
 import base64
+import fcntl
 import hashlib
 import hmac
 import html
@@ -71,7 +72,7 @@ def scrub(text, limit=200):
     env = env_of()
     url = (env.get("CW_FLOOR_URL") or "").strip()
     forms = [url, urllib.parse.urlsplit(url).netloc if url else ""]
-    for key in ("CW_FLOOR_QUEUE_URL", "CW_FLOOR_BLOB_URL"):
+    for key in ("CW_FLOOR_QUEUE_URL", "CW_FLOOR_BLOB_URL", "CW_FLOOR_EXEC_BASE_URL"):
         value = (env.get(key) or "").strip()
         forms += [value, urllib.parse.urlsplit(value).netloc if value else ""]
     for key in ("CW_FLOOR_QUEUE_SAS", "CW_FLOOR_BLOB_SAS"):
@@ -89,8 +90,24 @@ def scrub(text, limit=200):
                 pass
     token_file = env.get("CW_FLOOR_TOKEN_FILE")
     if token_file:
-        try: forms.append(open(token_file).read(TOKEN_MAX).strip())
-        except OSError: pass
+        try:
+            with open(token_file, encoding="utf-8") as handle:
+                forms.append(handle.read(TOKEN_MAX).strip())
+        except OSError:
+            pass
+    auth_file = (env.get("CW_SWITCHBOARD_AUTH_FILE") or "").strip()
+    if auth_file:
+        try:
+            with open(auth_file, encoding="utf-8") as handle:
+                raw_auth = handle.read(TOKEN_MAX).strip()
+            if raw_auth:
+                forms.append(raw_auth)
+                for part in raw_auth.split(";"):
+                    k, sep, v = part.partition("=")
+                    if sep and k.strip() == "secret" and v.strip():
+                        forms.append(v.strip())
+        except OSError:
+            pass
     for form in sorted((f for f in forms if f), key=len, reverse=True): text = text.replace(form, "<floor>")
     text = re.sub(r"https?://\S+", "<url>", text)
     text = re.sub(r"(?i)\b(sig|sv|se|sp|sas|token|access_token|key|bearer)([=:\s]+)[^&\s]+", r"\1\2<hidden>", text)
@@ -331,6 +348,10 @@ def generic_roles_enabled(env=None):
     """True when FleetKit generic role-to-WorkSpec v1 translation is on (CW_FLOOR_GENERIC_ROLES is `1`, `true` or `yes`)."""
     return ((env_of() if env is None else env).get("CW_FLOOR_GENERIC_ROLES") or "").strip().lower() in ("1", "true", "yes")
 
+def exec_http_enabled(env=None):
+    """True when opt-in generic execution HTTP transport mode is on (CW_FLOOR_EXEC_HTTP is `1`, `true` or `yes`). Off by default."""
+    return ((env_of() if env is None else env).get("CW_FLOOR_EXEC_HTTP") or "").strip().lower() in ("1", "true", "yes")
+
 def translate_floor_workspec(args, brief, repo, *rest, **kwargs):
     """Translate a FleetKit role launch into `(workspec.v1, workspec.envelope.v1)` via `fleetkit.exec_client`."""
     from fleetkit.exec_client import CodecError, RoleCatalogError
@@ -338,6 +359,73 @@ def translate_floor_workspec(args, brief, repo, *rest, **kwargs):
     try: return _translate(args, brief, repo, *rest, **kwargs)
     except (RoleCatalogError, CodecError) as err:
         raise D["Refusal"]("refused: generic role translation failed (%s); nothing was created" % err.code) from None
+
+def _read_private_token_file(path, setting):
+    try:
+        found = os.lstat(path)
+        if not stat.S_ISREG(found.st_mode) or found.st_uid != os.getuid() or found.st_mode & 0o077:
+            raise D["Refusal"]("%s is not a regular 0600 file of the user's own; nothing was sent" % setting)
+        with open(path, encoding="utf-8") as handle:
+            val = handle.read(TOKEN_MAX + 1).strip()
+        if not val or len(val) > TOKEN_MAX:
+            raise D["Refusal"]("%s is empty or oversized; nothing was sent" % setting)
+        return val
+    except OSError:
+        raise D["Refusal"]("%s cannot be read; nothing was sent" % setting) from None
+
+def _extract_switchboard_secret(raw):
+    if ";" in raw or raw.startswith("secret="):
+        for part in raw.split(";"):
+            k, sep, v = part.partition("=")
+            if sep and k.strip() == "secret" and v.strip():
+                return v.strip()
+        raise D["Refusal"]("CW_SWITCHBOARD_AUTH_FILE contains no secret field; nothing was sent")
+    return raw
+
+def _exec_http_token_and_scheme(env=None):
+    """Return `(token_provider, auth_scheme)` strictly from existing configured private token files."""
+    source = env_of() if env is None else env
+    explicit_scheme = (source.get("CW_FLOOR_EXEC_AUTH_SCHEME") or "").strip().lower()
+    if explicit_scheme and explicit_scheme not in ("bearer", "switchboard"):
+        raise D["Refusal"]("CW_FLOOR_EXEC_AUTH_SCHEME must be bearer or switchboard; nothing was sent")
+    token_path = (source.get("CW_FLOOR_TOKEN_FILE") or "").strip()
+    if token_path:
+        _read_private_token_file(token_path, "CW_FLOOR_TOKEN_FILE")   # validate eagerly before sending
+        return (lambda p=token_path: _read_private_token_file(p, "CW_FLOOR_TOKEN_FILE")), (explicit_scheme or "bearer")
+    auth_path = (source.get("CW_SWITCHBOARD_AUTH_FILE") or "").strip()
+    if not auth_path:
+        try:
+            auth_path = (switchboard_relay_config(source).get("auth_file") or "").strip()
+        except FloorError:
+            auth_path = ""
+    if auth_path:
+        _extract_switchboard_secret(_read_private_token_file(auth_path, "CW_SWITCHBOARD_AUTH_FILE"))
+        return (lambda p=auth_path: _extract_switchboard_secret(_read_private_token_file(p, "CW_SWITCHBOARD_AUTH_FILE"))), (explicit_scheme or "switchboard")
+    raise D["Refusal"]("CW_FLOOR_TOKEN_FILE is not set in the private settings; nothing was sent")
+
+def _verify_exec_kernel(binary=None, expected_sha256=None):
+    """Verify the compiled Lean `fleet-generic-exec-kernel` exists, matches any pin, and answers RPC before sending anything."""
+    from fleetkit.core.kernel_client import KernelError
+    from fleetkit.exec_client.kernel import decide_admission_step, resolve_exec_kernel_bin
+    try:
+        resolved = resolve_exec_kernel_bin(binary=binary, expected_sha256=expected_sha256)
+        probe_sha = "0" * 64
+        dec = decide_admission_step(
+            {
+                "state": "not_submitted",
+                "stored_spec_sha256": probe_sha,
+                "stored_work_id": "",
+                "event": "submit_retry",
+                "incoming_spec_sha256": probe_sha,
+            },
+            binary=resolved,
+            expected_sha256=expected_sha256,
+        )
+        if dec.get("action") != "allow_initial_submit":
+            raise KernelError("generic exec kernel probe returned unexpected decision")
+        return resolved
+    except KernelError as err:
+        raise D["Refusal"]("refused: generic execution kernel unavailable (%s); nothing was sent" % scrub(err, 120)) from None
 AGENT_MODES = ("research-assistant", "orchestrator", "caretaker")
 
 def verify_mode(args, brief):
@@ -357,7 +445,7 @@ def check_floor_admission(args, repo, brief, config):
         raise Refusal("refused: %s lands through pull requests and gates (not in land_repos): Floor only supports spire land repositories until a "
                       "PR-and-gates workflow exists; nothing was created" % repo)
     agent, text = getattr(args, "agent", None), str(brief or "")
-    if generic_roles_enabled():
+    if generic_roles_enabled() or exec_http_enabled():
         if getattr(args, "stack", False) or re.search(r"^\s*NEEDS:\s*docker\s*$", text, re.I | re.M):
             raise Refusal("refused: %s routes to Floor: --stack and NEEDS: docker are not valid for an ACA sandbox; nothing was created" % repo)
         from fleetkit.exec_client import RoleCatalogError, resolve_role
@@ -471,6 +559,93 @@ def check_priority_tier(args, engine, runner, now, repo=None, config=None):
         D["_audit"](engine, "cloud.outage_allowed", getattr(args, "name", "?"), body)
     return pclass
 
+def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base, who, session_id, existing, brief, pclass):
+    """Opt-in generic execution HTTP launch (`CW_FLOOR_EXEC_HTTP=1`): verify kernel, translate role, submit/reconcile durably, write cloud record."""
+    from fleetkit.core.kernel_client import KernelError
+    from fleetkit.exec_client import CodecError, ExecHttpClient, RoleCatalogError, SubmissionStore, TransportError
+    from fleetkit.exec_client.codec import canonical_spec_sha256
+    from fleetkit.exec_client.floor_adapter import build_exec_http_transport
+
+    LaunchError, name = D["H"]["LaunchError"], args.name
+    _verify_exec_kernel()
+    idem_key = launch_key(who, session_id)
+    domain_key = "direct:%d:%s:%d:%s" % (len(who), who, len(idem_key), idem_key)
+    stamp = now()
+    hard_s = _seconds(getattr(args, "hard", None), 8 * 3600)
+    spec, _envelope = translate_floor_workspec(
+        args,
+        brief,
+        repo,
+        branch=branch,
+        base=base,
+        idempotency_key=idem_key,
+        deadline_epoch_s=int(stamp) + hard_s,
+        transport_kind="http",
+        now=int(stamp),
+    )
+    spec_sha256 = canonical_spec_sha256(spec)
+    token_provider, auth_scheme = _exec_http_token_and_scheme()
+    try:
+        exec_transport = build_exec_http_transport(token_provider=token_provider, auth_scheme=auth_scheme)
+    except (TransportError, CodecError) as err:
+        raise D["Refusal"]("refused: generic execution transport misconfigured (%s); nothing was sent" % scrub(err, 120)) from None
+    store_path = os.path.join(str(state), "exec-submissions.json")
+    store = SubmissionStore(store_path)
+    client = ExecHttpClient(transport=exec_transport, store=store)
+
+    try:
+        cur = store.get(domain_key)
+        if cur is not None and cur.get("state") in ("indeterminate", "transport_queued", "in_flight"):
+            rec = client.reconcile(idem_key, domain_key, spec_sha256)
+            dec = rec["decision"]
+            work_id = dec.get("work_id") or ""
+            if dec.get("next_state") != "admitted" or not work_id:
+                raise D["CloudError"]("Floor: submission %s is indeterminate (not confirmed by lookup; never resent)" % idem_key)
+        else:
+            submitted = client.submit(spec, domain_key)
+            dec = submitted["decision"]
+            next_state = dec.get("next_state")
+            work_id = submitted.get("work_id") or dec.get("work_id") or ""
+            if next_state == "indeterminate":
+                raise D["CloudError"]("Floor: submission %s is indeterminate (lost reply; never resent; re-run launch to reconcile)" % idem_key)
+            if next_state != "admitted" or not work_id:
+                raise D["CloudError"]("Floor: admission rejected (%s)" % scrub(dec.get("error_code") or "rejected", 80))
+    except KernelError as err:
+        raise D["Refusal"]("refused: generic execution kernel failed (%s); nothing was sent" % scrub(err, 120)) from None
+    except (TransportError, CodecError, RoleCatalogError) as err:
+        raise D["CloudError"]("Floor: %s" % scrub(err, 120)) from None
+
+    if existing is not None:
+        D["cloud_launch_again"].RETURNED.add(name)
+        print("exists: returned worker %s (Floor session %s)" % (name, session_id), file=sys.stderr)
+        print(_json(D["cloud_launch_again"]._launch_line(existing, existing=True)))
+        return D["H"]["EXIT_OK"]
+
+    role_name = str(getattr(args, "role", None) or getattr(args, "agent", None) or "")
+    preview = bool(getattr(args, "preview", False))
+    record = {"worker": name, "backend": "floor", "exec_transport": "http", "exec_role": role_name,
+              "exec_idempotency_key": idem_key, "exec_spec_sha256": spec_sha256, "exec_domain_key": domain_key,
+              "session": session_id, "work_id": work_id, "runtime_id": "floor/" + session_id, "url": ENDPOINT_URL,
+              "seq": 1, "repo": repo, "branch": branch, "base": base, "agent": args.agent, "priority_class": pclass,
+              **({"preview": True} if preview else {}),
+              "idle_deadline": _stamp(_seconds(getattr(args, "idle", None), 3600), stamp), "hard_deadline": _stamp(hard_s, stamp),
+              "started_at": int(stamp), "summary": brief_summary(brief, name)}
+    if getattr(args, "reports_to", None): record.update(reports_to=args.reports_to)
+    if isinstance(getattr(args, "shape", None), str) and args.shape: record["shape"] = args.shape
+    issue = getattr(args, "issue", None)
+    record["issue"] = None if issue is None else int(issue)
+    labels = D["cloud_pr_labels"].labels_of(args)
+    if labels: record["pr_labels"] = labels
+    try:
+        D["save_record"](state, record)
+        if switchboard_authority() == "cluster": call_switchboard_v1("/v1/cloud-record", {"worker": record["worker"], "record": record})
+    except (D["CloudError"], FloorError, OSError) as err:
+        raise LaunchError("Floor accepted the work %s but its record could not be stored (%s); launch again to finish: the same work is returned" % (work_id, scrub(err, 80))) from None
+    D["_audit"](engine, "cloud.created", name, {"runtime_id": record["runtime_id"], "backend": "floor", "exec_transport": "http", "idle_deadline": record["idle_deadline"], "hard_deadline": record["hard_deadline"]})
+    D["_registry_note"](engine, "upsert", state, name, {"session": session_id, "repo": repo, "role": getattr(args, "role", None), "kind": "cloud", "run_id": work_id, "state": "working"}, address=ENDPOINT_URL)
+    print(_json(D["cloud_launch_again"]._launch_line(record)))
+    return D["H"]["EXIT_OK"]
+
 def launch_floor(args, runner, now, reserve, repo, branch, inner):
     """The Floor half of `launch --cloud`: everything is checked before the one submit, and the record is written only after Floor accepted it."""
     LaunchError, name = D["H"]["LaunchError"], args.name
@@ -491,6 +666,8 @@ def launch_floor(args, runner, now, reserve, repo, branch, inner):
     session_id = existing.get("session") if existing else None
     session_id = session_id if isinstance(session_id, str) and session_id else session_key(who, name, repo)
     base = getattr(args, "base", None) or "main"
+    if exec_http_enabled():
+        return _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base, who, session_id, existing, brief, pclass)
     mode = verify_mode(args, brief)
     extra = {"mode": mode, "env": {"FLOOR_WORKFLOW": mode}} if mode else {}
     # Floor persists the supervisor at admission, before the local record exists.
@@ -1656,6 +1833,358 @@ def floor_watch_sync(state_dir, records, engine=None):
             live_rows.append(_live_row(records[-1], found, found["state"]))
     _write_floor_live(state_dir, {"sessions": live_rows})
     return records
+
+_EXEC_OUTCOME_DISPOSITION = {
+    "done": "accepted",
+    "cancelled": "retired",
+    "failed": "escalated",
+    "indeterminate": "escalated",
+}
+_EXEC_DELIVERED_MAX_ENTRIES = 2000
+
+def _bounded_int_env(source, key, default, lo, hi):
+    try:
+        val = int((source.get(key) or "").strip())
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, val))
+
+def _bounded_float_env(source, key, default, lo, hi):
+    try:
+        val = float((source.get(key) or "").strip())
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, val))
+
+def _read_safe_json_obj(path, max_bytes=2 * 1024 * 1024):
+    """Read a regular non-symlink JSON object file without blocking; returns None if absent."""
+    if not os.path.exists(path):
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            raise FloorError("state file is not a bounded regular file")
+        chunks, total = [], 0
+        while True:
+            chunk = os.read(fd, min(65536, max_bytes - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise FloorError("state file exceeds maximum size")
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+    data = D["parse_bounded"](b"".join(chunks).decode("utf-8"))
+    if not isinstance(data, dict):
+        raise FloorError("state file is not a JSON object")
+    return data
+
+def _exec_outcome_to_disposition(receipt):
+    """Map a `workspec.result.v1` terminal_state to a closed `ACK_DISPOSITIONS` value, or '' if unknown."""
+    from fleetkit.exec_client.codec import ACK_DISPOSITIONS
+    state = str((receipt or {}).get("terminal_state") or "").strip()
+    disp = _EXEC_OUTCOME_DISPOSITION.get(state, "")
+    return disp if disp in ACK_DISPOSITIONS else ""
+
+def _exec_supervisor_identity(env=None):
+    source = env_of() if env is None else env
+    who = (source.get("CW_FLOOR_CALLER") or "fleet").strip()
+    if not CALLER_RE.fullmatch(who):
+        who = "fleet"
+    owner = (source.get("CW_FLOOR_EXEC_OWNER") or who).strip() or who
+    supervisor_id = (source.get("CW_FLOOR_EXEC_SUPERVISOR_ID") or ("switchboard-" + who)).strip()
+    return owner, supervisor_id
+
+def _format_exec_result_wake(rcpt, record):
+    worker = (record or {}).get("worker") or rcpt.get("work_id") or "worker"
+    state = str(rcpt.get("terminal_state") or "unknown")
+    rid = str(rcpt.get("result_id") or "")
+    proof = rcpt.get("proof") if isinstance(rcpt.get("proof"), dict) else {}
+    ev = str(proof.get("evidence_sha256") or "")[:16]
+    err = str(rcpt.get("error_code") or "")
+    detail = ("evidence=" + ev) if state == "done" and ev else (("error=" + err) if err else "no detail")
+    return scrub("Floor worker %s finished (%s, result_id=%s): %s" % (worker, state, rid, detail), 300)
+
+class ExecSupervisorRunner:
+    """Single-instance, non-blocking, bounded supervisor runner for the switchboard daemon tick.
+
+    Holds an exclusive non-blocking `flock` on `<state_dir>/exec-supervisor.lock`,
+    persists a stable `registration_id` (never passes `takeover=True` automatically),
+    delivers each `result_id` locally at most once, and delegates ack policy to the
+    compiled Lean `fleet-generic-exec-kernel` via `SupervisorLoop`.
+    """
+
+    def __init__(self, state_dir, env=None):
+        self.state_dir = str(state_dir)
+        self._env = dict(env_of() if env is None else env)
+        self.owner, self.supervisor_id = _exec_supervisor_identity(self._env)
+        self._lock_fd = None
+        self._active_generation = None
+        self._disabled_reason = None
+        self._refusal_reported = False
+        self._kernel_error_reported = False
+
+    def close(self):
+        if self._lock_fd is not None:
+            try:
+                fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(self._lock_fd)
+            except OSError:
+                pass
+            self._lock_fd = None
+
+    def _acquire_lock(self):
+        if self._lock_fd is not None:
+            return True
+        os.makedirs(self.state_dir, exist_ok=True)
+        lock_path = os.path.join(self.state_dir, "exec-supervisor.lock")
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            return False
+        self._lock_fd = fd
+        return True
+
+    def _load_or_create_state(self):
+        path = os.path.join(self.state_dir, "exec-supervisor-state.json")
+        doc = _read_safe_json_obj(path, max_bytes=65536) or {}
+        reg_id = doc.get("registration_id")
+        if not isinstance(reg_id, str) or not reg_id.strip():
+            reg_id = "reg_" + os.urandom(16).hex()
+            doc["registration_id"] = reg_id
+            doc["owner"] = self.owner
+            doc["supervisor_id"] = self.supervisor_id
+            _write_private(path, json.dumps(doc, sort_keys=True))
+        return doc, path
+
+    def _load_delivered_journal(self):
+        path = os.path.join(self.state_dir, "exec-delivered-results.json")
+        doc = _read_safe_json_obj(path, max_bytes=2 * 1024 * 1024) or {"delivered": {}}
+        if not isinstance(doc.get("delivered"), dict):
+            doc = {"delivered": {}}
+        return doc, path
+
+    def _save_delivered_journal(self, doc, path):
+        delivered = doc.get("delivered") or {}
+        if len(delivered) > _EXEC_DELIVERED_MAX_ENTRIES:
+            ordered = sorted(delivered.items(), key=lambda kv: int((kv[1] or {}).get("delivered_at", 0)))
+            doc["delivered"] = dict(ordered[-_EXEC_DELIVERED_MAX_ENTRIES:])
+        _write_private(path, json.dumps(doc, sort_keys=True))
+
+    def _lookup_record_for_work(self, work_id):
+        try:
+            reader = D["read_records_bounded"]
+            records = (reader(self.state_dir) or {}).get("records") or []
+        except Exception:
+            records = []
+        for rec in records:
+            if isinstance(rec, dict) and rec.get("work_id") == work_id:
+                return rec
+        return None
+
+    def _report_disabled(self, engine, reason, detail=""):
+        if self._refusal_reported:
+            return
+        self._refusal_reported = True
+        msg = scrub("exec_supervisor: registration refused for %s (%s)%s; loop disabled (manual takeover required)" % (
+            self.supervisor_id, reason, (": " + detail) if detail else ""), 220)
+        print(msg, file=sys.stderr)
+        if engine is not None and getattr(engine, "audit", None) is not None:
+            try:
+                engine.audit.append(getattr(engine, "actor", "daemon"), "exec_supervisor.disabled", self.supervisor_id, {"reason": reason})
+            except Exception:
+                pass
+
+    def _register_if_needed(self, exec_transport, engine):
+        if self._active_generation is not None:
+            return True
+        from fleetkit.exec_client import TransportError
+        state_doc, state_path = self._load_or_create_state()
+        reg_id = state_doc["registration_id"]
+        # Never call takeover_supervisor automatically (cos decision): register_supervisor sends takeover=False.
+        reg = exec_transport.register_supervisor(supervisor_id=self.supervisor_id, registration_id=reg_id)
+        if not reg.get("registered"):
+            reason = str(reg.get("error_code") or "supervisor_already_registered")
+            status_code = int(reg.get("status_code") or 0)
+            if status_code == 0 or status_code >= 500 or reason == "transport_io_error":
+                raise TransportError(reason, "supervisor registration transiently unavailable", status_code=status_code)
+            self._disabled_reason = reason
+            cur_gen = reg.get("active_generation") or reg.get("current_generation") or 0
+            detail = ("current_generation=%s" % cur_gen) if cur_gen else ""
+            self._report_disabled(engine, reason, detail)
+            return False
+        self._active_generation = int(reg["active_generation"])
+        state_doc["active_generation"] = self._active_generation
+        _write_private(state_path, json.dumps(state_doc, sort_keys=True))
+        return True
+
+    def tick(self, engine=None, env=None):
+        """Run one bounded, non-blocking supervisor poll/deliver/ack pass. Never raises."""
+        source = self._env if env is None else env
+        if not exec_http_enabled(source):
+            return {"enabled": False}
+        if self._disabled_reason is not None:
+            return {"enabled": True, "disabled": True, "reason": self._disabled_reason, "delivered": 0, "acked": []}
+        if not self._acquire_lock():
+            return {"enabled": True, "skipped": "locked", "delivered": 0, "acked": []}
+
+        from fleetkit.core.kernel_client import KernelError
+        from fleetkit.exec_client import CodecError, SupervisorLoop, SupervisorReceiptStore, TransportError
+        from fleetkit.exec_client.floor_adapter import build_exec_http_transport
+
+        try:
+            _verify_exec_kernel()
+        except Exception as err:
+            if not self._kernel_error_reported:
+                self._kernel_error_reported = True
+                print("exec_supervisor: %s" % scrub(err, 180), file=sys.stderr)
+            return {"enabled": True, "error": "kernel_unavailable", "delivered": 0, "acked": []}
+
+        max_per_tick = _bounded_int_env(source, "CW_FLOOR_EXEC_MAX_PER_TICK", 16, 1, 64)
+        tick_timeout_s = _bounded_float_env(source, "CW_FLOOR_EXEC_TICK_TIMEOUT_S", 5.0, 0.5, 10.0)
+        try:
+            token_provider, auth_scheme = _exec_http_token_and_scheme(source)
+            exec_transport = build_exec_http_transport(
+                token_provider=token_provider,
+                env=source,
+                auth_scheme=auth_scheme,
+                timeout_s=min(tick_timeout_s, 5.0),
+                max_retries=1,
+            )
+            if not self._register_if_needed(exec_transport, engine):
+                return {"enabled": True, "disabled": True, "reason": self._disabled_reason, "delivered": 0, "acked": []}
+        except (TransportError, CodecError, KernelError, FloorError, OSError) as err:
+            print("exec_supervisor: setup failed (%s)" % scrub(err, 160), file=sys.stderr)
+            return {"enabled": True, "error": scrub(type(err).__name__, 40), "delivered": 0, "acked": []}
+        except Exception as err:
+            if isinstance(err, _stayed_name("Refusal")):
+                print("exec_supervisor: %s" % scrub(err, 160), file=sys.stderr)
+                return {"enabled": True, "error": "config_refused", "delivered": 0, "acked": []}
+            print("exec_supervisor: setup failed (%s)" % scrub(type(err).__name__, 40), file=sys.stderr)
+            return {"enabled": True, "error": scrub(type(err).__name__, 40), "delivered": 0, "acked": []}
+
+        tick_deadline = time.monotonic() + tick_timeout_s
+        delivered_budget = [0]
+        journal_doc, journal_path = self._load_delivered_journal()
+        runner_self = self
+
+        def deliver_fn(rcpt):
+            if delivered_budget[0] >= max_per_tick or time.monotonic() >= tick_deadline:
+                return ""
+            rid = str(rcpt.get("result_id") or "")
+            if not rid:
+                return ""
+            prior = journal_doc["delivered"].get(rid)
+            if isinstance(prior, dict) and prior.get("disposition"):
+                return str(prior["disposition"])
+            disp = _exec_outcome_to_disposition(rcpt)
+            if not disp:
+                return ""
+            record = runner_self._lookup_record_for_work(rcpt.get("work_id"))
+            target = (record or {}).get("reports_to")
+            if not isinstance(target, str) or not target.strip():
+                target = str(rcpt.get("supervisor_id") or "").strip()
+            if not target:
+                return ""
+            target = target.strip()
+            msg = _format_exec_result_wake(rcpt, record)
+            journal_doc["delivered"][rid] = {
+                "disposition": disp,
+                "work_id": str(rcpt.get("work_id") or ""),
+                "seq": int(rcpt.get("seq") or 0),
+                "target": target,
+                "delivered_at": int(time.time()),
+            }
+            try:
+                runner_self._save_delivered_journal(journal_doc, journal_path)
+                if engine is not None and hasattr(engine, "send"):
+                    engine.send(
+                        "switchboard",
+                        target,
+                        msg,
+                        issue=(record or {}).get("issue"),
+                        repo=(record or {}).get("repo"),
+                    )
+            except Exception as err:
+                journal_doc["delivered"].pop(rid, None)
+                try:
+                    runner_self._save_delivered_journal(journal_doc, journal_path)
+                except OSError:
+                    pass
+                print("exec_supervisor: local delivery for %s failed (%s)" % (scrub(rid, 40), type(err).__name__), file=sys.stderr)
+                return ""
+            delivered_budget[0] += 1
+            if engine is not None and getattr(engine, "audit", None) is not None:
+                try:
+                    engine.audit.append(
+                        getattr(engine, "actor", "daemon"),
+                        "exec_supervisor.delivered",
+                        target,
+                        {"result_id": rid, "work_id": rcpt.get("work_id"), "seq": rcpt.get("seq"), "disposition": disp},
+                    )
+                except Exception:
+                    pass
+            return disp
+
+        receipt_store = SupervisorReceiptStore(os.path.join(self.state_dir, "exec-supervisor-receipts.json"))
+        loop = SupervisorLoop(
+            transport=exec_transport,
+            store=receipt_store,
+            owner=self.owner,
+            supervisor_id=self.supervisor_id,
+            generation_provider=lambda: self._active_generation,
+            deliver_fn=deliver_fn,
+        )
+        try:
+            summary = loop.poll_once()
+        except (TransportError, CodecError, KernelError, OSError) as err:
+            print("exec_supervisor: poll failed (%s)" % scrub(err, 160), file=sys.stderr)
+            return {"enabled": True, "error": scrub(getattr(err, "code", type(err).__name__), 60), "delivered": 0, "acked": []}
+        if "stale_supervisor_generation" in (summary.get("errors") or ()):
+            self._disabled_reason = "stale_supervisor_generation"
+            self._report_disabled(engine, "stale_supervisor_generation")
+            summary["disabled"] = True
+            summary["reason"] = self._disabled_reason
+        summary["enabled"] = True
+        return summary
+
+def close_exec_supervisor(engine):
+    """Release any held `ExecSupervisorRunner` lock attached to `engine`."""
+    runner = getattr(engine, "_exec_supervisor_runner", None) if engine is not None else None
+    if runner is not None:
+        runner.close()
+        engine._exec_supervisor_runner = None
+        engine._exec_supervisor_key = None
+
+def exec_supervisor_tick(state_dir, engine=None, env=None):
+    """One bounded switchboard-daemon supervisor tick (`CW_FLOOR_EXEC_HTTP=1`). Off by default; never blocks other delivery."""
+    source = env_of() if env is None else env
+    if not exec_http_enabled(source):
+        return {"enabled": False}
+    owner, sup_id = _exec_supervisor_identity(source)
+    key = (str(state_dir), (source.get("CW_FLOOR_EXEC_BASE_URL") or "").strip(), owner, sup_id)
+    if engine is None:
+        runner = ExecSupervisorRunner(state_dir, env=source)
+        try:
+            return runner.tick(engine=None, env=source)
+        finally:
+            runner.close()
+    runner = getattr(engine, "_exec_supervisor_runner", None)
+    if runner is None or getattr(engine, "_exec_supervisor_key", None) != key:
+        if runner is not None:
+            runner.close()
+        runner = ExecSupervisorRunner(state_dir, env=source)
+        engine._exec_supervisor_runner = runner
+        engine._exec_supervisor_key = key
+    return runner.tick(engine=engine, env=source)
 
 def drain_check(state, expected_workers):
     """{"lost": N, "twice": M} over the records of `state`: lost is an expected worker with no usable record; twice is a work that two records claim, or a Floor record that still carries what only a pod holds (its password file, its pod uid): two authorities for one worker."""
