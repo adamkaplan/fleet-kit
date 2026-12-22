@@ -1181,7 +1181,10 @@ class TestCloudAgents(FloorCase):
 
     def test_decisions_promote_records_calibration(self):
         state = {}
-        code, ans = self.call("POST", "/v1/decisions", {"action": "promote", "id": "d1", "title": "pick one", "proposal": "A", "predicted_ruling": "A", "date": "2025-01-01"}, state=state)
+        body = {"action": "promote", "id": "d1", "title": "pick one", "proposal": "A", "predicted_ruling": "A", "date": "2025-01-01"}
+        self.assertEqual(self.call("POST", "/v1/decisions", body, state=state)[0], 403)
+        self.assertEqual(state.get("decisions"), None)
+        code, ans = self.call("POST", "/v1/decisions", body, header=self.HEADER.replace("agent=service-ops", "agent=cos"), state=state)
         self.assertEqual(code, 200)
         self.assertEqual(ans["decisions"][-1]["calibration"], {"proposal": "A", "predicted_ruling": "A", "date": "2025-01-01"})
 

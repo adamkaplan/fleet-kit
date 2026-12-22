@@ -718,8 +718,9 @@ def verify_switchboard_auth(header_value, expected_secret):
     fields = {}
     for part in header_value.split(";"):
         key, sep, value = part.partition("=")
-        if not sep or key in fields: raise bad
-        fields[key.strip()] = value
+        key = key.strip()
+        if not sep or not key or key in fields: raise bad
+        fields[key] = value
     agent, session, charter, secret = fields.get("agent"), fields.get("session"), fields.get("charter"), fields.get("secret")
     if set(fields) - {"agent", "session", "charter", "secret"} or secret is None: raise bad
     if not (agent and CALLER_RE.fullmatch(agent) and session and SESSION_RE.fullmatch(session)): raise bad
@@ -857,28 +858,33 @@ def handle_switchboard_v1(method, path, headers, body_bytes, expected_secret, st
         if "mode" not in state and state.get("state_dir"): state["mode"] = cluster_switchboard_mode(state["state_dir"])
         return 200, {"mode": state.get("mode") or "shadow"}
     if route == ("GET", "/v1/pane-outbox"):
-        return 200, {"messages": [m for m in state["pane_outbox"] if m.get("to") == auth["agent"] or auth["agent"] in ("cos", "pane-relay")]}
+        return 200, {"messages": [m for m in state["pane_outbox"] if m.get("to") == auth["agent"] or caller_kind_of(auth) in OPERATOR_CALLER_KINDS]}
     body = {}
     if route[0] == "POST":
         try: body = D["parse_bounded"](body_bytes.decode("utf-8")) if body_bytes else {}
         except ValueError: return 400, {"error": "bad request body"}
         if not isinstance(body, dict): return 400, {"error": "bad request body"}
-    if route[0] == "POST" and route[1] in ("/v1/send", "/v1/report", "/v1/remind", "/v1/retire", "/v1/orders", "/v1/intent", "/v1/decisions", "/v1/talk", "/v1/pane-state", "/v1/pane-command") \
-            and callable(state.get("on_v1_action")):
-        state["on_v1_action"](route[1], auth, body, state)
+    def _emit_action():
+        if route[0] == "POST" and callable(state.get("on_v1_action")):
+            state["on_v1_action"](route[1], auth, body, state)
     for spoof in ("sender", "from"):
         if spoof in body and body[spoof] != auth["agent"]:
             state["audit"].append({"event": "spoofed_sender", "agent": auth["agent"], "session": auth["session"], "claimed": scrub(body[spoof], 40)})
     text = scrub(body.get("text", ""), 4000) if isinstance(body.get("text", ""), str) else ""
     if route in (("POST", "/v1/intent"), ("GET", "/v1/intent")):
         if route[0] == "GET" or body.get("action") in ("list", "show"): return 200, {"intents": state.get("intents") or []}
+        _emit_action()
         state.setdefault("intents", []).append({"action": body.get("action") or "set", "issue": body.get("issue"), "text": text, "from": auth["agent"]})
         return 200, {"recorded": True, "intents": state["intents"]}
     if route in (("POST", "/v1/decisions"), ("GET", "/v1/decisions")):
         if route[0] == "GET" or body.get("action") in ("list", "show"):
+            _emit_action()
             out = {"decisions": state.get("decisions") or []}
             if isinstance(state.get("decisions_file"), dict): out["decisions_file"] = state["decisions_file"]
             return 200, out
+        if body.get("action") == "promote" and caller_kind_of(auth) != CALLER_KIND_COS:
+            return 403, {"error": "only the Chief of Staff may promote a decision"}
+        _emit_action()
         title = body.get("title", "")
         cal = {k: scrub(body.get(k) or (body["calibration"] if isinstance(body.get("calibration"), dict) else {}).get(k) or "", 400) for k in ("proposal", "predicted_ruling", "date")}
         entry = {"action": body.get("action") or "batch", "id": body.get("id"), "issue": body.get("issue"), "repo": body.get("repo"),
@@ -889,6 +895,7 @@ def handle_switchboard_v1(method, path, headers, body_bytes, expected_secret, st
     if route == ("POST", "/v1/talk"):
         to, ruling = body.get("to") or body.get("name"), body.get("ruling")
         if not isinstance(to, str) or not CALLER_RE.fullmatch(to) or not text: return 400, {"error": "to and text are required"}
+        _emit_action()
         state.setdefault("talks", []).append({"from": auth["agent"], "to": to, "text": text, "issue": body.get("issue"), "repo": body.get("repo"),
                                               **({"ruling": ruling} if isinstance(ruling, (dict, str)) and ruling else {}), "at": rfc3339()})
         target = (state.get("floor_sessions") or {}).get(to)
@@ -907,6 +914,7 @@ def handle_switchboard_v1(method, path, headers, body_bytes, expected_secret, st
     if route == ("POST", "/v1/send"):
         to = body.get("to")
         if not isinstance(to, str) or not CALLER_RE.fullmatch(to) or not text: return 400, {"error": "to and text are required"}
+        _emit_action()
         message = {"from": auth["agent"], "session": auth["session"], "to": to, "text": text, "issue": body.get("issue"), "repo": body.get("repo")}
         if isinstance(body.get("oversize_files"), dict):
             message["oversize_files"] = {k: str(v) for k, v in body["oversize_files"].items() if isinstance(k, str) and re.fullmatch(r"send-[A-Za-z0-9_.-]+\.txt", k)}
@@ -925,6 +933,7 @@ def handle_switchboard_v1(method, path, headers, body_bytes, expected_secret, st
         if callable(state.get("on_v1_report")): return state["on_v1_report"](auth, body, headers or {}, state)
         status = body.get("state") or body.get("status")
         if status not in REPORT_STATES: return 400, {"error": "status must be one of " + ", ".join(REPORT_STATES)}
+        _emit_action()
         state["reports"].append({"from": auth["agent"], "session": auth["session"], "status": status, "text": text, "repo": body.get("repo")}); return 200, {"recorded": True}
     if route == ("POST", "/v1/remind"):
         when = body.get("when")
@@ -937,10 +946,29 @@ def handle_switchboard_v1(method, path, headers, body_bytes, expected_secret, st
             return 200, {"recorded": False, "reminders": [r for r in state["reminders"] if auth["agent"] in (r.get("to"), r.get("from"))]}
         if manage:
             target, field = (body.get("cancel"), "id") if action == "cancel" else (body.get("cancel_key"), "key")
-            keep = [r for r in state["reminders"] if not (target is not None and r.get(field) == target and r.get("from") == auth["agent"])]
+            is_cos = caller_kind_of(auth) == CALLER_KIND_COS
+            def _owns_reminder(r):
+                return is_cos or auth["agent"] in (r.get("from"), r.get("to"))
+            if target is not None and not is_cos:
+                disk_items = []
+                if state.get("state_dir"):
+                    try:
+                        rfile = os.path.join(str(state["state_dir"]), "reminders.json")
+                        if os.path.isfile(rfile):
+                            with open(rfile, encoding="utf-8") as handle:
+                                loaded = json.loads(handle.read() or "[]")
+                            disk_items = loaded.get("reminders", []) if isinstance(loaded, dict) else (loaded if isinstance(loaded, list) else [])
+                    except (OSError, ValueError):
+                        disk_items = []
+                all_matching = [r for r in (list(state["reminders"]) + list(disk_items)) if isinstance(r, dict) and r.get(field) == target]
+                if all_matching and any(not _owns_reminder(r) for r in all_matching):
+                    return 403, {"error": "only the reminder owner or the Chief of Staff may cancel it"}
+            _emit_action()
+            keep = [r for r in state["reminders"] if not (target is not None and r.get(field) == target and _owns_reminder(r))]
             removed = len(state["reminders"]) - len(keep)
             state["reminders"][:] = keep
             return 200, {"recorded": True, "cancelled": removed}
+        _emit_action()
         keys = ("issue", "repo", "key", "ttl", "every", "until_closed", "until_merged", "keep_if_closed", "action", "cancel", "cancel_key")
         entry = {"to": to, "from": auth["agent"], "when": when, "text": text}
         entry.update({k: body.get(k) for k in keys})
@@ -960,8 +988,9 @@ def handle_switchboard_v1(method, path, headers, body_bytes, expected_secret, st
         name, reason = body.get("worker") or body.get("name"), scrub(body.get("reason", ""), 200) if isinstance(body.get("reason", ""), str) else ""
         if not isinstance(name, str) or not CALLER_RE.fullmatch(name): return 400, {"error": "worker is required"}
         target = (state.get("floor_sessions") or {}).get(name)
-        if target is not None and not D["_may_retire"](("agent", auth["agent"], "chief-of-staff" if auth["agent"] == "cos" else None), target):   # the one caller rule of a removal
+        if target is not None and not D["_may_retire"](("agent", auth["agent"], "chief-of-staff" if caller_kind_of(auth) == CALLER_KIND_COS else None), target):   # the one caller rule of a removal
             return 403, {"error": "only the Chief of Staff or the worker's own boss may retire it"}
+        _emit_action()
         state.setdefault("retires", []).append({"worker": name, "reason": reason, "undo": bool(body.get("undo")), "from": auth["agent"]})
         if target:
             seq = int(target.get("seq", 1)) + 1
@@ -971,13 +1000,17 @@ def handle_switchboard_v1(method, path, headers, body_bytes, expected_secret, st
     if route == ("POST", "/v1/orders"):
         action = body.get("action")
         if action not in ("list", "add", "remove", "copy", "cos", None): return 400, {"error": "action must be list, add, remove or copy"}
+        if action != "list" and caller_kind_of(auth) != CALLER_KIND_COS:
+            return 403, {"error": "only the Chief of Staff may write standing orders"}
         orders = state.setdefault("orders", [])
         if action != "list":
+            _emit_action()
             orders.append({"action": action or "cos", "charter": body.get("charter"), "source": body.get("source"), "text": text, "number": body.get("number"), "from": auth["agent"]})
         return 200, {"recorded": True, "orders": orders}
     if route == ("POST", "/v1/pane-state"):
         agents = body.get("agents")
         if not isinstance(agents, dict): return 400, {"error": "agents is required"}
+        _emit_action()
         wanted = ("status", "errored", "turn_error", "turn_error_id", "idle_at", "permission_waiting", "form_waiting", "pane", "session_id", "fleet")
         state["pane_state"] = {k: {f: v[f] for f in wanted if f in v} for k, v in agents.items() if isinstance(v, dict)}
         state["pane_state_at"] = body.get("at")
@@ -988,6 +1021,7 @@ def handle_switchboard_v1(method, path, headers, body_bytes, expected_secret, st
         agent, action = body.get("agent"), body.get("action")
         if not isinstance(agent, str) or not CALLER_RE.fullmatch(agent) or action not in ("resume", "interrupt", "retire"):
             return 400, {"error": "agent and a known action are required"}
+        _emit_action()
         command = {"action": action, "agent": agent, "reason": scrub(body.get("reason", ""), 200) if isinstance(body.get("reason", ""), str) else "", "from": auth["agent"]}
         state.setdefault("pane_commands", []).append(command)
         state["pane_outbox"].append({"from": auth["agent"], "session": auth["session"], "to": "pane-relay", "command": command, "text": "%s %s" % (action, agent),
