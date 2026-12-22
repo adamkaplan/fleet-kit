@@ -50,6 +50,7 @@ from fleetkit.exec_client.kernel import decide_delivery_ack
 SUPERVISOR_STORE_SCHEMA = "fleetkit.supervisor_receipts.v1"
 MAX_STORE_BYTES = 8 * 1024 * 1024
 MAX_QUARANTINE_ITEMS = 256
+MAX_ACKED_RECORDS = 512
 
 _ACTIVE_SUPERVISOR_LOCKS_GUARD = threading.Lock()
 _ACTIVE_SUPERVISOR_LOCKS: set[str] = set()
@@ -117,10 +118,19 @@ def _append_archive_jsonl(archive_path: Path, record: dict) -> None:
 class SupervisorReceiptStore:
     """Durable restart-persistent local store for fetched receipts, quarantine, archive, and ack cursors."""
 
-    def __init__(self, path: str | Path, binary: str | None = None, expected_sha256: str | None = None):
+    def __init__(
+        self,
+        path: str | Path,
+        binary: str | None = None,
+        expected_sha256: str | None = None,
+        max_acked_records: int = MAX_ACKED_RECORDS,
+    ):
         self.path = Path(path)
         self.binary = binary
         self.expected_sha256 = expected_sha256
+        if isinstance(max_acked_records, bool) or not isinstance(max_acked_records, int) or max_acked_records < 1:
+            raise CodecError("missing_required_field", "max_acked_records must be a positive integer")
+        self._max_acked_records = int(max_acked_records)
 
     @property
     def archive_path(self) -> Path:
@@ -175,6 +185,43 @@ class SupervisorReceiptStore:
             doc = self._load()
             return int(doc["cursors"].get(self._sup_key(owner, supervisor_id), 0))
 
+    def _lookup_archived_ack(self, owner: str, supervisor_id: str, seq: int) -> dict | None:
+        """Scan sibling `<stem>.archive.jsonl` for an older remote-acked receipt pruned from hot `acked_records`."""
+        if not self.archive_path.is_file():
+            return None
+        target_seq = int(seq)
+        try:
+            with open(self.archive_path, "r", encoding="utf-8") as handle:
+                for line in handle:
+                    s = line.strip()
+                    if not s:
+                        continue
+                    try:
+                        rec = json.loads(s)
+                    except ValueError:
+                        continue
+                    if (
+                        isinstance(rec, dict)
+                        and rec.get("owner") == owner
+                        and rec.get("supervisor_id") == supervisor_id
+                        and int(rec.get("seq") or 0) == target_seq
+                    ):
+                        rcpt = rec.get("receipt") if isinstance(rec.get("receipt"), dict) else {}
+                        return {
+                            "owner": owner,
+                            "supervisor_id": supervisor_id,
+                            "seq": target_seq,
+                            "receipt_supervisor_gen": int(rcpt.get("supervisor_generation") or 1),
+                            "result_id": str(rcpt.get("result_id") or ""),
+                            "work_id": str(rcpt.get("work_id") or ""),
+                            "local_disposition": str(rec.get("disposition") or ""),
+                            "remote_acked": True,
+                            "ack_gen": int(rec.get("ack_gen") or 0),
+                        }
+        except OSError:
+            return None
+        return None
+
     def get_entry(self, owner: str, supervisor_id: str, seq: int) -> dict | None:
         with _file_lock(self.path):
             doc = self._load()
@@ -185,6 +232,9 @@ class SupervisorReceiptStore:
             acked = doc["acked_records"].get(ekey)
             if acked is not None:
                 return dict(acked)
+            archived = self._lookup_archived_ack(owner, supervisor_id, seq)
+            if archived is not None:
+                return archived
             return None
 
     def pending_entries(self, owner: str, supervisor_id: str) -> list[dict]:
@@ -257,6 +307,10 @@ class SupervisorReceiptStore:
                 ekey = self._entry_key(rcpt["owner"], rcpt["supervisor_id"], int(rcpt["seq"]))
                 existing = doc["receipts"].get(ekey)
                 acked_rec = doc["acked_records"].get(ekey)
+                if existing is None and acked_rec is None:
+                    last_acked = int(doc["cursors"].get(self._sup_key(rcpt["owner"], rcpt["supervisor_id"]), 0))
+                    if int(rcpt["seq"]) <= last_acked:
+                        acked_rec = self._lookup_archived_ack(rcpt["owner"], rcpt["supervisor_id"], int(rcpt["seq"]))
                 if existing is not None:
                     prev = existing["receipt"]
                     if prev["result_id"] != rcpt["result_id"] or prev["work_id"] != rcpt["work_id"]:
@@ -337,6 +391,8 @@ class SupervisorReceiptStore:
             entry = doc["receipts"].get(ekey)
             acked_rec = doc["acked_records"].get(ekey)
             last_acked = int(doc["cursors"].get(self._sup_key(owner, supervisor_id), 0))
+            if entry is None and acked_rec is None and int(seq) <= last_acked:
+                acked_rec = self._lookup_archived_ack(owner, supervisor_id, seq)
             if entry is not None:
                 rcpt = entry["receipt"]
                 rsup = rcpt["supervisor_id"]
@@ -424,6 +480,13 @@ class SupervisorReceiptStore:
                 "ack_gen": int(ack_gen),
             }
             doc["receipts"].pop(ekey, None)
+            # Keep hot `acked_records` bounded; older acked receipts remain durably in `<stem>.archive.jsonl`.
+            if len(doc["acked_records"]) > self._max_acked_records:
+                ordered = sorted(
+                    doc["acked_records"].items(),
+                    key=lambda kv: (int(kv[1].get("seq") or 0), kv[0]),
+                )
+                doc["acked_records"] = dict(ordered[-self._max_acked_records:])
             skey = self._sup_key(owner, supervisor_id)
             prev = int(doc["cursors"].get(skey, 0))
             if int(new_last_acked_seq) > prev:

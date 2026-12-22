@@ -278,17 +278,29 @@ class ExecHttpTransport:
         assert last_err is not None
         raise last_err
 
-    def submit_admission(self, spec: dict) -> dict:
+    def prepare_admission(self, spec: dict) -> tuple[bytes, str]:
+        """Validate `spec`, encode its bounded HTTP envelope, and fetch a valid bearer token pre-send."""
+        envelope = make_http_envelope(spec)
+        body_bytes = _encode_json_bounded(envelope, self._max_request_bytes)
+        token = self._get_bearer_token()
+        return body_bytes, token
+
+    def submit_admission(
+        self,
+        spec: dict,
+        *,
+        prepared: tuple[bytes, str] | None = None,
+    ) -> dict:
         """Submit `WorkSpec v1` via `POST /v1/work/admissions` (single attempt; NEVER blind-retries).
 
         Pre-send validation/encoding/token failures raise `CodecError`/`TransportError`.
         Post-send lost replies, timeouts, 5xx, redirects, or malformed responses return
         `outcome="indeterminate"` so the caller transitions via Lean `reply_lost`.
         """
-        envelope = make_http_envelope(spec)
-        body_bytes = _encode_json_bounded(envelope, self._max_request_bytes)
-        # Validate token once before sending so missing credentials fail cleanly before dispatch.
-        token = self._get_bearer_token()
+        if prepared is None:
+            body_bytes, token = self.prepare_admission(spec)
+        else:
+            body_bytes, token = prepared
         try:
             status, raw = self._request_once("POST", "/v1/work/admissions", body_bytes=body_bytes, token=token)
         except TransportError as err:
@@ -462,8 +474,15 @@ class ExecHttpTransport:
                 "error_code": err.code,
                 "status_code": err.status_code,
             }
-        parsed = parse_strict_json(raw)
+        try:
+            parsed = parse_strict_json(raw)
+        except CodecError:
+            if status >= 500 or not raw.strip():
+                raise TransportError("transport_http_error", f"supervisor register failed with HTTP {status}", status_code=status) from None
+            raise
         if not isinstance(parsed, dict):
+            if status >= 500:
+                raise TransportError("transport_http_error", f"supervisor register failed with HTTP {status}", status_code=status)
             raise CodecError("missing_required_field", "supervisor register response must be a JSON object")
         decision = parsed.get("decision")
         if status == 200 and decision in ("registered", "idempotent_registered"):
@@ -540,8 +559,15 @@ class ExecHttpTransport:
         )
         body_bytes = _encode_json_bounded(envelope, self._max_request_bytes)
         status, raw = self._request_idempotent("POST", "/v1/work/receipts/ack", body_bytes=body_bytes)
-        parsed = parse_strict_json(raw)
+        try:
+            parsed = parse_strict_json(raw)
+        except CodecError:
+            if status >= 500 or not raw.strip():
+                raise TransportError("transport_http_error", f"ack failed with HTTP {status}", status_code=status) from None
+            raise
         if not isinstance(parsed, dict):
+            if status >= 500:
+                raise TransportError("transport_http_error", f"ack failed with HTTP {status}", status_code=status)
             raise CodecError("missing_required_field", "ack response must be a JSON object")
         decision = parsed.get("decision")
         if status == 200 and decision in ("acked", "idempotent_acked"):
@@ -595,6 +621,12 @@ class ExecHttpClient:
         """Submit `spec` safely; persists in-flight state BEFORE sending and refuses blind replay."""
         meta = validate_workspec(spec)
         spec_sha = meta["spec_sha256"]
+        existing = self.store.get(domain_key)
+        prepared: tuple[bytes, str] | None = None
+        if existing is None or existing.get("state") == "not_submitted":
+            # Validate encoded request size and bearer token BEFORE persisting `transport_queued`,
+            # so pre-send configuration/token errors never burn the domain_key.
+            prepared = self.transport.prepare_admission(spec)
         # Atomically check `submit_retry` and persist `transport_queued` under cross-process lock
         # BEFORE any network send, so neither concurrent callers nor crashes can blind-replay.
         pre = self.store.try_begin_submit(domain_key, spec_sha)
@@ -606,7 +638,7 @@ class ExecHttpClient:
                 "spec_sha256": spec_sha,
             }
 
-        res = self.transport.submit_admission(spec)
+        res = self.transport.submit_admission(spec, prepared=prepared)
         if res["outcome"] == "admitted":
             dec = self.store.step(domain_key, spec_sha, "durable_admitted", work_id=res["work_id"])
             return {

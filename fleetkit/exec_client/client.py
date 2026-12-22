@@ -18,6 +18,7 @@ from pathlib import Path
 from fleetkit.exec_client.catalog import resolve_role
 from fleetkit.exec_client.codec import (
     CodecError,
+    GITHUB_API_ACCESS_VALUES,
     WORKSPEC_SCHEMA,
     canonical_spec_sha256,
     compute_brief_digest,
@@ -164,6 +165,16 @@ def _require_nat(obj: dict, key: str) -> int:
     return val
 
 
+def _parse_optional_github_api_access(obj: dict, label: str) -> str:
+    """Only a missing `github_api_access` means `"none"`; any present non-enum value is refused."""
+    if "github_api_access" not in obj:
+        return "none"
+    val = obj["github_api_access"]
+    if not isinstance(val, str) or val not in GITHUB_API_ACCESS_VALUES:
+        raise CodecError("authority_widening", f"invalid {label}.github_api_access value")
+    return val
+
+
 def _admit_params_from_spec(spec: dict, auth_origin: dict, has_unknown: bool = False) -> dict:
     """Build Lean `exec.admit` params. `auth_origin` MUST come from authenticated server/parent state, never client payload."""
     if not isinstance(auth_origin, dict):
@@ -202,7 +213,7 @@ def _admit_params_from_spec(spec: dict, auth_origin: dict, has_unknown: bool = F
         "landing_policy": auth["landing_policy"],
         "preview_access": auth["preview_access"],
         "egress_profile": auth["egress_profile"],
-        "github_api_access": str(auth.get("github_api_access") or "none"),
+        "github_api_access": _parse_optional_github_api_access(auth, "authority"),
         "delegation_allowed": bool(deleg["allowed"]),
         "delegation_max_depth": int(deleg["max_depth"]),
         "delegation_max_children": int(deleg["max_children"]),
@@ -226,7 +237,7 @@ def _admit_params_from_spec(spec: dict, auth_origin: dict, has_unknown: bool = F
             "landing_policy": _require_str(ceiling, "landing_policy"),
             "preview_access": _require_str(ceiling, "preview_access"),
             "egress_profile": _require_str(ceiling, "egress_profile"),
-            "github_api_access": str(ceiling.get("github_api_access") or "none"),
+            "github_api_access": _parse_optional_github_api_access(ceiling, "grant_ceiling"),
             "delegation_allowed": bool(c_deleg["allowed"]),
             "remaining_depth": _require_nat(c_deleg, "remaining_depth"),
             "remaining_children": _require_nat(c_deleg, "remaining_children"),

@@ -296,6 +296,7 @@ private def handleSupervisorRegister (p : Json) : Except String Json := do
   let currentGen ← p.getObjValAs? Nat "current_gen"
   let currentRegistrationId := (p.getObjValAs? String "current_registration_id").toOption.getD ""
   let requestRegistrationId ← p.getObjValAs? String "request_registration_id"
+  let isReplacedRegistrationId := (p.getObjValAs? Bool "is_replaced_registration_id").toOption.getD false
   let takeover := (p.getObjValAs? Bool "takeover").toOption.getD false
   let (hasExpectedGen, expectedGen) ← match p.getObjVal? "expected_generation" with
     | .error _ => pure (false, 0)
@@ -305,7 +306,7 @@ private def handleSupervisorRegister (p : Json) : Except String Json := do
         pure (true, n)
   let dec := decideSupervisorRegister {
     requesterAuthorized, hasExisting, currentGen, currentRegistrationId,
-    requestRegistrationId, takeover, hasExpectedGen, expectedGen
+    requestRegistrationId, isReplacedRegistrationId, takeover, hasExpectedGen, expectedGen
   }
   pure (Json.mkObj [
     ("decision", Json.str dec.decision),
