@@ -130,6 +130,41 @@ def domainKey (origin : Origin) (owner : String) (scopeKey : String) (idempotenc
     | .delegated => "delegated"
   pfx ++ ":" ++ lenPrefixed owner ++ ":" ++ lenPrefixed scopeKey ++ ":" ++ lenPrefixed idempotencyKey
 
+structure ChildCeiling where
+  effectClass : EffectClass
+  repoAccess : RepoAccess
+  landingPolicy : LandingPolicy
+  landingDestinations : List String := []
+  previewAccess : PreviewAccess
+  egressProfile : EgressProfile
+  githubApiAccess : GithubApiAccess := .none
+  deriving DecidableEq, Repr
+
+def defaultChildCeiling : ChildCeiling := {
+  effectClass := .readOnly
+  repoAccess := .read
+  landingPolicy := .none
+  landingDestinations := []
+  previewAccess := .none
+  egressProfile := .readOnly
+  githubApiAccess := .none
+}
+
+def allIn (xs : List String) (allowed : List String) : Bool :=
+  xs.all (fun x => allowed.contains x)
+
+def childCeilingFits (req : ChildCeiling) (cap : ChildCeiling) : Bool :=
+  req.effectClass.rank <= cap.effectClass.rank &&
+  req.repoAccess.rank <= cap.repoAccess.rank &&
+  req.landingPolicy.rank <= cap.landingPolicy.rank &&
+  allIn req.landingDestinations cap.landingDestinations &&
+  req.previewAccess.rank <= cap.previewAccess.rank &&
+  req.egressProfile.rank <= cap.egressProfile.rank &&
+  req.githubApiAccess.rank <= cap.githubApiAccess.rank
+
+def effectiveChildCeiling (hasChildCeiling : Bool) (cc : ChildCeiling) (ownGrant : ChildCeiling) : ChildCeiling :=
+  if hasChildCeiling then cc else ownGrant
+
 structure GrantCeiling where
   effectClass : EffectClass
   repoAccess : RepoAccess
@@ -171,6 +206,8 @@ structure AdmitInput where
   delegationAllowed : Bool
   delegationMaxDepth : Nat
   delegationMaxChildren : Nat
+  hasChildCeiling : Bool := false
+  childCeiling : ChildCeiling := defaultChildCeiling
   deadlineEpochS : Nat
   timeoutSeconds : Nat
   maxSeats : Nat
@@ -194,6 +231,37 @@ inductive AdmitDecision where
   | admit (domainKey : String)
   | reject (errorCode : String)
   deriving DecidableEq, Repr
+
+structure HolderRuntimeGrant where
+  effectClass : EffectClass
+  repoAccess : RepoAccess
+  landingPolicy : LandingPolicy
+  landingDestination : String
+  previewAccess : PreviewAccess
+  egressProfile : EgressProfile
+  githubApiAccess : GithubApiAccess
+  deriving DecidableEq, Repr
+
+/-- The holder's own runtime authority projection: depends strictly on its own grant, never on `childCeiling`. -/
+def holderRuntimeGrant (inp : AdmitInput) : HolderRuntimeGrant := {
+  effectClass := inp.effectClass
+  repoAccess := inp.repoAccess
+  landingPolicy := inp.landingPolicy
+  landingDestination := inp.landingDestination
+  previewAccess := inp.previewAccess
+  egressProfile := inp.egressProfile
+  githubApiAccess := inp.githubApiAccess
+}
+
+def ceilingAsChildCeiling (inp : AdmitInput) : ChildCeiling := {
+  effectClass := inp.ceiling.effectClass
+  repoAccess := inp.ceiling.repoAccess
+  landingPolicy := inp.ceiling.landingPolicy
+  landingDestinations := inp.allowedLandingDestinations
+  previewAccess := inp.ceiling.previewAccess
+  egressProfile := inp.ceiling.egressProfile
+  githubApiAccess := inp.ceiling.githubApiAccess
+}
 
 def isGatedLanding (lp : LandingPolicy) : Bool :=
   lp == .branchGated || lp == .mainGated
@@ -266,6 +334,18 @@ def decideAdmit (inp : AdmitInput) : AdmitDecision :=
     .reject "quota_exceeded"
   else if inp.maxBriefBytes == 0 || inp.maxBriefBytes > inp.ceiling.maxBriefBytes || inp.briefBytes > inp.maxBriefBytes then
     .reject "quota_exceeded"
+  else if inp.hasChildCeiling && !inp.delegationAllowed then
+    .reject "delegation_forbidden"
+  else if inp.hasChildCeiling && isReadLikeEffect inp.childCeiling.effectClass && (inp.childCeiling.repoAccess != .read || isGatedLanding inp.childCeiling.landingPolicy) then
+    .reject "authority_widening"
+  else if inp.hasChildCeiling && isGatedLanding inp.childCeiling.landingPolicy && (inp.childCeiling.repoAccess != .write || inp.childCeiling.effectClass != .landGated) then
+    .reject "landing_gate_bypass_forbidden"
+  else if inp.hasChildCeiling && !isGatedLanding inp.childCeiling.landingPolicy && !inp.childCeiling.landingDestinations.isEmpty then
+    .reject "landing_gate_bypass_forbidden"
+  else if inp.hasChildCeiling && !allIn inp.childCeiling.landingDestinations inp.allowedLandingDestinations then
+    .reject "landing_gate_bypass_forbidden"
+  else if inp.hasChildCeiling && !childCeilingFits inp.childCeiling (ceilingAsChildCeiling inp) then
+    .reject "authority_widening"
   else
     let scopeKey := match inp.origin with
       | .direct => inp.callerId
@@ -1042,6 +1122,58 @@ theorem observe_non_admitted_without_receipt_is_unknown (ls ps rts : String) (rp
 theorem observe_done_without_proof_is_failed (ls ps : String) :
     decideObserveState { lookupStatus := ls, platformState := ps, hasReceipt := true, receiptTerminalState := "done", receiptProofSatisfied := false } =
       { statusWord := "failed", isTerminal := true } := rfl
+
+/-- Helper: subset containment over string lists is transitive. -/
+theorem allIn_trans (a b c : List String)
+    (hab : allIn a b = true) (hbc : allIn b c = true) :
+    allIn a c = true := by
+  simp only [allIn, List.all_eq_true] at hab hbc ⊢
+  intro x hx
+  have hxb : b.contains x = true := hab x hx
+  have hxb_mem : x ∈ b := List.contains_iff_mem.mp hxb
+  exact hbc x hxb_mem
+
+/-- Monotonicity across any delegation chain: if `a` fits in `b` and `b` fits in `c`, then `a` fits in `c`.
+    Therefore a child never exceeds the caller's ceiling at the top through any chain. -/
+theorem child_ceiling_fits_trans (a b c : ChildCeiling)
+    (hab : childCeilingFits a b = true) (hbc : childCeilingFits b c = true) :
+    childCeilingFits a c = true := by
+  simp only [childCeilingFits, Bool.and_eq_true, decide_eq_true_eq] at hab hbc ⊢
+  obtain ⟨⟨⟨⟨⟨⟨ha1, ha2⟩, ha3⟩, ha4⟩, ha5⟩, ha6⟩, ha7⟩ := hab
+  obtain ⟨⟨⟨⟨⟨⟨hb1, hb2⟩, hb3⟩, hb4⟩, hb5⟩, hb6⟩, hb7⟩ := hbc
+  exact ⟨⟨⟨⟨⟨⟨Nat.le_trans ha1 hb1, Nat.le_trans ha2 hb2⟩, Nat.le_trans ha3 hb3⟩,
+    allIn_trans _ _ _ ha4 hb4⟩, Nat.le_trans ha5 hb5⟩, Nat.le_trans ha6 hb6⟩, Nat.le_trans ha7 hb7⟩
+
+/-- A `childCeiling` NEVER changes the holder's own runtime authority projection. -/
+theorem child_ceiling_never_changes_holder_runtime (inp : AdmitInput)
+    (h1 h2 : Bool) (c1 c2 : ChildCeiling) :
+    holderRuntimeGrant { inp with hasChildCeiling := h1, childCeiling := c1 } =
+    holderRuntimeGrant { inp with hasChildCeiling := h2, childCeiling := c2 } := rfl
+
+/-- Missing `childCeiling` (`hasChildCeiling = false`) equals today's rule: children are bounded by the parent's own grant. -/
+theorem missing_child_ceiling_equals_legacy (cc own : ChildCeiling) :
+    effectiveChildCeiling false cc own = own := rfl
+
+/-- Presenting `childCeiling` when `delegationAllowed = false` is ALWAYS refused. -/
+theorem child_ceiling_without_delegation_refused (inp : AdmitInput)
+    (hHas : inp.hasChildCeiling = true) (hNoDeleg : inp.delegationAllowed = false) :
+    ∀ dk, decideAdmit inp ≠ .admit dk := by
+  intro dk h
+  unfold decideAdmit at h
+  simp only [hHas, hNoDeleg, Bool.not_false, Bool.and_true, ite_true] at h
+  repeat (have ⟨_, h⟩ := ite_reject_eq_admit h)
+  cases h
+
+/-- Presenting a `childCeiling` that widens the caller/parent ceiling on ANY field is ALWAYS refused. -/
+theorem child_ceiling_widening_refused (inp : AdmitInput)
+    (hHas : inp.hasChildCeiling = true)
+    (hWiden : childCeilingFits inp.childCeiling (ceilingAsChildCeiling inp) = false) :
+    ∀ dk, decideAdmit inp ≠ .admit dk := by
+  intro dk h
+  unfold decideAdmit at h
+  simp only [hHas, hWiden, Bool.not_false, Bool.and_true, ite_true] at h
+  repeat (have ⟨_, h⟩ := ite_reject_eq_admit h)
+  cases h
 
 /-- Artifact read is allowed iff work exists, artifact is listed, owner matches, and caller is submitter/ancestor/bound supervisor. -/
 theorem artifact_read_requires_listed_and_authorized (inp : ArtifactReadAuthInput)

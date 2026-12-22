@@ -23,13 +23,21 @@ _AUTHORITY_KEYS = frozenset({"effect_class", "repo_access", "landing_policy", "p
 _AUTHORITY_OPTIONAL_KEYS = frozenset({"github_api_access"})
 _AUTHORITY_ALL_KEYS = _AUTHORITY_KEYS | _AUTHORITY_OPTIONAL_KEYS
 _DELEGATION_KEYS = frozenset({"allowed", "max_depth", "max_children"})
+_DELEGATION_OPTIONAL_KEYS = frozenset({"delegatable_roles"})
+_DELEGATION_ALL_KEYS = _DELEGATION_KEYS | _DELEGATION_OPTIONAL_KEYS
 _LIMITS_KEYS = frozenset({"timeout_seconds", "max_seats", "max_brief_bytes"})
-_EFFECT_VALUES = frozenset({"read_only", "artifact_only", "workspace_write", "land_gated"})
-_REPO_ACCESS_VALUES = frozenset({"read", "write"})
-_LANDING_VALUES = frozenset({"none", "verify_only", "branch_gated", "main_gated"})
-_PREVIEW_VALUES = frozenset({"none", "read"})
-_EGRESS_VALUES = frozenset({"read_only", "standard"})
-_GITHUB_API_VALUES = frozenset({"none", "read", "write"})
+_EFFECT_ORDER = ("read_only", "artifact_only", "workspace_write", "land_gated")
+_REPO_ACCESS_ORDER = ("read", "write")
+_LANDING_ORDER = ("none", "verify_only", "branch_gated", "main_gated")
+_PREVIEW_ORDER = ("none", "read")
+_EGRESS_ORDER = ("read_only", "standard")
+_GITHUB_API_ORDER = ("none", "read", "write")
+_EFFECT_VALUES = frozenset(_EFFECT_ORDER)
+_REPO_ACCESS_VALUES = frozenset(_REPO_ACCESS_ORDER)
+_LANDING_VALUES = frozenset(_LANDING_ORDER)
+_PREVIEW_VALUES = frozenset(_PREVIEW_ORDER)
+_EGRESS_VALUES = frozenset(_EGRESS_ORDER)
+_GITHUB_API_VALUES = frozenset(_GITHUB_API_ORDER)
 _PROOF_VALUES = frozenset({"turn_evidence", "verify_verdict", "landed_commit"})
 
 
@@ -95,10 +103,22 @@ def _validate_role_entry(name: str, entry: object) -> dict:
     ):
         raise RoleCatalogError("catalog_corrupt", "invalid authority or proof enum value in role catalog")
     deleg = auth.get("delegation")
-    if not isinstance(deleg, dict) or set(deleg.keys()) != _DELEGATION_KEYS:
+    if not isinstance(deleg, dict) or not (_DELEGATION_KEYS <= set(deleg.keys()) <= _DELEGATION_ALL_KEYS):
         raise RoleCatalogError("catalog_corrupt", "invalid delegation keys in role catalog")
     if not (isinstance(deleg.get("allowed"), bool) and _is_nat(deleg.get("max_depth")) and _is_nat(deleg.get("max_children"))):
         raise RoleCatalogError("catalog_corrupt", "invalid delegation value types in role catalog")
+    delegatable_roles = None
+    if "delegatable_roles" in deleg:
+        if not deleg["allowed"]:
+            raise RoleCatalogError("catalog_corrupt", "delegatable_roles requires delegation.allowed=true")
+        raw_dr = deleg["delegatable_roles"]
+        if not isinstance(raw_dr, list) or not all(isinstance(r, str) and ROLE_NAME_RE.fullmatch(r) for r in raw_dr):
+            raise RoleCatalogError("catalog_corrupt", "delegatable_roles must be a list of valid role names")
+        if len(set(raw_dr)) != len(raw_dr):
+            raise RoleCatalogError("catalog_corrupt", "delegatable_roles must not contain duplicates")
+        if name in raw_dr:
+            raise RoleCatalogError("catalog_corrupt", "delegatable_roles must not include self")
+        delegatable_roles = list(raw_dr)
     limits = entry.get("default_limits")
     if not isinstance(limits, dict) or set(limits.keys()) != _LIMITS_KEYS:
         raise RoleCatalogError("catalog_corrupt", "invalid default_limits keys in role catalog")
@@ -116,6 +136,7 @@ def _validate_role_entry(name: str, entry: object) -> dict:
             "allowed": deleg["allowed"],
             "max_depth": deleg["max_depth"],
             "max_children": deleg["max_children"],
+            **({"delegatable_roles": delegatable_roles} if delegatable_roles is not None else {}),
         },
     }
     if "github_api_access" in auth:
@@ -149,7 +170,57 @@ def load_role_catalog(path: str | Path | None = None) -> dict[str, dict]:
     roles_raw = doc.get("roles")
     if not isinstance(roles_raw, dict) or not roles_raw:
         raise RoleCatalogError("catalog_corrupt", "role catalog roles map must be non-empty")
-    return {name: _validate_role_entry(name, entry) for name, entry in roles_raw.items()}
+    roles = {name: _validate_role_entry(name, entry) for name, entry in roles_raw.items()}
+    for name, role in roles.items():
+        for child_role in role["authority"]["delegation"].get("delegatable_roles") or ():
+            if child_role not in roles:
+                raise RoleCatalogError("catalog_corrupt", "delegatable_roles references unknown role")
+    return roles
+
+
+def _max_by_order(values, order: tuple[str, ...]) -> str:
+    rank = {v: i for i, v in enumerate(order)}
+    return max(values, key=lambda v: rank[v])
+
+
+def compute_child_ceiling(
+    role_name: str,
+    catalog: dict[str, dict],
+    landing_destinations: list[str] | tuple[str, ...] = (),
+) -> dict | None:
+    """Compute the tightest `child_ceiling` capability object from a delegating role's `delegatable_roles`.
+
+    Returns `None` when the role lists no `delegatable_roles` (missing or empty -> today's rule applies).
+    Never includes any role name in the returned object.
+    """
+    role = resolve_role(role_name, catalog=catalog)
+    deleg = role["authority"]["delegation"]
+    dr = deleg.get("delegatable_roles")
+    if not dr:
+        return None
+    if not deleg.get("allowed"):
+        raise RoleCatalogError("catalog_corrupt", "delegatable_roles requires delegation.allowed=true")
+    child_auths = [resolve_role(child_name, catalog=catalog)["authority"] for child_name in dr]
+    landing_policy = _max_by_order((a["landing_policy"] for a in child_auths), _LANDING_ORDER)
+    dests: list[str] = []
+    if landing_policy in ("branch_gated", "main_gated"):
+        seen: set[str] = set()
+        for d in landing_destinations or ():
+            if isinstance(d, str) and d.strip() and d.strip() not in seen:
+                seen.add(d.strip())
+                dests.append(d.strip())
+    gh_api = _max_by_order((a.get("github_api_access", "none") for a in child_auths), _GITHUB_API_ORDER)
+    cc: dict = {
+        "effect_class": _max_by_order((a["effect_class"] for a in child_auths), _EFFECT_ORDER),
+        "repo_access": _max_by_order((a["repo_access"] for a in child_auths), _REPO_ACCESS_ORDER),
+        "landing_policy": landing_policy,
+        "preview_access": _max_by_order((a["preview_access"] for a in child_auths), _PREVIEW_ORDER),
+        "egress_profile": _max_by_order((a["egress_profile"] for a in child_auths), _EGRESS_ORDER),
+        "github_api_access": gh_api,
+    }
+    if dests:
+        cc["landing_destinations"] = dests
+    return cc
 
 
 def resolve_role(role_name: str, catalog: dict[str, dict] | None = None, path: str | Path | None = None) -> dict:

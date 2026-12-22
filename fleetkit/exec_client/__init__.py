@@ -4,7 +4,7 @@ Thin fail-closed Python IO shell delegating all admission/narrowing, lost-reply,
 completion-proof, and supervisor-ack decisions to the compiled Lean 4.36.0
 `fleet-generic-exec-kernel` binary over JSON-RPC 2.0.
 """
-from fleetkit.exec_client.catalog import RoleCatalogError, load_role_catalog, resolve_role
+from fleetkit.exec_client.catalog import RoleCatalogError, compute_child_ceiling, load_role_catalog, resolve_role
 from fleetkit.exec_client.codec import (
     ACK_DISPOSITIONS,
     CodecError,
@@ -21,6 +21,7 @@ from fleetkit.exec_client.codec import (
     parse_strict_json,
     validate_ack_envelope,
     validate_cancel_response,
+    validate_child_ceiling,
     validate_envelope,
     validate_idempotency_key,
     validate_lookup_response,

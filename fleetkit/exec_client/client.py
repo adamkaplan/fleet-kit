@@ -15,7 +15,7 @@ import tempfile
 import threading
 from pathlib import Path
 
-from fleetkit.exec_client.catalog import resolve_role
+from fleetkit.exec_client.catalog import compute_child_ceiling, load_role_catalog, resolve_role
 from fleetkit.exec_client.codec import (
     CodecError,
     GITHUB_API_ACCESS_VALUES,
@@ -98,16 +98,29 @@ def translate_role_to_workspec(
     max_brief_bytes: int | None = None,
     supervisor_delivery_target: str | None = None,
     correlation_id: str | None = None,
+    child_landing_destinations: list[str] | tuple[str, ...] | None = None,
     catalog: dict[str, dict] | None = None,
     catalog_path: str | Path | None = None,
 ) -> dict:
     """Translate a FleetKit-defined role into a canonical `workspec.v1` object.
 
     Used identically by direct launches and caretaker-delegated child launches.
+    Never emits role names from `delegatable_roles` onto the wire: computes the
+    tightest `authority.delegation.child_ceiling` capability object instead.
     """
-    role = resolve_role(role_name, catalog=catalog, path=catalog_path)
+    loaded_catalog = load_role_catalog(catalog_path) if catalog is None else catalog
+    role = resolve_role(role_name, catalog=loaded_catalog)
     brief_sha, brief_bytes = compute_brief_digest(brief_text)
     defaults = role["default_limits"]
+    deleg_in = role["authority"]["delegation"]
+    deleg_out: dict = {
+        "allowed": bool(deleg_in["allowed"]),
+        "max_depth": int(deleg_in["max_depth"]),
+        "max_children": int(deleg_in["max_children"]),
+    }
+    cc = compute_child_ceiling(role_name, loaded_catalog, landing_destinations=child_landing_destinations or ())
+    if cc is not None:
+        deleg_out["child_ceiling"] = cc
     spec: dict = {
         "schema": WORKSPEC_SCHEMA,
         "operation_id": operation_id,
@@ -130,7 +143,7 @@ def translate_role_to_workspec(
             "landing_policy": role["authority"]["landing_policy"],
             "preview_access": role["authority"]["preview_access"],
             "egress_profile": role["authority"]["egress_profile"],
-            "delegation": dict(role["authority"]["delegation"]),
+            "delegation": deleg_out,
         },
         "limits": {
             "deadline_epoch_s": int(deadline_epoch_s),
@@ -217,6 +230,8 @@ def _admit_params_from_spec(spec: dict, auth_origin: dict, has_unknown: bool = F
         "delegation_allowed": bool(deleg["allowed"]),
         "delegation_max_depth": int(deleg["max_depth"]),
         "delegation_max_children": int(deleg["max_children"]),
+        "has_child_ceiling": "child_ceiling" in deleg,
+        **({"child_ceiling": dict(deleg["child_ceiling"])} if "child_ceiling" in deleg else {}),
         "deadline_epoch_s": int(limits["deadline_epoch_s"]),
         "timeout_seconds": int(limits["timeout_seconds"]),
         "max_seats": int(limits["max_seats"]),

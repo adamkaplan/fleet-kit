@@ -126,6 +126,35 @@ def _handle_admit(p):
         return rej("quota_exceeded")
     if mbb == 0 or mbb > int(c["max_brief_bytes"]) or bbytes > mbb:
         return rej("quota_exceeded")
+    if bool(p.get("has_child_ceiling", False)):
+        if not d_allow:
+            return rej("delegation_forbidden")
+        cc = p.get("child_ceiling") or {}
+        cc_ec = cc["effect_class"]
+        cc_ra = cc["repo_access"]
+        cc_lp = cc["landing_policy"]
+        cc_pa = cc["preview_access"]
+        cc_ep = cc["egress_profile"]
+        cc_gh = cc.get("github_api_access", "none")
+        cc_dests = list(cc.get("landing_destinations") or [])
+        cc_gated = cc_lp in ("branch_gated", "main_gated")
+        if cc_ec in ("read_only", "artifact_only") and (cc_ra != "read" or cc_gated):
+            return rej("authority_widening")
+        if cc_gated and (cc_ra != "write" or cc_ec != "land_gated"):
+            return rej("landing_gate_bypass_forbidden")
+        if not cc_gated and cc_dests:
+            return rej("landing_gate_bypass_forbidden")
+        if any(d not in (p["allowed_landing_destinations"] or []) for d in cc_dests):
+            return rej("landing_gate_bypass_forbidden")
+        if (
+            _EFFECT_RANK[cc_ec] > _EFFECT_RANK[c["effect_class"]]
+            or _REPO_RANK[cc_ra] > _REPO_RANK[c["repo_access"]]
+            or _LAND_RANK[cc_lp] > _LAND_RANK[c["landing_policy"]]
+            or _PREVIEW_RANK[cc_pa] > _PREVIEW_RANK[c["preview_access"]]
+            or _EGRESS_RANK[cc_ep] > _EGRESS_RANK[c["egress_profile"]]
+            or _GH_API_RANK[cc_gh] > _GH_API_RANK[c.get("github_api_access", "none")]
+        ):
+            return rej("authority_widening")
     scope_key = p["caller_id"] if origin == "direct" else p["parent_work_id"]
     dk = f"{origin}:{_lp(p['owner'])}:{_lp(scope_key)}:{_lp(p['idempotency_key'])}"
     return {"decision": "admit", "domain_key": dk, "error_code": ""}

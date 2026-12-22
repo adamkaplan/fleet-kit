@@ -56,7 +56,17 @@ _AUTHORITY_REQUIRED_KEYS = frozenset({"effect_class", "repo_access", "landing_po
 _AUTHORITY_OPTIONAL_KEYS = frozenset({"github_api_access"})
 _AUTHORITY_KEYS = _AUTHORITY_REQUIRED_KEYS | _AUTHORITY_OPTIONAL_KEYS
 GITHUB_API_ACCESS_VALUES = frozenset({"none", "read", "write"})
-_DELEGATION_KEYS = frozenset({"allowed", "max_depth", "max_children"})
+_EFFECT_CLASS_VALUES = frozenset({"read_only", "artifact_only", "workspace_write", "land_gated"})
+_REPO_ACCESS_VALUES = frozenset({"read", "write"})
+_LANDING_POLICY_VALUES = frozenset({"none", "verify_only", "branch_gated", "main_gated"})
+_PREVIEW_ACCESS_VALUES = frozenset({"none", "read"})
+_EGRESS_PROFILE_VALUES = frozenset({"read_only", "standard"})
+_DELEGATION_REQUIRED_KEYS = frozenset({"allowed", "max_depth", "max_children"})
+_DELEGATION_OPTIONAL_KEYS = frozenset({"child_ceiling"})
+_DELEGATION_KEYS = _DELEGATION_REQUIRED_KEYS | _DELEGATION_OPTIONAL_KEYS
+_CHILD_CEILING_REQUIRED_KEYS = frozenset({"effect_class", "repo_access", "landing_policy", "preview_access", "egress_profile"})
+_CHILD_CEILING_OPTIONAL_KEYS = frozenset({"landing_destinations", "github_api_access"})
+_CHILD_CEILING_ALL_KEYS = _CHILD_CEILING_REQUIRED_KEYS | _CHILD_CEILING_OPTIONAL_KEYS
 _LIMITS_KEYS = frozenset({"deadline_epoch_s", "timeout_seconds", "max_seats", "max_brief_bytes"})
 _SUPERVISOR_HINT_REQUIRED = frozenset({"delivery_target"})
 _SUPERVISOR_HINT_ALL = frozenset({"delivery_target", "correlation_id"})
@@ -192,6 +202,44 @@ def _check_nat(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
+def validate_child_ceiling(cc: object) -> dict:
+    """Strictly validate an optional `authority.delegation.child_ceiling` object (`onlyKeys`, closed enums)."""
+    if not isinstance(cc, dict):
+        raise CodecError("missing_required_field", "child_ceiling must be a JSON object")
+    keys = set(cc.keys())
+    if keys - _CHILD_CEILING_ALL_KEYS:
+        raise CodecError("unknown_field", "unknown field in child_ceiling")
+    if _CHILD_CEILING_REQUIRED_KEYS - keys:
+        raise CodecError("missing_required_field", "missing required field in child_ceiling")
+    if (
+        not isinstance(cc["effect_class"], str) or cc["effect_class"] not in _EFFECT_CLASS_VALUES
+        or not isinstance(cc["repo_access"], str) or cc["repo_access"] not in _REPO_ACCESS_VALUES
+        or not isinstance(cc["landing_policy"], str) or cc["landing_policy"] not in _LANDING_POLICY_VALUES
+        or not isinstance(cc["preview_access"], str) or cc["preview_access"] not in _PREVIEW_ACCESS_VALUES
+        or not isinstance(cc["egress_profile"], str) or cc["egress_profile"] not in _EGRESS_PROFILE_VALUES
+    ):
+        raise CodecError("authority_widening", "invalid capability enum value in child_ceiling")
+    if "github_api_access" in cc:
+        gh_api = cc["github_api_access"]
+        if not isinstance(gh_api, str) or gh_api not in GITHUB_API_ACCESS_VALUES:
+            raise CodecError("authority_widening", "invalid github_api_access in child_ceiling")
+    if "landing_destinations" in cc:
+        dests = cc["landing_destinations"]
+        if not isinstance(dests, list) or len(dests) > 32:
+            raise CodecError("missing_required_field", "child_ceiling.landing_destinations must be a bounded string list")
+        seen: set[str] = set()
+        for item in dests:
+            if (
+                not isinstance(item, str)
+                or not (1 <= len(item) <= 128)
+                or any(ord(c) < 0x20 or ord(c) == 0x7f or c.isspace() for c in item)
+                or item in seen
+            ):
+                raise CodecError("missing_required_field", "invalid entry in child_ceiling.landing_destinations")
+            seen.add(item)
+    return dict(cc)
+
+
 def validate_workspec(spec: object) -> dict:
     """Validate `WorkSpec v1` structure (`onlyKeys`, digests, required fields).
 
@@ -257,10 +305,19 @@ def validate_workspec(spec: object) -> dict:
         if not isinstance(gh_api, str) or gh_api not in GITHUB_API_ACCESS_VALUES:
             raise CodecError("authority_widening", "invalid github_api_access value")
     deleg = auth["delegation"]
-    if not isinstance(deleg, dict) or set(deleg.keys()) != _DELEGATION_KEYS:
+    if not isinstance(deleg, dict):
         raise CodecError("missing_required_field", "invalid delegation object")
+    dkeys = set(deleg.keys())
+    if dkeys - _DELEGATION_KEYS:
+        raise CodecError("unknown_field", "unknown field in delegation")
+    if _DELEGATION_REQUIRED_KEYS - dkeys:
+        raise CodecError("missing_required_field", "missing required field in delegation")
     if not (isinstance(deleg["allowed"], bool) and _check_nat(deleg["max_depth"]) and _check_nat(deleg["max_children"])):
         raise CodecError("missing_required_field", "invalid delegation field types")
+    if "child_ceiling" in deleg:
+        if not deleg["allowed"]:
+            raise CodecError("delegation_forbidden", "child_ceiling is forbidden when delegation.allowed is false")
+        validate_child_ceiling(deleg["child_ceiling"])
 
     limits = spec["limits"]
     if not isinstance(limits, dict):

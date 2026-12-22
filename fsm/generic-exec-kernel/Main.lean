@@ -156,6 +156,24 @@ private def handleAdmit (p : Json) : Except String Json := do
   let delegationAllowed ← p.getObjValAs? Bool "delegation_allowed"
   let delegationMaxDepth ← p.getObjValAs? Nat "delegation_max_depth"
   let delegationMaxChildren ← p.getObjValAs? Nat "delegation_max_children"
+  let hasChildCeiling := (p.getObjValAs? Bool "has_child_ceiling").toOption.getD false
+  let childCeiling : ChildCeiling ←
+    if !hasChildCeiling then
+      pure defaultChildCeiling
+    else do
+      let cc ← p.getObjVal? "child_ceiling"
+      let ldests ← match cc.getObjVal? "landing_destinations" with
+        | .ok _ => parseStrList cc "landing_destinations"
+        | .error _ => pure []
+      pure {
+        effectClass := ← parseEffectClass (← cc.getObjValAs? String "effect_class")
+        repoAccess := ← parseRepoAccess (← cc.getObjValAs? String "repo_access")
+        landingPolicy := ← parseLandingPolicy (← cc.getObjValAs? String "landing_policy")
+        landingDestinations := ldests
+        previewAccess := ← parsePreviewAccess (← cc.getObjValAs? String "preview_access")
+        egressProfile := ← parseEgressProfile (← cc.getObjValAs? String "egress_profile")
+        githubApiAccess := ← parseOptionalGithubApiAccess cc "github_api_access"
+      }
   let deadlineEpochS ← p.getObjValAs? Nat "deadline_epoch_s"
   let timeoutSeconds ← p.getObjValAs? Nat "timeout_seconds"
   let maxSeats ← p.getObjValAs? Nat "max_seats"
@@ -195,6 +213,7 @@ private def handleAdmit (p : Json) : Except String Json := do
     repo, ref, branch, landingDestination, briefSha256, briefBytes, briefDigestMatches,
     effectClass, repoAccess, landingPolicy, previewAccess, egressProfile, githubApiAccess,
     delegationAllowed, delegationMaxDepth, delegationMaxChildren,
+    hasChildCeiling, childCeiling,
     deadlineEpochS, timeoutSeconds, maxSeats, maxBriefBytes,
     proofRequirement, supervisorHintTarget,
     origin, callerId, owner, parentWorkId, parentState,

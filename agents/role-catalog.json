@@ -60,7 +60,12 @@
         "delegation": {
           "allowed": true,
           "max_depth": 2,
-          "max_children": 10
+          "max_children": 10,
+          "delegatable_roles": [
+            "coder",
+            "tester",
+            "policy-auditor"
+          ]
         }
       },
       "proof_requirement": "turn_evidence",

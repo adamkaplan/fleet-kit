@@ -36,9 +36,15 @@
         "owner": "acme-owner",
         "parent_work_id": "",
         "parent_state": "running",
-        "allowed_supervisors": ["supervisor-alpha"],
-        "allowed_repos": ["acme-org/widget-service"],
-        "allowed_landing_destinations": ["refs/heads/main"],
+        "allowed_supervisors": [
+          "supervisor-alpha"
+        ],
+        "allowed_repos": [
+          "acme-org/widget-service"
+        ],
+        "allowed_landing_destinations": [
+          "refs/heads/main"
+        ],
         "ceiling": {
           "effect_class": "land_gated",
           "repo_access": "write",
@@ -99,9 +105,15 @@
         "owner": "acme-owner",
         "parent_work_id": "wrk_parent01",
         "parent_state": "running",
-        "allowed_supervisors": ["supervisor-alpha"],
-        "allowed_repos": ["acme-org/widget-service"],
-        "allowed_landing_destinations": ["refs/heads/main"],
+        "allowed_supervisors": [
+          "supervisor-alpha"
+        ],
+        "allowed_repos": [
+          "acme-org/widget-service"
+        ],
+        "allowed_landing_destinations": [
+          "refs/heads/main"
+        ],
         "ceiling": {
           "effect_class": "land_gated",
           "repo_access": "write",
@@ -162,9 +174,15 @@
         "owner": "acme-owner",
         "parent_work_id": "wrk_parent01",
         "parent_state": "done",
-        "allowed_supervisors": ["supervisor-alpha"],
-        "allowed_repos": ["acme-org/widget-service"],
-        "allowed_landing_destinations": ["refs/heads/main"],
+        "allowed_supervisors": [
+          "supervisor-alpha"
+        ],
+        "allowed_repos": [
+          "acme-org/widget-service"
+        ],
+        "allowed_landing_destinations": [
+          "refs/heads/main"
+        ],
         "ceiling": {
           "effect_class": "land_gated",
           "repo_access": "write",
@@ -225,9 +243,15 @@
         "owner": "acme-owner",
         "parent_work_id": "wrk_parent01",
         "parent_state": "running",
-        "allowed_supervisors": ["supervisor-alpha"],
-        "allowed_repos": ["acme-org/widget-service"],
-        "allowed_landing_destinations": ["refs/heads/main"],
+        "allowed_supervisors": [
+          "supervisor-alpha"
+        ],
+        "allowed_repos": [
+          "acme-org/widget-service"
+        ],
+        "allowed_landing_destinations": [
+          "refs/heads/main"
+        ],
         "ceiling": {
           "effect_class": "artifact_only",
           "repo_access": "read",
@@ -288,9 +312,15 @@
         "owner": "acme-owner",
         "parent_work_id": "",
         "parent_state": "running",
-        "allowed_supervisors": ["supervisor-alpha"],
-        "allowed_repos": ["acme-org/widget-service"],
-        "allowed_landing_destinations": ["refs/heads/main"],
+        "allowed_supervisors": [
+          "supervisor-alpha"
+        ],
+        "allowed_repos": [
+          "acme-org/widget-service"
+        ],
+        "allowed_landing_destinations": [
+          "refs/heads/main"
+        ],
         "ceiling": {
           "effect_class": "land_gated",
           "repo_access": "write",
@@ -351,9 +381,15 @@
         "owner": "acme-owner",
         "parent_work_id": "",
         "parent_state": "running",
-        "allowed_supervisors": ["supervisor-alpha"],
-        "allowed_repos": ["acme-org/widget-service"],
-        "allowed_landing_destinations": ["refs/heads/main"],
+        "allowed_supervisors": [
+          "supervisor-alpha"
+        ],
+        "allowed_repos": [
+          "acme-org/widget-service"
+        ],
+        "allowed_landing_destinations": [
+          "refs/heads/main"
+        ],
         "ceiling": {
           "effect_class": "land_gated",
           "repo_access": "write",
@@ -414,9 +450,15 @@
         "owner": "acme-owner",
         "parent_work_id": "",
         "parent_state": "running",
-        "allowed_supervisors": ["supervisor-alpha"],
-        "allowed_repos": ["acme-org/widget-service"],
-        "allowed_landing_destinations": ["refs/heads/main"],
+        "allowed_supervisors": [
+          "supervisor-alpha"
+        ],
+        "allowed_repos": [
+          "acme-org/widget-service"
+        ],
+        "allowed_landing_destinations": [
+          "refs/heads/main"
+        ],
         "ceiling": {
           "effect_class": "land_gated",
           "repo_access": "write",
@@ -477,9 +519,15 @@
         "owner": "acme-owner",
         "parent_work_id": "",
         "parent_state": "running",
-        "allowed_supervisors": ["supervisor-alpha"],
-        "allowed_repos": ["acme-org/widget-service"],
-        "allowed_landing_destinations": ["refs/heads/main"],
+        "allowed_supervisors": [
+          "supervisor-alpha"
+        ],
+        "allowed_repos": [
+          "acme-org/widget-service"
+        ],
+        "allowed_landing_destinations": [
+          "refs/heads/main"
+        ],
         "ceiling": {
           "effect_class": "land_gated",
           "repo_access": "write",
@@ -540,9 +588,15 @@
         "owner": "acme-owner",
         "parent_work_id": "wrk_parent01",
         "parent_state": "running",
-        "allowed_supervisors": ["supervisor-alpha"],
-        "allowed_repos": ["acme-org/widget-service"],
-        "allowed_landing_destinations": ["refs/heads/main"],
+        "allowed_supervisors": [
+          "supervisor-alpha"
+        ],
+        "allowed_repos": [
+          "acme-org/widget-service"
+        ],
+        "allowed_landing_destinations": [
+          "refs/heads/main"
+        ],
         "ceiling": {
           "effect_class": "land_gated",
           "repo_access": "write",
@@ -1112,9 +1166,15 @@
         "owner": "acme-owner",
         "parent_work_id": "",
         "parent_state": "running",
-        "allowed_supervisors": ["supervisor-alpha"],
-        "allowed_repos": ["acme-org/widget-service"],
-        "allowed_landing_destinations": ["refs/heads/main"],
+        "allowed_supervisors": [
+          "supervisor-alpha"
+        ],
+        "allowed_repos": [
+          "acme-org/widget-service"
+        ],
+        "allowed_landing_destinations": [
+          "refs/heads/main"
+        ],
         "ceiling": {
           "effect_class": "land_gated",
           "repo_access": "write",
@@ -1177,9 +1237,15 @@
         "owner": "acme-owner",
         "parent_work_id": "",
         "parent_state": "running",
-        "allowed_supervisors": ["supervisor-alpha"],
-        "allowed_repos": ["acme-org/widget-service"],
-        "allowed_landing_destinations": ["refs/heads/main"],
+        "allowed_supervisors": [
+          "supervisor-alpha"
+        ],
+        "allowed_repos": [
+          "acme-org/widget-service"
+        ],
+        "allowed_landing_destinations": [
+          "refs/heads/main"
+        ],
         "ceiling": {
           "effect_class": "land_gated",
           "repo_access": "write",
@@ -1381,11 +1447,11 @@
       "params": {
         "has_answer": true,
         "verified": true,
-        "raw_summary": "café日本語abcdefghij",
+        "raw_summary": "caf\u00e9\u65e5\u672c\u8a9eabcdefghij",
         "max_chars": 8
       },
       "expected": {
-        "summary": "café日本語…",
+        "summary": "caf\u00e9\u65e5\u672c\u8a9e\u2026",
         "truncated": true
       }
     },
@@ -1442,6 +1508,338 @@
         "allow_remove_record": true,
         "label": "cancelled",
         "error_code": ""
+      }
+    },
+    {
+      "id": "cc-readonly-caretaker-with-coder-child-ceiling-admitted",
+      "method": "exec.admit",
+      "params": {
+        "schema": "workspec.v1",
+        "has_unknown_or_origin_field": false,
+        "operation_id": "op_cc_1",
+        "idempotency_key": "idem_cc_1",
+        "client_label": "caretaker",
+        "repo": "acme-org/widget-service",
+        "ref": "main",
+        "branch": "",
+        "landing_destination": "",
+        "brief_sha256": "fdff6e5a1af0d6dbc99602310c3b64728d7cc31bd0036590f3ff320242ad41bf",
+        "brief_bytes": 51,
+        "brief_digest_matches": true,
+        "effect_class": "artifact_only",
+        "repo_access": "read",
+        "landing_policy": "none",
+        "preview_access": "none",
+        "egress_profile": "standard",
+        "delegation_allowed": true,
+        "delegation_max_depth": 2,
+        "delegation_max_children": 10,
+        "deadline_epoch_s": 1797876000,
+        "timeout_seconds": 600,
+        "max_seats": 1,
+        "max_brief_bytes": 65536,
+        "proof_requirement": "turn_evidence",
+        "supervisor_hint_target": "supervisor-alpha",
+        "origin": "direct",
+        "caller_id": "caller-alpha",
+        "owner": "acme-owner",
+        "parent_work_id": "",
+        "parent_state": "running",
+        "allowed_supervisors": [
+          "supervisor-alpha"
+        ],
+        "allowed_repos": [
+          "acme-org/widget-service"
+        ],
+        "allowed_landing_destinations": [
+          "refs/heads/main"
+        ],
+        "ceiling": {
+          "effect_class": "land_gated",
+          "repo_access": "write",
+          "landing_policy": "main_gated",
+          "preview_access": "none",
+          "egress_profile": "standard",
+          "delegation_allowed": true,
+          "remaining_depth": 2,
+          "remaining_children": 10,
+          "min_proof_requirement": "turn_evidence",
+          "deadline_epoch_s": 1797880000,
+          "remaining_timeout_seconds": 3600,
+          "remaining_seats": 10,
+          "max_inflight": 20,
+          "current_inflight": 3,
+          "max_brief_bytes": 65536,
+          "github_api_access": "write"
+        },
+        "now_epoch_s": 1797875000,
+        "github_api_access": "write",
+        "has_child_ceiling": true,
+        "child_ceiling": {
+          "effect_class": "land_gated",
+          "repo_access": "write",
+          "landing_policy": "main_gated",
+          "landing_destinations": [
+            "refs/heads/main"
+          ],
+          "preview_access": "none",
+          "egress_profile": "standard",
+          "github_api_access": "none"
+        }
+      },
+      "expected": {
+        "decision": "admit",
+        "domain_key": "direct:10:acme-owner:12:caller-alpha:9:idem_cc_1",
+        "error_code": ""
+      }
+    },
+    {
+      "id": "cc-neg-present-without-delegation-refused",
+      "method": "exec.admit",
+      "params": {
+        "schema": "workspec.v1",
+        "has_unknown_or_origin_field": false,
+        "operation_id": "op_cc_1",
+        "idempotency_key": "idem_cc_1",
+        "client_label": "caretaker",
+        "repo": "acme-org/widget-service",
+        "ref": "main",
+        "branch": "",
+        "landing_destination": "",
+        "brief_sha256": "fdff6e5a1af0d6dbc99602310c3b64728d7cc31bd0036590f3ff320242ad41bf",
+        "brief_bytes": 51,
+        "brief_digest_matches": true,
+        "effect_class": "artifact_only",
+        "repo_access": "read",
+        "landing_policy": "none",
+        "preview_access": "none",
+        "egress_profile": "standard",
+        "delegation_allowed": false,
+        "delegation_max_depth": 0,
+        "delegation_max_children": 0,
+        "deadline_epoch_s": 1797876000,
+        "timeout_seconds": 600,
+        "max_seats": 1,
+        "max_brief_bytes": 65536,
+        "proof_requirement": "turn_evidence",
+        "supervisor_hint_target": "supervisor-alpha",
+        "origin": "direct",
+        "caller_id": "caller-alpha",
+        "owner": "acme-owner",
+        "parent_work_id": "",
+        "parent_state": "running",
+        "allowed_supervisors": [
+          "supervisor-alpha"
+        ],
+        "allowed_repos": [
+          "acme-org/widget-service"
+        ],
+        "allowed_landing_destinations": [
+          "refs/heads/main"
+        ],
+        "ceiling": {
+          "effect_class": "land_gated",
+          "repo_access": "write",
+          "landing_policy": "main_gated",
+          "preview_access": "none",
+          "egress_profile": "standard",
+          "delegation_allowed": true,
+          "remaining_depth": 2,
+          "remaining_children": 10,
+          "min_proof_requirement": "turn_evidence",
+          "deadline_epoch_s": 1797880000,
+          "remaining_timeout_seconds": 3600,
+          "remaining_seats": 10,
+          "max_inflight": 20,
+          "current_inflight": 3,
+          "max_brief_bytes": 65536,
+          "github_api_access": "write"
+        },
+        "now_epoch_s": 1797875000,
+        "github_api_access": "write",
+        "has_child_ceiling": true,
+        "child_ceiling": {
+          "effect_class": "land_gated",
+          "repo_access": "write",
+          "landing_policy": "main_gated",
+          "landing_destinations": [
+            "refs/heads/main"
+          ],
+          "preview_access": "none",
+          "egress_profile": "standard",
+          "github_api_access": "none"
+        }
+      },
+      "expected": {
+        "decision": "reject",
+        "domain_key": "",
+        "error_code": "delegation_forbidden"
+      }
+    },
+    {
+      "id": "cc-neg-widening-preview-refused",
+      "method": "exec.admit",
+      "params": {
+        "schema": "workspec.v1",
+        "has_unknown_or_origin_field": false,
+        "operation_id": "op_cc_1",
+        "idempotency_key": "idem_cc_1",
+        "client_label": "caretaker",
+        "repo": "acme-org/widget-service",
+        "ref": "main",
+        "branch": "",
+        "landing_destination": "",
+        "brief_sha256": "fdff6e5a1af0d6dbc99602310c3b64728d7cc31bd0036590f3ff320242ad41bf",
+        "brief_bytes": 51,
+        "brief_digest_matches": true,
+        "effect_class": "artifact_only",
+        "repo_access": "read",
+        "landing_policy": "none",
+        "preview_access": "none",
+        "egress_profile": "standard",
+        "delegation_allowed": true,
+        "delegation_max_depth": 2,
+        "delegation_max_children": 10,
+        "deadline_epoch_s": 1797876000,
+        "timeout_seconds": 600,
+        "max_seats": 1,
+        "max_brief_bytes": 65536,
+        "proof_requirement": "turn_evidence",
+        "supervisor_hint_target": "supervisor-alpha",
+        "origin": "direct",
+        "caller_id": "caller-alpha",
+        "owner": "acme-owner",
+        "parent_work_id": "",
+        "parent_state": "running",
+        "allowed_supervisors": [
+          "supervisor-alpha"
+        ],
+        "allowed_repos": [
+          "acme-org/widget-service"
+        ],
+        "allowed_landing_destinations": [
+          "refs/heads/main"
+        ],
+        "ceiling": {
+          "effect_class": "land_gated",
+          "repo_access": "write",
+          "landing_policy": "main_gated",
+          "preview_access": "none",
+          "egress_profile": "standard",
+          "delegation_allowed": true,
+          "remaining_depth": 2,
+          "remaining_children": 10,
+          "min_proof_requirement": "turn_evidence",
+          "deadline_epoch_s": 1797880000,
+          "remaining_timeout_seconds": 3600,
+          "remaining_seats": 10,
+          "max_inflight": 20,
+          "current_inflight": 3,
+          "max_brief_bytes": 65536,
+          "github_api_access": "write"
+        },
+        "now_epoch_s": 1797875000,
+        "github_api_access": "write",
+        "has_child_ceiling": true,
+        "child_ceiling": {
+          "effect_class": "land_gated",
+          "repo_access": "write",
+          "landing_policy": "main_gated",
+          "landing_destinations": [
+            "refs/heads/main"
+          ],
+          "preview_access": "read",
+          "egress_profile": "standard",
+          "github_api_access": "none"
+        }
+      },
+      "expected": {
+        "decision": "reject",
+        "domain_key": "",
+        "error_code": "authority_widening"
+      }
+    },
+    {
+      "id": "cc-neg-unlisted-landing-destination-refused",
+      "method": "exec.admit",
+      "params": {
+        "schema": "workspec.v1",
+        "has_unknown_or_origin_field": false,
+        "operation_id": "op_cc_1",
+        "idempotency_key": "idem_cc_1",
+        "client_label": "caretaker",
+        "repo": "acme-org/widget-service",
+        "ref": "main",
+        "branch": "",
+        "landing_destination": "",
+        "brief_sha256": "fdff6e5a1af0d6dbc99602310c3b64728d7cc31bd0036590f3ff320242ad41bf",
+        "brief_bytes": 51,
+        "brief_digest_matches": true,
+        "effect_class": "artifact_only",
+        "repo_access": "read",
+        "landing_policy": "none",
+        "preview_access": "none",
+        "egress_profile": "standard",
+        "delegation_allowed": true,
+        "delegation_max_depth": 2,
+        "delegation_max_children": 10,
+        "deadline_epoch_s": 1797876000,
+        "timeout_seconds": 600,
+        "max_seats": 1,
+        "max_brief_bytes": 65536,
+        "proof_requirement": "turn_evidence",
+        "supervisor_hint_target": "supervisor-alpha",
+        "origin": "direct",
+        "caller_id": "caller-alpha",
+        "owner": "acme-owner",
+        "parent_work_id": "",
+        "parent_state": "running",
+        "allowed_supervisors": [
+          "supervisor-alpha"
+        ],
+        "allowed_repos": [
+          "acme-org/widget-service"
+        ],
+        "allowed_landing_destinations": [
+          "refs/heads/main"
+        ],
+        "ceiling": {
+          "effect_class": "land_gated",
+          "repo_access": "write",
+          "landing_policy": "main_gated",
+          "preview_access": "none",
+          "egress_profile": "standard",
+          "delegation_allowed": true,
+          "remaining_depth": 2,
+          "remaining_children": 10,
+          "min_proof_requirement": "turn_evidence",
+          "deadline_epoch_s": 1797880000,
+          "remaining_timeout_seconds": 3600,
+          "remaining_seats": 10,
+          "max_inflight": 20,
+          "current_inflight": 3,
+          "max_brief_bytes": 65536,
+          "github_api_access": "write"
+        },
+        "now_epoch_s": 1797875000,
+        "github_api_access": "write",
+        "has_child_ceiling": true,
+        "child_ceiling": {
+          "effect_class": "land_gated",
+          "repo_access": "write",
+          "landing_policy": "main_gated",
+          "landing_destinations": [
+            "refs/heads/rogue"
+          ],
+          "preview_access": "none",
+          "egress_profile": "standard",
+          "github_api_access": "none"
+        }
+      },
+      "expected": {
+        "decision": "reject",
+        "domain_key": "",
+        "error_code": "landing_gate_bypass_forbidden"
       }
     }
   ]
