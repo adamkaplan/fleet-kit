@@ -440,7 +440,7 @@ def check_priority_tier(args, engine, runner, now, repo=None, config=None):
     if pclass == "outage":
         kind = D["H"]["gates_caller_kind"](runner, now)
         by = kind[1] if len(kind) > 1 else "?"
-        ok = kind[0] == "person" or (kind[0] == "agent" and (kind[1] == "cos" or (len(kind) > 2 and str(kind[2]).startswith("chief-of-"))))
+        ok = kind[0] == "person" or (kind[0] == "agent" and (kind[1] == "cos" or (len(kind) > 2 and kind[2] == "chief-of-staff")))
         body = {"caller": by, "kind": kind[0], "priority_class": pclass}
         if not ok:
             D["_audit"](engine, "cloud.outage_refused", getattr(args, "name", "?"), body)
@@ -758,10 +758,11 @@ def ensure_switchboard_auth_file(env=None, fetch_secret=None):
     os.replace(tmp, path)
     return path
 
-FLOOR_SESSION_SUBROUTE_RE = re.compile(r"^/v1/floor/sessions/([A-Za-z0-9_.-]{1,128})/(findings|console)$")
+FLOOR_SESSION_SUBROUTE_RE = re.compile(r"\A/v1/floor/sessions/(?!\.\.?(?:/|\Z))([A-Za-z0-9_.-]{1,128})/(findings|console)\Z")
 CALLER_KIND_RELAY = "relay"
 CALLER_KIND_COS = "cos"
 CALLER_KIND_AGENT = "agent"
+COS_AGENT_NAMES = frozenset(("cos", "chief-of-staff"))
 OPERATOR_CALLER_KINDS = frozenset((CALLER_KIND_RELAY, CALLER_KIND_COS))
 ALL_CALLER_KINDS = frozenset((CALLER_KIND_RELAY, CALLER_KIND_COS, CALLER_KIND_AGENT))
 
@@ -800,7 +801,7 @@ def caller_kind_of(auth):
     agent = (auth or {}).get("agent") or ""
     if agent == "pane-relay":
         return CALLER_KIND_RELAY
-    if agent == "cos" or agent.startswith("chief-of-"):
+    if agent in COS_AGENT_NAMES:
         return CALLER_KIND_COS
     return CALLER_KIND_AGENT
 
@@ -834,9 +835,17 @@ def authorize_switchboard_v1_route(method, path, auth):
     return True, 200, None, canonical, kind
 
 
+def _header_ci(headers, name):
+    target = name.lower()
+    for k, v in (headers or {}).items():
+        if isinstance(k, str) and k.lower() == target:
+            return v
+    return None
+
+
 def handle_switchboard_v1(method, path, headers, body_bytes, expected_secret, state=None, artifact_put=None):
     """One request to the in-cluster switchboard: returns (status, body). The sender is the proxy-injected header's agent, never a body field."""
-    try: auth = verify_switchboard_auth((headers or {}).get("X-Switchboard-Auth"), expected_secret)
+    try: auth = verify_switchboard_auth(_header_ci(headers, "X-Switchboard-Auth"), expected_secret)
     except FloorError as err: return err.status, {"error": str(err)}
     allowed, status, err_msg, _, _ = authorize_switchboard_v1_route(method, path, auth)
     if not allowed:

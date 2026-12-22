@@ -68,6 +68,7 @@ class TestCloudSwitchboardRouteAuthz(Base):
         (self.state_dir / "held-sends.json").write_text(json.dumps({"secret_held": "PRIVATE_HELD_BODY"}), encoding="utf-8")
         (self.state_dir / "blocked-alert.json").write_text(json.dumps({"alert": "PRIVATE_ALERT_BODY"}), encoding="utf-8")
         self.sv.STATE_DIR = self.state_dir
+        self.sv.PANE_STATE_FILE = self.state_dir / "pane-state.json"
         self.sv.V1_STATE.clear()
         self.sv.V1_STATE.update({
             "state_dir": self.state_dir,
@@ -309,3 +310,133 @@ class TestCloudSwitchboardRouteAuthz(Base):
         st, shadow = self._req("GET", "/v1/shadow-status", agent="pane-relay")
         self.assertEqual(st, 200)
         self.assertIn("v1_state", shadow)
+
+    def test_lookalike_chief_names_refused_and_exact_chief_of_staff_persists_pane_state(self):
+        """Only exact 'cos' and 'chief-of-staff' are COS; look-alike 'chief-of-*' names are regular agents."""
+        for lookalike in ("chief-of-testing", "chief-of-staff-worker", "chief-of-"):
+            self.assertEqual(self.cf.caller_kind_of({"agent": lookalike}), self.cf.CALLER_KIND_AGENT)
+            for method, path, body in (
+                ("GET", "/v1/mode", None),
+                ("POST", "/v1/mode", {"mode": "active"}),
+                ("POST", "/v1/cloud-sync", {"records": {}}),
+                ("POST", "/v1/cloud-record", {"worker": "w-1", "record": {"a": 1}}),
+                ("POST", "/v1/pane-state", {"agents": {}, "at": 1}),
+                ("POST", "/v1/pane-command", {"action": "resume", "agent": "worker-one", "reason": "x"}),
+            ):
+                self.assertEqual(self._req(method, path, body, agent=lookalike)[0], 403, (lookalike, method, path))
+            st, shadow = self._req("GET", "/v1/shadow-status", agent=lookalike)
+            self.assertEqual(st, 200)
+            self.assertIn("v1_counts", shadow)
+            self.assertNotIn("v1_state", shadow)
+
+        # Exact 'chief-of-staff' persists pane-state through handle_on_v1_action (shared caller_kind_of)
+        saved_ref = dict(self.sv.ENGINE_REF)
+        try:
+            self.sv.ENGINE_REF.update({"engine": mock.Mock(discovery=None), "sb_mod": sb, "cf_mod": self.cf})
+            self.logs.clear()
+            self.sv.handle_on_v1_action("/v1/pane-state", {"agent": "chief-of-staff"}, {"agents": {"cos": {"status": "idle"}}}, self.sv.V1_STATE)
+            self.assertFalse(any(e.get("event") == "v1_pane_state_unauthorized" for e in self.logs))
+            self.assertTrue((self.state_dir / "pane-state.json").is_file())
+        finally:
+            self.sv.ENGINE_REF.clear()
+            self.sv.ENGINE_REF.update(saved_ref)
+
+    def test_floor_dot_segments_and_path_edge_cases_refused(self):
+        """Dot-segment session ids, trailing/double slashes, case variants, and URL-encoded paths fail closed."""
+        # Dot-segment session ids and trailing newline refused in both regexes
+        for bad_path in (
+            "/v1/floor/sessions/./findings",
+            "/v1/floor/sessions/../findings",
+            "/v1/floor/sessions/./console",
+            "/v1/floor/sessions/../console",
+            "/v1/mode/",
+            "/v1//mode",
+            "/v1/MODE",
+            "/v1/%6dode",
+        ):
+            self.assertEqual(self._req("GET", bad_path, agent="pane-relay")[0], 404, bad_path)
+        # Direct policy gate refuses leading double slash; over HTTP, BaseHTTPRequestHandler
+        # normalizes //v1/mode -> /v1/mode before dispatch so _authorize_v1 still refuses agents 403.
+        self.assertEqual(self.cf.authorize_switchboard_v1_route("GET", "//v1/mode", {"agent": "pane-relay"})[1], 404)
+        import socket
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+            sock.sendall(
+                f"GET //v1/mode HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Switchboard-Auth: {_auth_header('worker-one')}\r\nConnection: close\r\n\r\n".encode("utf-8")
+            )
+            first_line = sock.recv(4096).split(b"\r\n", 1)[0]
+        self.assertIn(b"403", first_line)
+        self.assertIsNone(self.cf.FLOOR_SESSION_SUBROUTE_RE.fullmatch("/v1/floor/sessions/ses_1/findings\n"))
+        self.assertIsNone(self.sv.FLOOR_ROUTE_RE.fullmatch("/v1/floor/sessions/ses_1/findings\n"))
+        # Query string stripped consistently: allowed for relay, 403 for agent
+        self.assertEqual(self._req("GET", "/v1/mode?x=1", agent="pane-relay")[0], 200)
+        self.assertEqual(self._req("GET", "/v1/mode?x=1", agent="worker-one")[0], 403)
+        # Lowercase X-Switchboard-Auth header accepted consistently in both server and handle_switchboard_v1
+        code, ans = self.cf.handle_switchboard_v1("GET", "/v1/mode", {"x-switchboard-auth": _auth_header("pane-relay")}, b"", SECRET, state={"mode": "shadow"})
+        self.assertEqual((code, ans), (200, {"mode": "shadow"}))
+
+    def test_unsupported_http_methods_refused_and_logged(self):
+        """PUT, DELETE, PATCH, OPTIONS, HEAD go through _authorize_v1 and log v1_route_refused."""
+        self.logs.clear()
+        for method in ("PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"):
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+            conn.request(method, "/v1/mode", headers={"X-Switchboard-Auth": _auth_header("pane-relay")})
+            resp = conn.getresponse()
+            resp.read()
+            status = resp.status
+            conn.close()
+            self.assertEqual(status, 405, method)
+        logged = {(e.get("method"), e.get("route"), e.get("caller"), e.get("status")) for e in self.logs if e.get("event") == "v1_route_refused"}
+        for method in ("PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"):
+            self.assertIn((method, "/v1/mode", "pane-relay", 405), logged)
+
+    def test_ast_completeness_every_v1_route_registered_and_gated(self):
+        """AST guard: every /v1 route in both files is in SWITCHBOARD_V1_ROUTE_POLICY, and only /healthz precedes _authorize_v1."""
+        import ast
+
+        def collect_v1_routes(fn_node):
+            found = set()
+            for node in ast.walk(fn_node):
+                if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.startswith("/v1/"):
+                    found.add(node.value)
+            return found
+
+        sv_tree = ast.parse((REPO_ROOT / "tools" / "in-cluster-switchboard-server").read_text(encoding="utf-8"))
+        cf_tree = ast.parse((REPO_ROOT / "bin" / "cloud_floor.py").read_text(encoding="utf-8"))
+
+        policy_routes = {route for _, route in self.cf.SWITCHBOARD_V1_ROUTE_POLICY}
+        # 1. Check handle_switchboard_v1 routes in bin/cloud_floor.py
+        handle_fn = next(n for n in ast.walk(cf_tree) if isinstance(n, ast.FunctionDef) and n.name == "handle_switchboard_v1")
+        for r in collect_v1_routes(handle_fn):
+            self.assertIn(r, policy_routes, f"bin/cloud_floor.py handle_switchboard_v1 route {r} missing from SWITCHBOARD_V1_ROUTE_POLICY")
+
+        # 2. Check do_GET and do_POST in tools/in-cluster-switchboard-server
+        make_fn = next(n for n in ast.walk(sv_tree) if isinstance(n, ast.FunctionDef) and n.name == "make_http_server")
+        do_get = next(n for n in ast.walk(make_fn) if isinstance(n, ast.FunctionDef) and n.name == "do_GET")
+        do_post = next(n for n in ast.walk(make_fn) if isinstance(n, ast.FunctionDef) and n.name == "do_POST")
+
+        for fn in (do_get, do_post):
+            for r in collect_v1_routes(fn):
+                if r == "/v1/floor/":
+                    # prefix check for Floor proxy subroutes; all concrete Floor routes are registered
+                    self.assertTrue(any(p.startswith("/v1/floor/") for p in policy_routes))
+                else:
+                    self.assertIn(r, policy_routes, f"in-cluster-switchboard-server {fn.name} route {r} missing from SWITCHBOARD_V1_ROUTE_POLICY")
+
+        # 3. Verify _authorize_v1 runs first in do_POST and only /healthz precedes _authorize_v1 in do_GET
+        def is_authorize_assign(stmt):
+            return (
+                isinstance(stmt, ast.Assign)
+                and isinstance(stmt.value, ast.Call)
+                and isinstance(stmt.value.func, ast.Attribute)
+                and stmt.value.func.attr == "_authorize_v1"
+            )
+
+        self.assertTrue(is_authorize_assign(do_post.body[0]), "do_POST must call _authorize_v1 as its first statement")
+        get_auth_idx = next((i for i, s in enumerate(do_get.body) if is_authorize_assign(s)), None)
+        self.assertIsNotNone(get_auth_idx, "do_GET must call _authorize_v1")
+        pre_routes = set()
+        for stmt in do_get.body[:get_auth_idx]:
+            for node in ast.walk(stmt):
+                if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.startswith("/"):
+                    pre_routes.add(node.value)
+        self.assertEqual(pre_routes, {"/healthz"}, f"Only /healthz may precede _authorize_v1 in do_GET, found: {pre_routes}")

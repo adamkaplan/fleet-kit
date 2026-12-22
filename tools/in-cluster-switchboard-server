@@ -677,7 +677,8 @@ def handle_on_v1_action(route_path, auth, body, state):
     try:
         if route_path == "/v1/pane-state":
             # Enforce caller authorization before any state mutation (R-SEC-8, ReceiverContinuity.lean).
-            if auth.get("agent") not in ("pane-relay", "cos"):
+            allowed_op = (cf_mod.caller_kind_of(auth) in cf_mod.OPERATOR_CALLER_KINDS) if cf_mod is not None else (auth.get("agent") in ("pane-relay", "cos", "chief-of-staff"))
+            if not allowed_op:
                 log_line("v1_pane_state_unauthorized", agent=str(auth.get("agent") or "")[:40])
                 return
             if isinstance(body.get("agents"), dict):
@@ -1963,7 +1964,7 @@ def verify_mode_agreement(state_dir=STATE_DIR, env=None, app_root=APP_ROOT):
 
 
 FLOOR_HTTP_URL = os.environ.get("FLOOR_HTTP_URL", "http://floor-controller.cw.svc.cluster.local:8080").rstrip("/")
-FLOOR_ROUTE_RE = re.compile(r"^/v1/floor/sessions(?:/([A-Za-z0-9_.-]{1,128})/(?:findings|console))?$")
+FLOOR_ROUTE_RE = re.compile(r"\A/v1/floor/sessions(?:/(?!\.\.?(?:/|\Z))([A-Za-z0-9_.-]{1,128})/(?:findings|console))?\Z")
 FLOOR_BODY_CAP = 256 * 1024
 FLOOR_LIMIT_MAX = 200
 
@@ -2027,7 +2028,8 @@ def make_http_server(sb_mod, cf_mod, expected_secret, host="0.0.0.0", port=8080)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
-            self.wfile.write(raw)
+            if getattr(self, "command", None) != "HEAD":
+                self.wfile.write(raw)
 
         def _authorize_v1(self, method):
             """Single pre-handler gate: authenticate and authorize every /v1 route against SWITCHBOARD_V1_ROUTE_POLICY.
@@ -2240,6 +2242,15 @@ def make_http_server(sb_mod, cf_mod, expected_secret, host="0.0.0.0", port=8080)
                 log_line("mode_changed", mode=SHADOW_SUMMARY["mode"])
             log_line("v1_request", method="POST", path=path, status=code)
             return self._send(code, ans)
+
+        def _refuse_unsupported_method(self):
+            self._authorize_v1(self.command)
+
+        do_PUT = _refuse_unsupported_method
+        do_DELETE = _refuse_unsupported_method
+        do_PATCH = _refuse_unsupported_method
+        do_OPTIONS = _refuse_unsupported_method
+        do_HEAD = _refuse_unsupported_method
 
         def log_message(self, fmt, *args):
             pass
