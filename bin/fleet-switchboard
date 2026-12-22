@@ -5825,6 +5825,7 @@ ADOPT_BY_DAEMON = "the switchboard"
 BOSS_READ_SITES = {
     "bin/cloud_worker.py:_final_message": "a cloud worker's own endpoint record (not a discovered agent): its reports_to is read from the record the retire already holds and validated as an agent name; only the address of the one final message",
     "bin/cloud_floor.py:floor_watch_sync": "a Floor worker's own endpoint record (not a discovered agent): its reports_to is the address of the one terminal done/failed wake",
+    "bin/cloud_floor.py:deliver_fn": "a generic-exec Floor worker's own cloud record (not a discovered agent): its reports_to is the address of the one durable result wake (falling back to chief-of-staff)",
     "bin/fleet-switchboard:headless_target": "a retired worker is not discovered: its STORED metadata (boss record applied), resolved through `resolve_boss`, as `reattach_caller_problem` does",
     "bin/lost_worker.py:_losses": "a cloud worker is not discovered: the launching lane is the `reports_to` text of its own cloud record, only the address of an alert (the loss is told to the Chief of Staff too)",
     "bin/push_watch.py:run_pass": "a cloud worker is not discovered: the launching lane is the `reports_to` text of its own cloud record, only the address of a push item (the item is told to that lane and nobody else)",
