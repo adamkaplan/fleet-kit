@@ -1,19 +1,23 @@
-"""Pure Azure Queue + Blob transport and laptop receipt loop for generic execution (`workspec.v1`).
+r"""Thin, fail-closed Azure Queue + Blob transport for laptop generic execution (`workspec.v1`).
 
-The laptop talks ONLY to Azure Queue + Blob storage using the owner's own sign-in
-(zero cloud switchboard relay, zero shared-secret trust boundary, zero new credentials):
+Implements the exact same transport interface as `ExecHttpTransport` so the existing
+reviewed `SupervisorLoop`, `SupervisorReceiptStore`, cross-process lock, `ExecHttpClient`,
+and `fleetkit.exec_client.lifecycle` helpers run directly on top of Azure Queue + Blob
+with the owner's own Azure sign-in (zero cloud switchboard changes, zero new credentials):
   - Submit: `workspec.envelope.v1` `op="admit"` (inline <= 60 KiB base64, else `spec_blob` + `spec_blob_sha256`),
     single attempt; never blind-retries.
   - Cancel: `workspec.envelope.v1` `op="cancel"` with one stable deterministic `operation_id`,
     single attempt; returns `outcome="unknown"` until Blob lookup confirms `cancelled`.
   - Lookup: `GET <blob_url>/work/by-key/<sha256(key)>.json`; 404 -> `lookup_status="pending_or_unknown"`.
-  - Receipts: paginated Azure Blob XML listing of `work/receipts/<sha256(sup_id)>/<seq:020d>.json`,
-    strict owner/supervisor binding, damaged record quarantine (visible & unacked without hiding later records),
-    Queue `op="ack"` (idempotent resend on lost ack), `work/acks/<sha256(sup_id)>.json` cursor confirmation,
-    and local `SupervisorReceiptStore` archival/pruning after each ack.
+  - Pending receipts: reads & verifies `work/cursors/<sha256(sup_id)>.json` (supervisor_id match),
+    lists ONLY entries AFTER `last_acked_seq` with exact `^{prefix}([0-9]{20})\.json$` names,
+    fails closed on truncated listing, stops the pass on sign-in/network `TransportError`,
+    and quarantines only truly damaged (`CodecError`) records.
+  - Ack: enqueues flat 8-key `workspec.envelope.v1` `op="ack"` and returns `queued=True, acked=False`
+    ("sent, not confirmed"; confirmation comes from `work/cursors/<sha256(sup_id)>.json`).
   - Artifacts: `GET <artifacts_blob_url>/{work_id}/{sha256}-{safe_rel}` via owner's Azure AD sign-in
-    (`https://storage.azure.com/`), pinned to `*.blob.core.windows.net` (matching storage account host),
-    never storing/logging tokens, never running `az login`, with `PendingArtifactQueue` retry after sign-in refresh.
+    (`https://storage.azure.com/`), pinned to `*.blob.core.windows.net` (port 443 only, same storage account),
+    never storing/logging tokens, never running `az login`, verifying `sha256` and `bytes`.
 """
 from __future__ import annotations
 
@@ -25,15 +29,12 @@ import os
 import re
 import socket
 import ssl
-import stat
 import subprocess
-import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
-from pathlib import Path
 from typing import Callable
 
 from fleetkit.exec_client.codec import (
@@ -42,6 +43,7 @@ from fleetkit.exec_client.codec import (
     CodecError,
     blob_ack_cursor_path,
     blob_lookup_path_for_key,
+    blob_receipt_path,
     blob_receipt_prefix,
     make_ack_envelope,
     make_queue_ack_envelope,
@@ -74,20 +76,14 @@ from fleetkit.exec_client.http_transport import (
     _read_bounded,
     validate_base_url,
 )
-from fleetkit.exec_client.kernel import decide_delivery_ack
-from fleetkit.exec_client.lifecycle import fetch_and_save_receipt_artifact, format_exec_result_wake
-from fleetkit.exec_client.supervisor import SupervisorReceiptStore
 
 QUEUE_INLINE_BASE64_LIMIT = 60 * 1024
 AZURE_STORAGE_API_VERSION = "2020-10-02"
 AZURE_STORAGE_RESOURCE = "https://storage.azure.com/"
-_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _AZURE_QUEUE_HOST_RE = re.compile(r"^[a-z0-9]{3,24}\.queue\.core\.windows\.net$")
 _AZURE_BLOB_HOST_RE = re.compile(r"^[a-z0-9]{3,24}\.blob\.core\.windows\.net$")
-_RECEIPT_SEQ_RE = re.compile(r"/([0-9]{1,20})\.json$")
 _RETRYABLE_HTTP_STATUS = frozenset({429, 502, 503, 504})
 MAX_LIST_PAGES = 100
-MAX_PENDING_ARTIFACTS = 500
 
 
 def exec_queue_enabled(env=None) -> bool:
@@ -103,6 +99,8 @@ def _validate_storage_url(raw_url: str, *, kind: str) -> tuple[str, str]:
     host = (parsed.hostname or "").strip().lower()
     if _is_loopback_host(host):
         return clean, f"loopback:{host}:{parsed.port or ''}"
+    if parsed.port is not None and parsed.port != 443:
+        raise TransportError("untrusted_storage_host", f"non-443 port forbidden on Azure Storage {kind} endpoint")
     pattern = _AZURE_QUEUE_HOST_RE if kind == "queue" else _AZURE_BLOB_HOST_RE
     if not pattern.fullmatch(host):
         raise TransportError(
@@ -195,10 +193,10 @@ def _xml_queue_message(payload_dict: dict) -> tuple[bytes, int]:
     return xml, len(b64)
 
 
-def stable_cancel_operation_id(work_id: str, idempotency_key: str = "") -> str:
-    """Deterministic stable cancel operation_id for `(work_id, idempotency_key)`."""
+def stable_cancel_operation_id(work_id: str) -> str:
+    """Deterministic stable cancel operation_id derived solely from `work_id`."""
     wid = validate_idempotency_key(work_id)
-    digest = hashlib.sha256(f"cancel\0{wid}\0{idempotency_key}".encode("utf-8")).hexdigest()[:24]
+    digest = hashlib.sha256(f"cancel\0{wid}".encode("utf-8")).hexdigest()[:24]
     return f"op_cancel_{digest}"
 
 
@@ -220,8 +218,20 @@ def _parse_blob_list_xml(raw: bytes) -> tuple[list[str], str]:
     return names, next_marker
 
 
+def _bucket_prefixes_after(after_seq: int) -> list[str]:
+    """Return 17-digit (1,000-seq bucket) prefixes starting at `after_seq + 1` (plus the next bucket).
+
+    Uses real Azure Blob `List Blobs` (`prefix=...`) without ever scanning older 1,000-seq buckets
+    retained under 7-day GC, while still detecting sequence gaps and crossing bucket boundaries.
+    """
+    next_seq = max(1, int(after_seq) + 1)
+    cur_bucket = next_seq // 1000
+    next_bucket = cur_bucket + 1
+    return [f"{cur_bucket:017d}", f"{next_bucket:017d}"]
+
+
 class ExecQueueBlobTransport:
-    """Pinned Azure Queue + Blob transport compatible with `ExecHttpClient` and `fleetkit.exec_client.lifecycle`."""
+    """Thin Azure Queue + Blob transport implementing the `SupervisorLoop` & `ExecHttpClient` interface."""
 
     def __init__(
         self,
@@ -232,6 +242,8 @@ class ExecQueueBlobTransport:
         queue_sas_provider: Callable[[], str] | None = None,
         blob_sas_provider: Callable[[], str] | None = None,
         azure_token_provider: Callable[[], str] | None = None,
+        page_size: int = 50,
+        max_list_pages: int = MAX_LIST_PAGES,
         timeout_s: float = DEFAULT_TIMEOUT_S,
         max_request_bytes: int = DEFAULT_MAX_REQUEST_BYTES,
         max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
@@ -269,6 +281,8 @@ class ExecQueueBlobTransport:
         self._queue_sas_provider = queue_sas_provider
         self._blob_sas_provider = blob_sas_provider
         self._azure_token_provider = azure_token_provider
+        self._page_size = max(1, min(int(page_size), 500))
+        self._max_list_pages = max(1, int(max_list_pages))
         self._timeout_s = float(timeout_s)
         self._max_request_bytes = int(max_request_bytes)
         self._max_response_bytes = int(max_response_bytes)
@@ -391,7 +405,6 @@ class ExecQueueBlobTransport:
         *,
         extra_query: dict[str, str] | None = None,
     ) -> tuple[str, dict[str, str], bool]:
-        """Build URL and headers using SAS (if provided) else owner's Azure AD bearer token. Returns `(url, headers, used_bearer)`."""
         sas = _clean_sas(sas_provider)
         clean_path = ("/" + path.lstrip("/")) if path else ""
         query_parts = []
@@ -442,12 +455,14 @@ class ExecQueueBlobTransport:
         try:
             if blob_upload is not None:
                 blob_path, blob_bytes = blob_upload
-                put_url, put_hdrs, _ = self._with_sas_or_bearer(self._blob_url, "/" + blob_path, self._blob_sas_provider)
+                put_url, put_hdrs, put_bearer = self._with_sas_or_bearer(self._blob_url, "/" + blob_path, self._blob_sas_provider)
                 put_hdrs.update({
                     "x-ms-blob-type": "BlockBlob",
                     "Content-Type": "application/json",
                 })
                 put_status, _ = self._http_once("PUT", put_url, body=blob_bytes, headers=put_hdrs)
+                if put_status in (401, 403) and put_bearer:
+                    raise TransportError("azure_login_expired", "Azure sign-in expired or unauthorized for spec blob; run az login", status_code=put_status)
                 if put_status not in (200, 201):
                     return {
                         "outcome": "indeterminate",
@@ -458,9 +473,11 @@ class ExecQueueBlobTransport:
                         "error_code": "ambiguous_dispatch_no_replay",
                         "reason": f"blob_put_status_{put_status}",
                     }
-            q_url, q_hdrs, _ = self._with_sas_or_bearer(self._queue_url, "/messages", self._queue_sas_provider)
+            q_url, q_hdrs, q_bearer = self._with_sas_or_bearer(self._queue_url, "/messages", self._queue_sas_provider)
             q_hdrs["Content-Type"] = "application/xml"
             status, _ = self._http_once("POST", q_url, body=xml_bytes, headers=q_hdrs)
+            if status in (401, 403) and q_bearer:
+                raise TransportError("azure_login_expired", "Azure sign-in expired or unauthorized for queue submit; run az login", status_code=status)
         except TransportError as err:
             if err.code in ("request_too_large", "token_unavailable", "azure_login_expired"):
                 raise
@@ -514,15 +531,10 @@ class ExecQueueBlobTransport:
                 "result_id": "",
             })
         if status in (401, 403) and used_bearer:
-            raise TransportError(
-                "azure_login_expired",
-                "Azure sign-in expired or unauthorized for lookup blob; run az login",
-                status_code=status,
-            )
+            raise TransportError("azure_login_expired", "Azure sign-in expired or unauthorized for lookup blob; run az login", status_code=status)
         if status != 200:
             raise TransportError("transport_http_error", f"blob lookup failed with HTTP {status}", status_code=status)
-        parsed = parse_strict_json(raw)
-        return validate_lookup_response(parsed)
+        return validate_lookup_response(parse_strict_json(raw))
 
     def cancel_admission(
         self,
@@ -532,14 +544,17 @@ class ExecQueueBlobTransport:
         idempotency_key: str = "",
     ) -> dict:
         """Enqueue `workspec.envelope.v1` `op="cancel"` with one stable `operation_id` (single attempt)."""
+        del idempotency_key  # cancel key is derived strictly from work_id to avoid caller drift
         wid = validate_idempotency_key(work_id)
-        op_id = validate_idempotency_key(operation_id) if operation_id else stable_cancel_operation_id(wid, idempotency_key)
+        op_id = validate_idempotency_key(operation_id) if operation_id else stable_cancel_operation_id(wid)
         env = make_queue_cancel_envelope(wid, op_id)
         xml_bytes, _ = _xml_queue_message(env)
-        q_url, q_hdrs, _ = self._with_sas_or_bearer(self._queue_url, "/messages", self._queue_sas_provider)
+        q_url, q_hdrs, q_bearer = self._with_sas_or_bearer(self._queue_url, "/messages", self._queue_sas_provider)
         q_hdrs["Content-Type"] = "application/xml"
         try:
             status, _ = self._http_once("POST", q_url, body=xml_bytes, headers=q_hdrs)
+            if status in (401, 403) and q_bearer:
+                raise TransportError("azure_login_expired", "Azure sign-in expired or unauthorized for queue cancel; run az login", status_code=status)
         except TransportError as err:
             if err.code in ("request_too_large", "token_unavailable", "azure_login_expired"):
                 raise
@@ -566,46 +581,8 @@ class ExecQueueBlobTransport:
             "reason": "cancel_enqueued_pending_lookup" if status in (200, 201) else f"queue_cancel_status_{status}",
         }
 
-    def list_receipt_blobs(self, supervisor_id: str, *, page_size: int = 50) -> list[tuple[int, str]]:
-        """List published receipt blobs under `work/receipts/<sha256(sup_id)>/` in paginated ascending `seq` order."""
-        prefix = blob_receipt_prefix(supervisor_id)
-        limit = max(1, min(int(page_size), 500))
-        marker = ""
-        found: list[tuple[int, str]] = []
-        for _ in range(MAX_LIST_PAGES):
-            q = {"restype": "container", "comp": "list", "prefix": prefix, "maxresults": str(limit)}
-            if marker:
-                q["marker"] = marker
-            url, hdrs, used_bearer = self._with_sas_or_bearer(self._blob_url, "", self._blob_sas_provider, extra_query=q)
-            status, raw = self._http_idempotent("GET", url, headers=hdrs)
-            if status in (401, 403) and used_bearer:
-                raise TransportError("azure_login_expired", "Azure sign-in expired or unauthorized for blob list; run az login", status_code=status)
-            if status != 200:
-                raise TransportError("transport_http_error", f"blob list failed with HTTP {status}", status_code=status)
-            names, next_marker = _parse_blob_list_xml(raw)
-            for name in names:
-                m = _RECEIPT_SEQ_RE.search(name)
-                if m:
-                    found.append((int(m.group(1)), name))
-            if not next_marker:
-                break
-            marker = next_marker
-        found.sort(key=lambda item: item[0])
-        return found
-
-    def fetch_receipt_blob_raw(self, blob_path: str) -> bytes:
-        """Fetch raw bytes of a published receipt blob."""
-        url, hdrs, used_bearer = self._with_sas_or_bearer(self._blob_url, "/" + blob_path.lstrip("/"), self._blob_sas_provider)
-        hdrs["Accept"] = "application/json"
-        status, raw = self._http_idempotent("GET", url, headers=hdrs)
-        if status in (401, 403) and used_bearer:
-            raise TransportError("azure_login_expired", "Azure sign-in expired or unauthorized for receipt blob; run az login", status_code=status)
-        if status != 200:
-            raise TransportError("not_found" if status == 404 else "transport_http_error", f"receipt blob fetch failed with HTTP {status}", status_code=status)
-        return raw
-
     def read_ack_cursor(self, supervisor_id: str) -> dict:
-        """Read `work/acks/<sha256(sup_id)>.json`; 404 returns a zero cursor (`last_acked_seq=0, active_generation=0`)."""
+        """Read `work/cursors/<sha256(sup_id)>.json` and verify `supervisor_id` matches fail-closed."""
         sup = validate_supervisor_id(supervisor_id)
         path = blob_ack_cursor_path(sup)
         url, hdrs, used_bearer = self._with_sas_or_bearer(self._blob_url, "/" + path, self._blob_sas_provider)
@@ -624,19 +601,130 @@ class ExecQueueBlobTransport:
             raise TransportError("azure_login_expired", "Azure sign-in expired or unauthorized for ack cursor; run az login", status_code=status)
         if status != 200:
             raise TransportError("transport_http_error", f"ack cursor fetch failed with HTTP {status}", status_code=status)
-        return validate_ack_cursor(parse_strict_json(raw))
+        cursor = validate_ack_cursor(parse_strict_json(raw))
+        if cursor["supervisor_id"] != sup:
+            raise CodecError("unauthorized_origin", "ack cursor supervisor_id does not match requested supervisor")
+        return cursor
 
-    def enqueue_ack(self, ack_envelope: dict) -> dict:
-        """Enqueue `workspec.envelope.v1` `op="ack"` on the Azure Queue (idempotent; safe to resend with identical content)."""
-        q_env = make_queue_ack_envelope(ack_envelope)
+    def list_receipt_seqs_after(self, supervisor_id: str, *, after_seq: int = 0) -> list[int]:
+        """List exact receipt sequence numbers strictly > `after_seq`; fails closed on truncated listing."""
+        sup = validate_supervisor_id(supervisor_id)
+        base_prefix = blob_receipt_prefix(sup)
+        exact_re = re.compile(r"^" + re.escape(base_prefix) + r"([0-9]{20})\.json$")
+        seqs: set[int] = set()
+        pages_used = 0
+
+        for digit_prefix in _bucket_prefixes_after(after_seq):
+            prefix = base_prefix + digit_prefix
+            marker = ""
+            while True:
+                if pages_used >= self._max_list_pages:
+                    raise TransportError("blob_list_truncated", "receipt blob listing exceeded maximum page bound")
+                q = {"restype": "container", "comp": "list", "prefix": prefix, "maxresults": str(self._page_size)}
+                if marker:
+                    q["marker"] = marker
+                url, hdrs, used_bearer = self._with_sas_or_bearer(self._blob_url, "", self._blob_sas_provider, extra_query=q)
+                status, raw = self._http_idempotent("GET", url, headers=hdrs)
+                pages_used += 1
+                if status in (401, 403) and used_bearer:
+                    raise TransportError("azure_login_expired", "Azure sign-in expired or unauthorized for blob list; run az login", status_code=status)
+                if status != 200:
+                    raise TransportError("transport_http_error", f"blob list failed with HTTP {status}", status_code=status)
+                names, next_marker = _parse_blob_list_xml(raw)
+                for name in names:
+                    m = exact_re.fullmatch(name)
+                    if not m:
+                        continue
+                    seq = int(m.group(1))
+                    if seq > after_seq:
+                        seqs.add(seq)
+                if not next_marker:
+                    break
+                marker = next_marker
+        return sorted(seqs)
+
+    def _fetch_receipt_blob_raw(self, supervisor_id: str, seq: int) -> bytes:
+        path = blob_receipt_path(supervisor_id, seq)
+        url, hdrs, used_bearer = self._with_sas_or_bearer(self._blob_url, "/" + path, self._blob_sas_provider)
+        hdrs["Accept"] = "application/json"
+        status, raw = self._http_idempotent("GET", url, headers=hdrs)
+        if status in (401, 403) and used_bearer:
+            raise TransportError("azure_login_expired", "Azure sign-in expired or unauthorized for receipt blob; run az login", status_code=status)
+        if status != 200:
+            raise TransportError("not_found" if status == 404 else "transport_http_error", f"receipt blob fetch failed with HTTP {status}", status_code=status)
+        return raw
+
+    def fetch_pending_receipts_with_quarantine(self, *, supervisor_id: str | None = None) -> tuple[list[dict], list[dict]]:
+        """Read cursor, list receipts AFTER `last_acked_seq`, propagate `TransportError`, quarantine only `CodecError`."""
+        sup = validate_supervisor_id(supervisor_id)
+        cursor = self.read_ack_cursor(sup)
+        seqs = self.list_receipt_seqs_after(sup, after_seq=int(cursor["last_acked_seq"]))
+        valid: list[dict] = []
+        quarantined: list[dict] = []
+        for idx, seq in enumerate(seqs):
+            # Sign-in or network errors propagate to stop the pass with one clear message.
+            raw = self._fetch_receipt_blob_raw(sup, seq)
+            try:
+                parsed = parse_strict_json(raw)
+                rcpt = validate_result_receipt(parsed)
+                if int(rcpt["seq"]) != seq:
+                    raise CodecError("invalid_ack_sequence", "receipt seq does not match blob path seq")
+                valid.append(rcpt)
+            except CodecError as err:
+                quarantined.append({
+                    "index": idx,
+                    "error_code": err.code,
+                    "seq": seq,
+                    "result_id": "",
+                    "work_id": "",
+                })
+        valid.sort(key=lambda r: int(r["seq"]))
+        return valid, quarantined
+
+    def fetch_pending_receipts(self, *, supervisor_id: str | None = None) -> list[dict]:
+        """Fetch unacked `ResultReceipt v1` records via Blob; raises on any quarantined damaged record."""
+        valid, quarantined = self.fetch_pending_receipts_with_quarantine(supervisor_id=supervisor_id)
+        if quarantined:
+            raise CodecError(quarantined[0]["error_code"], "invalid receipt in pending blob receipts")
+        return valid
+
+    def ack_receipt(
+        self,
+        *,
+        supervisor_id: str,
+        supervisor_generation: int,
+        result_id: str,
+        work_id: str,
+        seq: int,
+        disposition: str,
+    ) -> dict:
+        """Enqueue flat 8-key `op="ack"` on Azure Queue; returns `queued=True, acked=False` (sent, not confirmed)."""
+        ack_env = make_ack_envelope(
+            supervisor_id=supervisor_id,
+            supervisor_generation=supervisor_generation,
+            result_id=result_id,
+            work_id=work_id,
+            seq=seq,
+            disposition=disposition,
+        )
+        q_env = make_queue_ack_envelope(ack_env)
         xml_bytes, _ = _xml_queue_message(q_env)
-        q_url, q_hdrs, _ = self._with_sas_or_bearer(self._queue_url, "/messages", self._queue_sas_provider)
+        q_url, q_hdrs, q_bearer = self._with_sas_or_bearer(self._queue_url, "/messages", self._queue_sas_provider)
         q_hdrs["Content-Type"] = "application/xml"
-        try:
-            status, _ = self._http_once("POST", q_url, body=xml_bytes, headers=q_hdrs)
-        except TransportError as err:
-            return {"queued": False, "status_code": err.status_code, "error_code": err.code}
-        return {"queued": status in (200, 201), "status_code": status, "error_code": "" if status in (200, 201) else f"queue_ack_status_{status}"}
+        status, _ = self._http_once("POST", q_url, body=xml_bytes, headers=q_hdrs)
+        if status in (401, 403) and q_bearer:
+            raise TransportError("azure_login_expired", "Azure sign-in expired or unauthorized for queue ack; run az login", status_code=status)
+        if status in (200, 201):
+            return {
+                "acked": False,
+                "queued": True,
+                "idempotent": False,
+                "decision": "queued",
+                "new_cursor": 0,
+                "error_code": "",
+                "status_code": status,
+            }
+        raise TransportError("transport_http_error", f"queue ack failed with HTTP {status}", status_code=status)
 
     def fetch_work_artifact(
         self,
@@ -672,263 +760,3 @@ class ExecQueueBlobTransport:
         if len(raw) != expected_bytes or hashlib.sha256(raw).hexdigest() != expected_sha256:
             raise CodecError("invalid_brief_digest", "fetched artifact sha256 or byte length mismatch")
         return raw
-
-
-class PendingArtifactQueue:
-    """Durable private `0o600` retry queue for failed artifact fetches (e.g. after expired `az login`)."""
-
-    def __init__(self, path: str | Path):
-        self.path = Path(path)
-
-    def _load(self) -> list[dict]:
-        if not self.path.is_file():
-            return []
-        try:
-            st = os.lstat(str(self.path))
-            if not stat.S_ISREG(st.st_mode) or st.st_size > 1024 * 1024:
-                return []
-            doc = json.loads(self.path.read_text(encoding="utf-8"))
-            if isinstance(doc, dict) and isinstance(doc.get("pending"), list):
-                return [x for x in doc["pending"] if isinstance(x, dict)]
-        except (OSError, ValueError):
-            pass
-        return []
-
-    def _save(self, items: list[dict]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        os.chmod(str(self.path.parent), 0o700)
-        bounded = items[-MAX_PENDING_ARTIFACTS:]
-        fd, tmp = tempfile.mkstemp(prefix=".pending-arts-", dir=str(self.path.parent))
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump({"pending": bounded}, fh, indent=2, sort_keys=True)
-                fh.write("\n")
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.chmod(tmp, 0o600)
-            os.replace(tmp, str(self.path))
-        except BaseException:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
-
-    def list_entries(self) -> list[dict]:
-        return self._load()
-
-    def add(self, rcpt: dict, artifact: dict, error_code: str) -> None:
-        items = self._load()
-        key = (str(rcpt.get("result_id") or ""), str(artifact.get("path") or ""))
-        items = [x for x in items if (str(x.get("result_id") or ""), str((x.get("artifact") or {}).get("path") or "")) != key]
-        items.append({
-            "work_id": str(rcpt.get("work_id") or ""),
-            "result_id": str(rcpt.get("result_id") or ""),
-            "artifact": dict(artifact),
-            "error": str(error_code or ""),
-        })
-        self._save(items)
-
-    def remove(self, result_id: str, artifact_path: str) -> None:
-        items = self._load()
-        kept = [x for x in items if not (str(x.get("result_id") or "") == result_id and str((x.get("artifact") or {}).get("path") or "") == artifact_path)]
-        if len(kept) != len(items):
-            self._save(kept)
-
-
-class ExecBlobReceiptLoop:
-    """Laptop-only Blob receipt loop: paginated list -> durable store -> wake -> artifact fetch -> queue ack -> archive."""
-
-    def __init__(
-        self,
-        *,
-        transport: ExecQueueBlobTransport,
-        store: SupervisorReceiptStore,
-        owner: str,
-        supervisor_id: str,
-        artifacts_dir: str | Path,
-        pending_artifacts: PendingArtifactQueue | None = None,
-        on_deliver: Callable[[dict, str, str], None] | None = None,
-        page_size: int = 50,
-    ):
-        self.transport = transport
-        self.store = store
-        self.owner = str(owner).strip()
-        self.supervisor_id = validate_supervisor_id(supervisor_id)
-        if not self.owner:
-            raise CodecError("unauthorized_origin", "configured owner must be non-empty")
-        self.artifacts_dir = Path(artifacts_dir)
-        self.pending_artifacts = pending_artifacts or PendingArtifactQueue(self.artifacts_dir.parent / "exec-pending-artifacts.json")
-        self.on_deliver = on_deliver
-        self.page_size = max(1, int(page_size))
-
-    def retry_pending_artifacts(self) -> list[dict]:
-        """Retry previously failed artifact fetches (e.g. after owner refreshes `az login`)."""
-        succeeded: list[dict] = []
-        for entry in self.pending_artifacts.list_entries():
-            rcpt_stub = {"work_id": entry.get("work_id", ""), "result_id": entry.get("result_id", "")}
-            art = entry.get("artifact")
-            if not isinstance(art, dict):
-                continue
-            saved = fetch_and_save_receipt_artifact(
-                transport=self.transport,
-                rcpt=rcpt_stub,
-                dest_dir=self.artifacts_dir,
-                artifact=art,
-            )
-            if saved.get("fetched"):
-                self.pending_artifacts.remove(str(entry.get("result_id") or ""), str(art.get("path") or ""))
-                succeeded.append(saved)
-        return succeeded
-
-    def _archive_confirmed_acks(self, remote_last_acked: int, active_gen: int) -> int:
-        archived = 0
-        if remote_last_acked <= 0:
-            return 0
-        for entry in list(self.store.pending_entries(self.owner, self.supervisor_id)):
-            rcpt = entry.get("receipt") or {}
-            seq = int(rcpt.get("seq") or 0)
-            if 0 < seq <= remote_last_acked:
-                disp = str(entry.get("disposition") or "accepted")
-                gen = max(active_gen, int(rcpt.get("supervisor_generation") or 1))
-                self.store.commit_remote_ack(
-                    owner=self.owner,
-                    supervisor_id=self.supervisor_id,
-                    seq=seq,
-                    ack_gen=gen,
-                    disposition=disp,
-                    new_last_acked_seq=remote_last_acked,
-                )
-                archived += 1
-        return archived
-
-    def poll_once(self) -> dict:
-        """Run one durable poll pass: sync remote ack cursor, archive, retry pending artifacts, read/deliver/ack new receipts."""
-        cursor = self.transport.read_ack_cursor(self.supervisor_id)
-        remote_last_acked = int(cursor.get("last_acked_seq") or 0)
-        active_gen = int(cursor.get("active_generation") or 0)
-
-        archived = self._archive_confirmed_acks(remote_last_acked, active_gen)
-        retried_artifacts = self.retry_pending_artifacts()
-
-        blob_entries = self.transport.list_receipt_blobs(self.supervisor_id, page_size=self.page_size)
-        quarantined: list[dict] = []
-        delivered_seqs: list[int] = []
-        acked_seqs: list[int] = []
-        errors: list[str] = []
-
-        ack_cursor = max(remote_last_acked, self.store.last_acked_seq(self.owner, self.supervisor_id))
-        gap_hit = False
-
-        for seq, blob_path in blob_entries:
-            if seq <= remote_last_acked:
-                continue
-            if seq > ack_cursor + 1:
-                gap_hit = True
-            # Fetch and strictly validate each receipt blob; a damaged record is quarantined & visible
-            # without hiding subsequent valid records or acking past the gap.
-            try:
-                raw = self.transport.fetch_receipt_blob_raw(blob_path)
-                parsed = parse_strict_json(raw)
-                rcpt = validate_result_receipt(parsed)
-                if rcpt["owner"] != self.owner or rcpt["supervisor_id"] != self.supervisor_id or int(rcpt["seq"]) != seq:
-                    raise CodecError("unauthorized_origin", "receipt owner, supervisor_id, or seq mismatch")
-            except (CodecError, TransportError) as err:
-                q_item = {
-                    "seq": seq,
-                    "blob_path": blob_path,
-                    "error_code": getattr(err, "code", "corrupt_receipt"),
-                    "result_id": "",
-                    "work_id": "",
-                }
-                quarantined.append(q_item)
-                self.store.record_quarantined([q_item])
-                errors.append(f"damaged_receipt_seq_{seq}:{q_item['error_code']}")
-                gap_hit = True
-                continue
-
-            existing = self.store.get_entry(self.owner, self.supervisor_id, seq)
-            if existing is None:
-                self.store.persist_fetched_with_quarantine(
-                    [rcpt],
-                    expected_owner=self.owner,
-                    expected_supervisor_id=self.supervisor_id,
-                )
-                existing = self.store.get_entry(self.owner, self.supervisor_id, seq)
-
-            if existing is not None and not existing.get("delivered"):
-                art_path, art_note = "", ""
-                arts = rcpt.get("artifacts") or []
-                if arts:
-                    saved = fetch_and_save_receipt_artifact(
-                        transport=self.transport,
-                        rcpt=rcpt,
-                        dest_dir=self.artifacts_dir,
-                        artifact=arts[0],
-                    )
-                    if saved.get("fetched"):
-                        art_path = str(saved.get("path") or "")
-                    else:
-                        err_code = str(saved.get("error") or "fetch_failed")
-                        self.pending_artifacts.add(rcpt, arts[0], err_code)
-                        art_note = "Azure sign-in expired; run az login" if err_code == "azure_login_expired" else err_code
-                wake = format_exec_result_wake(
-                    rcpt,
-                    artifact_path=art_path,
-                    artifact_pending=bool(arts and not art_path),
-                    artifact_note=art_note,
-                )
-                if callable(self.on_deliver):
-                    self.on_deliver(rcpt, wake, art_path)
-                self.store.record_local_delivery(self.owner, self.supervisor_id, seq, "accepted")
-                delivered_seqs.append(seq)
-
-            if not gap_hit and seq == ack_cursor + 1:
-                gen = max(active_gen, int(rcpt["supervisor_generation"]))
-                dec = decide_delivery_ack({
-                    "receipt_supervisor": self.supervisor_id,
-                    "receipt_supervisor_gen": int(rcpt["supervisor_generation"]),
-                    "active_supervisor_gen": gen,
-                    "receipt_seq": seq,
-                    "receipt_result_id": rcpt["result_id"],
-                    "receipt_work_id": rcpt["work_id"],
-                    "last_acked_seq": ack_cursor,
-                    "committed_result_id": "",
-                    "committed_work_id": "",
-                    "committed_disposition": "",
-                    "event": "supervisor_ack",
-                    "ack_supervisor": self.supervisor_id,
-                    "ack_gen": gen,
-                    "ack_seq": seq,
-                    "ack_result_id": rcpt["result_id"],
-                    "ack_work_id": rcpt["work_id"],
-                    "disposition": "accepted",
-                })
-                if dec.get("acked"):
-                    ack_env = make_ack_envelope(
-                        supervisor_id=self.supervisor_id,
-                        supervisor_generation=gen,
-                        result_id=rcpt["result_id"],
-                        work_id=rcpt["work_id"],
-                        seq=seq,
-                        disposition="accepted",
-                    )
-                    q_res = self.transport.enqueue_ack(ack_env)
-                    if q_res.get("queued"):
-                        acked_seqs.append(seq)
-                        ack_cursor = seq
-                    else:
-                        errors.append(f"queue_ack_failed_seq_{seq}:{q_res.get('error_code', '')}")
-                        gap_hit = True
-                else:
-                    errors.append(f"kernel_ack_refused_seq_{seq}:{dec.get('error_code', '')}")
-                    gap_hit = True
-
-        return {
-            "archived": archived,
-            "delivered": delivered_seqs,
-            "acked": acked_seqs,
-            "quarantined": quarantined,
-            "retried_artifacts": retried_artifacts,
-            "errors": errors,
-        }

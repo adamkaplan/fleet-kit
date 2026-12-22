@@ -23,6 +23,11 @@ TURN_EVIDENCE_SCHEMA = "turn_evidence.v1"
 
 _ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _SAFE_ART_CHAR_RE = re.compile(r"[^A-Za-z0-9_.-]")
+
+
+def _is_valid_id(value: object) -> bool:
+    """True iff `value` is a valid non-dot-only identifier (`[A-Za-z0-9._:-]{1,128}`, never `.`, `..`, etc.)."""
+    return isinstance(value, str) and bool(_ID_RE.fullmatch(value)) and not all(ch == "." for ch in value)
 _LABEL_RE = re.compile(r"^[A-Za-z0-9._-]{0,64}$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -229,7 +234,7 @@ def validate_workspec(spec: object) -> dict:
 
     op_id = spec["operation_id"]
     idem = spec["idempotency_key"]
-    if not (isinstance(op_id, str) and _ID_RE.fullmatch(op_id) and isinstance(idem, str) and _ID_RE.fullmatch(idem)):
+    if not (_is_valid_id(op_id) and _is_valid_id(idem)):
         raise CodecError("missing_required_field", "invalid operation_id or idempotency_key")
 
     label = spec.get("client_label", "")
@@ -394,7 +399,7 @@ def blob_ack_cursor_path(supervisor_id: str) -> str:
 
 
 def validate_ack_cursor(obj: object) -> dict:
-    """Strictly validate a `workspec.ack_cursor.v1` Blob cursor record."""
+    """Strictly validate a `workspec.cursor.v1` Blob cursor record."""
     if not isinstance(obj, dict):
         raise CodecError("missing_required_field", "ack cursor must be a JSON object")
     if obj.get("schema") != ACK_CURSOR_SCHEMA:
@@ -499,16 +504,16 @@ def validate_envelope(envelope: object, transport_kind: str, blob_loader=None) -
 
 def validate_idempotency_key(idempotency_key: object) -> str:
     """Validate a `workspec.v1` identifier (`[A-Za-z0-9._:-]{1,128}`, never dot-only like `.` or `..`)."""
-    if not isinstance(idempotency_key, str) or not _ID_RE.fullmatch(idempotency_key) or all(ch == "." for ch in idempotency_key):
+    if not _is_valid_id(idempotency_key):
         raise CodecError("missing_required_field", "invalid idempotency_key")
-    return idempotency_key
+    return str(idempotency_key)
 
 
 def validate_supervisor_id(supervisor_id: object) -> str:
     """Validate a supervisor identifier (`[A-Za-z0-9._:-]{1,128}`, never dot-only)."""
-    if not isinstance(supervisor_id, str) or not _ID_RE.fullmatch(supervisor_id) or all(ch == "." for ch in supervisor_id):
+    if not _is_valid_id(supervisor_id):
         raise CodecError("unauthorized_origin", "invalid supervisor_id")
-    return supervisor_id
+    return str(supervisor_id)
 
 
 def make_supervisor_register_envelope(
@@ -549,7 +554,7 @@ def validate_supervisor_register_envelope(obj: object) -> dict:
         raise CodecError("missing_required_field", "missing required field in supervisor register envelope")
     sup_id = validate_supervisor_id(obj["supervisor_id"])
     reg_id = obj["registration_id"]
-    if not (isinstance(reg_id, str) and _ID_RE.fullmatch(reg_id)):
+    if not _is_valid_id(reg_id):
         raise CodecError("missing_required_field", "invalid registration_id in supervisor register envelope")
     takeover = obj.get("takeover", False)
     if not isinstance(takeover, bool):
@@ -607,9 +612,9 @@ def validate_ack_envelope(ack: object) -> dict:
     sup_id = ack["supervisor_id"]
     res_id = ack["result_id"]
     work_id = ack["work_id"]
-    if not (isinstance(sup_id, str) and _ID_RE.fullmatch(sup_id)):
+    if not _is_valid_id(sup_id):
         raise CodecError("unauthorized_origin", "invalid supervisor_id in ack envelope")
-    if not (isinstance(res_id, str) and _ID_RE.fullmatch(res_id) and isinstance(work_id, str) and _ID_RE.fullmatch(work_id)):
+    if not (_is_valid_id(res_id) and _is_valid_id(work_id)):
         raise CodecError("invalid_ack_sequence", "invalid result_id or work_id in ack envelope")
     sup_gen = ack["supervisor_generation"]
     if not _check_nat(sup_gen) or sup_gen < 1:
@@ -658,7 +663,7 @@ def validate_lookup_response(obj: object) -> dict:
     if "updated_epoch_s" in obj and not _check_nat(obj["updated_epoch_s"]):
         raise CodecError("invalid_state_transition", "updated_epoch_s must be a non-negative integer")
     if status == "admitted":
-        if not _ID_RE.fullmatch(obj["work_id"]) or all(ch == "." for ch in obj["work_id"]):
+        if not _is_valid_id(obj["work_id"]):
             raise CodecError("missing_required_field", "admitted lookup missing valid work_id")
         if not _SHA256_RE.fullmatch(obj["spec_sha256"]):
             raise CodecError("invalid_brief_digest", "admitted lookup missing valid spec_sha256")
@@ -678,15 +683,15 @@ def validate_result_receipt(obj: object) -> dict:
         raise CodecError("unknown_field", "unknown field in result receipt")
     if _RESULT_REQUIRED_KEYS - keys:
         raise CodecError("missing_required_field", "missing required field in result receipt")
-    if not (isinstance(obj["result_id"], str) and _ID_RE.fullmatch(obj["result_id"])):
+    if not _is_valid_id(obj["result_id"]):
         raise CodecError("missing_required_field", "invalid result_id in result receipt")
-    if not (isinstance(obj["work_id"], str) and _ID_RE.fullmatch(obj["work_id"])):
+    if not _is_valid_id(obj["work_id"]):
         raise CodecError("missing_required_field", "invalid work_id in result receipt")
     if obj["origin"] not in _ORIGIN_VALUES:
         raise CodecError("unauthorized_origin", "invalid origin in result receipt")
     if not (isinstance(obj["owner"], str) and obj["owner"].strip()):
         raise CodecError("unauthorized_origin", "invalid owner in result receipt")
-    if not (isinstance(obj["supervisor_id"], str) and _ID_RE.fullmatch(obj["supervisor_id"])):
+    if not _is_valid_id(obj["supervisor_id"]):
         raise CodecError("unauthorized_origin", "invalid supervisor_id in result receipt")
     if not _check_nat(obj["supervisor_generation"]) or obj["supervisor_generation"] < 1:
         raise CodecError("stale_supervisor_generation", "invalid supervisor_generation in result receipt")
@@ -738,7 +743,7 @@ def validate_cancel_response(obj: object) -> dict:
         state = obj.get("state")
         tp = obj.get("terminal_preserved")
         cids = obj.get("cancelled_ids")
-        if not (isinstance(wid, str) and _ID_RE.fullmatch(wid)):
+        if not _is_valid_id(wid):
             raise CodecError("missing_required_field", "invalid work_id in cancel response")
         if not (isinstance(state, str) and state in _WORK_LIFECYCLE_STATES):
             raise CodecError("invalid_state_transition", "invalid state in cancel response")

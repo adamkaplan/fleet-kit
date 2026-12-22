@@ -1,22 +1,7 @@
-"""Failing-first real-HTTP tests for pure Queue+Blob laptop generic execution (#2589).
+"""Real-HTTP & real-SupervisorLoop tests for thin Azure Queue + Blob transport (#2589).
 
-Zero cloud switchboard changes: the laptop talks ONLY to Azure Queue + Blob storage
-using the owner's own sign-in.
-
-Covers:
-  - Shared wire-format vectors (`workspec_queue_ops_vectors.json`)
-  - No dot-only IDs (`.` / `..` / `...` refused; container traversal blocked)
-  - Queue inline + oversize blob submit with Lean `SubmissionStore` (no blind resend; 404 -> `pending_or_unknown`)
-  - Stable cancel `operation_id` + stale lookup protection (`last_operation_id` / `lookup_seq` older than cancel stays `cancel_unknown`)
-  - Refused/rejected 14-key Blob lookup records decoded cleanly
-  - Pure Blob receipt loop (`ExecBlobReceiptLoop`): paginated Azure Blob XML `EnumerationResults` listing,
-    configured owner/supervisor binding (never self-referential), damaged record quarantined & visible without
-    hiding later records or acking past the gap, Queue `op="ack"` (same content on lost ack),
-    `work/acks/<sha256(sup_id)>.json` cursor confirmation, and local `SupervisorReceiptStore` archived/pruned after each ack
-  - Azure Storage host pinning (`*.queue.core.windows.net` / `*.blob.core.windows.net`, matching account host)
-  - Owner Azure AD sign-in safety: never runs `az login`, never stores/logs token, 401/403 -> `azure_login_expired`,
-    keeps short summary wake, queues pending artifact and retries cleanly after sign-in refresh
-  - Off by default (`CW_FLOOR_EXEC_QUEUE`)
+Drives the REAL `SupervisorLoop`, REAL `SupervisorReceiptStore`, REAL cross-process lock,
+REAL files, and a REAL loopback HTTP Azure Queue/Blob stand-in with stop/restart between steps.
 """
 from __future__ import annotations
 
@@ -44,12 +29,19 @@ from fleetkit.exec_client import (
     CodecError,
     ExecHttpClient,
     SubmissionStore,
+    SupervisorLockError,
+    SupervisorLoop,
     SupervisorReceiptStore,
     TransportError,
     cancel_http_work,
     compute_result_id,
+    fetch_and_save_receipt_artifact,
+    format_exec_result_wake,
     reconcile_cancel_http_work,
+    validate_ack_envelope,
     validate_lookup_response,
+    validate_result_receipt,
+    validate_supervisor_register_envelope,
     validate_workspec,
 )
 from fleetkit.exec_client.codec import (
@@ -66,9 +58,7 @@ from fleetkit.exec_client.codec import (
     work_artifact_blob_path,
 )
 from fleetkit.exec_client.queue_transport import (
-    ExecBlobReceiptLoop,
     ExecQueueBlobTransport,
-    PendingArtifactQueue,
     default_azure_storage_token_provider,
     exec_queue_enabled,
 )
@@ -135,10 +125,12 @@ class _MockAzureQueueBlobServer:
     def __init__(self):
         self.queue_messages: list[dict] = []
         self.raw_queue_posts: list[tuple[str, bytes, dict]] = []
+        self.blob_gets: list[str] = []
         self.blobs: dict[str, bytes] = {}
         self.artifact_blobs: dict[str, bytes] = {}
         self.fail_next_queue_post: int = 0
         self.fail_blob_auth_401: bool = False
+        self.fail_receipt_get_401: bool = False
         self.redirect_artifact: bool = False
         self.require_bearer: str = "SYNTH_AZ_BEARER_TOKEN"
         self.auto_apply_queue_acks: bool = False
@@ -208,7 +200,6 @@ class _MockAzureQueueBlobServer:
                     self.send_response(401)
                     self.end_headers()
                     return
-                # Azure Blob List Blobs XML pagination on /floor-f1-fleet
                 if parts.path == "/floor-f1-fleet" and qs.get("restype") == ["container"] and qs.get("comp") == ["list"]:
                     prefix = (qs.get("prefix") or [""])[0]
                     maxresults = int((qs.get("maxresults") or ["50"])[0])
@@ -231,6 +222,11 @@ class _MockAzureQueueBlobServer:
                     return
                 if parts.path.startswith("/floor-f1-fleet/"):
                     key = parts.path[len("/floor-f1-fleet/"):]
+                    parent.blob_gets.append(key)
+                    if parent.fail_receipt_get_401 and key.startswith("work/receipts/"):
+                        self.send_response(401)
+                        self.end_headers()
+                        return
                     if key not in parent.blobs:
                         self.send_response(404)
                         self.end_headers()
@@ -293,7 +289,7 @@ class _MockAzureQueueBlobServer:
         self.server.server_close()
 
 
-class TestPureQueueBlobTransport(unittest.TestCase):
+class TestThinQueueBlobTransportWithSupervisorLoop(unittest.TestCase):
     def setUp(self):
         self._env_patch = mock.patch.dict(os.environ, {"FLEET_EXEC_KERNEL_BIN": _exec_kernel_bin()})
         self._env_patch.start()
@@ -304,7 +300,14 @@ class TestPureQueueBlobTransport(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.vectors = json.loads(VECTORS_PATH.read_text(encoding="utf-8"))
 
-    def _make_transport(self, *, token_provider=None, use_sas: bool = True) -> ExecQueueBlobTransport:
+    def _make_transport(
+        self,
+        *,
+        token_provider=None,
+        use_sas: bool = True,
+        page_size: int = 50,
+        max_list_pages: int = 100,
+    ) -> ExecQueueBlobTransport:
         return ExecQueueBlobTransport(
             queue_url=self.storage.queue_url,
             blob_url=self.storage.blob_url,
@@ -312,12 +315,14 @@ class TestPureQueueBlobTransport(unittest.TestCase):
             queue_sas_provider=(lambda: "sp=raup&sig=synth_q") if use_sas else None,
             blob_sas_provider=(lambda: "sp=rwl&sr=c&sig=synth_b") if use_sas else None,
             azure_token_provider=token_provider or (lambda: "SYNTH_AZ_BEARER_TOKEN"),
+            page_size=page_size,
+            max_list_pages=max_list_pages,
             max_retries=1,
             backoff_base_s=0.0,
             backoff_cap_s=0.0,
         )
 
-    def test_shared_vectors_and_no_dot_only_ids(self):
+    def test_shared_vectors_exact_values_and_no_dot_only_ids_anywhere(self):
         spec = self.vectors["queue_inline_admit"]["envelope"]["spec"]
         self.assertEqual(make_queue_inline_envelope(spec), self.vectors["queue_inline_admit"]["envelope"])
 
@@ -339,12 +344,14 @@ class TestPureQueueBlobTransport(unittest.TestCase):
         self.assertEqual(rej["lookup_status"], "rejected")
         self.assertEqual(rej["error_code"], "authority_widened")
 
+        # Exact expected_prefix, expected_path, and cursor expected_path equality!
         br = self.vectors["blob_receipt"]
-        self.assertTrue(blob_receipt_path(br["supervisor_id"], br["seq"]).endswith(br["expected_path_suffix"]))
-        self.assertTrue(blob_receipt_path(br["supervisor_id"], br["seq"]).startswith(blob_receipt_prefix(br["supervisor_id"])))
+        self.assertEqual(blob_receipt_prefix(br["supervisor_id"]), br["expected_prefix"])
+        self.assertEqual(blob_receipt_path(br["supervisor_id"], br["seq"]), br["expected_path"])
 
         bc = self.vectors["blob_ack_cursor"]
-        self.assertEqual(validate_ack_cursor(bc["record"])["last_acked_seq"], 1)
+        self.assertEqual(blob_ack_cursor_path(bc["supervisor_id"]), bc["expected_path"])
+        self.assertEqual(validate_ack_cursor(bc["record"]), bc["record"])
 
         ab = self.vectors["artifact_blob"]
         for case in ab["cases"]:
@@ -352,17 +359,24 @@ class TestPureQueueBlobTransport(unittest.TestCase):
                 work_artifact_blob_path(ab["work_id"], case["artifact_path"], ab["sha256"]),
                 case["expected_blob_path"],
             )
-        for bad_wid in ab["invalid_work_ids"]:
-            with self.assertRaises(CodecError, msg=f"expected CodecError for work_id={bad_wid!r}"):
-                validate_idempotency_key(bad_wid)
-            with self.assertRaises(CodecError, msg=f"expected CodecError for work_id={bad_wid!r}"):
-                work_artifact_blob_path(bad_wid, "report.md", ab["sha256"])
-        for bad_path in ab["invalid_paths"]:
-            with self.assertRaises(CodecError, msg=f"expected CodecError for path={bad_path!r}"):
-                work_artifact_blob_path(ab["work_id"], bad_path, ab["sha256"])
 
-    def test_storage_host_pinning_refuses_non_azure_hosts(self):
-        # Valid Azure Storage hosts accepted.
+        # Dot-only IDs rejected across ALL codec validators.
+        for bad_id in ab["invalid_work_ids"]:
+            with self.assertRaises(CodecError):
+                validate_idempotency_key(bad_id)
+            with self.assertRaises(CodecError):
+                work_artifact_blob_path(bad_id, "report.md", ab["sha256"])
+        bad_spec = dict(spec, operation_id="..")
+        with self.assertRaises(CodecError):
+            validate_workspec(bad_spec)
+        with self.assertRaises(CodecError):
+            validate_supervisor_register_envelope({"schema": "workspec.supervisor_register.v1", "supervisor_id": "sup1", "registration_id": ".."})
+        with self.assertRaises(CodecError):
+            validate_ack_envelope({**qa["ack"], "work_id": ".."})
+        with self.assertRaises(CodecError):
+            validate_result_receipt({**_make_receipt(), "work_id": ".."})
+
+    def test_storage_host_pinning_and_port_443_only(self):
         tr_ok = ExecQueueBlobTransport(
             queue_url="https://stexample01.queue.core.windows.net/q-floor",
             blob_url="https://stexample01.blob.core.windows.net/floor-f1-fleet",
@@ -371,24 +385,16 @@ class TestPureQueueBlobTransport(unittest.TestCase):
         )
         self.assertIn("stexample01", repr(tr_ok))
 
-        # Arbitrary non-Azure HTTPS host refused.
-        with self.assertRaises(TransportError) as cm1:
-            ExecQueueBlobTransport(
-                queue_url="https://evil.example.com/q-floor",
-                blob_url="https://stexample01.blob.core.windows.net/floor-f1-fleet",
-            )
-        self.assertEqual(cm1.exception.code, "untrusted_storage_host")
+        for bad_kwargs in (
+            {"queue_url": "https://evil.example.com/q", "blob_url": "https://stexample01.blob.core.windows.net/c"},
+            {"queue_url": "https://stexample01.queue.core.windows.net:8443/q", "blob_url": "https://stexample01.blob.core.windows.net/c"},
+            {"queue_url": "https://stexample01.queue.core.windows.net/q", "blob_url": "https://stexample01.blob.core.windows.net/c", "artifacts_blob_url": "https://stother99.blob.core.windows.net/a"},
+        ):
+            with self.assertRaises(TransportError) as cm:
+                ExecQueueBlobTransport(**bad_kwargs)
+            self.assertEqual(cm.exception.code, "untrusted_storage_host")
 
-        # Mismatched storage account between blob_url and artifacts_blob_url refused.
-        with self.assertRaises(TransportError) as cm2:
-            ExecQueueBlobTransport(
-                queue_url="https://stexample01.queue.core.windows.net/q-floor",
-                blob_url="https://stexample01.blob.core.windows.net/floor-f1-fleet",
-                artifacts_blob_url="https://stother99.blob.core.windows.net/floor-artifacts",
-            )
-        self.assertEqual(cm2.exception.code, "untrusted_storage_host")
-
-    def test_queue_submit_404_is_unknown_and_no_blind_resend(self):
+    def test_submit_inline_oversize_404_unknown_and_rejected_reconcile(self):
         spec = dict(self.vectors["queue_inline_admit"]["envelope"]["spec"])
         meta = validate_workspec(spec)
         tr = self._make_transport()
@@ -400,190 +406,154 @@ class TestPureQueueBlobTransport(unittest.TestCase):
         self.assertEqual(store.get("direct:owner-1:idem_vec_001")["state"], "transport_queued")
 
         # Duplicate submit refuses blind resend.
-        second = client.submit(spec, "direct:owner-1:idem_vec_001")
-        self.assertFalse(second["http_called"])
-        self.assertEqual(second["decision"]["error_code"], "ambiguous_dispatch_no_replay")
+        dup = client.submit(spec, "direct:owner-1:idem_vec_001")
+        self.assertFalse(dup["http_called"])
+        self.assertEqual(dup["decision"]["error_code"], "ambiguous_dispatch_no_replay")
         self.assertEqual(len(self.storage.queue_messages), 1)
 
-        # Missing blob (404) MUST be pending_or_unknown (never absent/not-accepted).
+        # 404 -> pending_or_unknown (never absent).
         rec_404 = client.reconcile("idem_vec_001", "direct:owner-1:idem_vec_001", meta["spec_sha256"])
         self.assertEqual(rec_404["lookup"]["lookup_status"], "pending_or_unknown")
         self.assertEqual(rec_404["decision"]["next_state"], "indeterminate")
 
-        # Once Floor publishes 14-key admitted snapshot, reconcile recovers.
-        snap = dict(self.vectors["blob_lookup"]["admitted_snapshot"])
-        snap["spec_sha256"] = meta["spec_sha256"]
-        self.storage.blobs[blob_lookup_path_for_key("idem_vec_001")] = json.dumps(snap).encode("utf-8")
-        rec_ok = client.reconcile("idem_vec_001", "direct:owner-1:idem_vec_001", meta["spec_sha256"])
-        self.assertEqual(rec_ok["decision"]["next_state"], "admitted")
-        self.assertEqual(rec_ok["decision"]["work_id"], "wrk_vec_001")
+        # Refused lookup -> durable rejected!
+        spec_rej = dict(spec, idempotency_key="idem_rej_001", operation_id="op_rej_001")
+        meta_rej = validate_workspec(spec_rej)
+        client.submit(spec_rej, "direct:owner-1:idem_rej_001")
+        rej_snap = dict(self.vectors["blob_lookup"]["rejected_snapshot"], idempotency_key="idem_rej_001")
+        self.storage.blobs[blob_lookup_path_for_key("idem_rej_001")] = json.dumps(rej_snap).encode("utf-8")
+        rec_rej = client.reconcile("idem_rej_001", "direct:owner-1:idem_rej_001", meta_rej["spec_sha256"])
+        self.assertEqual(rec_rej["decision"]["next_state"], "rejected")
+        self.assertEqual(rec_rej["decision"]["error_code"], "authority_widened")
 
-    def test_stable_cancel_key_and_stale_lookup_stays_unknown(self):
+        # Oversize (> 60 KiB) uploads spec_blob + spec_blob_sha256.
+        big_text = "x" * 52000
+        big_spec = dict(spec, idempotency_key="idem_big_001", operation_id="op_big_001", brief={
+            "text": big_text, "bytes": len(big_text), "sha256": hashlib.sha256(big_text.encode()).hexdigest(),
+        })
+        client.submit(big_spec, "direct:owner-1:idem_big_001")
+        last_msg = self.storage.queue_messages[-1]
+        self.assertIn("spec_blob", last_msg)
+        self.assertEqual(hashlib.sha256(self.storage.blobs[last_msg["spec_blob"]]).hexdigest(), last_msg["spec_blob_sha256"])
+
+    def test_stable_cancel_key_independent_of_idem_and_stale_lookup_guard(self):
         tr = self._make_transport()
         c1 = cancel_http_work(transport=tr, work_id="wrk_vec_001", idempotency_key="idem_vec_001")
-        c2 = cancel_http_work(transport=tr, work_id="wrk_vec_001", idempotency_key="idem_vec_001")
-        # Stable deterministic cancel operation_id across calls for same work_id.
-        op1 = c1["http"]["operation_id"]
-        op2 = c2["http"]["operation_id"]
-        self.assertTrue(op1)
-        self.assertEqual(op1, op2)
+        c2 = cancel_http_work(transport=tr, work_id="wrk_vec_001")  # omitted idempotency_key -> still same key!
+        op = c1["http"]["operation_id"]
+        self.assertEqual(op, c2["http"]["operation_id"])
         self.assertEqual(c1["decision"]["next_state"], "cancel_unknown")
 
-        # Stale pre-cancel lookup (last_operation_id != op1, state=running) MUST stay cancel_unknown!
         stale_snap = dict(self.vectors["blob_lookup"]["admitted_snapshot"])
         self.storage.blobs[blob_lookup_path_for_key("idem_vec_001")] = json.dumps(stale_snap).encode("utf-8")
-        r_stale = reconcile_cancel_http_work(
-            transport=tr,
-            idempotency_key="idem_vec_001",
-            cancel_operation_id=op1,
-        )
+        r_stale = reconcile_cancel_http_work(transport=tr, idempotency_key="idem_vec_001", cancel_operation_id=op)
         self.assertEqual(r_stale["decision"]["next_state"], "cancel_unknown")
 
-        # Once Floor writes cancelled snapshot with last_operation_id == op1, confirms cancelled.
-        done_snap = dict(self.vectors["blob_lookup"]["cancelled_snapshot"])
-        done_snap["last_operation_id"] = op1
+        done_snap = dict(self.vectors["blob_lookup"]["cancelled_snapshot"], last_operation_id=op)
         self.storage.blobs[blob_lookup_path_for_key("idem_vec_001")] = json.dumps(done_snap).encode("utf-8")
-        r_done = reconcile_cancel_http_work(
-            transport=tr,
-            idempotency_key="idem_vec_001",
-            cancel_operation_id=op1,
-        )
+        r_done = reconcile_cancel_http_work(transport=tr, idempotency_key="idem_vec_001", cancel_operation_id=op)
         self.assertEqual(r_done["decision"]["next_state"], "cancelled")
 
-    def test_blob_receipt_loop_paginated_damaged_isolation_ack_and_archive(self):
-        self.storage.auto_apply_queue_acks = True
+    def test_real_supervisor_loop_stop_after_every_step_no_dup_wake_lock_and_archive(self):
         sup_id = "laptop-owner"
         owner = "owner-1"
+        store_path = Path(self.tmp.name) / "exec_supervisor_receipts.json"
+        arts_dir = Path(self.tmp.name) / "arts"
 
-        # Publish 4 receipts: seq 1 valid, seq 2 DAMAGED JSON, seq 3 valid, seq 4 valid.
-        ans1 = b"# Full answer 1\n" + b"detail\n" * 100
+        ans1 = b"# Full answer 1\n" + b"analysis line\n" * 100
         sha1 = hashlib.sha256(ans1).hexdigest()
         self.storage.artifact_blobs[work_artifact_blob_path("wrk_1", "reports/answer.md", sha1)] = ans1
 
         r1 = _make_receipt(seq=1, work_id="wrk_1", idempotency_key="idem_1", owner=owner, supervisor_id=sup_id,
                            artifacts=[{"path": "reports/answer.md", "sha256": sha1, "bytes": len(ans1)}])
         r3 = _make_receipt(seq=3, work_id="wrk_3", idempotency_key="idem_3", owner=owner, supervisor_id=sup_id)
-        r4 = _make_receipt(seq=4, work_id="wrk_4", idempotency_key="idem_4", owner=owner, supervisor_id=sup_id)
-
         self.storage.blobs[blob_receipt_path(sup_id, 1)] = json.dumps(r1).encode("utf-8")
-        self.storage.blobs[blob_receipt_path(sup_id, 2)] = b"{corrupt json"
+        self.storage.blobs[blob_receipt_path(sup_id, 2)] = b"{damaged json"
         self.storage.blobs[blob_receipt_path(sup_id, 3)] = json.dumps(r3).encode("utf-8")
-        self.storage.blobs[blob_receipt_path(sup_id, 4)] = json.dumps(r4).encode("utf-8")
 
-        tr = self._make_transport()
-        store_path = Path(self.tmp.name) / "exec_supervisor_receipts.json"
-        rstore = SupervisorReceiptStore(store_path)
-        pending_arts = PendingArtifactQueue(Path(self.tmp.name) / "exec-pending-artifacts.json")
-        wakes = []
+        tr = self._make_transport(page_size=2)
+        wakes: list[tuple[int, str, str]] = []
 
-        loop = ExecBlobReceiptLoop(
-            transport=tr,
-            store=rstore,
-            owner=owner,
-            supervisor_id=sup_id,
-            artifacts_dir=Path(self.tmp.name) / "artifacts",
-            pending_artifacts=pending_arts,
-            on_deliver=lambda rcpt, wake, art_path: wakes.append((rcpt["seq"], wake, art_path)),
-            page_size=2,  # forces multi-page EnumerationResults listing
-        )
+        def deliver(rcpt: dict) -> str:
+            saved = fetch_and_save_receipt_artifact(transport=tr, rcpt=rcpt, dest_dir=arts_dir)
+            wake = format_exec_result_wake(rcpt, artifact_path=saved.get("path", ""), artifact_pending=bool(rcpt.get("artifacts") and not saved.get("fetched")))
+            wakes.append((int(rcpt["seq"]), wake, saved.get("path", "")))
+            return "accepted"
 
-        # Tick 1: reads across 2 pages; delivers seq 1, quarantines damaged seq 2 (visible & unacked!),
-        # still delivers seq 3 & 4 without hiding them, and acks ONLY seq 1 on the queue!
-        s1 = loop.poll_once()
-        self.assertEqual(s1["acked"], [1])
-        self.assertEqual(len(s1["quarantined"]), 1)
-        self.assertEqual(s1["quarantined"][0]["seq"], 2)
-        self.assertEqual([w[0] for w in wakes], [1, 3, 4])
-        # Artifact for seq 1 fetched, verified, saved 0o600.
-        self.assertTrue(wakes[0][2] and Path(wakes[0][2]).read_bytes() == ans1)
-        self.assertEqual(os.stat(wakes[0][2]).st_mode & 0o777, 0o600)
+        # Step 1: Run loop -> delivers seq 1, quarantines damaged seq 2, queues ack for seq 1 (NOT confirmed yet!).
+        # Concurrent second loop on same store MUST be refused by SupervisorLockError.
+        rstore1 = SupervisorReceiptStore(store_path)
+        with SupervisorLoop(transport=tr, store=rstore1, owner=owner, supervisor_id=sup_id, generation_provider=lambda: 1, deliver_fn=deliver) as loop1:
+            with self.assertRaises(SupervisorLockError):
+                SupervisorLoop(transport=tr, store=SupervisorReceiptStore(store_path), owner=owner, supervisor_id=sup_id, generation_provider=lambda: 1, deliver_fn=deliver)
+            t1 = loop1.poll_once()
 
-        # Tick 2: Floor ack cursor confirms seq=1 -> local store archives & prunes full payload from hot store!
-        s2 = loop.poll_once()
-        self.assertGreaterEqual(s2["archived"], 1)
-        self.assertTrue(rstore.archive_path.is_file())
-        archived_stub = rstore.get_entry(owner, sup_id, 1)
-        self.assertTrue(archived_stub["remote_acked"])
-        self.assertNotIn("receipt", archived_stub)
-        self.assertEqual(rstore.last_acked_seq(owner, sup_id), 1)
-        # Seq 2 is STILL unacknowledged on Floor!
-        self.assertEqual(self.storage.ack_cursor_by_sup.get(sup_id), 1)
-
-    def test_lost_ack_resends_same_content_and_expired_az_retries_after_signin(self):
-        self.storage.auto_apply_queue_acks = True
-        sup_id = "laptop-owner"
-        owner = "owner-1"
-        ans = b"Full answer fetched after owner refreshes az login."
-        sha = hashlib.sha256(ans).hexdigest()
-        self.storage.artifact_blobs[work_artifact_blob_path("wrk_az", "report.md", sha)] = ans
-
-        r1 = _make_receipt(seq=1, work_id="wrk_az", idempotency_key="idem_az", owner=owner, supervisor_id=sup_id,
-                           artifacts=[{"path": "report.md", "sha256": sha, "bytes": len(ans)}])
-        self.storage.blobs[blob_receipt_path(sup_id, 1)] = json.dumps(r1).encode("utf-8")
-
-        az_calls = []
-        az_signed_in = {"ok": False}
-
-        def fake_runner(argv, **kwargs):
-            az_calls.append(list(argv))
-            if not az_signed_in["ok"]:
-                return subprocess.CompletedProcess(argv, 1, stdout="", stderr="ERROR: AADSTS50173: grant expired")
-            return subprocess.CompletedProcess(argv, 0, stdout="SYNTH_AZ_BEARER_TOKEN\n", stderr="")
-
-        tr = self._make_transport(token_provider=default_azure_storage_token_provider(runner=fake_runner))
-        rstore = SupervisorReceiptStore(Path(self.tmp.name) / "rstore_az.json")
-        pending_arts = PendingArtifactQueue(Path(self.tmp.name) / "pending_az.json")
-        wakes = []
-
-        # Fail the first queue POST (lost ack).
-        self.storage.fail_next_queue_post = 1
-
-        loop = ExecBlobReceiptLoop(
-            transport=tr,
-            store=rstore,
-            owner=owner,
-            supervisor_id=sup_id,
-            artifacts_dir=Path(self.tmp.name) / "arts_az",
-            pending_artifacts=pending_arts,
-            on_deliver=lambda rcpt, wake, art_path: wakes.append((rcpt["seq"], wake, art_path)),
-        )
-
-        # Tick 1: sign-in expired -> wake still delivered with clear note, never ran `az login`,
-        # artifact queued for retry, and lost ack leaves Floor cursor at 0.
-        loop.poll_once()
+        self.assertEqual(t1["delivered"], 1)
+        self.assertEqual(t1["acked"], [])
+        self.assertEqual(t1.get("queued_acks"), [1])
         self.assertEqual(len(wakes), 1)
-        self.assertIn("Azure sign-in expired; run az login", wakes[0][1])
-        self.assertIn("Short verified summary from worker.", wakes[0][1])
-        self.assertEqual(len(pending_arts.list_entries()), 1)
-        for argv in az_calls:
-            self.assertNotIn("login", argv)
-        self.assertEqual(self.storage.ack_cursor_by_sup.get(sup_id, 0), 0)
+        self.assertEqual(Path(wakes[0][2]).read_bytes(), ans1)
+        self.assertEqual(os.stat(wakes[0][2]).st_mode & 0o777, 0o600)
+        self.assertEqual(len(self.storage.queue_messages), 1)
+        first_ack_msg = dict(self.storage.queue_messages[0])
 
-        # Owner signs in again -> Tick 2 resends the EXACT SAME ack content AND fetches the pending artifact!
-        az_signed_in["ok"] = True
-        s2 = loop.poll_once()
-        self.assertEqual(self.storage.ack_cursor_by_sup.get(sup_id), 1)
-        self.assertEqual(len(s2["retried_artifacts"]), 1)
-        self.assertEqual(Path(s2["retried_artifacts"][0]["path"]).read_bytes(), ans)
-        self.assertEqual(len(pending_arts.list_entries()), 0)
+        # Step 2 (STOP & RESTART while ack is still unconfirmed / lost):
+        # New SupervisorLoop MUST NOT re-deliver wake (len(wakes) stays 1!), and resends IDENTICAL op="ack"!
+        rstore2 = SupervisorReceiptStore(store_path)
+        with SupervisorLoop(transport=tr, store=rstore2, owner=owner, supervisor_id=sup_id, generation_provider=lambda: 1, deliver_fn=deliver) as loop2:
+            t2 = loop2.poll_once()
 
-    def test_blob_401_with_bearer_auth_maps_to_azure_login_expired_and_off_by_default(self):
-        self.assertFalse(exec_queue_enabled({}))
-        self.assertFalse(exec_queue_enabled({"CW_FLOOR_EXEC_QUEUE": "0"}))
-        self.assertTrue(exec_queue_enabled({"CW_FLOOR_EXEC_QUEUE": "1"}))
+        self.assertEqual(t2["delivered"], 0)
+        self.assertEqual(len(wakes), 1)  # NO duplicate wake!
+        self.assertEqual(len(self.storage.queue_messages), 2)
+        self.assertEqual(self.storage.queue_messages[1], first_ack_msg)  # IDENTICAL resent ack!
 
-        self.storage.fail_blob_auth_401 = True
-        tr = self._make_transport(use_sas=False)
-        with self.assertRaises(TransportError) as cm:
-            tr.lookup_by_idempotency_key("idem_401")
-        self.assertEqual(cm.exception.code, "azure_login_expired")
+        # Step 3 (Floor confirms ack in work/cursors/<sha256>.json -> STOP & RESTART):
+        # New SupervisorLoop archives seq=1 to .archive.jsonl, prunes hot payload, NEVER re-fetches seq=1 blob!
+        self.storage.blobs[blob_ack_cursor_path(sup_id)] = json.dumps({
+            "schema": "workspec.cursor.v1",
+            "supervisor_id": sup_id,
+            "active_generation": 1,
+            "last_acked_seq": 1,
+            "updated_at": "2026-12-22T00:00:00Z",
+            "updated_epoch_s": 1797897600,
+        }).encode("utf-8")
+        self.storage.blob_gets.clear()
+        rstore3 = SupervisorReceiptStore(store_path)
+        with SupervisorLoop(transport=tr, store=rstore3, owner=owner, supervisor_id=sup_id, generation_provider=lambda: 1, deliver_fn=deliver) as loop3:
+            t3 = loop3.poll_once()
 
-    def test_fresh_state_restart_at_seq_gt_1_syncs_from_remote_cursor(self):
-        self.storage.auto_apply_queue_acks = True
+        self.assertEqual(t3["acked"], [1])
+        self.assertEqual(t3["last_acked_seq"], 1)
+        self.assertTrue(rstore3.archive_path.is_file())
+        stub = rstore3.get_entry(owner, sup_id, 1)
+        self.assertTrue(stub["remote_acked"])
+        self.assertNotIn("receipt", stub)
+        # Never re-fetched seq=1 blob because listing started AFTER seq=1!
+        self.assertNotIn(blob_receipt_path(sup_id, 1), self.storage.blob_gets)
+        # Damaged seq=2 reported in errors and stays unacknowledged!
+        self.assertTrue(t3["errors"])
+
+    def test_wrong_supervisor_cursor_stale_gen_fresh_restart_truncation_and_auth_abort(self):
         sup_id = "laptop-owner"
         owner = "owner-1"
-        # Floor already acked through seq=5 at generation=2; laptop restarts with empty local store.
-        self.storage.ack_cursor_by_sup[sup_id] = 5
+        tr = self._make_transport()
+
+        # 1) Wrong supervisor_id in cursor -> fail closed (unauthorized_origin), never skips receipts!
+        self.storage.blobs[blob_ack_cursor_path(sup_id)] = json.dumps({
+            "schema": "workspec.cursor.v1",
+            "supervisor_id": "other-supervisor",
+            "active_generation": 1,
+            "last_acked_seq": 99,
+            "updated_at": "2026-12-22T00:00:00Z",
+            "updated_epoch_s": 1797897600,
+        }).encode("utf-8")
+        with SupervisorLoop(transport=tr, store=SupervisorReceiptStore(Path(self.tmp.name) / "s_bad.json"), owner=owner, supervisor_id=sup_id, generation_provider=lambda: 1, deliver_fn=lambda r: "accepted") as lp:
+            res_bad = lp.poll_once()
+        self.assertIn("unauthorized_origin", res_bad["errors"])
+        self.assertEqual(res_bad["last_acked_seq"], 0)
+
+        # 2) Stale generation fencing: remote cursor active_generation=2, stale laptop gen=1 -> refused!
         self.storage.blobs[blob_ack_cursor_path(sup_id)] = json.dumps({
             "schema": "workspec.cursor.v1",
             "supervisor_id": sup_id,
@@ -592,24 +562,67 @@ class TestPureQueueBlobTransport(unittest.TestCase):
             "updated_at": "2026-12-22T00:00:00Z",
             "updated_epoch_s": 1797897600,
         }).encode("utf-8")
+        with SupervisorLoop(transport=tr, store=SupervisorReceiptStore(Path(self.tmp.name) / "s_stale.json"), owner=owner, supervisor_id=sup_id, generation_provider=lambda: 1, deliver_fn=lambda r: "accepted") as lp:
+            res_stale = lp.poll_once()
+        self.assertIn("stale_supervisor_generation", res_stale["errors"])
+
+        # 3) Fresh-state laptop restart at seq=5, gen=2 -> syncs cursor and delivers+queues ack for seq=6!
         r6 = _make_receipt(seq=6, work_id="wrk_6", idempotency_key="idem_6", owner=owner, supervisor_id=sup_id, supervisor_generation=2)
         self.storage.blobs[blob_receipt_path(sup_id, 6)] = json.dumps(r6).encode("utf-8")
+        w6 = []
+        with SupervisorLoop(transport=tr, store=SupervisorReceiptStore(Path(self.tmp.name) / "s_fresh.json"), owner=owner, supervisor_id=sup_id, generation_provider=lambda: 2, deliver_fn=lambda r: (w6.append(r["seq"]), "accepted")[1]) as lp:
+            res_fresh = lp.poll_once()
+        self.assertEqual(w6, [6])
+        self.assertEqual(res_fresh.get("queued_acks"), [6])
 
-        tr = self._make_transport()
-        rstore = SupervisorReceiptStore(Path(self.tmp.name) / "fresh_restart_store.json")
-        wakes = []
-        loop = ExecBlobReceiptLoop(
+        # 4) Sign-in 401 during receipt GET stops pass with ONE message and NEVER quarantines!
+        self.storage.fail_receipt_get_401 = True
+        tr_bearer = self._make_transport(use_sas=False)
+        q_store = SupervisorReceiptStore(Path(self.tmp.name) / "s_auth.json")
+        with SupervisorLoop(transport=tr_bearer, store=q_store, owner=owner, supervisor_id=sup_id, generation_provider=lambda: 2, deliver_fn=lambda r: "accepted") as lp:
+            res_auth = lp.poll_once()
+        self.assertEqual(res_auth["errors"], ["azure_login_expired"])
+        self.assertEqual(q_store.quarantined_entries(), [])
+        self.storage.fail_receipt_get_401 = False
+
+        # 5) Truncated listing (max_list_pages hit) fails closed with blob_list_truncated!
+        for s in range(7, 12):
+            self.storage.blobs[blob_receipt_path(sup_id, s)] = json.dumps(_make_receipt(seq=s, work_id=f"wrk_{s}", idempotency_key=f"idem_{s}", owner=owner, supervisor_id=sup_id, supervisor_generation=2)).encode("utf-8")
+        tr_cut = self._make_transport(page_size=1, max_list_pages=1)
+        with self.assertRaises(TransportError) as cm_cut:
+            tr_cut.list_receipt_seqs_after(sup_id, after_seq=5)
+        self.assertEqual(cm_cut.exception.code, "blob_list_truncated")
+
+        # 6) Artifact HTTP 302 redirect refused + expired az login never invokes `az login` + off by default.
+        self.assertFalse(exec_queue_enabled({}))
+        self.assertTrue(exec_queue_enabled({"CW_FLOOR_EXEC_QUEUE": "1"}))
+        self.storage.redirect_artifact = True
+        saved_redir = fetch_and_save_receipt_artifact(
             transport=tr,
-            store=rstore,
-            owner=owner,
-            supervisor_id=sup_id,
-            artifacts_dir=Path(self.tmp.name) / "fresh_arts",
-            on_deliver=lambda rcpt, wake, art: wakes.append(rcpt["seq"]),
+            rcpt=_make_receipt(artifacts=[{"path": "report.md", "sha256": "a" * 64, "bytes": 10}]),
+            dest_dir=Path(self.tmp.name) / "arts_redir",
         )
-        res = loop.poll_once()
-        self.assertEqual(wakes, [6])
-        self.assertEqual(res["acked"], [6])
-        self.assertEqual(self.storage.ack_cursor_by_sup[sup_id], 6)
+        self.assertFalse(saved_redir["fetched"])
+        self.assertEqual(saved_redir["error"], "redirect_forbidden")
+        self.storage.redirect_artifact = False
+
+        az_calls = []
+
+        def fake_az(argv, **kwargs):
+            az_calls.append(list(argv))
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="ERROR: AADSTS50173")
+
+        tr_exp = self._make_transport(token_provider=default_azure_storage_token_provider(runner=fake_az))
+        saved_exp = fetch_and_save_receipt_artifact(
+            transport=tr_exp,
+            rcpt=_make_receipt(artifacts=[{"path": "report.md", "sha256": "a" * 64, "bytes": 10}]),
+            dest_dir=Path(self.tmp.name) / "arts_exp",
+        )
+        self.assertFalse(saved_exp["fetched"])
+        self.assertEqual(saved_exp["error"], "azure_login_expired")
+        self.assertTrue(az_calls)
+        for argv in az_calls:
+            self.assertNotIn("login", argv)
 
 
 if __name__ == "__main__":

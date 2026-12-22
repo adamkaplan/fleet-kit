@@ -45,9 +45,7 @@ from fleetkit.exec_client.http_transport import (
     validate_base_url,
 )
 from fleetkit.exec_client.queue_transport import (
-    ExecBlobReceiptLoop,
     ExecQueueBlobTransport,
-    PendingArtifactQueue,
     default_azure_storage_token_provider,
     derive_artifacts_blob_url,
     exec_queue_enabled,
@@ -93,11 +91,9 @@ __all__ = [
     "ACK_CURSOR_SCHEMA",
     "ACK_DISPOSITIONS",
     "CodecError",
-    "ExecBlobReceiptLoop",
     "ExecHttpClient",
     "ExecHttpTransport",
     "ExecQueueBlobTransport",
-    "PendingArtifactQueue",
     "ReceiptStore",
     "RoleCatalogError",
     "SubmissionStore",

@@ -845,6 +845,13 @@ class ExecHttpClient:
                 work_id=lk["work_id"],
                 found_spec_sha256=lk["spec_sha256"],
             )
+        elif lk["lookup_status"] == "rejected":
+            dec = self.store.step(
+                domain_key,
+                spec_sha256,
+                "durable_rejected",
+                error_code=str(lk.get("error_code") or "rejected"),
+            )
         else:
             dec = self.store.step(domain_key, spec_sha256, "lookup_absent_or_unknown")
         return {"decision": dec, "lookup": lk}

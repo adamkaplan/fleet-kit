@@ -136,11 +136,12 @@
   "blob_receipt": {
     "supervisor_id": "laptop-owner",
     "seq": 1,
-    "expected_prefix": "work/receipts/6e1b2f3f0f8f7a6c25b19b2e5b6e82e7b9e6c1a2e45f4f0e1f2a3b4c5d6e7f80/",
-    "expected_path_suffix": "/00000000000000000001.json"
+    "expected_prefix": "work/receipts/ca88f6e495839ead95158a301403d4f1a04db9933fcf860f0551e31acb3c8e1e/",
+    "expected_path": "work/receipts/ca88f6e495839ead95158a301403d4f1a04db9933fcf860f0551e31acb3c8e1e/00000000000000000001.json"
   },
   "blob_ack_cursor": {
     "supervisor_id": "laptop-owner",
+    "expected_path": "work/cursors/ca88f6e495839ead95158a301403d4f1a04db9933fcf860f0551e31acb3c8e1e.json",
     "record": {
       "active_generation": 1,
       "last_acked_seq": 1,
