@@ -521,6 +521,25 @@ class TestExecLifecycleReview(Base):
                 self.assertEqual(len(wakes), 1)
                 self.assertIn("full text not available", wakes[0])
 
+                # 4b. Always-failing kernel in Step 2 ALSO terminates at 6 tries with ONE final notice!
+                p_file.write_text(json.dumps({
+                    "pending": {
+                        "res_kfail": {"rcpt": rcpt, "record": {"worker": "w-kfail"}, "target": "cos", "queued_at": now_s, "attempts": 1, "next_retry_at": 0},
+                    }
+                }), encoding="utf-8")
+                wakes.clear()
+                with mock.patch.object(cf, "_format_exec_result_wake", side_effect=KernelError("persistent kernel failure")):
+                    for _ in range(5):
+                        d_k = json.loads(p_file.read_text(encoding="utf-8"))
+                        if "res_kfail" in d_k["pending"]:
+                            d_k["pending"]["res_kfail"]["next_retry_at"] = 0
+                            p_file.write_text(json.dumps(d_k), encoding="utf-8")
+                        runner.tick(engine=_Eng(), env=env)
+                d_k_final = json.loads(p_file.read_text(encoding="utf-8"))
+                self.assertEqual(d_k_final["pending"], {})
+                self.assertEqual(len(wakes), 1)
+                self.assertIn("full text not available", wakes[0])
+
             # 5. Shared artifact_result_prefix protects result_id with colons (:)
             rid_colon = "res:scope:0123456789abcdef"
             pfx = ec.artifact_result_prefix(rid_colon)

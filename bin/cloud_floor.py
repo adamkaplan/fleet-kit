@@ -2795,6 +2795,25 @@ class ExecSupervisorRunner:
                 p_rcpt = p_entry["rcpt"]
                 p_rec = p_entry.get("record") if isinstance(p_entry.get("record"), dict) else {}
                 p_target = str(p_entry.get("target") or cos_agent)
+
+                def _advance_or_end_pending(err_code):
+                    """ONE shared function to advance or terminate a failed pending artifact retry."""
+                    next_attempts = attempts + 1
+                    expired = (now_s - queued_at) >= _EXEC_ARTIFACT_MAX_AGE_S
+                    if err_code in _PERMANENT_ARTIFACT_ERRORS or next_attempts >= _EXEC_ARTIFACT_MAX_ATTEMPTS or expired:
+                        worker_lbl = str(p_rec.get("worker") or p_rcpt.get("work_id") or "worker")
+                        notice = "Floor worker %s (result_id=%s): full text not available (%s)" % (
+                            scrub(worker_lbl, 64), scrub(p_rid, 64), scrub(err_code or "expired", 40)
+                        )
+                        _send_and_confirm(p_target, notice, p_entry.get("issue"), p_entry.get("repo"))
+                        pending_art_doc["pending"].pop(p_rid, None)
+                    else:
+                        delay = min(3600, 30 * (2 ** (next_attempts - 1)))
+                        p_entry["attempts"] = next_attempts
+                        p_entry["next_retry_at"] = now_s + delay
+                        pending_art_doc["pending"][p_rid] = p_entry
+                    self._save_pending_artifacts(pending_art_doc, pending_art_path)
+
                 try:
                     art_tr = _short_artifact_transport(tick_deadline)
                     if art_tr is None:
@@ -2816,33 +2835,14 @@ class ExecSupervisorRunner:
                         else:
                             err_code = "delivery_failed"
                     if not sent_ok:
-                        # Six tries in all (1 initial + 5 retries): drop on permanent error, 6th try, or 24h TTL.
-                        next_attempts = attempts + 1
-                        expired = (now_s - queued_at) >= _EXEC_ARTIFACT_MAX_AGE_S
-                        if err_code in _PERMANENT_ARTIFACT_ERRORS or next_attempts >= _EXEC_ARTIFACT_MAX_ATTEMPTS or expired:
-                            worker_lbl = str(p_rec.get("worker") or p_rcpt.get("work_id") or "worker")
-                            notice = "Floor worker %s (result_id=%s): full text not available (%s)" % (
-                                scrub(worker_lbl, 64), scrub(p_rid, 64), scrub(err_code or "expired", 40)
-                            )
-                            _send_and_confirm(p_target, notice, p_entry.get("issue"), p_entry.get("repo"))
-                            pending_art_doc["pending"].pop(p_rid, None)
-                        else:
-                            delay = min(3600, 30 * (2 ** (next_attempts - 1)))
-                            p_entry["attempts"] = next_attempts
-                            p_entry["next_retry_at"] = now_s + delay
-                            pending_art_doc["pending"][p_rid] = p_entry
-                        self._save_pending_artifacts(pending_art_doc, pending_art_path)
+                        _advance_or_end_pending(err_code)
                 except (KernelError, TransportError, CodecError, FloorError, OSError, Exception) as err:
                     if isinstance(err, KernelError):
                         self._verified_kernel_key = None
-                    print("exec_supervisor: pending artifact retry failed for %s (%s); will retry later" % (scrub(p_rid, 40), scrub(type(err).__name__, 40)), file=sys.stderr)
+                    err_name = scrub(getattr(err, "code", None) or type(err).__name__, 40)
+                    print("exec_supervisor: pending artifact retry failed for %s (%s); advancing retry" % (scrub(p_rid, 40), err_name), file=sys.stderr)
                     try:
-                        next_attempts = attempts + 1
-                        delay = min(3600, 30 * (2 ** (next_attempts - 1)))
-                        p_entry["attempts"] = next_attempts
-                        p_entry["next_retry_at"] = now_s + delay
-                        pending_art_doc["pending"][p_rid] = p_entry
-                        self._save_pending_artifacts(pending_art_doc, pending_art_path)
+                        _advance_or_end_pending(err_name)
                     except Exception:
                         pass
 
