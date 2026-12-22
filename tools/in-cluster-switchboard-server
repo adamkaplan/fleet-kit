@@ -1103,6 +1103,221 @@ class FloorHttpReceiptStore:
         return self._req("GET", "/v1/floor/sessions")
 
 
+EXEC_RESULT_OUTBOX_CAP = 50
+
+
+def exec_result_loop_enabled(env=None):
+    """True only when opt-in in-cloud workspec.result.v1 supervisor relay is enabled (off by default)."""
+    src = os.environ if env is None else env
+    return (src.get("CW_SWITCHBOARD_EXEC_RESULT_LOOP") or "").strip().lower() in ("1", "true", "yes")
+
+
+class ExecResultRelay:
+    """In-cloud supervisor result relay for generic `workspec.result.v1` receipts.
+
+    Polls Floor internal `/v1/work/receipts/pending`, enqueues bounded deduplicated messages
+    into `pane_outbox`, and calls Floor internal `/v1/work/receipts/ack` ONLY after the laptop
+    sends `/v1/pane-ack` (validated through compiled Lean `exec.delivery_ack_step`).
+    """
+
+    def __init__(self, floor_url, auth_secret, state_dir, *, supervisor_id="switchboard", outbox_cap=EXEC_RESULT_OUTBOX_CAP, timeout=10):
+        base = str(floor_url).rstrip("/")
+        parsed = urllib.parse.urlsplit(base)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError("floor_url must use http:// or https:// with a host")
+        self.base = base
+        self.secret = str(auth_secret).strip()
+        self.state_dir = Path(state_dir)
+        self.supervisor_id = str(supervisor_id or "switchboard").strip() or "switchboard"
+        self.outbox_cap = max(1, int(outbox_cap))
+        self.timeout = float(timeout)
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler)
+        self._lock = threading.Lock()
+        self._active_generation = 0
+        self._owner = ""
+
+    def _state_file(self):
+        return self.state_dir / "exec_supervisor_relay.json"
+
+    def _load_state(self):
+        fp = self._state_file()
+        if not fp.is_file():
+            return {"registration_id": "", "last_acked_seq": 0}
+        try:
+            doc = json.loads(fp.read_text(encoding="utf-8"))
+            if isinstance(doc, dict):
+                return {
+                    "registration_id": str(doc.get("registration_id") or ""),
+                    "last_acked_seq": int(doc.get("last_acked_seq") or 0),
+                }
+        except (OSError, ValueError, TypeError):
+            pass
+        return {"registration_id": "", "last_acked_seq": 0}
+
+    def _save_state(self, doc):
+        self.state_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+        _atomic_write_json(self._state_file(), doc)
+
+    def _headers(self):
+        return {
+            "X-Switchboard-Auth": f"agent=switchboard;session=switchboard;secret={self.secret}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+
+    def _req(self, method, path, body=None):
+        data = None if body is None else json.dumps(body, sort_keys=True).encode("utf-8")
+        req = urllib.request.Request(self.base + path, data=data, headers=self._headers(), method=method)
+        try:
+            with self._opener.open(req, timeout=self.timeout) as resp:
+                status = int(resp.getcode() or 0)
+                raw = resp.read(FLOOR_BODY_CAP + 1)
+        except urllib.error.HTTPError as err:
+            status = int(err.code or 0)
+            raw = err.read(FLOOR_BODY_CAP + 1) if err.fp else b""
+        if len(raw) > FLOOR_BODY_CAP:
+            raise OSError("exec result relay response over 256 KiB")
+        parsed = json.loads(raw.decode("utf-8")) if raw else {}
+        return status, parsed if isinstance(parsed, dict) else {}
+
+    def ensure_registered(self):
+        if self._active_generation >= 1:
+            return self._active_generation
+        from fleetkit.exec_client.codec import make_supervisor_register_envelope
+        st = self._load_state()
+        reg_id = st["registration_id"]
+        if not reg_id:
+            reg_id = "reg_" + hashlib.sha256(f"{self.supervisor_id}:{os.getpid()}:{time.time_ns()}".encode("utf-8")).hexdigest()[:24]
+            st["registration_id"] = reg_id
+            self._save_state(st)
+        env = make_supervisor_register_envelope(supervisor_id=self.supervisor_id, registration_id=reg_id, takeover=False)
+        status, parsed = self._req("POST", "/v1/work/supervisors/register", env)
+        if status == 200 and parsed.get("decision") in ("registered", "idempotent_registered"):
+            gen = int(parsed.get("active_generation") or 0)
+            if gen >= 1:
+                self._active_generation = gen
+                self._owner = str(parsed.get("owner") or "")
+                return gen
+        return 0
+
+    def poll_once(self, v1_state, *, mode="active"):
+        """Fetch pending receipts and enqueue into `pane_outbox` up to `outbox_cap`; NEVER acks Floor here."""
+        if mode != "active":
+            return 0
+        from fleetkit.exec_client.codec import CodecError, validate_result_receipt
+        from fleetkit.exec_client.lifecycle import format_exec_result_wake
+        with self._lock:
+            gen = self.ensure_registered()
+            if gen < 1:
+                return 0
+            q = "?supervisor_id=" + urllib.parse.quote(self.supervisor_id, safe="")
+            status, parsed = self._req("GET", "/v1/work/receipts/pending" + q)
+            if status != 200 or not isinstance(parsed.get("receipts"), list):
+                return 0
+            valid = []
+            for item in parsed["receipts"]:
+                try:
+                    valid.append(validate_result_receipt(item))
+                except CodecError:
+                    continue
+            valid.sort(key=lambda r: int(r["seq"]))
+            added = 0
+            outbox = v1_state.setdefault("pane_outbox", [])
+            existing_exec = [m for m in outbox if isinstance(m, dict) and isinstance(m.get("exec_ack_meta"), dict)]
+            seen_keys = {(m["exec_ack_meta"].get("result_id"), m["exec_ack_meta"].get("seq")) for m in existing_exec}
+            cur_count = len(existing_exec)
+            for rcpt in valid:
+                if cur_count >= self.outbox_cap:
+                    break
+                rkey = (rcpt["result_id"], int(rcpt["seq"]))
+                if rkey in seen_keys:
+                    continue
+                try:
+                    text = format_exec_result_wake(rcpt)
+                except Exception:
+                    text = f"[exec result] work={rcpt['work_id']} outcome={rcpt['terminal_state']}"
+                mid = len(outbox) + 1 + len(v1_state.get("acked") or [])
+                outbox.append({
+                    "id": mid,
+                    "from": "switchboard",
+                    "to": "cos",
+                    "text": text,
+                    "keys": [f"exec:{rcpt['work_id']}:{rcpt['result_id']}"],
+                    "message_id": f"exec_{rcpt['result_id']}",
+                    "exec_result_receipt": rcpt,
+                    "exec_ack_meta": {
+                        "supervisor_id": self.supervisor_id,
+                        "supervisor_generation": gen,
+                        "result_id": rcpt["result_id"],
+                        "work_id": rcpt["work_id"],
+                        "seq": int(rcpt["seq"]),
+                        "receipt_supervisor_generation": int(rcpt["supervisor_generation"]),
+                        "disposition": "accepted",
+                    },
+                })
+                seen_keys.add(rkey)
+                cur_count += 1
+                added += 1
+            return added
+
+    def ack_for_pane_messages(self, acked_msgs):
+        """Ack Floor ONLY after laptop `/v1/pane-ack`, gated by compiled Lean `exec.delivery_ack_step`."""
+        from fleetkit.exec_client.codec import make_ack_envelope
+        from fleetkit.exec_client.kernel import decide_delivery_ack
+        metas = [m["exec_ack_meta"] for m in (acked_msgs or []) if isinstance(m, dict) and isinstance(m.get("exec_ack_meta"), dict)]
+        if not metas:
+            return 0
+        metas.sort(key=lambda x: int(x.get("seq", 0)))
+        acked = 0
+        with self._lock:
+            gen = self.ensure_registered()
+            if gen < 1:
+                return 0
+            st = self._load_state()
+            last_seq = int(st.get("last_acked_seq") or 0)
+            for meta in metas:
+                seq = int(meta["seq"])
+                disp = str(meta.get("disposition") or "accepted")
+                dec = decide_delivery_ack({
+                    "receipt_supervisor": self.supervisor_id,
+                    "receipt_supervisor_gen": int(meta.get("receipt_supervisor_generation") or gen),
+                    "active_supervisor_gen": gen,
+                    "receipt_seq": seq,
+                    "receipt_result_id": str(meta["result_id"]),
+                    "receipt_work_id": str(meta["work_id"]),
+                    "last_acked_seq": last_seq,
+                    "committed_result_id": "",
+                    "committed_work_id": "",
+                    "committed_disposition": "",
+                    "event": "supervisor_ack",
+                    "ack_supervisor": self.supervisor_id,
+                    "ack_gen": gen,
+                    "ack_seq": seq,
+                    "ack_result_id": str(meta["result_id"]),
+                    "ack_work_id": str(meta["work_id"]),
+                    "disposition": disp,
+                })
+                if not dec.get("acked"):
+                    continue
+                env = make_ack_envelope(
+                    supervisor_id=self.supervisor_id,
+                    supervisor_generation=gen,
+                    result_id=str(meta["result_id"]),
+                    work_id=str(meta["work_id"]),
+                    seq=seq,
+                    disposition=disp,
+                )
+                status, parsed = self._req("POST", "/v1/work/receipts/ack", env)
+                if status == 200 and parsed.get("decision") in ("acked", "idempotent_acked"):
+                    new_cursor = int(parsed.get("new_cursor") or seq)
+                    if new_cursor > last_seq:
+                        last_seq = new_cursor
+                        st["last_acked_seq"] = last_seq
+                        self._save_state(st)
+                    acked += 1
+        return acked
+
+
 FLOOR_DRAIN_LOCK = threading.Lock()
 FLOOR_ACK_MAX_PER_CALL = 50
 FLOOR_STAGED_RIDERS_MAX = 1000
@@ -1419,6 +1634,11 @@ def configure_floor_continuity(v1_state, expected_secret, floor_url=None, state_
         return None
     store = FloorHttpReceiptStore(url, sec)
     v1_state["floor_receipt_store"] = store
+    exec_relay = None
+    if exec_result_loop_enabled():
+        cap = int(os.environ.get("CW_SWITCHBOARD_EXEC_RESULT_OUTBOX_CAP", str(EXEC_RESULT_OUTBOX_CAP)) or EXEC_RESULT_OUTBOX_CAP)
+        exec_relay = ExecResultRelay(url, sec, state_dir=state_dir or STATE_DIR, outbox_cap=cap)
+        v1_state["exec_result_relay"] = exec_relay
     v1_state["on_v1_report"] = lambda auth, body, headers, st: handle_v1_report_durable(
         auth, body, headers, st, state_dir=state_dir, eng=eng, sb_mod=sb_mod,
         receipt_store=store, binding_lookup_fn=store.lookup_binding,
@@ -1428,11 +1648,18 @@ def configure_floor_continuity(v1_state, expected_secret, floor_url=None, state_
             if getattr(_THREAD_LOCK_STATE, "pending_acks", None) is None:
                 _THREAD_LOCK_STATE.pending_acks = []
             _THREAD_LOCK_STATE.pending_acks.append((store, list(acked_msgs)))
+            if exec_relay is not None:
+                _THREAD_LOCK_STATE.pending_acks.append((exec_relay, list(acked_msgs)))
             return 0
         if v1_state is not V1_STATE and v1_state.get("_in_state_lock"):
             v1_state.setdefault("_pending_floor_acks", []).append((store, list(acked_msgs)))
+            if exec_relay is not None:
+                v1_state.setdefault("_pending_floor_acks", []).append((exec_relay, list(acked_msgs)))
             return 0
-        return ack_floor_receipts_for_pane_messages(store, acked_msgs)
+        count = ack_floor_receipts_for_pane_messages(store, acked_msgs)
+        if exec_relay is not None:
+            count += exec_relay.ack_for_pane_messages(acked_msgs)
+        return count
 
     v1_state["on_pane_ack"] = _on_pane_ack
     return store
@@ -1865,6 +2092,14 @@ def run_pass_loop(sb_mod, cf_mod):
                     drain_pending_floor_reports(floor_store, engine, state_dir=STATE_DIR, v1_state=V1_STATE)
                 except Exception as derr:
                     log_line("floor_report_pass_drain_error", error=str(derr)[:160])
+            exec_relay = V1_STATE.get("exec_result_relay")
+            if exec_relay is not None:
+                try:
+                    with STATE_LOCK:
+                        cur_mode = SHADOW_SUMMARY.get("mode") or "shadow"
+                        exec_relay.poll_once(V1_STATE, mode=cur_mode)
+                except Exception as eerr:
+                    log_line("exec_result_relay_poll_error", error=str(eerr)[:160])
             report = engine.run_pass()
             elapsed_ms = int((time.time() - t0) * 1000)
             calls = list(engine.accounts.calls)
@@ -2228,7 +2463,10 @@ def main():
                     SHADOW_SUMMARY["mode"] = ans.get("mode", SHADOW_SUMMARY["mode"])
             for ack_store, ack_msgs in pending_acks:
                 try:
-                    ack_floor_receipts_for_pane_messages(ack_store, ack_msgs)
+                    if isinstance(ack_store, ExecResultRelay):
+                        ack_store.ack_for_pane_messages(ack_msgs)
+                    else:
+                        ack_floor_receipts_for_pane_messages(ack_store, ack_msgs)
                 except Exception as err:
                     log_line("floor_report_ack_error", error=str(err)[:160])
             if pending_drain is not None:
@@ -2249,8 +2487,9 @@ def main():
     # /v1/report requests fail closed with 503 instead of falling through to cloud_floor.py 200.
     with STATE_LOCK:
         configure_floor_continuity(V1_STATE, expected_secret, state_dir=STATE_DIR)
-    srv = http.server.ThreadingHTTPServer(("0.0.0.0", 8080), Handler)
-    log_line("server_started", port=8080, mode=SHADOW_SUMMARY["mode"])
+    listen_port = int(os.environ.get("SWITCHBOARD_PORT", "8080") or "8080")
+    srv = http.server.ThreadingHTTPServer(("0.0.0.0", listen_port), Handler)
+    log_line("server_started", port=listen_port, mode=SHADOW_SUMMARY["mode"])
     srv.serve_forever()
 
 

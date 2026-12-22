@@ -553,6 +553,7 @@ def format_exec_result_wake(
     *,
     artifact_path: str = "",
     artifact_pending: bool = False,
+    artifact_note: str = "",
     binary: str | None = None,
     expected_sha256: str | None = None,
 ) -> str:
@@ -582,6 +583,8 @@ def format_exec_result_wake(
         header_parts.append(f"error={err}")
     if artifact_path:
         header_parts.append(f"full_answer={_safe_header_token(artifact_path, 256)}")
+    elif artifact_note:
+        header_parts.append(f"full_answer=pending ({_safe_header_token(artifact_note, 160)})")
     elif artifact_pending:
         header_parts.append("full_answer=pending (full text not here yet; retrying)")
     header = "; ".join(header_parts)

@@ -20,6 +20,13 @@ COPY fsm/receiver-kernel/lean-toolchain fsm/receiver-kernel/lakefile.toml \
 RUN lake build -KleanOptions='[{"name":"warningAsError","value":true}]' \
  && .lake/build/bin/fleet-receiver-kernel --replay vectors.json
 
+WORKDIR /src/fsm/generic-exec-kernel
+COPY fsm/generic-exec-kernel/lean-toolchain fsm/generic-exec-kernel/lakefile.toml \
+     fsm/generic-exec-kernel/GenericExecKernel.lean fsm/generic-exec-kernel/Main.lean \
+     fsm/generic-exec-kernel/vectors.json ./
+RUN lake build -KleanOptions='[{"name":"warningAsError","value":true}]' \
+ && .lake/build/bin/fleet-generic-exec-kernel --replay vectors.json
+
 FROM --platform=linux/amd64 python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 ARG GIT_COMMIT=unknown
 LABEL org.opencontainers.image.revision="${GIT_COMMIT}" \
@@ -34,7 +41,9 @@ RUN [ -n "$GIT_COMMIT" ] && [ "$GIT_COMMIT" != "unknown" ] || { echo "GIT_COMMIT
  && chmod 0755 /run/home /run/home/app
 WORKDIR /run/home/app
 COPY --from=kernel-build /src/fsm/receiver-kernel/.lake/build/bin/fleet-receiver-kernel /usr/local/bin/fleet-kernel
+COPY --from=kernel-build /src/fsm/generic-exec-kernel/.lake/build/bin/fleet-generic-exec-kernel /usr/local/bin/fleet-generic-exec-kernel
 COPY fsm/receiver-kernel/vectors.json /tmp/receiver-kernel-vectors.json
+COPY fsm/generic-exec-kernel/vectors.json /tmp/generic-exec-kernel-vectors.json
 COPY bin/ /run/home/app/bin/
 COPY tools/ /run/home/app/tools/
 COPY fleetkit/ /run/home/app/fleetkit/
@@ -42,17 +51,20 @@ COPY cloud/ /run/home/app/cloud/
 COPY docs/ /run/home/app/docs/
 COPY shims/ /run/home/app/shims/
 COPY cloud/switchboard/aca_switchboard_entry.py /usr/local/bin/aca-switchboard-entry.py
-RUN chmod 0755 /usr/local/bin/aca-switchboard-entry.py /usr/local/bin/fleet-kernel \
- && chown 0:0 /usr/local/bin/aca-switchboard-entry.py /usr/local/bin/fleet-kernel \
+RUN chmod 0755 /usr/local/bin/aca-switchboard-entry.py /usr/local/bin/fleet-kernel /usr/local/bin/fleet-generic-exec-kernel \
+ && chown 0:0 /usr/local/bin/aca-switchboard-entry.py /usr/local/bin/fleet-kernel /usr/local/bin/fleet-generic-exec-kernel \
  && /usr/local/bin/fleet-kernel --version \
  && /usr/local/bin/fleet-kernel --replay /tmp/receiver-kernel-vectors.json \
- && rm -f /tmp/receiver-kernel-vectors.json \
- && python3 -c 'import hashlib, importlib.machinery, importlib.util, json, os; spec = importlib.util.spec_from_loader("sb_srv", importlib.machinery.SourceFileLoader("sb_srv", "/run/home/app/tools/in-cluster-switchboard-server")); mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); csha = mod.compute_code_tree_hash("/run/home/app"); open("/run/home/app/CODE_SHA", "w").write(csha + "\n"); files = ["/usr/local/bin/fleet-kernel", "/usr/local/bin/aca-switchboard-entry.py", "/run/home/app/fleetkit/core/receiver_kernel.py", "/run/home/app/fleetkit/core/kernel_client.py", "/run/home/app/tools/in-cluster-switchboard-server", "/run/home/app/bin/cloud_floor.py", "/run/home/app/bin/fleet-switchboard"]; doc = {"git_sha": os.environ["GIT_COMMIT"], "code_tree_sha": csha, "files": {f: hashlib.sha256(open(f, "rb").read()).hexdigest() for f in files}}; open("/run/home/app/provenance.json", "w").write(json.dumps(doc, indent=2, sort_keys=True) + "\n")' \
+ && /usr/local/bin/fleet-generic-exec-kernel --version \
+ && /usr/local/bin/fleet-generic-exec-kernel --replay /tmp/generic-exec-kernel-vectors.json \
+ && rm -f /tmp/receiver-kernel-vectors.json /tmp/generic-exec-kernel-vectors.json \
+ && python3 -c 'import hashlib, importlib.machinery, importlib.util, json, os; spec = importlib.util.spec_from_loader("sb_srv", importlib.machinery.SourceFileLoader("sb_srv", "/run/home/app/tools/in-cluster-switchboard-server")); mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); csha = mod.compute_code_tree_hash("/run/home/app"); open("/run/home/app/CODE_SHA", "w").write(csha + "\n"); files = ["/usr/local/bin/fleet-kernel", "/usr/local/bin/fleet-generic-exec-kernel", "/usr/local/bin/aca-switchboard-entry.py", "/run/home/app/fleetkit/core/receiver_kernel.py", "/run/home/app/fleetkit/core/kernel_client.py", "/run/home/app/tools/in-cluster-switchboard-server", "/run/home/app/bin/cloud_floor.py", "/run/home/app/bin/fleet-switchboard"]; doc = {"git_sha": os.environ["GIT_COMMIT"], "code_tree_sha": csha, "files": {f: hashlib.sha256(open(f, "rb").read()).hexdigest() for f in files}}; open("/run/home/app/provenance.json", "w").write(json.dumps(doc, indent=2, sort_keys=True) + "\n")' \
  && chmod 0644 /run/home/app/CODE_SHA /run/home/app/provenance.json
 ENV HOME=/run/home \
     TMPDIR=/tmp \
     PYTHONPATH=/run/home/app \
     FLEET_KERNEL_BIN=/usr/local/bin/fleet-kernel \
+    FLEET_EXEC_KERNEL_BIN=/usr/local/bin/fleet-generic-exec-kernel \
     SWITCHBOARD_MODE=active \
     CW_CLOUD_NAMESPACE=cw
 USER 10001:10001

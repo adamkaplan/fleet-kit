@@ -1714,6 +1714,60 @@ def drain_pane_outbox(engine, sb_mod=None, discovery=None, env=None):
                         text = OVERSIZE_RE.sub(lambda match: match.group(1) + os.path.join(str(sdir), match.group(3)) + match.group(5), text)
                     except OSError as err:
                         _warn("oversize files of outbox message %s" % mid, err)
+            if isinstance(m.get("exec_result_receipt"), dict):
+                sdir_exec = getattr(engine, "state_dir", None)
+                if not isinstance(sdir_exec, (str, os.PathLike)):
+                    try: sdir_exec = D["H"]["state_dir_path"]()
+                    except Exception: sdir_exec = None
+                if not sdir_exec:
+                    _warn("durable receipt storage for outbox message %s (no state_dir)" % mid, RuntimeError("missing state_dir"))
+                    continue
+                try:
+                    from fleetkit.exec_client import (
+                        ExecQueueBlobTransport,
+                        SupervisorReceiptStore,
+                        default_azure_storage_token_provider,
+                        fetch_and_save_receipt_artifact,
+                        format_exec_result_wake,
+                        validate_result_receipt,
+                    )
+                    rcpt = validate_result_receipt(m["exec_result_receipt"])
+                    rstore = SupervisorReceiptStore(os.path.join(str(sdir_exec), "exec_supervisor_receipts.json"))
+                    rstore.persist_fetched([rcpt], expected_owner=rcpt["owner"], expected_supervisor_id=rcpt["supervisor_id"])
+                    art_file, art_err = "", ""
+                    if rcpt.get("artifacts"):
+                        src_env = env_of() if env is None else env
+                        q_url = (src_env.get("CW_FLOOR_QUEUE_URL") or "").strip()
+                        b_url = (src_env.get("CW_FLOOR_BLOB_URL") or "").strip()
+                        a_url = (src_env.get("CW_FLOOR_EXEC_ARTIFACTS_URL") or "").strip() or None
+                        if q_url and b_url:
+                            qtr = ExecQueueBlobTransport(
+                                queue_url=q_url,
+                                blob_url=b_url,
+                                artifacts_blob_url=a_url,
+                                azure_token_provider=default_azure_storage_token_provider(
+                                    azure_config_dir=(src_env.get("CW_AZURE_CONFIG_DIR") or "").strip() or None
+                                ),
+                            )
+                            saved = fetch_and_save_receipt_artifact(
+                                transport=qtr,
+                                rcpt=rcpt,
+                                dest_dir=os.path.join(str(sdir_exec), "exec-artifacts"),
+                            )
+                            if saved.get("fetched"):
+                                art_file = str(saved.get("path") or "")
+                            else:
+                                art_err = str(saved.get("error") or "fetch_failed")
+                    note = "Azure sign-in expired; run az login" if art_err == "azure_login_expired" else (art_err if art_err else "")
+                    text = format_exec_result_wake(
+                        rcpt,
+                        artifact_path=art_file,
+                        artifact_pending=bool(rcpt.get("artifacts") and not art_file),
+                        artifact_note=note,
+                    )
+                except Exception as err:
+                    _warn("exec receipt handling of outbox message %s" % mid, err)
+                    continue
             if discovery is not None and recipient in getattr(discovery, "agents", {}):
                 session_id = discovery.agents[recipient].session_id
             if _stale_disk_alert(engine, keys, text):

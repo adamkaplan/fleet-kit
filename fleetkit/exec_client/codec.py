@@ -321,6 +321,38 @@ def make_queue_blob_envelope(spec: dict, blob_path: str) -> tuple[dict, bytes]:
     return env, blob_bytes
 
 
+def make_queue_cancel_envelope(work_id: str, operation_id: str) -> dict:
+    """Build a strict `workspec.envelope.v1` `op="cancel"` message for the Azure Queue."""
+    wid = validate_idempotency_key(work_id)
+    op_id = validate_idempotency_key(operation_id)
+    return {
+        "schema": ENVELOPE_SCHEMA,
+        "op": "cancel",
+        "work_id": wid,
+        "operation_id": op_id,
+    }
+
+
+def blob_lookup_path_for_key(idempotency_key: str) -> str:
+    """Deterministic Blob lookup path `work/by-key/<sha256(key)>.json` in the queue/blob container."""
+    key = validate_idempotency_key(idempotency_key)
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+    return f"work/by-key/{digest}.json"
+
+
+def artifact_blob_path(work_id: str, artifact_path: str) -> str:
+    """Validate and format the deterministic Blob path `<work_id>/<artifact_path>` in `floor-artifacts`."""
+    wid = validate_idempotency_key(work_id)
+    if not isinstance(artifact_path, str) or not artifact_path or artifact_path.startswith("/") or "\\" in artifact_path:
+        raise CodecError("unknown_field", "invalid artifact_path")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in artifact_path):
+        raise CodecError("unknown_field", "artifact_path contains control characters")
+    segments = artifact_path.split("/")
+    if any(not seg or seg in (".", "..") for seg in segments):
+        raise CodecError("unknown_field", "artifact_path contains invalid path segment")
+    return f"{wid}/{'/'.join(segments)}"
+
+
 def make_child_file_envelope(specs: list[dict]) -> dict:
     if not isinstance(specs, list):
         raise CodecError("missing_required_field", "launches must be a list")
