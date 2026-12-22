@@ -66,6 +66,7 @@ from fleetkit.exec_client.http_transport import (
     DEFAULT_MAX_RETRIES,
     DEFAULT_TIMEOUT_S,
     MAX_ARTIFACT_BYTES,
+    MAX_BUNDLE_ARTIFACT_BYTES,
     MAX_REQUEST_BYTES_LIMIT,
     MAX_RESPONSE_BYTES_LIMIT,
     MAX_RETRIES_LIMIT,
@@ -341,7 +342,7 @@ class ExecQueueBlobTransport:
         if body is not None and len(body) > self._max_request_bytes:
             raise TransportError("request_too_large", "HTTP request exceeds maximum byte limit")
         req = urllib.request.Request(url=url, data=body, headers=dict(headers or {}), method=method)
-        limit = self._max_response_bytes if max_response_bytes is None else min(int(max_response_bytes), MAX_RESPONSE_BYTES_LIMIT)
+        limit = self._max_response_bytes if max_response_bytes is None else min(int(max_response_bytes), MAX_BUNDLE_ARTIFACT_BYTES)
         try:
             with self._opener.open(req, timeout=self._timeout_s) as resp:
                 status = int(resp.getcode() or 0)
@@ -737,7 +738,7 @@ class ExecQueueBlobTransport:
     ) -> bytes:
         """Fetch `{work_id}/{sha256}-{safe_rel}` from `floor-artifacts` via owner's Azure AD sign-in and verify sha256+bytes."""
         rel_path = work_artifact_blob_path(work_id, artifact_path, expected_sha256)
-        limit = min(int(max_bytes), MAX_ARTIFACT_BYTES)
+        limit = min(int(max_bytes), MAX_BUNDLE_ARTIFACT_BYTES)
         if isinstance(expected_bytes, bool) or not isinstance(expected_bytes, int) or expected_bytes < 0 or expected_bytes > limit:
             raise TransportError("response_too_large", "artifact expected_bytes exceeds maximum limit")
         encoded_rel = "/".join(urllib.parse.quote(seg, safe="._-:") for seg in rel_path.split("/"))
