@@ -29,8 +29,9 @@ Replace these with your environment values before running any command:
    ```sh
    git fetch origin main
    MAIN_SHA="$(git rev-parse origin/main)"
-   git worktree add --detach /tmp/sb-release "$MAIN_SHA"
-   cd /tmp/sb-release
+   REL_DIR="$(mktemp -d)"
+   git worktree add --detach "$REL_DIR" "$MAIN_SHA"
+   cd "$REL_DIR"
    ```
 
 2. Verify `SWITCHBOARD_PINNED_SHA` in `cloud/k8s/switchboard.yaml` matches `compute_code_tree_hash(".")` at `$MAIN_SHA`:
@@ -85,9 +86,9 @@ Before running any check on `$STAGING_APP`, confirm whether staging is isolated 
 
 ```sh
 az containerapp show -g "$RG" -n "$STAGING_APP" \
-  --query '{env: properties.template.containers[0].env[].{name:name, value:value}, volumes: properties.template.volumes}' -o json
+  --query '{env: properties.template.containers[0].env[?name==`CW_FLOOR_URL` || name==`FLOOR_HTTP_URL` || name==`SWITCHBOARD_MODE` || name==`CW_CLOUD_NAMESPACE`].{name:name, value:value}, volumes: properties.template.volumes}' -o json
 az containerapp show -g "$RG" -n "$PROD_APP" \
-  --query '{env: properties.template.containers[0].env[].{name:name, value:value}, volumes: properties.template.volumes}' -o json
+  --query '{env: properties.template.containers[0].env[?name==`CW_FLOOR_URL` || name==`FLOOR_HTTP_URL` || name==`SWITCHBOARD_MODE` || name==`CW_CLOUD_NAMESPACE`].{name:name, value:value}, volumes: properties.template.volumes}' -o json
 ```
 
 Verify all three isolation invariants:
@@ -98,7 +99,7 @@ Verify all three isolation invariants:
 
 **If any of (1), (2), or (3) is NOT isolated:**
 - **Omit all mutating checks** in Section 3 (`POST /v1/send`, `POST /v1/report`, `POST /v1/remind` add/cancel, `POST /v1/decisions` promote, `POST /v1/orders` write, `POST /v1/retire`, `POST /v1/cloud-record`, `POST /v1/pane-state`, `POST /v1/cloud-sync`).
-- Run **only** the read-only checks and refusal checks (`READ_ONLY=1` mode in the script below: `/healthz`, `GET /v1/mode`, `GET /v1/shadow-status`, `GET /v1/pane-outbox`, `GET /v1/intent`, `GET /v1/decisions`, `POST /v1/orders` `list`/`None`, `GET /v1/floor/sessions?limit=5`, and all `401`/`403`/`404`/`405` refusal checks, which refuse before any state or disk mutation).
+- Run **only** the read-only checks and refusal checks (`MUTATE=0`, the default in the script below: `/healthz`, `GET /v1/mode`, `GET /v1/shadow-status`, `GET /v1/pane-outbox`, `GET /v1/intent`, `GET /v1/decisions`, `POST /v1/orders` `list`/`None`, `GET /v1/floor/sessions?limit=5`, and all `401`/`403`/`404`/`405` refusal checks, which refuse before any state or disk mutation).
 
 ---
 
@@ -193,8 +194,8 @@ Verify all three isolation invariants:
    check(\"lookalike_mode_refused\", req(\"GET\", \"/v1/mode\", lookalike)[0], 403)
    st, d = req(\"GET\", \"/v1/shadow-status\", lookalike); check(\"lookalike_shadow_counts_only\", st, 200, \"v1_counts\" in d and \"v1_state\" not in d)
 
-   # 4. Floor wrk_ session proof (previously 401 before wrk_ session support, now 200 on agent routes & 403 on operator routes)
-   wrk_sess = hdr(\"wrk_smoke\", session=\"wrk_0123456789abcdef\")
+   # 4. Floor wrk_ session proof (24-hex wrk_ ID: previously 401 before wrk_ session support, now 200 on agent routes & 403 on operator routes)
+   wrk_sess = hdr(\"wrk_smoke\", session=\"wrk_0123456789abcdef01234567\")
    check(\"wrk_session_outbox_200\", req(\"GET\", \"/v1/pane-outbox\", wrk_sess)[0], 200)
    st, d = req(\"GET\", \"/v1/shadow-status\", wrk_sess); check(\"wrk_session_shadow_counts_only\", st, 200, \"v1_counts\" in d and \"v1_state\" not in d)
    check(\"wrk_session_intent_get\", req(\"GET\", \"/v1/intent\", wrk_sess)[0], 200)
@@ -240,6 +241,12 @@ Verify all three isolation invariants:
        check(\"relay_canary_outbox\", st, 200, bool(cids))
        check(\"relay_canary_ack\", req(\"POST\", \"/v1/pane-ack\", relay, {\"ids\":cids})[0], 200)
        check(\"ct_promote_own\", req(\"POST\", \"/v1/decisions\", ct, {\"action\":\"promote\",\"id\":\"smoke-ct-1\",\"title\":\"smoke\"})[0], 200)
+       dfile = Path(\"/run/home/.local/state/fleet-switchboard/decisions.json\")
+       if dfile.is_file():
+           doc = json.loads(dfile.read_text(encoding=\"utf-8\"))
+           if isinstance(doc, dict) and isinstance(doc.get(\"decisions\"), list):
+               doc[\"decisions\"] = [x for x in doc[\"decisions\"] if not (isinstance(x, dict) and x.get(\"id\") == \"smoke-ct-1\")]
+               dfile.write_text(json.dumps(doc, indent=2, sort_keys=True) + \"\\n\", encoding=\"utf-8\")
        check(\"wrk_ack_empty\", req(\"POST\", \"/v1/pane-ack\", wrk_sess, {\"ids\":[]})[0], 200)
 
    sys.exit(1 if failed else 0)
@@ -269,7 +276,7 @@ Do not proceed to production until every staging check passes.
 | **Laptop `pane-relay` daemon** | Next pass (~15 s) | `call_switchboard_v1` retries transient connection/5xx errors automatically (1.5 s, 3.0 s) and the daemon retries on its next poll pass. No manual intervention required. |
 | **Laptop CLI (`send`/`report`/`remind`/etc.)** | Up to ~4.5 s retry | `call_switchboard_v1` retries transient connection/5xx errors twice (1.5 s, 3.0 s). If the switch exceeds that window, the CLI exits non-zero loudly so the caller retries; nothing is silently dropped. |
 | **Cloud agents (`POST /v1/report`)** | Durable across restart | Write-ahead receipts commit to Floor PG before delivery (`ReceiverContinuity.lean`). Reports committed before the switch are recovered and drained by the new revision on startup; caller retries with the same `X-Switchboard-Report-Id` are idempotent. |
-| **Ephemeral `pane_outbox` items** | Only if undrained | Non-receipt in-memory items (`POST /v1/send`, `POST /v1/talk`, `POST /v1/pane-command`) sitting un-drained in the old container's memory when it exits are lost. Draining `pane_outbox_len == 0` and `pane_commands_len == 0` in Step 4.2 avoids this. |
+| **Ephemeral `pane_outbox` items** | Only during drain/switch window | Non-receipt in-memory items (`POST /v1/send`, `POST /v1/talk`, `POST /v1/pane-command`) sitting un-drained in the old container's memory when it exits are lost. Draining `pane_outbox_len == 0` and `pane_commands_len == 0` in Step 4.2 minimizes exposure, and Step 4.4 audits the old revision's logs for any `/v1/send`, `/v1/talk`, or `/v1/pane-command` that arrived during the ~30–60 s switch window so any un-delivered message can be re-sent. |
 
 ### 4.2 Pre-switch baseline and drain (inside production container, read-only)
 
@@ -349,7 +356,7 @@ az containerapp update \
 
    relay = hdr(\"pane-relay\")
    cos = hdr(\"cos\")
-   wrk = hdr(\"wrk_smoke\", \"wrk_0123456789abcdef\")
+   wrk = hdr(\"wrk_smoke\", \"wrk_0123456789abcdef01234567\")
    checks = [
        (\"healthz\", req(\"GET\", \"/healthz\")[0], 200),
        (\"relay_mode\", req(\"GET\", \"/v1/mode\", relay)[0], 200),
@@ -382,11 +389,19 @@ az containerapp update \
 3. Compare `post_pending_ids` against `baseline_pending_ids` from Step 4.2:
    - Every historical baseline ID is still present and untouched (none deleted or acked).
    - Any newly created post-switch receipt drains and is acknowledged cleanly after `pane-relay` delivers it.
-4. Confirm the live laptop `pane-relay` daemon completes **two consecutive clean passes** with zero errors.
-5. Clean up the temporary release worktree:
+4. Audit the old revision (`ca-cloud-switchboard--0000006`) logs for any ephemeral `POST /v1/send`, `POST /v1/talk`, or `POST /v1/pane-command` requests that arrived during the ~30–60 s switch window after Step 4.2's drain check:
 
    ```sh
-   git worktree remove /tmp/sb-release
+   az containerapp logs show -g "$RG" -n ca-cloud-switchboard --revision ca-cloud-switchboard--0000006 --tail 200 \
+     | grep -E '"path": "/v1/(send|talk|pane-command)"' || true
+   ```
+
+   If any ephemeral call landed on `--0000006` after Step 4.2's drain and before `--0000006` exited, confirm whether `pane-relay` delivered it and re-send if not.
+5. Confirm the live laptop `pane-relay` daemon completes **two consecutive clean passes** with zero errors.
+6. Clean up the temporary release worktree:
+
+   ```sh
+   git worktree remove "$REL_DIR" && rmdir "$REL_DIR" 2>/dev/null || true
    ```
 
 ---
