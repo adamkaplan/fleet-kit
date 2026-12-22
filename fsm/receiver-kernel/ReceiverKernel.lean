@@ -1,5 +1,5 @@
 /-
-  ReceiverKernel.lean — Machine-checked Lean 4.36.0 policy kernel for the ACA
+  ReceiverKernel.lean — Machine-checked Lean 4.37.0 policy kernel for the ACA
   cloud-switchboard receiver:
     1. `decideDrainRoute`: historical PG receipt routing.
        - Unavailable binding lookup ALWAYS fails closed (`deferUnavailable`).
