@@ -1181,7 +1181,10 @@ class TestCloudAgents(FloorCase):
 
     def test_decisions_promote_records_calibration(self):
         state = {}
-        code, ans = self.call("POST", "/v1/decisions", {"action": "promote", "id": "d1", "title": "pick one", "proposal": "A", "predicted_ruling": "A", "date": "2025-01-01"}, state=state)
+        body = {"action": "promote", "id": "d1", "title": "pick one", "proposal": "A", "predicted_ruling": "A", "date": "2025-01-01"}
+        self.assertEqual(self.call("POST", "/v1/decisions", body, state=state)[0], 403)
+        self.assertEqual(state.get("decisions"), None)
+        code, ans = self.call("POST", "/v1/decisions", body, header=self.HEADER.replace("agent=service-ops", "agent=cos"), state=state)
         self.assertEqual(code, 200)
         self.assertEqual(ans["decisions"][-1]["calibration"], {"proposal": "A", "predicted_ruling": "A", "date": "2025-01-01"})
 
@@ -1545,7 +1548,7 @@ class TestFloorAuthority(FloorCase):
             disc = types.SimpleNamespace(agents={})
             self.floor.apply_pane_state_to_discovery({"widget-api": {"status": "idle", "pane": "%1"}}, disc)
             self.assertIn("widget-api", disc.agents)
-        state = {}
+        state = {"pane_state": {"widget-api": {"fleet": {"reports_to": "service-ops"}}}}
         self.assertEqual(self.call("/v1/retire", {"worker": "widget-api"}, agent="service-ops", state=state)[0], 200)
 
     def test_cluster_mode_persists_across_restart_and_delivers_canary(self):

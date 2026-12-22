@@ -695,12 +695,23 @@ def handle_on_v1_action(route_path, auth, body, state):
         elif route_path == "/v1/retire":
             name = body.get("worker") or body.get("name")
             if name:
+                allowed_retire = cf_mod.may_retire_v1(auth, name, state) if cf_mod is not None else (auth.get("agent") in ("pane-relay", "cos", "chief-of-staff", name))
+                if not allowed_retire:
+                    log_line("v1_retire_unauthorized", agent=str(auth.get("agent") or "")[:40], worker=str(name)[:40])
+                    return
                 reg = sb_mod.load_module("registry")
                 if body.get("undo"):
                     reg.unretire(STATE_DIR, name)
                 else:
                     reg.retire(STATE_DIR, name, auth.get("agent") or "cos", body.get("reason") or "finished")
         elif route_path == "/v1/decisions":
+            is_op = (cf_mod.caller_kind_of(auth) in cf_mod.OPERATOR_CALLER_KINDS) if cf_mod is not None else (auth.get("agent") in ("pane-relay", "cos", "chief-of-staff"))
+            is_ct = cf_mod.is_caretaker_caller(auth, state) if cf_mod is not None else str(auth.get("session") or "").startswith("ct-")
+            if body.get("action") == "promote":
+                claimed_from = body.get("from") or body.get("sender")
+                if (not is_op and not is_ct) or (not is_op and claimed_from is not None and claimed_from != auth.get("agent")):
+                    log_line("v1_decisions_promote_unauthorized", agent=str(auth.get("agent") or "")[:40])
+                    return
             if body.get("action") in ("escalate", "resolve", "answer", "supersede", "batch", "promote"):
                 refresh_decisions(eng, sb_mod)
             dfile = STATE_DIR / "decisions.json"
@@ -714,20 +725,32 @@ def handle_on_v1_action(route_path, auth, body, state):
                 cur = json.loads(dfile.read_text(encoding="utf-8"))
                 items = cur.get("decisions") if isinstance(cur, dict) and isinstance(cur.get("decisions"), list) else None
                 if items is not None:
+                    if not is_op and promoted["id"] and any(isinstance(d, dict) and d.get("id") == promoted["id"] and d.get("from") not in (None, auth.get("agent")) for d in items):
+                        log_line("v1_decisions_promote_unauthorized", agent=str(auth.get("agent") or "")[:40])
+                        return
                     items[:] = [d for d in items if not (isinstance(d, dict) and promoted["id"] and d.get("id") == promoted["id"])] + [promoted]
                     dfile.write_text(json.dumps(cur, indent=2, sort_keys=True) + "\n", encoding="utf-8")
             if dfile.is_file():
                 state["decisions_file"] = json.loads(dfile.read_text(encoding="utf-8"))
         elif route_path == "/v1/talk":
-            sender = auth.get("agent") or "cos"
+            sender = auth.get("agent")
+            if not sender:
+                return
             to = body.get("to") or body.get("name")
             text = body.get("text") or ""
             log_line("v1_talk_executed", sender=sender, to=to)   # delivery: handle_switchboard_v1 sends to Floor or queues the pane outbox
         elif route_path == "/v1/orders":
+            is_op = (cf_mod.caller_kind_of(auth) in cf_mod.OPERATOR_CALLER_KINDS) if cf_mod is not None else (auth.get("agent") in ("pane-relay", "cos", "chief-of-staff"))
+            if body.get("action") in ("add", "remove", "copy") and not is_op:
+                log_line("v1_orders_unauthorized", agent=str(auth.get("agent") or "")[:40])
+                return
             if body.get("action") in ("add", "remove") and body.get("charter"):
                 eng.audit.append(auth.get("agent") or "cos", "orders." + body["action"], str(body.get("name") or body.get("charter"))[:60], {"charter": str(body["charter"])[:200]})
                 refresh_decisions(eng, sb_mod)
         elif route_path == "/v1/send":
+            sender = cf_mod.effective_v1_sender(auth, body) if cf_mod is not None else auth.get("agent")
+            if not sender:
+                return
             if isinstance(body.get("oversize_files"), dict):
                 ov = STATE_DIR / "oversize-sends"
                 ov.mkdir(parents=True, mode=0o700, exist_ok=True)
@@ -736,7 +759,6 @@ def handle_on_v1_action(route_path, auth, body, state):
                         fp = ov / fname
                         fp.write_text(str(content), encoding="utf-8")
                         os.chmod(fp, 0o600)
-            sender = body.get("sender") or body.get("from") or auth.get("agent") or "cos"
             to = body.get("to")
             text = body.get("text") or ""
             issue = body.get("issue")
@@ -752,7 +774,7 @@ def handle_on_v1_action(route_path, auth, body, state):
         elif route_path == "/v1/report":
             if callable(state.get("on_v1_report")):
                 return  # handled synchronously with durable receipt & honest status by handle_v1_report_durable
-            sender = body.get("sender") or body.get("from") or auth.get("agent")
+            sender = cf_mod.effective_v1_sender(auth, body) if cf_mod is not None else auth.get("agent")
             st = body.get("state") or body.get("status")
             text = body.get("text") or ""
             issue = body.get("issue")
@@ -762,11 +784,18 @@ def handle_on_v1_action(route_path, auth, body, state):
                 if st in ("question", "blocked", "withdrawn") and getattr(eng, "discovery", None) is not None:
                     refresh_decisions(eng, sb_mod)
         elif route_path == "/v1/remind":
-            sender = body.get("sender") or body.get("from") or auth.get("agent")
+            sender = cf_mod.effective_v1_sender(auth, body) if cf_mod is not None else auth.get("agent")
+            if not sender:
+                return
+            is_op = (cf_mod.caller_kind_of(auth) in cf_mod.OPERATOR_CALLER_KINDS) if cf_mod is not None else (auth.get("agent") in ("pane-relay", "cos", "chief-of-staff"))
             action = body.get("action")
             if action == "cancel" and body.get("cancel"):
-                sb_mod.remove_reminders(STATE_DIR, {body["cancel"]})
-                log_line("v1_remind_cancelled", sender=sender, id=body["cancel"])
+                target_id = body["cancel"]
+                disk_items = sb_mod.read_reminders(STATE_DIR)
+                owned = [r for r in disk_items if isinstance(r, dict) and r.get("id") == target_id and (is_op or sender in (r.get("from"), r.get("to")))]
+                if owned:
+                    sb_mod.remove_reminders(STATE_DIR, {target_id})
+                    log_line("v1_remind_cancelled", sender=sender, id=target_id)
             elif action == "cancel_key" and body.get("cancel_key"):
                 sb_mod.cancel_chain(STATE_DIR, sender, body["cancel_key"])
                 log_line("v1_remind_cancel_key", sender=sender, key=body["cancel_key"])
