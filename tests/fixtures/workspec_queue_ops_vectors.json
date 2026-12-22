@@ -61,18 +61,24 @@
     }
   },
   "queue_ack": {
+    "ack": {
+      "disposition": "accepted",
+      "result_id": "res_vec_001",
+      "schema": "workspec.ack.v1",
+      "seq": 1,
+      "supervisor_generation": 1,
+      "supervisor_id": "laptop-owner",
+      "work_id": "wrk_vec_001"
+    },
     "envelope": {
-      "ack": {
-        "disposition": "accepted",
-        "result_id": "res_vec_001",
-        "schema": "workspec.ack.v1",
-        "seq": 1,
-        "supervisor_generation": 1,
-        "supervisor_id": "laptop-owner",
-        "work_id": "wrk_vec_001"
-      },
+      "disposition": "accepted",
       "op": "ack",
-      "schema": "workspec.envelope.v1"
+      "result_id": "res_vec_001",
+      "schema": "workspec.envelope.v1",
+      "seq": 1,
+      "supervisor_generation": 1,
+      "supervisor_id": "laptop-owner",
+      "work_id": "wrk_vec_001"
     }
   },
   "blob_lookup": {
@@ -138,7 +144,7 @@
     "record": {
       "active_generation": 1,
       "last_acked_seq": 1,
-      "schema": "workspec.ack_cursor.v1",
+      "schema": "workspec.cursor.v1",
       "supervisor_id": "laptop-owner",
       "updated_at": "2026-12-21T12:02:00Z",
       "updated_epoch_s": 1797854520

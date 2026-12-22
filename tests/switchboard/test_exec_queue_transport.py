@@ -166,15 +166,14 @@ class _MockAzureQueueBlobServer:
                     decoded = json.loads(base64.b64decode(m.group(1)).decode("utf-8"))
                     parent.queue_messages.append(decoded)
                     if parent.auto_apply_queue_acks and decoded.get("op") == "ack":
-                        ack = decoded.get("ack") or {}
-                        sup = str(ack.get("supervisor_id") or "")
-                        seq = int(ack.get("seq") or 0)
-                        gen = int(ack.get("supervisor_generation") or 1)
+                        sup = str(decoded.get("supervisor_id") or "")
+                        seq = int(decoded.get("seq") or 0)
+                        gen = int(decoded.get("supervisor_generation") or 1)
                         cur = parent.ack_cursor_by_sup.get(sup, 0)
                         if seq == cur + 1:
                             parent.ack_cursor_by_sup[sup] = seq
                             cursor_doc = {
-                                "schema": "workspec.ack_cursor.v1",
+                                "schema": "workspec.cursor.v1",
                                 "supervisor_id": sup,
                                 "active_generation": gen,
                                 "last_acked_seq": seq,
@@ -329,8 +328,8 @@ class TestPureQueueBlobTransport(unittest.TestCase):
         qc = self.vectors["queue_cancel"]
         self.assertEqual(make_queue_cancel_envelope(qc["work_id"], qc["operation_id"]), qc["envelope"])
 
-        qa = self.vectors["queue_ack"]["envelope"]
-        self.assertEqual(make_queue_ack_envelope(qa["ack"]), qa)
+        qa = self.vectors["queue_ack"]
+        self.assertEqual(make_queue_ack_envelope(qa["ack"]), qa["envelope"])
 
         bl = self.vectors["blob_lookup"]
         self.assertEqual(blob_lookup_path_for_key(bl["idempotency_key"]), bl["expected_path"])
@@ -586,7 +585,7 @@ class TestPureQueueBlobTransport(unittest.TestCase):
         # Floor already acked through seq=5 at generation=2; laptop restarts with empty local store.
         self.storage.ack_cursor_by_sup[sup_id] = 5
         self.storage.blobs[blob_ack_cursor_path(sup_id)] = json.dumps({
-            "schema": "workspec.ack_cursor.v1",
+            "schema": "workspec.cursor.v1",
             "supervisor_id": sup_id,
             "active_generation": 2,
             "last_acked_seq": 5,

@@ -17,7 +17,7 @@ ENVELOPE_SCHEMA = "workspec.envelope.v1"
 LOOKUP_SCHEMA = "workspec.lookup.v1"
 RESULT_SCHEMA = "workspec.result.v1"
 ACK_SCHEMA = "workspec.ack.v1"
-ACK_CURSOR_SCHEMA = "workspec.ack_cursor.v1"
+ACK_CURSOR_SCHEMA = "workspec.cursor.v1"
 SUPERVISOR_REGISTER_SCHEMA = "workspec.supervisor_register.v1"
 TURN_EVIDENCE_SCHEMA = "turn_evidence.v1"
 
@@ -351,12 +351,17 @@ def make_queue_cancel_envelope(work_id: str, operation_id: str) -> dict:
 
 
 def make_queue_ack_envelope(ack: dict) -> dict:
-    """Build a strict `workspec.envelope.v1` `op="ack"` message wrapping a validated `workspec.ack.v1`."""
+    """Build a strict flat 8-key `workspec.envelope.v1` `op="ack"` message from a validated `workspec.ack.v1`."""
     validated = validate_ack_envelope(ack)
     return {
         "schema": ENVELOPE_SCHEMA,
         "op": "ack",
-        "ack": validated,
+        "supervisor_id": validated["supervisor_id"],
+        "supervisor_generation": validated["supervisor_generation"],
+        "result_id": validated["result_id"],
+        "work_id": validated["work_id"],
+        "seq": validated["seq"],
+        "disposition": validated["disposition"],
     }
 
 
@@ -382,10 +387,10 @@ def blob_receipt_path(supervisor_id: str, seq: int) -> str:
 
 
 def blob_ack_cursor_path(supervisor_id: str) -> str:
-    """Deterministic Blob path `work/acks/<sha256(supervisor_id)>.json` for acknowledged-up-to cursor."""
+    """Deterministic Blob path `work/cursors/<sha256(supervisor_id)>.json` for acknowledged-up-to cursor."""
     sup = validate_supervisor_id(supervisor_id)
     digest = hashlib.sha256(sup.encode("utf-8")).hexdigest()
-    return f"work/acks/{digest}.json"
+    return f"work/cursors/{digest}.json"
 
 
 def validate_ack_cursor(obj: object) -> dict:
