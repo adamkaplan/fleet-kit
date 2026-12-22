@@ -98,6 +98,58 @@
         "max_seats": 1,
         "max_brief_bytes": 65536
       }
+    },
+    "draft-coder": {
+      "client_label": "draft-coder",
+      "description": "Implements bounded repository changes and returns a candidate bundle without landing.",
+      "authority": {
+        "effect_class": "workspace_write",
+        "repo_access": "write",
+        "landing_policy": "none",
+        "preview_access": "none",
+        "egress_profile": "standard",
+        "github_api_access": "none",
+        "delegation": {
+          "allowed": false,
+          "max_depth": 0,
+          "max_children": 0
+        }
+      },
+      "proof_requirement": "turn_evidence",
+      "require_task_output": true,
+      "default_limits": {
+        "timeout_seconds": 1200,
+        "max_seats": 1,
+        "max_brief_bytes": 65536
+      }
+    },
+    "draft-caretaker": {
+      "client_label": "draft-caretaker",
+      "description": "Non-landing supervisor that delegates bounded draft-coder and policy-auditor child work.",
+      "authority": {
+        "effect_class": "artifact_only",
+        "repo_access": "read",
+        "landing_policy": "none",
+        "preview_access": "none",
+        "egress_profile": "standard",
+        "github_api_access": "none",
+        "delegation": {
+          "allowed": true,
+          "max_depth": 1,
+          "max_children": 8,
+          "delegatable_roles": [
+            "draft-coder",
+            "policy-auditor"
+          ]
+        }
+      },
+      "proof_requirement": "turn_evidence",
+      "require_task_output": false,
+      "default_limits": {
+        "timeout_seconds": 1500,
+        "max_seats": 2,
+        "max_brief_bytes": 65536
+      }
     }
   }
 }
