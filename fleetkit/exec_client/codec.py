@@ -231,6 +231,7 @@ def validate_child_ceiling(cc: object) -> dict:
         if (
             not isinstance(item, str)
             or not (1 <= len(item) <= 128)
+            or ".." in item
             or any(ord(c) < 0x20 or ord(c) == 0x7f or c.isspace() for c in item)
             or item in seen
         ):

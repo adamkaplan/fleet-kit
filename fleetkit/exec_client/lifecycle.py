@@ -56,6 +56,8 @@ def prepare_direct_launch(
     max_brief_bytes: int | None = None,
     supervisor_delivery_target: str | None = None,
     correlation_id: str | None = None,
+    child_landing_destinations: list[str] | tuple[str, ...] | None = None,
+    child_delegatable_roles: list[str] | tuple[str, ...] | None = None,
     catalog: dict[str, dict] | None = None,
     catalog_path: str | Path | None = None,
 ) -> tuple[dict, dict]:
@@ -75,6 +77,8 @@ def prepare_direct_launch(
         max_brief_bytes=max_brief_bytes,
         supervisor_delivery_target=supervisor_delivery_target,
         correlation_id=correlation_id,
+        child_landing_destinations=child_landing_destinations,
+        child_delegatable_roles=child_delegatable_roles,
         catalog=catalog,
         catalog_path=catalog_path,
     )
@@ -99,15 +103,23 @@ def prepare_delegated_launch(
     max_brief_bytes: int | None = None,
     supervisor_delivery_target: str | None = None,
     correlation_id: str | None = None,
+    child_landing_destinations: list[str] | tuple[str, ...] | None = None,
+    child_delegatable_roles: list[str] | tuple[str, ...] | None = None,
+    parent_context: dict | None = None,
+    kernel_bin: str | None = None,
+    expected_sha256: str | None = None,
     catalog: dict[str, dict] | None = None,
     catalog_path: str | Path | None = None,
 ) -> tuple[dict, dict]:
     """Translate a FleetKit catalog role for caretaker delegation by reusing the exact direct path.
 
-    Returns `(workspec.v1, child_file workspec.envelope.v1)` with byte-identical canonical
-    `spec_sha256` to `prepare_direct_launch`; parent identity comes exclusively from
-    authenticated platform parent context (never client payload fields).
+    When `parent_context` is known locally, checks the child against the parent's effective ceiling
+    through the compiled Lean `exec.admit` kernel before emitting the envelope (early refusal; the
+    platform still makes the authoritative decision). When `parent_context` is `None`, emits the
+    envelope without guessing and lets the platform decide.
     """
+    from fleetkit.exec_client.client import check_delegated_child_against_parent
+
     spec, _ = prepare_direct_launch(
         role_name=role_name,
         operation_id=operation_id,
@@ -123,9 +135,18 @@ def prepare_delegated_launch(
         max_brief_bytes=max_brief_bytes,
         supervisor_delivery_target=supervisor_delivery_target,
         correlation_id=correlation_id,
+        child_landing_destinations=child_landing_destinations,
+        child_delegatable_roles=child_delegatable_roles,
         catalog=catalog,
         catalog_path=catalog_path,
     )
+    if parent_context is not None:
+        check_delegated_child_against_parent(
+            spec,
+            parent_context,
+            binary=kernel_bin,
+            expected_sha256=expected_sha256,
+        )
     return spec, make_child_file_envelope([spec])
 
 

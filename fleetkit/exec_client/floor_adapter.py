@@ -66,6 +66,8 @@ def translate_floor_workspec(
     idempotency_key: str | None = None,
     deadline_epoch_s: int | None = None,
     landing_destination: str = "",
+    child_landing_destinations: list[str] | tuple[str, ...] | None = None,
+    child_delegatable_roles: list[str] | tuple[str, ...] | None = None,
     transport_kind: str = "http",
     env=None,
     now=None,
@@ -80,18 +82,23 @@ def translate_floor_workspec(
     name = str(getattr(args, "name", None) or "worker")
     op_id = operation_id or ("op_" + _short_hash(name, repo, now_s, brief))
     idem = idempotency_key or ("idem_" + _short_hash(name, repo, base))
+    ref_base = base or "main"
+    eff_child_dests = child_landing_destinations if child_landing_destinations is not None else getattr(args, "child_landing_destinations", None)
+    eff_child_roles = child_delegatable_roles if child_delegatable_roles is not None else getattr(args, "child_delegatable_roles", None)
     spec = translate_role_to_workspec(
         role_name=str(role_name),
         operation_id=op_id,
         idempotency_key=idem,
         repo=repo,
-        ref=base or "main",
+        ref=ref_base,
         brief_text=str(brief or ""),
         deadline_epoch_s=dl,
         branch=str(branch or ""),
         landing_destination=str(landing_destination or ""),
         supervisor_delivery_target=getattr(args, "reports_to", None) or None,
         correlation_id=("issue-" + str(args.issue)) if getattr(args, "issue", None) is not None else None,
+        child_landing_destinations=eff_child_dests,
+        child_delegatable_roles=eff_child_roles,
         catalog_path=cat_path,
     )
     if transport_kind in ("http", "child_file"):

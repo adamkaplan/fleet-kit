@@ -175,6 +175,22 @@ def load_role_catalog(path: str | Path | None = None) -> dict[str, dict]:
         for child_role in role["authority"]["delegation"].get("delegatable_roles") or ():
             if child_role not in roles:
                 raise RoleCatalogError("catalog_corrupt", "delegatable_roles references unknown role")
+    # Refuse circular delegatable_roles graphs of ANY length (3-color DFS).
+    color: dict[str, int] = {}
+
+    def _dfs(node: str) -> None:
+        color[node] = 1
+        for nxt in roles[node]["authority"]["delegation"].get("delegatable_roles") or ():
+            state = color.get(nxt, 0)
+            if state == 1:
+                raise RoleCatalogError("catalog_corrupt", "circular delegatable_roles cycle in role catalog")
+            if state == 0:
+                _dfs(nxt)
+        color[node] = 2
+
+    for rname in roles:
+        if color.get(rname, 0) == 0:
+            _dfs(rname)
     return roles
 
 
@@ -183,43 +199,96 @@ def _max_by_order(values, order: tuple[str, ...]) -> str:
     return max(values, key=lambda v: rank[v])
 
 
+def _validate_landing_destinations(landing_destinations) -> list[str]:
+    if landing_destinations is None:
+        return []
+    if not isinstance(landing_destinations, (list, tuple)):
+        raise RoleCatalogError("catalog_corrupt", "allowed_landing_destinations must be a list of strings")
+    if len(landing_destinations) > 32:
+        raise RoleCatalogError("catalog_corrupt", "allowed_landing_destinations exceeds maximum count")
+    dests: list[str] = []
+    seen: set[str] = set()
+    for d in landing_destinations:
+        if (
+            not isinstance(d, str)
+            or not (1 <= len(d) <= 128)
+            or ".." in d
+            or any(ord(c) < 0x20 or ord(c) == 0x7f or c.isspace() for c in d)
+            or d in seen
+        ):
+            raise RoleCatalogError("catalog_corrupt", "invalid or duplicate entry in allowed_landing_destinations")
+        seen.add(d)
+        dests.append(d)
+    return dests
+
+
 def compute_child_ceiling(
     role_name: str,
     catalog: dict[str, dict],
-    landing_destinations: list[str] | tuple[str, ...] = (),
+    landing_destinations: list[str] | tuple[str, ...] | None = None,
+    delegatable_roles_override: list[str] | tuple[str, ...] | None = None,
 ) -> dict | None:
     """Compute the tightest `child_ceiling` capability object from a delegating role's `delegatable_roles`.
 
-    Returns `None` when the role lists no `delegatable_roles` (missing or empty -> today's rule applies).
-    Never includes any role name in the returned object.
+    - Landing is NEVER handed out by default: when `landing_destinations` is empty/omitted, any gated
+      landing capability (`land_gated` / `main_gated` / `branch_gated`) is capped to `workspace_write`
+      with `landing_policy="none"` and `allowed_landing_destinations=[]`.
+    - Only when the launcher explicitly names `landing_destinations` does the ceiling include gated
+      landing, and only to those exact destinations.
+    - When `delegatable_roles_override` is supplied, it must be a subset of the role's catalog
+      `delegatable_roles`; an empty list omits `child_ceiling`.
+    - Returns `None` when the role lists no `delegatable_roles` (today's rule applies).
+    - Never includes any role name in the returned object.
     """
     role = resolve_role(role_name, catalog=catalog)
     deleg = role["authority"]["delegation"]
-    dr = deleg.get("delegatable_roles")
+    catalog_dr = deleg.get("delegatable_roles")
+    dests = _validate_landing_destinations(landing_destinations)
+    if delegatable_roles_override is not None:
+        if not deleg.get("allowed"):
+            raise RoleCatalogError("catalog_corrupt", "delegatable_roles_override requires delegation.allowed=true")
+        if not isinstance(delegatable_roles_override, (list, tuple)) or not all(
+            isinstance(r, str) and ROLE_NAME_RE.fullmatch(r) for r in delegatable_roles_override
+        ):
+            raise RoleCatalogError("catalog_corrupt", "delegatable_roles_override must be a list of valid role names")
+        if len(set(delegatable_roles_override)) != len(delegatable_roles_override):
+            raise RoleCatalogError("catalog_corrupt", "delegatable_roles_override must not contain duplicates")
+        allowed_set = set(catalog_dr or ())
+        if any(r not in allowed_set for r in delegatable_roles_override):
+            raise RoleCatalogError("catalog_corrupt", "delegatable_roles_override widens beyond catalog delegatable_roles")
+        dr = list(delegatable_roles_override)
+    else:
+        dr = list(catalog_dr or ())
     if not dr:
+        if dests:
+            raise RoleCatalogError("catalog_corrupt", "allowed_landing_destinations requires delegatable roles")
         return None
     if not deleg.get("allowed"):
         raise RoleCatalogError("catalog_corrupt", "delegatable_roles requires delegation.allowed=true")
     child_auths = [resolve_role(child_name, catalog=catalog)["authority"] for child_name in dr]
-    landing_policy = _max_by_order((a["landing_policy"] for a in child_auths), _LANDING_ORDER)
-    dests: list[str] = []
-    if landing_policy in ("branch_gated", "main_gated"):
-        seen: set[str] = set()
-        for d in landing_destinations or ():
-            if isinstance(d, str) and d.strip() and d.strip() not in seen:
-                seen.add(d.strip())
-                dests.append(d.strip())
+    raw_effect = _max_by_order((a["effect_class"] for a in child_auths), _EFFECT_ORDER)
+    raw_repo = _max_by_order((a["repo_access"] for a in child_auths), _REPO_ACCESS_ORDER)
+    raw_landing = _max_by_order((a["landing_policy"] for a in child_auths), _LANDING_ORDER)
+    is_gated = raw_landing in ("branch_gated", "main_gated")
+    if dests and not is_gated:
+        raise RoleCatalogError("catalog_corrupt", "allowed_landing_destinations cannot be set without a gated landing role")
+    if is_gated and not dests:
+        # Landing is never handed out by default: allow coding work without landing.
+        effect_class = "workspace_write" if raw_effect == "land_gated" else raw_effect
+        landing_policy = "none"
+    else:
+        effect_class = raw_effect
+        landing_policy = raw_landing
     gh_api = _max_by_order((a.get("github_api_access", "none") for a in child_auths), _GITHUB_API_ORDER)
-    cc: dict = {
-        "effect_class": _max_by_order((a["effect_class"] for a in child_auths), _EFFECT_ORDER),
-        "repo_access": _max_by_order((a["repo_access"] for a in child_auths), _REPO_ACCESS_ORDER),
+    return {
+        "effect_class": effect_class,
+        "repo_access": raw_repo,
         "landing_policy": landing_policy,
         "allowed_landing_destinations": dests,
         "preview_access": _max_by_order((a["preview_access"] for a in child_auths), _PREVIEW_ORDER),
         "egress_profile": _max_by_order((a["egress_profile"] for a in child_auths), _EGRESS_ORDER),
         "github_api_access": gh_api,
     }
-    return cc
 
 
 def resolve_role(role_name: str, catalog: dict[str, dict] | None = None, path: str | Path | None = None) -> dict:

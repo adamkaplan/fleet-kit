@@ -13,6 +13,7 @@ Verifies:
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import sys
@@ -81,6 +82,58 @@ class TestExecChildCeiling(Base):
         self.kbin = _kernel_bin_for_test()
 
     def test_caretaker_computes_tightest_child_ceiling_with_no_role_names_on_wire(self):
+        # 1) Default caretaker (no explicit child_landing_destinations): landing is NEVER handed out by default!
+        #    Ceiling allows coding work without landing (workspace_write, landing_policy="none", allowed_landing_destinations=[]).
+        spec_default = ec.translate_role_to_workspec(
+            role_name="caretaker",
+            operation_id="op_ct_default",
+            idempotency_key="idem_ct_default",
+            repo="acme-org/widget-service",
+            ref="main",
+            brief_text="Supervise charter work.",
+            deadline_epoch_s=1797876000,
+            supervisor_delivery_target="supervisor-alpha",
+            correlation_id="ask-2589",
+        )
+        self.assertEqual(spec_default["authority"]["delegation"]["child_ceiling"], {
+            "effect_class": "workspace_write",
+            "repo_access": "write",
+            "landing_policy": "none",
+            "allowed_landing_destinations": [],
+            "preview_access": "none",
+            "egress_profile": "standard",
+            "github_api_access": "none",
+        })
+        self.assertEqual(ec.admit_workspec(spec_default, _auth_origin("direct"), binary=self.kbin)["decision"], "admit")
+
+        # 2) Narrower child_delegatable_roles override (read-only caller launching read-only-delegating caretaker):
+        spec_ro = ec.translate_role_to_workspec(
+            role_name="caretaker",
+            operation_id="op_ct_ro",
+            idempotency_key="idem_ct_ro",
+            repo="acme-org/widget-service",
+            ref="main",
+            brief_text="Read-only supervision.",
+            deadline_epoch_s=1797876000,
+            supervisor_delivery_target="supervisor-alpha",
+            child_delegatable_roles=["tester", "policy-auditor"],
+        )
+        self.assertEqual(spec_ro["authority"]["delegation"]["child_ceiling"], {
+            "effect_class": "artifact_only",
+            "repo_access": "read",
+            "landing_policy": "verify_only",
+            "allowed_landing_destinations": [],
+            "preview_access": "none",
+            "egress_profile": "read_only",
+            "github_api_access": "none",
+        })
+        ro_origin = _auth_origin("direct", ceiling_override={
+            "effect_class": "artifact_only", "repo_access": "read", "landing_policy": "verify_only",
+            "egress_profile": "standard", "github_api_access": "write",
+        })
+        self.assertEqual(ec.admit_workspec(spec_ro, ro_origin, binary=self.kbin)["decision"], "admit")
+
+        # 3) Explicit child_landing_destinations opts into gated landing ONLY for those destinations:
         spec = ec.translate_role_to_workspec(
             role_name="caretaker",
             operation_id="op_ct_1",
@@ -245,6 +298,24 @@ class TestExecChildCeiling(Base):
         with self.assertRaises(ec.CodecError):
             ec.validate_workspec(s_bad_dest)
 
+        # Old key name "landing_destinations" is strictly refused (unknown_field); missing allowed_landing_destinations is refused
+        s_old_key = copy.deepcopy(base_spec)
+        s_old_key["authority"]["delegation"]["child_ceiling"]["landing_destinations"] = s_old_key["authority"]["delegation"]["child_ceiling"].pop("allowed_landing_destinations")
+        with self.assertRaises(ec.CodecError) as cm_old:
+            ec.validate_workspec(s_old_key)
+        self.assertEqual(cm_old.exception.code, "unknown_field")
+
+        s_no_dest_key = copy.deepcopy(base_spec)
+        s_no_dest_key["authority"]["delegation"]["child_ceiling"].pop("allowed_landing_destinations")
+        with self.assertRaises(ec.CodecError) as cm_miss:
+            ec.validate_workspec(s_no_dest_key)
+        self.assertEqual(cm_miss.exception.code, "missing_required_field")
+
+        # Gated landing_policy in child_ceiling with empty allowed_landing_destinations is refused by Lean exec.admit
+        s_empty_gated = copy.deepcopy(base_spec)
+        s_empty_gated["authority"]["delegation"]["child_ceiling"]["allowed_landing_destinations"] = []
+        self.assertEqual(ec.admit_workspec(s_empty_gated, _auth_origin("direct"), binary=self.kbin)["error_code"], "landing_gate_bypass_forbidden")
+
         # 2) Catalog rejects delegatable_roles with allowed=false, unknown role, duplicate, or self-reference
         raw_cat = json.loads((REPO_ROOT / "agents" / "role-catalog.json").read_text(encoding="utf-8"))
         for mut_name, mut_fn in (
@@ -260,8 +331,117 @@ class TestExecChildCeiling(Base):
             with self.assertRaises(ec.RoleCatalogError, msg=mut_name):
                 ec.load_role_catalog(p)
 
+    def test_prepare_delegated_launch_pre_send_check_and_cycle_and_strict_has_child_ceiling(self):
+        # Decision 2: prepare_delegated_launch checks child against parent's effective ceiling via compiled Lean exec.admit!
+        parent_cc = ec.compute_child_ceiling("caretaker", ec.load_role_catalog(), landing_destinations=["refs/heads/main"])
+        parent_ctx = {
+            "owner": "acme-owner",
+            "parent_work_id": "wrk_ct_parent",
+            "parent_state": "running",
+            "allowed_supervisors": ["supervisor-alpha"],
+            "allowed_repos": ["acme-org/widget-service"],
+            "now_epoch_s": 1797870000,
+            "effective_grant": {
+                "repo": "acme-org/widget-service",
+                "effect_class": "artifact_only",
+                "repo_access": "read",
+                "landing_policy": "none",
+                "allowed_landing_destinations": [],
+                "preview_access": "none",
+                "egress_profile": "standard",
+                "github_api_access": "write",
+                "delegation": {"allowed": True, "max_depth": 2, "max_children": 10, "child_ceiling": parent_cc},
+                "deadline_epoch_s": 1797900000,
+                "max_seats": 4,
+                "max_brief_bytes": 65536,
+            },
+        }
+        # Allowed coder child -> passes pre-send Lean check and returns child_file envelope
+        spec_ok, env_ok = ec.prepare_delegated_launch(
+            role_name="coder",
+            operation_id="op_del_ok",
+            idempotency_key="idem_del_ok",
+            repo="acme-org/widget-service",
+            ref="main",
+            branch="work/fix",
+            landing_destination="refs/heads/main",
+            brief_text="Implement fix.",
+            deadline_epoch_s=1797876000,
+            supervisor_delivery_target="supervisor-alpha",
+            parent_context=parent_ctx,
+            kernel_bin=self.kbin,
+        )
+        self.assertEqual(len(env_ok["launches"]), 1)
+        # Widening child (rogue landing destination) -> refused BEFORE sending with landing_gate_bypass_forbidden!
+        with self.assertRaises(ec.CodecError) as cm_wide:
+            ec.prepare_delegated_launch(
+                role_name="coder",
+                operation_id="op_del_bad",
+                idempotency_key="idem_del_bad",
+                repo="acme-org/widget-service",
+                ref="main",
+                branch="work/fix",
+                landing_destination="refs/heads/rogue",
+                brief_text="Implement fix.",
+                deadline_epoch_s=1797876000,
+                supervisor_delivery_target="supervisor-alpha",
+                parent_context=parent_ctx,
+                kernel_bin=self.kbin,
+            )
+        self.assertEqual(cm_wide.exception.code, "landing_gate_bypass_forbidden")
+
+        # When parent_context is None (not known locally), prepare_delegated_launch emits without guessing
+        _, env_unknown = ec.prepare_delegated_launch(
+            role_name="coder",
+            operation_id="op_del_unk",
+            idempotency_key="idem_del_unk",
+            repo="acme-org/widget-service",
+            ref="main",
+            branch="work/fix",
+            landing_destination="refs/heads/any",
+            brief_text="Implement fix.",
+            deadline_epoch_s=1797876000,
+            parent_context=None,
+        )
+        self.assertEqual(len(env_unknown["launches"]), 1)
+
+        # Decision 3: circular delegatable_roles of length 2 (A->B->A) and length 3 (A->B->C->A) are refused!
+        raw_cat = json.loads((REPO_ROOT / "agents" / "role-catalog.json").read_text(encoding="utf-8"))
+        for cyc_name, edges in (
+            ("len2", [("role-a", ["role-b"]), ("role-b", ["role-a"])]),
+            ("len3", [("role-a", ["role-b"]), ("role-b", ["role-c"]), ("role-c", ["role-a"])]),
+        ):
+            bad_cat = copy.deepcopy(raw_cat)
+            for rname, dr in edges:
+                r = copy.deepcopy(raw_cat["roles"]["caretaker"])
+                r["client_label"] = rname
+                r["authority"]["delegation"]["delegatable_roles"] = dr
+                bad_cat["roles"][rname] = r
+            p = self.home / f"cycle-{cyc_name}.json"
+            p.write_text(json.dumps(bad_cat), encoding="utf-8")
+            with self.assertRaises(ec.RoleCatalogError, msg=cyc_name):
+                ec.load_role_catalog(p)
+
+        # Strict Main.lean parsing: wrong-type has_child_ceiling or mismatched child_ceiling raises KernelError!
+        from fleetkit.core.kernel_client import KernelError
+        vec0 = json.loads((REPO_ROOT / "fsm" / "generic-exec-kernel" / "vectors.json").read_text(encoding="utf-8"))["vectors"][0]["params"]
+        bad_type = copy.deepcopy(vec0)
+        bad_type["has_child_ceiling"] = "yes"
+        with self.assertRaises(KernelError):
+            ec.decide_admit(bad_type, binary=self.kbin)
+        bad_mismatch = copy.deepcopy(vec0)
+        bad_mismatch["has_child_ceiling"] = False
+        bad_mismatch["child_ceiling"] = parent_cc
+        with self.assertRaises(KernelError):
+            ec.decide_admit(bad_mismatch, binary=self.kbin)
+
     def test_shared_child_ceiling_vectors_hash_parity(self):
-        vec_doc = json.loads(_SHARED_VECTORS.read_text(encoding="utf-8"))
+        raw_bytes = _SHARED_VECTORS.read_bytes()
+        self.assertEqual(
+            hashlib.sha256(raw_bytes).hexdigest(),
+            "0c07fa4fe6733229aac756330da719d93a8c3e9575382b12d2a860858440635d",
+        )
+        vec_doc = json.loads(raw_bytes.decode("utf-8"))
         base = vec_doc["base_spec"]
         for name, expected_sha in vec_doc["vectors"].items():
             s = copy.deepcopy(base)

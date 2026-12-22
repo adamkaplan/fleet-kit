@@ -338,7 +338,7 @@ def decideAdmit (inp : AdmitInput) : AdmitDecision :=
     .reject "delegation_forbidden"
   else if inp.hasChildCeiling && isReadLikeEffect inp.childCeiling.effectClass && (inp.childCeiling.repoAccess != .read || isGatedLanding inp.childCeiling.landingPolicy) then
     .reject "authority_widening"
-  else if inp.hasChildCeiling && isGatedLanding inp.childCeiling.landingPolicy && (inp.childCeiling.repoAccess != .write || inp.childCeiling.effectClass != .landGated) then
+  else if inp.hasChildCeiling && isGatedLanding inp.childCeiling.landingPolicy && (inp.childCeiling.repoAccess != .write || inp.childCeiling.effectClass != .landGated || inp.childCeiling.landingDestinations.isEmpty) then
     .reject "landing_gate_bypass_forbidden"
   else if inp.hasChildCeiling && !isGatedLanding inp.childCeiling.landingPolicy && !inp.childCeiling.landingDestinations.isEmpty then
     .reject "landing_gate_bypass_forbidden"

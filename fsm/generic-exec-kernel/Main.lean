@@ -156,7 +156,19 @@ private def handleAdmit (p : Json) : Except String Json := do
   let delegationAllowed ← p.getObjValAs? Bool "delegation_allowed"
   let delegationMaxDepth ← p.getObjValAs? Nat "delegation_max_depth"
   let delegationMaxChildren ← p.getObjValAs? Nat "delegation_max_children"
-  let hasChildCeiling := (p.getObjValAs? Bool "has_child_ceiling").toOption.getD false
+  let hasChildCeiling ← match p.getObjVal? "has_child_ceiling" with
+    | .error _ =>
+        match p.getObjVal? "child_ceiling" with
+        | .ok _ => throw "child_ceiling present without has_child_ceiling=true"
+        | .error _ => pure false
+    | .ok (.bool b) =>
+        if !b then
+          match p.getObjVal? "child_ceiling" with
+          | .ok _ => throw "child_ceiling present with has_child_ceiling=false"
+          | .error _ => pure false
+        else
+          pure true
+    | .ok _ => throw "has_child_ceiling must be a boolean"
   let childCeiling : ChildCeiling ←
     if !hasChildCeiling then
       pure defaultChildCeiling

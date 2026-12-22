@@ -99,6 +99,7 @@ def translate_role_to_workspec(
     supervisor_delivery_target: str | None = None,
     correlation_id: str | None = None,
     child_landing_destinations: list[str] | tuple[str, ...] | None = None,
+    child_delegatable_roles: list[str] | tuple[str, ...] | None = None,
     catalog: dict[str, dict] | None = None,
     catalog_path: str | Path | None = None,
 ) -> dict:
@@ -118,7 +119,12 @@ def translate_role_to_workspec(
         "max_depth": int(deleg_in["max_depth"]),
         "max_children": int(deleg_in["max_children"]),
     }
-    cc = compute_child_ceiling(role_name, loaded_catalog, landing_destinations=child_landing_destinations or ())
+    cc = compute_child_ceiling(
+        role_name,
+        loaded_catalog,
+        landing_destinations=child_landing_destinations,
+        delegatable_roles_override=child_delegatable_roles,
+    )
     if cc is not None:
         deleg_out["child_ceiling"] = cc
     spec: dict = {
@@ -266,6 +272,95 @@ def _admit_params_from_spec(spec: dict, auth_origin: dict, has_unknown: bool = F
         },
         "now_epoch_s": _require_nat(auth_origin, "now_epoch_s"),
     }
+
+
+def effective_parent_child_ceiling(parent_grant: dict) -> dict:
+    """THE one shared function for the ceiling in force for a parent's delegated children.
+
+    When `parent_grant.delegation.child_ceiling` is present, children are bounded by it for
+    the 7 capability fields; when missing, today's rule applies (parent's own rights).
+    """
+    if not isinstance(parent_grant, dict):
+        raise CodecError("unauthorized_origin", "parent_grant must be a dict")
+    deleg = parent_grant.get("delegation") or {}
+    cc = deleg.get("child_ceiling") if isinstance(deleg, dict) else None
+    if isinstance(cc, dict):
+        return {
+            "effect_class": cc["effect_class"],
+            "repo_access": cc["repo_access"],
+            "landing_policy": cc["landing_policy"],
+            "allowed_landing_destinations": list(cc.get("allowed_landing_destinations") or []),
+            "preview_access": cc["preview_access"],
+            "egress_profile": cc["egress_profile"],
+            "github_api_access": _parse_optional_github_api_access(cc, "child_ceiling"),
+        }
+    return {
+        "effect_class": parent_grant["effect_class"],
+        "repo_access": parent_grant["repo_access"],
+        "landing_policy": parent_grant["landing_policy"],
+        "allowed_landing_destinations": list(parent_grant.get("allowed_landing_destinations") or []),
+        "preview_access": parent_grant["preview_access"],
+        "egress_profile": parent_grant["egress_profile"],
+        "github_api_access": _parse_optional_github_api_access(parent_grant, "parent_grant"),
+    }
+
+
+def check_delegated_child_against_parent(
+    child_spec: dict,
+    parent_context: dict,
+    *,
+    binary: str | None = None,
+    expected_sha256: str | None = None,
+) -> dict:
+    """Pre-send check of a delegated child `workspec.v1` against the parent's effective ceiling via compiled Lean `exec.admit`.
+
+    The platform still makes the authoritative decision; this gives an early, clear refusal when the
+    parent's ceiling is known locally. Raises `CodecError` on rejection.
+    """
+    if not isinstance(parent_context, dict):
+        raise CodecError("unauthorized_origin", "parent_context must be a dict")
+    parent_grant = parent_context.get("effective_grant") if isinstance(parent_context.get("effective_grant"), dict) else parent_context
+    eff = effective_parent_child_ceiling(parent_grant)
+    p_deleg = parent_grant.get("delegation") or {}
+    now_s = int(parent_context.get("now_epoch_s") or 0)
+    p_deadline = int(parent_grant.get("deadline_epoch_s") or child_spec["limits"]["deadline_epoch_s"])
+    rem_timeout = int(parent_context.get("remaining_timeout_seconds") or max(0, p_deadline - now_s))
+    auth_origin = {
+        "origin": "delegated",
+        "caller_id": str(parent_context.get("caller_id") or ""),
+        "owner": str(parent_context.get("owner") or "local-parent"),
+        "parent_work_id": str(parent_context.get("parent_work_id") or parent_context.get("work_id") or "wrk_parent"),
+        "parent_state": str(parent_context.get("parent_state") or "running"),
+        "allowed_supervisors": list(parent_context.get("allowed_supervisors") or []),
+        "allowed_repos": list(parent_context.get("allowed_repos") or ([parent_grant["repo"]] if parent_grant.get("repo") else [child_spec["target"]["repo"]])),
+        "allowed_landing_destinations": list(eff["allowed_landing_destinations"]),
+        "grant_ceiling": {
+            "effect_class": eff["effect_class"],
+            "repo_access": eff["repo_access"],
+            "landing_policy": eff["landing_policy"],
+            "preview_access": eff["preview_access"],
+            "egress_profile": eff["egress_profile"],
+            "github_api_access": eff["github_api_access"],
+            "delegation": {
+                "allowed": bool(p_deleg.get("allowed", False)),
+                "remaining_depth": int(p_deleg.get("remaining_depth", p_deleg.get("max_depth", 0))),
+                "remaining_children": int(p_deleg.get("remaining_children", p_deleg.get("max_children", 0))),
+            },
+            "min_proof_requirement": str(parent_grant.get("min_proof_requirement") or "turn_evidence"),
+            "deadline_epoch_s": p_deadline,
+            "remaining_timeout_seconds": rem_timeout,
+            "remaining_seats": int(parent_context.get("remaining_seats") or parent_grant.get("max_seats") or child_spec["limits"]["max_seats"]),
+            "max_inflight": int(parent_context.get("max_inflight") or 100),
+            "current_inflight": int(parent_context.get("current_inflight") or 0),
+            "max_brief_bytes": int(parent_grant.get("max_brief_bytes") or child_spec["limits"]["max_brief_bytes"]),
+        },
+        "now_epoch_s": now_s,
+    }
+    res = admit_workspec(child_spec, auth_origin, binary=binary, expected_sha256=expected_sha256)
+    if res["decision"] != "admit":
+        code = res.get("error_code") or "authority_widening"
+        raise CodecError(code, f"delegated child refused against parent ceiling ({code})")
+    return res
 
 
 def admit_workspec(spec: dict, auth_origin: dict, binary: str | None = None, expected_sha256: str | None = None) -> dict:

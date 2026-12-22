@@ -126,7 +126,15 @@ def _handle_admit(p):
         return rej("quota_exceeded")
     if mbb == 0 or mbb > int(c["max_brief_bytes"]) or bbytes > mbb:
         return rej("quota_exceeded")
-    if bool(p.get("has_child_ceiling", False)):
+    if "has_child_ceiling" in p:
+        if not isinstance(p["has_child_ceiling"], bool):
+            raise ValueError("has_child_ceiling must be a boolean")
+        has_cc = p["has_child_ceiling"]
+    else:
+        has_cc = False
+    if not has_cc and "child_ceiling" in p:
+        raise ValueError("child_ceiling present without has_child_ceiling=true")
+    if has_cc:
         if not d_allow:
             return rej("delegation_forbidden")
         cc = p.get("child_ceiling") or {}
@@ -140,7 +148,7 @@ def _handle_admit(p):
         cc_gated = cc_lp in ("branch_gated", "main_gated")
         if cc_ec in ("read_only", "artifact_only") and (cc_ra != "read" or cc_gated):
             return rej("authority_widening")
-        if cc_gated and (cc_ra != "write" or cc_ec != "land_gated"):
+        if cc_gated and (cc_ra != "write" or cc_ec != "land_gated" or not cc_dests):
             return rej("landing_gate_bypass_forbidden")
         if not cc_gated and cc_dests:
             return rej("landing_gate_bypass_forbidden")
