@@ -12,6 +12,7 @@ import unittest
 import warnings
 from unittest import mock
 
+from support.core import Base
 from support.loader import sb
 from support.paths import BIN
 
@@ -30,8 +31,9 @@ def mutate_text(text, old, new):
     return out
 
 
-class Launcher(unittest.TestCase):
+class Launcher(Base):
     def setUp(self):
+        super().setUp()
         self.dir = tempfile.mkdtemp(prefix="status-shape-")
         self.addCleanup(shutil.rmtree, self.dir, True)
         self.cw = sb.load_module("cloud_worker").bind(vars(sb))
