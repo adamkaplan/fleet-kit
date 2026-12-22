@@ -860,7 +860,8 @@ def may_retire_v1(auth, name, state=None):
             rfile = os.path.join(str(state_dir), "registry.json")
             if os.path.isfile(rfile):
                 with open(rfile, encoding="utf-8") as handle:
-                    reg = json.loads(handle.read() or "{}")
+                    raw = handle.read(1 << 20)
+                reg = D["parse_bounded"](raw) if raw.strip() else {}
                 entry = (reg.get("agents") or {}).get(name) if isinstance(reg, dict) else None
                 if isinstance(entry, dict) and agent in (entry.get("reports_to"), entry.get("boss")):
                     return True
@@ -960,7 +961,8 @@ def handle_switchboard_v1(method, path, headers, body_bytes, expected_secret, st
                         dfile = os.path.join(str(state["state_dir"]), "decisions.json")
                         if os.path.isfile(dfile):
                             with open(dfile, encoding="utf-8") as handle:
-                                cur = json.loads(handle.read() or "{}")
+                                raw = handle.read(1 << 20)
+                            cur = D["parse_bounded"](raw) if raw.strip() else {}
                             for existing in (cur.get("decisions") or []) if isinstance(cur, dict) else []:
                                 if isinstance(existing, dict) and existing.get("id") == pid and existing.get("from") not in (None, auth["agent"]):
                                     return 403, {"error": "a Caretaker may not overwrite another caller's decision"}
@@ -1038,7 +1040,8 @@ def handle_switchboard_v1(method, path, headers, body_bytes, expected_secret, st
                         rfile = os.path.join(str(state["state_dir"]), "reminders.json")
                         if os.path.isfile(rfile):
                             with open(rfile, encoding="utf-8") as handle:
-                                loaded = json.loads(handle.read() or "[]")
+                                raw = handle.read(1 << 20)
+                            loaded = D["parse_bounded"](raw) if raw.strip() else []
                             disk_items = loaded.get("reminders", []) if isinstance(loaded, dict) else (loaded if isinstance(loaded, list) else [])
                     except (OSError, ValueError):
                         disk_items = []
