@@ -6,7 +6,23 @@ from __future__ import annotations
 
 import urllib.parse
 
-__all__ = ["FloorStatusError", "session_rows", "format_status_rows", "format_findings", "format_console", "session_path"]
+__all__ = ["FINISHED_STATES", "FloorStatusError", "repo_key", "session_rows", "format_status_rows", "format_findings", "format_console", "session_path"]
+
+FINISHED_STATES = ("landed", "completed", "merged", "done", "failed", "retired", "cancelled", "canceled", "closed", "abandoned")
+
+
+def repo_key(value):
+    """A repository name for comparing: owner/repo, lower case, from a bare name or a URL form (scheme, host, `.git`, trailing slash dropped)."""
+    text = str(value or "").strip().lower()
+    for prefix in ("https://", "http://", "ssh://", "git@"):
+        if text.startswith(prefix):
+            text = text[len(prefix):]
+    text = text.rstrip("/")
+    if text.endswith(".git"):
+        text = text[:-4]
+    if "/" in text and (text.split("/", 1)[0] == "github.com" or "." in text.split("/", 1)[0] or ":" in text.split("/", 1)[0]):
+        text = text.split("/", 1)[1]
+    return text.replace(":", "/", 1) if text.count("/") == 0 and ":" in text else text
 
 
 class FloorStatusError(Exception):

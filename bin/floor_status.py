@@ -27,6 +27,14 @@ def fetch_session_rows(get, repo=None, limit=None):
     return session_rows(_fetch(get, sessions_path(FETCH_LIMIT if limit is None else limit)), repo)
 
 
+class _SessionMap(dict):
+    """Session dict carrying whether the controller list hit `FETCH_LIMIT` (`truncated`)."""
+
+    def __init__(self, *args, truncated=False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.truncated = bool(truncated)
+
+
 def live_sessions(get, err_out=None):
     """The sessions of `get` keyed by session id, in the shape the Floor watch reads (state, worker, title, repo, issue, branch, busy, agent, mode, rounds, started_at).
     A failed read (404 included) warns once on `err_out` (default stderr) and gives {}."""
@@ -34,17 +42,19 @@ def live_sessions(get, err_out=None):
         rows = fetch_session_rows(get)
     except FloorStatusError as err:
         print("floor_watch_sync: the Floor session list was not read (%s)" % _text(err, 160), file=err_out or sys.stderr)
-        return {}
-    if len(rows) >= FETCH_LIMIT:
+        return _SessionMap(truncated=False)
+    truncated = len(rows) >= FETCH_LIMIT
+    if truncated:
         print("floor_watch_sync: " + TRUNCATED_NOTE, file=err_out or sys.stderr)
-    out = {}
+    finished = _fleetkit_floor_status().FINISHED_STATES
+    out = _SessionMap(truncated=truncated)
     for row in rows:
         f = _fields(row)
         key = f["id"]
         if isinstance(key, str) and key:
             name = row.get("name") or row.get("title") or key
             out[key] = {"state": f["state"], "worker": name, "title": row.get("title") or name, "repo": f["repo"],
-                        "issue": row.get("issue"), "branch": f["ref"], "busy": row.get("busy", f["state"] not in _FINISHED),
+                        "issue": row.get("issue"), "branch": f["ref"], "busy": row.get("busy", f["state"] not in finished),
                         "agent": row.get("agent"), "mode": row.get("mode"), "rounds": f["round"],
                         "started_at": row.get("started_at") or row.get("updated_at"),
                         "landed_sha": row.get("landed_sha"), "error": row.get("reason") if f["state"] == "failed" else None,
@@ -141,17 +151,8 @@ def _run(out, action):
 
 
 def _repo_key(value):
-    """A repository name for comparing: owner/repo, lower case, from a bare name or a URL form (scheme, host, `.git`, trailing slash dropped)."""
-    text = str(value or "").strip().lower()
-    for prefix in ("https://", "http://", "ssh://", "git@"):
-        if text.startswith(prefix):
-            text = text[len(prefix):]
-    text = text.rstrip("/")
-    if text.endswith(".git"):
-        text = text[:-4]
-    if "/" in text and (text.split("/", 1)[0] == "github.com" or "." in text.split("/", 1)[0] or ":" in text.split("/", 1)[0]):
-        text = text.split("/", 1)[1]
-    return text.replace(":", "/", 1) if text.count("/") == 0 and ":" in text else text
+    """Shared repository normaliser (`fleetkit.floor.status.repo_key`)."""
+    return _fleetkit_floor_status().repo_key(value)
 
 
 def status(get, repo, out, limit=10, active_only=False, as_json=False):

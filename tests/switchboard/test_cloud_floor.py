@@ -1877,23 +1877,30 @@ class TestFloorAuthority(FloorCase):
         self.assertEqual([r["name"] for r in body["sessions"]], ["widget-api-1-auth"])
         self.assertEqual(err.getvalue().count("session list was not read"), 1)
 
-    def test_watch_sync_matches_platform_caretaker_by_session_work_id_and_owner_without_observe(self):
+    def test_watch_sync_matches_by_exact_session_or_work_id_and_never_by_owner(self):
         self.floor.TRANSPORT = types.SimpleNamespace()   # HTTP-style: no _state, no works
         rows = [
+            # Matched by exact work_id
             {"session_id": "ct-widget-api-p3ok", "work_id": "wrk_care_1", "owner": "fleet", "repo": "acme-org/widget-service",
              "ref": "main", "mode": "orchestrator", "state": "running", "round_num": 4, "updated_at": "2026-12-22T04:00:00Z"},
-            {"session_id": "ct-widget-ops-p9ab", "owner": "widget-ops", "repo": "acme-org/widget-ops",
-             "ref": "main", "mode": "orchestrator", "state": "running", "round_num": 2, "updated_at": "2026-12-22T04:00:00Z"},
+            # Matched by exact session_id
             {"session_id": "ct-widget-core-p1cd", "owner": "fleet", "repo": "acme-org/widget-core",
              "ref": "main", "mode": "orchestrator", "state": "running", "round_num": 1, "updated_at": "2026-12-22T04:00:00Z"},
+            # Child author session owned by "widget-ops" — caretaker "widget-ops" MUST NOT attach to its child!
+            {"session_id": "ses_child_99", "owner": "widget-ops", "repo": "acme-org/widget-ops",
+             "ref": "work/child", "mode": "author", "state": "running", "round_num": 2, "updated_at": "2026-12-22T04:00:00Z"},
         ]
         records = [
             {"worker": "widget-api", "backend": "floor", "session": "ses_local_1", "work_id": "wrk_care_1",
              "repo": "acme-org/widget-service", "agent": "caretaker", "mode": "orchestrator"},
-            {"worker": "widget-ops", "backend": "floor", "session": "ses_local_2", "work_id": "ses_local_2",
-             "repo": "acme-org/widget-ops", "agent": "caretaker", "mode": "orchestrator"},
             {"worker": "widget-core", "backend": "floor", "session": "ct-widget-core-p1cd", "work_id": "ses_old_3",
              "repo": "acme-org/widget-core", "agent": "caretaker", "mode": "orchestrator"},
+            # Two workers with shared owner="fleet": this stale record has no matching id -> MUST be unknown, NOT steal widget-api!
+            {"worker": "widget-stale", "backend": "floor", "owner": "fleet", "session": "ses_gone", "work_id": "wrk_gone",
+             "repo": "acme-org/widget-service", "agent": "coder", "mode": "author"},
+            # Caretaker next to its own child (owner="widget-ops"): no matching id -> MUST be unknown, NOT steal child!
+            {"worker": "widget-ops", "backend": "floor", "session": "ses_missing_ct", "work_id": "wrk_missing_ct",
+             "repo": "acme-org/widget-ops", "agent": "caretaker", "mode": "orchestrator"},
         ]
         observed = []
 
@@ -1908,26 +1915,75 @@ class TestFloorAuthority(FloorCase):
              mock.patch.object(sb, "floor_get", lambda path: {"sessions": rows}):
             self.floor.floor_watch_sync(self.state, records, None)
 
-        self.assertEqual(observed, [])
-        self.assertEqual(err.getvalue(), "")
+        # widget-api and widget-core matched by exact id (never called _observe); widget-stale & widget-ops did NOT steal by owner
+        self.assertEqual(sorted(observed), ["widget-ops", "widget-stale"])
+        self.assertEqual(records[0]["floor_state"], "running")
+        self.assertEqual(records[1]["floor_state"], "running")
+        self.assertEqual(records[2]["floor_state"], "unknown")
+        self.assertEqual(records[3]["floor_state"], "unknown")
         body = json.loads((Path(str(self.state)) / "floor-live.json").read_text())
         by_name = {r["name"]: r for r in body["sessions"]}
-        self.assertEqual(sorted(by_name), ["widget-api", "widget-core", "widget-ops"])
-        for name in ("widget-api", "widget-core", "widget-ops"):
-            self.assertEqual(by_name[name]["state"], "running")
-        self.assertEqual(len(records), 3)   # no duplicate virtual records added
+        self.assertIn("widget-api", by_name)
+        self.assertIn("widget-core", by_name)
+        self.assertNotIn("widget-stale", by_name)
+        self.assertNotIn("widget-ops", by_name)
+        # Child author session was NOT stolen by widget-ops, so it still appears as an untracked virtual live session
+        self.assertIn("ses_child_99", by_name)
 
-    def test_watch_sync_logs_read_failure_once_per_change_and_stays_visible_on_new_failure(self):
+    def test_watch_sync_ambiguous_blank_finished_and_truncated_states(self):
+        self.floor.TRANSPORT = types.SimpleNamespace()
+        # 1. Ambiguous (two matches: work_id hits row A, session hits row B) -> unknown, never guessed
+        rows = [
+            {"session_id": "ses_a", "work_id": "wrk_a", "repo": "acme-org/widget-service", "state": "running"},
+            {"session_id": "ses_b", "work_id": "wrk_b", "repo": "acme-org/widget-service", "state": "running"},
+            {"session_id": "ses_blank", "repo": "acme-org/widget-service", "state": ""},
+            {"session_id": "ses_landed", "repo": "acme-org/widget-service", "state": "landed"},
+            {"session_id": "ses_cancelled", "repo": "acme-org/widget-service", "state": "cancelled"},
+        ]
+        records = [
+            {"worker": "w-ambig", "backend": "floor", "session": "ses_b", "work_id": "wrk_a", "repo": "acme-org/widget-service"},
+            {"worker": "w-blank", "backend": "floor", "session": "ses_blank", "work_id": "ses_blank", "repo": "acme-org/widget-service"},
+            {"worker": "w-landed", "backend": "floor", "session": "ses_landed", "work_id": "ses_landed", "repo": "acme-org/widget-service"},
+            {"worker": "w-canc", "backend": "floor", "session": "ses_cancelled", "work_id": "ses_cancelled", "repo": "acme-org/widget-service"},
+        ]
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), \
+             mock.patch.object(self.m, "save_record", lambda *a: None), \
+             mock.patch.object(self.floor, "_observe", side_effect=AssertionError("should not observe")), \
+             mock.patch.object(sb, "floor_get", lambda path: {"sessions": rows}):
+            self.floor.floor_watch_sync(self.state, records, None)
+        self.assertEqual(records[0]["floor_state"], "unknown")
+        self.assertEqual(records[1]["floor_state"], "unknown")
+        self.assertEqual(records[2]["floor_state"], "landed")
+        self.assertEqual(records[3]["floor_state"], "cancelled")
+        body = json.loads((Path(str(self.state)) / "floor-live.json").read_text())
+        live_names = {r["name"] for r in body["sessions"]}
+        for bad in ("w-ambig", "w-blank", "w-landed", "w-canc"):
+            self.assertNotIn(bad, live_names)
+
+        # 2. Truncated list at FETCH_LIMIT (200 rows) -> missing record is "unknown", not finished
+        trunc_rows = [{"session_id": f"ses_other_{i}", "repo": "acme-org/other", "state": "running"} for i in range(200)]
+        trunc_rec = [{"worker": "w-beyond", "backend": "floor", "session": "ses_beyond", "work_id": "wrk_beyond", "repo": "acme-org/widget-service"}]
+        err2 = io.StringIO()
+        with contextlib.redirect_stderr(err2), \
+             mock.patch.object(self.m, "save_record", lambda *a: None), \
+             mock.patch.object(self.floor, "_observe", side_effect=self.m.CloudError("Floor: Floor answered HTTP 404")), \
+             mock.patch.object(sb, "floor_get", lambda path: {"sessions": trunc_rows}):
+            self.floor.floor_watch_sync(self.state, trunc_rec, None)
+        self.assertEqual(trunc_rec[0]["floor_state"], "unknown")
+        self.assertFalse(trunc_rec[0].get("stopped_audited"))
+
+    def test_watch_sync_logs_read_failure_once_per_change_including_status_change_and_restart(self):
         self.floor.TRANSPORT = types.SimpleNamespace()
         rec = {"worker": "widget-missing", "backend": "floor", "session": "ses_miss", "work_id": "wrk_miss",
                "repo": "acme-org/widget-service", "agent": "caretaker", "mode": "orchestrator"}
         outcomes = [
-            self.m.CloudError("Floor: HTTP 404"),
-            self.m.CloudError("Floor: HTTP 404"),
-            self.m.CloudError("Floor: HTTP 404"),
-            OSError("connection reset"),
+            self.m.CloudError("Floor: Floor answered HTTP 404"),
+            self.m.CloudError("Floor: Floor answered HTTP 404"),
+            self.m.CloudError("Floor: Floor answered HTTP 502"),  # same class, DIFFERENT HTTP status -> MUST log again!
+            self.m.CloudError("Floor: Floor answered HTTP 502"),
             {"state": "running", "busy": True, "rounds": 2},
-            self.m.CloudError("Floor: HTTP 502"),
+            self.m.CloudError("Floor: Floor answered HTTP 404"),  # failed again after recovery -> MUST log again!
         ]
         idx = [0]
 
@@ -1945,12 +2001,44 @@ class TestFloorAuthority(FloorCase):
              mock.patch.object(sb, "floor_get", lambda path: {"sessions": []}):
             for _ in range(len(outcomes)):
                 self.floor.floor_watch_sync(self.state, [dict(rec)], None)
+            # Simulate daemon restart (in-memory state cleared): ongoing failure logs once after restart
+            self.floor._FLOOR_WATCH_READ_STATE.clear()
+            idx[0] = 0
+            self.floor.floor_watch_sync(self.state, [dict(rec)], None)
 
         lines = [l for l in err.getvalue().splitlines() if "was not read" in l]
-        self.assertEqual(len(lines), 3, lines)
-        self.assertIn("(CloudError)", lines[0])
-        self.assertIn("(OSError)", lines[1])
-        self.assertIn("(CloudError)", lines[2])
+        self.assertEqual(len(lines), 4, lines)
+        self.assertIn("404", lines[0])
+        self.assertIn("502", lines[1])
+        self.assertIn("404", lines[2])
+        self.assertIn("404", lines[3])
+
+    def test_launch_and_first_report_record_platform_session_id_at_source(self):
+        # 1. launch_floor records platform-returned session_id (e.g. ct-...) on the saved cloud record
+        class CaretakerSubmit:
+            def submit(self, caller, cmd_id, **fields):
+                return {"work_id": "wrk_ct_1", "session_id": "ct-widget-api-p7xy"}
+        self.floor.TRANSPORT = CaretakerSubmit()
+        with mock.patch.dict(os.environ, {"CW_FLOOR_AGENTS_ENABLED": "1"}):
+            code, _, _ = self.run_cmd(
+                self.floor.launch_floor,
+                self.args(name="widget-api", agent="caretaker", role="caretaker"),
+                None, lambda: 1700000000.0, lambda st: None, REPO_NAME, "work/widget-api", lambda *a: 1,
+            )
+        self.assertEqual(code, 0)
+        saved = self.m.load_record(str(self.state), "widget-api")
+        self.assertEqual(saved["session"], "ct-widget-api-p7xy")
+
+        # 2. First /v1/report binds auth["session"] when floor_sessions entry is missing its session id
+        st = {"floor_sessions": {"widget-api": {"work_id": "wrk_ct_1", "session": ""}}}
+        code_r, _ = self.floor.handle_switchboard_v1(
+            "POST", "/v1/report",
+            {"X-Switchboard-Auth": "agent=widget-api;session=ct-widget-api-p7xy;secret=s"},
+            json.dumps({"state": "working", "text": "alive"}).encode("utf-8"),
+            "s", state=st,
+        )
+        self.assertEqual(code_r, 200)
+        self.assertEqual(st["floor_sessions"]["widget-api"]["session"], "ct-widget-api-p7xy")
 
     def test_watch_sync_writes_only_live_sessions_to_floor_live(self):
         class T:
