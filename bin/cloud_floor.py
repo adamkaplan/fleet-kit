@@ -2037,7 +2037,7 @@ class ExecSupervisorRunner:
             return {"enabled": True, "skipped": "locked", "delivered": 0, "acked": []}
 
         from fleetkit.core.kernel_client import KernelError
-        from fleetkit.exec_client import CodecError, SupervisorLoop, SupervisorReceiptStore, TransportError
+        from fleetkit.exec_client import CodecError, SupervisorLockError, SupervisorLoop, SupervisorReceiptStore, TransportError
         from fleetkit.exec_client.floor_adapter import build_exec_http_transport
 
         try:
@@ -2135,16 +2135,18 @@ class ExecSupervisorRunner:
             return disp
 
         receipt_store = SupervisorReceiptStore(os.path.join(self.state_dir, "exec-supervisor-receipts.json"))
-        loop = SupervisorLoop(
-            transport=exec_transport,
-            store=receipt_store,
-            owner=self.owner,
-            supervisor_id=self.supervisor_id,
-            generation_provider=lambda: self._active_generation,
-            deliver_fn=deliver_fn,
-        )
         try:
-            summary = loop.poll_once()
+            with SupervisorLoop(
+                transport=exec_transport,
+                store=receipt_store,
+                owner=self.owner,
+                supervisor_id=self.supervisor_id,
+                generation_provider=lambda: self._active_generation,
+                deliver_fn=deliver_fn,
+            ) as loop:
+                summary = loop.poll_once()
+        except SupervisorLockError:
+            return {"enabled": True, "skipped": "locked", "delivered": 0, "acked": []}
         except (TransportError, CodecError, KernelError, OSError) as err:
             print("exec_supervisor: poll failed (%s)" % scrub(err, 160), file=sys.stderr)
             return {"enabled": True, "error": scrub(getattr(err, "code", type(err).__name__), 60), "delivered": 0, "acked": []}
