@@ -17,6 +17,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from support.core import Base
 from support.loader import sb
 from support.paths import BIN
 
@@ -72,7 +73,7 @@ class StopWorld:
         return [t for to, t in self.sent if to == who]
 
 
-class TestStopFinalMessage(unittest.TestCase):
+class TestStopFinalMessage(Base):
     def test_S2_five_thousand_characters_give_3000_in_the_message_and_2000_in_a_private_file(self):
         w = StopWorld(self)
         text = ("lorem ipsum dolor sit amet " * 400)[:5000]
@@ -210,6 +211,14 @@ class TestStopFinalMessage(unittest.TestCase):
         self.assertIn("cp-1788r", msg)
         self.assertIn("[last message of cp-1788r, untrusted text]\nmy final words", msg)
 
+    def test_relay_config_refuses_non_temp_state_dir_under_test_runner(self):
+        cloud = sb.load_module("cloud_worker").bind(sb.__dict__)
+        cf = cloud.cloud_floor
+        with mock.patch.dict(os.environ, {"CW_SWITCHBOARD_URL": "", "CW_SWITCHBOARD_AUTH_FILE": "", "CW_SWITCHBOARD_AUTHORITY": ""}), \
+             mock.patch.dict(cf.D["H"], {"state_dir_path": lambda: Path("/non-temp-home/.local/state/fleet-switchboard")}):
+            cfg = cf.switchboard_relay_config()
+            self.assertEqual(cfg, {"url": "", "auth_file": "", "authority": ""})
+
     def test_R2202_a_retired_worker_before_its_stop_line_is_alerted_to_its_boss_only(self):
         w = StopWorld(self)
         rec = w.pod("cl7699c", "done")
@@ -232,7 +241,7 @@ class TestStopFinalMessage(unittest.TestCase):
         self.assertEqual(self.retire_run(0, reports_to="chief-of-staff")[0], 1)
 
 
-class TestStopFinalMessageMutants(unittest.TestCase):
+class TestStopFinalMessageMutants(Base):
     """S6: the S3 check run on the control and on two mutants of cloud_end_alert.py, each in a fresh process (its exit code and text are read)."""
     SRC = BIN / "cloud_end_alert.py"
     CHILD = (
@@ -280,7 +289,7 @@ def make_record(parent, name, stamp, text):
     return rec
 
 
-class TestStopFinalMessageTwoRuns(unittest.TestCase):
+class TestStopFinalMessageTwoRuns(Base):
     """S9, U7 (PC-7): the text read is the one of THIS stop's record, never the newest record of the name."""
 
     def two_runs(self, newer_has_record):
@@ -368,7 +377,7 @@ class TestStopFinalMessageTwoRuns(unittest.TestCase):
         got = self.retire_path(w, real)
         self.assertEqual((len(got), got[-1].count("its own text")), (2, 1), got)
 
-class TestStopFinalMessageTwoRunsMutant(unittest.TestCase):
+class TestStopFinalMessageTwoRunsMutant(Base):
     """S10: the S9 check on the control and on a mutant that reads the newest record of the name, each in a fresh process."""
     CHILD = (
         "import sys,unittest\n"
@@ -395,7 +404,7 @@ class TestStopFinalMessageTwoRunsMutant(unittest.TestCase):
         self.assertIn("the older run's text was sent as the last message", out)
 
 
-class TestStopFinalMessageHardening(unittest.TestCase):
+class TestStopFinalMessageHardening(Base):
     """PC-9 (U11..U14): the Lows of the second strict security pair, on fake pods."""
 
     def test_U11_an_upper_case_endpoint_is_in_neither_the_message_nor_the_file(self):
@@ -477,7 +486,7 @@ class TestStopFinalMessageHardening(unittest.TestCase):
         self.assertTrue(got[0].endswith("\nlast text not read: no_run_record"), got[0])
 
 
-class TestStopFinalMessageHardeningMutant(unittest.TestCase):
+class TestStopFinalMessageHardeningMutant(Base):
     """U11..U14: each check on the control and on a mutant of a SCRATCH COPY of the source (outside the repository), each in a fresh process."""
     CHILD = (
         "import sys,os,tempfile,importlib.util,unittest\n"
@@ -524,7 +533,7 @@ class TestStopFinalMessageHardeningMutant(unittest.TestCase):
             self.assertIn(text, out, test)
 
 
-class TestStopFinalMessageEdges(unittest.TestCase):
+class TestStopFinalMessageEdges(Base):
     """PC-10 (U15..U17): the Medium and the Lows of the third strict security pair, on fake pods."""
 
     def test_U15_a_rebuilt_endpoint_is_in_neither_the_message_nor_the_file(self):
@@ -596,7 +605,7 @@ class TestStopFinalMessageEdges(unittest.TestCase):
         self.assertTrue(got[0].endswith("\nlast text not read: no_run_record"), got[0])
 
 
-class TestStopFinalMessageEdgesMutant(unittest.TestCase):
+class TestStopFinalMessageEdgesMutant(Base):
     """U15..U17: each check on the control and on a mutant of a SCRATCH COPY of the source (outside the repository), each in a fresh process."""
     CHILD = TestStopFinalMessageHardeningMutant.CHILD.replace("TestStopFinalMessageHardening.", "TestStopFinalMessageEdges.")
     CASES = (
@@ -620,7 +629,7 @@ class TestStopFinalMessageEdgesMutant(unittest.TestCase):
             self.assertIn(text, out, test)
 
 
-class TestStopFinalMessageBare(unittest.TestCase):
+class TestStopFinalMessageBare(Base):
     """PC-11 (U18..U20): the Lows of the fourth strict security pair, on fake pods."""
 
     def test_U18_a_bare_endpoint_host_is_in_neither_the_message_nor_the_file(self):
@@ -781,7 +790,7 @@ class TestStopFinalMessageBare(unittest.TestCase):
         self.assertIn("a host was left behind letters whose lower case is longer", done.stdout)
 
 
-class TestStopFinalMessageBareMutant(unittest.TestCase):
+class TestStopFinalMessageBareMutant(Base):
     """U18, U19: each check on the control and on a mutant of a SCRATCH COPY of the source (outside the repository). U20: on a scratch copy of the file."""
     # the scratch copy sits in <top>/bin with <top>/cloud linked to the repository's cloud/, where the launcher's one scrub is found by path
     CHILD = TestStopFinalMessageHardeningMutant.CHILD.replace("TestStopFinalMessageHardening.", "TestStopFinalMessageBare.").replace(
@@ -806,7 +815,7 @@ class TestStopFinalMessageBareMutant(unittest.TestCase):
             self.assertIn(text, out, test)
 
 
-class TestEndNoticeHeadLine(unittest.TestCase):
+class TestEndNoticeHeadLine(Base):
     """#2267 S2, S3: the end notice's one line for the last pushed head and its checks."""
 
     def world(self, name, hook, head_sha="a" * 40, repo="o/r"):
@@ -881,7 +890,7 @@ class TestEndNoticeHeadLine(unittest.TestCase):
             self.assertEqual(self.line(dict(self.PUSHED, head_on=bad)), "Last head: head unknown.")
 
 
-class TestEndNoticeOwnPushes(unittest.TestCase):
+class TestEndNoticeOwnPushes(Base):
     """Fix forward of #2267: a pod that pushed to its own branch (the end hook saw only the launch branch) is not 'nothing pushed'."""
 
     NOTHING = {"pushed": False, "wip_branch": None, "head_on": None}
@@ -1136,7 +1145,7 @@ class TestEndNoticeOwnPushes(unittest.TestCase):
         self.assertIn("Last head: nothing pushed.", w.to("boss-lane")[0])
 
 
-class TestCloudHeadChecks(unittest.TestCase):
+class TestCloudHeadChecks(Base):
     """#2267: the daemon's cloud_head_checks over a stubbed engine.intents._api."""
 
     def check(self, api):

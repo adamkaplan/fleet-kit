@@ -930,17 +930,29 @@ def _write_private(path, content):
         handle.write(content)
     os.replace(tmp, path)
 
+def _under_test_runner():
+    return ((os.environ.get("FLEET_SWITCHBOARD_UNDER_TEST") or "").strip().lower() in ("1", "true", "yes")
+            or "unittest" in sys.modules or "pytest" in sys.modules)
+
+def _is_temp_path(path):
+    real = os.path.realpath(str(path))
+    roots = {os.path.realpath(tempfile.gettempdir()), os.path.realpath("/tmp")}
+    return any(real == root or real.startswith(root + os.sep) for root in roots)
+
 def switchboard_relay_config(env=None):
     """url, auth_file and authority from the environment, else from the state file switchboard-relay.json (never raises)."""
     if env is None and _PASSTHROUGH_AUTH:
         prev = _PASSTHROUGH_AUTH.pop()
         if prev is not None: os.environ["CW_SWITCHBOARD_AUTHORITY"] = prev
+    env_arg = env
     env = os.environ if env is None else env
     got = {"url": (env.get("CW_SWITCHBOARD_URL") or "").strip(), "auth_file": (env.get("CW_SWITCHBOARD_AUTH_FILE") or "").strip(),
            "authority": (env.get("CW_SWITCHBOARD_AUTHORITY") or "").strip()}
     if all(got.values()): return got
     try: path = os.path.join(str(D["H"]["state_dir_path"]()), "switchboard-relay.json")
     except Exception: return got   # no state directory bound: no file to read
+    if env_arg is None and _under_test_runner() and not _is_temp_path(path):
+        return got   # never read the live user's switchboard-relay.json under a test runner
     try:
         with open(path, encoding="utf-8") as handle:
             data = D["parse_bounded"](handle.read(65536))
