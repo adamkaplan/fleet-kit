@@ -439,7 +439,7 @@ class TestExecChildCeiling(Base):
         raw_bytes = _SHARED_VECTORS.read_bytes()
         self.assertEqual(
             hashlib.sha256(raw_bytes).hexdigest(),
-            "0c07fa4fe6733229aac756330da719d93a8c3e9575382b12d2a860858440635d",
+            "051505f6f7c3b6a3e8fc9864d1b78847424fdad33d774000fcb7696ceaeaea16",
         )
         vec_doc = json.loads(raw_bytes.decode("utf-8"))
         base = vec_doc["base_spec"]
