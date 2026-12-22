@@ -2862,6 +2862,8 @@ def merge_gate_probe(args, lookup, gh):
         if done.returncode != 0 or payload.get("allowed") is not True:
             return mg_refuse("merge of %s refused: the merge gate could not decide (exit %d)" % (ref, done.returncode))
         head = payload.get("head")
+        if head is None and payload.get("reason") == "land_repos repository" and gh is not None:
+            head = gate_run_gh(gh, ["pr", "view", str(number), "-R", repo, "--json", "headRefOid", "-q", ".headRefOid"], deadline, env)
         if not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head):
             return mg_refuse("merge of %s refused: the merge gate gave no head to bind the merge to" % ref)
         release = ref if payload.get("locked") is True else None
