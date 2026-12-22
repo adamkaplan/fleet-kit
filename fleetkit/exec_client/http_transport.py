@@ -886,6 +886,20 @@ class ExecHttpClient:
             }
 
         res = self.transport.submit_admission(spec, prepared=prepared)
+        if res["outcome"] == "queued":
+            return {
+                "decision": {
+                    "next_state": "transport_queued",
+                    "action": "transport_queued",
+                    "error_code": "",
+                    "work_id": "",
+                    "allow_new_execution": False,
+                },
+                "http_called": True,
+                "work_id": "",
+                "spec_sha256": spec_sha,
+                "http": res,
+            }
         if res["outcome"] == "admitted":
             dec = self.store.step(domain_key, spec_sha, "durable_admitted", work_id=res["work_id"])
             return {
@@ -943,6 +957,13 @@ class ExecHttpClient:
                 "lookup_confirmed",
                 work_id=lk["work_id"],
                 found_spec_sha256=lk["spec_sha256"],
+            )
+        elif lk["lookup_status"] == "rejected":
+            dec = self.store.step(
+                domain_key,
+                spec_sha256,
+                "durable_rejected",
+                error_code=str(lk.get("error_code") or "rejected"),
             )
         else:
             dec = self.store.step(domain_key, spec_sha256, "lookup_absent_or_unknown")
