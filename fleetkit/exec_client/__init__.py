@@ -54,6 +54,7 @@ from fleetkit.exec_client.lifecycle import (
     observe_http_work,
     prepare_delegated_launch,
     prepare_direct_launch,
+    prune_saved_artifacts,
     reconcile_cancel_http_work,
 )
 from fleetkit.exec_client.client import (
@@ -110,6 +111,7 @@ __all__ = [
     "parse_strict_json",
     "prepare_delegated_launch",
     "prepare_direct_launch",
+    "prune_saved_artifacts",
     "reconcile_cancel_http_work",
     "resolve_exec_kernel_bin",
     "resolve_role",

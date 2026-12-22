@@ -1037,22 +1037,39 @@ def _line(message, limit=4000):
     if not isinstance(message, dict): return scrub(message, limit)
     return scrub("%s: %s" % (str(message.get("role") or message.get("type") or "?")[:20], message.get("text") or ""), limit)
 
+EXEC_SUPERVISOR_RECEIPTS_FILENAME = "exec-supervisor-receipts.json"
+_PERMANENT_ARTIFACT_ERRORS = frozenset({
+    "not_found",
+    "invalid_brief_digest",
+    "response_too_large",
+    "unknown_field",
+    "unauthorized_origin",
+    "no_artifact",
+})
+_EXEC_ARTIFACT_MAX_ATTEMPTS = 6
+_EXEC_ARTIFACT_MAX_AGE_S = 24 * 3600
+_EXEC_ARTIFACT_FETCH_TIMEOUT_S = 1.5
+
+
 def _exec_http_lifecycle_transport(env=None):
-    """Build an `ExecHttpTransport` and optional `SupervisorReceiptStore` when `CW_FLOOR_EXEC_HTTP` is on."""
+    """Build `(ExecHttpTransport, SupervisorReceiptStore|None, owner, supervisor_id)` when `CW_FLOOR_EXEC_HTTP` is on."""
     from fleetkit.exec_client import SupervisorReceiptStore
     from fleetkit.exec_client.floor_adapter import build_exec_http_transport
     source = env_of() if env is None else env
     token_provider, auth_scheme = _exec_http_token_and_scheme(source)
     tr = build_exec_http_transport(token_provider=token_provider, auth_scheme=auth_scheme, env=source)
+    owner, supervisor_id = _exec_supervisor_identity(source)
     sup_store = None
     try:
-        state_dir = Path(str(D["H"]["state_dir_path"]()))
-        store_path = state_dir / "exec_supervisor_receipts.json"
-        if store_path.is_file() or (state_dir / "exec_supervisor_receipts.archive.jsonl").is_file():
+        state_dir = str(D["H"]["state_dir_path"]())
+        store_path = os.path.join(state_dir, EXEC_SUPERVISOR_RECEIPTS_FILENAME)
+        stem, _ = os.path.splitext(EXEC_SUPERVISOR_RECEIPTS_FILENAME)
+        archive_path = os.path.join(state_dir, stem + ".archive.jsonl")
+        if os.path.isfile(store_path) or os.path.isfile(archive_path):
             sup_store = SupervisorReceiptStore(store_path)
     except Exception:
         sup_store = None
-    return tr, sup_store
+    return tr, sup_store, owner, supervisor_id
 
 
 def _read_floor(args, record):
@@ -1063,11 +1080,13 @@ def _read_floor(args, record):
         from fleetkit.core.kernel_client import KernelError
         from fleetkit.exec_client import CodecError, TransportError, observe_http_work
         try:
-            tr, sup_store = _exec_http_lifecycle_transport()
+            tr, sup_store, owner, supervisor_id = _exec_http_lifecycle_transport()
             obs = observe_http_work(
                 transport=tr,
                 idempotency_key=str(record.get("exec_idempotency_key") or ""),
                 receipt_store=sup_store,
+                owner=owner,
+                supervisor_id=supervisor_id,
                 work_id=str(record.get("work_id") or ""),
             )
         except (D["Refusal"], TransportError, CodecError, KernelError) as err:
@@ -1117,11 +1136,13 @@ def _status_floor(records):
             from fleetkit.core.kernel_client import KernelError
             from fleetkit.exec_client import CodecError, TransportError, observe_http_work
             try:
-                tr, sup_store = _exec_http_lifecycle_transport()
+                tr, sup_store, owner, supervisor_id = _exec_http_lifecycle_transport()
                 obs = observe_http_work(
                     transport=tr,
                     idempotency_key=str(record.get("exec_idempotency_key") or ""),
                     receipt_store=sup_store,
+                    owner=owner,
+                    supervisor_id=supervisor_id,
                     work_id=str(record.get("work_id") or ""),
                 )
                 row["state"] = obs["status"]
@@ -1167,16 +1188,30 @@ def _retire_floor(args, runner, now, record):
         from fleetkit.core.kernel_client import KernelError
         from fleetkit.exec_client import CodecError, TransportError, cancel_http_work, reconcile_cancel_http_work
         try:
-            tr, _ = _exec_http_lifecycle_transport()
             prior_cancel = str(record.get("exec_cancel_state") or "active")
             idem_key = str(record.get("exec_idempotency_key") or "")
-            if prior_cancel in ("cancel_unknown", "cancelling") and idem_key:
-                res = reconcile_cancel_http_work(transport=tr, idempotency_key=idem_key, prior_state=prior_cancel)
+            wid = str(record.get("work_id") or "")
+            if prior_cancel in ("cancelled", "terminal_preserved"):
+                dec = {
+                    "next_state": prior_cancel,
+                    "mark_record_cancelled": prior_cancel == "cancelled",
+                    "allow_remove_record": True,
+                    "label": "cancelled" if prior_cancel == "cancelled" else "finished",
+                    "error_code": "",
+                }
             else:
-                res = cancel_http_work(transport=tr, work_id=str(record.get("work_id") or ""), idempotency_key=idem_key, prior_state=prior_cancel)
+                tr, _, _, _ = _exec_http_lifecycle_transport()
+                if prior_cancel in ("cancel_unknown", "cancelling"):
+                    if not idem_key:
+                        raise LaunchError("%s: cannot reconcile cancellation without exec_idempotency_key; the record is unchanged" % args.name)
+                    res = reconcile_cancel_http_work(transport=tr, idempotency_key=idem_key, work_id=wid, prior_state=prior_cancel)
+                else:
+                    res = cancel_http_work(transport=tr, work_id=wid, idempotency_key=idem_key, prior_state=prior_cancel)
+                dec = res["decision"]
+        except LaunchError:
+            raise
         except (D["Refusal"], TransportError, CodecError, KernelError) as err:
             raise LaunchError("%s: %s" % (args.name, scrub(err, 120))) from None
-        dec = res["decision"]
         if not dec["allow_remove_record"]:
             record["exec_cancel_state"] = dec["next_state"]
             D["save_record"](state, record)
@@ -1289,13 +1324,33 @@ def rollback_to_pane(state, name, pane_id, cancel_fn=None):
             if cancel_fn is not None:
                 res = cancel_fn(record)
             else:
-                tr, _ = _exec_http_lifecycle_transport()
                 prior_cancel = str(record.get("exec_cancel_state") or "active")
                 idem_key = str(record.get("exec_idempotency_key") or "")
-                if prior_cancel in ("cancel_unknown", "cancelling") and idem_key:
-                    res = reconcile_cancel_http_work(transport=tr, idempotency_key=idem_key, prior_state=prior_cancel)
+                wid = str(record.get("work_id") or "")
+                if prior_cancel in ("cancelled", "terminal_preserved"):
+                    res = {
+                        "decision": {
+                            "next_state": prior_cancel,
+                            "mark_record_cancelled": prior_cancel == "cancelled",
+                            "allow_remove_record": True,
+                            "label": "cancelled" if prior_cancel == "cancelled" else "finished",
+                            "error_code": "",
+                        }
+                    }
+                elif prior_cancel in ("cancel_unknown", "cancelling") and not idem_key:
+                    return {
+                        "worker": name,
+                        "pane": pane_id,
+                        "rolled_back": False,
+                        "state": "unknown",
+                        "error": "missing_idempotency_key",
+                    }
                 else:
-                    res = cancel_http_work(transport=tr, work_id=str(record.get("work_id") or ""), idempotency_key=idem_key, prior_state=prior_cancel)
+                    tr, _, _, _ = _exec_http_lifecycle_transport()
+                    if prior_cancel in ("cancel_unknown", "cancelling"):
+                        res = reconcile_cancel_http_work(transport=tr, idempotency_key=idem_key, work_id=wid, prior_state=prior_cancel)
+                    else:
+                        res = cancel_http_work(transport=tr, work_id=wid, idempotency_key=idem_key, prior_state=prior_cancel)
         except (D["Refusal"], TransportError, CodecError, KernelError) as err:
             return {"worker": name, "pane": pane_id, "rolled_back": False, "error": scrub(err, 120)}
         dec = (res or {}).get("decision") if isinstance(res, dict) else None
@@ -2467,17 +2522,33 @@ class ExecSupervisorRunner:
 
     def _load_pending_artifacts(self):
         path = os.path.join(self.state_dir, "exec-pending-artifacts.json")
-        doc = _read_safe_json_obj(path, max_bytes=512 * 1024) or {"pending": {}}
-        if not isinstance(doc.get("pending"), dict):
-            doc = {"pending": {}}
-        return doc, path
+        try:
+            doc = _read_safe_json_obj(path, max_bytes=512 * 1024)
+            if doc is None:
+                return {"pending": {}}, path
+            if not isinstance(doc, dict) or not isinstance(doc.get("pending"), dict):
+                raise ValueError("invalid pending artifacts structure")
+            return doc, path
+        except (FloorError, OSError, ValueError) as err:
+            # Set aside damaged file and log; never stop or crash the supervisor loop.
+            try:
+                if os.path.exists(path):
+                    corrupt_path = "%s.corrupt.%d" % (path, int(time.time()))
+                    os.replace(path, corrupt_path)
+            except OSError:
+                pass
+            print("exec_supervisor: damaged pending artifacts file set aside (%s)" % scrub(err, 120), file=sys.stderr)
+            return {"pending": {}}, path
 
     def _save_pending_artifacts(self, doc, path):
-        pending = doc.get("pending") or {}
-        if len(pending) > 128:
-            ordered = sorted(pending.items(), key=lambda kv: int((kv[1] or {}).get("queued_at", 0)))
-            doc["pending"] = dict(ordered[-128:])
-        _write_private(path, json.dumps(doc, sort_keys=True))
+        try:
+            pending = doc.get("pending") or {}
+            if len(pending) > 128:
+                ordered = sorted(pending.items(), key=lambda kv: int((kv[1] or {}).get("queued_at", 0)))
+                doc["pending"] = dict(ordered[-128:])
+            _write_private(path, json.dumps(doc, sort_keys=True))
+        except (FloorError, OSError, ValueError) as err:
+            print("exec_supervisor: failed to save pending artifacts (%s)" % scrub(err, 120), file=sys.stderr)
 
     def _lookup_record_for_work(self, work_id):
         try:
@@ -2610,36 +2681,24 @@ class ExecSupervisorRunner:
                 return False
             return isinstance(outcome, dict) and (outcome.get("sent") is True or outcome.get("held") is True)
 
-        from fleetkit.exec_client.lifecycle import fetch_and_save_receipt_artifact
+        from fleetkit.exec_client.lifecycle import fetch_and_save_receipt_artifact, prune_saved_artifacts
         results_dir = os.path.join(self.state_dir, "exec-results")
         pending_art_doc, pending_art_path = self._load_pending_artifacts()
-        if pending_art_doc["pending"] and engine is not None and hasattr(engine, "send"):
-            resolved_rids = []
-            for p_rid, p_entry in list(pending_art_doc["pending"].items())[:4]:
-                if time.monotonic() >= tick_deadline:
-                    break
-                p_rcpt = p_entry.get("rcpt")
-                if not isinstance(p_rcpt, dict):
-                    resolved_rids.append(p_rid)
-                    continue
-                fetched = fetch_and_save_receipt_artifact(
-                    transport=exec_transport,
-                    rcpt=p_rcpt,
-                    dest_dir=results_dir,
-                )
-                if fetched["fetched"]:
-                    follow_msg = _format_exec_result_wake(p_rcpt, p_entry.get("record"), artifact_path=fetched["path"])
-                    p_target = str(p_entry.get("target") or cos_agent)
-                    if _send_and_confirm(p_target, follow_msg, p_entry.get("issue"), p_entry.get("repo")):
-                        resolved_rids.append(p_rid)
-            if resolved_rids:
-                for p_rid in resolved_rids:
-                    pending_art_doc["pending"].pop(p_rid, None)
-                self._save_pending_artifacts(pending_art_doc, pending_art_path)
+
+        def _short_artifact_transport():
+            rem_fetch = max(0.2, min(_EXEC_ARTIFACT_FETCH_TIMEOUT_S, tick_deadline - time.monotonic()))
+            return build_exec_http_transport(
+                token_provider=token_provider,
+                env=source,
+                auth_scheme=auth_scheme,
+                timeout_s=rem_fetch,
+                max_retries=0,
+            )
 
         def deliver_fn(rcpt):
-            # Order is always: fetch verified artifact (best-effort, non-blocking), tell the agent,
-            # confirm sent or durably held, record it, then ack.
+            # Order is always: fetch verified artifact (best-effort, short timeout, non-blocking),
+            # tell the agent, confirm sent or durably held, persist delivered journal FIRST,
+            # queue retry if transient, then ack.
             if engine is None or not hasattr(engine, "send"):
                 return ""
             if delivered_budget[0] >= max_per_tick or time.monotonic() >= tick_deadline:
@@ -2661,17 +2720,22 @@ class ExecSupervisorRunner:
 
             artifact_path = ""
             artifact_pending = False
+            artifact_unavailable = False
             arts = rcpt.get("artifacts") if isinstance(rcpt.get("artifacts"), list) else []
-            if arts:
+            if arts and time.monotonic() < tick_deadline:
                 art_res = fetch_and_save_receipt_artifact(
-                    transport=exec_transport,
+                    transport=_short_artifact_transport(),
                     rcpt=rcpt,
                     dest_dir=results_dir,
                 )
                 if art_res["fetched"]:
                     artifact_path = art_res["path"]
+                elif art_res.get("error") in _PERMANENT_ARTIFACT_ERRORS:
+                    artifact_unavailable = True
                 else:
                     artifact_pending = True
+            elif arts:
+                artifact_pending = True
 
             msg = _format_exec_result_wake(
                 rcpt,
@@ -2679,6 +2743,8 @@ class ExecSupervisorRunner:
                 artifact_path=artifact_path,
                 artifact_pending=artifact_pending,
             )
+            if artifact_unavailable:
+                msg = msg + "\n(full text not available)"
 
             if disp == "escalated":
                 # Failed / indeterminate: tell reports_to AND chief-of-staff; escalated ONLY if CoS received/held it.
@@ -2698,23 +2764,14 @@ class ExecSupervisorRunner:
                     return ""
                 primary_target = target
 
-            if artifact_pending:
-                pending_art_doc["pending"][rid] = {
-                    "rcpt": rcpt,
-                    "record": {"worker": (record or {}).get("worker") or rcpt.get("work_id") or "worker"},
-                    "target": primary_target,
-                    "issue": issue,
-                    "repo": repo,
-                    "queued_at": int(time.time()),
-                }
-                runner_self._save_pending_artifacts(pending_art_doc, pending_art_path)
-
+            # Persist delivered journal FIRST so an OSError on pending_art_doc never causes duplicate wakes.
+            now_s = int(time.time())
             journal_doc["delivered"][rid] = {
                 "disposition": disp,
                 "work_id": str(rcpt.get("work_id") or ""),
                 "seq": int(rcpt.get("seq") or 0),
                 "target": primary_target,
-                "delivered_at": int(time.time()),
+                "delivered_at": now_s,
             }
             try:
                 runner_self._save_delivered_journal(journal_doc, journal_path)
@@ -2722,6 +2779,20 @@ class ExecSupervisorRunner:
                 journal_doc["delivered"].pop(rid, None)
                 print("exec_supervisor: failed to persist delivered journal for %s (%s)" % (scrub(rid, 40), type(err).__name__), file=sys.stderr)
                 return ""
+
+            if artifact_pending:
+                pending_art_doc["pending"][rid] = {
+                    "rcpt": rcpt,
+                    "record": {"worker": (record or {}).get("worker") or rcpt.get("work_id") or "worker"},
+                    "target": primary_target,
+                    "issue": issue,
+                    "repo": repo,
+                    "queued_at": now_s,
+                    "attempts": 1,
+                    "next_retry_at": now_s + 30,
+                }
+                runner_self._save_pending_artifacts(pending_art_doc, pending_art_path)
+
             delivered_budget[0] += 1
             if getattr(engine, "audit", None) is not None:
                 try:
@@ -2735,7 +2806,8 @@ class ExecSupervisorRunner:
                     pass
             return disp
 
-        receipt_store = SupervisorReceiptStore(os.path.join(self.state_dir, "exec-supervisor-receipts.json"))
+        # Step 1: New wakes ALWAYS go first!
+        receipt_store = SupervisorReceiptStore(os.path.join(self.state_dir, EXEC_SUPERVISOR_RECEIPTS_FILENAME))
         try:
             with SupervisorLoop(
                 transport=exec_transport,
@@ -2753,6 +2825,71 @@ class ExecSupervisorRunner:
                 self._verified_kernel_key = None
             print("exec_supervisor: poll failed (%s)" % scrub(err, 160), file=sys.stderr)
             return {"enabled": True, "error": scrub(getattr(err, "code", type(err).__name__), 60), "delivered": 0, "acked": []}
+
+        # Step 2: Pending artifact retries come AFTER new wakes, at most ONE per tick,
+        # with growing delay, permanent-error drop, and 6-try / 24h cap.
+        if pending_art_doc["pending"] and engine is not None and hasattr(engine, "send") and time.monotonic() < tick_deadline:
+            now_s = int(time.time())
+            due_items = sorted(
+                (
+                    (int((ent or {}).get("next_retry_at", 0)), rid, ent)
+                    for rid, ent in pending_art_doc["pending"].items()
+                    if isinstance(ent, dict) and int(ent.get("next_retry_at", 0)) <= now_s
+                ),
+                key=lambda t: (t[0], t[1]),
+            )
+            if due_items:
+                _, p_rid, p_entry = due_items[0]
+                p_rcpt = p_entry.get("rcpt")
+                p_target = str(p_entry.get("target") or cos_agent)
+                queued_at = int(p_entry.get("queued_at") or now_s)
+                attempts = int(p_entry.get("attempts") or 1)
+                if not isinstance(p_rcpt, dict):
+                    pending_art_doc["pending"].pop(p_rid, None)
+                    self._save_pending_artifacts(pending_art_doc, pending_art_path)
+                else:
+                    fetched = fetch_and_save_receipt_artifact(
+                        transport=_short_artifact_transport(),
+                        rcpt=p_rcpt,
+                        dest_dir=results_dir,
+                    )
+                    if fetched["fetched"]:
+                        follow_msg = _format_exec_result_wake(p_rcpt, p_entry.get("record"), artifact_path=fetched["path"])
+                        if _send_and_confirm(p_target, follow_msg, p_entry.get("issue"), p_entry.get("repo")):
+                            pending_art_doc["pending"].pop(p_rid, None)
+                            self._save_pending_artifacts(pending_art_doc, pending_art_path)
+                    else:
+                        err_code = str(fetched.get("error") or "")
+                        next_attempts = attempts + 1
+                        expired = (now_s - queued_at) >= _EXEC_ARTIFACT_MAX_AGE_S
+                        if err_code in _PERMANENT_ARTIFACT_ERRORS or next_attempts > _EXEC_ARTIFACT_MAX_ATTEMPTS or expired:
+                            worker_lbl = str((p_entry.get("record") or {}).get("worker") or p_rcpt.get("work_id") or "worker")
+                            notice = "Floor worker %s (result_id=%s): full text not available (%s)" % (
+                                scrub(worker_lbl, 64), scrub(p_rid, 64), scrub(err_code or "expired", 40)
+                            )
+                            _send_and_confirm(p_target, notice, p_entry.get("issue"), p_entry.get("repo"))
+                            pending_art_doc["pending"].pop(p_rid, None)
+                        else:
+                            delay = min(3600, 30 * (2 ** (next_attempts - 1)))
+                            p_entry["attempts"] = next_attempts
+                            p_entry["next_retry_at"] = now_s + delay
+                            pending_art_doc["pending"][p_rid] = p_entry
+                        self._save_pending_artifacts(pending_art_doc, pending_art_path)
+
+        # Step 3: Prune saved full-answer files (14d / 500 MB oldest-first, sweep stale .art-*),
+        # never removing any file whose wake is still unacked.
+        try:
+            unacked_prefixes = set()
+            for ent in receipt_store.pending_entries(self.owner, self.supervisor_id):
+                urid = str((ent.get("receipt") or {}).get("result_id") or "")
+                if urid:
+                    unacked_prefixes.add(urid + "_")
+            for prid in pending_art_doc["pending"]:
+                if prid:
+                    unacked_prefixes.add(str(prid) + "_")
+            prune_saved_artifacts(results_dir, protected_prefixes=unacked_prefixes)
+        except Exception:
+            pass
         acked_seqs = set(summary.get("acked") or ())
         if acked_seqs:
             acked_wids = [
