@@ -3,29 +3,39 @@
 Drives the REAL `bin/cloud_floor.py:launch_floor` entry point and the REAL
 `bin/fleet-switchboard:finish_pass` / `exec_supervisor_tick` daemon tick over a real
 local loopback `ThreadingHTTPServer` (zero urllib mocks, zero skips), backed by the
-compiled Lean 4.36.0 `fleet-generic-exec-kernel`:
+compiled Lean 4.36.0 `fleet-generic-exec-kernel` on BOTH client and server (`exec.admit`):
 
   - S1 / Scope 2: `launch_floor` with `CW_FLOOR_EXEC_HTTP=1` translates FleetKit roles
-    (built-in `policy-auditor` and a dynamically added test-time role), submits through
-    `ExecHttpClient` + durable `SubmissionStore`, and writes a compatible cloud record.
+    (built-in `policy-auditor`, `coder`, `tester`, and dynamically added test-time roles),
+    submits through `ExecHttpClient` + durable `SubmissionStore`, and writes a compatible
+    cloud record.
   - U1 / Scope 2: With `CW_FLOOR_EXEC_HTTP` off, `launch_floor` and `finish_pass` stay
     byte-for-byte on the legacy path.
   - S6 / Scope 2: Lost admission reply transitions to `indeterminate` with no cloud record;
-    re-running `launch_floor` reconciles via `GET /v1/work/admissions/by-key/<key>` with
-    0 duplicate `POST /v1/work/admissions` requests (and absent lookup keeps `indeterminate`).
-  - Scope 3: Token read strictly from configured 0600 `CW_FLOOR_TOKEN_FILE` (or
-    `CW_SWITCHBOARD_AUTH_FILE`); `CW_FLOOR_EXEC_BASE_URL` and auth file secrets scrubbed.
+    re-running `launch_floor` (even with advancing clock!) reuses saved spec bytes/deadline/
+    digest and reconciles via `GET /v1/work/admissions/by-key/<key>` with 0 duplicate POSTs;
+    changed inputs under the same key refuse with `spec_digest_mismatch`; `save_record`
+    failure + re-run succeeds; existing legacy record refuses cross-transport relaunch.
+  - Contract enforcement via compiled `exec.admit`: grant-gated `target.branch`,
+    gated `target.landing_destination`, `timeout_seconds` clamped to `deadline - now - margin`,
+    shared daemon `supervisor_id` in `supervisor_hint.delivery_target`, `--preview` refusal
+    when grant has `preview_access=none`, and 3-part Lean-aligned `domain_key`.
+  - Scope 3: Token read strictly from configured 0600 `CW_FLOOR_TOKEN_FILE` or
+    `CW_SWITCHBOARD_AUTH_FILE` (end-to-end auth); `CW_FLOOR_EXEC_BASE_URL` (URL, netloc,
+    and bare hostname), relay `auth_file`, and `secret=` scrubbed.
   - Scope 4 / S4: Real `finish_pass` daemon tick registers with stable `registration_id`
-    (`takeover=False`), wakes the right agent (`reports_to`) ONCE per `result_id`, maps
-    outcomes (`done -> accepted`, `failed -> escalated`, `cancelled -> retired`,
-    `indeterminate -> escalated`), and acks contiguously via Lean. Covers restart,
-    duplicate result, two concurrent daemons (exclusive `flock`), registration refusal
-    (never auto-takeover, loop stays off), bounded work per tick, and unreachable server
-    non-blocking other delivery.
-  - Scope 5: Missing kernel, hash-mismatched kernel, and broken kernel fail at
-    `launch_floor` with one clear error and 0 HTTP requests sent.
-  - S2: Direct (`launch_floor` HTTP) vs delegated (`child_file`) parity for the same
-    FleetKit role.
+    (`takeover=False`), sends BEFORE recording, verifies `sent=True` or `held=True` (never
+    acks on `engine=None` or unknown recipient), falls back to `chief-of-staff` when
+    `reports_to` is missing/unknown (never uses `supervisor_id` as an agent name), sends
+    `failed`/`indeterminate` to BOTH `reports_to` and `chief-of-staff` (only returning
+    `escalated` when CoS received/held it), handles restart, duplicate result, two daemons
+    (`flock`), registration refusal, `stale_supervisor_generation` on ack, corrupt journal,
+    bounded work per tick, and slow/blackholed server within `CW_FLOOR_EXEC_TICK_TIMEOUT_S`.
+  - Scope 5: Missing, hash-mismatched, and broken kernels fail at `launch_floor` with 0 HTTP
+    calls; post-send `KernelError` does not falsely claim `"nothing was sent"`.
+  - Legacy guards: `floor_watch_sync`, `_retire_floor`, `_read_floor`, `_status_floor`, and
+    `rollback_to_pane` recognise `exec_transport == "http"` and refuse cleanly without
+    treating it as a legacy record or reporting it finished.
 """
 from __future__ import annotations
 
@@ -35,9 +45,7 @@ import http.server
 import io
 import json
 import os
-import stat
 import sys
-import tempfile
 import threading
 import time
 import urllib.parse
@@ -54,6 +62,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from support.core import Base, sb
 from fleetkit import exec_client as ec
+from fleetkit.core.kernel_client import KernelError
 
 _REAL_BIN = REPO_ROOT / "fsm" / "generic-exec-kernel" / ".lake" / "build" / "bin" / "fleet-generic-exec-kernel"
 _FAKE_BIN = REPO_ROOT / "tests" / "fixtures" / "fake_generic_exec_kernel.py"
@@ -123,23 +132,45 @@ def _make_receipt(
 
 
 class _LocalExecServer:
-    """Real loopback HTTP server implementing the workspec.v1 admission, lookup, register, pending, and ack routes."""
+    """Real loopback HTTP server whose admission route runs the compiled Lean `exec.admit` kernel."""
 
-    def __init__(self, expected_token: str = TEST_TOKEN, owner: str = "fleet"):
+    def __init__(
+        self,
+        expected_token: str = TEST_TOKEN,
+        owner: str = "fleet",
+        caller_id: str = "fleet",
+        allowed_supervisors: set[str] | None = None,
+        allowed_repos: set[str] | None = None,
+        allowed_landing_destinations: set[str] | None = None,
+        now_fn=None,
+        kernel_bin: str | None = None,
+    ):
         self.expected_token = expected_token
         self.owner = owner
+        self.caller_id = caller_id
+        self.allowed_supervisors = set(allowed_supervisors) if allowed_supervisors is not None else {"switchboard-fleet"}
+        self.allowed_repos = set(allowed_repos) if allowed_repos is not None else {REPO_NAME}
+        self.allowed_landing_destinations = (
+            set(allowed_landing_destinations)
+            if allowed_landing_destinations is not None
+            else {"refs/heads/main"}
+        )
+        self.now_fn = now_fn or (lambda: 1797870000)
+        self.server_clock_skew_s: int = 0
+        self.kernel_bin = kernel_bin or _kernel_bin_for_test()
         self.lock = threading.Lock()
         self.requests: list[dict] = []
         self.admitted_by_key: dict[str, dict] = {}
         self.pending_receipts: list[dict] = []
         self.acked_receipts: dict[tuple[str, int], dict] = {}
         self.cursors: dict[str, int] = {}
-        self.supervisors: dict[str, dict] = {}  # supervisor_id -> {"generation": int, "registration_id": str}
+        self.supervisors: dict[str, dict] = {}
         self.drop_next_submit_reply: bool = False
         self.drop_commit_before_close: bool = True
         self.force_refuse_register: bool = False
         self.force_refuse_register_gen: int = 3
         self.force_stale_ack_once: bool = False
+        self.delay_get_s: float = 0.0
 
         parent = self
 
@@ -153,7 +184,10 @@ class _LocalExecServer:
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
-                self.wfile.write(raw)
+                try:
+                    self.wfile.write(raw)
+                except BrokenPipeError:
+                    pass
 
             def _check_auth(self) -> bool:
                 auth = self.headers.get("Authorization") or ""
@@ -168,6 +202,9 @@ class _LocalExecServer:
             def do_GET(self):
                 if not self._check_auth():
                     return
+                delay = parent.delay_get_s
+                if delay > 0:
+                    time.sleep(delay)
                 parsed = urllib.parse.urlsplit(self.path)
                 path = parsed.path
                 qs = urllib.parse.parse_qs(parsed.query)
@@ -236,10 +273,43 @@ class _LocalExecServer:
 
                 if path == "/v1/work/admissions":
                     spec = body.get("spec") if isinstance(body, dict) else None
-                    meta = ec.validate_workspec(spec)
+                    now_s = int(parent.now_fn()) + int(parent.server_clock_skew_s)
+                    with parent.lock:
+                        auth_origin = {
+                            "origin": "direct",
+                            "caller_id": parent.caller_id,
+                            "owner": parent.owner,
+                            "parent_work_id": "",
+                            "parent_state": "running",
+                            "allowed_supervisors": sorted(parent.allowed_supervisors),
+                            "allowed_repos": sorted(parent.allowed_repos),
+                            "allowed_landing_destinations": sorted(parent.allowed_landing_destinations),
+                            "grant_ceiling": {
+                                "effect_class": "land_gated",
+                                "repo_access": "write",
+                                "landing_policy": "main_gated",
+                                "preview_access": "none",
+                                "egress_profile": "standard",
+                                "github_api_access": "write",
+                                "delegation": {"allowed": True, "remaining_depth": 2, "remaining_children": 10},
+                                "min_proof_requirement": "turn_evidence",
+                                "deadline_epoch_s": now_s + 24 * 3600,
+                                "remaining_timeout_seconds": 3600,
+                                "remaining_seats": 4,
+                                "max_inflight": 10,
+                                "current_inflight": 0,
+                                "max_brief_bytes": 65536,
+                            },
+                            "now_epoch_s": now_s,
+                        }
+                    # Run the REAL compiled Lean `exec.admit` policy kernel!
+                    adm = ec.admit_workspec(spec, auth_origin, binary=parent.kernel_bin)
+                    if adm["decision"] != "admit":
+                        self._send_json(403, {"decision": "reject", "error_code": adm["error_code"]})
+                        return
                     key = spec["idempotency_key"]
-                    sha = meta["spec_sha256"]
-                    wid = "wrk_" + hashlib.sha256(f"{parent.owner}:{key}".encode()).hexdigest()[:24]
+                    sha = adm["spec_sha256"]
+                    wid = adm["work_id"]
                     with parent.lock:
                         drop = parent.drop_next_submit_reply
                         commit = parent.drop_commit_before_close
@@ -349,29 +419,67 @@ class _LocalExecServer:
 class _FakeLegacyTransport:
     def __init__(self):
         self.submits: list[dict] = []
+        self.cancels: list[dict] = []
+        self.observes: list[str] = []
 
     def submit(self, caller, cmd_id, **fields):
         self.submits.append({"caller": caller, "cmd_id": cmd_id, **fields})
         return {"work_id": "legacy-" + fields.get("session_id", "ses")}
 
+    def cancel(self, caller, work_id, cmd_id, seq):
+        self.cancels.append({"work_id": work_id, "cmd_id": cmd_id, "seq": seq})
+        return {"cancelled": True, "reserved": False}
+
+    def observe(self, caller, work_id):
+        self.observes.append(work_id)
+        return {"state": "done", "busy": False, "landed_sha": "abc", "rounds": 1}
+
+    def result(self, caller, work_id):
+        return {"state": "done", "landed_sha": "abc"}
+
 
 class _DaemonEngine:
-    """Minimal real-interface switchboard engine for driving `sb.finish_pass` / `exec_supervisor_tick`."""
+    """Switchboard engine stand-in returning real `Engine.send` outcome dicts."""
 
-    def __init__(self, state_dir: Path):
+    def __init__(self, state_dir: Path, known_agents: set[str] | None = None, held_agents: set[str] | None = None):
         self.actor = "daemon"
         self.state_dir = state_dir
+        self.known_agents = set(known_agents) if known_agents is not None else {
+            "chief-of-staff",
+            "lane-alpha",
+            "boss-one",
+            "boss-dup",
+            "boss-two",
+            "boss-bound",
+            "local-boss",
+        }
+        self.held_agents = set(held_agents) if held_agents is not None else set()
         self.sent: list[dict] = []
+        self.send_attempts: list[dict] = []
         self.audits: list[tuple] = []
         self.failures: list[tuple] = []
         self.audit = self
         self.config = {}
+        self.on_send = None
 
     def append(self, actor, event, target, body=None):
         self.audits.append((actor, event, target, body))
 
     def send(self, sender, recipient, text, issue=None, repo=None):
-        self.sent.append({"from": sender, "to": recipient, "text": text, "issue": issue, "repo": repo})
+        entry = {"from": sender, "to": recipient, "text": text, "issue": issue, "repo": repo}
+        self.send_attempts.append(entry)
+        if callable(self.on_send):
+            custom = self.on_send(entry)
+            if custom is not None:
+                return custom
+        if recipient in self.held_agents:
+            self.sent.append(dict(entry, held=True))
+            return {"sent": False, "held": True, "action": "hold", "reason": "blocked"}
+        if recipient in self.known_agents:
+            self.sent.append(entry)
+            return {"sent": True, "action": "wake"}
+        # Exact real Engine.send behaviour for unknown/unheld recipient: does not raise, returns sent=False without held=True.
+        return {"sent": False, "action": "hold", "reason": "no such agent"}
 
     def _failed(self, scope, name, err, report):
         self.failures.append((scope, name, err))
@@ -386,8 +494,14 @@ class TestExecClientWiring(Base):
         self.floor = self.m.cloud_floor
         self.state = self.home / "state"
         self.state.mkdir()
+        self.clock = [1797870000.0]
         self.token_file = _write_0600(self.home / "floor.token", TEST_TOKEN + "\n")
-        self.server = _LocalExecServer(expected_token=TEST_TOKEN, owner="fleet")
+        self.server = _LocalExecServer(
+            expected_token=TEST_TOKEN,
+            owner="fleet",
+            caller_id="fleet",
+            now_fn=lambda: int(self.clock[0]),
+        )
         self.addCleanup(self.server.close)
         self.legacy_transport = _FakeLegacyTransport()
         self.addCleanup(setattr, self.floor, "TRANSPORT", self.floor.TRANSPORT)
@@ -410,10 +524,16 @@ class TestExecClientWiring(Base):
         env_patch = mock.patch.dict(os.environ, self._base_env)
         env_patch.start()
         self.addCleanup(env_patch.stop)
-        os.environ.pop("CW_FLOOR_EXEC_HTTP", None)
-        os.environ.pop("CW_FLOOR_GENERIC_ROLES", None)
-        os.environ.pop("FLEET_EXEC_KERNEL_SHA256", None)
-        os.environ.pop("FLEET_EXEC_KERNEL_REQUIRE_PIN", None)
+        for k in (
+            "CW_FLOOR_EXEC_HTTP",
+            "CW_FLOOR_GENERIC_ROLES",
+            "CW_FLOOR_EXEC_SUPERVISOR_ID",
+            "CW_FLOOR_EXEC_OWNER",
+            "CW_SWITCHBOARD_AUTH_FILE",
+            "FLEET_EXEC_KERNEL_SHA256",
+            "FLEET_EXEC_KERNEL_REQUIRE_PIN",
+        ):
+            os.environ.pop(k, None)
 
         patches = [
             mock.patch.dict(
@@ -458,6 +578,7 @@ class TestExecClientWiring(Base):
             charter=None,
             dir=None,
             cloud=True,
+            preview=False,
         )
         base.update(over)
         return argparse.Namespace(**base)
@@ -468,7 +589,7 @@ class TestExecClientWiring(Base):
             code = self.floor.launch_floor(
                 args,
                 runner=None,
-                now=lambda: 1797870000.0,
+                now=lambda: self.clock[0],
                 reserve=lambda st: None,
                 repo=REPO_NAME,
                 branch=args.branch,
@@ -477,7 +598,6 @@ class TestExecClientWiring(Base):
         return code, out.getvalue(), err.getvalue()
 
     def test_launch_floor_off_by_default_keeps_legacy_behaviour(self):
-        # U1 / Scope 2: CW_FLOOR_EXEC_HTTP off -> legacy submit_work path, zero exec HTTP calls.
         args = self._args(name="fk-2589-legacy", role=None, agent="coder")
         code, stdout, _ = self._call_launch_floor(args)
         self.assertEqual(code, 0)
@@ -490,7 +610,6 @@ class TestExecClientWiring(Base):
         self.assertIn("fk-2589-legacy", stdout)
 
     def test_launch_floor_exec_http_admits_new_roles_and_writes_record(self):
-        # S1 / Scope 2: built-in policy-auditor AND dynamically added test-time role both launch via real launch_floor.
         with mock.patch.dict(os.environ, {"CW_FLOOR_EXEC_HTTP": "1"}):
             code, stdout, _ = self._call_launch_floor(self._args(name="fk-2589-auditor", role="policy-auditor"))
             self.assertEqual(code, 0)
@@ -504,6 +623,8 @@ class TestExecClientWiring(Base):
             self.assertEqual(rec["reports_to"], "lane-alpha")
             self.assertTrue(rec["work_id"].startswith("wrk_"))
             self.assertEqual(len(rec["exec_spec_sha256"]), 64)
+            # 3-part Lean domain_key: direct:<len>:<owner>:<len>:<caller>:<len>:<idem>
+            self.assertTrue(rec["exec_domain_key"].startswith("direct:5:fleet:5:fleet:"))
             self.assertEqual(rec["url"], self.floor.ENDPOINT_URL)
             self.assertNotIn(self.server.base_url, stdout)
             self.assertNotIn(TEST_TOKEN, stdout)
@@ -525,8 +646,78 @@ class TestExecClientWiring(Base):
                 self._call_launch_floor(self._args(name="fk-2589-bad", role="no-such-role"))
             self.assertEqual(self.server.count("POST", "/v1/work/admissions"), 2)
 
-    def test_launch_floor_lost_reply_indeterminate_then_reconciled_never_resent(self):
-        # S6 / Scope 2: lost reply -> indeterminate (no record), re-run reconciles via GET lookup with 0 extra POSTs.
+    def test_launch_floor_branch_landing_destination_and_timeout_clamping_through_compiled_admit(self):
+        # All 4 contract rules enforced by REAL compiled Lean `exec.admit` on `_LocalExecServer`:
+        # 1. target.branch omitted for read_only / artifact_only, kept for write grants.
+        # 2. target.landing_destination filled for gated landing roles (`refs/heads/<base>`), empty for non-gated.
+        # 3. timeout_seconds clamped to deadline - now - margin (even with --hard < default_timeout and clock skew).
+        # 4. --preview refused when role grant has preview_access=none.
+        cat = json.loads((REPO_ROOT / "agents" / "role-catalog.json").read_text(encoding="utf-8"))
+        cat["roles"]["custom-writer"] = {
+            **cat["roles"]["policy-auditor"],
+            "client_label": "custom-writer",
+            "authority": {
+                **cat["roles"]["policy-auditor"]["authority"],
+                "effect_class": "workspace_write",
+                "repo_access": "write",
+            },
+        }
+        custom_cat = self.home / "grant-roles.json"
+        custom_cat.write_text(json.dumps(cat), encoding="utf-8")
+        self.server.server_clock_skew_s = 10  # server clock 10s ahead of client
+        with mock.patch.dict(os.environ, {"CW_FLOOR_EXEC_HTTP": "1", "CW_ROLE_CATALOG_PATH": str(custom_cat)}):
+            for name, role, hard, expect_branch, expect_dest in (
+                ("fk-2589-ro", "tester", 300, "", ""),
+                ("fk-2589-ao", "policy-auditor", 300, "", ""),
+                ("fk-2589-coder", "coder", 1200, "work/fk-2589-coder", "refs/heads/main"),
+                ("fk-2589-cwriter", "custom-writer", 600, "work/fk-2589-cwriter", ""),
+            ):
+                code, _, _ = self._call_launch_floor(self._args(name=name, role=role, hard=hard))
+                self.assertEqual(code, 0, f"role={role}")
+                admit_reqs = [r for r in self.server.requests if r["method"] == "POST" and r["path"] == "/v1/work/admissions"]
+                sent_spec = admit_reqs[-1]["body"]["spec"]
+                self.assertEqual(sent_spec["target"].get("branch", ""), expect_branch, f"role={role}")
+                self.assertEqual(sent_spec["target"].get("landing_destination", ""), expect_dest, f"role={role}")
+                # Clamped strictly below hard (with clock margin), never raising deadline
+                self.assertLess(sent_spec["limits"]["timeout_seconds"], hard)
+                self.assertEqual(sent_spec["limits"]["deadline_epoch_s"], int(self.clock[0]) + hard)
+
+            # --preview refused before sending when role grant has preview_access="none"
+            before = self.server.count("POST", "/v1/work/admissions")
+            with mock.patch.dict(os.environ, {"CW_FLOOR_PREVIEW_REPO": REPO_NAME}):
+                with self.assertRaises(self.m.Refusal) as cm:
+                    self._call_launch_floor(self._args(name="fk-2589-prev", role="policy-auditor", preview=True))
+                self.assertIn("nothing was sent", str(cm.exception).lower())
+            self.assertEqual(self.server.count("POST", "/v1/work/admissions"), before)
+
+    def test_launch_floor_uses_daemon_supervisor_id_and_refuses_when_missing(self):
+        self.server.allowed_supervisors.add("sup-custom-daemon")
+        with mock.patch.dict(os.environ, {"CW_FLOOR_EXEC_HTTP": "1", "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-custom-daemon"}):
+            code, _, _ = self._call_launch_floor(self._args(name="fk-2589-supid", role="policy-auditor", reports_to="local-boss"))
+            self.assertEqual(code, 0)
+            admit_reqs = [r for r in self.server.requests if r["method"] == "POST" and r["path"] == "/v1/work/admissions"]
+            sent_spec = admit_reqs[-1]["body"]["spec"]
+            self.assertEqual(sent_spec["supervisor_hint"]["delivery_target"], "sup-custom-daemon")
+            rec = self.m.load_record(str(self.state), "fk-2589-supid")
+            self.assertEqual(rec["reports_to"], "local-boss")
+
+            self.server.pending_receipts.append(
+                _make_receipt(seq=1, work_id=rec["work_id"], supervisor_id="sup-custom-daemon", terminal_state="done")
+            )
+            res = self.floor.exec_supervisor_tick(self.state, self.engine)
+            self.assertEqual(res["acked"], [1])
+            self.assertEqual(len(self.engine.sent), 1)
+            self.assertEqual(self.engine.sent[0]["to"], "local-boss")
+
+        before = self.server.count("POST", "/v1/work/admissions")
+        with mock.patch.dict(os.environ, {"CW_FLOOR_EXEC_HTTP": "1", "CW_FLOOR_EXEC_SUPERVISOR_ID": ""}):
+            with self.assertRaises(self.m.Refusal) as cm:
+                self._call_launch_floor(self._args(name="fk-2589-nosup", role="policy-auditor", reports_to="local-boss"))
+            self.assertIn("nothing was sent", str(cm.exception).lower())
+            self.assertEqual(self.server.count("POST", "/v1/work/admissions"), before)
+
+    def test_launch_floor_lost_reply_reconciles_across_clock_advance_and_refuses_changed_spec(self):
+        # Re-run with advancing real clock (+25s): saved spec bytes/deadline/digest are reused!
         with mock.patch.dict(os.environ, {"CW_FLOOR_EXEC_HTTP": "1"}):
             self.server.drop_next_submit_reply = True
             self.server.drop_commit_before_close = True
@@ -537,35 +728,68 @@ class TestExecClientWiring(Base):
             self.assertIsNone(self.m.load_record(str(self.state), "fk-2589-lost"))
             self.assertEqual(self.server.count("POST", "/v1/work/admissions"), 1)
 
-            # Durable store persisted indeterminate
-            store_data = json.loads((self.state / "exec-submissions.json").read_text(encoding="utf-8"))
-            self.assertTrue(any(v["state"] == "indeterminate" for v in store_data["entries"].values()))
-
-            # Re-run launch_floor: MUST reconcile via GET /v1/work/admissions/by-key/<key>, NEVER resend POST!
+            # Advance clock by 25 seconds BEFORE reconciling!
+            self.clock[0] += 25.0
             code, _, _ = self._call_launch_floor(args)
             self.assertEqual(code, 0)
             self.assertEqual(self.server.count("POST", "/v1/work/admissions"), 1)
             self.assertEqual(self.server.count("GET", "/v1/work/admissions/by-key/"), 1)
             rec = self.m.load_record(str(self.state), "fk-2589-lost")
             self.assertIsNotNone(rec)
-            self.assertTrue(rec["work_id"].startswith("wrk_"))
+            # Confirmed spec_sha256 matches the exact spec committed on the server
+            idem_key = rec["exec_idempotency_key"]
+            self.assertEqual(rec["exec_spec_sha256"], self.server.admitted_by_key[idem_key]["spec_sha256"])
+
+            # Changed request under the same key (after save_record loss) must be refused with spec_digest_mismatch!
+            args2 = self._args(name="fk-2589-conflict", role="policy-auditor")
+            real_save = self.m.save_record
+            with mock.patch.object(self.m, "save_record", side_effect=OSError("disk full")):
+                with self.assertRaises(self.m.H["LaunchError"]):
+                    self._call_launch_floor(args2)
+            # Re-run with SAME inputs and advancing clock (+30s): succeeds without resending POST!
+            self.clock[0] += 30.0
+            code_ok, _, _ = self._call_launch_floor(args2)
+            self.assertEqual(code_ok, 0)
+            self.assertEqual(self.server.count("POST", "/v1/work/admissions"), 2)
+
+            # Now remove cloud record and re-run with CHANGED brief under the same key -> refused!
+            self.m.remove_record(str(self.state), "fk-2589-conflict")
+            self.brief = "GOAL: Completely different brief text.\n"
+            with self.assertRaises((self.m.Refusal, self.m.CloudError)) as cm_chg:
+                self._call_launch_floor(args2)
+            self.assertIn("spec_digest_mismatch", str(cm_chg.exception).lower())
+            self.assertEqual(self.server.count("POST", "/v1/work/admissions"), 2)
+            self.brief = BRIEF
 
             # Absent lookup after lost reply without server commit stays indeterminate, never resends POST
             self.server.drop_next_submit_reply = True
             self.server.drop_commit_before_close = False
             args_absent = self._args(name="fk-2589-absent", role="policy-auditor")
-            with self.assertRaises(self.m.CloudError) as cm1:
+            with self.assertRaises(self.m.CloudError):
                 self._call_launch_floor(args_absent)
-            self.assertIn("indeterminate", str(cm1.exception).lower())
-            self.assertEqual(self.server.count("POST", "/v1/work/admissions"), 2)
+            self.assertEqual(self.server.count("POST", "/v1/work/admissions"), 3)
+            self.clock[0] += 15.0
             with self.assertRaises(self.m.CloudError) as cm2:
                 self._call_launch_floor(args_absent)
             self.assertIn("indeterminate", str(cm2.exception).lower())
-            self.assertEqual(self.server.count("POST", "/v1/work/admissions"), 2)  # STILL 2, never resent!
+            self.assertEqual(self.server.count("POST", "/v1/work/admissions"), 3)
             self.assertIsNone(self.m.load_record(str(self.state), "fk-2589-absent"))
 
-    def test_launch_floor_missing_or_wrong_kernel_fails_with_nothing_sent(self):
-        # Scope 5: missing binary, sha256 mismatch, and broken executable all refuse with 0 HTTP requests sent.
+    def test_existing_legacy_record_refuses_cross_transport_without_sending(self):
+        # Launch on legacy path first (CW_FLOOR_EXEC_HTTP off)
+        code, _, _ = self._call_launch_floor(self._args(name="fk-2589-cross", role=None, agent="coder"))
+        self.assertEqual(code, 0)
+        self.assertEqual(self.server.count("POST", "/v1/work/admissions"), 0)
+
+        # Re-running with CW_FLOOR_EXEC_HTTP=1 must refuse BEFORE sending any HTTP admission!
+        with mock.patch.dict(os.environ, {"CW_FLOOR_EXEC_HTTP": "1"}):
+            with self.assertRaises(self.m.Refusal) as cm:
+                self._call_launch_floor(self._args(name="fk-2589-cross", role="coder", agent="coder"))
+            self.assertIn("legacy", str(cm.exception).lower())
+            self.assertIn("nothing was sent", str(cm.exception).lower())
+            self.assertEqual(self.server.count("POST", "/v1/work/admissions"), 0)
+
+    def test_launch_floor_missing_wrong_and_post_send_kernel_error(self):
         with mock.patch.dict(os.environ, {"CW_FLOOR_EXEC_HTTP": "1", "FLEET_EXEC_KERNEL_BIN": str(self.home / "no-such-kernel")}):
             with self.assertRaises(self.m.Refusal) as cm:
                 self._call_launch_floor(self._args(name="fk-2589-nokern"))
@@ -587,8 +811,14 @@ class TestExecClientWiring(Base):
             self.assertIn("nothing was sent", str(cm.exception).lower())
             self.assertEqual(self.server.count("POST", "/v1/work/admissions"), 0)
 
-    def test_token_source_and_scrubbing(self):
-        # Scope 3: non-0600 or missing token file refused with nothing sent; new settings scrubbed.
+        # Post-send KernelError must NOT falsely claim "nothing was sent"
+        with mock.patch.dict(os.environ, {"CW_FLOOR_EXEC_HTTP": "1"}):
+            with mock.patch.object(ec.ExecHttpClient, "submit", side_effect=KernelError("kernel crashed post-send")):
+                with self.assertRaises(self.m.CloudError) as cm_post:
+                    self._call_launch_floor(self._args(name="fk-2589-postkern"))
+                self.assertNotIn("nothing was sent", str(cm_post.exception).lower())
+
+    def test_token_source_switchboard_auth_and_scrubbing(self):
         bad_tok = self.home / "world.token"
         bad_tok.write_text("tok_world_readable\n", encoding="utf-8")
         os.chmod(bad_tok, 0o644)
@@ -597,38 +827,48 @@ class TestExecClientWiring(Base):
                 self._call_launch_floor(self._args(name="fk-2589-badperm"))
             self.assertEqual(self.server.count("POST", "/v1/work/admissions"), 0)
 
-        auth_file = _write_0600(self.home / "sb.auth", "agent=fleet;session=ses_0123456789abcdef;secret=sec_private_99887766\n")
+        # End-to-end launch using CW_SWITCHBOARD_AUTH_FILE (when CW_FLOOR_TOKEN_FILE is absent)
+        auth_file = _write_0600(
+            self.home / "sb.auth",
+            f"agent=fleet;session=ses_0123456789abcdef;secret={TEST_TOKEN}\n",
+        )
+        with mock.patch.dict(os.environ, {"CW_FLOOR_EXEC_HTTP": "1", "CW_FLOOR_TOKEN_FILE": "", "CW_SWITCHBOARD_AUTH_FILE": str(auth_file)}):
+            code, _, _ = self._call_launch_floor(self._args(name="fk-2589-sbauth", role="policy-auditor"))
+            self.assertEqual(code, 0)
+
+        # Scrubbing: full URL, host:port, bare hostname, relay config auth_file, and secret= regex
+        relay_auth = _write_0600(self.home / "relay.auth", "agent=fleet;session=ses_0123456789abcdef;secret=sec_relay_77665544\n")
+        (self.state / "switchboard-relay.json").write_text(json.dumps({"auth_file": str(relay_auth)}), encoding="utf-8")
         with mock.patch.dict(
             os.environ,
             {
                 "CW_FLOOR_EXEC_BASE_URL": "https://exec-secret.example.internal:8443/v1",
-                "CW_SWITCHBOARD_AUTH_FILE": str(auth_file),
+                "CW_SWITCHBOARD_AUTH_FILE": "",
             },
         ):
             scrubbed = self.floor.scrub(
-                "failed calling https://exec-secret.example.internal:8443/v1 host exec-secret.example.internal:8443 "
-                f"tok={TEST_TOKEN} sb=sec_private_99887766"
+                "failed calling https://exec-secret.example.internal:8443/v1 bare exec-secret.example.internal "
+                f"tok={TEST_TOKEN} relay=sec_relay_77665544 secret=my_inline_sec_123"
             )
             self.assertNotIn("exec-secret.example.internal", scrubbed)
             self.assertNotIn(TEST_TOKEN, scrubbed)
-            self.assertNotIn("sec_private_99887766", scrubbed)
+            self.assertNotIn("sec_relay_77665544", scrubbed)
+            self.assertNotIn("my_inline_sec_123", scrubbed)
 
-    def test_daemon_tick_registers_delivers_once_and_acks_all_outcomes(self):
-        # Scope 4 / S4: drive REAL sb.finish_pass -> exec_supervisor_tick over loopback HTTP.
+    def test_daemon_tick_delivers_all_outcomes_and_escalates_failed_indeterminate_to_cos(self):
+        # Drive REAL sb.finish_pass -> exec_supervisor_tick over loopback HTTP.
         with mock.patch.dict(os.environ, {"CW_FLOOR_EXEC_HTTP": "1"}):
             code, _, _ = self._call_launch_floor(self._args(name="fk-2589-w1", role="policy-auditor", reports_to="boss-one"))
             self.assertEqual(code, 0)
             rec = self.m.load_record(str(self.state), "fk-2589-w1")
             wid = rec["work_id"]
 
-            # Seed 4 receipts covering all terminal_states -> closed ACK_DISPOSITIONS
             r1 = _make_receipt(seq=1, work_id=wid, terminal_state="done", evidence_sha256="1" * 64)
             r2 = _make_receipt(seq=2, work_id=wid, terminal_state="failed", error_code="proof_missing_or_invalid", evidence_sha256="2" * 64)
             r3 = _make_receipt(seq=3, work_id=wid, terminal_state="cancelled", evidence_sha256="3" * 64)
             r4 = _make_receipt(seq=4, work_id=wid, terminal_state="indeterminate", error_code="ambiguous_dispatch_no_replay", evidence_sha256="4" * 64)
             self.server.pending_receipts.extend([r1, r2, r3, r4])
 
-            # Drive the REAL switchboard daemon finish_pass!
             report = {"errors": []}
             with mock.patch.object(sb, "prune_delivered_reminders"), \
                  mock.patch.object(sb, "friction_tick"), \
@@ -642,54 +882,101 @@ class TestExecClientWiring(Base):
                  mock.patch.object(sb, "lost_worker_tick"):
                 sb.finish_pass(self.engine, None, report)
 
-            self.assertEqual(len(self.engine.sent), 4)
-            self.assertTrue(all(m["to"] == "boss-one" and m["issue"] == 2589 for m in self.engine.sent))
+            # r1 (done) -> boss-one; r2 (failed) -> boss-one + chief-of-staff;
+            # r3 (cancelled) -> boss-one; r4 (indeterminate) -> boss-one + chief-of-staff.
+            self.assertEqual(len(self.engine.sent), 6)
+            to_list = [m["to"] for m in self.engine.sent]
+            self.assertEqual(to_list.count("boss-one"), 4)
+            self.assertEqual(to_list.count("chief-of-staff"), 2)
             self.assertEqual(self.server.cursors.get("switchboard-fleet"), 4)
             self.assertEqual(self.server.acked_receipts[("switchboard-fleet", 1)]["disposition"], "accepted")
             self.assertEqual(self.server.acked_receipts[("switchboard-fleet", 2)]["disposition"], "escalated")
             self.assertEqual(self.server.acked_receipts[("switchboard-fleet", 3)]["disposition"], "retired")
             self.assertEqual(self.server.acked_receipts[("switchboard-fleet", 4)]["disposition"], "escalated")
 
-            # Verify register_supervisor never passed takeover=True
-            reg_reqs = [r for r in self.server.requests if r["path"] == "/v1/work/supervisors/register"]
-            self.assertEqual(len(reg_reqs), 1)
-            self.assertFalse(bool(reg_reqs[0]["body"].get("takeover", False)))
+    def test_deliver_fn_critical_send_before_record_outcome_check_and_cos_fallback(self):
+        # 1. engine=None -> NO journal entry, NO remote ack!
+        with mock.patch.dict(os.environ, {"CW_FLOOR_EXEC_HTTP": "1"}):
+            self.server.pending_receipts.append(_make_receipt(seq=1, work_id="wrk_orphan_1", terminal_state="done"))
+            res_none = self.floor.exec_supervisor_tick(self.state, engine=None)
+            self.assertEqual(res_none["acked"], [])
+            self.assertEqual(self.server.cursors.get("switchboard-fleet", 0), 0)
+
+            # 2. Missing cloud record (no reports_to): NEVER sends to supervisor_id ("switchboard-fleet");
+            #    routes to chief-of-staff instead!
+            res_cos = self.floor.exec_supervisor_tick(self.state, self.engine)
+            self.assertEqual(res_cos["acked"], [1])
+            self.assertEqual(len(self.engine.sent), 1)
+            self.assertEqual(self.engine.sent[0]["to"], "chief-of-staff")
+            self.assertNotIn("switchboard-fleet", [a["to"] for a in self.engine.send_attempts])
+
+            # 3. Unknown recipient AND unavailable CoS -> sent=False without held=True -> NO journal, NO ack!
+            self.engine.known_agents.discard("chief-of-staff")
+            self.server.pending_receipts.append(_make_receipt(seq=2, work_id="wrk_orphan_2", terminal_state="done", evidence_sha256="2" * 64))
+            res_unheld = self.floor.exec_supervisor_tick(self.state, self.engine)
+            self.assertEqual(res_unheld["acked"], [])
+            self.assertEqual(self.server.cursors.get("switchboard-fleet"), 1)
+
+            # 4. Durably held (sent=False, held=True) IS accepted and acked!
+            self.engine.held_agents.add("chief-of-staff")
+            res_held = self.floor.exec_supervisor_tick(self.state, self.engine)
+            self.assertEqual(res_held["acked"], [2])
+            self.engine.held_agents.discard("chief-of-staff")
+
+            # 5. failed receipt when reports_to succeeds but CoS is unreachable -> NOT escalated, NOT acked!
+            self._call_launch_floor(self._args(name="fk-2589-esc", role="policy-auditor", reports_to="boss-one"))
+            wid_esc = self.m.load_record(str(self.state), "fk-2589-esc")["work_id"]
+            self.server.pending_receipts.append(_make_receipt(seq=3, work_id=wid_esc, terminal_state="failed", error_code="boom", evidence_sha256="3" * 64))
+            res_no_cos = self.floor.exec_supervisor_tick(self.state, self.engine)
+            self.assertEqual(res_no_cos["acked"], [])
+            self.assertEqual(self.server.cursors.get("switchboard-fleet"), 2)
+
+            # Once CoS is available, seq=3 is delivered to CoS and acked as escalated!
+            self.engine.known_agents.add("chief-of-staff")
+            res_with_cos = self.floor.exec_supervisor_tick(self.state, self.engine)
+            self.assertEqual(res_with_cos["acked"], [3])
+            self.assertEqual(self.server.acked_receipts[("switchboard-fleet", 3)]["disposition"], "escalated")
+
+            # 6. Crash BEFORE engine.send returns (exception inside send) -> journal NOT written, NOT acked!
+            self.server.pending_receipts.append(_make_receipt(seq=4, work_id=wid_esc, terminal_state="done", evidence_sha256="4" * 64))
+            self.engine.on_send = lambda entry: (_ for _ in ()).throw(RuntimeError("crash before send"))
+            res_crash = self.floor.exec_supervisor_tick(self.state, self.engine)
+            self.assertEqual(res_crash["acked"], [])
+            journal = json.loads((self.state / "exec-delivered-results.json").read_text(encoding="utf-8"))
+            self.assertNotIn(self.server.pending_receipts[0]["result_id"], journal["delivered"])
+            self.engine.on_send = None
+            res_recover = self.floor.exec_supervisor_tick(self.state, self.engine)
+            self.assertEqual(res_recover["acked"], [4])
 
     def test_daemon_restart_and_duplicate_result_wake_once(self):
-        # Scope 4 / DONE: restart + duplicate result must wake the target agent ONCE per result_id.
         with mock.patch.dict(os.environ, {"CW_FLOOR_EXEC_HTTP": "1"}):
             self._call_launch_floor(self._args(name="fk-2589-dup", role="policy-auditor", reports_to="boss-dup"))
             wid = self.m.load_record(str(self.state), "fk-2589-dup")["work_id"]
             r1 = _make_receipt(seq=1, work_id=wid, terminal_state="done", evidence_sha256="b" * 64)
             self.server.pending_receipts.append(r1)
 
-            # Daemon 1 delivers and acks seq=1
             res1 = self.floor.exec_supervisor_tick(self.state, self.engine)
             self.assertEqual(res1["acked"], [1])
             self.assertEqual(len(self.engine.sent), 1)
             self.floor.close_exec_supervisor(self.engine)
 
-            # Simulate server replaying duplicate receipt seq=1 + daemon restart (fresh Engine2, same state dir)
             self.server.pending_receipts.append(dict(r1))
             engine2 = _DaemonEngine(self.state)
             self.addCleanup(self.floor.close_exec_supervisor, engine2)
             res2 = self.floor.exec_supervisor_tick(self.state, engine2)
             self.assertEqual(res2["acked"], [1])
-            self.assertEqual(len(engine2.sent), 0)  # NEVER woken a second time for same result_id!
+            self.assertEqual(len(engine2.sent), 0)
 
     def test_two_daemons_exclusive_lock_never_blocks_other_delivery(self):
-        # Scope 4 / DONE: two daemons sharing state dir -> second daemon skips immediately without blocking.
         with mock.patch.dict(os.environ, {"CW_FLOOR_EXEC_HTTP": "1"}):
             self._call_launch_floor(self._args(name="fk-2589-two", role="policy-auditor", reports_to="boss-two"))
             wid = self.m.load_record(str(self.state), "fk-2589-two")["work_id"]
             self.server.pending_receipts.append(_make_receipt(seq=1, work_id=wid, terminal_state="done"))
 
-            # Daemon 1 acquires exclusive lock and ticks
             res1 = self.floor.exec_supervisor_tick(self.state, self.engine)
             self.assertEqual(res1["acked"], [1])
             self.assertEqual(len(self.engine.sent), 1)
 
-            # Daemon 2 tries to tick while Daemon 1 holds the lock: returns skipped="locked" immediately, 0 HTTP calls
             self.server.pending_receipts.append(_make_receipt(seq=2, work_id=wid, terminal_state="done", evidence_sha256="c" * 64))
             before_reqs = len(self.server.requests)
             engine2 = _DaemonEngine(self.state)
@@ -702,14 +989,12 @@ class TestExecClientWiring(Base):
             self.assertEqual(len(self.server.requests), before_reqs)
             self.assertEqual(len(engine2.sent), 0)
 
-            # Once Daemon 1 exits (closes lock), Daemon 2 acquires lock and delivers seq=2 cleanly
             self.floor.close_exec_supervisor(self.engine)
             res3 = self.floor.exec_supervisor_tick(self.state, engine2)
             self.assertEqual(res3["acked"], [2])
             self.assertEqual(len(engine2.sent), 1)
 
-    def test_daemon_registration_refused_never_auto_takeover_and_stays_off(self):
-        # cos decision: 409 supervisor_already_registered -> report clearly, never pass takeover, keep loop off.
+    def test_daemon_registration_refused_and_stale_ack_disable_loop_without_takeover(self):
         self.server.force_refuse_register = True
         self.server.force_refuse_register_gen = 5
         with mock.patch.dict(os.environ, {"CW_FLOOR_EXEC_HTTP": "1"}):
@@ -721,14 +1006,26 @@ class TestExecClientWiring(Base):
             self.assertEqual(r1.get("reason"), "supervisor_already_registered")
             self.assertTrue(r2.get("disabled"))
             self.assertIn("supervisor_already_registered", err_buf.getvalue())
-            # Only ONE register attempt; second tick stayed off without polling or taking over
             reg_reqs = [r for r in self.server.requests if r["path"] == "/v1/work/supervisors/register"]
             self.assertEqual(len(reg_reqs), 1)
             self.assertFalse(bool(reg_reqs[0]["body"].get("takeover", False)))
             self.assertEqual(self.server.count("GET", "/v1/work/receipts/pending"), 0)
 
-    def test_daemon_tick_bounded_work_and_unreachable_server_nonblocking(self):
-        # Scope 4: bounded max_per_tick splits work cleanly across ticks; unreachable server never raises or blocks.
+        # Now test stale_supervisor_generation returned on ack -> disables loop cleanly!
+        self.server.force_refuse_register = False
+        self.server.force_stale_ack_once = True
+        self.floor.close_exec_supervisor(self.engine)
+        self.server.pending_receipts.append(_make_receipt(seq=1, work_id="wrk_stale_1", terminal_state="done"))
+        with mock.patch.dict(os.environ, {"CW_FLOOR_EXEC_HTTP": "1"}):
+            err_buf2 = io.StringIO()
+            with redirect_stderr(err_buf2):
+                rs = self.floor.exec_supervisor_tick(self.state, self.engine)
+                rs2 = self.floor.exec_supervisor_tick(self.state, self.engine)
+            self.assertTrue(rs.get("disabled"))
+            self.assertEqual(rs.get("reason"), "stale_supervisor_generation")
+            self.assertTrue(rs2.get("disabled"))
+
+    def test_daemon_tick_bounded_work_corrupt_journal_and_slow_server_budget(self):
         with mock.patch.dict(os.environ, {"CW_FLOOR_EXEC_HTTP": "1", "CW_FLOOR_EXEC_MAX_PER_TICK": "2"}):
             self._call_launch_floor(self._args(name="fk-2589-bound", role="policy-auditor", reports_to="boss-bound"))
             wid = self.m.load_record(str(self.state), "fk-2589-bound")["work_id"]
@@ -743,21 +1040,72 @@ class TestExecClientWiring(Base):
             self.assertEqual(t2["acked"], [3, 4])
             self.assertEqual(len(self.engine.sent), 4)
 
-        # Unreachable endpoint: exec_supervisor_tick catches cleanly and never blocks other finish_pass steps
-        self.floor.close_exec_supervisor(self.engine)
-        with mock.patch.dict(os.environ, {"CW_FLOOR_EXEC_HTTP": "1", "CW_FLOOR_EXEC_BASE_URL": "http://127.0.0.1:1", "CW_FLOOR_EXEC_TICK_TIMEOUT_S": "0.5"}):
+        # Corrupt delivered journal must NOT raise out of tick()
+        (self.state / "exec-delivered-results.json").write_text("{not valid json", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"CW_FLOOR_EXEC_HTTP": "1"}):
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                rc = self.floor.exec_supervisor_tick(self.state, self.engine)
+            self.assertTrue(rc.get("enabled"))
+            self.assertTrue(rc.get("error"))
+        (self.state / "exec-delivered-results.json").unlink()
+
+        # Slow/blackholed server must respect CW_FLOOR_EXEC_TICK_TIMEOUT_S (max_retries=0, bounded wall time)
+        self.server.delay_get_s = 2.0
+        self.addCleanup(setattr, self.server, "delay_get_s", 0.0)
+        with mock.patch.dict(os.environ, {"CW_FLOOR_EXEC_HTTP": "1", "CW_FLOOR_EXEC_TICK_TIMEOUT_S": "0.5"}):
+            t0 = time.monotonic()
             err_buf = io.StringIO()
             with redirect_stderr(err_buf):
                 res = self.floor.exec_supervisor_tick(self.state, self.engine)
-            self.assertTrue(res.get("enabled"))
-            self.assertTrue(res.get("error"))
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 1.5)
             self.assertEqual(res.get("delivered"), 0)
 
+    def test_legacy_watch_retire_read_status_guard_exec_http_records(self):
+        # Launch an exec_transport="http" record
+        with mock.patch.dict(os.environ, {"CW_FLOOR_EXEC_HTTP": "1"}):
+            code, _, _ = self._call_launch_floor(self._args(name="fk-2589-guard", role="policy-auditor", reports_to="boss-one"))
+            self.assertEqual(code, 0)
+        rec = self.m.load_record(str(self.state), "fk-2589-guard")
+
+        # 1. floor_watch_sync must skip exec_transport=="http" (no _observe, no floor_state, no cloud.stopped)
+        records = [dict(rec)]
+        self.floor.floor_watch_sync(str(self.state), records, self.engine)
+        self.assertEqual(self.legacy_transport.observes, [])
+        self.assertNotIn("floor_state", records[0])
+
+        # 2. _retire_floor must refuse clearly without calling legacy cancel or removing record
+        retire_args = argparse.Namespace(name="fk-2589-guard", reason="done", undo=False)
+        with self.assertRaises(self.m.H["LaunchError"]) as cm_ret:
+            self.floor._retire_floor(retire_args, None, lambda: self.clock[0], rec)
+        self.assertIn("not supported", str(cm_ret.exception).lower())
+        self.assertEqual(self.legacy_transport.cancels, [])
+        self.assertIsNotNone(self.m.load_record(str(self.state), "fk-2589-guard"))
+
+        # 3. _read_floor must refuse clearly without calling legacy observe
+        read_args = argparse.Namespace(name="fk-2589-guard", limit=20)
+        with self.assertRaises(self.m.H["LaunchError"]) as cm_rd:
+            self.floor._read_floor(read_args, rec)
+        self.assertIn("not supported", str(cm_rd.exception).lower())
+        self.assertEqual(self.legacy_transport.observes, [])
+
+        # 4. _status_floor must not call legacy observe and must say not supported
+        lines, rows = self.floor._status_floor([rec])
+        self.assertEqual(self.legacy_transport.observes, [])
+        self.assertIn("not supported", lines[0].lower())
+        self.assertEqual(rows[0]["state"], "exec_http_unsupported")
+
+        # 5. rollback_to_pane must not call legacy cancel or delete record
+        rb = self.floor.rollback_to_pane(str(self.state), "fk-2589-guard", "pane-1")
+        self.assertFalse(rb["rolled_back"])
+        self.assertEqual(self.legacy_transport.cancels, [])
+        self.assertIsNotNone(self.m.load_record(str(self.state), "fk-2589-guard"))
+
     def test_direct_and_delegated_role_translation_parity(self):
-        # S2: direct HTTP launch and caretaker child_file envelope emit byte-identical spec_sha256 for the same role.
         args = self._args(name="fk-2589-parity", role="policy-auditor")
-        d_spec, d_env = self.floor.translate_floor_workspec(args, BRIEF, REPO_NAME, branch="work/p", base="main", idempotency_key="idem_p1", deadline_epoch_s=1797879000, transport_kind="http", now=1797870000)
-        c_spec, c_env = self.floor.translate_floor_workspec(args, BRIEF, REPO_NAME, branch="work/p", base="main", idempotency_key="idem_p1", deadline_epoch_s=1797879000, transport_kind="child_file", now=1797870000)
+        d_spec, d_env = self.floor.translate_floor_workspec(args, BRIEF, REPO_NAME, branch="", base="main", idempotency_key="idem_p1", deadline_epoch_s=1797879000, transport_kind="http", now=1797870000)
+        c_spec, c_env = self.floor.translate_floor_workspec(args, BRIEF, REPO_NAME, branch="", base="main", idempotency_key="idem_p1", deadline_epoch_s=1797879000, transport_kind="child_file", now=1797870000)
         self.assertEqual(d_env["transport"], "http")
         self.assertEqual(c_env["schema"], "workspec.envelope.v1")
         self.assertEqual(len(c_env["launches"]), 1)

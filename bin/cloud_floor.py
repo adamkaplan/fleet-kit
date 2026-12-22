@@ -71,10 +71,12 @@ def scrub(text, limit=200):
     text = str(text)
     env = env_of()
     url = (env.get("CW_FLOOR_URL") or "").strip()
-    forms = [url, urllib.parse.urlsplit(url).netloc if url else ""]
+    url_parts = urllib.parse.urlsplit(url) if url else None
+    forms = [url, url_parts.netloc if url_parts else "", url_parts.hostname if url_parts else ""]
     for key in ("CW_FLOOR_QUEUE_URL", "CW_FLOOR_BLOB_URL", "CW_FLOOR_EXEC_BASE_URL"):
         value = (env.get(key) or "").strip()
-        forms += [value, urllib.parse.urlsplit(value).netloc if value else ""]
+        parts = urllib.parse.urlsplit(value) if value else None
+        forms += [value, parts.netloc if parts else "", parts.hostname if parts else ""]
     for key in ("CW_FLOOR_QUEUE_SAS", "CW_FLOOR_BLOB_SAS"):
         value = (env.get(key) or "").strip().lstrip("?")
         forms += [value] if len(value) > 3 else []
@@ -96,6 +98,11 @@ def scrub(text, limit=200):
         except OSError:
             pass
     auth_file = (env.get("CW_SWITCHBOARD_AUTH_FILE") or "").strip()
+    if not auth_file:
+        try:
+            auth_file = (switchboard_relay_config(env).get("auth_file") or "").strip()
+        except Exception:
+            auth_file = ""
     if auth_file:
         try:
             with open(auth_file, encoding="utf-8") as handle:
@@ -110,7 +117,7 @@ def scrub(text, limit=200):
             pass
     for form in sorted((f for f in forms if f), key=len, reverse=True): text = text.replace(form, "<floor>")
     text = re.sub(r"https?://\S+", "<url>", text)
-    text = re.sub(r"(?i)\b(sig|sv|se|sp|sas|token|access_token|key|bearer)([=:\s]+)[^&\s]+", r"\1\2<hidden>", text)
+    text = re.sub(r"(?i)\b(sig|sv|se|sp|sas|token|access_token|secret|key|bearer)([=:\s]+)[^&\s]+", r"\1\2<hidden>", text)
     text = re.sub(r"\b(?![0-9a-f]{40}\b|[0-9a-f]{64}\b)[A-Za-z0-9_+/=-]{40,}\b", "<hidden>", text)
     return " ".join(re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", text).split())[:limit]
 
@@ -150,6 +157,10 @@ def route_repo(repo, config, env=None):
 def is_floor(record):
     """A record belongs to Floor by its own `backend`, never by the setting of the day."""
     return isinstance(record, dict) and record.get("backend") == "floor"
+
+def is_exec_http(record):
+    """True when a Floor record was launched through the generic `workspec.v1` HTTP transport."""
+    return is_floor(record) and record.get("exec_transport") == "http"
 
 def floor_who():
     who = (env_of().get("CW_FLOOR_CALLER") or "fleet").strip()
@@ -559,36 +570,145 @@ def check_priority_tier(args, engine, runner, now, repo=None, config=None):
         D["_audit"](engine, "cloud.outage_allowed", getattr(args, "name", "?"), body)
     return pclass
 
+_EXEC_DEADLINE_MARGIN_S = 30
+_EXEC_SPEC_CACHE_MAX_BYTES = 4 * 1024 * 1024
+
+def _role_allows_repo_write(role):
+    """True iff the resolved role's capability grant allows writing to the repository (never decided by role name)."""
+    auth = (role or {}).get("authority") if isinstance(role, dict) else None
+    if not isinstance(auth, dict):
+        return False
+    return auth.get("repo_access") == "write" and auth.get("effect_class") in ("workspace_write", "land_gated")
+
+def _exec_landing_destination(role, base, branch):
+    """Resolve `target.landing_destination` strictly from the role grant and launch target; refuse if gated and unknown."""
+    auth = (role or {}).get("authority") if isinstance(role, dict) else {}
+    policy = str((auth or {}).get("landing_policy") or "none")
+    if policy == "main_gated":
+        dest = str(base or "").strip()
+        if not dest:
+            raise D["Refusal"]("refused: gated landing role requires a known base branch (landing_destination); nothing was sent")
+        return dest if dest.startswith("refs/") else ("refs/heads/" + dest)
+    if policy == "branch_gated":
+        dest = str(branch or "").strip()
+        if not dest:
+            raise D["Refusal"]("refused: branch-gated landing role requires a target branch (landing_destination); nothing was sent")
+        return dest if dest.startswith("refs/") else ("refs/heads/" + dest)
+    return ""
+
+def _exec_request_fingerprint(role_name, repo, base, effective_branch, landing_destination, brief, supervisor_id, hard_s, preview, timeout_seconds):
+    payload = json.dumps(
+        [role_name, repo, base, effective_branch, landing_destination, str(brief or ""), supervisor_id, int(hard_s), bool(preview), int(timeout_seconds)],
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+def _load_or_save_exec_spec(state, domain_key, idem_key, request_fingerprint, build_spec_fn):
+    """Persist exact spec bytes, deadline, and digest before first send; reuse on retry or refuse on changed inputs."""
+    from fleetkit.exec_client.codec import canonical_spec_sha256, parse_strict_json, validate_workspec
+    path = os.path.join(str(state), "exec-spec-cache.json")
+    doc = _read_safe_json_obj(path, max_bytes=_EXEC_SPEC_CACHE_MAX_BYTES) or {"specs": {}}
+    if not isinstance(doc.get("specs"), dict):
+        doc = {"specs": {}}
+    cached = doc["specs"].get(domain_key)
+    if isinstance(cached, dict):
+        if cached.get("request_fingerprint") != request_fingerprint:
+            raise D["Refusal"]("refused: launch inputs changed for existing submission key %s (spec_digest_mismatch); nothing was sent" % idem_key)
+        spec_json = cached.get("spec_json")
+        if not isinstance(spec_json, str) or not spec_json:
+            raise D["Refusal"]("refused: corrupt cached spec for %s; nothing was sent" % idem_key)
+        spec = parse_strict_json(spec_json)
+        validate_workspec(spec)
+        return spec, str(cached.get("spec_sha256") or canonical_spec_sha256(spec))
+    spec = build_spec_fn()
+    validate_workspec(spec)
+    spec_sha256 = canonical_spec_sha256(spec)
+    spec_json = json.dumps(spec, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    doc["specs"][domain_key] = {
+        "spec_json": spec_json,
+        "spec_sha256": spec_sha256,
+        "deadline_epoch_s": int(spec["limits"]["deadline_epoch_s"]),
+        "request_fingerprint": request_fingerprint,
+    }
+    _write_private(path, json.dumps(doc, sort_keys=True))
+    return spec, spec_sha256
+
 def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base, who, session_id, existing, brief, pclass):
-    """Opt-in generic execution HTTP launch (`CW_FLOOR_EXEC_HTTP=1`): verify kernel, translate role, submit/reconcile durably, write cloud record."""
+    """Opt-in generic execution HTTP launch (`CW_FLOOR_EXEC_HTTP=1`): check existing, verify kernel, translate role, submit/reconcile durably, write cloud record."""
     from fleetkit.core.kernel_client import KernelError
-    from fleetkit.exec_client import CodecError, ExecHttpClient, RoleCatalogError, SubmissionStore, TransportError
-    from fleetkit.exec_client.codec import canonical_spec_sha256
+    from fleetkit.exec_client import CodecError, ExecHttpClient, RoleCatalogError, SubmissionStore, TransportError, resolve_role
+    from fleetkit.exec_client.codec import validate_workspec
     from fleetkit.exec_client.floor_adapter import build_exec_http_transport
 
     LaunchError, name = D["H"]["LaunchError"], args.name
+    # Check existing local record BEFORE anything is sent; never cross legacy Floor -> HTTP transport.
+    if existing is not None:
+        if not is_exec_http(existing):
+            raise D["Refusal"]("refused: worker %s already exists on legacy Floor transport; cannot relaunch with CW_FLOOR_EXEC_HTTP=1; nothing was sent" % name)
+        D["cloud_launch_again"].RETURNED.add(name)
+        print("exists: returned worker %s (Floor session %s)" % (name, session_id), file=sys.stderr)
+        print(_json(D["cloud_launch_again"]._launch_line(existing, existing=True)))
+        return D["H"]["EXIT_OK"]
+
     _verify_exec_kernel()
-    idem_key = launch_key(who, session_id)
-    domain_key = "direct:%d:%s:%d:%s" % (len(who), who, len(idem_key), idem_key)
+    owner, supervisor_id = _exec_supervisor_identity()
+    if not supervisor_id or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", supervisor_id):
+        raise D["Refusal"]("refused: generic execution supervisor_id is not configured (set CW_FLOOR_EXEC_SUPERVISOR_ID or CW_FLOOR_CALLER); nothing was sent")
+    role_name = str(getattr(args, "role", None) or getattr(args, "agent", None) or "")
+    cat_path = (env_of().get("CW_ROLE_CATALOG_PATH") or "").strip() or None
+    try:
+        role_def = resolve_role(role_name, path=cat_path)
+    except RoleCatalogError as err:
+        raise D["Refusal"]("refused: generic role translation failed (%s); nothing was sent" % err.code) from None
+    preview = bool(getattr(args, "preview", False))
+    if preview and (role_def.get("authority") or {}).get("preview_access") != "read":
+        raise D["Refusal"]("refused: --preview requires a role grant with preview_access=read; nothing was sent")
+    effective_branch = branch if _role_allows_repo_write(role_def) else ""
+    landing_destination = _exec_landing_destination(role_def, base, branch)
     stamp = now()
     hard_s = _seconds(getattr(args, "hard", None), 8 * 3600)
-    spec, _envelope = translate_floor_workspec(
-        args,
-        brief,
-        repo,
-        branch=branch,
-        base=base,
-        idempotency_key=idem_key,
-        deadline_epoch_s=int(stamp) + hard_s,
-        transport_kind="http",
-        now=int(stamp),
+    max_timeout = hard_s - _EXEC_DEADLINE_MARGIN_S
+    if max_timeout < 1:
+        raise D["Refusal"]("refused: launch hard deadline (%ds) is too short for clock margin (%ds); nothing was sent" % (hard_s, _EXEC_DEADLINE_MARGIN_S))
+    default_timeout = int((role_def.get("default_limits") or {}).get("timeout_seconds") or 600)
+    clamped_timeout = min(default_timeout, max_timeout)
+
+    spec_args = types.SimpleNamespace(**dict(vars(args), reports_to=supervisor_id))
+    idem_key = launch_key(who, session_id)
+    # 3-part Lean-aligned domain key: direct:<len>:<owner>:<len>:<caller_id>:<len>:<idempotency_key>
+    domain_key = "direct:%d:%s:%d:%s:%d:%s" % (len(owner), owner, len(who), who, len(idem_key), idem_key)
+    req_fp = _exec_request_fingerprint(
+        role_name, repo, base, effective_branch, landing_destination, brief, supervisor_id, hard_s, preview, clamped_timeout
     )
-    spec_sha256 = canonical_spec_sha256(spec)
+
+    def _build_spec():
+        built, _envelope = translate_floor_workspec(
+            spec_args,
+            brief,
+            repo,
+            branch=effective_branch,
+            base=base,
+            idempotency_key=idem_key,
+            deadline_epoch_s=int(stamp) + hard_s,
+            landing_destination=landing_destination,
+            transport_kind="http",
+            now=int(stamp),
+        )
+        built["limits"]["timeout_seconds"] = clamped_timeout
+        validate_workspec(built)
+        return built
+
     token_provider, auth_scheme = _exec_http_token_and_scheme()
     try:
         exec_transport = build_exec_http_transport(token_provider=token_provider, auth_scheme=auth_scheme)
     except (TransportError, CodecError) as err:
         raise D["Refusal"]("refused: generic execution transport misconfigured (%s); nothing was sent" % scrub(err, 120)) from None
+    try:
+        spec, spec_sha256 = _load_or_save_exec_spec(state, domain_key, idem_key, req_fp, _build_spec)
+    except (CodecError, FloorError, OSError) as err:
+        raise D["Refusal"]("refused: could not prepare cached launch spec (%s); nothing was sent" % scrub(err, 120)) from None
+
     store_path = os.path.join(str(state), "exec-submissions.json")
     store = SubmissionStore(store_path)
     client = ExecHttpClient(transport=exec_transport, store=store)
@@ -598,31 +718,36 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
         if cur is not None and cur.get("state") in ("indeterminate", "transport_queued", "in_flight"):
             rec = client.reconcile(idem_key, domain_key, spec_sha256)
             dec = rec["decision"]
+            if dec.get("action") == "reject" or dec.get("error_code"):
+                err_code = dec.get("error_code") or "rejected"
+                if dec.get("next_state") == "indeterminate" and err_code == "ambiguous_dispatch_no_replay":
+                    raise D["CloudError"]("Floor: submission %s is indeterminate (not confirmed by lookup; never resent)" % idem_key)
+                raise D["CloudError"]("Floor: submission %s reconciliation rejected (%s)" % (idem_key, scrub(err_code, 80)))
             work_id = dec.get("work_id") or ""
             if dec.get("next_state") != "admitted" or not work_id:
                 raise D["CloudError"]("Floor: submission %s is indeterminate (not confirmed by lookup; never resent)" % idem_key)
+            confirmed_sha = (rec.get("lookup") or {}).get("spec_sha256")
+            if isinstance(confirmed_sha, str) and len(confirmed_sha) == 64:
+                spec_sha256 = confirmed_sha
         else:
             submitted = client.submit(spec, domain_key)
             dec = submitted["decision"]
             next_state = dec.get("next_state")
+            err_code = dec.get("error_code") or ""
+            if dec.get("action") == "reject" or err_code:
+                if next_state == "indeterminate":
+                    raise D["CloudError"]("Floor: submission %s is indeterminate (lost reply; never resent; re-run launch to reconcile)" % idem_key)
+                raise D["CloudError"]("Floor: admission rejected (%s)" % scrub(err_code or "rejected", 80))
             work_id = submitted.get("work_id") or dec.get("work_id") or ""
             if next_state == "indeterminate":
                 raise D["CloudError"]("Floor: submission %s is indeterminate (lost reply; never resent; re-run launch to reconcile)" % idem_key)
             if next_state != "admitted" or not work_id:
-                raise D["CloudError"]("Floor: admission rejected (%s)" % scrub(dec.get("error_code") or "rejected", 80))
+                raise D["CloudError"]("Floor: admission rejected (%s)" % scrub(err_code or "rejected", 80))
     except KernelError as err:
-        raise D["Refusal"]("refused: generic execution kernel failed (%s); nothing was sent" % scrub(err, 120)) from None
+        raise D["CloudError"]("Floor: generic execution kernel failed during submission (%s); check submission state before retrying" % scrub(err, 120)) from None
     except (TransportError, CodecError, RoleCatalogError) as err:
         raise D["CloudError"]("Floor: %s" % scrub(err, 120)) from None
 
-    if existing is not None:
-        D["cloud_launch_again"].RETURNED.add(name)
-        print("exists: returned worker %s (Floor session %s)" % (name, session_id), file=sys.stderr)
-        print(_json(D["cloud_launch_again"]._launch_line(existing, existing=True)))
-        return D["H"]["EXIT_OK"]
-
-    role_name = str(getattr(args, "role", None) or getattr(args, "agent", None) or "")
-    preview = bool(getattr(args, "preview", False))
     record = {"worker": name, "backend": "floor", "exec_transport": "http", "exec_role": role_name,
               "exec_idempotency_key": idem_key, "exec_spec_sha256": spec_sha256, "exec_domain_key": domain_key,
               "session": session_id, "work_id": work_id, "runtime_id": "floor/" + session_id, "url": ENDPOINT_URL,
@@ -779,6 +904,8 @@ def _line(message, limit=4000):
     return scrub("%s: %s" % (str(message.get("role") or message.get("type") or "?")[:20], message.get("text") or ""), limit)
 
 def _read_floor(args, record):
+    if is_exec_http(record):
+        raise D["H"]["LaunchError"]("%s: read/observe is not supported yet for exec_transport=http (observe endpoint not yet wired); the record is unchanged" % args.name)
     limit = max(1, min(int(args.limit), 200))
     who = floor_who()
     try:
@@ -803,6 +930,12 @@ def _status_floor(records):
     for record in records:
         row = {"worker": record["worker"], "backend": "floor", "runtime_id": record.get("runtime_id"), "session": record.get("session"),
                "idle_deadline": record.get("idle_deadline"), "hard_deadline": record.get("hard_deadline")}
+        if is_exec_http(record):
+            row["exec_transport"] = "http"
+            row["state"] = "exec_http_unsupported"
+            lines.append("      cloud %s: Floor exec_transport=http session %s (observe is not supported yet)" % (record["worker"], record.get("session")))
+            rows.append(row)
+            continue
         try:
             seen = _observe(record)
             row.update({k: seen.get(k) for k in ("state", "busy", "landed_sha", "rounds")})
@@ -820,6 +953,8 @@ def _status_floor(records):
 def _retire_floor(args, runner, now, record):
     H = D["H"]
     LaunchError = H["LaunchError"]
+    if is_exec_http(record):
+        raise LaunchError("%s: retire/cancel is not supported yet for exec_transport=http (cancel endpoint not yet wired); the record is unchanged" % args.name)
     engine, state, _ = H["build_engine"](runner, now, "cli")
     kind = H["gates_caller_kind"](runner, now)
     if not D["_may_retire"](kind, record):
@@ -900,6 +1035,8 @@ def _act_floor(op, args, runner, now):
 def rollback_to_pane(state, name, pane_id, cancel_fn=None):
     """Rollback of a cloud orchestrator to a local pane: cancel its Floor session, remove the record once retired, name the pane."""
     record = D["load_record"](state, name)
+    if record is not None and is_exec_http(record):
+        return {"worker": name, "pane": pane_id, "rolled_back": False, "error": "cancel is not supported yet for exec_transport=http"}
     if record is not None and is_floor(record):
         cancel = cancel_fn or (lambda rec: _call(transport().cancel, floor_who(), rec["work_id"], cancel_key(rec["session"], int(rec.get("seq", 1)) + 1),
                                                  int(rec.get("seq", 1)) + 1))
@@ -1775,7 +1912,7 @@ def floor_watch_sync(state_dir, records, engine=None):
     known = set()
     live_rows = []
     for record in list(records):
-        if not isinstance(record, dict) or record.get("backend") != "floor":
+        if not isinstance(record, dict) or record.get("backend") != "floor" or is_exec_http(record):
             continue
         known.add(record.get("work_id") or record.get("session"))
         found = sessions.get(record.get("work_id")) or sessions.get(record.get("session"))
@@ -1890,12 +2027,17 @@ def _exec_outcome_to_disposition(receipt):
     return disp if disp in ACK_DISPOSITIONS else ""
 
 def _exec_supervisor_identity(env=None):
+    """Single source of truth for `(owner, supervisor_id)` shared by `launch_floor` and `ExecSupervisorRunner`."""
     source = env_of() if env is None else env
-    who = (source.get("CW_FLOOR_CALLER") or "fleet").strip()
-    if not CALLER_RE.fullmatch(who):
-        who = "fleet"
-    owner = (source.get("CW_FLOOR_EXEC_OWNER") or who).strip() or who
-    supervisor_id = (source.get("CW_FLOOR_EXEC_SUPERVISOR_ID") or ("switchboard-" + who)).strip()
+    raw_caller = (source.get("CW_FLOOR_CALLER") or "").strip()
+    valid_caller = raw_caller if CALLER_RE.fullmatch(raw_caller) else ""
+    owner = (source.get("CW_FLOOR_EXEC_OWNER") or valid_caller or "fleet").strip()
+    if "CW_FLOOR_EXEC_SUPERVISOR_ID" in source:
+        supervisor_id = (source.get("CW_FLOOR_EXEC_SUPERVISOR_ID") or "").strip()
+    elif valid_caller:
+        supervisor_id = "switchboard-" + valid_caller
+    else:
+        supervisor_id = ""
     return owner, supervisor_id
 
 def _format_exec_result_wake(rcpt, record):
@@ -1926,6 +2068,7 @@ class ExecSupervisorRunner:
         self._disabled_reason = None
         self._refusal_reported = False
         self._kernel_error_reported = False
+        self._verified_kernel_key = None
 
     def close(self):
         if self._lock_fd is not None:
@@ -2031,6 +2174,9 @@ class ExecSupervisorRunner:
         source = self._env if env is None else env
         if not exec_http_enabled(source):
             return {"enabled": False}
+        if not self.supervisor_id:
+            print("exec_supervisor: supervisor_id is not configured (set CW_FLOOR_EXEC_SUPERVISOR_ID or CW_FLOOR_CALLER)", file=sys.stderr)
+            return {"enabled": True, "error": "missing_supervisor_id", "delivered": 0, "acked": []}
         if self._disabled_reason is not None:
             return {"enabled": True, "disabled": True, "reason": self._disabled_reason, "delivered": 0, "acked": []}
         if not self._acquire_lock():
@@ -2040,28 +2186,49 @@ class ExecSupervisorRunner:
         from fleetkit.exec_client import CodecError, SupervisorLockError, SupervisorLoop, SupervisorReceiptStore, TransportError
         from fleetkit.exec_client.floor_adapter import build_exec_http_transport
 
-        try:
-            _verify_exec_kernel()
-        except Exception as err:
-            if not self._kernel_error_reported:
-                self._kernel_error_reported = True
-                print("exec_supervisor: %s" % scrub(err, 180), file=sys.stderr)
-            return {"enabled": True, "error": "kernel_unavailable", "delivered": 0, "acked": []}
-
         max_per_tick = _bounded_int_env(source, "CW_FLOOR_EXEC_MAX_PER_TICK", 16, 1, 64)
         tick_timeout_s = _bounded_float_env(source, "CW_FLOOR_EXEC_TICK_TIMEOUT_S", 5.0, 0.5, 10.0)
+        tick_deadline = time.monotonic() + tick_timeout_s
+
+        kernel_key = (
+            (source.get("FLEET_EXEC_KERNEL_BIN") or "").strip(),
+            (source.get("FLEET_EXEC_KERNEL_SHA256") or "").strip(),
+            (source.get("FLEET_EXEC_KERNEL_REQUIRE_PIN") or "").strip(),
+        )
+        if self._verified_kernel_key != kernel_key:
+            try:
+                _verify_exec_kernel()
+                self._verified_kernel_key = kernel_key
+                self._kernel_error_reported = False
+            except Exception as err:
+                if not self._kernel_error_reported:
+                    self._kernel_error_reported = True
+                    print("exec_supervisor: %s" % scrub(err, 180), file=sys.stderr)
+                return {"enabled": True, "error": "kernel_unavailable", "delivered": 0, "acked": []}
+
+        try:
+            journal_doc, journal_path = self._load_delivered_journal()
+        except (FloorError, OSError, ValueError) as err:
+            print("exec_supervisor: delivered journal unreadable (%s)" % scrub(err, 160), file=sys.stderr)
+            return {"enabled": True, "error": "journal_corrupt", "delivered": 0, "acked": []}
+
+        rem_s = tick_deadline - time.monotonic()
+        if rem_s <= 0.05:
+            return {"enabled": True, "error": "tick_budget_exhausted", "delivered": 0, "acked": []}
         try:
             token_provider, auth_scheme = _exec_http_token_and_scheme(source)
             exec_transport = build_exec_http_transport(
                 token_provider=token_provider,
                 env=source,
                 auth_scheme=auth_scheme,
-                timeout_s=min(tick_timeout_s, 5.0),
-                max_retries=1,
+                timeout_s=max(0.2, min(rem_s, tick_timeout_s)),
+                max_retries=0,
             )
             if not self._register_if_needed(exec_transport, engine):
                 return {"enabled": True, "disabled": True, "reason": self._disabled_reason, "delivered": 0, "acked": []}
         except (TransportError, CodecError, KernelError, FloorError, OSError) as err:
+            if isinstance(err, KernelError):
+                self._verified_kernel_key = None
             print("exec_supervisor: setup failed (%s)" % scrub(err, 160), file=sys.stderr)
             return {"enabled": True, "error": scrub(type(err).__name__, 40), "delivered": 0, "acked": []}
         except Exception as err:
@@ -2071,12 +2238,25 @@ class ExecSupervisorRunner:
             print("exec_supervisor: setup failed (%s)" % scrub(type(err).__name__, 40), file=sys.stderr)
             return {"enabled": True, "error": scrub(type(err).__name__, 40), "delivered": 0, "acked": []}
 
-        tick_deadline = time.monotonic() + tick_timeout_s
+        if time.monotonic() >= tick_deadline:
+            return {"enabled": True, "error": "tick_budget_exhausted", "delivered": 0, "acked": []}
+
         delivered_budget = [0]
-        journal_doc, journal_path = self._load_delivered_journal()
         runner_self = self
+        cos_agent = (D["H"].get("COS_AGENT") if isinstance(D["H"], dict) else None) or "chief-of-staff"
+
+        def _send_and_confirm(recipient, msg, issue, repo):
+            try:
+                outcome = engine.send("switchboard", recipient, msg, issue=issue, repo=repo)
+            except Exception as err:
+                print("exec_supervisor: local delivery to %s failed (%s)" % (scrub(recipient, 40), type(err).__name__), file=sys.stderr)
+                return False
+            return isinstance(outcome, dict) and (outcome.get("sent") is True or outcome.get("held") is True)
 
         def deliver_fn(rcpt):
+            # Order is always: tell the agent, confirm sent or durably held, record it, then ack.
+            if engine is None or not hasattr(engine, "send"):
+                return ""
             if delivered_budget[0] >= max_per_tick or time.monotonic() >= tick_deadline:
                 return ""
             rid = str(rcpt.get("result_id") or "")
@@ -2089,45 +2269,50 @@ class ExecSupervisorRunner:
             if not disp:
                 return ""
             record = runner_self._lookup_record_for_work(rcpt.get("work_id"))
-            target = (record or {}).get("reports_to")
-            if not isinstance(target, str) or not target.strip():
-                target = str(rcpt.get("supervisor_id") or "").strip()
-            if not target:
-                return ""
-            target = target.strip()
+            raw_boss = (record or {}).get("reports_to")
+            reports_to = raw_boss.strip() if isinstance(raw_boss, str) and raw_boss.strip() else ""
+            issue = (record or {}).get("issue")
+            repo = (record or {}).get("repo")
             msg = _format_exec_result_wake(rcpt, record)
+
+            if disp == "escalated":
+                # Failed / indeterminate: tell reports_to AND chief-of-staff; escalated ONLY if CoS received/held it.
+                if reports_to and reports_to != cos_agent:
+                    _send_and_confirm(reports_to, msg, issue, repo)
+                if not _send_and_confirm(cos_agent, msg, issue, repo):
+                    return ""
+                primary_target = cos_agent
+            else:
+                # Never use supervisor_id as an agent name; fall back to chief-of-staff if reports_to missing/unknown.
+                target = reports_to or cos_agent
+                ok = _send_and_confirm(target, msg, issue, repo)
+                if not ok and target != cos_agent:
+                    target = cos_agent
+                    ok = _send_and_confirm(cos_agent, msg, issue, repo)
+                if not ok:
+                    return ""
+                primary_target = target
+
             journal_doc["delivered"][rid] = {
                 "disposition": disp,
                 "work_id": str(rcpt.get("work_id") or ""),
                 "seq": int(rcpt.get("seq") or 0),
-                "target": target,
+                "target": primary_target,
                 "delivered_at": int(time.time()),
             }
             try:
                 runner_self._save_delivered_journal(journal_doc, journal_path)
-                if engine is not None and hasattr(engine, "send"):
-                    engine.send(
-                        "switchboard",
-                        target,
-                        msg,
-                        issue=(record or {}).get("issue"),
-                        repo=(record or {}).get("repo"),
-                    )
-            except Exception as err:
+            except OSError as err:
                 journal_doc["delivered"].pop(rid, None)
-                try:
-                    runner_self._save_delivered_journal(journal_doc, journal_path)
-                except OSError:
-                    pass
-                print("exec_supervisor: local delivery for %s failed (%s)" % (scrub(rid, 40), type(err).__name__), file=sys.stderr)
+                print("exec_supervisor: failed to persist delivered journal for %s (%s)" % (scrub(rid, 40), type(err).__name__), file=sys.stderr)
                 return ""
             delivered_budget[0] += 1
-            if engine is not None and getattr(engine, "audit", None) is not None:
+            if getattr(engine, "audit", None) is not None:
                 try:
                     engine.audit.append(
                         getattr(engine, "actor", "daemon"),
                         "exec_supervisor.delivered",
-                        target,
+                        primary_target,
                         {"result_id": rid, "work_id": rcpt.get("work_id"), "seq": rcpt.get("seq"), "disposition": disp},
                     )
                 except Exception:
@@ -2148,6 +2333,8 @@ class ExecSupervisorRunner:
         except SupervisorLockError:
             return {"enabled": True, "skipped": "locked", "delivered": 0, "acked": []}
         except (TransportError, CodecError, KernelError, OSError) as err:
+            if isinstance(err, KernelError):
+                self._verified_kernel_key = None
             print("exec_supervisor: poll failed (%s)" % scrub(err, 160), file=sys.stderr)
             return {"enabled": True, "error": scrub(getattr(err, "code", type(err).__name__), 60), "delivered": 0, "acked": []}
         if "stale_supervisor_generation" in (summary.get("errors") or ()):
