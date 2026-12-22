@@ -1,0 +1,671 @@
+"""Thin FleetKit generic execution client shell.
+
+Translates FleetKit roles to canonical `workspec.v1` capability requests,
+delegates all admission/narrowing, lost-reply, completion-proof, and
+supervisor-ack decisions to the compiled Lean `fleet-generic-exec-kernel`,
+and persists durable local submission & result-receipt state across restarts.
+"""
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import json
+import os
+import tempfile
+import threading
+from pathlib import Path
+
+from fleetkit.exec_client.catalog import compute_child_ceiling, load_role_catalog, resolve_role
+from fleetkit.exec_client.codec import (
+    CodecError,
+    GITHUB_API_ACCESS_VALUES,
+    WORKSPEC_SCHEMA,
+    canonical_spec_sha256,
+    compute_brief_digest,
+    compute_result_id,
+    compute_work_id,
+    parse_strict_json,
+    validate_workspec,
+)
+from fleetkit.exec_client.kernel import (
+    decide_admission_step,
+    decide_admit,
+    decide_completion,
+    decide_delivery_ack,
+)
+
+
+_PROCESS_LOCKS_GUARD = threading.Lock()
+_PROCESS_LOCKS: dict[str, threading.Lock] = {}
+
+
+@contextlib.contextmanager
+def _file_lock(path: Path):
+    """Acquire an exclusive thread + cross-process lock on a sibling `.lock` file."""
+    lock_path = path.parent / f"{path.name}.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    key = str(lock_path.resolve())
+    with _PROCESS_LOCKS_GUARD:
+        tlock = _PROCESS_LOCKS.get(key)
+        if tlock is None:
+            tlock = threading.Lock()
+            _PROCESS_LOCKS[key] = tlock
+    with tlock:
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            os.chmod(lock_path, 0o600)
+        except OSError:
+            pass
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _atomic_write_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".exec-", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, sort_keys=True, indent=2, ensure_ascii=False)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def translate_role_to_workspec(
+    *,
+    role_name: str,
+    operation_id: str,
+    idempotency_key: str,
+    repo: str,
+    ref: str,
+    brief_text: str,
+    deadline_epoch_s: int,
+    branch: str = "",
+    landing_destination: str = "",
+    timeout_seconds: int | None = None,
+    max_seats: int | None = None,
+    max_brief_bytes: int | None = None,
+    supervisor_delivery_target: str | None = None,
+    correlation_id: str | None = None,
+    child_landing_destinations: list[str] | tuple[str, ...] | None = None,
+    child_delegatable_roles: list[str] | tuple[str, ...] | None = None,
+    catalog: dict[str, dict] | None = None,
+    catalog_path: str | Path | None = None,
+) -> dict:
+    """Translate a FleetKit-defined role into a canonical `workspec.v1` object.
+
+    Used identically by direct launches and caretaker-delegated child launches.
+    Never emits role names from `delegatable_roles` onto the wire: computes the
+    tightest `authority.delegation.child_ceiling` capability object instead.
+    """
+    loaded_catalog = load_role_catalog(catalog_path) if catalog is None else catalog
+    role = resolve_role(role_name, catalog=loaded_catalog)
+    brief_sha, brief_bytes = compute_brief_digest(brief_text)
+    defaults = role["default_limits"]
+    deleg_in = role["authority"]["delegation"]
+    deleg_out: dict = {
+        "allowed": bool(deleg_in["allowed"]),
+        "max_depth": int(deleg_in["max_depth"]),
+        "max_children": int(deleg_in["max_children"]),
+    }
+    cc = compute_child_ceiling(
+        role_name,
+        loaded_catalog,
+        landing_destinations=child_landing_destinations,
+        delegatable_roles_override=child_delegatable_roles,
+    )
+    if cc is not None:
+        deleg_out["child_ceiling"] = cc
+    spec: dict = {
+        "schema": WORKSPEC_SCHEMA,
+        "operation_id": operation_id,
+        "idempotency_key": idempotency_key,
+        "client_label": role["client_label"],
+        "target": {
+            "repo": repo,
+            "ref": ref,
+            "branch": branch,
+            "landing_destination": landing_destination,
+        },
+        "brief": {
+            "text": brief_text,
+            "sha256": brief_sha,
+            "bytes": brief_bytes,
+        },
+        "authority": {
+            "effect_class": role["authority"]["effect_class"],
+            "repo_access": role["authority"]["repo_access"],
+            "landing_policy": role["authority"]["landing_policy"],
+            "preview_access": role["authority"]["preview_access"],
+            "egress_profile": role["authority"]["egress_profile"],
+            "delegation": deleg_out,
+        },
+        "limits": {
+            "deadline_epoch_s": int(deadline_epoch_s),
+            "timeout_seconds": int(defaults["timeout_seconds"] if timeout_seconds is None else timeout_seconds),
+            "max_seats": int(defaults["max_seats"] if max_seats is None else max_seats),
+            "max_brief_bytes": int(defaults["max_brief_bytes"] if max_brief_bytes is None else max_brief_bytes),
+        },
+        "proof_requirement": role["proof_requirement"],
+    }
+    if "github_api_access" in role["authority"]:
+        spec["authority"]["github_api_access"] = role["authority"]["github_api_access"]
+    if supervisor_delivery_target:
+        hint: dict = {"delivery_target": supervisor_delivery_target}
+        if correlation_id:
+            hint["correlation_id"] = correlation_id
+        spec["supervisor_hint"] = hint
+    validate_workspec(spec)
+    return spec
+
+
+def _require_str(obj: dict, key: str) -> str:
+    val = obj.get(key)
+    if not isinstance(val, str):
+        raise CodecError("unauthorized_origin", f"missing or invalid authenticated origin field: {key}")
+    return val
+
+
+def _require_nat(obj: dict, key: str) -> int:
+    val = obj.get(key)
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        raise CodecError("unauthorized_origin", f"missing or invalid authenticated origin integer: {key}")
+    return val
+
+
+def _parse_optional_github_api_access(obj: dict, label: str) -> str:
+    """Only a missing `github_api_access` means `"none"`; any present non-enum value is refused."""
+    if "github_api_access" not in obj:
+        return "none"
+    val = obj["github_api_access"]
+    if not isinstance(val, str) or val not in GITHUB_API_ACCESS_VALUES:
+        raise CodecError("authority_widening", f"invalid {label}.github_api_access value")
+    return val
+
+
+def _admit_params_from_spec(spec: dict, auth_origin: dict, has_unknown: bool = False) -> dict:
+    """Build Lean `exec.admit` params. `auth_origin` MUST come from authenticated server/parent state, never client payload."""
+    if not isinstance(auth_origin, dict):
+        raise CodecError("unauthorized_origin", "authenticated origin context is required")
+    ceiling = auth_origin.get("grant_ceiling")
+    if not isinstance(ceiling, dict):
+        raise CodecError("unauthorized_origin", "authenticated grant_ceiling is required")
+    c_deleg = ceiling.get("delegation")
+    if not isinstance(c_deleg, dict) or not isinstance(c_deleg.get("allowed"), bool):
+        raise CodecError("unauthorized_origin", "authenticated grant_ceiling.delegation is required")
+    origin_val = _require_str(auth_origin, "origin")
+    parent_state = _require_str(auth_origin, "parent_state") if origin_val == "delegated" else str(auth_origin.get("parent_state") or "running")
+    target = spec["target"]
+    brief = spec["brief"]
+    auth = spec["authority"]
+    deleg = auth["delegation"]
+    limits = spec["limits"]
+    hint = spec.get("supervisor_hint") or {}
+    sha, bcount = compute_brief_digest(brief["text"])
+    digest_ok = (brief["sha256"] == sha and brief["bytes"] == bcount)
+    return {
+        "schema": spec["schema"],
+        "has_unknown_or_origin_field": bool(has_unknown),
+        "operation_id": spec["operation_id"],
+        "idempotency_key": spec["idempotency_key"],
+        "client_label": str(spec.get("client_label") or ""),
+        "repo": target["repo"],
+        "ref": target["ref"],
+        "branch": str(target.get("branch") or ""),
+        "landing_destination": str(target.get("landing_destination") or ""),
+        "brief_sha256": brief["sha256"],
+        "brief_bytes": int(brief["bytes"]),
+        "brief_digest_matches": digest_ok,
+        "effect_class": auth["effect_class"],
+        "repo_access": auth["repo_access"],
+        "landing_policy": auth["landing_policy"],
+        "preview_access": auth["preview_access"],
+        "egress_profile": auth["egress_profile"],
+        "github_api_access": _parse_optional_github_api_access(auth, "authority"),
+        "delegation_allowed": bool(deleg["allowed"]),
+        "delegation_max_depth": int(deleg["max_depth"]),
+        "delegation_max_children": int(deleg["max_children"]),
+        "has_child_ceiling": "child_ceiling" in deleg,
+        **({"child_ceiling": dict(deleg["child_ceiling"])} if "child_ceiling" in deleg else {}),
+        "deadline_epoch_s": int(limits["deadline_epoch_s"]),
+        "timeout_seconds": int(limits["timeout_seconds"]),
+        "max_seats": int(limits["max_seats"]),
+        "max_brief_bytes": int(limits["max_brief_bytes"]),
+        "proof_requirement": spec["proof_requirement"],
+        "supervisor_hint_target": str(hint.get("delivery_target") or ""),
+        "origin": origin_val,
+        "caller_id": str(auth_origin.get("caller_id") or ""),
+        "owner": _require_str(auth_origin, "owner"),
+        "parent_work_id": str(auth_origin.get("parent_work_id") or ""),
+        "parent_state": parent_state,
+        "allowed_supervisors": list(auth_origin.get("allowed_supervisors") or []),
+        "allowed_repos": list(auth_origin.get("allowed_repos") or []),
+        "allowed_landing_destinations": list(auth_origin.get("allowed_landing_destinations") or []),
+        "ceiling": {
+            "effect_class": _require_str(ceiling, "effect_class"),
+            "repo_access": _require_str(ceiling, "repo_access"),
+            "landing_policy": _require_str(ceiling, "landing_policy"),
+            "preview_access": _require_str(ceiling, "preview_access"),
+            "egress_profile": _require_str(ceiling, "egress_profile"),
+            "github_api_access": _parse_optional_github_api_access(ceiling, "grant_ceiling"),
+            "delegation_allowed": bool(c_deleg["allowed"]),
+            "remaining_depth": _require_nat(c_deleg, "remaining_depth"),
+            "remaining_children": _require_nat(c_deleg, "remaining_children"),
+            "min_proof_requirement": _require_str(ceiling, "min_proof_requirement"),
+            "deadline_epoch_s": _require_nat(ceiling, "deadline_epoch_s"),
+            "remaining_timeout_seconds": _require_nat(ceiling, "remaining_timeout_seconds"),
+            "remaining_seats": _require_nat(ceiling, "remaining_seats"),
+            "max_inflight": _require_nat(ceiling, "max_inflight"),
+            "current_inflight": _require_nat(ceiling, "current_inflight"),
+            "max_brief_bytes": _require_nat(ceiling, "max_brief_bytes"),
+        },
+        "now_epoch_s": _require_nat(auth_origin, "now_epoch_s"),
+    }
+
+
+def effective_parent_child_ceiling(parent_grant: dict) -> dict:
+    """THE one shared function for the ceiling in force for a parent's delegated children.
+
+    When `parent_grant.delegation.child_ceiling` is present, children are bounded by it for
+    the 7 capability fields; when missing, today's rule applies (parent's own rights).
+    """
+    if not isinstance(parent_grant, dict):
+        raise CodecError("unauthorized_origin", "parent_grant must be a dict")
+    deleg = parent_grant.get("delegation") or {}
+    cc = deleg.get("child_ceiling") if isinstance(deleg, dict) else None
+    if isinstance(cc, dict):
+        return {
+            "effect_class": cc["effect_class"],
+            "repo_access": cc["repo_access"],
+            "landing_policy": cc["landing_policy"],
+            "allowed_landing_destinations": list(cc.get("allowed_landing_destinations") or []),
+            "preview_access": cc["preview_access"],
+            "egress_profile": cc["egress_profile"],
+            "github_api_access": _parse_optional_github_api_access(cc, "child_ceiling"),
+        }
+    return {
+        "effect_class": parent_grant["effect_class"],
+        "repo_access": parent_grant["repo_access"],
+        "landing_policy": parent_grant["landing_policy"],
+        "allowed_landing_destinations": list(parent_grant.get("allowed_landing_destinations") or []),
+        "preview_access": parent_grant["preview_access"],
+        "egress_profile": parent_grant["egress_profile"],
+        "github_api_access": _parse_optional_github_api_access(parent_grant, "parent_grant"),
+    }
+
+
+def check_delegated_child_against_parent(
+    child_spec: dict,
+    parent_context: dict,
+    *,
+    binary: str | None = None,
+    expected_sha256: str | None = None,
+) -> dict:
+    """Pre-send check of a delegated child `workspec.v1` against the parent's effective ceiling via compiled Lean `exec.admit`.
+
+    The platform still makes the authoritative decision; this gives an early, clear refusal when the
+    parent's ceiling is known locally. Raises `CodecError` on rejection.
+    """
+    if not isinstance(parent_context, dict):
+        raise CodecError("unauthorized_origin", "parent_context must be a dict")
+    parent_grant = parent_context.get("effective_grant") if isinstance(parent_context.get("effective_grant"), dict) else parent_context
+    eff = effective_parent_child_ceiling(parent_grant)
+    p_deleg = parent_grant.get("delegation") or {}
+    now_s = int(parent_context.get("now_epoch_s") or 0)
+    p_deadline = int(parent_grant.get("deadline_epoch_s") or child_spec["limits"]["deadline_epoch_s"])
+    rem_timeout = int(parent_context.get("remaining_timeout_seconds") or max(0, p_deadline - now_s))
+    auth_origin = {
+        "origin": "delegated",
+        "caller_id": str(parent_context.get("caller_id") or ""),
+        "owner": str(parent_context.get("owner") or "local-parent"),
+        "parent_work_id": str(parent_context.get("parent_work_id") or parent_context.get("work_id") or "wrk_parent"),
+        "parent_state": str(parent_context.get("parent_state") or "running"),
+        "allowed_supervisors": list(parent_context.get("allowed_supervisors") or []),
+        "allowed_repos": list(parent_context.get("allowed_repos") or ([parent_grant["repo"]] if parent_grant.get("repo") else [child_spec["target"]["repo"]])),
+        "allowed_landing_destinations": list(eff["allowed_landing_destinations"]),
+        "grant_ceiling": {
+            "effect_class": eff["effect_class"],
+            "repo_access": eff["repo_access"],
+            "landing_policy": eff["landing_policy"],
+            "preview_access": eff["preview_access"],
+            "egress_profile": eff["egress_profile"],
+            "github_api_access": eff["github_api_access"],
+            "delegation": {
+                "allowed": bool(p_deleg.get("allowed", False)),
+                "remaining_depth": int(p_deleg.get("remaining_depth", p_deleg.get("max_depth", 0))),
+                "remaining_children": int(p_deleg.get("remaining_children", p_deleg.get("max_children", 0))),
+            },
+            "min_proof_requirement": str(parent_grant.get("min_proof_requirement") or "turn_evidence"),
+            "deadline_epoch_s": p_deadline,
+            "remaining_timeout_seconds": rem_timeout,
+            "remaining_seats": int(parent_context.get("remaining_seats") or parent_grant.get("max_seats") or child_spec["limits"]["max_seats"]),
+            "max_inflight": int(parent_context.get("max_inflight") or 100),
+            "current_inflight": int(parent_context.get("current_inflight") or 0),
+            "max_brief_bytes": int(parent_grant.get("max_brief_bytes") or child_spec["limits"]["max_brief_bytes"]),
+        },
+        "now_epoch_s": now_s,
+    }
+    res = admit_workspec(child_spec, auth_origin, binary=binary, expected_sha256=expected_sha256)
+    if res["decision"] != "admit":
+        code = res.get("error_code") or "authority_widening"
+        raise CodecError(code, f"delegated child refused against parent ceiling ({code})")
+    return res
+
+
+def admit_workspec(spec: dict, auth_origin: dict, binary: str | None = None, expected_sha256: str | None = None) -> dict:
+    """Validate `WorkSpec v1` and delegate admission/narrowing to the compiled Lean kernel."""
+    try:
+        meta = validate_workspec(spec)
+        params = _admit_params_from_spec(spec, auth_origin, has_unknown=meta["has_unknown_or_origin_field"])
+    except CodecError as err:
+        return {"decision": "reject", "error_code": err.code, "work_id": "", "domain_key": "", "spec_sha256": ""}
+    dec = decide_admit(params, binary=binary, expected_sha256=expected_sha256)
+    if dec["decision"] == "admit":
+        wid = compute_work_id(dec["domain_key"])
+        return {
+            "decision": "admit",
+            "error_code": "",
+            "work_id": wid,
+            "domain_key": dec["domain_key"],
+            "spec_sha256": meta["spec_sha256"],
+        }
+    return {
+        "decision": "reject",
+        "error_code": dec["error_code"],
+        "work_id": "",
+        "domain_key": "",
+        "spec_sha256": meta["spec_sha256"],
+    }
+
+
+def evaluate_work_completion(
+    *,
+    proof_requirement: str,
+    require_task_output: bool,
+    turn_evidence: dict,
+    expected_work_id: str,
+    expected_session_id: str,
+    expected_turn_num: int,
+    expected_cmd_id: str,
+    expected_prompt_sha256: str,
+    expected_turn_nonce: str,
+    verdict_verified: bool = False,
+    landed_verified: bool = False,
+    landing_dest_exact: bool = False,
+    resolved_rev: str = "",
+    work_cancelling_or_cancelled: bool = False,
+    binary: str | None = None,
+    expected_sha256: str | None = None,
+) -> dict:
+    """Verify turn-evidence binding and delegate completion policy to the compiled Lean kernel."""
+    te = turn_evidence if isinstance(turn_evidence, dict) else {}
+    binding_valid = (
+        te.get("schema") == "turn_evidence.v1"
+        and te.get("work_id") == expected_work_id
+        and te.get("session_id") == expected_session_id
+        and te.get("turn_num") == expected_turn_num
+        and te.get("cmd_id") == expected_cmd_id
+        and te.get("prompt_sha256") == expected_prompt_sha256
+        and te.get("turn_nonce") == expected_turn_nonce
+    )
+    ev_sha = str(te.get("evidence_sha256") or "")
+    ev_sha_valid = len(ev_sha) == 64 and all(c in "0123456789abcdef" for c in ev_sha)
+    artifacts = te.get("fresh_artifacts") if isinstance(te.get("fresh_artifacts"), list) else []
+    params = {
+        "proof_requirement": str(proof_requirement),
+        "require_task_output": bool(require_task_output),
+        "classification": str(te.get("classification") or "unknown_outcome"),
+        "exit_code": int(te.get("exit_code") if isinstance(te.get("exit_code"), int) else 1),
+        "binding_valid": bool(binding_valid),
+        "evidence_sha256_valid": bool(ev_sha_valid),
+        "fresh_artifact_count": len(artifacts),
+        "noop_reason_non_empty": bool(str(te.get("noop_reason") or "").strip()),
+        "verdict_verified": bool(verdict_verified),
+        "landed_verified": bool(landed_verified),
+        "landing_dest_exact": bool(landing_dest_exact),
+        "resolved_rev_non_empty": bool(str(resolved_rev or "").strip()),
+        "work_cancelling_or_cancelled": bool(work_cancelling_or_cancelled),
+    }
+    return decide_completion(params, binary=binary, expected_sha256=expected_sha256)
+
+
+class SubmissionStore:
+    """Durable local submission state store backed by compiled Lean `exec.admission_step`."""
+
+    def __init__(self, path: str | Path, binary: str | None = None, expected_sha256: str | None = None):
+        self.path = Path(path)
+        self.binary = binary
+        self.expected_sha256 = expected_sha256
+
+    def _load(self) -> dict:
+        if not self.path.exists():
+            return {"entries": {}}
+        raw = self.path.read_text(encoding="utf-8")
+        doc = parse_strict_json(raw)
+        if not isinstance(doc, dict) or not isinstance(doc.get("entries"), dict):
+            raise CodecError("unknown_field", "corrupt submission store")
+        return doc
+
+    def _save(self, doc: dict) -> None:
+        _atomic_write_json(self.path, doc)
+
+    def get(self, domain_key: str) -> dict | None:
+        with _file_lock(self.path):
+            return self._load()["entries"].get(domain_key)
+
+    def _step_unlocked(self, doc: dict, domain_key: str, spec_sha256: str, event: str, **event_fields) -> dict:
+        cur = doc["entries"].get(domain_key) or {
+            "state": "not_submitted",
+            "spec_sha256": spec_sha256,
+            "work_id": "",
+        }
+        params = {
+            "state": cur["state"],
+            "stored_spec_sha256": cur["spec_sha256"],
+            "stored_work_id": cur["work_id"],
+            "event": event,
+            **event_fields,
+        }
+        dec = decide_admission_step(params, binary=self.binary, expected_sha256=self.expected_sha256)
+        doc["entries"][domain_key] = {
+            "state": dec["next_state"],
+            "spec_sha256": cur["spec_sha256"],
+            "work_id": dec["work_id"] or cur["work_id"],
+        }
+        return dec
+
+    def step(self, domain_key: str, spec_sha256: str, event: str, **event_fields) -> dict:
+        with _file_lock(self.path):
+            doc = self._load()
+            dec = self._step_unlocked(doc, domain_key, spec_sha256, event, **event_fields)
+            self._save(doc)
+            return dec
+
+    def try_begin_submit(self, domain_key: str, spec_sha256: str) -> dict:
+        """Atomically check `submit_retry` and transition `not_submitted -> transport_queued` under lock."""
+        with _file_lock(self.path):
+            doc = self._load()
+            pre = self._step_unlocked(doc, domain_key, spec_sha256, "submit_retry", incoming_spec_sha256=spec_sha256)
+            if pre["action"] == "allow_initial_submit":
+                self._step_unlocked(doc, domain_key, spec_sha256, "queue_enqueued")
+            self._save(doc)
+            return pre
+
+
+class ReceiptStore:
+    """Durable restart-persistent result receipt outbox & generation-fenced supervisor ack store."""
+
+    def __init__(self, path: str | Path, binary: str | None = None, expected_sha256: str | None = None):
+        self.path = Path(path)
+        self.binary = binary
+        self.expected_sha256 = expected_sha256
+
+    def _load(self) -> dict:
+        if not self.path.exists():
+            return {"receipts": [], "cursors": {}, "acked_records": {}}
+        raw = self.path.read_text(encoding="utf-8")
+        doc = parse_strict_json(raw)
+        if not isinstance(doc, dict) or not isinstance(doc.get("receipts"), list):
+            raise CodecError("unknown_field", "corrupt receipt store")
+        doc.setdefault("cursors", {})
+        doc.setdefault("acked_records", {})
+        return doc
+
+    def _save(self, doc: dict) -> None:
+        _atomic_write_json(self.path, doc)
+
+    def record_receipt(
+        self,
+        *,
+        work_id: str,
+        operation_id: str,
+        idempotency_key: str,
+        origin: str,
+        owner: str,
+        parent_work_id: str,
+        supervisor_id: str,
+        supervisor_generation: int,
+        terminal_state: str,
+        consumed: bool,
+        client_label: str,
+        resolved_rev: str,
+        proof: dict,
+        artifacts: list[dict],
+        error_code: str = "",
+        summary: str = "",
+    ) -> dict:
+        doc = self._load()
+        sup_key = f"{owner}:{supervisor_id}"
+        existing_for_sup = [r for r in doc["receipts"] if f"{r['owner']}:{r['supervisor_id']}" == sup_key]
+        seq = len(existing_for_sup) + 1
+        ev_sha = str((proof or {}).get("evidence_sha256") or "")
+        result_id = compute_result_id(work_id, seq, terminal_state, ev_sha)
+        receipt = {
+            "schema": "workspec.result.v1",
+            "result_id": result_id,
+            "work_id": work_id,
+            "operation_id": operation_id,
+            "idempotency_key": idempotency_key,
+            "origin": origin,
+            "owner": owner,
+            "parent_work_id": parent_work_id,
+            "supervisor_id": supervisor_id,
+            "supervisor_generation": int(supervisor_generation),
+            "seq": seq,
+            "terminal_state": terminal_state,
+            "consumed": bool(consumed),
+            "client_label": client_label,
+            "resolved_rev": resolved_rev,
+            "proof": dict(proof),
+            "artifacts": list(artifacts),
+            "error_code": error_code,
+            "summary": summary,
+        }
+        doc["receipts"].append(receipt)
+        self._save(doc)
+        return receipt
+
+    def pending_for_supervisor(self, owner: str, supervisor_id: str) -> list[dict]:
+        """Return all unacked receipts for `(owner, supervisor_id)` in contiguous `seq` order."""
+        doc = self._load()
+        sup_key = f"{owner}:{supervisor_id}"
+        last_acked = int(doc["cursors"].get(sup_key, 0))
+        pending = [
+            r for r in doc["receipts"]
+            if r["owner"] == owner and r["supervisor_id"] == supervisor_id and int(r["seq"]) > last_acked
+        ]
+        pending.sort(key=lambda r: int(r["seq"]))
+        return pending
+
+    def record_transport_wake(self, owner: str, supervisor_id: str, seq: int, active_supervisor_gen: int) -> dict:
+        """Record a transport wake; Lean policy proves this NEVER marks the receipt acked."""
+        doc = self._load()
+        receipt = self._find_receipt(doc, owner, supervisor_id, seq)
+        sup_key = f"{owner}:{supervisor_id}"
+        last_acked = int(doc["cursors"].get(sup_key, 0))
+        return decide_delivery_ack(
+            {
+                "receipt_supervisor": receipt["supervisor_id"],
+                "receipt_supervisor_gen": int(receipt["supervisor_generation"]),
+                "active_supervisor_gen": int(active_supervisor_gen),
+                "receipt_seq": int(receipt["seq"]),
+                "receipt_result_id": receipt["result_id"],
+                "receipt_work_id": receipt["work_id"],
+                "last_acked_seq": last_acked,
+                "event": "transport_wake",
+            },
+            binary=self.binary,
+            expected_sha256=self.expected_sha256,
+        )
+
+    def submit_ack(
+        self,
+        *,
+        owner: str,
+        ack_supervisor: str,
+        ack_gen: int,
+        active_supervisor_gen: int,
+        ack_seq: int,
+        ack_result_id: str,
+        ack_work_id: str,
+        disposition: str,
+        target_supervisor: str | None = None,
+    ) -> dict:
+        """Submit an explicit supervisor ack; verified by compiled Lean `exec.delivery_ack`."""
+        doc = self._load()
+        sup = target_supervisor or ack_supervisor
+        receipt = self._find_receipt(doc, owner, sup, ack_seq)
+        sup_key = f"{owner}:{sup}"
+        last_acked = int(doc["cursors"].get(sup_key, 0))
+        committed = doc["acked_records"].get(f"{sup_key}:{ack_seq}") or {}
+        dec = decide_delivery_ack(
+            {
+                "receipt_supervisor": receipt["supervisor_id"],
+                "receipt_supervisor_gen": int(receipt["supervisor_generation"]),
+                "active_supervisor_gen": int(active_supervisor_gen),
+                "receipt_seq": int(receipt["seq"]),
+                "receipt_result_id": receipt["result_id"],
+                "receipt_work_id": receipt["work_id"],
+                "last_acked_seq": last_acked,
+                "committed_result_id": str(committed.get("result_id") or ""),
+                "committed_work_id": str(committed.get("work_id") or ""),
+                "committed_disposition": str(committed.get("disposition") or ""),
+                "event": "supervisor_ack",
+                "ack_supervisor": ack_supervisor,
+                "ack_gen": int(ack_gen),
+                "ack_seq": int(ack_seq),
+                "ack_result_id": ack_result_id,
+                "ack_work_id": ack_work_id,
+                "disposition": disposition,
+            },
+            binary=self.binary,
+            expected_sha256=self.expected_sha256,
+        )
+        if dec["acked"] and not dec["idempotent"]:
+            doc["cursors"][sup_key] = dec["new_last_acked_seq"]
+            doc["acked_records"][f"{sup_key}:{ack_seq}"] = {
+                "result_id": ack_result_id,
+                "work_id": ack_work_id,
+                "disposition": disposition,
+                "ack_gen": int(ack_gen),
+            }
+            self._save(doc)
+        return dec
+
+    @staticmethod
+    def _find_receipt(doc: dict, owner: str, supervisor_id: str, seq: int) -> dict:
+        for r in doc["receipts"]:
+            if r["owner"] == owner and r["supervisor_id"] == supervisor_id and int(r["seq"]) == int(seq):
+                return r
+        raise CodecError("invalid_ack_sequence", "receipt not found for supervisor and seq")
