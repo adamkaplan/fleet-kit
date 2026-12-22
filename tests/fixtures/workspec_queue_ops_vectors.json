@@ -13,9 +13,9 @@
             "max_depth": 0
           },
           "effect_class": "read_only",
-          "egress_profile": "llm_only",
+          "egress_profile": "read_only",
           "landing_policy": "none",
-          "preview_access": false,
+          "preview_access": "none",
           "repo_access": "read"
         },
         "brief": {
@@ -117,7 +117,7 @@
       "work_id": "wrk_vec_001"
     },
     "rejected_snapshot": {
-      "error_code": "authority_widened",
+      "error_code": "authority_widening",
       "first_operation_id": "op_vec_001",
       "idempotency_key": "idem_vec_001",
       "last_operation_id": "op_vec_001",

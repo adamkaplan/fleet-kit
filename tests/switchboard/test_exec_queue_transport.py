@@ -342,7 +342,7 @@ class TestThinQueueBlobTransportWithSupervisorLoop(unittest.TestCase):
         self.assertEqual(validate_lookup_response(bl["cancelled_snapshot"])["state"], "cancelled")
         rej = validate_lookup_response(bl["rejected_snapshot"])
         self.assertEqual(rej["lookup_status"], "rejected")
-        self.assertEqual(rej["error_code"], "authority_widened")
+        self.assertEqual(rej["error_code"], "authority_widening")
 
         # Exact expected_prefix, expected_path, and cursor expected_path equality!
         br = self.vectors["blob_receipt"]
@@ -424,7 +424,7 @@ class TestThinQueueBlobTransportWithSupervisorLoop(unittest.TestCase):
         self.storage.blobs[blob_lookup_path_for_key("idem_rej_001")] = json.dumps(rej_snap).encode("utf-8")
         rec_rej = client.reconcile("idem_rej_001", "direct:owner-1:idem_rej_001", meta_rej["spec_sha256"])
         self.assertEqual(rec_rej["decision"]["next_state"], "rejected")
-        self.assertEqual(rec_rej["decision"]["error_code"], "authority_widened")
+        self.assertEqual(rec_rej["decision"]["error_code"], "authority_widening")
 
         # Oversize (> 60 KiB) uploads spec_blob + spec_blob_sha256.
         big_text = "x" * 52000
