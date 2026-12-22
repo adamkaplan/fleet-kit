@@ -468,6 +468,17 @@ class ExecHttpTransport:
                 "reason": "malformed_cancel_response",
             }
         if status == 200 and parsed["decision"] == "apply_cancel":
+            if parsed["work_id"] != wid:
+                return {
+                    "outcome": "unknown",
+                    "status_code": status,
+                    "work_id": wid,
+                    "state": "",
+                    "terminal_preserved": False,
+                    "cancelled_ids": [],
+                    "error_code": "cancel_outcome_unknown",
+                    "reason": "work_id_mismatch",
+                }
             return {
                 "outcome": "confirmed",
                 "status_code": status,

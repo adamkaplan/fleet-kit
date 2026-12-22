@@ -112,6 +112,7 @@ class _CompiledLeanPlatformServer:
         self.sup_gen: dict[str, int] = {}
         self.acked_records: dict[tuple[str, int], dict] = {}
         self.artifact_blobs: dict[tuple[str, str], bytes] = {}
+        self.raw_admission_bodies: list[bytes] = []
         # Fault injection
         self.drop_next_cancel_reply = False
         self.keep_cancelling_on_next_cancel = False
@@ -312,6 +313,8 @@ def _start_platform_server(platform: _CompiledLeanPlatformServer):
             body = self.rfile.read(clen) if clen > 0 else b""
 
             if method == "POST" and path == "/v1/work/admissions":
+                with platform.lock:
+                    platform.raw_admission_bodies.append(body)
                 env = json.loads(body.decode("utf-8"))
                 status, resp = platform.admit_via_lean(env["spec"], origin="direct")
                 self._send_json(status, resp)
@@ -661,10 +664,15 @@ class TestExecClientLifecycle(Base):
                 supervisor_delivery_target="supervisor-alpha",
                 catalog_path=cat_path,
             )
-            # Same canonical WorkSpec v1 payload (byte-identical spec_sha256!)
+            # Same canonical WorkSpec v1 payload (byte-identical spec_sha256!) and ZERO role names on the wire!
             self.assertEqual(ec.canonical_spec_sha256(child_spec), ec.canonical_spec_sha256(direct_spec))
             self.assertEqual(child_env["schema"], "workspec.envelope.v1")
             self.assertEqual(len(child_env["launches"]), 1)
+            raw_wire_blobs = [b.decode("utf-8") for b in plat.raw_admission_bodies] + [json.dumps(child_env)]
+            for blob_text in raw_wire_blobs:
+                self.assertNotIn("client_label", blob_text)
+                for rname in ("compliance-sentinel", "caretaker", "coder", "policy-auditor"):
+                    self.assertNotIn(rname, blob_text)
 
             # Admitted via compiled Lean under parent_wid -> disjoint work_id!
             st_child, resp_child = plat.admit_via_lean(child_env["launches"][0], origin="delegated", parent_work_id=parent_wid)
@@ -806,9 +814,6 @@ class TestExecClientLifecycle(Base):
             self.assertEqual(ec.observe_http_work(transport=transport, idempotency_key="idem_obs_absent")["status"], "unknown")
 
     def test_cloud_floor_http_hooks_read_status_retire_and_rollback(self):
-        import importlib.machinery
-        import importlib.util
-
         plat, base_url = self._start_platform()
         transport = ec.ExecHttpTransport(base_url=base_url, token_provider=lambda: TEST_TOKEN, max_retries=0)
         with tempfile.TemporaryDirectory() as td:
@@ -1003,7 +1008,12 @@ class TestExecClientLifecycle(Base):
                 self.assertIn("full text not here yet", wake2)
                 self.assertIn("SECTION-START", wake2)
 
-                # Tick 3: outage clears -> pending retry fetches & saves all 5,000 chars and sends follow-up wake with path!
+                # Tick 3: backoff elapses & outage clears -> pending retry fetches & saves all 5,000 chars!
+                p_file = state_dir / "exec-pending-artifacts.json"
+                p_doc = json.loads(p_file.read_text(encoding="utf-8"))
+                for ent in p_doc["pending"].values():
+                    ent["next_retry_at"] = 0
+                p_file.write_text(json.dumps(p_doc), encoding="utf-8")
                 runner.tick(engine=_FakeEngine(), env=env)
                 self.assertEqual(len(sent_wakes), 3)
                 wake3 = sent_wakes[2][1]

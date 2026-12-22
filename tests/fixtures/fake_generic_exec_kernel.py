@@ -286,6 +286,10 @@ def _handle_cancel_step(p):
     st = str(p.get("state") or "active")
     if st not in ("active", "cancelling", "cancel_unknown", "cancelled", "terminal_preserved"):
         raise ValueError(f"invalid cancel_state: {st}")
+    if st == "cancelled":
+        return {"next_state": "cancelled", "mark_record_cancelled": True, "allow_remove_record": True, "label": "cancelled", "error_code": ""}
+    if st == "terminal_preserved":
+        return {"next_state": "terminal_preserved", "mark_record_cancelled": False, "allow_remove_record": True, "label": "finished", "error_code": ""}
     ev = p["event"]
     if ev == "cancel_reply_lost":
         return {"next_state": "cancel_unknown", "mark_record_cancelled": False, "allow_remove_record": False, "label": "unknown", "error_code": "cancel_outcome_unknown"}
@@ -361,8 +365,8 @@ def _handle_artifact_read_auth(p):
 
 
 def _handle_format_summary(p):
-    has_ans = bool(p.get("has_answer", True))
-    verified = bool(p.get("verified", True))
+    has_ans = p.get("has_answer") is True
+    verified = p.get("verified") is True
     raw = str(p.get("raw_summary") or "")
     mc = int(p.get("max_chars", 1000))
     if not verified:

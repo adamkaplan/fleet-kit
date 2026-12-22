@@ -632,7 +632,7 @@ class TestGenericExecClient(Base):
                 args_pa, ASCII_BRIEF, "acme-org/widget-service", base="main",
                 operation_id="op_cf_1", idempotency_key="idem_cf_1", deadline_epoch_s=1797876000, now=1797875000,
             )
-            self.assertEqual(spec["client_label"], "policy-auditor")
+            self.assertNotIn("client_label", spec)
             self.assertEqual(env["schema"], "workspec.envelope.v1")
             self.assertEqual(ec.validate_envelope(env, "http"), [spec])
 
@@ -742,7 +742,7 @@ class TestGenericExecClient(Base):
                     owner="acme-owner", parent_work_id=parent_wid,
                     supervisor_id="supervisor-alpha", supervisor_generation=1,
                     terminal_state=comp["terminal_state"], consumed=comp["consumed"],
-                    client_label=spec["client_label"], resolved_rev="a" * 40,
+                    client_label=spec.get("client_label", ""), resolved_rev="a" * 40,
                     proof={"requirement": spec["proof_requirement"], "satisfied": True, "evidence_sha256": ev_sha, "landed_sha": ""},
                     artifacts=te["fresh_artifacts"], summary=f"verified {origin_kind} audit",
                 )

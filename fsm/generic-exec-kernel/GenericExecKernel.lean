@@ -586,7 +586,13 @@ structure CancelStepDecision where
   deriving DecidableEq, Repr
 
 def decideCancelStep (inp : CancelStepInput) : CancelStepDecision :=
-  match inp.event with
+  match inp.state with
+  | .cancelled =>
+      { nextState := .cancelled, markRecordCancelled := true, allowRemoveRecord := true, label := "cancelled", errorCode := "" }
+  | .terminalPreserved =>
+      { nextState := .terminalPreserved, markRecordCancelled := false, allowRemoveRecord := true, label := "finished", errorCode := "" }
+  | _ =>
+    match inp.event with
   | .cancelReplyLost =>
       { nextState := .cancelUnknown, markRecordCancelled := false, allowRemoveRecord := false, label := "unknown", errorCode := "cancel_outcome_unknown" }
   | .cancelRejected err =>
@@ -970,42 +976,60 @@ theorem replaced_registration_id_always_refused (hasEx takeover hasExp : Bool) (
     } = { decision := "reject", activeGeneration := gen, newRegistrationId := curRid, errorCode := "stale_supervisor_generation", takeoverApplied := false } := by
   simp [decideSupervisorRegister, hNonEmpty]
 
-/-- Lost cancel reply ALWAYS stays unknown and NEVER marks the local record cancelled or removable. -/
-theorem cancel_lost_reply_never_marks_cancelled (st : CancelState) :
+/-- Lost cancel reply on non-terminal state ALWAYS stays unknown and NEVER marks the local record cancelled or removable. -/
+theorem cancel_lost_reply_never_marks_cancelled (st : CancelState)
+    (hNonTerm : st ≠ .cancelled ∧ st ≠ .terminalPreserved) :
     decideCancelStep { state := st, event := .cancelReplyLost } =
-      { nextState := .cancelUnknown, markRecordCancelled := false, allowRemoveRecord := false, label := "unknown", errorCode := "cancel_outcome_unknown" } := rfl
+      { nextState := .cancelUnknown, markRecordCancelled := false, allowRemoveRecord := false, label := "unknown", errorCode := "cancel_outcome_unknown" } := by
+  cases st with
+  | active => rfl
+  | cancelling => rfl
+  | cancelUnknown => rfl
+  | cancelled => exact False.elim (hNonTerm.1 rfl)
+  | terminalPreserved => exact False.elim (hNonTerm.2 rfl)
 
-/-- Local record is marked cancelled ONLY when the platform explicitly confirmed `"cancelled"`. -/
+/-- Terminal cancel states (`cancelled` / `terminalPreserved`) are preserved against re-entry. -/
+theorem cancel_terminal_preserved_against_reentry (ev : CancelEvent) :
+    (decideCancelStep { state := .cancelled, event := ev }).nextState = .cancelled
+    ∧ (decideCancelStep { state := .terminalPreserved, event := ev }).nextState = .terminalPreserved := by
+  exact ⟨rfl, rfl⟩
+
+/-- Local record is marked cancelled ONLY when already `cancelled` or when the platform explicitly confirmed `"cancelled"`. -/
 theorem cancel_only_platform_cancelled_marks_cancelled (inp : CancelStepInput)
     (h : (decideCancelStep inp).markRecordCancelled = true) :
-    (∃ tp, inp.event = .cancelConfirmed "cancelled" tp) ∨ inp.event = .lookupObserved "admitted" "cancelled" := by
-  cases he : inp.event with
-  | cancelReplyLost => simp [decideCancelStep, he] at h
-  | cancelRejected e => simp [decideCancelStep, he] at h
-  | cancelConfirmed ps tp =>
-      by_cases hps : ps == "cancelled"
-      · left; exact ⟨tp, by rw [beq_iff_eq.mp hps]⟩
-      · simp [decideCancelStep, he, hps] at h
-        split at h
-        · simp at h
-        · split at h
-          · simp at h
-          · split at h <;> simp at h
-  | lookupObserved ls ps =>
-      by_cases hls : ls == "admitted"
-      · have hls_eq : ls = "admitted" := beq_iff_eq.mp hls
-        by_cases hps : ps == "cancelled"
-        · right; rw [hls_eq, beq_iff_eq.mp hps]
-        · simp [decideCancelStep, he, hls_eq, hps] at h
-          split at h
-          · simp at h
-          · split at h
+    inp.state = .cancelled ∨ (∃ tp, inp.event = .cancelConfirmed "cancelled" tp) ∨ inp.event = .lookupObserved "admitted" "cancelled" := by
+  cases hst : inp.state with
+  | cancelled => left; rfl
+  | terminalPreserved => simp [decideCancelStep, hst] at h
+  | active | cancelling | cancelUnknown =>
+      right
+      cases he : inp.event with
+      | cancelReplyLost => simp [decideCancelStep, hst, he] at h
+      | cancelRejected e => simp [decideCancelStep, hst, he] at h
+      | cancelConfirmed ps tp =>
+          by_cases hps : ps == "cancelled"
+          · left; exact ⟨tp, by rw [beq_iff_eq.mp hps]⟩
+          · simp [decideCancelStep, hst, he, hps] at h
+            split at h
             · simp at h
             · split at h
               · simp at h
               · split at h <;> simp at h
-      · have hne : (ls != "admitted") = true := by simp [bne, hls]
-        simp [decideCancelStep, he, hne] at h
+      | lookupObserved ls ps =>
+          by_cases hls : ls == "admitted"
+          · have hls_eq : ls = "admitted" := beq_iff_eq.mp hls
+            by_cases hps : ps == "cancelled"
+            · right; rw [hls_eq, beq_iff_eq.mp hps]
+            · simp [decideCancelStep, hst, he, hls_eq, hps] at h
+              split at h
+              · simp at h
+              · split at h
+                · simp at h
+                · split at h
+                  · simp at h
+                  · split at h <;> simp at h
+          · have hne : (ls != "admitted") = true := by simp [bne, hls]
+            simp [decideCancelStep, hst, he, hne] at h
 
 /-- Absent/unknown lookup without a receipt ALWAYS yields statusWord `"unknown"`. -/
 theorem observe_non_admitted_without_receipt_is_unknown (ls ps rts : String) (rps : Bool)

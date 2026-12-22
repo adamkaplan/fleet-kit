@@ -94,6 +94,8 @@ def translate_floor_workspec(
         correlation_id=("issue-" + str(args.issue)) if getattr(args, "issue", None) is not None else None,
         catalog_path=cat_path,
     )
+    if transport_kind in ("http", "child_file"):
+        spec.pop("client_label", None)
     if transport_kind == "http":
         envelope = make_http_envelope(spec)
     elif transport_kind == "queue":

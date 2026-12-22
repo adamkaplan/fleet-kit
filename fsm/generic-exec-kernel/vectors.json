@@ -1416,6 +1416,33 @@
         "summary": "no answer provided",
         "truncated": false
       }
+    },
+    {
+      "id": "summary-missing-verified-defaults-false",
+      "method": "exec.format_summary",
+      "params": {
+        "has_answer": true,
+        "raw_summary": "unverified text should not pass"
+      },
+      "expected": {
+        "summary": "unverified result (no verified answer)",
+        "truncated": false
+      }
+    },
+    {
+      "id": "cancel-terminal-cancelled-preserved-on-reentry",
+      "method": "exec.cancel_step",
+      "params": {
+        "state": "cancelled",
+        "event": "cancel_reply_lost"
+      },
+      "expected": {
+        "next_state": "cancelled",
+        "mark_record_cancelled": true,
+        "allow_remove_record": true,
+        "label": "cancelled",
+        "error_code": ""
+      }
     }
   ]
 }

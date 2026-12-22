@@ -389,8 +389,8 @@ private def handleArtifactReadAuth (p : Json) : Except String Json := do
   ])
 
 private def handleFormatSummary (p : Json) : Except String Json := do
-  let hasAnswer := (p.getObjValAs? Bool "has_answer").toOption.getD true
-  let verified := (p.getObjValAs? Bool "verified").toOption.getD true
+  let hasAnswer := (p.getObjValAs? Bool "has_answer").toOption.getD false
+  let verified := (p.getObjValAs? Bool "verified").toOption.getD false
   let rawSummary := (p.getObjValAs? String "raw_summary").toOption.getD ""
   let maxChars := (p.getObjValAs? Nat "max_chars").toOption.getD 1000
   let dec := decideSummary { hasAnswer, verified, rawSummary, maxChars }
