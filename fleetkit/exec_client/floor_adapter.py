@@ -88,7 +88,7 @@ def build_exec_queue_transport(*, env=None, azure_token_provider=None, **kwargs)
     )
 
 
-def build_exec_transport(*, token_provider=None, auth_scheme: str = "Bearer", env=None, azure_token_provider=None, **kwargs):
+def build_exec_transport(*, token_provider=None, auth_scheme: str = "bearer", env=None, azure_token_provider=None, **kwargs):
     """Build the configured generic execution transport (`queue` or `http`); fails closed on conflict or disabled."""
     mode = resolve_exec_transport_mode(env=env)
     if mode == "queue":

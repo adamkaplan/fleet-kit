@@ -228,13 +228,17 @@ class TestExecQueueCliWiring(Base):
         with tempfile.TemporaryDirectory() as td:
             state_dir = Path(td)
             (state_dir / "cloud").mkdir(parents=True, exist_ok=True)
-            # Save a cloud record matching the submitted work
+            # Save a cloud record with work_id="" (real queue launch before Floor dequeue) -> must match by exec_idempotency_key!
             work_id = "wrk_0123456789abcdef01234567"
             idem_key = "k-e2e-1"
             (state_dir / "cloud" / "ct-smoke.json").write_text(
-                json.dumps({"worker": "ct-smoke", "backend": "floor", "exec_transport": "queue", "work_id": work_id, "exec_idempotency_key": idem_key, "reports_to": "req-agent"}) + "\n",
+                json.dumps({"worker": "ct-smoke", "backend": "floor", "exec_transport": "queue", "work_id": "", "exec_idempotency_key": idem_key, "reports_to": "req-agent"}) + "\n",
                 encoding="utf-8",
             )
+            # Also verify check_floor_admission admits caretaker & policy-auditor under CW_FLOOR_EXEC_QUEUE=1
+            with mock.patch.dict(os.environ, {"CW_FLOOR_EXEC_QUEUE": "1", "CW_FLOOR_REPOS": "adamkaplan/fleet-kit", "CW_REMOTE_BACKEND": "floor"}):
+                for role in ("caretaker", "policy-auditor"):
+                    self.cf.check_floor_admission(types.SimpleNamespace(role=role, agent=role, stack=False), "adamkaplan/fleet-kit", "brief", {"land_repos": ["adamkaplan/fleet-kit"]})
             env = {
                 "CW_FLOOR_EXEC_QUEUE": "1",
                 "CW_FLOOR_QUEUE_URL": fake.queue_url,

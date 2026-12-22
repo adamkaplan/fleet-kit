@@ -490,13 +490,14 @@ def check_floor_admission(args, repo, brief, config):
         raise Refusal("refused: %s lands through pull requests and gates (not in land_repos): Floor only supports spire land repositories until a "
                       "PR-and-gates workflow exists; nothing was created" % repo)
     agent, text = getattr(args, "agent", None), str(brief or "")
-    if generic_roles_enabled() and not exec_http_enabled():
+    exec_mode = exec_transport_mode()
+    if generic_roles_enabled() and exec_mode == "legacy":
         raise Refusal(
-            "refused: %s routes to Floor with CW_FLOOR_GENERIC_ROLES=1 without CW_FLOOR_EXEC_HTTP=1 "
-            "(refusing fallback to wider legacy Floor author authority); enable CW_FLOOR_EXEC_HTTP=1 or unset CW_FLOOR_GENERIC_ROLES; nothing was created"
+            "refused: %s routes to Floor with CW_FLOOR_GENERIC_ROLES=1 without CW_FLOOR_EXEC_HTTP=1 or CW_FLOOR_EXEC_QUEUE=1 "
+            "(refusing fallback to wider legacy Floor author authority); enable CW_FLOOR_EXEC_QUEUE=1 / CW_FLOOR_EXEC_HTTP=1 or unset CW_FLOOR_GENERIC_ROLES; nothing was created"
             % repo
         )
-    if exec_http_enabled():
+    if exec_mode in ("http", "queue"):
         if getattr(args, "stack", False) or re.search(r"^\s*NEEDS:\s*docker\s*$", text, re.I | re.M):
             raise Refusal("refused: %s routes to Floor: --stack and NEEDS: docker are not valid for an ACA sandbox; nothing was created" % repo)
         from fleetkit.exec_client import RoleCatalogError, resolve_role
@@ -872,7 +873,7 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
         return D["H"]["EXIT_OK"]
 
     _verify_exec_kernel()
-    token_provider, auth_scheme = (_exec_http_token_and_scheme() if exec_mode == "http" else (None, "Bearer"))
+    token_provider, auth_scheme = (_exec_http_token_and_scheme() if exec_mode == "http" else (None, "bearer"))
     try:
         exec_transport = build_exec_transport(token_provider=token_provider, auth_scheme=auth_scheme, env=env_of())
     except (TransportError, CodecError) as err:
@@ -1123,7 +1124,7 @@ def _exec_http_lifecycle_transport(env=None):
     from fleetkit.exec_client.floor_adapter import build_exec_transport, resolve_exec_transport_mode
     source = _ensure_floor_settings(env)
     mode = resolve_exec_transport_mode(source)
-    token_provider, auth_scheme = (_exec_http_token_and_scheme(source) if mode == "http" else (None, "Bearer"))
+    token_provider, auth_scheme = (_exec_http_token_and_scheme(source) if mode == "http" else (None, "bearer"))
     tr = build_exec_transport(token_provider=token_provider, auth_scheme=auth_scheme, env=source)
     owner, supervisor_id = _exec_supervisor_identity(source)
     sup_store = None
@@ -1141,12 +1142,12 @@ def _exec_http_lifecycle_transport(env=None):
 
 def _read_floor(args, record):
     if is_exec_http(record):
-        from fleetkit.exec_client.floor_adapter import resolve_exec_transport_mode
-        if resolve_exec_transport_mode(_ensure_floor_settings()) == "legacy":
-            require_legacy_floor_record(record, "read/observe", args.name)
         from fleetkit.core.kernel_client import KernelError
         from fleetkit.exec_client import CodecError, TransportError, observe_http_work
+        from fleetkit.exec_client.floor_adapter import resolve_exec_transport_mode
         try:
+            if resolve_exec_transport_mode(_ensure_floor_settings()) == "legacy":
+                require_legacy_floor_record(record, "read/observe", args.name)
             tr, sup_store, owner, supervisor_id = _exec_http_lifecycle_transport()
             obs = observe_http_work(
                 transport=tr,
@@ -1194,8 +1195,16 @@ def _status_floor(records):
                "idle_deadline": record.get("idle_deadline"), "hard_deadline": record.get("hard_deadline")}
         if is_exec_http(record):
             row["exec_transport"] = record.get("exec_transport") or "http"
+            from fleetkit.exec_client import TransportError
             from fleetkit.exec_client.floor_adapter import resolve_exec_transport_mode
-            if resolve_exec_transport_mode(_ensure_floor_settings()) == "legacy":
+            try:
+                _mode = resolve_exec_transport_mode(_ensure_floor_settings())
+            except TransportError as err:
+                row["state"] = "unknown"
+                lines.append("      cloud %s: Floor exec_transport=%s (%s)" % (record["worker"], row["exec_transport"], scrub(err, 120)))
+                rows.append(row)
+                continue
+            if _mode == "legacy":
                 row["state"] = "exec_http_unsupported"
                 lines.append("      cloud %s: Floor exec_transport=%s session %s (observe is not supported yet)" % (record["worker"], row["exec_transport"], record.get("session")))
                 rows.append(row)
@@ -1241,8 +1250,13 @@ def _retire_floor(args, runner, now, record):
     H = D["H"]
     LaunchError = H["LaunchError"]
     if is_exec_http(record):
+        from fleetkit.exec_client import TransportError
         from fleetkit.exec_client.floor_adapter import resolve_exec_transport_mode
-        if resolve_exec_transport_mode(_ensure_floor_settings()) == "legacy":
+        try:
+            _mode = resolve_exec_transport_mode(_ensure_floor_settings())
+        except TransportError as err:
+            raise LaunchError("%s: %s; the record is unchanged" % (args.name, scrub(err, 120))) from None
+        if _mode == "legacy":
             require_legacy_floor_record(record, "retire/cancel", args.name)
         engine, state, _ = H["build_engine"](runner, now, "cli")
         kind = H["gates_caller_kind"](runner, now)
@@ -1382,12 +1396,12 @@ def rollback_to_pane(state, name, pane_id, cancel_fn=None):
     """Rollback of a cloud orchestrator to a local pane: cancel its Floor session, remove the record once retired, name the pane."""
     record = D["load_record"](state, name)
     if record is not None and is_exec_http(record):
-        from fleetkit.exec_client.floor_adapter import resolve_exec_transport_mode
-        if cancel_fn is None and resolve_exec_transport_mode(_ensure_floor_settings()) == "legacy":
-            return {"worker": name, "pane": pane_id, "rolled_back": False, "error": "cancel is not supported yet for exec_transport=%s" % (record.get("exec_transport") or "http")}
         from fleetkit.core.kernel_client import KernelError
         from fleetkit.exec_client import CodecError, TransportError, cancel_http_work, reconcile_cancel_http_work
+        from fleetkit.exec_client.floor_adapter import resolve_exec_transport_mode
         try:
+            if cancel_fn is None and resolve_exec_transport_mode(_ensure_floor_settings()) == "legacy":
+                return {"worker": name, "pane": pane_id, "rolled_back": False, "error": "cancel is not supported yet for exec_transport=%s" % (record.get("exec_transport") or "http")}
             if cancel_fn is not None:
                 res = cancel_fn(record)
             else:
@@ -2850,14 +2864,18 @@ class ExecSupervisorRunner:
         except (FloorError, OSError, ValueError) as err:
             print("exec_supervisor: failed to save pending artifacts (%s)" % scrub(err, 120), file=sys.stderr)
 
-    def _lookup_record_for_work(self, work_id):
+    def _lookup_record_for_work(self, work_id, idempotency_key=None):
         try:
             reader = D["read_records_bounded"]
             records = (reader(self.state_dir) or {}).get("records") or []
         except Exception:
             records = []
         for rec in records:
-            if isinstance(rec, dict) and rec.get("work_id") == work_id:
+            if not isinstance(rec, dict):
+                continue
+            if work_id and rec.get("work_id") == work_id:
+                return rec
+            if idempotency_key and rec.get("exec_idempotency_key") == idempotency_key:
                 return rec
         return None
 
@@ -2957,7 +2975,7 @@ class ExecSupervisorRunner:
         if rem_s <= 0.05:
             return {"enabled": True, "error": "tick_budget_exhausted", "delivered": 0, "acked": []}
         try:
-            token_provider, auth_scheme = (_exec_http_token_and_scheme(source) if mode == "http" else (None, "Bearer"))
+            token_provider, auth_scheme = (_exec_http_token_and_scheme(source) if mode == "http" else (None, "bearer"))
             exec_transport = build_exec_transport(
                 token_provider=token_provider,
                 env=source,
@@ -3029,7 +3047,7 @@ class ExecSupervisorRunner:
             disp = _exec_outcome_to_disposition(rcpt)
             if not disp:
                 return ""
-            record = runner_self._lookup_record_for_work(rcpt.get("work_id"))
+            record = runner_self._lookup_record_for_work(rcpt.get("work_id"), idempotency_key=rcpt.get("idempotency_key"))
             raw_boss = (record or {}).get("reports_to")
             reports_to = raw_boss.strip() if isinstance(raw_boss, str) and raw_boss.strip() else ""
             issue = (record or {}).get("issue")
