@@ -625,8 +625,8 @@ class TestGenericExecClient(Base):
             with self.assertRaises(_Refusal):
                 cf.check_floor_admission(args_pa, "acme-org/widget-service", ASCII_BRIEF, {})
 
-        # When CW_FLOOR_GENERIC_ROLES is ON, "policy-auditor" is admitted and translates to canonical workspec.v1
-        with mock.patch.dict(os.environ, {"CW_REMOTE_BACKEND": "floor", "CW_FLOOR_GENERIC_ROLES": "1"}):
+        # When CW_FLOOR_GENERIC_ROLES and CW_FLOOR_EXEC_HTTP are ON, "policy-auditor" is admitted and translates to canonical workspec.v1
+        with mock.patch.dict(os.environ, {"CW_REMOTE_BACKEND": "floor", "CW_FLOOR_GENERIC_ROLES": "1", "CW_FLOOR_EXEC_HTTP": "1"}):
             cf.check_floor_admission(args_pa, "acme-org/widget-service", ASCII_BRIEF, {})
             spec, env = cf.translate_floor_workspec(
                 args_pa, ASCII_BRIEF, "acme-org/widget-service", base="main",
@@ -667,7 +667,7 @@ class TestGenericExecClient(Base):
         )
 
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(
-            os.environ, {"CW_REMOTE_BACKEND": "floor", "CW_FLOOR_GENERIC_ROLES": "1"}
+            os.environ, {"CW_REMOTE_BACKEND": "floor", "CW_FLOOR_GENERIC_ROLES": "1", "CW_FLOOR_EXEC_HTTP": "1"}
         ):
             sub_store = ec.SubmissionStore(Path(td) / "submissions.json")
             rec_store = ec.ReceiptStore(Path(td) / "receipts.json")

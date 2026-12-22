@@ -322,17 +322,42 @@ def check_delegated_child_against_parent(
     parent_grant = parent_context.get("effective_grant") if isinstance(parent_context.get("effective_grant"), dict) else parent_context
     eff = effective_parent_child_ceiling(parent_grant)
     p_deleg = parent_grant.get("delegation") or {}
-    now_s = int(parent_context.get("now_epoch_s") or 0)
-    p_deadline = int(parent_grant.get("deadline_epoch_s") or child_spec["limits"]["deadline_epoch_s"])
-    rem_timeout = int(parent_context.get("remaining_timeout_seconds") or max(0, p_deadline - now_s))
+    now_s = int(parent_context["now_epoch_s"]) if parent_context.get("now_epoch_s") is not None else 0
+    p_deadline = int(parent_grant["deadline_epoch_s"]) if parent_grant.get("deadline_epoch_s") is not None else int(child_spec["limits"]["deadline_epoch_s"])
+    rem_timeout = (
+        int(parent_context["remaining_timeout_seconds"])
+        if parent_context.get("remaining_timeout_seconds") is not None
+        else max(0, p_deadline - now_s)
+    )
+    allowed_repos = (
+        list(parent_context["allowed_repos"])
+        if parent_context.get("allowed_repos") is not None
+        else ([parent_grant["repo"]] if parent_grant.get("repo") else [child_spec["target"]["repo"]])
+    )
+    rem_seats = (
+        int(parent_context["remaining_seats"])
+        if parent_context.get("remaining_seats") is not None
+        else (
+            int(parent_grant["max_seats"])
+            if parent_grant.get("max_seats") is not None
+            else int(child_spec["limits"]["max_seats"])
+        )
+    )
+    max_inflight = int(parent_context["max_inflight"]) if parent_context.get("max_inflight") is not None else 100
+    cur_inflight = int(parent_context["current_inflight"]) if parent_context.get("current_inflight") is not None else 0
+    max_brief_bytes = (
+        int(parent_grant["max_brief_bytes"])
+        if parent_grant.get("max_brief_bytes") is not None
+        else int(child_spec["limits"]["max_brief_bytes"])
+    )
     auth_origin = {
         "origin": "delegated",
         "caller_id": str(parent_context.get("caller_id") or ""),
         "owner": str(parent_context.get("owner") or "local-parent"),
         "parent_work_id": str(parent_context.get("parent_work_id") or parent_context.get("work_id") or "wrk_parent"),
         "parent_state": str(parent_context.get("parent_state") or "running"),
-        "allowed_supervisors": list(parent_context.get("allowed_supervisors") or []),
-        "allowed_repos": list(parent_context.get("allowed_repos") or ([parent_grant["repo"]] if parent_grant.get("repo") else [child_spec["target"]["repo"]])),
+        "allowed_supervisors": list(parent_context["allowed_supervisors"]) if parent_context.get("allowed_supervisors") is not None else [],
+        "allowed_repos": allowed_repos,
         "allowed_landing_destinations": list(eff["allowed_landing_destinations"]),
         "grant_ceiling": {
             "effect_class": eff["effect_class"],
@@ -349,10 +374,10 @@ def check_delegated_child_against_parent(
             "min_proof_requirement": str(parent_grant.get("min_proof_requirement") or "turn_evidence"),
             "deadline_epoch_s": p_deadline,
             "remaining_timeout_seconds": rem_timeout,
-            "remaining_seats": int(parent_context.get("remaining_seats") or parent_grant.get("max_seats") or child_spec["limits"]["max_seats"]),
-            "max_inflight": int(parent_context.get("max_inflight") or 100),
-            "current_inflight": int(parent_context.get("current_inflight") or 0),
-            "max_brief_bytes": int(parent_grant.get("max_brief_bytes") or child_spec["limits"]["max_brief_bytes"]),
+            "remaining_seats": rem_seats,
+            "max_inflight": max_inflight,
+            "current_inflight": cur_inflight,
+            "max_brief_bytes": max_brief_bytes,
         },
         "now_epoch_s": now_s,
     }

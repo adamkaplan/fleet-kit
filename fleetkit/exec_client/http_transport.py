@@ -62,6 +62,63 @@ DEFAULT_BACKOFF_CAP_S = 2.0
 _RETRYABLE_HTTP_STATUS = frozenset({429, 502, 503, 504})
 _DEFINITE_REJECT_HTTP_STATUS = frozenset({400, 403, 409, 429})
 _AUTH_SCHEMES = frozenset({"bearer", "switchboard"})
+_REGISTRATION_CONFLICT_CODES = frozenset({
+    "supervisor_already_registered",
+    "stale_supervisor_generation",
+    "registration_conflict",
+})
+
+
+def classify_http_status(status_code: int, *, operation: str, error_code: str = "") -> dict:
+    """Single shared HTTP answer classifier used by admit, cancel, register, lookup, pending, ack, and artifact fetch.
+
+    - 401 -> `auth_expired` (`sign_in_required`): nothing lost, nothing marked final, auto-resumes after sign-in.
+    - 403 -> `forbidden` (`caller_not_allowed` or server code): clear message, never permanently disables daemon loop.
+    - 429 / 5xx -> `transient`: wait and try again, never permanently disables daemon loop.
+    - 409 on `register` with a real registration conflict -> `registration_conflict` (`permanent_disable=True`).
+    """
+    code = int(status_code or 0)
+    err = (error_code or "").strip()
+    if code == 401:
+        return {
+            "kind": "auth_expired",
+            "error_code": "sign_in_required",
+            "message": "sign in again (HTTP 401); nothing was lost and work will resume once sign-in is refreshed",
+            "retryable": True,
+            "permanent_disable": False,
+        }
+    if code == 403:
+        return {
+            "kind": "forbidden",
+            "error_code": err or "caller_not_allowed",
+            "message": f"caller is not allowed (HTTP 403, {err or 'caller_not_allowed'})",
+            "retryable": True,
+            "permanent_disable": False,
+        }
+    if code == 429 or code >= 500 or code == 0:
+        fallback = "rate_limited" if code == 429 else ("transport_io_error" if code == 0 else "upstream_unavailable")
+        return {
+            "kind": "transient",
+            "error_code": err or fallback,
+            "message": f"{operation} temporarily unavailable (HTTP {code})",
+            "retryable": True,
+            "permanent_disable": False,
+        }
+    if operation == "register" and code == 409 and (not err or err in _REGISTRATION_CONFLICT_CODES):
+        return {
+            "kind": "registration_conflict",
+            "error_code": err or "supervisor_already_registered",
+            "message": f"supervisor registration conflict ({err or 'supervisor_already_registered'})",
+            "retryable": False,
+            "permanent_disable": True,
+        }
+    return {
+        "kind": "client_rejected",
+        "error_code": err or ("not_found" if code == 404 else "transport_http_error"),
+        "message": f"{operation} refused with HTTP {code}",
+        "retryable": False,
+        "permanent_disable": False,
+    }
 
 
 class TransportError(Exception):
@@ -338,6 +395,18 @@ class ExecHttpTransport:
                 "reason": err.code,
             }
 
+        if status == 401:
+            cls = classify_http_status(status, operation="admit", error_code=_extract_error_code(raw))
+            return {
+                "outcome": "auth_expired",
+                "status_code": status,
+                "decision": "reject",
+                "work_id": "",
+                "state": "not_submitted",
+                "error_code": cls["error_code"],
+                "reason": cls["message"],
+            }
+
         try:
             parsed = parse_strict_json(raw)
         except CodecError:
@@ -424,8 +493,8 @@ class ExecHttpTransport:
         encoded_key = urllib.parse.quote(key, safe="._-:")
         status, raw = self._request_idempotent("GET", f"/v1/work/admissions/by-key/{encoded_key}")
         if status != 200:
-            err_code = _extract_error_code(raw) or "transport_http_error"
-            raise TransportError(err_code, f"lookup failed with HTTP {status}", status_code=status)
+            cls = classify_http_status(status, operation="lookup", error_code=_extract_error_code(raw))
+            raise TransportError(cls["error_code"], cls["message"], status_code=status)
         parsed = parse_strict_json(raw)
         return validate_lookup_response(parsed)
 
@@ -454,6 +523,9 @@ class ExecHttpTransport:
                 "error_code": "cancel_outcome_unknown",
                 "reason": err.code,
             }
+        if status == 401:
+            cls = classify_http_status(status, operation="cancel", error_code=_extract_error_code(raw))
+            raise TransportError(cls["error_code"], cls["message"], status_code=status)
         try:
             parsed = validate_cancel_response(parse_strict_json(raw))
         except CodecError:
@@ -517,8 +589,8 @@ class ExecHttpTransport:
             path = f"{path}?supervisor_id={urllib.parse.quote(sup, safe='')}"
         status, raw = self._request_idempotent("GET", path)
         if status != 200:
-            err_code = _extract_error_code(raw) or "transport_http_error"
-            raise TransportError(err_code, f"fetch pending receipts failed with HTTP {status}", status_code=status)
+            cls = classify_http_status(status, operation="pending", error_code=_extract_error_code(raw))
+            raise TransportError(cls["error_code"], cls["message"], status_code=status)
         parsed = parse_strict_json(raw)
         if not isinstance(parsed, dict) or not isinstance(parsed.get("receipts"), list):
             raise CodecError("missing_required_field", "pending receipts response missing receipts list")
@@ -573,8 +645,8 @@ class ExecHttpTransport:
             max_response_bytes=limit,
         )
         if status != 200:
-            err_code = _extract_error_code(raw) or ("not_found" if status == 404 else "transport_http_error")
-            raise TransportError(err_code, f"artifact fetch failed with HTTP {status}", status_code=status)
+            cls = classify_http_status(status, operation="artifact", error_code=_extract_error_code(raw))
+            raise TransportError(cls["error_code"], cls["message"], status_code=status)
         if len(raw) != expected_bytes or hashlib.sha256(raw).hexdigest() != expected_sha256:
             raise CodecError("invalid_brief_digest", "fetched artifact sha256 or byte length mismatch")
         return raw
@@ -616,6 +688,35 @@ class ExecHttpTransport:
                 "active_generation": 0,
                 "error_code": err.code,
                 "status_code": err.status_code,
+            }
+        if status != 200:
+            parsed_err = _extract_error_code(raw)
+            cls = classify_http_status(status, operation="register", error_code=parsed_err)
+            cur_gen = 0
+            owner_val = ""
+            try:
+                p_err = parse_strict_json(raw)
+                if isinstance(p_err, dict):
+                    owner_val = str(p_err.get("owner") or "")
+                    cg = p_err.get("active_generation", 0)
+                    if not isinstance(cg, bool) and isinstance(cg, int) and cg >= 0:
+                        cur_gen = cg
+                elif status >= 500:
+                    raise TransportError(cls["error_code"], cls["message"], status_code=status)
+            except CodecError:
+                if status >= 500 or not raw.strip():
+                    raise TransportError(cls["error_code"], cls["message"], status_code=status) from None
+            return {
+                "registered": False,
+                "decision": "reject",
+                "owner": owner_val,
+                "supervisor_id": supervisor_id,
+                "active_generation": cur_gen,
+                "error_code": cls["error_code"],
+                "status_code": status,
+                "permanent_disable": cls["permanent_disable"],
+                "kind": cls["kind"],
+                "message": cls["message"],
             }
         try:
             parsed = parse_strict_json(raw)
@@ -702,6 +803,9 @@ class ExecHttpTransport:
         )
         body_bytes = _encode_json_bounded(envelope, self._max_request_bytes)
         status, raw = self._request_idempotent("POST", "/v1/work/receipts/ack", body_bytes=body_bytes)
+        if status in (401, 403, 429) or status >= 500:
+            cls = classify_http_status(status, operation="ack", error_code=_extract_error_code(raw))
+            raise TransportError(cls["error_code"], cls["message"], status_code=status)
         try:
             parsed = parse_strict_json(raw)
         except CodecError:
@@ -788,6 +892,15 @@ class ExecHttpClient:
                 "decision": dec,
                 "http_called": True,
                 "work_id": dec["work_id"],
+                "spec_sha256": spec_sha,
+                "http": res,
+            }
+        if res["outcome"] == "auth_expired":
+            dec = self.store.step(domain_key, spec_sha, "retryable_rejected", error_code=res["error_code"])
+            return {
+                "decision": dec,
+                "http_called": True,
+                "work_id": "",
                 "spec_sha256": spec_sha,
                 "http": res,
             }

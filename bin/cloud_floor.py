@@ -477,7 +477,13 @@ def check_floor_admission(args, repo, brief, config):
         raise Refusal("refused: %s lands through pull requests and gates (not in land_repos): Floor only supports spire land repositories until a "
                       "PR-and-gates workflow exists; nothing was created" % repo)
     agent, text = getattr(args, "agent", None), str(brief or "")
-    if generic_roles_enabled() or exec_http_enabled():
+    if generic_roles_enabled() and not exec_http_enabled():
+        raise Refusal(
+            "refused: %s routes to Floor with CW_FLOOR_GENERIC_ROLES=1 without CW_FLOOR_EXEC_HTTP=1 "
+            "(refusing fallback to wider legacy Floor author authority); enable CW_FLOOR_EXEC_HTTP=1 or unset CW_FLOOR_GENERIC_ROLES; nothing was created"
+            % repo
+        )
+    if exec_http_enabled():
         if getattr(args, "stack", False) or re.search(r"^\s*NEEDS:\s*docker\s*$", text, re.I | re.M):
             raise Refusal("refused: %s routes to Floor: --stack and NEEDS: docker are not valid for an ACA sandbox; nothing was created" % repo)
         from fleetkit.exec_client import RoleCatalogError, resolve_role
@@ -723,6 +729,24 @@ def _record_exec_spec_work_id(state, domain_key, work_id):
     except (FloorError, OSError, ValueError):
         pass
 
+def _remove_exec_spec(state, domain_key):
+    """Remove a cached spec entry after permanent rejection or retryable auth/429 rejection (never on indeterminate/admitted)."""
+    if not domain_key:
+        return
+    path = os.path.join(str(state), "exec-spec-cache.json")
+    if not os.path.exists(path):
+        return
+    try:
+        with _ExecSpecCacheLock(state):
+            doc = _read_safe_json_obj(path, max_bytes=_EXEC_SPEC_CACHE_MAX_BYTES)
+            if not isinstance(doc, dict) or not isinstance(doc.get("specs"), dict):
+                return
+            if domain_key in doc["specs"]:
+                del doc["specs"][domain_key]
+                _write_private(path, json.dumps(doc, sort_keys=True))
+    except (FloorError, OSError, ValueError):
+        pass
+
 def _prune_acked_exec_specs(state, acked_work_ids):
     """Remove `exec-spec-cache.json` entries ONLY for works that have finished and been remotely acknowledged."""
     wanted = {str(w) for w in (acked_work_ids or ()) if w}
@@ -870,9 +894,13 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
             dec = submitted["decision"]
             next_state = dec.get("next_state")
             err_code = dec.get("error_code") or ""
+            if next_state in ("rejected", "not_submitted"):
+                _remove_exec_spec(state, domain_key)
             if dec.get("action") == "reject" or err_code:
                 if next_state == "indeterminate":
                     raise D["CloudError"]("Floor: submission %s is indeterminate (lost reply; never resent; re-run launch to reconcile)" % idem_key)
+                if err_code == "sign_in_required":
+                    raise D["CloudError"]("Floor: sign in again (HTTP 401); nothing was lost and the worker name is free to retry")
                 raise D["CloudError"]("Floor: admission rejected (%s)" % scrub(err_code or "rejected", 80))
             work_id = submitted.get("work_id") or dec.get("work_id") or ""
             if next_state == "indeterminate":
@@ -1055,7 +1083,6 @@ _PERMANENT_ARTIFACT_ERRORS = frozenset({
     "invalid_brief_digest",
     "response_too_large",
     "unknown_field",
-    "unauthorized_origin",
     "no_artifact",
 })
 _EXEC_ARTIFACT_MAX_ATTEMPTS = 6
@@ -1063,11 +1090,21 @@ _EXEC_ARTIFACT_MAX_AGE_S = 24 * 3600
 _EXEC_ARTIFACT_FETCH_TIMEOUT_S = 1.5
 
 
+def _ensure_floor_settings(env=None):
+    """ONE shared settings loader for every Floor CLI/lifecycle command: applies cloud.env when `env` is None."""
+    if env is None:
+        use_settings = D.get("use_settings") if isinstance(D, dict) else None
+        if callable(use_settings):
+            use_settings()
+        return env_of()
+    return env
+
+
 def _exec_http_lifecycle_transport(env=None):
     """Build `(ExecHttpTransport, SupervisorReceiptStore|None, owner, supervisor_id)` when `CW_FLOOR_EXEC_HTTP` is on."""
     from fleetkit.exec_client import SupervisorReceiptStore
     from fleetkit.exec_client.floor_adapter import build_exec_http_transport
-    source = env_of() if env is None else env
+    source = _ensure_floor_settings(env)
     token_provider, auth_scheme = _exec_http_token_and_scheme(source)
     tr = build_exec_http_transport(token_provider=token_provider, auth_scheme=auth_scheme, env=source)
     owner, supervisor_id = _exec_supervisor_identity(source)
@@ -1087,7 +1124,7 @@ def _exec_http_lifecycle_transport(env=None):
 def _read_floor(args, record):
     if is_exec_http(record):
         from fleetkit.exec_client.floor_adapter import exec_http_transport_enabled
-        if not exec_http_transport_enabled(env_of()):
+        if not exec_http_transport_enabled(_ensure_floor_settings()):
             require_legacy_floor_record(record, "read/observe", args.name)
         from fleetkit.core.kernel_client import KernelError
         from fleetkit.exec_client import CodecError, TransportError, observe_http_work
@@ -1140,7 +1177,7 @@ def _status_floor(records):
         if is_exec_http(record):
             row["exec_transport"] = "http"
             from fleetkit.exec_client.floor_adapter import exec_http_transport_enabled
-            if not exec_http_transport_enabled(env_of()):
+            if not exec_http_transport_enabled(_ensure_floor_settings()):
                 row["state"] = "exec_http_unsupported"
                 lines.append("      cloud %s: Floor exec_transport=http session %s (observe is not supported yet)" % (record["worker"], record.get("session")))
                 rows.append(row)
@@ -1187,7 +1224,7 @@ def _retire_floor(args, runner, now, record):
     LaunchError = H["LaunchError"]
     if is_exec_http(record):
         from fleetkit.exec_client.floor_adapter import exec_http_transport_enabled
-        if not exec_http_transport_enabled(env_of()):
+        if not exec_http_transport_enabled(_ensure_floor_settings()):
             require_legacy_floor_record(record, "retire/cancel", args.name)
         engine, state, _ = H["build_engine"](runner, now, "cli")
         kind = H["gates_caller_kind"](runner, now)
@@ -1328,7 +1365,7 @@ def rollback_to_pane(state, name, pane_id, cancel_fn=None):
     record = D["load_record"](state, name)
     if record is not None and is_exec_http(record):
         from fleetkit.exec_client.floor_adapter import exec_http_transport_enabled
-        if cancel_fn is None and not exec_http_transport_enabled(env_of()):
+        if cancel_fn is None and not exec_http_transport_enabled(_ensure_floor_settings()):
             return {"worker": name, "pane": pane_id, "rolled_back": False, "error": "cancel is not supported yet for exec_transport=http"}
         from fleetkit.core.kernel_client import KernelError
         from fleetkit.exec_client import CodecError, TransportError, cancel_http_work, reconcile_cancel_http_work
@@ -2298,11 +2335,13 @@ def floor_watch_sync(state_dir, records, engine=None):
     live_rows = []
     sdir_key = str(state_dir)
     for record in list(records):
-        if not isinstance(record, dict) or record.get("backend") != "floor" or is_exec_http(record):
+        if not isinstance(record, dict) or record.get("backend") != "floor":
             continue
         for kid in (record.get("work_id"), record.get("session")):
             if kid:
                 known.add(kid)
+        if is_exec_http(record):
+            continue
         worker_label = scrub(record.get("worker"), 40)
         log_key = (sdir_key, str(record.get("worker") or record.get("session") or ""))
         matched_key, found, match_status = _match_floor_session(record, sessions, claimed=claimed)
@@ -2609,8 +2648,9 @@ class ExecSupervisorRunner:
         if not reg.get("registered"):
             reason = str(reg.get("error_code") or "supervisor_already_registered")
             status_code = int(reg.get("status_code") or 0)
-            if status_code == 0 or status_code >= 500 or reason == "transport_io_error":
-                raise TransportError(reason, "supervisor registration transiently unavailable", status_code=status_code)
+            if not reg.get("permanent_disable"):
+                msg = str(reg.get("message") or "supervisor registration transiently unavailable")
+                raise TransportError(reason, msg, status_code=status_code)
             self._disabled_reason = reason
             cur_gen = reg.get("active_generation") or reg.get("current_generation") or 0
             detail = ("current_generation=%s" % cur_gen) if cur_gen else ""

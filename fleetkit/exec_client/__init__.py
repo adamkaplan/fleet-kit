@@ -34,6 +34,7 @@ from fleetkit.exec_client.http_transport import (
     ExecHttpClient,
     ExecHttpTransport,
     TransportError,
+    classify_http_status,
     validate_base_url,
 )
 from fleetkit.exec_client.kernel import (
@@ -90,6 +91,7 @@ __all__ = [
     "artifact_result_prefix",
     "cancel_http_work",
     "canonical_spec_sha256",
+    "classify_http_status",
     "compute_brief_digest",
     "compute_result_id",
     "compute_work_id",
