@@ -9032,6 +9032,7 @@ def pod_silence_summary(worker):
     cloud = load_module("cloud_worker").bind(globals())
     rec = cloud.route(worker)
     if cloud.cloud_floor.is_floor(rec):
+        cloud.cloud_floor.require_legacy_floor_record(rec, "silence check", worker)
         seen = cloud.cloud_floor._observe(rec)
         return "Floor session %s: state=%s, busy=%s, rounds=%s, landed_sha=%s" % (rec.get("session"), seen.get("state"), seen.get("busy"), seen.get("rounds"), seen.get("landed_sha"))
     with cloud.Cluster() as cluster:   # the launcher's inspect needs a cluster login, like every other caller

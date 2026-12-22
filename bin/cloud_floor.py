@@ -162,6 +162,15 @@ def is_exec_http(record):
     """True when a Floor record was launched through the generic `workspec.v1` HTTP transport."""
     return is_floor(record) and record.get("exec_transport") == "http"
 
+def require_legacy_floor_record(record, operation, name=None):
+    """ONE shared guard: refuse legacy Floor operations on `exec_transport == 'http'` records."""
+    if is_exec_http(record):
+        who = name or (record.get("worker") if isinstance(record, dict) else "?")
+        raise D["H"]["LaunchError"](
+            "%s: %s is not supported yet for exec_transport=http (generic HTTP lifecycle endpoint not yet wired); the record is unchanged"
+            % (who, operation)
+        )
+
 def floor_who():
     who = (env_of().get("CW_FLOOR_CALLER") or "fleet").strip()
     if not CALLER_RE.fullmatch(who): raise D["Refusal"]("CW_FLOOR_CALLER is not a caller id (a-z, 0-9, _ and -, up to 32); nothing was created")
@@ -572,6 +581,7 @@ def check_priority_tier(args, engine, runner, now, repo=None, config=None):
 
 _EXEC_DEADLINE_MARGIN_S = 30
 _EXEC_SPEC_CACHE_MAX_BYTES = 4 * 1024 * 1024
+_EXEC_SPEC_CACHE_DEFAULT_MAX_ENTRIES = 128
 
 def _role_allows_repo_write(role):
     """True iff the resolved role's capability grant allows writing to the repository (never decided by role name)."""
@@ -596,43 +606,121 @@ def _exec_landing_destination(role, base, branch):
         return dest if dest.startswith("refs/") else ("refs/heads/" + dest)
     return ""
 
-def _exec_request_fingerprint(role_name, repo, base, effective_branch, landing_destination, brief, supervisor_id, hard_s, preview, timeout_seconds):
-    payload = json.dumps(
-        [role_name, repo, base, effective_branch, landing_destination, str(brief or ""), supervisor_id, int(hard_s), bool(preview), int(timeout_seconds)],
-        separators=(",", ":"),
-        ensure_ascii=False,
-    ).encode("utf-8")
-    return hashlib.sha256(payload).hexdigest()
+class _ExecSpecCacheLock:
+    """Cross-process exclusive `flock` on `<state>/exec-spec-cache.lock`."""
 
-def _load_or_save_exec_spec(state, domain_key, idem_key, request_fingerprint, build_spec_fn):
-    """Persist exact spec bytes, deadline, and digest before first send; reuse on retry or refuse on changed inputs."""
+    def __init__(self, state):
+        self._state = str(state)
+        self._fd = None
+
+    def __enter__(self):
+        os.makedirs(self._state, exist_ok=True)
+        lock_path = os.path.join(self._state, "exec-spec-cache.lock")
+        self._fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(self._fd, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if self._fd is not None:
+            try:
+                fcntl.flock(self._fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+            self._fd = None
+
+def _load_or_save_exec_spec(state, domain_key, idem_key, build_spec_fn, default_deadline_epoch_s, allow_create=True):
+    """Persist exact spec bytes, deadline, and digest under a cross-process lock; reuse on retry or refuse any changed request.
+
+    Compares the FULL translated spec (carrying over ONLY the saved `deadline_epoch_s`).
+    Never evicts potentially in-flight entries; refuses clearly when full.
+    """
     from fleetkit.exec_client.codec import canonical_spec_sha256, parse_strict_json, validate_workspec
     path = os.path.join(str(state), "exec-spec-cache.json")
-    doc = _read_safe_json_obj(path, max_bytes=_EXEC_SPEC_CACHE_MAX_BYTES) or {"specs": {}}
-    if not isinstance(doc.get("specs"), dict):
-        doc = {"specs": {}}
-    cached = doc["specs"].get(domain_key)
-    if isinstance(cached, dict):
-        if cached.get("request_fingerprint") != request_fingerprint:
-            raise D["Refusal"]("refused: launch inputs changed for existing submission key %s (spec_digest_mismatch); nothing was sent" % idem_key)
-        spec_json = cached.get("spec_json")
-        if not isinstance(spec_json, str) or not spec_json:
-            raise D["Refusal"]("refused: corrupt cached spec for %s; nothing was sent" % idem_key)
-        spec = parse_strict_json(spec_json)
+    with _ExecSpecCacheLock(state):
+        doc = _read_safe_json_obj(path, max_bytes=_EXEC_SPEC_CACHE_MAX_BYTES) or {"specs": {}}
+        if not isinstance(doc.get("specs"), dict):
+            doc = {"specs": {}}
+        cached = doc["specs"].get(domain_key)
+        if isinstance(cached, dict):
+            spec_json = cached.get("spec_json")
+            cached_deadline = cached.get("deadline_epoch_s")
+            if not isinstance(spec_json, str) or not spec_json or not isinstance(cached_deadline, int) or isinstance(cached_deadline, bool):
+                raise D["Refusal"]("refused: corrupt cached spec for %s; nothing was sent" % idem_key)
+            cached_spec = parse_strict_json(spec_json)
+            validate_workspec(cached_spec)
+            cached_sha = str(cached.get("spec_sha256") or canonical_spec_sha256(cached_spec))
+            candidate_spec = build_spec_fn(int(cached_deadline))
+            validate_workspec(candidate_spec)
+            if canonical_spec_sha256(candidate_spec) != cached_sha:
+                raise D["Refusal"]("refused: launch inputs changed for existing submission key %s (spec_digest_mismatch); nothing was sent" % idem_key)
+            return cached_spec, cached_sha
+        if not allow_create:
+            return None, ""
+        max_entries = _bounded_int_env(env_of(), "CW_FLOOR_EXEC_SPEC_CACHE_MAX", _EXEC_SPEC_CACHE_DEFAULT_MAX_ENTRIES, 1, 1024)
+        if len(doc["specs"]) >= max_entries:
+            raise D["Refusal"](
+                "refused: exec-spec-cache.json is full of %d in-flight/unacknowledged submissions (limit %d); wait for results to be acknowledged; nothing was sent"
+                % (len(doc["specs"]), max_entries)
+            )
+        spec = build_spec_fn(int(default_deadline_epoch_s))
         validate_workspec(spec)
-        return spec, str(cached.get("spec_sha256") or canonical_spec_sha256(spec))
-    spec = build_spec_fn()
-    validate_workspec(spec)
-    spec_sha256 = canonical_spec_sha256(spec)
-    spec_json = json.dumps(spec, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    doc["specs"][domain_key] = {
-        "spec_json": spec_json,
-        "spec_sha256": spec_sha256,
-        "deadline_epoch_s": int(spec["limits"]["deadline_epoch_s"]),
-        "request_fingerprint": request_fingerprint,
-    }
-    _write_private(path, json.dumps(doc, sort_keys=True))
-    return spec, spec_sha256
+        spec_sha256 = canonical_spec_sha256(spec)
+        spec_json = json.dumps(spec, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        doc["specs"][domain_key] = {
+            "spec_json": spec_json,
+            "spec_sha256": spec_sha256,
+            "deadline_epoch_s": int(spec["limits"]["deadline_epoch_s"]),
+            "work_id": "",
+        }
+        serialized = json.dumps(doc, sort_keys=True)
+        if len(serialized.encode("utf-8")) > _EXEC_SPEC_CACHE_MAX_BYTES:
+            raise D["Refusal"](
+                "refused: exec-spec-cache.json would exceed %d bytes of in-flight/unacknowledged submissions; wait for results to be acknowledged; nothing was sent"
+                % _EXEC_SPEC_CACHE_MAX_BYTES
+            )
+        _write_private(path, serialized)
+        return spec, spec_sha256
+
+def _record_exec_spec_work_id(state, domain_key, work_id):
+    """Bind the confirmed `work_id` onto the cached spec entry so it can be pruned once finished and acknowledged."""
+    if not work_id:
+        return
+    path = os.path.join(str(state), "exec-spec-cache.json")
+    try:
+        with _ExecSpecCacheLock(state):
+            doc = _read_safe_json_obj(path, max_bytes=_EXEC_SPEC_CACHE_MAX_BYTES)
+            if not isinstance(doc, dict) or not isinstance(doc.get("specs"), dict):
+                return
+            entry = doc["specs"].get(domain_key)
+            if isinstance(entry, dict) and entry.get("work_id") != work_id:
+                entry["work_id"] = str(work_id)
+                _write_private(path, json.dumps(doc, sort_keys=True))
+    except (FloorError, OSError, ValueError):
+        pass
+
+def _prune_acked_exec_specs(state, acked_work_ids):
+    """Remove `exec-spec-cache.json` entries ONLY for works that have finished and been remotely acknowledged."""
+    wanted = {str(w) for w in (acked_work_ids or ()) if w}
+    if not wanted:
+        return
+    path = os.path.join(str(state), "exec-spec-cache.json")
+    if not os.path.exists(path):
+        return
+    try:
+        with _ExecSpecCacheLock(state):
+            doc = _read_safe_json_obj(path, max_bytes=_EXEC_SPEC_CACHE_MAX_BYTES)
+            if not isinstance(doc, dict) or not isinstance(doc.get("specs"), dict):
+                return
+            kept = {k: v for k, v in doc["specs"].items() if not (isinstance(v, dict) and v.get("work_id") in wanted)}
+            if len(kept) != len(doc["specs"]):
+                doc["specs"] = kept
+                _write_private(path, json.dumps(doc, sort_keys=True))
+    except (FloorError, OSError, ValueError):
+        pass
 
 def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base, who, session_id, existing, brief, pclass):
     """Opt-in generic execution HTTP launch (`CW_FLOOR_EXEC_HTTP=1`): check existing, verify kernel, translate role, submit/reconcile durably, write cloud record."""
@@ -642,16 +730,10 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
     from fleetkit.exec_client.floor_adapter import build_exec_http_transport
 
     LaunchError, name = D["H"]["LaunchError"], args.name
-    # Check existing local record BEFORE anything is sent; never cross legacy Floor -> HTTP transport.
-    if existing is not None:
-        if not is_exec_http(existing):
-            raise D["Refusal"]("refused: worker %s already exists on legacy Floor transport; cannot relaunch with CW_FLOOR_EXEC_HTTP=1; nothing was sent" % name)
-        D["cloud_launch_again"].RETURNED.add(name)
-        print("exists: returned worker %s (Floor session %s)" % (name, session_id), file=sys.stderr)
-        print(_json(D["cloud_launch_again"]._launch_line(existing, existing=True)))
-        return D["H"]["EXIT_OK"]
+    # Never cross legacy Floor -> HTTP transport for the same worker.
+    if existing is not None and not is_exec_http(existing):
+        raise D["Refusal"]("refused: worker %s already exists on legacy Floor transport; cannot relaunch with CW_FLOOR_EXEC_HTTP=1; nothing was sent" % name)
 
-    _verify_exec_kernel()
     owner, supervisor_id = _exec_supervisor_identity()
     if not supervisor_id or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", supervisor_id):
         raise D["Refusal"]("refused: generic execution supervisor_id is not configured (set CW_FLOOR_EXEC_SUPERVISOR_ID or CW_FLOOR_CALLER); nothing was sent")
@@ -678,11 +760,8 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
     idem_key = launch_key(who, session_id)
     # 3-part Lean-aligned domain key: direct:<len>:<owner>:<len>:<caller_id>:<len>:<idempotency_key>
     domain_key = "direct:%d:%s:%d:%s:%d:%s" % (len(owner), owner, len(who), who, len(idem_key), idem_key)
-    req_fp = _exec_request_fingerprint(
-        role_name, repo, base, effective_branch, landing_destination, brief, supervisor_id, hard_s, preview, clamped_timeout
-    )
 
-    def _build_spec():
+    def _build_spec(deadline_epoch_s):
         built, _envelope = translate_floor_workspec(
             spec_args,
             brief,
@@ -690,7 +769,7 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
             branch=effective_branch,
             base=base,
             idempotency_key=idem_key,
-            deadline_epoch_s=int(stamp) + hard_s,
+            deadline_epoch_s=int(deadline_epoch_s),
             landing_destination=landing_destination,
             transport_kind="http",
             now=int(stamp),
@@ -699,13 +778,25 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
         validate_workspec(built)
         return built
 
+    # Compare the full translated request against the cached spec BEFORE returning an existing record (0 HTTP calls).
+    if existing is not None:
+        try:
+            _load_or_save_exec_spec(state, domain_key, idem_key, _build_spec, int(stamp) + hard_s, allow_create=False)
+        except (CodecError, FloorError, OSError) as err:
+            raise D["Refusal"]("refused: could not verify existing launch spec (%s); nothing was sent" % scrub(err, 120)) from None
+        D["cloud_launch_again"].RETURNED.add(name)
+        print("exists: returned worker %s (Floor session %s)" % (name, session_id), file=sys.stderr)
+        print(_json(D["cloud_launch_again"]._launch_line(existing, existing=True)))
+        return D["H"]["EXIT_OK"]
+
+    _verify_exec_kernel()
     token_provider, auth_scheme = _exec_http_token_and_scheme()
     try:
         exec_transport = build_exec_http_transport(token_provider=token_provider, auth_scheme=auth_scheme)
     except (TransportError, CodecError) as err:
         raise D["Refusal"]("refused: generic execution transport misconfigured (%s); nothing was sent" % scrub(err, 120)) from None
     try:
-        spec, spec_sha256 = _load_or_save_exec_spec(state, domain_key, idem_key, req_fp, _build_spec)
+        spec, spec_sha256 = _load_or_save_exec_spec(state, domain_key, idem_key, _build_spec, int(stamp) + hard_s, allow_create=True)
     except (CodecError, FloorError, OSError) as err:
         raise D["Refusal"]("refused: could not prepare cached launch spec (%s); nothing was sent" % scrub(err, 120)) from None
 
@@ -747,6 +838,8 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
         raise D["CloudError"]("Floor: generic execution kernel failed during submission (%s); check submission state before retrying" % scrub(err, 120)) from None
     except (TransportError, CodecError, RoleCatalogError) as err:
         raise D["CloudError"]("Floor: %s" % scrub(err, 120)) from None
+
+    _record_exec_spec_work_id(state, domain_key, work_id)
 
     record = {"worker": name, "backend": "floor", "exec_transport": "http", "exec_role": role_name,
               "exec_idempotency_key": idem_key, "exec_spec_sha256": spec_sha256, "exec_domain_key": domain_key,
@@ -793,6 +886,8 @@ def launch_floor(args, runner, now, reserve, repo, branch, inner):
     base = getattr(args, "base", None) or "main"
     if exec_http_enabled():
         return _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base, who, session_id, existing, brief, pclass)
+    if existing is not None and is_exec_http(existing):
+        raise D["Refusal"]("refused: worker %s already exists on exec_transport=http; cannot relaunch with CW_FLOOR_EXEC_HTTP off; nothing was sent" % name)
     mode = verify_mode(args, brief)
     extra = {"mode": mode, "env": {"FLOOR_WORKFLOW": mode}} if mode else {}
     # Floor persists the supervisor at admission, before the local record exists.
@@ -857,6 +952,7 @@ def _launch_wrapper(inner):
     return _launch
 
 def _send_floor(args, runner, now, record):
+    require_legacy_floor_record(record, "send", args.name)
     LaunchError, H = D["H"]["LaunchError"], D["H"]
     engine, state, config = H["build_engine"](runner, now, "cli")
     refusal = H["intent_refusal"](config, args.issue)
@@ -896,6 +992,7 @@ def _name_artifact(err, name):
     return D["H"]["LaunchError"]("%s: %s: the record is unchanged" % (name, scrub(err)))
 
 def _observe(record):
+    require_legacy_floor_record(record, "observe")
     who = floor_who()
     return _call(transport().observe, who, record["work_id"])
 
@@ -904,8 +1001,7 @@ def _line(message, limit=4000):
     return scrub("%s: %s" % (str(message.get("role") or message.get("type") or "?")[:20], message.get("text") or ""), limit)
 
 def _read_floor(args, record):
-    if is_exec_http(record):
-        raise D["H"]["LaunchError"]("%s: read/observe is not supported yet for exec_transport=http (observe endpoint not yet wired); the record is unchanged" % args.name)
+    require_legacy_floor_record(record, "read/observe", args.name)
     limit = max(1, min(int(args.limit), 200))
     who = floor_who()
     try:
@@ -953,8 +1049,7 @@ def _status_floor(records):
 def _retire_floor(args, runner, now, record):
     H = D["H"]
     LaunchError = H["LaunchError"]
-    if is_exec_http(record):
-        raise LaunchError("%s: retire/cancel is not supported yet for exec_transport=http (cancel endpoint not yet wired); the record is unchanged" % args.name)
+    require_legacy_floor_record(record, "retire/cancel", args.name)
     engine, state, _ = H["build_engine"](runner, now, "cli")
     kind = H["gates_caller_kind"](runner, now)
     if not D["_may_retire"](kind, record):
@@ -987,7 +1082,9 @@ def _talk_floor(args, runner, now):
     record = D["route"](args.name) if D["valid_name"](args.name) else None
     if switchboard_relay_config()["url"]: relay_cli_if_configured("talk", {"to": args.name, "text": text, "issue": getattr(args, "issue", None), "ruling": ruling})
     elif not is_floor(record): raise H["LaunchError"]("%s has no Floor session record" % args.name)
-    else: args.text, args.interrupt = [text], False; _send_floor(args, runner, now, record)
+    else:
+        require_legacy_floor_record(record, "talk", args.name)
+        args.text, args.interrupt = [text], False; _send_floor(args, runner, now, record)
     print("%s: talk recorded" % args.name)
     return H["EXIT_OK"]
 
@@ -1015,6 +1112,7 @@ def _act_floor(op, args, runner, now):
     H, LaunchError = D["H"], D["H"]["LaunchError"]
     record = D["route"](args.name) if D["valid_name"](getattr(args, "name", None)) else None
     if not is_floor(record): raise LaunchError("%s has no Floor session record" % getattr(args, "name", "?"))
+    require_legacy_floor_record(record, op, args.name)
     engine, state, _ = H["build_engine"](runner, now, "cli")
     kind = H["gates_caller_kind"](runner, now)
     if not D["_may_retire"](kind, record):
@@ -2337,6 +2435,14 @@ class ExecSupervisorRunner:
                 self._verified_kernel_key = None
             print("exec_supervisor: poll failed (%s)" % scrub(err, 160), file=sys.stderr)
             return {"enabled": True, "error": scrub(getattr(err, "code", type(err).__name__), 60), "delivered": 0, "acked": []}
+        acked_seqs = set(summary.get("acked") or ())
+        if acked_seqs:
+            acked_wids = [
+                str(entry.get("work_id") or "")
+                for entry in (journal_doc.get("delivered") or {}).values()
+                if isinstance(entry, dict) and entry.get("seq") in acked_seqs and entry.get("work_id")
+            ]
+            _prune_acked_exec_specs(self.state_dir, acked_wids)
         if "stale_supervisor_generation" in (summary.get("errors") or ()):
             self._disabled_reason = "stale_supervisor_generation"
             self._report_disabled(engine, "stale_supervisor_generation")

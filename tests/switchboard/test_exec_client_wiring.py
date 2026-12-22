@@ -474,7 +474,7 @@ class _DaemonEngine:
                 return custom
         if recipient in self.held_agents:
             self.sent.append(dict(entry, held=True))
-            return {"sent": False, "held": True, "action": "hold", "reason": "blocked"}
+            return {"sent": False, "held": True, "action": "held", "reason": "blocked"}
         if recipient in self.known_agents:
             self.sent.append(entry)
             return {"sent": True, "action": "wake"}
@@ -1101,6 +1101,148 @@ class TestExecClientWiring(Base):
         self.assertFalse(rb["rolled_back"])
         self.assertEqual(self.legacy_transport.cancels, [])
         self.assertIsNotNone(self.m.load_record(str(self.state), "fk-2589-guard"))
+
+        # 6. _observe, _send_floor, _talk_floor, _act_floor, and pod_silence_summary all refuse via shared guard
+        with self.assertRaises(self.m.H["LaunchError"]) as cm_obs:
+            self.floor._observe(rec)
+        self.assertIn("not supported", str(cm_obs.exception).lower())
+        self.assertEqual(self.legacy_transport.observes, [])
+
+        send_args = argparse.Namespace(name="fk-2589-guard", text=["hello"], issue=2589, interrupt=False)
+        with self.assertRaises(self.m.H["LaunchError"]) as cm_snd:
+            self.floor._send_floor(send_args, None, lambda: self.clock[0], rec)
+        self.assertIn("not supported", str(cm_snd.exception).lower())
+
+        talk_args = argparse.Namespace(name="fk-2589-guard", text=["hi"], issue=2589, ruling=None)
+        with mock.patch.object(self.floor, "switchboard_relay_config", return_value={"url": "", "auth_file": "", "authority": ""}), \
+             mock.patch.object(self.m, "route", return_value=rec):
+            with self.assertRaises(self.m.H["LaunchError"]) as cm_tlk:
+                self.floor._talk_floor(talk_args, None, lambda: self.clock[0])
+            self.assertIn("not supported", str(cm_tlk.exception).lower())
+
+        act_args = argparse.Namespace(name="fk-2589-guard")
+        with mock.patch.object(self.m, "route", return_value=rec):
+            with self.assertRaises(self.m.H["LaunchError"]) as cm_act:
+                self.floor._act_floor("pause", act_args, None, lambda: self.clock[0])
+            self.assertIn("not supported", str(cm_act.exception).lower())
+
+        with mock.patch.object(self.m, "route", return_value=rec):
+            with self.assertRaises(self.m.H["LaunchError"]) as cm_sil:
+                sb.pod_silence_summary("fk-2589-guard")
+            self.assertIn("not supported", str(cm_sil.exception).lower())
+        self.assertEqual(self.legacy_transport.observes, [])
+
+    def test_existing_http_record_refuses_legacy_relaunch_when_setting_off(self):
+        # High #1: new -> old transport must refuse before calling legacy submit_work!
+        with mock.patch.dict(os.environ, {"CW_FLOOR_EXEC_HTTP": "1"}):
+            code, _, _ = self._call_launch_floor(self._args(name="fk-2589-h2l", role="policy-auditor"))
+            self.assertEqual(code, 0)
+        self.assertEqual(len(self.legacy_transport.submits), 0)
+
+        # Now CW_FLOOR_EXEC_HTTP is OFF: re-running launch_floor MUST refuse with 0 legacy submits!
+        with self.assertRaises(self.m.Refusal) as cm:
+            self._call_launch_floor(self._args(name="fk-2589-h2l", role=None, agent="coder"))
+        self.assertIn("nothing was sent", str(cm.exception).lower())
+        self.assertEqual(len(self.legacy_transport.submits), 0)
+
+    def test_changed_request_always_refused_before_returning_existing_and_on_issue_or_catalog_change(self):
+        # High #2: full translated spec comparison (carrying over ONLY saved deadline), BEFORE returning existing!
+        cat = json.loads((REPO_ROOT / "agents" / "role-catalog.json").read_text(encoding="utf-8"))
+        custom_cat = self.home / "mut-roles.json"
+        custom_cat.write_text(json.dumps(cat), encoding="utf-8")
+
+        with mock.patch.dict(os.environ, {"CW_FLOOR_EXEC_HTTP": "1", "CW_ROLE_CATALOG_PATH": str(custom_cat)}):
+            args = self._args(name="fk-2589-fullcmp", role="policy-auditor", issue=2589)
+            code, _, _ = self._call_launch_floor(args)
+            self.assertEqual(code, 0)
+            self.assertEqual(self.server.count("POST", "/v1/work/admissions"), 1)
+
+            # Same inputs with advancing clock (+40s) -> returns existing cleanly, 0 extra POSTs
+            self.clock[0] += 40.0
+            code_same, _, _ = self._call_launch_floor(args)
+            self.assertEqual(code_same, 0)
+            self.assertEqual(self.server.count("POST", "/v1/work/admissions"), 1)
+
+            # 1) Changed --issue while existing record IS on disk -> MUST refuse (not return existing)!
+            with self.assertRaises(self.m.Refusal) as cm_iss:
+                self._call_launch_floor(self._args(name="fk-2589-fullcmp", role="policy-auditor", issue=9999))
+            self.assertIn("spec_digest_mismatch", str(cm_iss.exception).lower())
+
+            # 2) Changed brief while existing record IS on disk -> MUST refuse!
+            self.brief = "GOAL: Mutated brief while existing record is on disk.\n"
+            with self.assertRaises(self.m.Refusal) as cm_brf:
+                self._call_launch_floor(args)
+            self.assertIn("spec_digest_mismatch", str(cm_brf.exception).lower())
+            self.brief = BRIEF
+
+            # 3) Modified role catalog capability (e.g. egress_profile) while existing is None -> MUST refuse!
+            self.m.remove_record(str(self.state), "fk-2589-fullcmp")
+            cat["roles"]["policy-auditor"]["authority"]["egress_profile"] = "standard"
+            custom_cat.write_text(json.dumps(cat), encoding="utf-8")
+            with self.assertRaises(self.m.Refusal) as cm_cat:
+                self._call_launch_floor(args)
+            self.assertIn("spec_digest_mismatch", str(cm_cat.exception).lower())
+            self.assertEqual(self.server.count("POST", "/v1/work/admissions"), 1)
+
+    def test_spec_cache_limit_refuses_when_full_of_inflight_and_prunes_only_after_ack(self):
+        # Item #3: never evict in-flight/unacked entries; refuse clearly when full; prune ONLY after remote ack!
+        with mock.patch.dict(os.environ, {"CW_FLOOR_EXEC_HTTP": "1", "CW_FLOOR_EXEC_SPEC_CACHE_MAX": "2"}):
+            self.assertEqual(self._call_launch_floor(self._args(name="fk-2589-c1", role="policy-auditor"))[0], 0)
+            self.assertEqual(self._call_launch_floor(self._args(name="fk-2589-c2", role="policy-auditor"))[0], 0)
+            wid1 = self.m.load_record(str(self.state), "fk-2589-c1")["work_id"]
+            self.assertEqual(self.server.count("POST", "/v1/work/admissions"), 2)
+
+            # 3rd launch while both are unacked -> MUST refuse clearly without evicting c1/c2 or sending!
+            with self.assertRaises(self.m.Refusal) as cm_full:
+                self._call_launch_floor(self._args(name="fk-2589-c3", role="policy-auditor"))
+            self.assertIn("nothing was sent", str(cm_full.exception).lower())
+            self.assertEqual(self.server.count("POST", "/v1/work/admissions"), 2)
+
+            # Now c1 finishes and is remotely acknowledged by daemon tick -> c1 pruned from cache!
+            self.server.pending_receipts.append(_make_receipt(seq=1, work_id=wid1, terminal_state="done"))
+            res = self.floor.exec_supervisor_tick(self.state, self.engine)
+            self.assertEqual(res["acked"], [1])
+
+            # Now 3rd launch succeeds because c1 was finished & acked!
+            self.assertEqual(self._call_launch_floor(self._args(name="fk-2589-c3", role="policy-auditor"))[0], 0)
+            self.assertEqual(self.server.count("POST", "/v1/work/admissions"), 3)
+
+    def test_journal_save_failure_after_send_repeats_and_crash_between_inflight_and_post_reconciles(self):
+        # Item #5a: _save_delivered_journal raises OSError AFTER engine.send succeeds -> NOT acked, repeats next tick!
+        with mock.patch.dict(os.environ, {"CW_FLOOR_EXEC_HTTP": "1"}):
+            self._call_launch_floor(self._args(name="fk-2589-jfail", role="policy-auditor", reports_to="boss-one"))
+            wid = self.m.load_record(str(self.state), "fk-2589-jfail")["work_id"]
+            self.server.pending_receipts.append(_make_receipt(seq=1, work_id=wid, terminal_state="done", evidence_sha256="9" * 64))
+
+            with mock.patch.object(self.floor.ExecSupervisorRunner, "_save_delivered_journal", side_effect=OSError("disk full")):
+                err_buf = io.StringIO()
+                with redirect_stderr(err_buf):
+                    r_fail = self.floor.exec_supervisor_tick(self.state, self.engine)
+            self.assertEqual(r_fail["acked"], [])
+            self.assertEqual(len(self.engine.sent), 1)  # sent once, journal save failed -> NOT acked!
+            self.assertEqual(self.server.cursors.get("switchboard-fleet", 0), 0)
+
+            # Next tick when disk recovers: repeats wake with same result_id, saves journal, and acks!
+            r_ok = self.floor.exec_supervisor_tick(self.state, self.engine)
+            self.assertEqual(r_ok["acked"], [1])
+            self.assertEqual(len(self.engine.sent), 2)
+
+            # Item #5b: crash between try_begin_submit (transport_queued persisted) and POST /v1/work/admissions!
+            args_crash = self._args(name="fk-2589-inflight", role="policy-auditor")
+            before_posts = self.server.count("POST", "/v1/work/admissions")
+            with mock.patch.object(ec.ExecHttpTransport, "submit_admission", side_effect=RuntimeError("killed before POST")):
+                with self.assertRaises(RuntimeError):
+                    self._call_launch_floor(args_crash)
+            self.assertEqual(self.server.count("POST", "/v1/work/admissions"), before_posts)
+            sub_data = json.loads((self.state / "exec-submissions.json").read_text(encoding="utf-8"))
+            self.assertTrue(any(v["state"] == "transport_queued" for v in sub_data["entries"].values()))
+
+            # Re-run launch_floor: MUST reconcile via GET lookup (absent -> indeterminate), NEVER send POST!
+            with self.assertRaises(self.m.CloudError) as cm_ind:
+                self._call_launch_floor(args_crash)
+            self.assertIn("indeterminate", str(cm_ind.exception).lower())
+            self.assertEqual(self.server.count("POST", "/v1/work/admissions"), before_posts)
+            self.assertGreaterEqual(self.server.count("GET", "/v1/work/admissions/by-key/"), 1)
 
     def test_direct_and_delegated_role_translation_parity(self):
         args = self._args(name="fk-2589-parity", role="policy-auditor")
