@@ -35,6 +35,11 @@ class _SessionMap(dict):
         self.truncated = bool(truncated)
 
 
+def _norm_state(value):
+    s = value.strip().lower() if isinstance(value, str) else ""
+    return s if s and s != "unknown" else "unknown"
+
+
 def live_sessions(get, err_out=None):
     """The sessions of `get` keyed by session id, in the shape the Floor watch reads (state, worker, title, repo, issue, branch, busy, agent, mode, rounds, started_at).
     A failed read (404 included) warns once on `err_out` (default stderr) and gives {}."""
@@ -53,17 +58,15 @@ def live_sessions(get, err_out=None):
         key = f["id"]
         if isinstance(key, str) and key:
             name = row.get("name") or row.get("title") or key
-            out[key] = {"state": f["state"], "worker": name, "title": row.get("title") or name, "repo": f["repo"],
-                        "issue": row.get("issue"), "branch": f["ref"], "busy": row.get("busy", f["state"] not in finished),
+            st = _norm_state(f["state"])
+            out[key] = {"state": st, "worker": name, "title": row.get("title") or name, "repo": f["repo"],
+                        "issue": row.get("issue"), "branch": f["ref"], "busy": row.get("busy", st not in ("unknown",) + finished),
                         "agent": row.get("agent"), "mode": row.get("mode"), "rounds": f["round"],
                         "started_at": row.get("started_at") or row.get("updated_at"),
-                        "landed_sha": row.get("landed_sha"), "error": row.get("reason") if f["state"] == "failed" else None,
+                        "landed_sha": row.get("landed_sha"), "error": row.get("reason") if st == "failed" else None,
                         "session": key, "session_id": row.get("session_id") or key,
                         "work_id": row.get("work_id"), "owner": row.get("owner")}
     return out
-
-
-_FINISHED = ("landed", "completed", "merged", "done", "failed", "retired", "cancelled", "canceled", "closed", "abandoned")
 
 
 def _fields(row):
@@ -164,7 +167,8 @@ def status(get, repo, out, limit=10, active_only=False, as_json=False):
         if repo:
             rows = [r for r in rows if _repo_key(r.get("repo")) == _repo_key(repo)]
         if active_only:
-            rows = [r for r in rows if _fields(r)["state"] not in _FINISHED]
+            finished = _fleetkit_floor_status().FINISHED_STATES
+            rows = [r for r in rows if _norm_state(_fields(r)["state"]) not in ("unknown",) + finished]
         total = len(rows)
         shown = rows if limit is None else rows[:max(0, limit)]
         if as_json:

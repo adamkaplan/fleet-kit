@@ -203,7 +203,19 @@ def _parse(raw):
     except (ValueError, UnicodeDecodeError): raise FloorError("Floor's answer is not JSON") from None
     if not isinstance(parsed, dict): raise FloorError("Floor's answer is not an object")
     return parsed
-from fleetkit.floor.status import FINISHED_STATES, repo_key as _shared_repo_key
+def _load_floor_status():
+    for attempt in (1, 2):
+        try:
+            return __import__("fleetkit.floor.status", fromlist=["FINISHED_STATES", "repo_key"])
+        except ImportError:
+            root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+            if attempt == 2 or root in sys.path:
+                raise
+            sys.path.insert(0, root)
+
+_FLOOR_STATUS = _load_floor_status()
+FINISHED_STATES = _FLOOR_STATUS.FINISHED_STATES
+_shared_repo_key = _FLOOR_STATUS.repo_key
 
 class HttpTransport:
     """The six calls of the Floor caller API over HTTP: a JSON body in, a bounded JSON answer out. Paths are under /v1/callers/<caller>/."""
@@ -1501,9 +1513,6 @@ def handle_switchboard_v1(method, path, headers, body_bytes, expected_secret, st
         state["pane_outbox"].append(dict(message, id=len(state["pane_outbox"]) + 1 + len(state.get("acked", []))))
         return 200, {"queued": "pane"}
     if route == ("POST", "/v1/report"):
-        target = (state.get("floor_sessions") or {}).get(auth["agent"])
-        if isinstance(target, dict) and not str(target.get("session") or "").strip() and auth.get("session"):
-            target["session"] = auth["session"]
         if callable(state.get("on_v1_report")): return state["on_v1_report"](auth, body, headers or {}, state)
         status = body.get("state") or body.get("status")
         if status not in REPORT_STATES: return 400, {"error": "status must be one of " + ", ".join(REPORT_STATES)}
@@ -2304,6 +2313,12 @@ def floor_watch_sync(state_dir, records, engine=None):
         if matched_key:
             claimed.add(matched_key)
             known.add(matched_key)
+        if found is None and list_truncated:
+            _log_watch_once(
+                (sdir_key, str(record.get("worker") or record.get("session") or ""), "truncated"),
+                "truncated",
+                "floor_watch_sync: the Floor session list was cut at its limit and did not include %s; state is unknown" % worker_label,
+            )
         if found is None and not hasattr(held, "_state"):
             try:
                 found = _observe(record)
@@ -2320,15 +2335,14 @@ def floor_watch_sync(state_dir, records, engine=None):
                 continue
         if not isinstance(found, dict):
             record["floor_state"] = "unknown"
-            if list_truncated:
-                _log_watch_once(log_key, "truncated", "floor_watch_sync: the Floor session of %s was not in the truncated session list; state is unknown" % worker_label)
             continue
         raw_state = found.get("state")
-        if not isinstance(raw_state, str) or not raw_state.strip():
+        s_state = raw_state.strip().lower() if isinstance(raw_state, str) and raw_state.strip() else "unknown"
+        if s_state == "unknown":
             record["floor_state"] = "unknown"
             continue
-        s_state = raw_state.strip()
         _FLOOR_WATCH_READ_STATE.pop(log_key, None)
+        _FLOOR_WATCH_READ_STATE.pop((sdir_key, str(record.get("worker") or record.get("session") or ""), "truncated"), None)
         record["floor_state"] = s_state
         record["landed_sha"] = found.get("landed_sha")
         record["floor_error"] = found.get("error")
@@ -2364,14 +2378,22 @@ def floor_watch_sync(state_dir, records, engine=None):
                     try: _write_private(wakes_path, json.dumps(woken, sort_keys=True))
                     except OSError: pass
                     print("floor_watch_sync: terminal wake for %s failed (%s)" % (scrub(record.get("worker"), 40), type(err).__name__), file=sys.stderr)
-    for work_id, found in sessions.items():   # one pass: a session no local record tracks (a Caretaker's direct launch) gets a virtual record and, when active, a live row
+    for work_id, found in sessions.items():   # one pass: a session no local record tracks (a Caretaker's direct launch or an untracked ct- caretaker) gets a virtual record and, when active, a live row
         name, repo = found.get("worker") or found.get("title"), found.get("repo")
         if work_id in known or not name or not repo or any(isinstance(r, dict) and r.get("worker") == name for r in records):
             continue
-        records.append({"worker": name, "backend": "floor", "work_id": work_id, "session": found.get("session", work_id), "repo": repo, "floor_state": found.get("state"), "virtual": True})
-        v_state = found.get("state")
-        if isinstance(v_state, str) and v_state.strip() and v_state.strip() not in FINISHED_STATES and not _not_author(found.get("mode"), found.get("agent")):
-            live_rows.append(_live_row(records[-1], found, v_state.strip()))
+        v_raw = found.get("state")
+        v_state = v_raw.strip().lower() if isinstance(v_raw, str) and v_raw.strip() else "unknown"
+        sid = found.get("session", work_id)
+        records.append({"worker": name, "backend": "floor", "work_id": work_id, "session": sid, "repo": repo, "floor_state": v_state, "virtual": True})
+        if v_state != "unknown" and v_state not in FINISHED_STATES:
+            if not _not_author(found.get("mode"), found.get("agent")):
+                live_rows.append(_live_row(records[-1], found, v_state))
+            elif str(work_id).startswith("ct-") or str(sid).startswith("ct-"):
+                row = _live_row(records[-1], found, v_state)
+                row["untracked"] = True
+                row["summary"] = "%s, not tracked here" % v_state
+                live_rows.append(row)
     _write_floor_live(state_dir, {"sessions": live_rows})
     return records
 
