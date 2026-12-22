@@ -75,7 +75,7 @@ def cluster_review(token, url=REVIEW_URL, sa_dir=SA_DIR):
 
 
 class BearerMisconfigured(Exception):
-    """TOKEN_MINT_BEARER is set but shorter than 32 characters."""
+    """TOKEN_MINT_BEARER or TOKEN_MINT_LANDER_BEARER is misconfigured (shorter than 32 chars, or identical)."""
 
 
 def static_bearer(env):
@@ -84,8 +84,41 @@ def static_bearer(env):
     if not value:
         return None
     if len(value) < 32:
-        raise BearerMisconfigured()
+        raise BearerMisconfigured("TOKEN_MINT_BEARER is set but shorter than 32 characters")
     return value
+
+
+def static_lander_bearer(env, controller_bearer=None):
+    """None when TOKEN_MINT_LANDER_BEARER is unset or empty; the value when len >= 32 (non-whitespace) and distinct from TOKEN_MINT_BEARER; else raises BearerMisconfigured."""
+    value = env.get("TOKEN_MINT_LANDER_BEARER")
+    if not value:
+        return None
+    stripped = value.strip()
+    if len(value) < 32 or len(stripped) < 32:
+        raise BearerMisconfigured("TOKEN_MINT_LANDER_BEARER is set but shorter than 32 characters")
+    if controller_bearer is not None and (
+        hmac.compare_digest(
+            hashlib.sha256(value.encode()).digest(),
+            hashlib.sha256(controller_bearer.encode()).digest(),
+        )
+        or hmac.compare_digest(
+            hashlib.sha256(stripped.encode()).digest(),
+            hashlib.sha256(controller_bearer.strip().encode()).digest(),
+        )
+    ):
+        raise BearerMisconfigured("TOKEN_MINT_LANDER_BEARER must differ from TOKEN_MINT_BEARER")
+    return value
+
+
+def lander_allowed_repos(env):
+    """Explicit lowercase OWNER/NAME allowlist for aca-lander from TOKEN_MINT_LANDER_REPOS; empty/unset refuses everything."""
+    raw = env.get("TOKEN_MINT_LANDER_REPOS") or ""
+    allowed = set()
+    for part in raw.split(","):
+        item = part.strip()
+        if item and app_token.valid_target(item):
+            allowed.add(item.lower())
+    return allowed
 
 
 def mint_answer(target, role):
@@ -119,8 +152,10 @@ def handle(headers, body_length, read_body, review, env=None, mint_fn=None):
     env = os.environ if env is None else env
     mint_fn = mint_fn or mint_answer
     controller_sa = env.get("CW_FLOOR_CONTROLLER_SA") or ("system:serviceaccount:%s:floor-controller" % (env.get("CW_CLOUD_NAMESPACE") or "cw"))
+    executor_sa = env.get("CW_HEAVY_EXECUTOR_SA") or ("system:serviceaccount:%s:floor-heavy-executor" % (env.get("CW_CLOUD_NAMESPACE") or "cw"))
     try:
         static = static_bearer(env)
+        lander_static = static_lander_bearer(env, static)
     except BearerMisconfigured:
         return 503, None, "the static bearer is misconfigured"
     if body_length is None or body_length < 0:
@@ -129,13 +164,21 @@ def handle(headers, body_length, read_body, review, env=None, mint_fn=None):
         return 413, None, "the body is larger than %d bytes" % MAX_BODY
     raw = read_body(body_length)
     auth = headers.get("X-Caller-Token") or ""
-    if static is not None:
+    is_aca_lander = False
+    if static is not None or lander_static is not None:
         auth = headers.get("Authorization") or auth
-        want = hashlib.sha256(static.encode()).digest()
+        want_ctrl = hashlib.sha256(static.encode()).digest() if static is not None else None
+        want_lander = hashlib.sha256(lander_static.encode()).digest() if lander_static is not None else None
 
-        def review(token):   # replaces the cluster review: the static caller is the operator account
-            ok = hmac.compare_digest(hashlib.sha256(token.encode()).digest(), want)
-            return ok, "system:serviceaccount:%s:cw-operator" % (env.get("CW_CLOUD_NAMESPACE") or "cw")
+        def review(token):   # replaces the cluster review: static bearers map to aca-controller (cw-operator) or aca-lander (executor_sa)
+            nonlocal is_aca_lander
+            digest = hashlib.sha256(token.encode()).digest()
+            if want_ctrl is not None and hmac.compare_digest(digest, want_ctrl):
+                return True, "system:serviceaccount:%s:cw-operator" % (env.get("CW_CLOUD_NAMESPACE") or "cw")
+            if want_lander is not None and hmac.compare_digest(digest, want_lander):
+                is_aca_lander = True
+                return True, executor_sa
+            return False, None
     scheme, _, token = auth.partition(" ")
     token = token.strip()
     user = None
@@ -186,6 +229,12 @@ def handle(headers, body_length, read_body, review, env=None, mint_fn=None):
             cloud_worker.check_repo_allowed(r, env)
     except cloud_worker.CloudError:
         return 403, None, "the repository is not on the allowed list"
+    if is_aca_lander:
+        if role != "lander":
+            return 403, None, "aca-lander may mint only the lander role"
+        lander_repos = lander_allowed_repos(env)
+        if not lander_repos or any(r.lower() not in lander_repos for r in checks):
+            return 403, None, "the repository is not allowed for aca-lander"
     try:
         ans = mint_fn(repo, role)
     except SystemExit:
@@ -267,9 +316,10 @@ def main():
     os.environ.setdefault("CW_APP_ID_CMD", "cat /etc/token-mint/app-id")
     os.environ.setdefault("CW_APP_KEY_CMD", "cat /etc/token-mint/app-key")
     try:
-        static_bearer(os.environ)
-    except BearerMisconfigured:
-        print("token-service: TOKEN_MINT_BEARER is set but shorter than 32 characters", file=sys.stderr, flush=True)
+        ctrl = static_bearer(os.environ)
+        static_lander_bearer(os.environ, ctrl)
+    except BearerMisconfigured as err:
+        print("token-service: %s" % err, file=sys.stderr, flush=True)
         sys.exit(1)
     make_server(cluster_review).serve_forever()
 

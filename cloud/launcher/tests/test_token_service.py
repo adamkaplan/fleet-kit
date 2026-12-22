@@ -586,6 +586,116 @@ class StaticBearer(unittest.TestCase):
         self.assertEqual(err.getvalue().strip(), "token-service: TOKEN_MINT_BEARER is set but shorter than 32 characters")
 
 
+class AcaLanderBearer(unittest.TestCase):
+    """Second ACA static caller (aca-lander): lander role only, explicit TOKEN_MINT_LANDER_REPOS allowlist; aca-controller unchanged."""
+    CTRL_SECRET = "c" + "0" * 39
+    LANDER_SECRET = "l" + "1" * 39
+    ENV = {
+        "CW_ALLOWED_REPOS": ALLOWED,
+        "CW_CLOUD_NAMESPACE": "cw",
+        "TOKEN_MINT_BEARER": CTRL_SECRET,
+        "TOKEN_MINT_LANDER_BEARER": LANDER_SECRET,
+        "TOKEN_MINT_LANDER_REPOS": "acme-org/widget-service",
+    }
+
+    def call(self, token, role="lander", repo="acme-org/widget-service", env=None, body=None):
+        def boom(_t):
+            raise AssertionError("review called")
+        e = dict(self.ENV) if env is None else dict(env)
+        payload = body if body is not None else {"repo": repo, "role": role}
+        raw = json.dumps(payload).encode()
+        headers = {"X-Caller-Token": "Bearer " + token} if token else {}
+        return token_service.handle(headers, len(raw), lambda n: raw, boom, e, lambda r, ro: {"token": "t", "role": ro, "repo": r})
+
+    def test_lander_mints_only_lander_on_configured_repo(self):
+        st, ans, _ = self.call(self.LANDER_SECRET, role="lander", repo="acme-org/widget-service")
+        self.assertEqual((st, ans["role"], ans["repo"]), (200, "lander", "acme-org/widget-service"))
+        # Another repo on CW_ALLOWED_REPOS but NOT on TOKEN_MINT_LANDER_REPOS is refused 403
+        self.assertEqual(self.call(self.LANDER_SECRET, role="lander", repo="acme-org/other-repo")[0], 403)
+        # Every non-lander role is refused 403
+        for role in ("worker", "orchestrator", "reader", "switchboard"):
+            self.assertEqual(self.call(self.LANDER_SECRET, role=role, repo="acme-org/widget-service")[0], 403, role)
+        # Multi-repo body is refused 400
+        self.assertEqual(self.call(self.LANDER_SECRET, body={"repos": ["acme-org/widget-service"], "role": "lander"})[0], 400)
+
+    def test_lander_empty_or_unset_repos_refuses_everything(self):
+        for val in (None, "", "   ", ","):
+            e = dict(self.ENV)
+            if val is None:
+                e.pop("TOKEN_MINT_LANDER_REPOS", None)
+            else:
+                e["TOKEN_MINT_LANDER_REPOS"] = val
+            self.assertEqual(self.call(self.LANDER_SECRET, role="lander", repo="acme-org/widget-service", env=e)[0], 403, repr(val))
+
+    def test_aca_controller_stays_unchanged_when_lander_configured(self):
+        for role in ("worker", "orchestrator", "reader", "switchboard"):
+            self.assertEqual(self.call(self.CTRL_SECRET, role=role, repo="acme-org/other-repo")[0], 200, role)
+        self.assertEqual(self.call(self.CTRL_SECRET, role="lander", repo="acme-org/widget-service")[0], 403)
+        self.assertEqual(self.call("z" * 40, role="lander", repo="acme-org/widget-service")[0], 401)
+
+    def test_short_or_duplicate_lander_bearer_is_503_and_not_echoed(self):
+        short = "x" * 31
+        e_short = dict(self.ENV, TOKEN_MINT_LANDER_BEARER=short)
+        st, _, reason = self.call(short, env=e_short)
+        self.assertEqual(st, 503)
+        self.assertNotIn(short, reason)
+
+        e_dup = dict(self.ENV, TOKEN_MINT_LANDER_BEARER=self.CTRL_SECRET)
+        st2, _, reason2 = self.call(self.CTRL_SECRET, env=e_dup)
+        self.assertEqual(st2, 503)
+        self.assertNotIn(self.CTRL_SECRET, reason2)
+
+        # Whitespace-only or whitespace-padded duplicate secrets are also refused 503
+        for bad_val in (" " * 40, self.CTRL_SECRET + " "):
+            e_bad = dict(self.ENV, TOKEN_MINT_LANDER_BEARER=bad_val)
+            st_b, _, reason_b = self.call(self.CTRL_SECRET, env=e_bad)
+            self.assertEqual(st_b, 503, repr(bad_val))
+            self.assertNotIn(self.CTRL_SECRET, reason_b)
+
+    def test_blank_controller_bearer_never_lets_lander_or_blank_act_as_controller(self):
+        e = dict(self.ENV, TOKEN_MINT_BEARER="")
+        # Blank caller token is 401
+        self.assertEqual(self.call("", role="worker", env=e)[0], 401)
+        self.assertEqual(self.call("   ", role="worker", env=e)[0], 401)
+        # Lander secret cannot mint controller roles even when controller bearer is blank
+        for role in ("worker", "orchestrator", "reader", "switchboard"):
+            self.assertEqual(self.call(self.LANDER_SECRET, role=role, env=e)[0], 403, role)
+        self.assertEqual(self.call(self.LANDER_SECRET, role="lander", env=e)[0], 200)
+
+        # Even if CW_HEAVY_EXECUTOR_SA were misconfigured to cw-operator, aca-lander stays lander-only
+        e_sa = dict(self.ENV, CW_HEAVY_EXECUTOR_SA="system:serviceaccount:cw:cw-operator")
+        self.assertEqual(self.call(self.LANDER_SECRET, role="worker", env=e_sa)[0], 403)
+
+    def test_main_exits_on_misconfigured_lander_bearer(self):
+        for env_patch in ({"TOKEN_MINT_LANDER_BEARER": "s" * 31},
+                          {"TOKEN_MINT_BEARER": self.CTRL_SECRET, "TOKEN_MINT_LANDER_BEARER": self.CTRL_SECRET}):
+            err = io.StringIO()
+            with mock.patch.dict(os.environ, env_patch, clear=False), \
+                    mock.patch.object(token_service, "make_server") as ms, \
+                    contextlib.redirect_stderr(err):
+                with self.assertRaises(SystemExit) as cm:
+                    token_service.main()
+            self.assertNotEqual(cm.exception.code, 0)
+            self.assertFalse(ms.called)
+            self.assertNotIn(self.CTRL_SECRET, err.getvalue())
+
+    def test_lander_secret_never_logged(self):
+        log = []
+        srv = token_service.make_server(None, port=0, host="127.0.0.1", log=log.append,
+                                        env=self.ENV, mint_fn=lambda r, ro: {"token": "t"})
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(lambda: (srv.shutdown(), srv.server_close(), t.join(5)))
+        for tok in (self.LANDER_SECRET, "z" * 40):
+            c = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=30)
+            c.request("POST", "/mint", json.dumps({"repo": "acme-org/widget-service", "role": "lander"}),
+                      {"X-Caller-Token": "Bearer " + tok})
+            c.getresponse().read()
+            c.close()
+        self.assertEqual(len(log), 2)
+        self.assertFalse(any(self.LANDER_SECRET in l for l in log))
+
+
 class Manifest(unittest.TestCase):
     """Ask #2002, scenario S11 (f): the text of cloud/k8s/token-mint.yaml."""
 
