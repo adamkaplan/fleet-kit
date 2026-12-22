@@ -1,0 +1,1209 @@
+/-
+  GenericExecKernel.lean — Machine-checked Lean 4.36.0 policy kernel for the
+  FleetKit generic execution client (`workspec.v1` / `turn_evidence.v1` / `workspec.result.v1`).
+
+  Owns all stateful and security-critical client decisions:
+    1. `decideAdmit`: role-agnostic capability admission & total monotonic narrowing
+       against authenticated server/parent ceilings, with disjoint direct/delegated
+       domain keys and zero branching on `clientLabel`.
+    2. `decideAdmissionStep`: separates transport queue receipt from durable admission,
+       enforces idempotent replay vs `spec_digest_mismatch`, and keeps lost replies
+       `indeterminate` (never auto-replaying; resolving only via authenticated matching lookup).
+    3. `decideCompletion`: requires bound task proof (`turn_evidence`, `verify_verdict`,
+       `landed_commit`) rather than agent exit code 0, preserves `consumed` across
+       `failed_after_consumption`, and rejects `consumed_valid_noop` where output/verdict/landing
+       is required.
+    4. `decideDeliveryAck`: ensures transport wakes never acknowledge receipts, enforces
+       current-generation supervisor fencing (never trusting `receiptSupervisorGen` alone),
+       contiguous sequence acks, and idempotent duplicate acks across supervisor replacement.
+-/
+
+namespace GenericExecKernel
+
+inductive Origin where
+  | direct
+  | delegated
+  deriving DecidableEq, Repr
+
+inductive EffectClass where
+  | readOnly
+  | artifactOnly
+  | workspaceWrite
+  | landGated
+  deriving DecidableEq, Repr
+
+def EffectClass.rank : EffectClass -> Nat
+  | .readOnly => 0
+  | .artifactOnly => 1
+  | .workspaceWrite => 2
+  | .landGated => 3
+
+inductive RepoAccess where
+  | read
+  | write
+  deriving DecidableEq, Repr
+
+def RepoAccess.rank : RepoAccess -> Nat
+  | .read => 0
+  | .write => 1
+
+inductive LandingPolicy where
+  | none
+  | verifyOnly
+  | branchGated
+  | mainGated
+  deriving DecidableEq, Repr
+
+def LandingPolicy.rank : LandingPolicy -> Nat
+  | .none => 0
+  | .verifyOnly => 1
+  | .branchGated => 2
+  | .mainGated => 3
+
+inductive PreviewAccess where
+  | none
+  | read
+  deriving DecidableEq, Repr
+
+def PreviewAccess.rank : PreviewAccess -> Nat
+  | .none => 0
+  | .read => 1
+
+inductive EgressProfile where
+  | readOnly
+  | standard
+  deriving DecidableEq, Repr
+
+def EgressProfile.rank : EgressProfile -> Nat
+  | .readOnly => 0
+  | .standard => 1
+
+inductive GithubApiAccess where
+  | none
+  | read
+  | write
+  deriving DecidableEq, Repr
+
+def GithubApiAccess.rank : GithubApiAccess -> Nat
+  | .none => 0
+  | .read => 1
+  | .write => 2
+
+inductive ProofRequirement where
+  | turnEvidence
+  | verifyVerdict
+  | landedCommit
+  deriving DecidableEq, Repr
+
+def ProofRequirement.rank : ProofRequirement -> Nat
+  | .turnEvidence => 0
+  | .verifyVerdict => 1
+  | .landedCommit => 2
+
+inductive ParentState where
+  | admitted
+  | running
+  | cancelling
+  | indeterminate
+  | done
+  | failed
+  | cancelled
+  deriving DecidableEq, Repr
+
+def ParentState.isActive : ParentState -> Bool
+  | .admitted => true
+  | .running => true
+  | _ => false
+
+def isHexChar (c : Char) : Bool :=
+  ('0' <= c && c <= '9') || ('a' <= c && c <= 'f')
+
+def isValidSha256 (s : String) : Bool :=
+  s.length == 64 && s.toList.all isHexChar
+
+def lenPrefixed (s : String) : String :=
+  s!"{s.length}:{s}"
+
+def domainKey (origin : Origin) (owner : String) (scopeKey : String) (idempotencyKey : String) : String :=
+  let pfx := match origin with
+    | .direct => "direct"
+    | .delegated => "delegated"
+  pfx ++ ":" ++ lenPrefixed owner ++ ":" ++ lenPrefixed scopeKey ++ ":" ++ lenPrefixed idempotencyKey
+
+structure ChildCeiling where
+  effectClass : EffectClass
+  repoAccess : RepoAccess
+  landingPolicy : LandingPolicy
+  landingDestinations : List String := []
+  previewAccess : PreviewAccess
+  egressProfile : EgressProfile
+  githubApiAccess : GithubApiAccess := .none
+  deriving DecidableEq, Repr
+
+def defaultChildCeiling : ChildCeiling := {
+  effectClass := .readOnly
+  repoAccess := .read
+  landingPolicy := .none
+  landingDestinations := []
+  previewAccess := .none
+  egressProfile := .readOnly
+  githubApiAccess := .none
+}
+
+def allIn (xs : List String) (allowed : List String) : Bool :=
+  xs.all (fun x => allowed.contains x)
+
+def childCeilingFits (req : ChildCeiling) (cap : ChildCeiling) : Bool :=
+  req.effectClass.rank <= cap.effectClass.rank &&
+  req.repoAccess.rank <= cap.repoAccess.rank &&
+  req.landingPolicy.rank <= cap.landingPolicy.rank &&
+  allIn req.landingDestinations cap.landingDestinations &&
+  req.previewAccess.rank <= cap.previewAccess.rank &&
+  req.egressProfile.rank <= cap.egressProfile.rank &&
+  req.githubApiAccess.rank <= cap.githubApiAccess.rank
+
+def effectiveChildCeiling (hasChildCeiling : Bool) (cc : ChildCeiling) (ownGrant : ChildCeiling) : ChildCeiling :=
+  if hasChildCeiling then cc else ownGrant
+
+structure GrantCeiling where
+  effectClass : EffectClass
+  repoAccess : RepoAccess
+  landingPolicy : LandingPolicy
+  previewAccess : PreviewAccess
+  egressProfile : EgressProfile
+  githubApiAccess : GithubApiAccess := .none
+  delegationAllowed : Bool
+  remainingDepth : Nat
+  remainingChildren : Nat
+  minProofRequirement : ProofRequirement
+  deadlineEpochS : Nat
+  remainingTimeoutSeconds : Nat
+  remainingSeats : Nat
+  maxInflight : Nat
+  currentInflight : Nat
+  maxBriefBytes : Nat
+  deriving DecidableEq, Repr
+
+structure AdmitInput where
+  schema : String
+  hasUnknownOrOriginField : Bool
+  operationId : String
+  idempotencyKey : String
+  clientLabel : String
+  repo : String
+  ref : String
+  branch : String
+  landingDestination : String
+  briefSha256 : String
+  briefBytes : Nat
+  briefDigestMatches : Bool
+  effectClass : EffectClass
+  repoAccess : RepoAccess
+  landingPolicy : LandingPolicy
+  previewAccess : PreviewAccess
+  egressProfile : EgressProfile
+  githubApiAccess : GithubApiAccess := .none
+  delegationAllowed : Bool
+  delegationMaxDepth : Nat
+  delegationMaxChildren : Nat
+  hasChildCeiling : Bool := false
+  childCeiling : ChildCeiling := defaultChildCeiling
+  deadlineEpochS : Nat
+  timeoutSeconds : Nat
+  maxSeats : Nat
+  maxBriefBytes : Nat
+  proofRequirement : ProofRequirement
+  supervisorHintTarget : String
+  -- Authenticated origin (server/parent supplied, never client-asserted)
+  origin : Origin
+  callerId : String
+  owner : String
+  parentWorkId : String
+  parentState : ParentState
+  allowedSupervisors : List String
+  allowedRepos : List String
+  allowedLandingDestinations : List String
+  ceiling : GrantCeiling
+  nowEpochS : Nat
+  deriving DecidableEq, Repr
+
+inductive AdmitDecision where
+  | admit (domainKey : String)
+  | reject (errorCode : String)
+  deriving DecidableEq, Repr
+
+structure HolderRuntimeGrant where
+  effectClass : EffectClass
+  repoAccess : RepoAccess
+  landingPolicy : LandingPolicy
+  landingDestination : String
+  previewAccess : PreviewAccess
+  egressProfile : EgressProfile
+  githubApiAccess : GithubApiAccess
+  deriving DecidableEq, Repr
+
+/-- The holder's own runtime authority projection: depends strictly on its own grant, never on `childCeiling`. -/
+def holderRuntimeGrant (inp : AdmitInput) : HolderRuntimeGrant := {
+  effectClass := inp.effectClass
+  repoAccess := inp.repoAccess
+  landingPolicy := inp.landingPolicy
+  landingDestination := inp.landingDestination
+  previewAccess := inp.previewAccess
+  egressProfile := inp.egressProfile
+  githubApiAccess := inp.githubApiAccess
+}
+
+def ceilingAsChildCeiling (inp : AdmitInput) : ChildCeiling := {
+  effectClass := inp.ceiling.effectClass
+  repoAccess := inp.ceiling.repoAccess
+  landingPolicy := inp.ceiling.landingPolicy
+  landingDestinations := inp.allowedLandingDestinations
+  previewAccess := inp.ceiling.previewAccess
+  egressProfile := inp.ceiling.egressProfile
+  githubApiAccess := inp.ceiling.githubApiAccess
+}
+
+def isGatedLanding (lp : LandingPolicy) : Bool :=
+  lp == .branchGated || lp == .mainGated
+
+def isReadLikeEffect (ec : EffectClass) : Bool :=
+  ec == .readOnly || ec == .artifactOnly
+
+def decideAdmit (inp : AdmitInput) : AdmitDecision :=
+  if inp.schema != "workspec.v1" then
+    .reject "invalid_schema_version"
+  else if inp.hasUnknownOrOriginField then
+    .reject "unknown_field"
+  else if inp.operationId.isEmpty || inp.idempotencyKey.isEmpty || inp.repo.isEmpty || inp.ref.isEmpty || inp.owner.isEmpty then
+    .reject "missing_required_field"
+  else if inp.origin == .direct && inp.callerId.isEmpty then
+    .reject "unauthorized_origin"
+  else if inp.origin == .delegated && inp.parentWorkId.isEmpty then
+    .reject "unauthorized_origin"
+  else if !isValidSha256 inp.briefSha256 || !inp.briefDigestMatches then
+    .reject "invalid_brief_digest"
+  else if inp.origin == .delegated && !inp.parentState.isActive then
+    .reject "parent_not_active"
+  else if inp.origin == .direct && !inp.supervisorHintTarget.isEmpty && !inp.allowedSupervisors.contains inp.supervisorHintTarget then
+    .reject "unauthorized_origin"
+  else if !inp.allowedRepos.contains inp.repo then
+    .reject "unauthorized_origin"
+  else if inp.effectClass.rank > inp.ceiling.effectClass.rank then
+    .reject "authority_widening"
+  else if inp.repoAccess.rank > inp.ceiling.repoAccess.rank then
+    .reject "authority_widening"
+  else if isReadLikeEffect inp.effectClass && (inp.repoAccess != .read || !inp.branch.isEmpty || isGatedLanding inp.landingPolicy) then
+    .reject "authority_widening"
+  else if inp.landingPolicy.rank > inp.ceiling.landingPolicy.rank then
+    .reject "authority_widening"
+  else if isGatedLanding inp.landingPolicy && (inp.repoAccess != .write || inp.effectClass != .landGated) then
+    .reject "landing_gate_bypass_forbidden"
+  else if isGatedLanding inp.landingPolicy && (inp.landingDestination.isEmpty || !inp.allowedLandingDestinations.contains inp.landingDestination) then
+    .reject "landing_gate_bypass_forbidden"
+  else if !isGatedLanding inp.landingPolicy && !inp.landingDestination.isEmpty then
+    .reject "landing_gate_bypass_forbidden"
+  else if inp.previewAccess.rank > inp.ceiling.previewAccess.rank then
+    .reject "authority_widening"
+  else if inp.egressProfile.rank > inp.ceiling.egressProfile.rank then
+    .reject "authority_widening"
+  else if inp.githubApiAccess.rank > inp.ceiling.githubApiAccess.rank then
+    .reject "authority_widening"
+  else if !inp.delegationAllowed && (inp.delegationMaxDepth != 0 || inp.delegationMaxChildren != 0) then
+    .reject "delegation_forbidden"
+  else if inp.origin == .delegated && (!inp.ceiling.delegationAllowed || inp.ceiling.remainingDepth == 0) then
+    .reject "delegation_forbidden"
+  else if inp.origin == .delegated && inp.ceiling.remainingChildren == 0 then
+    .reject "quota_exceeded"
+  else if inp.delegationAllowed && !inp.ceiling.delegationAllowed then
+    .reject "delegation_forbidden"
+  else if inp.delegationAllowed && inp.origin == .direct && (inp.delegationMaxDepth > inp.ceiling.remainingDepth || inp.delegationMaxChildren > inp.ceiling.remainingChildren) then
+    .reject "delegation_forbidden"
+  else if inp.delegationAllowed && inp.origin == .delegated && (inp.delegationMaxDepth >= inp.ceiling.remainingDepth || inp.delegationMaxChildren > inp.ceiling.remainingChildren) then
+    .reject "delegation_forbidden"
+  else if inp.proofRequirement.rank < inp.ceiling.minProofRequirement.rank then
+    .reject "proof_downgrade_forbidden"
+  else if inp.landingPolicy == .verifyOnly && inp.proofRequirement.rank < ProofRequirement.verifyVerdict.rank then
+    .reject "proof_downgrade_forbidden"
+  else if isGatedLanding inp.landingPolicy && inp.proofRequirement != .landedCommit then
+    .reject "proof_downgrade_forbidden"
+  else if inp.deadlineEpochS <= inp.nowEpochS || inp.deadlineEpochS > inp.ceiling.deadlineEpochS then
+    .reject "deadline_widening"
+  else if inp.timeoutSeconds == 0 || inp.timeoutSeconds > inp.ceiling.remainingTimeoutSeconds || inp.timeoutSeconds > (inp.deadlineEpochS - inp.nowEpochS) then
+    .reject "deadline_widening"
+  else if inp.maxSeats == 0 || inp.maxSeats > inp.ceiling.remainingSeats || inp.ceiling.currentInflight + inp.maxSeats > inp.ceiling.maxInflight then
+    .reject "quota_exceeded"
+  else if inp.maxBriefBytes == 0 || inp.maxBriefBytes > inp.ceiling.maxBriefBytes || inp.briefBytes > inp.maxBriefBytes then
+    .reject "quota_exceeded"
+  else if inp.hasChildCeiling && !inp.delegationAllowed then
+    .reject "delegation_forbidden"
+  else if inp.hasChildCeiling && isReadLikeEffect inp.childCeiling.effectClass && (inp.childCeiling.repoAccess != .read || isGatedLanding inp.childCeiling.landingPolicy) then
+    .reject "authority_widening"
+  else if inp.hasChildCeiling && isGatedLanding inp.childCeiling.landingPolicy && (inp.childCeiling.repoAccess != .write || inp.childCeiling.effectClass != .landGated || inp.childCeiling.landingDestinations.isEmpty) then
+    .reject "landing_gate_bypass_forbidden"
+  else if inp.hasChildCeiling && !isGatedLanding inp.childCeiling.landingPolicy && !inp.childCeiling.landingDestinations.isEmpty then
+    .reject "landing_gate_bypass_forbidden"
+  else if inp.hasChildCeiling && !allIn inp.childCeiling.landingDestinations inp.allowedLandingDestinations then
+    .reject "landing_gate_bypass_forbidden"
+  else if inp.hasChildCeiling && !childCeilingFits inp.childCeiling (ceilingAsChildCeiling inp) then
+    .reject "authority_widening"
+  else
+    let scopeKey := match inp.origin with
+      | .direct => inp.callerId
+      | .delegated => inp.parentWorkId
+    .admit (domainKey inp.origin inp.owner scopeKey inp.idempotencyKey)
+
+-- ---- 2. Admission lifecycle, lost-reply indeterminate & replay/conflict ----
+
+inductive SubmissionState where
+  | notSubmitted
+  | transportQueued
+  | admitted
+  | indeterminate
+  | rejected
+  deriving DecidableEq, Repr
+
+inductive AdmissionEvent where
+  | queueEnqueued
+  | durableAdmitted (workId : String)
+  | durableRejected (errorCode : String)
+  | retryableRejected (errorCode : String)
+  | replyLost
+  | submitRetry (incomingSpecSha256 : String)
+  | lookupConfirmed (workId : String) (foundSpecSha256 : String)
+  | lookupAbsentOrUnknown
+  deriving DecidableEq, Repr
+
+structure AdmissionStepInput where
+  state : SubmissionState
+  storedSpecSha256 : String
+  storedWorkId : String
+  event : AdmissionEvent
+  deriving DecidableEq, Repr
+
+structure AdmissionStepDecision where
+  nextState : SubmissionState
+  action : String
+  errorCode : String
+  workId : String
+  allowNewExecution : Bool
+  deriving DecidableEq, Repr
+
+def decideAdmissionStep (inp : AdmissionStepInput) : AdmissionStepDecision :=
+  match inp.event with
+  | .queueEnqueued =>
+      match inp.state with
+      | .notSubmitted =>
+          { nextState := .transportQueued, action := "queued_not_admitted", errorCode := "", workId := "", allowNewExecution := false }
+      | .transportQueued =>
+          { nextState := .transportQueued, action := "queued_not_admitted", errorCode := "", workId := "", allowNewExecution := false }
+      | other =>
+          { nextState := other, action := "reject", errorCode := "invalid_state_transition", workId := inp.storedWorkId, allowNewExecution := false }
+  | .durableAdmitted wid =>
+      if wid.isEmpty then
+        { nextState := .indeterminate, action := "indeterminate", errorCode := "missing_required_field", workId := "", allowNewExecution := false }
+      else
+        match inp.state with
+        | .notSubmitted | .transportQueued =>
+            { nextState := .admitted, action := "admit", errorCode := "", workId := wid, allowNewExecution := true }
+        | .admitted =>
+            if wid == inp.storedWorkId then
+              { nextState := .admitted, action := "idempotent_replay", errorCode := "", workId := wid, allowNewExecution := false }
+            else
+              { nextState := .admitted, action := "reject", errorCode := "invalid_state_transition", workId := inp.storedWorkId, allowNewExecution := false }
+        | other =>
+            { nextState := other, action := "reject", errorCode := "invalid_state_transition", workId := inp.storedWorkId, allowNewExecution := false }
+  | .durableRejected errCode =>
+      let code := if errCode.isEmpty then "unknown_field" else errCode
+      match inp.state with
+      | .notSubmitted | .transportQueued =>
+          { nextState := .rejected, action := "reject", errorCode := code, workId := "", allowNewExecution := false }
+      | other =>
+          { nextState := other, action := "reject", errorCode := "invalid_state_transition", workId := inp.storedWorkId, allowNewExecution := false }
+  | .retryableRejected errCode =>
+      let code := if errCode.isEmpty then "quota_exceeded" else errCode
+      match inp.state with
+      | .notSubmitted | .transportQueued =>
+          { nextState := .notSubmitted, action := "retryable_reject", errorCode := code, workId := "", allowNewExecution := false }
+      | other =>
+          { nextState := other, action := "reject", errorCode := "invalid_state_transition", workId := inp.storedWorkId, allowNewExecution := false }
+  | .replyLost =>
+      match inp.state with
+      | .notSubmitted | .transportQueued =>
+          { nextState := .indeterminate, action := "indeterminate", errorCode := "ambiguous_dispatch_no_replay", workId := "", allowNewExecution := false }
+      | other =>
+          { nextState := other, action := "unchanged", errorCode := "", workId := inp.storedWorkId, allowNewExecution := false }
+  | .submitRetry incomingSha =>
+      match inp.state with
+      | .notSubmitted =>
+          { nextState := .notSubmitted, action := "allow_initial_submit", errorCode := "", workId := "", allowNewExecution := true }
+      | .transportQueued =>
+          { nextState := .indeterminate, action := "reject", errorCode := "ambiguous_dispatch_no_replay", workId := "", allowNewExecution := false }
+      | .indeterminate =>
+          { nextState := .indeterminate, action := "reject", errorCode := "ambiguous_dispatch_no_replay", workId := "", allowNewExecution := false }
+      | .admitted =>
+          if incomingSha == inp.storedSpecSha256 then
+            { nextState := .admitted, action := "idempotent_replay", errorCode := "", workId := inp.storedWorkId, allowNewExecution := false }
+          else
+            { nextState := .admitted, action := "reject", errorCode := "spec_digest_mismatch", workId := inp.storedWorkId, allowNewExecution := false }
+      | .rejected =>
+          { nextState := .rejected, action := "reject", errorCode := "invalid_state_transition", workId := "", allowNewExecution := false }
+  | .lookupConfirmed wid foundSha =>
+      match inp.state with
+      | .indeterminate | .transportQueued =>
+          if !wid.isEmpty && foundSha == inp.storedSpecSha256 then
+            { nextState := .admitted, action := "recovered_admitted", errorCode := "", workId := wid, allowNewExecution := false }
+          else if !wid.isEmpty && foundSha != inp.storedSpecSha256 then
+            { nextState := .indeterminate, action := "reject", errorCode := "spec_digest_mismatch", workId := "", allowNewExecution := false }
+          else
+            { nextState := .indeterminate, action := "remain_indeterminate", errorCode := "ambiguous_dispatch_no_replay", workId := "", allowNewExecution := false }
+      | other =>
+          { nextState := other, action := "unchanged", errorCode := "", workId := inp.storedWorkId, allowNewExecution := false }
+  | .lookupAbsentOrUnknown =>
+      match inp.state with
+      | .indeterminate | .transportQueued =>
+          { nextState := .indeterminate, action := "remain_indeterminate", errorCode := "ambiguous_dispatch_no_replay", workId := "", allowNewExecution := false }
+      | other =>
+          { nextState := other, action := "unchanged", errorCode := "", workId := inp.storedWorkId, allowNewExecution := false }
+
+-- ---- 3. Completion & task-proof evaluation (never exit-0 alone) ----
+
+inductive TurnClassification where
+  | consumedWithOutput
+  | consumedValidNoop
+  | failedAfterConsumption
+  | failedExecution
+  | unknownOutcome
+  deriving DecidableEq, Repr
+
+structure CompletionInput where
+  proofRequirement : ProofRequirement
+  requireTaskOutput : Bool
+  classification : TurnClassification
+  exitCode : Nat
+  bindingValid : Bool
+  evidenceSha256Valid : Bool
+  freshArtifactCount : Nat
+  noopReasonNonEmpty : Bool
+  verdictVerified : Bool
+  landedVerified : Bool
+  landingDestExact : Bool
+  resolvedRevNonEmpty : Bool
+  workCancellingOrCancelled : Bool
+  deriving DecidableEq, Repr
+
+structure CompletionDecision where
+  terminalState : String
+  proofSatisfied : Bool
+  consumed : Bool
+  publishArtifacts : Bool
+  errorCode : String
+  deriving DecidableEq, Repr
+
+def decideCompletion (inp : CompletionInput) : CompletionDecision :=
+  if !inp.bindingValid || !inp.evidenceSha256Valid then
+    { terminalState := "failed", proofSatisfied := false, consumed := false, publishArtifacts := false, errorCode := "proof_missing_or_invalid" }
+  else
+    match inp.classification with
+    | .unknownOutcome =>
+        { terminalState := "indeterminate", proofSatisfied := false, consumed := false, publishArtifacts := false, errorCode := "proof_missing_or_invalid" }
+    | .failedAfterConsumption =>
+        { terminalState := "failed", proofSatisfied := false, consumed := true, publishArtifacts := false, errorCode := "failed_after_consumption" }
+    | .failedExecution =>
+        { terminalState := "failed", proofSatisfied := false, consumed := false, publishArtifacts := false, errorCode := "failed_execution" }
+    | .consumedValidNoop =>
+        if !inp.noopReasonNonEmpty then
+          { terminalState := "failed", proofSatisfied := false, consumed := true, publishArtifacts := false, errorCode := "proof_missing_or_invalid" }
+        else if inp.proofRequirement != .turnEvidence || inp.requireTaskOutput then
+          { terminalState := "failed", proofSatisfied := false, consumed := true, publishArtifacts := false, errorCode := "proof_missing_or_invalid" }
+        else
+          { terminalState := "done", proofSatisfied := true, consumed := true, publishArtifacts := false, errorCode := "" }
+    | .consumedWithOutput =>
+        if inp.exitCode != 0 || inp.freshArtifactCount == 0 then
+          { terminalState := "failed", proofSatisfied := false, consumed := true, publishArtifacts := false, errorCode := "proof_missing_or_invalid" }
+        else
+          match inp.proofRequirement with
+          | .turnEvidence =>
+              { terminalState := "done", proofSatisfied := true, consumed := true, publishArtifacts := true, errorCode := "" }
+          | .verifyVerdict =>
+              if inp.verdictVerified && inp.resolvedRevNonEmpty then
+                { terminalState := "done", proofSatisfied := true, consumed := true, publishArtifacts := true, errorCode := "" }
+              else
+                { terminalState := "failed", proofSatisfied := false, consumed := true, publishArtifacts := false, errorCode := "proof_missing_or_invalid" }
+          | .landedCommit =>
+              if !inp.workCancellingOrCancelled && inp.landedVerified && inp.landingDestExact && inp.resolvedRevNonEmpty then
+                { terminalState := "done", proofSatisfied := true, consumed := true, publishArtifacts := true, errorCode := "" }
+              else
+                { terminalState := "failed", proofSatisfied := false, consumed := true, publishArtifacts := false, errorCode := "proof_missing_or_invalid" }
+
+-- ---- 4. Durable automatic delivery & generation-fenced contiguous supervisor ack ----
+
+inductive AckEvent where
+  | transportWake
+  | supervisorAck (ackSupervisor : String) (ackGen : Nat) (ackSeq : Nat) (ackResultId : String) (ackWorkId : String) (disposition : String)
+  deriving DecidableEq, Repr
+
+structure DeliveryAckInput where
+  receiptSupervisor : String
+  receiptSupervisorGen : Nat
+  activeSupervisorGen : Nat
+  receiptSeq : Nat
+  receiptResultId : String
+  receiptWorkId : String
+  lastAckedSeq : Nat
+  committedResultId : String
+  committedWorkId : String
+  committedDisposition : String
+  event : AckEvent
+  deriving DecidableEq, Repr
+
+structure DeliveryAckDecision where
+  acked : Bool
+  idempotent : Bool
+  newLastAckedSeq : Nat
+  errorCode : String
+  deriving DecidableEq, Repr
+
+def isValidDisposition (d : String) : Bool :=
+  d == "accepted" || d == "relaunch_requested" || d == "escalated" || d == "retired"
+
+def decideDeliveryAck (inp : DeliveryAckInput) : DeliveryAckDecision :=
+  match inp.event with
+  | .transportWake =>
+      { acked := false, idempotent := false, newLastAckedSeq := inp.lastAckedSeq, errorCode := "" }
+  | .supervisorAck ackSup ackGen ackSeq ackRid ackWid disp =>
+      if inp.receiptSupervisor.isEmpty || ackSup != inp.receiptSupervisor then
+        { acked := false, idempotent := false, newLastAckedSeq := inp.lastAckedSeq, errorCode := "unauthorized_origin" }
+      else if !isValidDisposition disp then
+        { acked := false, idempotent := false, newLastAckedSeq := inp.lastAckedSeq, errorCode := "invalid_ack_sequence" }
+      else if inp.activeSupervisorGen < inp.receiptSupervisorGen || ackGen != inp.activeSupervisorGen then
+        { acked := false, idempotent := false, newLastAckedSeq := inp.lastAckedSeq, errorCode := "stale_supervisor_generation" }
+      else if ackSeq == 0 || ackSeq > inp.receiptSeq then
+        { acked := false, idempotent := false, newLastAckedSeq := inp.lastAckedSeq, errorCode := "invalid_ack_sequence" }
+      else if ackSeq <= inp.lastAckedSeq then
+        if ackRid == inp.committedResultId && ackWid == inp.committedWorkId && disp == inp.committedDisposition then
+          { acked := true, idempotent := true, newLastAckedSeq := inp.lastAckedSeq, errorCode := "" }
+        else
+          { acked := false, idempotent := false, newLastAckedSeq := inp.lastAckedSeq, errorCode := "ack_conflict" }
+      else if ackSeq == inp.lastAckedSeq + 1 then
+        if ackRid == inp.receiptResultId && ackWid == inp.receiptWorkId && !ackRid.isEmpty && !ackWid.isEmpty then
+          { acked := true, idempotent := false, newLastAckedSeq := ackSeq, errorCode := "" }
+        else
+          { acked := false, idempotent := false, newLastAckedSeq := inp.lastAckedSeq, errorCode := "ack_conflict" }
+      else
+        { acked := false, idempotent := false, newLastAckedSeq := inp.lastAckedSeq, errorCode := "invalid_ack_sequence" }
+
+-- ---- 5. Supervisor registration & explicit CAS takeover (Rules 1-6) ----
+
+structure SupervisorRegisterInput where
+  requesterAuthorized : Bool
+  hasExisting : Bool
+  currentGen : Nat
+  currentRegistrationId : String
+  requestRegistrationId : String
+  isReplacedRegistrationId : Bool := false
+  takeover : Bool
+  hasExpectedGen : Bool
+  expectedGen : Nat
+  deriving DecidableEq, Repr
+
+structure SupervisorRegisterDecision where
+  decision : String
+  activeGeneration : Nat
+  newRegistrationId : String
+  errorCode : String
+  takeoverApplied : Bool
+  deriving DecidableEq, Repr
+
+def decideSupervisorRegister (inp : SupervisorRegisterInput) : SupervisorRegisterDecision :=
+  if !inp.requesterAuthorized then
+    { decision := "reject", activeGeneration := inp.currentGen, newRegistrationId := inp.currentRegistrationId, errorCode := "unauthorized_origin", takeoverApplied := false }
+  else if inp.requestRegistrationId.isEmpty then
+    { decision := "reject", activeGeneration := inp.currentGen, newRegistrationId := inp.currentRegistrationId, errorCode := "missing_required_field", takeoverApplied := false }
+  else if inp.isReplacedRegistrationId then
+    { decision := "reject", activeGeneration := inp.currentGen, newRegistrationId := inp.currentRegistrationId, errorCode := "stale_supervisor_generation", takeoverApplied := false }
+  else if !inp.hasExisting then
+    if inp.takeover then
+      { decision := "reject", activeGeneration := 0, newRegistrationId := "", errorCode := "stale_supervisor_generation", takeoverApplied := false }
+    else
+      { decision := "registered", activeGeneration := 1, newRegistrationId := inp.requestRegistrationId, errorCode := "", takeoverApplied := false }
+  else if inp.requestRegistrationId == inp.currentRegistrationId then
+    { decision := "idempotent_registered", activeGeneration := inp.currentGen, newRegistrationId := inp.currentRegistrationId, errorCode := "", takeoverApplied := false }
+  else if !inp.takeover then
+    { decision := "reject", activeGeneration := inp.currentGen, newRegistrationId := inp.currentRegistrationId, errorCode := "supervisor_already_registered", takeoverApplied := false }
+  else if inp.hasExpectedGen && inp.expectedGen == inp.currentGen then
+    { decision := "registered", activeGeneration := inp.currentGen + 1, newRegistrationId := inp.requestRegistrationId, errorCode := "", takeoverApplied := true }
+  else
+    { decision := "reject", activeGeneration := inp.currentGen, newRegistrationId := inp.currentRegistrationId, errorCode := "stale_supervisor_generation", takeoverApplied := false }
+
+-- ---- 6. Cancel/retire lifecycle (lost reply -> unknown, never assumed cancelled) ----
+
+inductive CancelState where
+  | active
+  | cancelling
+  | cancelUnknown
+  | cancelled
+  | terminalPreserved
+  deriving DecidableEq, Repr
+
+inductive CancelEvent where
+  | cancelConfirmed (platformState : String) (terminalPreserved : Bool)
+  | cancelReplyLost
+  | cancelRejected (errorCode : String)
+  | lookupObserved (lookupStatus : String) (platformState : String)
+  deriving DecidableEq, Repr
+
+structure CancelStepInput where
+  state : CancelState
+  event : CancelEvent
+  deriving DecidableEq, Repr
+
+structure CancelStepDecision where
+  nextState : CancelState
+  markRecordCancelled : Bool
+  allowRemoveRecord : Bool
+  label : String
+  errorCode : String
+  deriving DecidableEq, Repr
+
+def decideCancelStep (inp : CancelStepInput) : CancelStepDecision :=
+  match inp.state with
+  | .cancelled =>
+      { nextState := .cancelled, markRecordCancelled := true, allowRemoveRecord := true, label := "cancelled", errorCode := "" }
+  | .terminalPreserved =>
+      { nextState := .terminalPreserved, markRecordCancelled := false, allowRemoveRecord := true, label := "finished", errorCode := "" }
+  | _ =>
+      match inp.event with
+      | .cancelReplyLost =>
+          { nextState := .cancelUnknown, markRecordCancelled := false, allowRemoveRecord := false, label := "unknown", errorCode := "cancel_outcome_unknown" }
+      | .cancelRejected err =>
+          let code := if err.isEmpty then "unauthorized_origin" else err
+          { nextState := inp.state, markRecordCancelled := false, allowRemoveRecord := false, label := "unknown", errorCode := code }
+      | .cancelConfirmed pstate termPres =>
+          if pstate == "cancelled" then
+            { nextState := .cancelled, markRecordCancelled := true, allowRemoveRecord := true, label := "cancelled", errorCode := "" }
+          else if termPres && pstate == "done" then
+            { nextState := .terminalPreserved, markRecordCancelled := false, allowRemoveRecord := true, label := "finished", errorCode := "" }
+          else if termPres && pstate == "failed" then
+            { nextState := .terminalPreserved, markRecordCancelled := false, allowRemoveRecord := true, label := "failed", errorCode := "" }
+          else if pstate == "cancelling" then
+            { nextState := .cancelling, markRecordCancelled := false, allowRemoveRecord := false, label := "cancelling", errorCode := "" }
+          else
+            { nextState := .cancelUnknown, markRecordCancelled := false, allowRemoveRecord := false, label := "unknown", errorCode := "invalid_state_transition" }
+      | .lookupObserved lstatus pstate =>
+          if lstatus != "admitted" then
+            { nextState := .cancelUnknown, markRecordCancelled := false, allowRemoveRecord := false, label := "unknown", errorCode := "cancel_outcome_unknown" }
+          else if pstate == "cancelled" then
+            { nextState := .cancelled, markRecordCancelled := true, allowRemoveRecord := true, label := "cancelled", errorCode := "" }
+          else if pstate == "done" then
+            { nextState := .terminalPreserved, markRecordCancelled := false, allowRemoveRecord := true, label := "finished", errorCode := "" }
+          else if pstate == "failed" then
+            { nextState := .terminalPreserved, markRecordCancelled := false, allowRemoveRecord := true, label := "failed", errorCode := "" }
+          else if pstate == "cancelling" then
+            { nextState := .cancelling, markRecordCancelled := false, allowRemoveRecord := false, label := "cancelling", errorCode := "" }
+          else if pstate == "admitted" || pstate == "running" then
+            { nextState := .active, markRecordCancelled := false, allowRemoveRecord := false, label := "running", errorCode := "" }
+          else
+            { nextState := .cancelUnknown, markRecordCancelled := false, allowRemoveRecord := false, label := "unknown", errorCode := "cancel_outcome_unknown" }
+
+-- ---- 7. Observe/read status words (running | finished | failed | cancelled | unknown) ----
+
+structure ObserveInput where
+  lookupStatus : String
+  platformState : String
+  hasReceipt : Bool
+  receiptTerminalState : String
+  receiptProofSatisfied : Bool
+  deriving DecidableEq, Repr
+
+structure ObserveDecision where
+  statusWord : String
+  isTerminal : Bool
+  deriving DecidableEq, Repr
+
+def decideObserveState (inp : ObserveInput) : ObserveDecision :=
+  if inp.hasReceipt then
+    if inp.receiptTerminalState == "done" then
+      if inp.receiptProofSatisfied then
+        { statusWord := "finished", isTerminal := true }
+      else
+        { statusWord := "failed", isTerminal := true }
+    else if inp.receiptTerminalState == "failed" then
+      { statusWord := "failed", isTerminal := true }
+    else if inp.receiptTerminalState == "cancelled" then
+      { statusWord := "cancelled", isTerminal := true }
+    else
+      { statusWord := "unknown", isTerminal := false }
+  else if inp.lookupStatus != "admitted" then
+    { statusWord := "unknown", isTerminal := false }
+  else if inp.platformState == "admitted" || inp.platformState == "running" || inp.platformState == "cancelling" then
+    { statusWord := "running", isTerminal := false }
+  else if inp.platformState == "done" then
+    { statusWord := "finished", isTerminal := true }
+  else if inp.platformState == "failed" then
+    { statusWord := "failed", isTerminal := true }
+  else if inp.platformState == "cancelled" then
+    { statusWord := "cancelled", isTerminal := true }
+  else
+    { statusWord := "unknown", isTerminal := false }
+
+-- ---- 8. Artifact read permission & summary formatting (fullresult Rules 2, 4, 8) ----
+
+structure ArtifactReadAuthInput where
+  workExists : Bool
+  artifactListed : Bool
+  ownerMatch : Bool
+  isSubmitter : Bool
+  isAncestorSubmitter : Bool
+  isBoundSupervisor : Bool
+  deriving DecidableEq, Repr
+
+structure ArtifactReadAuthDecision where
+  allowed : Bool
+  errorCode : String
+  deriving DecidableEq, Repr
+
+def decideArtifactReadAuth (inp : ArtifactReadAuthInput) : ArtifactReadAuthDecision :=
+  if inp.workExists && inp.artifactListed && inp.ownerMatch &&
+     (inp.isSubmitter || inp.isAncestorSubmitter || inp.isBoundSupervisor) then
+    { allowed := true, errorCode := "" }
+  else
+    { allowed := false, errorCode := "not_found" }
+
+structure SummaryInput where
+  hasAnswer : Bool
+  verified : Bool
+  rawSummary : String
+  maxChars : Nat := 1000
+  deriving DecidableEq, Repr
+
+structure SummaryDecision where
+  summary : String
+  truncated : Bool
+  deriving DecidableEq, Repr
+
+def decideSummary (inp : SummaryInput) : SummaryDecision :=
+  if !inp.verified then
+    { summary := "unverified result (no verified answer)", truncated := false }
+  else if !inp.hasAnswer || inp.rawSummary.trimAscii.toString.isEmpty then
+    { summary := "no answer provided", truncated := false }
+  else
+    let lim := if inp.maxChars == 0 || inp.maxChars > 1000 then 1000 else inp.maxChars
+    if inp.rawSummary.length <= lim then
+      { summary := inp.rawSummary, truncated := false }
+    else
+      { summary := String.ofList (inp.rawSummary.toList.take (lim - 1)) ++ "…", truncated := true }
+
+-- ---- Machine-checked Invariants (zero sorry, zero admit, zero custom axiom) ----
+
+/-- Changing `clientLabel` never alters admission or authority decisions. -/
+theorem role_label_irrelevant (inp : AdmitInput) (lbl : String) :
+    decideAdmit { inp with clientLabel := lbl } = decideAdmit inp := rfl
+
+private theorem ite_reject_eq_admit {c : Prop} [Decidable c] {e dk : String} {rest : AdmitDecision}
+    (h : (if c then AdmitDecision.reject e else rest) = AdmitDecision.admit dk) :
+    ¬ c ∧ rest = AdmitDecision.admit dk := by
+  by_cases hc : c
+  · simp [hc] at h
+  · simp [hc] at h; exact ⟨hc, h⟩
+
+/-- Total monotonic narrowing soundness: any admitted request satisfies every authority,
+    proof-floor, deadline, timeout, quota, and active-parent invariant against `inp.ceiling`. -/
+theorem total_narrowing_sound (inp : AdmitInput) (dk : String)
+    (h : decideAdmit inp = .admit dk) :
+    inp.schema = "workspec.v1"
+    ∧ inp.hasUnknownOrOriginField = false
+    ∧ inp.effectClass.rank <= inp.ceiling.effectClass.rank
+    ∧ inp.repoAccess.rank <= inp.ceiling.repoAccess.rank
+    ∧ inp.landingPolicy.rank <= inp.ceiling.landingPolicy.rank
+    ∧ inp.previewAccess.rank <= inp.ceiling.previewAccess.rank
+    ∧ inp.egressProfile.rank <= inp.ceiling.egressProfile.rank
+    ∧ inp.githubApiAccess.rank <= inp.ceiling.githubApiAccess.rank
+    ∧ inp.proofRequirement.rank >= inp.ceiling.minProofRequirement.rank
+    ∧ inp.nowEpochS < inp.deadlineEpochS
+    ∧ inp.deadlineEpochS <= inp.ceiling.deadlineEpochS
+    ∧ 0 < inp.timeoutSeconds
+    ∧ inp.timeoutSeconds <= inp.ceiling.remainingTimeoutSeconds
+    ∧ 0 < inp.maxSeats
+    ∧ inp.maxSeats <= inp.ceiling.remainingSeats
+    ∧ inp.ceiling.currentInflight + inp.maxSeats <= inp.ceiling.maxInflight
+    ∧ inp.briefBytes <= inp.maxBriefBytes
+    ∧ inp.maxBriefBytes <= inp.ceiling.maxBriefBytes
+    ∧ (inp.origin = .delegated -> inp.parentState.isActive = true) := by
+  unfold decideAdmit at h
+  have ⟨h1, h⟩ := ite_reject_eq_admit h
+  have ⟨h2, h⟩ := ite_reject_eq_admit h
+  have ⟨_, h⟩ := ite_reject_eq_admit h
+  have ⟨_, h⟩ := ite_reject_eq_admit h
+  have ⟨_, h⟩ := ite_reject_eq_admit h
+  have ⟨_, h⟩ := ite_reject_eq_admit h
+  have ⟨h7, h⟩ := ite_reject_eq_admit h
+  have ⟨_, h⟩ := ite_reject_eq_admit h
+  have ⟨_, h⟩ := ite_reject_eq_admit h
+  have ⟨h10, h⟩ := ite_reject_eq_admit h
+  have ⟨h11, h⟩ := ite_reject_eq_admit h
+  have ⟨_, h⟩ := ite_reject_eq_admit h
+  have ⟨h13, h⟩ := ite_reject_eq_admit h
+  have ⟨_, h⟩ := ite_reject_eq_admit h
+  have ⟨_, h⟩ := ite_reject_eq_admit h
+  have ⟨_, h⟩ := ite_reject_eq_admit h
+  have ⟨h17, h⟩ := ite_reject_eq_admit h
+  have ⟨h18, h⟩ := ite_reject_eq_admit h
+  have ⟨h19, h⟩ := ite_reject_eq_admit h
+  have ⟨_, h⟩ := ite_reject_eq_admit h
+  have ⟨_, h⟩ := ite_reject_eq_admit h
+  have ⟨_, h⟩ := ite_reject_eq_admit h
+  have ⟨_, h⟩ := ite_reject_eq_admit h
+  have ⟨_, h⟩ := ite_reject_eq_admit h
+  have ⟨_, h⟩ := ite_reject_eq_admit h
+  have ⟨h25, h⟩ := ite_reject_eq_admit h
+  have ⟨_, h⟩ := ite_reject_eq_admit h
+  have ⟨_, h⟩ := ite_reject_eq_admit h
+  have ⟨h28, h⟩ := ite_reject_eq_admit h
+  have ⟨h29, h⟩ := ite_reject_eq_admit h
+  have ⟨h30, h⟩ := ite_reject_eq_admit h
+  have ⟨h31, _⟩ := ite_reject_eq_admit h
+  simp only [bne_iff_ne, beq_iff_eq, Bool.or_eq_true, Bool.and_eq_true, Bool.not_eq_true',
+             decide_eq_true_eq, not_or, Classical.not_not] at h1 h2 h7 h10 h11 h13 h17 h18 h19 h25 h28 h29 h30 h31
+  refine ⟨h1, Bool.eq_false_iff.mpr h2, by omega, by omega, by omega, by omega, by omega, by omega, by omega,
+          by omega, by omega, by omega, by omega, by omega, by omega, by omega,
+          by omega, by omega, ?_⟩
+  intro hDel
+  cases hps : inp.parentState.isActive with
+  | true => rfl
+  | false => exact False.elim (h7 ⟨hDel, hps⟩)
+
+/-- Direct and delegated domain keys are always disjoint. -/
+theorem direct_and_delegated_domains_disjoint (o1 s1 k1 o2 s2 k2 : String) :
+    domainKey .direct o1 s1 k1 ≠ domainKey .delegated o2 s2 k2 := by
+  intro h
+  have hL : (domainKey .direct o1 s1 k1).toList = (domainKey .delegated o2 s2 k2).toList :=
+    congrArg String.toList h
+  simp [domainKey] at hL
+
+/-- Transport queue receipt is never durable admission. -/
+theorem transport_queued_not_admitted (sha wid : String) :
+    (decideAdmissionStep { state := .notSubmitted, storedSpecSha256 := sha, storedWorkId := wid, event := .queueEnqueued }).nextState = .transportQueued
+    ∧ (decideAdmissionStep { state := .notSubmitted, storedSpecSha256 := sha, storedWorkId := wid, event := .queueEnqueued }).allowNewExecution = false := by
+  simp [decideAdmissionStep]
+
+/-- Indeterminate state ALWAYS refuses blind replay with zero new executions. -/
+theorem indeterminate_never_replays (sha wid incoming : String) :
+    decideAdmissionStep { state := .indeterminate, storedSpecSha256 := sha, storedWorkId := wid, event := .submitRetry incoming } =
+      { nextState := .indeterminate, action := "reject", errorCode := "ambiguous_dispatch_no_replay", workId := "", allowNewExecution := false } := rfl
+
+/-- Reusing an idempotency key with a different spec_sha256 always returns spec_digest_mismatch. -/
+theorem digest_conflict_always_refused (sha wid incoming : String) (hDiff : incoming ≠ sha) :
+    decideAdmissionStep { state := .admitted, storedSpecSha256 := sha, storedWorkId := wid, event := .submitRetry incoming } =
+      { nextState := .admitted, action := "reject", errorCode := "spec_digest_mismatch", workId := wid, allowNewExecution := false } := by
+  have hNe : (incoming == sha) = false := beq_false_of_ne hDiff
+  simp [decideAdmissionStep, hNe]
+
+/-- Absent/unknown lookup on indeterminate never clears indeterminate or authorizes replay. -/
+theorem lookup_absent_keeps_indeterminate (sha wid : String) :
+    (decideAdmissionStep { state := .indeterminate, storedSpecSha256 := sha, storedWorkId := wid, event := .lookupAbsentOrUnknown }).nextState = .indeterminate
+    ∧ (decideAdmissionStep { state := .indeterminate, storedSpecSha256 := sha, storedWorkId := wid, event := .lookupAbsentOrUnknown }).allowNewExecution = false := by
+  simp [decideAdmissionStep]
+
+/-- Definitive server rejection transitions `notSubmitted` to `rejected` with zero new executions. -/
+theorem durable_rejected_no_execution (sha wid err : String) :
+    (decideAdmissionStep { state := .notSubmitted, storedSpecSha256 := sha, storedWorkId := wid, event := .durableRejected err }).nextState = .rejected
+    ∧ (decideAdmissionStep { state := .notSubmitted, storedSpecSha256 := sha, storedWorkId := wid, event := .durableRejected err }).allowNewExecution = false := by
+  simp [decideAdmissionStep]
+
+/-- Retryable server rejection (e.g. quota_exceeded) returns to `notSubmitted` with zero new executions. -/
+theorem retryable_rejected_keeps_not_submitted (sha wid err : String) :
+    (decideAdmissionStep { state := .transportQueued, storedSpecSha256 := sha, storedWorkId := wid, event := .retryableRejected err }).nextState = .notSubmitted
+    ∧ (decideAdmissionStep { state := .transportQueued, storedSpecSha256 := sha, storedWorkId := wid, event := .retryableRejected err }).allowNewExecution = false := by
+  simp [decideAdmissionStep]
+
+/-- In-flight (`transportQueued`) state ALWAYS refuses blind replay with zero new executions. -/
+theorem transport_queued_never_blind_replays (sha wid incoming : String) :
+    decideAdmissionStep { state := .transportQueued, storedSpecSha256 := sha, storedWorkId := wid, event := .submitRetry incoming } =
+      { nextState := .indeterminate, action := "reject", errorCode := "ambiguous_dispatch_no_replay", workId := "", allowNewExecution := false } := rfl
+
+/-- Rule 1 & 6: repeating registration with the same `registration_id` returns the same active generation with no advance. -/
+theorem register_same_id_idempotent (gen : Nat) (rid : String) (takeover hasExp : Bool) (expGen : Nat)
+    (hNonEmpty : rid.isEmpty = false) :
+    decideSupervisorRegister {
+      requesterAuthorized := true, hasExisting := true, currentGen := gen,
+      currentRegistrationId := rid, requestRegistrationId := rid,
+      takeover := takeover, hasExpectedGen := hasExp, expectedGen := expGen
+    } = { decision := "idempotent_registered", activeGeneration := gen, newRegistrationId := rid, errorCode := "", takeoverApplied := false } := by
+  simp [decideSupervisorRegister, hNonEmpty]
+
+/-- Rule 2: when no registration exists yet and `takeover = false`, initial registration binds generation 1. -/
+theorem register_initial_is_gen_one (rid : String) (hasExp : Bool) (expGen : Nat)
+    (hNonEmpty : rid.isEmpty = false) :
+    decideSupervisorRegister {
+      requesterAuthorized := true, hasExisting := false, currentGen := 0,
+      currentRegistrationId := "", requestRegistrationId := rid,
+      takeover := false, hasExpectedGen := hasExp, expectedGen := expGen
+    } = { decision := "registered", activeGeneration := 1, newRegistrationId := rid, errorCode := "", takeoverApplied := false } := by
+  simp [decideSupervisorRegister, hNonEmpty]
+
+/-- Rule 3 & 6: a different `registration_id` with `takeover = false` is ALWAYS refused with `supervisor_already_registered`, even if `expectedGen == currentGen`. -/
+theorem register_different_id_without_takeover_always_refused (gen expGen : Nat) (curRid reqRid : String) (hasExp : Bool)
+    (hNonEmpty : reqRid.isEmpty = false) (hDiff : reqRid ≠ curRid) :
+    decideSupervisorRegister {
+      requesterAuthorized := true, hasExisting := true, currentGen := gen,
+      currentRegistrationId := curRid, requestRegistrationId := reqRid,
+      takeover := false, hasExpectedGen := hasExp, expectedGen := expGen
+    } = { decision := "reject", activeGeneration := gen, newRegistrationId := curRid, errorCode := "supervisor_already_registered", takeoverApplied := false } := by
+  have hNe : (reqRid == curRid) = false := beq_false_of_ne hDiff
+  simp [decideSupervisorRegister, hNonEmpty, hNe]
+
+/-- Rule 4 (success): explicit `takeover = true` with matching `expectedGen == currentGen` advances by exactly 1. -/
+theorem takeover_matching_expected_gen_advances_by_one (gen : Nat) (curRid reqRid : String)
+    (hNonEmpty : reqRid.isEmpty = false) (hDiff : reqRid ≠ curRid) :
+    decideSupervisorRegister {
+      requesterAuthorized := true, hasExisting := true, currentGen := gen,
+      currentRegistrationId := curRid, requestRegistrationId := reqRid,
+      takeover := true, hasExpectedGen := true, expectedGen := gen
+    } = { decision := "registered", activeGeneration := gen + 1, newRegistrationId := reqRid, errorCode := "", takeoverApplied := true } := by
+  have hNe : (reqRid == curRid) = false := beq_false_of_ne hDiff
+  simp [decideSupervisorRegister, hNonEmpty, hNe]
+
+/-- Rule 4 (mismatch): explicit `takeover = true` with missing or mismatched `expectedGen` is refused with `stale_supervisor_generation`. -/
+theorem takeover_mismatched_expected_gen_refused (gen expGen : Nat) (curRid reqRid : String) (hasExp : Bool)
+    (hNonEmpty : reqRid.isEmpty = false) (hDiff : reqRid ≠ curRid)
+    (hBad : hasExp = false ∨ expGen ≠ gen) :
+    decideSupervisorRegister {
+      requesterAuthorized := true, hasExisting := true, currentGen := gen,
+      currentRegistrationId := curRid, requestRegistrationId := reqRid,
+      takeover := true, hasExpectedGen := hasExp, expectedGen := expGen
+    } = { decision := "reject", activeGeneration := gen, newRegistrationId := curRid, errorCode := "stale_supervisor_generation", takeoverApplied := false } := by
+  have hNe : (reqRid == curRid) = false := beq_false_of_ne hDiff
+  rcases hBad with hf | hne
+  · simp [decideSupervisorRegister, hNonEmpty, hNe, hf]
+  · have hGenNe : (expGen == gen) = false := beq_false_of_ne hne
+    simp [decideSupervisorRegister, hNonEmpty, hNe, hGenNe]
+
+/-- Agent exit code 0 with invalid binding or 0 fresh artifacts never satisfies proof. -/
+theorem exit_zero_without_proof_refused (inp : CompletionInput)
+    (hZero : inp.exitCode = 0)
+    (hBad : inp.bindingValid = false ∨ inp.evidenceSha256Valid = false ∨ (inp.classification = .consumedWithOutput ∧ inp.freshArtifactCount = 0)) :
+    (decideCompletion inp).proofSatisfied = false := by
+  rcases hBad with hb | he | ⟨hc, hf⟩
+  · simp [decideCompletion, hb]
+  · simp [decideCompletion, he]
+  · by_cases h1 : inp.bindingValid = true
+    · by_cases h2 : inp.evidenceSha256Valid = true
+      · simp [decideCompletion, h1, h2, hc, hZero, hf]
+      · simp [decideCompletion, h2]
+    · simp [decideCompletion, h1]
+
+/-- `consumed_valid_noop` never satisfies `verifyVerdict` or `landedCommit`. -/
+theorem noop_never_satisfies_verdict_or_landed (inp : CompletionInput)
+    (hClass : inp.classification = .consumedValidNoop)
+    (hReq : inp.proofRequirement = .verifyVerdict ∨ inp.proofRequirement = .landedCommit) :
+    (decideCompletion inp).proofSatisfied = false := by
+  by_cases h1 : inp.bindingValid = true
+  · by_cases h2 : inp.evidenceSha256Valid = true
+    · rcases hReq with hr | hr
+      · by_cases hn : inp.noopReasonNonEmpty = true
+        · simp [decideCompletion, h1, h2, hClass, hr, hn]
+        · simp [decideCompletion, h1, h2, hClass, hn]
+      · by_cases hn : inp.noopReasonNonEmpty = true
+        · simp [decideCompletion, h1, h2, hClass, hr, hn]
+        · simp [decideCompletion, h1, h2, hClass, hn]
+    · simp [decideCompletion, h2]
+  · simp [decideCompletion, h1]
+
+/-- `failed_after_consumption` fails the work while preserving `consumed = true` and publishing 0 artifacts. -/
+theorem failed_after_consumption_preserves_consumed (inp : CompletionInput)
+    (hBind : inp.bindingValid = true) (hSha : inp.evidenceSha256Valid = true)
+    (hClass : inp.classification = .failedAfterConsumption) :
+    decideCompletion inp =
+      { terminalState := "failed", proofSatisfied := false, consumed := true, publishArtifacts := false, errorCode := "failed_after_consumption" } := by
+  simp [decideCompletion, hBind, hSha, hClass]
+
+/-- Transport wake NEVER acknowledges a receipt. -/
+theorem wake_never_acks (sup rid wid crid cwid cdisp : String) (rgen cgen rseq lseq : Nat) :
+    (decideDeliveryAck {
+      receiptSupervisor := sup, receiptSupervisorGen := rgen, activeSupervisorGen := cgen,
+      receiptSeq := rseq, receiptResultId := rid, receiptWorkId := wid,
+      lastAckedSeq := lseq, committedResultId := crid, committedWorkId := cwid, committedDisposition := cdisp,
+      event := .transportWake
+    }).acked = false := rfl
+
+/-- Stale supervisor generation is ALWAYS refused, even when `ackGen == receiptSupervisorGen`. -/
+theorem stale_supervisor_generation_refused (sup rid wid crid cwid cdisp disp : String) (rgen cgen rseq lseq aseq : Nat)
+    (hStale : rgen < cgen) :
+    (decideDeliveryAck {
+      receiptSupervisor := sup, receiptSupervisorGen := rgen, activeSupervisorGen := cgen,
+      receiptSeq := rseq, receiptResultId := rid, receiptWorkId := wid,
+      lastAckedSeq := lseq, committedResultId := crid, committedWorkId := cwid, committedDisposition := cdisp,
+      event := .supervisorAck sup rgen aseq rid wid disp
+    }).acked = false := by
+  have hNe : (rgen != cgen) = true := bne_iff_ne.mpr (Nat.ne_of_lt hStale)
+  have hNotLt : !(cgen < rgen) = true := by
+    have : ¬ (cgen < rgen) := Nat.not_lt.mpr (Nat.le_of_lt hStale)
+    simp [this]
+  by_cases hs : sup.isEmpty = true
+  · simp [decideDeliveryAck, hs]
+  · by_cases hd : isValidDisposition disp = true
+    · simp [decideDeliveryAck, hs, hd, hNe]
+    · simp [decideDeliveryAck, hs, hd]
+
+/-- Rule 6 (replaced id): a previously replaced `registration_id` is ALWAYS refused with
+    `stale_supervisor_generation`, checked before anything else, even with `takeover = true`. -/
+theorem replaced_registration_id_always_refused (hasEx takeover hasExp : Bool) (gen expGen : Nat) (curRid reqRid : String)
+    (hNonEmpty : reqRid.isEmpty = false) :
+    decideSupervisorRegister {
+      requesterAuthorized := true, hasExisting := hasEx, currentGen := gen,
+      currentRegistrationId := curRid, requestRegistrationId := reqRid,
+      isReplacedRegistrationId := true, takeover := takeover, hasExpectedGen := hasExp, expectedGen := expGen
+    } = { decision := "reject", activeGeneration := gen, newRegistrationId := curRid, errorCode := "stale_supervisor_generation", takeoverApplied := false } := by
+  simp [decideSupervisorRegister, hNonEmpty]
+
+/-- Lost cancel reply on non-terminal state ALWAYS stays unknown and NEVER marks the local record cancelled or removable. -/
+theorem cancel_lost_reply_never_marks_cancelled (st : CancelState)
+    (hNonTerm : st ≠ .cancelled ∧ st ≠ .terminalPreserved) :
+    decideCancelStep { state := st, event := .cancelReplyLost } =
+      { nextState := .cancelUnknown, markRecordCancelled := false, allowRemoveRecord := false, label := "unknown", errorCode := "cancel_outcome_unknown" } := by
+  cases st with
+  | active => rfl
+  | cancelling => rfl
+  | cancelUnknown => rfl
+  | cancelled => exact False.elim (hNonTerm.1 rfl)
+  | terminalPreserved => exact False.elim (hNonTerm.2 rfl)
+
+/-- Terminal cancel states (`cancelled` / `terminalPreserved`) are preserved against re-entry. -/
+theorem cancel_terminal_preserved_against_reentry (ev : CancelEvent) :
+    (decideCancelStep { state := .cancelled, event := ev }).nextState = .cancelled
+    ∧ (decideCancelStep { state := .terminalPreserved, event := ev }).nextState = .terminalPreserved := by
+  exact ⟨rfl, rfl⟩
+
+/-- Local record is marked cancelled ONLY when already `cancelled` or when the platform explicitly confirmed `"cancelled"`. -/
+theorem cancel_only_platform_cancelled_marks_cancelled (inp : CancelStepInput)
+    (h : (decideCancelStep inp).markRecordCancelled = true) :
+    inp.state = .cancelled ∨ (∃ tp, inp.event = .cancelConfirmed "cancelled" tp) ∨ inp.event = .lookupObserved "admitted" "cancelled" := by
+  cases hst : inp.state with
+  | cancelled => left; rfl
+  | terminalPreserved => simp [decideCancelStep, hst] at h
+  | active | cancelling | cancelUnknown =>
+      right
+      cases he : inp.event with
+      | cancelReplyLost => simp [decideCancelStep, hst, he] at h
+      | cancelRejected e => simp [decideCancelStep, hst, he] at h
+      | cancelConfirmed ps tp =>
+          by_cases hps : ps == "cancelled"
+          · left; exact ⟨tp, by rw [beq_iff_eq.mp hps]⟩
+          · simp [decideCancelStep, hst, he, hps] at h
+            split at h
+            · simp at h
+            · split at h
+              · simp at h
+              · split at h <;> simp at h
+      | lookupObserved ls ps =>
+          by_cases hls : ls == "admitted"
+          · have hls_eq : ls = "admitted" := beq_iff_eq.mp hls
+            by_cases hps : ps == "cancelled"
+            · right; rw [hls_eq, beq_iff_eq.mp hps]
+            · simp [decideCancelStep, hst, he, hls_eq, hps] at h
+              split at h
+              · simp at h
+              · split at h
+                · simp at h
+                · split at h
+                  · simp at h
+                  · split at h <;> simp at h
+          · have hne : (ls != "admitted") = true := by simp [bne, hls]
+            simp [decideCancelStep, hst, he, hne] at h
+
+/-- Absent/unknown lookup without a receipt ALWAYS yields statusWord `"unknown"`. -/
+theorem observe_non_admitted_without_receipt_is_unknown (ls ps rts : String) (rps : Bool)
+    (hNe : ls ≠ "admitted") :
+    (decideObserveState { lookupStatus := ls, platformState := ps, hasReceipt := false, receiptTerminalState := rts, receiptProofSatisfied := rps }).statusWord = "unknown" := by
+  have hBne : (ls != "admitted") = true := bne_iff_ne.mpr hNe
+  simp [decideObserveState, hBne]
+
+/-- A `"done"` receipt with `receiptProofSatisfied = false` NEVER yields `"finished"`. -/
+theorem observe_done_without_proof_is_failed (ls ps : String) :
+    decideObserveState { lookupStatus := ls, platformState := ps, hasReceipt := true, receiptTerminalState := "done", receiptProofSatisfied := false } =
+      { statusWord := "failed", isTerminal := true } := rfl
+
+/-- Helper: subset containment over string lists is transitive. -/
+theorem allIn_trans (a b c : List String)
+    (hab : allIn a b = true) (hbc : allIn b c = true) :
+    allIn a c = true := by
+  simp only [allIn, List.all_eq_true] at hab hbc ⊢
+  intro x hx
+  have hxb : b.contains x = true := hab x hx
+  have hxb_mem : x ∈ b := List.contains_iff_mem.mp hxb
+  exact hbc x hxb_mem
+
+/-- Monotonicity across any delegation chain: if `a` fits in `b` and `b` fits in `c`, then `a` fits in `c`.
+    Therefore a child never exceeds the caller's ceiling at the top through any chain. -/
+theorem child_ceiling_fits_trans (a b c : ChildCeiling)
+    (hab : childCeilingFits a b = true) (hbc : childCeilingFits b c = true) :
+    childCeilingFits a c = true := by
+  simp only [childCeilingFits, Bool.and_eq_true, decide_eq_true_eq] at hab hbc ⊢
+  obtain ⟨⟨⟨⟨⟨⟨ha1, ha2⟩, ha3⟩, ha4⟩, ha5⟩, ha6⟩, ha7⟩ := hab
+  obtain ⟨⟨⟨⟨⟨⟨hb1, hb2⟩, hb3⟩, hb4⟩, hb5⟩, hb6⟩, hb7⟩ := hbc
+  exact ⟨⟨⟨⟨⟨⟨Nat.le_trans ha1 hb1, Nat.le_trans ha2 hb2⟩, Nat.le_trans ha3 hb3⟩,
+    allIn_trans _ _ _ ha4 hb4⟩, Nat.le_trans ha5 hb5⟩, Nat.le_trans ha6 hb6⟩, Nat.le_trans ha7 hb7⟩
+
+/-- A `childCeiling` NEVER changes the holder's own runtime authority projection. -/
+theorem child_ceiling_never_changes_holder_runtime (inp : AdmitInput)
+    (h1 h2 : Bool) (c1 c2 : ChildCeiling) :
+    holderRuntimeGrant { inp with hasChildCeiling := h1, childCeiling := c1 } =
+    holderRuntimeGrant { inp with hasChildCeiling := h2, childCeiling := c2 } := rfl
+
+/-- Missing `childCeiling` (`hasChildCeiling = false`) equals today's rule: children are bounded by the parent's own grant. -/
+theorem missing_child_ceiling_equals_legacy (cc own : ChildCeiling) :
+    effectiveChildCeiling false cc own = own := rfl
+
+/-- Presenting `childCeiling` when `delegationAllowed = false` is ALWAYS refused. -/
+theorem child_ceiling_without_delegation_refused (inp : AdmitInput)
+    (hHas : inp.hasChildCeiling = true) (hNoDeleg : inp.delegationAllowed = false) :
+    ∀ dk, decideAdmit inp ≠ .admit dk := by
+  intro dk h
+  unfold decideAdmit at h
+  simp only [hHas, hNoDeleg, Bool.not_false, Bool.and_true, ite_true] at h
+  repeat (have ⟨_, h⟩ := ite_reject_eq_admit h)
+  cases h
+
+/-- Presenting a `childCeiling` that widens the caller/parent ceiling on ANY field is ALWAYS refused. -/
+theorem child_ceiling_widening_refused (inp : AdmitInput)
+    (hHas : inp.hasChildCeiling = true)
+    (hWiden : childCeilingFits inp.childCeiling (ceilingAsChildCeiling inp) = false) :
+    ∀ dk, decideAdmit inp ≠ .admit dk := by
+  intro dk h
+  unfold decideAdmit at h
+  simp only [hHas, hWiden, Bool.not_false, Bool.and_true, ite_true] at h
+  repeat (have ⟨_, h⟩ := ite_reject_eq_admit h)
+  cases h
+
+/-- Artifact read is allowed iff work exists, artifact is listed, owner matches, and caller is submitter/ancestor/bound supervisor. -/
+theorem artifact_read_requires_listed_and_authorized (inp : ArtifactReadAuthInput)
+    (h : (decideArtifactReadAuth inp).allowed = true) :
+    inp.workExists = true ∧ inp.artifactListed = true ∧ inp.ownerMatch = true ∧
+    (inp.isSubmitter = true ∨ inp.isAncestorSubmitter = true ∨ inp.isBoundSupervisor = true) := by
+  unfold decideArtifactReadAuth at h
+  split at h
+  · rename_i hc
+    simp only [Bool.and_eq_true, Bool.or_eq_true] at hc
+    rcases hc with ⟨⟨⟨hw, hl⟩, ho⟩, hrole⟩
+    rcases hrole with (hs | ha) | hb
+    · exact ⟨hw, hl, ho, Or.inl hs⟩
+    · exact ⟨hw, hl, ho, Or.inr (Or.inl ha)⟩
+    · exact ⟨hw, hl, ho, Or.inr (Or.inr hb)⟩
+  · simp at h
+
+/-- Every denied artifact read returns the exact same opaque `"not_found"` error as unknown work (no existence oracle). -/
+theorem artifact_read_denied_same_as_unknown (inp : ArtifactReadAuthInput)
+    (h : (decideArtifactReadAuth inp).allowed = false) :
+    decideArtifactReadAuth inp = { allowed := false, errorCode := "not_found" } := by
+  unfold decideArtifactReadAuth at h ⊢
+  split at h
+  · simp at h
+  · rename_i hc
+    simp [hc]
+
+/-- Unverified results never leak raw worker summary text. -/
+theorem summary_unverified_never_leaks (hasAns : Bool) (raw : String) (mc : Nat) :
+    decideSummary { hasAnswer := hasAns, verified := false, rawSummary := raw, maxChars := mc } =
+      { summary := "unverified result (no verified answer)", truncated := false } := rfl
+
+end GenericExecKernel

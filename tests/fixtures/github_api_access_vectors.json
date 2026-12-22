@@ -1,0 +1,48 @@
+{
+  "schema": "workspec.github_api_access_vectors.v1",
+  "base_spec": {
+    "schema": "workspec.v1",
+    "idempotency_key": "idem_gh_vec",
+    "client_label": "policy-auditor",
+    "target": {
+      "repo": "acme-org/widget-service",
+      "ref": "main",
+      "branch": "",
+      "landing_destination": ""
+    },
+    "brief": {
+      "text": "Audit policy compliance.",
+      "bytes": 24,
+      "sha256": "b340185be68282a87382050ab68561a64f53d11baa135ec4d922a781973e15f8"
+    },
+    "authority": {
+      "effect_class": "artifact_only",
+      "repo_access": "read",
+      "landing_policy": "none",
+      "preview_access": "none",
+      "egress_profile": "standard",
+      "delegation": {
+        "allowed": false,
+        "max_depth": 0,
+        "max_children": 0
+      }
+    },
+    "limits": {
+      "deadline_epoch_s": 1797876000,
+      "timeout_seconds": 600,
+      "max_seats": 1,
+      "max_brief_bytes": 65536
+    },
+    "proof_requirement": "turn_evidence",
+    "supervisor_hint": {
+      "delivery_target": "supervisor-alpha",
+      "correlation_id": "ask-42"
+    }
+  },
+  "vectors": {
+    "missing": "d2455f860d2d16e4497aca6c71850a29a41bd5d85a7c53dd88815222143d0a17",
+    "none": "19206f8f62759e089f2a1e37bcbc55637b908c8a5fe92299178fda70c75e7e3a",
+    "read": "ee9d1f30b89b9ad43f6b1c6fb24c52256230ecb66359bdf65d0e292c0a8dc17c",
+    "write": "2a142ea8b165283d7fcea4fcbfc37fe1c041915c6e7f7519dcecc2f3e37be657"
+  }
+}
