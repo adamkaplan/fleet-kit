@@ -48,6 +48,7 @@ from fleetkit.exec_client.kernel import (
     resolve_exec_kernel_bin,
 )
 from fleetkit.exec_client.lifecycle import (
+    artifact_result_prefix,
     cancel_http_work,
     fetch_and_save_receipt_artifact,
     format_exec_result_wake,
@@ -83,6 +84,7 @@ __all__ = [
     "SupervisorReceiptStore",
     "TransportError",
     "admit_workspec",
+    "artifact_result_prefix",
     "cancel_http_work",
     "canonical_spec_sha256",
     "compute_brief_digest",

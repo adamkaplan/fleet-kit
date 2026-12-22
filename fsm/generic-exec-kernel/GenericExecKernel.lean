@@ -592,38 +592,38 @@ def decideCancelStep (inp : CancelStepInput) : CancelStepDecision :=
   | .terminalPreserved =>
       { nextState := .terminalPreserved, markRecordCancelled := false, allowRemoveRecord := true, label := "finished", errorCode := "" }
   | _ =>
-    match inp.event with
-  | .cancelReplyLost =>
-      { nextState := .cancelUnknown, markRecordCancelled := false, allowRemoveRecord := false, label := "unknown", errorCode := "cancel_outcome_unknown" }
-  | .cancelRejected err =>
-      let code := if err.isEmpty then "unauthorized_origin" else err
-      { nextState := inp.state, markRecordCancelled := false, allowRemoveRecord := false, label := "unknown", errorCode := code }
-  | .cancelConfirmed pstate termPres =>
-      if pstate == "cancelled" then
-        { nextState := .cancelled, markRecordCancelled := true, allowRemoveRecord := true, label := "cancelled", errorCode := "" }
-      else if termPres && pstate == "done" then
-        { nextState := .terminalPreserved, markRecordCancelled := false, allowRemoveRecord := true, label := "finished", errorCode := "" }
-      else if termPres && pstate == "failed" then
-        { nextState := .terminalPreserved, markRecordCancelled := false, allowRemoveRecord := true, label := "failed", errorCode := "" }
-      else if pstate == "cancelling" then
-        { nextState := .cancelling, markRecordCancelled := false, allowRemoveRecord := false, label := "cancelling", errorCode := "" }
-      else
-        { nextState := .cancelUnknown, markRecordCancelled := false, allowRemoveRecord := false, label := "unknown", errorCode := "invalid_state_transition" }
-  | .lookupObserved lstatus pstate =>
-      if lstatus != "admitted" then
-        { nextState := .cancelUnknown, markRecordCancelled := false, allowRemoveRecord := false, label := "unknown", errorCode := "cancel_outcome_unknown" }
-      else if pstate == "cancelled" then
-        { nextState := .cancelled, markRecordCancelled := true, allowRemoveRecord := true, label := "cancelled", errorCode := "" }
-      else if pstate == "done" then
-        { nextState := .terminalPreserved, markRecordCancelled := false, allowRemoveRecord := true, label := "finished", errorCode := "" }
-      else if pstate == "failed" then
-        { nextState := .terminalPreserved, markRecordCancelled := false, allowRemoveRecord := true, label := "failed", errorCode := "" }
-      else if pstate == "cancelling" then
-        { nextState := .cancelling, markRecordCancelled := false, allowRemoveRecord := false, label := "cancelling", errorCode := "" }
-      else if pstate == "admitted" || pstate == "running" then
-        { nextState := .active, markRecordCancelled := false, allowRemoveRecord := false, label := "running", errorCode := "" }
-      else
-        { nextState := .cancelUnknown, markRecordCancelled := false, allowRemoveRecord := false, label := "unknown", errorCode := "cancel_outcome_unknown" }
+      match inp.event with
+      | .cancelReplyLost =>
+          { nextState := .cancelUnknown, markRecordCancelled := false, allowRemoveRecord := false, label := "unknown", errorCode := "cancel_outcome_unknown" }
+      | .cancelRejected err =>
+          let code := if err.isEmpty then "unauthorized_origin" else err
+          { nextState := inp.state, markRecordCancelled := false, allowRemoveRecord := false, label := "unknown", errorCode := code }
+      | .cancelConfirmed pstate termPres =>
+          if pstate == "cancelled" then
+            { nextState := .cancelled, markRecordCancelled := true, allowRemoveRecord := true, label := "cancelled", errorCode := "" }
+          else if termPres && pstate == "done" then
+            { nextState := .terminalPreserved, markRecordCancelled := false, allowRemoveRecord := true, label := "finished", errorCode := "" }
+          else if termPres && pstate == "failed" then
+            { nextState := .terminalPreserved, markRecordCancelled := false, allowRemoveRecord := true, label := "failed", errorCode := "" }
+          else if pstate == "cancelling" then
+            { nextState := .cancelling, markRecordCancelled := false, allowRemoveRecord := false, label := "cancelling", errorCode := "" }
+          else
+            { nextState := .cancelUnknown, markRecordCancelled := false, allowRemoveRecord := false, label := "unknown", errorCode := "invalid_state_transition" }
+      | .lookupObserved lstatus pstate =>
+          if lstatus != "admitted" then
+            { nextState := .cancelUnknown, markRecordCancelled := false, allowRemoveRecord := false, label := "unknown", errorCode := "cancel_outcome_unknown" }
+          else if pstate == "cancelled" then
+            { nextState := .cancelled, markRecordCancelled := true, allowRemoveRecord := true, label := "cancelled", errorCode := "" }
+          else if pstate == "done" then
+            { nextState := .terminalPreserved, markRecordCancelled := false, allowRemoveRecord := true, label := "finished", errorCode := "" }
+          else if pstate == "failed" then
+            { nextState := .terminalPreserved, markRecordCancelled := false, allowRemoveRecord := true, label := "failed", errorCode := "" }
+          else if pstate == "cancelling" then
+            { nextState := .cancelling, markRecordCancelled := false, allowRemoveRecord := false, label := "cancelling", errorCode := "" }
+          else if pstate == "admitted" || pstate == "running" then
+            { nextState := .active, markRecordCancelled := false, allowRemoveRecord := false, label := "running", errorCode := "" }
+          else
+            { nextState := .cancelUnknown, markRecordCancelled := false, allowRemoveRecord := false, label := "unknown", errorCode := "cancel_outcome_unknown" }
 
 -- ---- 7. Observe/read status words (running | finished | failed | cancelled | unknown) ----
 
