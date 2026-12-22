@@ -2758,9 +2758,30 @@ def _exec_supervisor_identity(env=None):
         supervisor_id = ""
     return owner, supervisor_id
 
-def _format_exec_result_wake(rcpt, record, *, artifact_path="", artifact_pending=False):
+def _format_exec_result_wake(
+    rcpt,
+    record,
+    *,
+    artifact_path="",
+    artifact_paths=None,
+    artifact_pending=False,
+    damaged_artifacts=None,
+    omitted_artifacts=None,
+    commit_sha="",
+    base_sha="",
+):
     from fleetkit.exec_client.lifecycle import format_exec_result_wake
-    return format_exec_result_wake(rcpt, record, artifact_path=artifact_path, artifact_pending=artifact_pending)
+    return format_exec_result_wake(
+        rcpt,
+        record,
+        artifact_path=artifact_path,
+        artifact_paths=artifact_paths,
+        artifact_pending=artifact_pending,
+        damaged_artifacts=damaged_artifacts,
+        omitted_artifacts=omitted_artifacts,
+        commit_sha=commit_sha,
+        base_sha=base_sha,
+    )
 
 class ExecSupervisorRunner:
     """Single-instance, non-blocking, bounded supervisor runner for the switchboard daemon tick.
@@ -3012,7 +3033,12 @@ class ExecSupervisorRunner:
                 return False
             return isinstance(outcome, dict) and (outcome.get("sent") is True or outcome.get("held") is True)
 
-        from fleetkit.exec_client.lifecycle import artifact_result_prefix, fetch_and_save_receipt_artifact, prune_saved_artifacts
+        from fleetkit.exec_client.lifecycle import (
+            artifact_result_prefix,
+            fetch_and_save_all_receipt_artifacts,
+            fetch_and_save_receipt_artifact,
+            prune_saved_artifacts,
+        )
         results_dir = os.path.join(self.state_dir, "exec-results")
         pending_art_doc, pending_art_path = self._load_pending_artifacts()
         # Cap total time spent on inline artifact fetches in one batch so fetches never starve the next wake.
@@ -3053,34 +3079,53 @@ class ExecSupervisorRunner:
             issue = (record or {}).get("issue")
             repo = (record or {}).get("repo")
 
-            artifact_path = ""
-            artifact_pending = False
-            artifact_unavailable = False
+            saved_paths = []
+            damaged_arts = []
+            pending_arts = []
+            omitted_arts = []
             arts = rcpt.get("artifacts") if isinstance(rcpt.get("artifacts"), list) else []
+            commit_sha = str(rcpt.get("resolved_rev") or "")
+            base_sha = ""
+            for a in arts:
+                if isinstance(a, dict) and a.get("kind") == "git_bundle":
+                    if not commit_sha and a.get("head_sha"):
+                        commit_sha = str(a.get("head_sha") or "")
+                    if not base_sha and a.get("base_sha"):
+                        base_sha = str(a.get("base_sha") or "")
             if arts and time.monotonic() < batch_fetch_deadline:
                 art_tr = _short_artifact_transport(batch_fetch_deadline)
                 if art_tr is not None:
-                    art_res = fetch_and_save_receipt_artifact(
+                    multi_res = fetch_and_save_all_receipt_artifacts(
                         transport=art_tr,
                         rcpt=rcpt,
                         dest_dir=results_dir,
+                        permanent_errors=_PERMANENT_ARTIFACT_ERRORS,
                     )
-                    if art_res["fetched"]:
-                        artifact_path = art_res["path"]
-                    elif art_res.get("error") in _PERMANENT_ARTIFACT_ERRORS:
-                        artifact_unavailable = True
-                    else:
-                        artifact_pending = True
+                    saved_paths = [x["saved_path"] for x in multi_res["fetched"]]
+                    damaged_arts = list(multi_res["damaged"])
+                    pending_arts = list(multi_res["pending"])
+                    omitted_arts = list(multi_res["omitted"])
                 else:
-                    artifact_pending = True
+                    pending_arts = [a for a in arts if isinstance(a, dict) and a.get("omitted") is not True]
             elif arts:
-                artifact_pending = True
+                pending_arts = [a for a in arts if isinstance(a, dict) and a.get("omitted") is not True]
+                omitted_arts = [
+                    {"artifact_path": str(a.get("path") or ""), "reason": str(a.get("omitted_reason") or "omitted")}
+                    for a in arts if isinstance(a, dict) and a.get("omitted") is True
+                ]
+
+            artifact_pending = bool(pending_arts)
+            artifact_unavailable = bool(damaged_arts and not saved_paths and not artifact_pending)
 
             msg = _format_exec_result_wake(
                 rcpt,
                 record,
-                artifact_path=artifact_path,
+                artifact_paths=saved_paths,
                 artifact_pending=artifact_pending,
+                damaged_artifacts=damaged_arts,
+                omitted_artifacts=omitted_arts,
+                commit_sha=commit_sha,
+                base_sha=base_sha,
             )
             if artifact_unavailable:
                 msg = msg + "\n(full text not available)"
@@ -3122,6 +3167,7 @@ class ExecSupervisorRunner:
             if artifact_pending:
                 pending_art_doc["pending"][rid] = {
                     "rcpt": rcpt,
+                    "pending_artifacts": pending_arts,
                     "record": {"worker": (record or {}).get("worker") or rcpt.get("work_id") or "worker"},
                     "target": primary_target,
                     "issue": issue,
@@ -3234,26 +3280,50 @@ class ExecSupervisorRunner:
 
                 try:
                     art_tr = _short_artifact_transport(tick_deadline)
+                    p_arts = p_entry.get("pending_artifacts") if isinstance(p_entry.get("pending_artifacts"), list) else None
                     if art_tr is None:
-                        fetched = {"fetched": False, "path": "", "error": "tick_budget_exhausted"}
+                        _advance_or_end_pending("tick_budget_exhausted")
                     else:
-                        fetched = fetch_and_save_receipt_artifact(
+                        multi_res = fetch_and_save_all_receipt_artifacts(
                             transport=art_tr,
                             rcpt=p_rcpt,
                             dest_dir=results_dir,
+                            artifacts=p_arts,
+                            permanent_errors=_PERMANENT_ARTIFACT_ERRORS,
                         )
-                    sent_ok = False
-                    err_code = str(fetched.get("error") or "")
-                    if fetched["fetched"]:
-                        follow_msg = _format_exec_result_wake(p_rcpt, p_rec, artifact_path=fetched["path"])
-                        sent_ok = _send_and_confirm(p_target, follow_msg, p_entry.get("issue"), p_entry.get("repo"))
-                        if sent_ok:
-                            pending_art_doc["pending"].pop(p_rid, None)
-                            self._save_pending_artifacts(pending_art_doc, pending_art_path)
+                        saved_p = [x["saved_path"] for x in multi_res["fetched"]]
+                        dmg_p = list(multi_res["damaged"])
+                        rem_p = list(multi_res["pending"])
+                        om_p = list(multi_res["omitted"])
+                        if saved_p or dmg_p or om_p:
+                            c_sha = str(p_rcpt.get("resolved_rev") or "")
+                            b_sha = ""
+                            for x in multi_res["fetched"]:
+                                if x.get("kind") == "git_bundle":
+                                    c_sha = c_sha or str(x.get("head_sha") or "")
+                                    b_sha = b_sha or str(x.get("base_sha") or "")
+                            follow_msg = _format_exec_result_wake(
+                                p_rcpt,
+                                p_rec,
+                                artifact_paths=saved_p,
+                                artifact_pending=bool(rem_p),
+                                damaged_artifacts=dmg_p,
+                                omitted_artifacts=om_p,
+                                commit_sha=c_sha,
+                                base_sha=b_sha,
+                            )
+                            sent_ok = _send_and_confirm(p_target, follow_msg, p_entry.get("issue"), p_entry.get("repo"))
+                            if sent_ok:
+                                if rem_p:
+                                    p_entry["pending_artifacts"] = rem_p
+                                    _advance_or_end_pending("partial_artifacts_pending")
+                                else:
+                                    pending_art_doc["pending"].pop(p_rid, None)
+                                    self._save_pending_artifacts(pending_art_doc, pending_art_path)
+                            else:
+                                _advance_or_end_pending("delivery_failed")
                         else:
-                            err_code = "delivery_failed"
-                    if not sent_ok:
-                        _advance_or_end_pending(err_code)
+                            _advance_or_end_pending("fetch_failed")
                 except (KernelError, TransportError, CodecError, FloorError, OSError, Exception) as err:
                     if isinstance(err, KernelError):
                         self._verified_kernel_key = None

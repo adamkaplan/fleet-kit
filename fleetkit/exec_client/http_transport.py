@@ -53,6 +53,7 @@ MAX_REQUEST_BYTES_LIMIT = 1024 * 1024
 DEFAULT_MAX_RESPONSE_BYTES = 1024 * 1024
 MAX_RESPONSE_BYTES_LIMIT = 4 * 1024 * 1024
 MAX_ARTIFACT_BYTES = 4 * 1024 * 1024
+MAX_BUNDLE_ARTIFACT_BYTES = 16 * 1024 * 1024
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 DEFAULT_MAX_RETRIES = 3
 MAX_RETRIES_LIMIT = 5
@@ -295,7 +296,7 @@ class ExecHttpTransport:
         if body_bytes is not None:
             headers["Content-Type"] = "application/json"
         req = urllib.request.Request(url=url, data=body_bytes, headers=headers, method=method)
-        resp_limit = self._max_response_bytes if max_response_bytes is None else min(int(max_response_bytes), MAX_RESPONSE_BYTES_LIMIT)
+        resp_limit = self._max_response_bytes if max_response_bytes is None else min(int(max_response_bytes), MAX_BUNDLE_ARTIFACT_BYTES)
         try:
             with self._opener.open(req, timeout=self._timeout_s) as resp:
                 status = int(resp.getcode() or 0)
@@ -633,7 +634,7 @@ class ExecHttpTransport:
             raise CodecError("unknown_field", "artifact_path contains invalid path segment")
         if not isinstance(expected_sha256, str) or not _SHA256_HEX_RE.fullmatch(expected_sha256):
             raise CodecError("invalid_brief_digest", "invalid expected_sha256")
-        limit = min(int(max_bytes), MAX_ARTIFACT_BYTES)
+        limit = min(int(max_bytes), MAX_BUNDLE_ARTIFACT_BYTES)
         if isinstance(expected_bytes, bool) or not isinstance(expected_bytes, int) or expected_bytes < 0 or expected_bytes > limit:
             raise TransportError("response_too_large", "artifact expected_bytes exceeds maximum limit")
         encoded_wid = urllib.parse.quote(wid, safe="._-:")

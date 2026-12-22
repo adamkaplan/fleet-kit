@@ -24,7 +24,7 @@ from fleetkit.exec_client.codec import (
     make_child_file_envelope,
     make_http_envelope,
 )
-from fleetkit.exec_client.http_transport import ExecHttpTransport, MAX_ARTIFACT_BYTES, TransportError
+from fleetkit.exec_client.http_transport import ExecHttpTransport, MAX_ARTIFACT_BYTES, MAX_BUNDLE_ARTIFACT_BYTES, TransportError
 from fleetkit.exec_client.kernel import decide_cancel_step, decide_observe_state, decide_summary
 from fleetkit.exec_client.supervisor import SupervisorReceiptStore
 
@@ -537,13 +537,22 @@ def artifact_result_prefix(result_id: str) -> str:
     return _SAFE_FNAME_RE.sub("_", str(result_id or "res"))[:48] + "_"
 
 
+_DEFAULT_PERMANENT_ARTIFACT_ERRORS = frozenset({
+    "not_found",
+    "invalid_brief_digest",
+    "response_too_large",
+    "unknown_field",
+    "no_artifact",
+})
+
+
 def fetch_and_save_receipt_artifact(
     *,
     transport: ExecHttpTransport,
     rcpt: dict,
     dest_dir: str | Path,
     artifact: dict | None = None,
-    max_bytes: int = MAX_ARTIFACT_BYTES,
+    max_bytes: int | None = None,
 ) -> dict:
     """Fetch a receipt's listed artifact, verify sha256 + length, and save to a private `0o600` file.
 
@@ -559,20 +568,24 @@ def fetch_and_save_receipt_artifact(
     art_path = str(target.get("path") or "")
     art_sha = str(target.get("sha256") or "")
     art_bytes = target.get("bytes", -1)
+    eff_max = max_bytes if max_bytes is not None else (
+        MAX_BUNDLE_ARTIFACT_BYTES if target.get("kind") == "git_bundle" else MAX_ARTIFACT_BYTES
+    )
     try:
         raw = transport.fetch_work_artifact(
             work_id=work_id,
             artifact_path=art_path,
             expected_sha256=art_sha,
             expected_bytes=art_bytes,
-            max_bytes=max_bytes,
+            max_bytes=eff_max,
         )
     except (TransportError, CodecError) as err:
         return {"fetched": False, "path": "", "bytes": 0, "sha256": "", "error": getattr(err, "code", "fetch_failed")}
 
     out_dir = Path(dest_dir)
     prefix = artifact_result_prefix(result_id)
-    safe_base = _SAFE_FNAME_RE.sub("_", Path(art_path).name or "artifact.txt")[:64].lstrip(".") or "artifact.txt"
+    rel_name = art_path.replace("/", "__") if "/" in art_path else Path(art_path).name
+    safe_base = _SAFE_FNAME_RE.sub("_", rel_name or "artifact.txt")[:64].lstrip(".") or "artifact.txt"
     final_path = out_dir / f"{prefix}{safe_base}"
     tmp_path = None
     try:
@@ -596,21 +609,91 @@ def fetch_and_save_receipt_artifact(
     return {"fetched": True, "path": str(final_path), "bytes": len(raw), "sha256": art_sha, "error": ""}
 
 
+def fetch_and_save_all_receipt_artifacts(
+    *,
+    transport: ExecHttpTransport,
+    rcpt: dict,
+    dest_dir: str | Path,
+    artifacts: list[dict] | None = None,
+    max_bytes: int | None = None,
+    permanent_errors: frozenset[str] | set[str] | None = None,
+) -> dict:
+    """Fetch ALL listed artifacts of a receipt, verifying each checksum independently.
+
+    - Omitted entries (`omitted: True`) are reported in `omitted` without making HTTP calls.
+    - Damaged entries (checksum mismatch, 404, oversize, etc.) are reported in `damaged`
+      and NEVER hide or abort the remaining valid artifacts.
+    - Transient errors (e.g. `sign_in_required`, `azure_login_expired`, 5xx) are returned in `pending` for retry.
+    """
+    perm = _DEFAULT_PERMANENT_ARTIFACT_ERRORS if permanent_errors is None else permanent_errors
+    items = artifacts if isinstance(artifacts, list) else (
+        rcpt.get("artifacts") if isinstance(rcpt, dict) and isinstance(rcpt.get("artifacts"), list) else []
+    )
+    fetched: list[dict] = []
+    damaged: list[dict] = []
+    pending: list[dict] = []
+    omitted: list[dict] = []
+    for art in items:
+        if not isinstance(art, dict):
+            damaged.append({"artifact_path": "<invalid>", "error": "unknown_field"})
+            continue
+        art_path = str(art.get("path") or "")
+        if art.get("omitted") is True:
+            omitted.append({
+                "artifact_path": art_path,
+                "reason": str(art.get("omitted_reason") or "omitted"),
+                "bytes": int(art.get("bytes") or 0) if isinstance(art.get("bytes"), int) else 0,
+                "max_bytes": int(art.get("max_bytes") or 0) if isinstance(art.get("max_bytes"), int) else 0,
+            })
+            continue
+        res = fetch_and_save_receipt_artifact(
+            transport=transport,
+            rcpt=rcpt,
+            dest_dir=dest_dir,
+            artifact=art,
+            max_bytes=max_bytes,
+        )
+        if res["fetched"]:
+            fetched.append({
+                "artifact_path": art_path,
+                "saved_path": res["path"],
+                "bytes": res["bytes"],
+                "sha256": res["sha256"],
+                "kind": str(art.get("kind") or ""),
+                "base_sha": str(art.get("base_sha") or ""),
+                "head_sha": str(art.get("head_sha") or ""),
+            })
+        else:
+            err_code = str(res.get("error") or "fetch_failed")
+            if err_code in perm:
+                damaged.append({"artifact_path": art_path, "error": err_code})
+            else:
+                pending.append(dict(art))
+    return {"fetched": fetched, "damaged": damaged, "pending": pending, "omitted": omitted}
+
+
 def format_exec_result_wake(
     rcpt: dict,
     record: dict | None = None,
     *,
     artifact_path: str = "",
+    artifact_paths: list[str] | None = None,
     artifact_pending: bool = False,
     artifact_note: str = "",
+    damaged_artifacts: list[dict] | None = None,
+    omitted_artifacts: list[dict] | None = None,
+    commit_sha: str = "",
+    base_sha: str = "",
     binary: str | None = None,
     expected_sha256: str | None = None,
 ) -> str:
-    """Format a short, untrusted-data-delimited wake carrying outcome, Lean-bounded summary, and file path."""
+    """Format a short, untrusted-data-delimited wake carrying outcome, commit, file paths, and Lean-bounded summary."""
     worker = _safe_header_token((record or {}).get("worker") or rcpt.get("work_id") or "worker", 64)
     state = _safe_header_token(rcpt.get("terminal_state") or "unknown", 32)
     rid = _safe_header_token(rcpt.get("result_id") or "", 64)
     err = _safe_header_token(rcpt.get("error_code") or "", 64)
+    eff_commit = _safe_header_token(commit_sha or rcpt.get("resolved_rev") or "", 64)
+    eff_base = _safe_header_token(base_sha or "", 64)
     proof = rcpt.get("proof") if isinstance(rcpt.get("proof"), dict) else {}
     # Unknown and indeterminate are NEVER verified; done requires satisfied proof.
     verified = (state == "done" and bool(proof.get("satisfied", False))) or (state in ("failed", "cancelled"))
@@ -628,13 +711,39 @@ def format_exec_result_wake(
     )
     safe_summary = _neutralize_untrusted_text(sum_dec["summary"])
     header_parts = [f"Floor worker {worker} finished ({state}, result_id={rid})"]
+    if eff_commit:
+        header_parts.append(f"commit={eff_commit}")
+    if eff_base:
+        header_parts.append(f"base={eff_base}")
     if err:
         header_parts.append(f"error={err}")
-    if artifact_path:
-        header_parts.append(f"full_answer={_safe_header_token(artifact_path, 256)}")
+    all_paths = [p for p in (artifact_paths or []) if isinstance(p, str) and p.strip()]
+    if artifact_path and artifact_path not in all_paths:
+        all_paths.insert(0, artifact_path)
+    if len(all_paths) == 1:
+        header_parts.append(f"full_answer={_safe_header_token(all_paths[0], 256)}")
+    elif len(all_paths) > 1:
+        joined = ", ".join(_safe_header_token(p, 256) for p in all_paths)
+        header_parts.append(f"artifacts={joined}")
     elif artifact_note:
         header_parts.append(f"full_answer=pending ({_safe_header_token(artifact_note, 160)})")
     elif artifact_pending:
         header_parts.append("full_answer=pending (full text not here yet; retrying)")
+    if all_paths and artifact_pending:
+        header_parts.append("more_artifacts=pending (retrying)")
+    if damaged_artifacts:
+        dmg_str = ", ".join(
+            f"{_safe_header_token(d.get('artifact_path', ''), 80)}({_safe_header_token(d.get('error', 'damaged'), 48)})"
+            for d in damaged_artifacts if isinstance(d, dict)
+        )
+        if dmg_str:
+            header_parts.append(f"damaged_artifacts={dmg_str}")
+    if omitted_artifacts:
+        om_str = ", ".join(
+            f"{_safe_header_token(o.get('artifact_path', ''), 80)}({_safe_header_token(o.get('reason', 'omitted'), 48)})"
+            for o in omitted_artifacts if isinstance(o, dict)
+        )
+        if om_str:
+            header_parts.append(f"omitted_artifacts={om_str}")
     header = "; ".join(header_parts)
     return f"{header}\n{_UNTRUSTED_START}\n{safe_summary}\n{_UNTRUSTED_END}"

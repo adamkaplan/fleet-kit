@@ -66,8 +66,10 @@ from fleetkit.exec_client.kernel import (
     resolve_exec_kernel_bin,
 )
 from fleetkit.exec_client.lifecycle import (
+    MAX_BUNDLE_ARTIFACT_BYTES,
     artifact_result_prefix,
     cancel_http_work,
+    fetch_and_save_all_receipt_artifacts,
     fetch_and_save_receipt_artifact,
     format_exec_result_wake,
     observe_http_work,
@@ -98,6 +100,7 @@ __all__ = [
     "ExecHttpClient",
     "ExecHttpTransport",
     "ExecQueueBlobTransport",
+    "MAX_BUNDLE_ARTIFACT_BYTES",
     "ReceiptStore",
     "RoleCatalogError",
     "SubmissionStore",
@@ -130,6 +133,7 @@ __all__ = [
     "derive_artifacts_blob_url",
     "evaluate_work_completion",
     "exec_queue_enabled",
+    "fetch_and_save_all_receipt_artifacts",
     "fetch_and_save_receipt_artifact",
     "format_exec_result_wake",
     "load_role_catalog",
