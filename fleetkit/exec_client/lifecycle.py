@@ -483,6 +483,11 @@ def prune_saved_artifacts(
     return {"removed": removed, "tmp_removed": tmp_removed, "kept_bytes": total_bytes}
 
 
+def artifact_result_prefix(result_id: str) -> str:
+    """Shared sanitized filename prefix for saved full-answer files and pruning protection."""
+    return _SAFE_FNAME_RE.sub("_", str(result_id or "res"))[:48] + "_"
+
+
 def fetch_and_save_receipt_artifact(
     *,
     transport: ExecHttpTransport,
@@ -517,9 +522,9 @@ def fetch_and_save_receipt_artifact(
         return {"fetched": False, "path": "", "bytes": 0, "sha256": "", "error": getattr(err, "code", "fetch_failed")}
 
     out_dir = Path(dest_dir)
-    safe_rid = _SAFE_FNAME_RE.sub("_", result_id or "res")[:48]
+    prefix = artifact_result_prefix(result_id)
     safe_base = _SAFE_FNAME_RE.sub("_", Path(art_path).name or "artifact.txt")[:64].lstrip(".") or "artifact.txt"
-    final_path = out_dir / f"{safe_rid}_{safe_base}"
+    final_path = out_dir / f"{prefix}{safe_base}"
     tmp_path = None
     try:
         out_dir.mkdir(parents=True, exist_ok=True)

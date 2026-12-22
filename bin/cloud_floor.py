@@ -2604,12 +2604,16 @@ class ExecSupervisorRunner:
                 return False
             return isinstance(outcome, dict) and (outcome.get("sent") is True or outcome.get("held") is True)
 
-        from fleetkit.exec_client.lifecycle import fetch_and_save_receipt_artifact, prune_saved_artifacts
+        from fleetkit.exec_client.lifecycle import artifact_result_prefix, fetch_and_save_receipt_artifact, prune_saved_artifacts
         results_dir = os.path.join(self.state_dir, "exec-results")
         pending_art_doc, pending_art_path = self._load_pending_artifacts()
+        # Cap total time spent on inline artifact fetches in one batch so fetches never starve the next wake.
+        batch_fetch_deadline = time.monotonic() + min(_EXEC_ARTIFACT_FETCH_TIMEOUT_S, max(0.0, (tick_deadline - time.monotonic()) * 0.4))
 
-        def _short_artifact_transport():
-            rem_fetch = max(0.2, min(_EXEC_ARTIFACT_FETCH_TIMEOUT_S, tick_deadline - time.monotonic()))
+        def _short_artifact_transport(deadline):
+            rem_fetch = min(_EXEC_ARTIFACT_FETCH_TIMEOUT_S, deadline - time.monotonic(), tick_deadline - time.monotonic())
+            if rem_fetch <= 0.05:
+                return None
             return build_exec_http_transport(
                 token_provider=token_provider,
                 env=source,
@@ -2645,16 +2649,20 @@ class ExecSupervisorRunner:
             artifact_pending = False
             artifact_unavailable = False
             arts = rcpt.get("artifacts") if isinstance(rcpt.get("artifacts"), list) else []
-            if arts and time.monotonic() < tick_deadline:
-                art_res = fetch_and_save_receipt_artifact(
-                    transport=_short_artifact_transport(),
-                    rcpt=rcpt,
-                    dest_dir=results_dir,
-                )
-                if art_res["fetched"]:
-                    artifact_path = art_res["path"]
-                elif art_res.get("error") in _PERMANENT_ARTIFACT_ERRORS:
-                    artifact_unavailable = True
+            if arts and time.monotonic() < batch_fetch_deadline:
+                art_tr = _short_artifact_transport(batch_fetch_deadline)
+                if art_tr is not None:
+                    art_res = fetch_and_save_receipt_artifact(
+                        transport=art_tr,
+                        rcpt=rcpt,
+                        dest_dir=results_dir,
+                    )
+                    if art_res["fetched"]:
+                        artifact_path = art_res["path"]
+                    elif art_res.get("error") in _PERMANENT_ARTIFACT_ERRORS:
+                        artifact_unavailable = True
+                    else:
+                        artifact_pending = True
                 else:
                     artifact_pending = True
             elif arts:
@@ -2750,43 +2758,69 @@ class ExecSupervisorRunner:
             return {"enabled": True, "error": scrub(getattr(err, "code", type(err).__name__), 60), "delivered": 0, "acked": []}
 
         # Step 2: Pending artifact retries come AFTER new wakes, at most ONE per tick,
-        # with growing delay, permanent-error drop, and 6-try / 24h cap.
+        # guarded per entry so damaged fields or kernel/network/disk errors never raise out of tick().
         if pending_art_doc["pending"] and engine is not None and hasattr(engine, "send") and time.monotonic() < tick_deadline:
             now_s = int(time.time())
-            due_items = sorted(
-                (
-                    (int((ent or {}).get("next_retry_at", 0)), rid, ent)
-                    for rid, ent in pending_art_doc["pending"].items()
-                    if isinstance(ent, dict) and int(ent.get("next_retry_at", 0)) <= now_s
-                ),
-                key=lambda t: (t[0], t[1]),
-            )
+            due_items = []
+            damaged_rids = []
+            for rid, ent in list(pending_art_doc["pending"].items()):
+                try:
+                    if not isinstance(ent, dict) or not isinstance(ent.get("rcpt"), dict):
+                        raise ValueError("missing or non-dict entry/rcpt")
+                    rec_obj = ent.get("record")
+                    if rec_obj is not None and not isinstance(rec_obj, dict):
+                        raise ValueError("non-dict record")
+                    nra = ent.get("next_retry_at", 0)
+                    qat = ent.get("queued_at", now_s)
+                    att = ent.get("attempts", 1)
+                    if (
+                        isinstance(nra, bool) or not isinstance(nra, int)
+                        or isinstance(qat, bool) or not isinstance(qat, int)
+                        or isinstance(att, bool) or not isinstance(att, int)
+                        or att < 1
+                    ):
+                        raise ValueError("invalid integer retry fields")
+                    if nra <= now_s:
+                        due_items.append((nra, str(rid), ent, qat, att))
+                except (TypeError, ValueError) as err:
+                    damaged_rids.append((rid, str(err)))
+            if damaged_rids:
+                for bad_rid, why in damaged_rids:
+                    pending_art_doc["pending"].pop(bad_rid, None)
+                    print("exec_supervisor: damaged pending artifact entry %s set aside (%s)" % (scrub(bad_rid, 40), scrub(why, 80)), file=sys.stderr)
+                self._save_pending_artifacts(pending_art_doc, pending_art_path)
+            due_items.sort(key=lambda t: (t[0], t[1]))
             if due_items:
-                _, p_rid, p_entry = due_items[0]
-                p_rcpt = p_entry.get("rcpt")
+                _, p_rid, p_entry, queued_at, attempts = due_items[0]
+                p_rcpt = p_entry["rcpt"]
+                p_rec = p_entry.get("record") if isinstance(p_entry.get("record"), dict) else {}
                 p_target = str(p_entry.get("target") or cos_agent)
-                queued_at = int(p_entry.get("queued_at") or now_s)
-                attempts = int(p_entry.get("attempts") or 1)
-                if not isinstance(p_rcpt, dict):
-                    pending_art_doc["pending"].pop(p_rid, None)
-                    self._save_pending_artifacts(pending_art_doc, pending_art_path)
-                else:
-                    fetched = fetch_and_save_receipt_artifact(
-                        transport=_short_artifact_transport(),
-                        rcpt=p_rcpt,
-                        dest_dir=results_dir,
-                    )
+                try:
+                    art_tr = _short_artifact_transport(tick_deadline)
+                    if art_tr is None:
+                        fetched = {"fetched": False, "path": "", "error": "tick_budget_exhausted"}
+                    else:
+                        fetched = fetch_and_save_receipt_artifact(
+                            transport=art_tr,
+                            rcpt=p_rcpt,
+                            dest_dir=results_dir,
+                        )
+                    sent_ok = False
+                    err_code = str(fetched.get("error") or "")
                     if fetched["fetched"]:
-                        follow_msg = _format_exec_result_wake(p_rcpt, p_entry.get("record"), artifact_path=fetched["path"])
-                        if _send_and_confirm(p_target, follow_msg, p_entry.get("issue"), p_entry.get("repo")):
+                        follow_msg = _format_exec_result_wake(p_rcpt, p_rec, artifact_path=fetched["path"])
+                        sent_ok = _send_and_confirm(p_target, follow_msg, p_entry.get("issue"), p_entry.get("repo"))
+                        if sent_ok:
                             pending_art_doc["pending"].pop(p_rid, None)
                             self._save_pending_artifacts(pending_art_doc, pending_art_path)
-                    else:
-                        err_code = str(fetched.get("error") or "")
+                        else:
+                            err_code = "delivery_failed"
+                    if not sent_ok:
+                        # Six tries in all (1 initial + 5 retries): drop on permanent error, 6th try, or 24h TTL.
                         next_attempts = attempts + 1
                         expired = (now_s - queued_at) >= _EXEC_ARTIFACT_MAX_AGE_S
-                        if err_code in _PERMANENT_ARTIFACT_ERRORS or next_attempts > _EXEC_ARTIFACT_MAX_ATTEMPTS or expired:
-                            worker_lbl = str((p_entry.get("record") or {}).get("worker") or p_rcpt.get("work_id") or "worker")
+                        if err_code in _PERMANENT_ARTIFACT_ERRORS or next_attempts >= _EXEC_ARTIFACT_MAX_ATTEMPTS or expired:
+                            worker_lbl = str(p_rec.get("worker") or p_rcpt.get("work_id") or "worker")
                             notice = "Floor worker %s (result_id=%s): full text not available (%s)" % (
                                 scrub(worker_lbl, 64), scrub(p_rid, 64), scrub(err_code or "expired", 40)
                             )
@@ -2798,18 +2832,31 @@ class ExecSupervisorRunner:
                             p_entry["next_retry_at"] = now_s + delay
                             pending_art_doc["pending"][p_rid] = p_entry
                         self._save_pending_artifacts(pending_art_doc, pending_art_path)
+                except (KernelError, TransportError, CodecError, FloorError, OSError, Exception) as err:
+                    if isinstance(err, KernelError):
+                        self._verified_kernel_key = None
+                    print("exec_supervisor: pending artifact retry failed for %s (%s); will retry later" % (scrub(p_rid, 40), scrub(type(err).__name__, 40)), file=sys.stderr)
+                    try:
+                        next_attempts = attempts + 1
+                        delay = min(3600, 30 * (2 ** (next_attempts - 1)))
+                        p_entry["attempts"] = next_attempts
+                        p_entry["next_retry_at"] = now_s + delay
+                        pending_art_doc["pending"][p_rid] = p_entry
+                        self._save_pending_artifacts(pending_art_doc, pending_art_path)
+                    except Exception:
+                        pass
 
         # Step 3: Prune saved full-answer files (14d / 500 MB oldest-first, sweep stale .art-*),
-        # never removing any file whose wake is still unacked.
+        # never removing any file whose wake is still unacked (using shared filename prefix helper).
         try:
             unacked_prefixes = set()
             for ent in receipt_store.pending_entries(self.owner, self.supervisor_id):
                 urid = str((ent.get("receipt") or {}).get("result_id") or "")
                 if urid:
-                    unacked_prefixes.add(urid + "_")
+                    unacked_prefixes.add(artifact_result_prefix(urid))
             for prid in pending_art_doc["pending"]:
                 if prid:
-                    unacked_prefixes.add(str(prid) + "_")
+                    unacked_prefixes.add(artifact_result_prefix(str(prid)))
             prune_saved_artifacts(results_dir, protected_prefixes=unacked_prefixes)
         except Exception:
             pass

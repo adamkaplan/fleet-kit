@@ -413,3 +413,123 @@ class TestExecLifecycleReview(Base):
             saved = ec.fetch_and_save_receipt_artifact(transport=transport, rcpt=rcpt_u, dest_dir=Path(td) / "uni_out")
             self.assertTrue(saved["fetched"])
             self.assertEqual(Path(saved["path"]).read_text(encoding="utf-8"), uni_text)
+
+    def test_r2_damaged_pending_fields_kernel_failure_growing_delay_six_tries_and_prefix(self):
+        from fleetkit.core.kernel_client import KernelError
+
+        plat, base_url = self._start_platform()
+        transport = ec.ExecHttpTransport(base_url=base_url, token_provider=lambda: TEST_TOKEN, max_retries=0)
+        with tempfile.TemporaryDirectory() as td:
+            sub_store = ec.SubmissionStore(Path(td) / "sub.json")
+            client = ec.ExecHttpClient(transport=transport, store=sub_store)
+            tok_file = Path(td) / "floor.token"
+            tok_file.write_text(TEST_TOKEN + "\n", encoding="utf-8")
+            os.chmod(tok_file, 0o600)
+
+            cw = sb.load_module("cloud_worker").bind(vars(sb))
+            cf = cw.cloud_floor
+            state_dir = Path(td) / "state"
+            state_dir.mkdir()
+
+            sp, _ = ec.prepare_direct_launch(
+                role_name="policy-auditor", operation_id="op_r2", idempotency_key="idem_r2",
+                repo="acme-org/widget-service", ref="main", brief_text="Test R2 retry.",
+                deadline_epoch_s=1797876000, supervisor_delivery_target="supervisor-alpha",
+            )
+            wid = client.submit(sp, "direct:10:acme-owner:12:caller-alpha:7:idem_r2")["work_id"]
+            rcpt = plat.complete_work(wid, terminal_state="done", proof_satisfied=True, summary="R2 summary", artifact_path="r2.md", artifact_bytes=b"r2body")
+            plat.receipts[("supervisor-alpha", 1)]["acked"] = True
+            plat.sup_cursor["supervisor-alpha"] = 1
+
+            wakes: list[str] = []
+            send_ok = [True]
+
+            class _Eng:
+                audit = None
+                actor = "daemon"
+                def send(self, _s, _r, msg, issue=None, repo=None):
+                    if not send_ok[0]:
+                        return {"sent": False}
+                    wakes.append(msg)
+                    return {"sent": True}
+
+            env = {
+                "CW_FLOOR_EXEC_HTTP": "1",
+                "CW_FLOOR_EXEC_BASE_URL": base_url,
+                "CW_FLOOR_TOKEN_FILE": str(tok_file),
+                "CW_FLOOR_EXEC_OWNER": "acme-owner",
+                "CW_FLOOR_EXEC_SUPERVISOR_ID": "supervisor-alpha",
+                "FLEET_EXEC_KERNEL_BIN": _kernel_bin_for_test(),
+            }
+            runner = cf.ExecSupervisorRunner(str(state_dir), env=env)
+            self.addCleanup(runner.close)
+            p_file = state_dir / "exec-pending-artifacts.json"
+            now_s = int(time.time())
+
+            with mock.patch.dict(os.environ, env), mock.patch.object(cf, "env_of", return_value=env):
+                # 1. Damaged fields + valid entry: damaged ones set aside without raising, valid one processed!
+                p_file.write_text(json.dumps({
+                    "pending": {
+                        "res_bad_nra": {"rcpt": rcpt, "record": {}, "target": "cos", "queued_at": now_s, "attempts": 1, "next_retry_at": "not-an-int"},
+                        "res_bad_rec": {"rcpt": rcpt, "record": "not-a-dict", "target": "cos", "queued_at": now_s, "attempts": 1, "next_retry_at": 0},
+                        "res_good": {"rcpt": rcpt, "record": {"worker": "w-good"}, "target": "cos", "queued_at": now_s, "attempts": 1, "next_retry_at": 0},
+                    }
+                }), encoding="utf-8")
+                # 2. Failing kernel during Step 2 wake formatting: tick() MUST NOT raise, entry stays queued for retry!
+                with mock.patch.object(cf, "_format_exec_result_wake", side_effect=KernelError("simulated kernel crash")):
+                    runner.tick(engine=_Eng(), env=env)
+                doc_after_k = json.loads(p_file.read_text(encoding="utf-8"))
+                self.assertNotIn("res_bad_nra", doc_after_k["pending"])
+                self.assertNotIn("res_bad_rec", doc_after_k["pending"])
+                self.assertIn("res_good", doc_after_k["pending"])
+                self.assertEqual(doc_after_k["pending"]["res_good"]["attempts"], 2)
+
+                # 3. Failed send advances attempts & next_retry_at (no starvation)
+                doc_after_k["pending"]["res_good"]["next_retry_at"] = 0
+                p_file.write_text(json.dumps(doc_after_k), encoding="utf-8")
+                send_ok[0] = False
+                runner.tick(engine=_Eng(), env=env)
+                send_ok[0] = True
+                doc_after_send_fail = json.loads(p_file.read_text(encoding="utf-8"))
+                self.assertEqual(doc_after_send_fail["pending"]["res_good"]["attempts"], 3)
+                delay3 = doc_after_send_fail["pending"]["res_good"]["next_retry_at"] - int(time.time())
+                self.assertGreaterEqual(delay3, 100)  # 30 * 2^(3-1) = 120s
+
+                # 4. Growing delay across transient 503s and final notice on 6th try in all!
+                delays = []
+                for expected_att in (4, 5):
+                    d = json.loads(p_file.read_text(encoding="utf-8"))
+                    d["pending"]["res_good"]["next_retry_at"] = 0
+                    p_file.write_text(json.dumps(d), encoding="utf-8")
+                    plat.fail_next_artifact_fetch = True
+                    t_before = int(time.time())
+                    runner.tick(engine=_Eng(), env=env)
+                    d2 = json.loads(p_file.read_text(encoding="utf-8"))
+                    self.assertEqual(d2["pending"]["res_good"]["attempts"], expected_att)
+                    delays.append(d2["pending"]["res_good"]["next_retry_at"] - t_before)
+                self.assertGreater(delays[1], delays[0])
+
+                # 6th try in all (attempts 5 -> 6): sends one "full text not available" notice and drops!
+                d = json.loads(p_file.read_text(encoding="utf-8"))
+                d["pending"]["res_good"]["next_retry_at"] = 0
+                p_file.write_text(json.dumps(d), encoding="utf-8")
+                plat.fail_next_artifact_fetch = True
+                wakes.clear()
+                runner.tick(engine=_Eng(), env=env)
+                d_final = json.loads(p_file.read_text(encoding="utf-8"))
+                self.assertEqual(d_final["pending"], {})
+                self.assertEqual(len(wakes), 1)
+                self.assertIn("full text not available", wakes[0])
+
+            # 5. Shared artifact_result_prefix protects result_id with colons (:)
+            rid_colon = "res:scope:0123456789abcdef"
+            pfx = ec.artifact_result_prefix(rid_colon)
+            self.assertEqual(pfx, "res_scope_0123456789abcdef_")
+            art_dir = Path(td) / "pfx_dir"
+            art_dir.mkdir()
+            saved_f = art_dir / (pfx + "ans.md")
+            saved_f.write_bytes(b"protected")
+            old_t = time.time() - 20 * 86400
+            os.utime(saved_f, (old_t, old_t))
+            ec.prune_saved_artifacts(art_dir, protected_prefixes=(pfx,))
+            self.assertTrue(saved_f.exists())
