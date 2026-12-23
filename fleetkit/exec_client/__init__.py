@@ -1,7 +1,7 @@
 """FleetKit generic execution client (`workspec.v1`).
 
 Thin fail-closed Python IO shell delegating all admission/narrowing, lost-reply,
-completion-proof, and supervisor-ack decisions to the compiled Lean 4.36.0
+completion-proof, and supervisor-ack decisions to the compiled Lean 4.37.0
 `fleet-generic-exec-kernel` binary over JSON-RPC 2.0.
 """
 from fleetkit.exec_client.catalog import RoleCatalogError, compute_child_ceiling, load_role_catalog, resolve_role
