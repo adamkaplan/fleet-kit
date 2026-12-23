@@ -1005,6 +1005,124 @@ class AcaLanderOidc(unittest.TestCase):
         self.jwks_oversize = False
         self.jwks_delay_s = 0.0
 
+    def test_lander_reader_repos_allowlist_narrowed_permissions_and_isolation(self):
+        tok = self._make_jwt()
+        env_reader = dict(
+            self.env,
+            TOKEN_MINT_LANDER_REPOS="",
+            TOKEN_MINT_LANDER_READER_REPOS="acme-org/widget-service",
+        )
+        # 1. Allowed repository (both headers)
+        for hdr in ("X-Caller-Token", "Authorization"):
+            st, ans, _ = self._call(tok, role="reader", repo="acme-org/widget-service", env=env_reader, header_name=hdr)
+            self.assertEqual((st, ans["role"], ans["repo"]), (200, "reader", "acme-org/widget-service"), hdr)
+
+        # 2. Mixed upper and lower case (both env and request)
+        env_mixed = dict(env_reader, TOKEN_MINT_LANDER_READER_REPOS="Acme-Org/Widget-Service")
+        self.assertEqual(self._call(tok, role="reader", repo="ACME-ORG/widget-SERVICE", env=env_mixed)[0], 200)
+
+        # 3. Other repository (in CW_ALLOWED_REPOS, not in TOKEN_MINT_LANDER_READER_REPOS) -> 403
+        self.assertEqual(self._call(tok, role="reader", repo="acme-org/other-repo", env=env_reader)[0], 403)
+
+        # 4. Several repositories (and any multi-repo "repos" list) -> 403
+        self.assertEqual(
+            self._call(tok, body={"repos": ["acme-org/widget-service", "acme-org/other-repo"], "role": "reader"}, env=env_reader)[0],
+            403,
+        )
+        self.assertEqual(
+            self._call(tok, body={"repos": ["acme-org/widget-service"], "role": "reader"}, env=env_reader)[0],
+            403,
+        )
+
+        # 5. Empty or malformed TOKEN_MINT_LANDER_READER_REPOS -> nobody (403)
+        for bad in (
+            None, "", "   ", ",",
+            "acme-org/widget-service,acme-org/*",
+            "acme-org/widget-service,not-a-repo",
+            "acme-org/widget-service,",
+            ",acme-org/widget-service",
+            "acme-org/widget-service,acme-org/other.git",
+        ):
+            e = dict(env_reader)
+            if bad is None:
+                e.pop("TOKEN_MINT_LANDER_READER_REPOS", None)
+            else:
+                e["TOKEN_MINT_LANDER_READER_REPOS"] = bad
+            self.assertEqual(self._call(tok, role="reader", repo="acme-org/widget-service", env=e)[0], 403, repr(bad))
+
+        # 6. Role lander stays bound to TOKEN_MINT_LANDER_REPOS (empty -> 403), and other roles stay 403
+        self.assertEqual(self._call(tok, role="lander", repo="acme-org/widget-service", env=env_reader)[0], 403)
+        for other_role in ("worker", "orchestrator", "switchboard"):
+            self.assertEqual(self._call(tok, role=other_role, repo="acme-org/widget-service", env=env_reader)[0], 403, other_role)
+        # Disjoint lists stay strictly separated: lander repo != reader repo
+        env_disjoint = dict(
+            self.env,
+            TOKEN_MINT_LANDER_REPOS="acme-org/widget-service",
+            TOKEN_MINT_LANDER_READER_REPOS="acme-org/other-repo",
+        )
+        self.assertEqual(self._call(tok, role="lander", repo="acme-org/widget-service", env=env_disjoint)[0], 200)
+        self.assertEqual(self._call(tok, role="lander", repo="acme-org/other-repo", env=env_disjoint)[0], 403)
+        self.assertEqual(self._call(tok, role="reader", repo="acme-org/other-repo", env=env_disjoint)[0], 200)
+        self.assertEqual(self._call(tok, role="reader", repo="acme-org/widget-service", env=env_disjoint)[0], 403)
+        # K8s TokenReview executor_sa (not aca-lander OIDC) stays unchanged: reader still refused 403
+        env_k8s = {"CW_ALLOWED_REPOS": ALLOWED, "CW_CLOUD_NAMESPACE": "cw", "TOKEN_MINT_LANDER_READER_REPOS": "acme-org/widget-service"}
+        raw_k8s = json.dumps({"repo": "acme-org/widget-service", "role": "reader"}).encode()
+        st_k8s, _, _ = token_service.handle(
+            {"X-Caller-Token": "Bearer k8s-exec-tok"},
+            len(raw_k8s),
+            lambda n: raw_k8s,
+            lambda t: (True, "system:serviceaccount:cw:floor-heavy-executor"),
+            env_k8s,
+            lambda r, ro: {"token": "t"},
+        )
+        self.assertEqual(st_k8s, 403)
+
+        # 7. Real mint_answer narrows aca-lander reader to contents: read (+ metadata: read) ONLY,
+        #    while another caller (aca-controller) stays unchanged with full reader permissions (including issues: read)
+        sent_bodies = []
+
+        def fake_github_json(method, path, jwt_tok, body=None, **kw):
+            sent_bodies.append(body)
+            return {"token": "ghs_test", "permissions": dict(body["permissions"]), "expires_at": "2099-01-01T00:00:00Z"}
+
+        def run_real_mint(bearer, payload, env_map):
+            raw = json.dumps(payload).encode()
+            with mock.patch.object(token_service, "_JWKS_SSL_CONTEXT", self.ssl_ctx, create=True), \
+                 mock.patch.object(token_service.app_token, "vault", side_effect=lambda k, s: "12345" if "ID" in k else "FAKE_KEY"), \
+                 mock.patch.object(token_service.app_token, "sign", return_value=b"sig"), \
+                 mock.patch.object(token_service.app_token, "find_installation", return_value=(42, 1)), \
+                 mock.patch.object(token_service.app_token, "github_json", side_effect=fake_github_json):
+                return token_service.handle({"Authorization": "Bearer " + bearer}, len(raw), lambda n: raw, None, env_map)
+
+        st_l, ans_l, _ = run_real_mint(tok, {"repo": "acme-org/widget-service", "role": "reader"}, env_reader)
+        self.assertEqual(st_l, 200)
+        self.assertEqual(sent_bodies[-1]["permissions"], {"contents": "read", "metadata": "read"})
+        self.assertEqual(ans_l["permissions"], {"contents": "read", "metadata": "read"})
+        self.assertNotIn("issues", ans_l["permissions"])
+
+        # If GitHub ever returns extra permission (e.g. issues: read) for aca-lander reader -> refused (502)
+        def leaky_github_json(method, path, jwt_tok, body=None, **kw):
+            return {"token": "ghs_bad", "permissions": {"contents": "read", "issues": "read", "metadata": "read"}}
+
+        raw = json.dumps({"repo": "acme-org/widget-service", "role": "reader"}).encode()
+        with mock.patch.object(token_service, "_JWKS_SSL_CONTEXT", self.ssl_ctx, create=True), \
+             mock.patch.object(token_service.app_token, "vault", side_effect=lambda k, s: "12345" if "ID" in k else "FAKE_KEY"), \
+             mock.patch.object(token_service.app_token, "sign", return_value=b"sig"), \
+             mock.patch.object(token_service.app_token, "find_installation", return_value=(42, 1)), \
+             mock.patch.object(token_service.app_token, "github_json", side_effect=leaky_github_json):
+            st_leak, _, _ = token_service.handle({"Authorization": "Bearer " + tok}, len(raw), lambda n: raw, None, env_reader)
+        self.assertEqual(st_leak, 502)
+
+        # Another caller (aca-controller) unchanged: still gets multi-repo & full reader permissions (with issues: read)
+        st_c, ans_c, _ = run_real_mint(
+            self.CTRL_SECRET,
+            {"repos": ["acme-org/widget-service", "acme-org/other-repo"], "role": "reader"},
+            env_reader,
+        )
+        self.assertEqual(st_c, 200)
+        self.assertEqual(sent_bodies[-1]["permissions"], {"contents": "read", "issues": "read", "metadata": "read"})
+        self.assertEqual(ans_c["permissions"], {"contents": "read", "issues": "read", "metadata": "read"})
+
 
 class Manifest(unittest.TestCase):
     """Ask #2002, scenario S11 (f): the text of cloud/k8s/token-mint.yaml."""
