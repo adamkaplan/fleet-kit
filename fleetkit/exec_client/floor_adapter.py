@@ -14,12 +14,39 @@ from fleetkit.exec_client.codec import (
 )
 from fleetkit.exec_client.client import translate_role_to_workspec
 from fleetkit.exec_client.http_transport import ExecHttpTransport, TransportError, validate_base_url
+from fleetkit.exec_client.queue_transport import ExecQueueBlobTransport, default_azure_storage_token_provider
 
 
 def exec_http_transport_enabled(env=None) -> bool:
     """True only when opt-in HTTP transport mode is enabled (`CW_FLOOR_EXEC_HTTP` in 1/true/yes). Off by default."""
     source = os.environ if env is None else env
     return (source.get("CW_FLOOR_EXEC_HTTP") or "").strip().lower() in ("1", "true", "yes")
+
+
+def exec_queue_transport_enabled(env=None) -> bool:
+    """True only when opt-in Queue+Blob transport mode is enabled (`CW_FLOOR_EXEC_QUEUE` in 1/true/yes). Off by default."""
+    source = os.environ if env is None else env
+    return (source.get("CW_FLOOR_EXEC_QUEUE") or "").strip().lower() in ("1", "true", "yes")
+
+
+def resolve_exec_transport_mode(env=None) -> str:
+    """Select generic execution transport from env: 'queue', 'http', or 'legacy'.
+
+    Fails closed (`TransportError('conflicting_exec_transport', ...)`) when both
+    `CW_FLOOR_EXEC_HTTP` and `CW_FLOOR_EXEC_QUEUE` are enabled simultaneously.
+    """
+    http_on = exec_http_transport_enabled(env=env)
+    queue_on = exec_queue_transport_enabled(env=env)
+    if http_on and queue_on:
+        raise TransportError(
+            "conflicting_exec_transport",
+            "both CW_FLOOR_EXEC_HTTP and CW_FLOOR_EXEC_QUEUE are enabled; set at most one",
+        )
+    if queue_on:
+        return "queue"
+    if http_on:
+        return "http"
+    return "legacy"
 
 
 def resolve_trusted_exec_base_url(env=None) -> str:
@@ -35,6 +62,40 @@ def build_exec_http_transport(*, token_provider, env=None, **kwargs) -> ExecHttp
         raise TransportError("transport_disabled", "generic execution HTTP transport is disabled by default (set CW_FLOOR_EXEC_HTTP=1)")
     base_url = resolve_trusted_exec_base_url(env=env)
     return ExecHttpTransport(base_url=base_url, token_provider=token_provider, **kwargs)
+
+
+def build_exec_queue_transport(*, env=None, azure_token_provider=None, **kwargs) -> ExecQueueBlobTransport:
+    """Construct an `ExecQueueBlobTransport` using owner Azure AD sign-in and configured storage URLs."""
+    source = os.environ if env is None else env
+    if not exec_queue_transport_enabled(env=source):
+        raise TransportError("transport_disabled", "generic execution Queue+Blob transport is disabled by default (set CW_FLOOR_EXEC_QUEUE=1)")
+    queue_url = (source.get("CW_FLOOR_EXEC_QUEUE_URL") or source.get("CW_FLOOR_QUEUE_URL") or "").strip()
+    blob_url = (source.get("CW_FLOOR_EXEC_BLOB_URL") or source.get("CW_FLOOR_BLOB_URL") or "").strip()
+    artifacts_url = (source.get("CW_FLOOR_EXEC_ARTIFACTS_BLOB_URL") or source.get("CW_FLOOR_ARTIFACTS_BLOB_URL") or "").strip() or None
+    if not queue_url or not blob_url:
+        raise TransportError(
+            "missing_storage_url",
+            "CW_FLOOR_QUEUE_URL and CW_FLOOR_BLOB_URL (or CW_FLOOR_EXEC_QUEUE_URL / CW_FLOOR_EXEC_BLOB_URL) are required for CW_FLOOR_EXEC_QUEUE=1",
+        )
+    az_cfg = (source.get("CW_AZURE_CONFIG_DIR") or "").strip() or None
+    provider = azure_token_provider if azure_token_provider is not None else default_azure_storage_token_provider(azure_config_dir=az_cfg)
+    return ExecQueueBlobTransport(
+        queue_url=queue_url,
+        blob_url=blob_url,
+        artifacts_blob_url=artifacts_url,
+        azure_token_provider=provider,
+        **kwargs,
+    )
+
+
+def build_exec_transport(*, token_provider=None, auth_scheme: str = "bearer", env=None, azure_token_provider=None, **kwargs):
+    """Build the configured generic execution transport (`queue` or `http`); fails closed on conflict or disabled."""
+    mode = resolve_exec_transport_mode(env=env)
+    if mode == "queue":
+        return build_exec_queue_transport(env=env, azure_token_provider=azure_token_provider, **kwargs)
+    if mode == "http":
+        return build_exec_http_transport(token_provider=token_provider, auth_scheme=auth_scheme, env=env, **kwargs)
+    raise TransportError("transport_disabled", "generic execution transport is disabled (set CW_FLOOR_EXEC_QUEUE=1 or CW_FLOOR_EXEC_HTTP=1)")
 
 
 def _short_hash(*parts) -> str:

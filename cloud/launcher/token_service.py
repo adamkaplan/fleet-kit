@@ -152,11 +152,13 @@ def lander_oidc_config(env):
     }
 
 
-def lander_allowed_repos(env):
-    """Explicit lowercase OWNER/NAME allowlist for aca-lander from TOKEN_MINT_LANDER_REPOS.
-    Fails closed (empty set) if unset, empty, or if ANY comma-separated entry is empty, malformed, wildcard, or ends in .git."""
-    raw = env.get("TOKEN_MINT_LANDER_REPOS") or ""
-    if not raw.strip():
+LANDER_READER_PERMISSIONS = {"contents": "read", "metadata": "read"}
+
+
+def _parse_strict_repo_list(raw):
+    """Parse a comma-separated OWNER/NAME allowlist into lowercase strings.
+    Fails closed (empty set) if unset, empty, or if ANY entry is empty, malformed, wildcard, or ends in .git."""
+    if not isinstance(raw, str) or not raw.strip():
         return set()
     allowed = set()
     for part in raw.split(","):
@@ -165,6 +167,16 @@ def lander_allowed_repos(env):
             return set()
         allowed.add(item.lower())
     return allowed
+
+
+def lander_allowed_repos(env):
+    """Explicit lowercase OWNER/NAME allowlist for aca-lander (role=lander) from TOKEN_MINT_LANDER_REPOS."""
+    return _parse_strict_repo_list(env.get("TOKEN_MINT_LANDER_REPOS") or "")
+
+
+def lander_reader_allowed_repos(env):
+    """Explicit lowercase OWNER/NAME allowlist for aca-lander (role=reader) from TOKEN_MINT_LANDER_READER_REPOS."""
+    return _parse_strict_repo_list(env.get("TOKEN_MINT_LANDER_READER_REPOS") or "")
 
 
 def _b64url_decode(segment):
@@ -422,7 +434,21 @@ def verify_lander_jwt(token, cfg, now=None, env=None):
     return _verify_rs256_signature(signing_input, signature, pub_pem, env=env)
 
 
-def mint_answer(target, role):
+def _check_exact_permissions(perms, expected):
+    """Refuse unless perms matches expected exactly (key set and values). Names a key, never a value."""
+    if not isinstance(perms, dict):
+        app_token.die("refusing: the answer carries no permissions object", "permissions")
+    for k in sorted(perms):
+        if k not in expected:
+            app_token.die("refusing: the token carries an extra permission: %s" % str(k)[:40], "permissions")
+    for k, want in expected.items():
+        if k not in perms:
+            app_token.die("refusing: the token lacks the permission: %s" % k, "permissions")
+        if perms[k] != want:
+            app_token.die("refusing: the token has a different level for the permission: %s" % k, "permissions")
+
+
+def mint_answer(target, role, permissions=None):
     """GitHub's own answer for ONE repository and the role's permissions (the steps of app_token.mint, which returns only the token).
     Exits through app_token.die() on any failure (SystemExit): the caller maps it to a 502."""
     targets = list(target) if isinstance(target, list) else [target]
@@ -440,11 +466,15 @@ def mint_answer(target, role):
     jwt = signing + "." + b64(app_token.sign(key, signing.encode()))
     del key
     inst, _owner_id = app_token.find_installation(target, jwt)
+    req_perms = dict(app_token.PERMISSIONS_BY_ROLE[role]) if permissions is None else dict(permissions)
     ans = app_token.github_json("POST", "/app/installations/%d/access_tokens" % inst, jwt,
-                                {"repositories": names, "permissions": dict(app_token.PERMISSIONS_BY_ROLE[role])}, role=role)
+                                {"repositories": names, "permissions": req_perms}, role=role)
     if not isinstance(ans, dict) or not isinstance(ans.get("token"), str) or not ans["token"]:
         app_token.die("the answer has no token")
-    app_token.check_permissions(ans.get("permissions"), role)
+    if permissions is None:
+        app_token.check_permissions(ans.get("permissions"), role)
+    else:
+        _check_exact_permissions(ans.get("permissions"), req_perms)
     return ans
 
 
@@ -534,11 +564,15 @@ def handle(headers, body_length, read_body, review, env=None, mint_fn=None, audi
         return 400, None, "unknown role"
     if multi and role not in MULTI_ROLES:
         return 400, None, "repos is only for the %s roles" % ", ".join(MULTI_ROLES)
-    if is_aca_lander and role != "lander":
-        return 403, None, "aca-lander may mint only the lander role"
-    if user == controller_sa and role not in MULTI_ROLES:
-        return 403, None, "the controller account may mint only the %s roles" % ", ".join(MULTI_ROLES)
-    if user is not None and user != controller_sa:
+    if is_aca_lander:
+        if role not in ("lander", "reader"):
+            return 403, None, "aca-lander may mint only the lander or reader role"
+        if multi:
+            return 403, None, "aca-lander may mint for one repository only"
+    elif user == controller_sa:
+        if role not in MULTI_ROLES:
+            return 403, None, "the controller account may mint only the %s roles" % ", ".join(MULTI_ROLES)
+    elif user is not None:
         executor_sa = env.get("CW_HEAVY_EXECUTOR_SA") or ("system:serviceaccount:%s:floor-heavy-executor" % (env.get("CW_CLOUD_NAMESPACE") or "cw"))
         if (role == "lander") != (user == executor_sa):
             return 403, None, "only the heavy executor account may mint the lander role"
@@ -560,13 +594,21 @@ def handle(headers, body_length, read_body, review, env=None, mint_fn=None, audi
     except cloud_worker.CloudError:
         return 403, None, "the repository is not on the allowed list"
     if is_aca_lander:
-        if role != "lander":
-            return 403, None, "aca-lander may mint only the lander role"
-        lander_repos = lander_allowed_repos(env)
-        if not lander_repos or any(r.lower() not in lander_repos for r in checks):
-            return 403, None, "the repository is not allowed for aca-lander"
+        if role == "lander":
+            lander_repos = lander_allowed_repos(env)
+            if not lander_repos or any(r.lower() not in lander_repos for r in checks):
+                return 403, None, "the repository is not allowed for aca-lander"
+        elif role == "reader":
+            reader_repos = lander_reader_allowed_repos(env)
+            if not reader_repos or len(checks) != 1 or checks[0].lower() not in reader_repos:
+                return 403, None, "the repository is not allowed for aca-lander reader"
+        else:
+            return 403, None, "aca-lander may mint only the lander or reader role"
     try:
-        ans = mint_fn(repo, role)
+        if is_aca_lander and role == "reader" and mint_fn is mint_answer:
+            ans = mint_fn(repo, role, permissions=LANDER_READER_PERMISSIONS)
+        else:
+            ans = mint_fn(repo, role)
     except SystemExit:
         return 502, None, "GitHub could not be asked or refused the mint"
     if "project_id" in body and isinstance(ans, dict):

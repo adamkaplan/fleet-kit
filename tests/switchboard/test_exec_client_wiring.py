@@ -3,7 +3,7 @@
 Drives the REAL `bin/cloud_floor.py:launch_floor` entry point and the REAL
 `bin/fleet-switchboard:finish_pass` / `exec_supervisor_tick` daemon tick over a real
 local loopback `ThreadingHTTPServer` (zero urllib mocks, zero skips), backed by the
-compiled Lean 4.37.0 `fleet-generic-exec-kernel` on BOTH client and server (`exec.admit`):
+compiled Lean 4.36.0 `fleet-generic-exec-kernel` on BOTH client and server (`exec.admit`):
 
   - S1 / Scope 2: `launch_floor` with `CW_FLOOR_EXEC_HTTP=1` translates FleetKit roles
     (built-in `policy-auditor`, `coder`, `tester`, and dynamically added test-time roles),

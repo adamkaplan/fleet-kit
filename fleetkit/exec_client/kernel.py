@@ -14,6 +14,7 @@ from pathlib import Path
 from fleetkit.core.kernel_client import KernelClient, KernelError
 
 _REPO = Path(__file__).resolve().parents[2]
+_INSTALLED_BIN = Path.home() / ".local" / "share" / "fleet-switchboard" / "bin" / "fleet-generic-exec-kernel"
 _DEFAULT_BIN = _REPO / "fsm" / "generic-exec-kernel" / ".lake" / "build" / "bin" / "fleet-generic-exec-kernel"
 _LOCK = threading.Lock()
 _CLIENTS: dict[str, tuple[KernelClient, threading.Lock]] = {}
@@ -32,17 +33,28 @@ def _sha256_file(path: str) -> str:
 
 
 def resolve_exec_kernel_bin(binary: str | None = None, expected_sha256: str | None = None, require_pin: bool = False) -> str:
-    cand = binary or os.environ.get("FLEET_EXEC_KERNEL_BIN") or str(_DEFAULT_BIN)
+    explicit = binary or os.environ.get("FLEET_EXEC_KERNEL_BIN")
+    if explicit:
+        cand = explicit
+    elif _INSTALLED_BIN.is_file() and os.access(str(_INSTALLED_BIN), os.X_OK):
+        cand = str(_INSTALLED_BIN)
+    else:
+        cand = str(_DEFAULT_BIN)
     if not cand or not os.path.isfile(cand) or not os.access(cand, os.X_OK):
-        raise KernelError("generic exec kernel binary missing or not executable")
+        raise KernelError(
+            f"generic exec kernel binary missing or not executable at {cand}; "
+            "build via `cd fsm/generic-exec-kernel && lake build`, install to "
+            "~/.local/share/fleet-switchboard/bin/fleet-generic-exec-kernel (or set FLEET_EXEC_KERNEL_BIN), "
+            "and pin FLEET_EXEC_KERNEL_SHA256"
+        )
     pin = (expected_sha256 or os.environ.get("FLEET_EXEC_KERNEL_SHA256") or "").strip().lower()
     must_pin = require_pin or ((os.environ.get("FLEET_EXEC_KERNEL_REQUIRE_PIN") or "").strip().lower() in ("1", "true", "yes"))
     if must_pin and not pin:
-        raise KernelError("generic exec kernel sha256 pin required but not configured")
+        raise KernelError("generic exec kernel sha256 pin required (FLEET_EXEC_KERNEL_REQUIRE_PIN=1) but FLEET_EXEC_KERNEL_SHA256 is not configured")
     if pin:
         actual = _sha256_file(cand)
         if actual != pin:
-            raise KernelError("generic exec kernel binary sha256 mismatch")
+            raise KernelError(f"generic exec kernel binary sha256 mismatch for {cand}")
     return cand
 
 

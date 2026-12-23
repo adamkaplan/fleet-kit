@@ -185,6 +185,20 @@ class SupervisorReceiptStore:
             doc = self._load()
             return int(doc["cursors"].get(self._sup_key(owner, supervisor_id), 0))
 
+    def sync_remote_cursor(self, owner: str, supervisor_id: str, remote_last_acked_seq: int) -> int:
+        """Monotonically advance local cursor to match an authoritative remote cursor (never decreases)."""
+        if isinstance(remote_last_acked_seq, bool) or not isinstance(remote_last_acked_seq, int) or remote_last_acked_seq < 0:
+            raise CodecError("invalid_ack_sequence", "remote_last_acked_seq must be a non-negative integer")
+        with _file_lock(self.path):
+            doc = self._load()
+            skey = self._sup_key(owner, supervisor_id)
+            cur = int(doc["cursors"].get(skey, 0))
+            if remote_last_acked_seq > cur:
+                doc["cursors"][skey] = int(remote_last_acked_seq)
+                self._save(doc)
+                return int(remote_last_acked_seq)
+            return cur
+
     def _lookup_archived_ack(self, owner: str, supervisor_id: str, seq: int) -> dict | None:
         """Scan sibling `<stem>.archive.jsonl` for an older remote-acked receipt pruned from hot `acked_records`."""
         if not self.archive_path.is_file():
@@ -596,15 +610,46 @@ class SupervisorLoop:
         current_gen = self._current_generation()
         errors: list[str] = []
         acked_seqs: list[int] = []
+        queued_acks: list[int] = []
         delivered_count = 0
+
+        # Step 0 (async cursor-backed transports only; no-op for HTTP):
+        # Verify remote cursor supervisor + generation fencing, archive confirmed acks, and sync cursor.
+        if hasattr(self.transport, "read_ack_cursor"):
+            try:
+                cursor = self.transport.read_ack_cursor(self.supervisor_id)
+            except (TransportError, CodecError) as err:
+                errors.append(getattr(err, "code", "transport_io_error"))
+                return self._summary(0, 0, acked_seqs, errors, current_gen, queued_acks=queued_acks)
+            remote_gen = int(cursor.get("active_generation") or 0)
+            remote_last_acked = int(cursor.get("last_acked_seq") or 0)
+            if remote_gen > 0 and current_gen < remote_gen:
+                errors.append("stale_supervisor_generation")
+                return self._summary(0, 0, acked_seqs, errors, current_gen, queued_acks=queued_acks)
+            if remote_last_acked > 0:
+                for entry in list(self.store.pending_entries(self.owner, self.supervisor_id)):
+                    rcpt = entry.get("receipt") or {}
+                    seq = int(rcpt.get("seq") or 0)
+                    disp = str(entry.get("local_disposition") or "")
+                    if 0 < seq <= remote_last_acked and disp:
+                        self.store.commit_remote_ack(
+                            owner=self.owner,
+                            supervisor_id=self.supervisor_id,
+                            seq=seq,
+                            ack_gen=current_gen,
+                            new_last_acked_seq=remote_last_acked,
+                            disposition=disp,
+                        )
+                        acked_seqs.append(seq)
+                self.store.sync_remote_cursor(self.owner, self.supervisor_id, remote_last_acked)
 
         try:
             fetched, fetch_quarantined = self.transport.fetch_pending_receipts_with_quarantine(
                 supervisor_id=self.supervisor_id,
             )
-        except TransportError as err:
-            errors.append(err.code)
-            return self._summary(0, 0, acked_seqs, errors, current_gen)
+        except (TransportError, CodecError) as err:
+            errors.append(getattr(err, "code", "transport_io_error"))
+            return self._summary(0, 0, acked_seqs, errors, current_gen, queued_acks=queued_acks)
 
         if fetch_quarantined:
             self.store.record_quarantined(fetch_quarantined)
@@ -650,9 +695,12 @@ class SupervisorLoop:
             except TransportError as err:
                 errors.append(err.code)
                 return self._summary(len(validated), delivered_count, acked_seqs, errors, current_gen)
+            if ack_res.get("queued") and not ack_res.get("acked"):
+                queued_acks.append(seq)
+                return self._summary(len(validated), delivered_count, acked_seqs, errors, current_gen, queued_acks=queued_acks)
             if not ack_res["acked"]:
                 errors.append(ack_res["error_code"] or "invalid_ack_sequence")
-                return self._summary(len(validated), delivered_count, acked_seqs, errors, current_gen)
+                return self._summary(len(validated), delivered_count, acked_seqs, errors, current_gen, queued_acks=queued_acks)
             acked_seqs.append(seq)
 
         # Step 3: Deliver and ack strictly contiguous unacked receipts (`last_acked_seq + 1`).
@@ -694,8 +742,10 @@ class SupervisorLoop:
                 if not disp:
                     break
                 if disp not in ACK_DISPOSITIONS:
-                    errors.append("invalid_ack_sequence")
-                    break
+                    raise CodecError(
+                        "invalid_delivery_disposition",
+                        f"deliver_fn returned invalid disposition {disp!r} for seq={next_seq} work_id={rcpt.get('work_id')!r}; expected one of {sorted(ACK_DISPOSITIONS)}",
+                    )
                 # Persist local delivery disposition durably BEFORE sending remote ack.
                 self.store.record_local_delivery(self.owner, self.supervisor_id, next_seq, disp)
                 delivered_count += 1
@@ -725,6 +775,9 @@ class SupervisorLoop:
                 errors.append(err.code)
                 break
 
+            if ack_res.get("queued") and not ack_res.get("acked"):
+                queued_acks.append(next_seq)
+                break
             if not ack_res["acked"]:
                 errors.append(ack_res["error_code"] or "invalid_ack_sequence")
                 break
@@ -740,10 +793,19 @@ class SupervisorLoop:
             acked_seqs.append(next_seq)
             next_seq += 1
 
-        return self._summary(len(validated), delivered_count, acked_seqs, errors, current_gen)
+        return self._summary(len(validated), delivered_count, acked_seqs, errors, current_gen, queued_acks=queued_acks)
 
-    def _summary(self, fetched: int, delivered: int, acked: list[int], errors: list[str], generation: int) -> dict:
-        return {
+    def _summary(
+        self,
+        fetched: int,
+        delivered: int,
+        acked: list[int],
+        errors: list[str],
+        generation: int,
+        *,
+        queued_acks: list[int] | None = None,
+    ) -> dict:
+        out = {
             "fetched": fetched,
             "delivered": delivered,
             "acked": acked,
@@ -751,6 +813,9 @@ class SupervisorLoop:
             "last_acked_seq": self.store.last_acked_seq(self.owner, self.supervisor_id),
             "generation": generation,
         }
+        if queued_acks:
+            out["queued_acks"] = list(queued_acks)
+        return out
 
     def run_forever(self, *, poll_interval_s: float = 1.0, max_ticks: int | None = None, stop_event=None) -> list[dict]:
         """Run `poll_once()` repeatedly until `max_ticks` is reached or `stop_event` is set."""

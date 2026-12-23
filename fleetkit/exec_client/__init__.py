@@ -6,8 +6,13 @@ completion-proof, and supervisor-ack decisions to the compiled Lean 4.36.0
 """
 from fleetkit.exec_client.catalog import RoleCatalogError, compute_child_ceiling, load_role_catalog, resolve_role
 from fleetkit.exec_client.codec import (
+    ACK_CURSOR_SCHEMA,
     ACK_DISPOSITIONS,
     CodecError,
+    blob_ack_cursor_path,
+    blob_lookup_path_for_key,
+    blob_receipt_path,
+    blob_receipt_prefix,
     canonical_spec_sha256,
     compute_brief_digest,
     compute_result_id,
@@ -15,10 +20,13 @@ from fleetkit.exec_client.codec import (
     make_ack_envelope,
     make_child_file_envelope,
     make_http_envelope,
+    make_queue_ack_envelope,
     make_queue_blob_envelope,
+    make_queue_cancel_envelope,
     make_queue_inline_envelope,
     make_supervisor_register_envelope,
     parse_strict_json,
+    validate_ack_cursor,
     validate_ack_envelope,
     validate_cancel_response,
     validate_child_ceiling,
@@ -29,6 +37,7 @@ from fleetkit.exec_client.codec import (
     validate_supervisor_id,
     validate_supervisor_register_envelope,
     validate_workspec,
+    work_artifact_blob_path,
 )
 from fleetkit.exec_client.http_transport import (
     ExecHttpClient,
@@ -36,6 +45,13 @@ from fleetkit.exec_client.http_transport import (
     TransportError,
     classify_http_status,
     validate_base_url,
+)
+from fleetkit.exec_client.queue_transport import (
+    ExecQueueBlobTransport,
+    default_azure_storage_token_provider,
+    derive_artifacts_blob_url,
+    exec_queue_enabled,
+    stable_cancel_operation_id,
 )
 from fleetkit.exec_client.kernel import (
     decide_admission_step,
@@ -50,8 +66,10 @@ from fleetkit.exec_client.kernel import (
     resolve_exec_kernel_bin,
 )
 from fleetkit.exec_client.lifecycle import (
+    MAX_BUNDLE_ARTIFACT_BYTES,
     artifact_result_prefix,
     cancel_http_work,
+    fetch_and_save_all_receipt_artifacts,
     fetch_and_save_receipt_artifact,
     format_exec_result_wake,
     observe_http_work,
@@ -76,10 +94,13 @@ from fleetkit.exec_client.supervisor import (
 )
 
 __all__ = [
+    "ACK_CURSOR_SCHEMA",
     "ACK_DISPOSITIONS",
     "CodecError",
     "ExecHttpClient",
     "ExecHttpTransport",
+    "ExecQueueBlobTransport",
+    "MAX_BUNDLE_ARTIFACT_BYTES",
     "ReceiptStore",
     "RoleCatalogError",
     "SubmissionStore",
@@ -89,6 +110,10 @@ __all__ = [
     "TransportError",
     "admit_workspec",
     "artifact_result_prefix",
+    "blob_ack_cursor_path",
+    "blob_lookup_path_for_key",
+    "blob_receipt_path",
+    "blob_receipt_prefix",
     "cancel_http_work",
     "canonical_spec_sha256",
     "classify_http_status",
@@ -104,14 +129,20 @@ __all__ = [
     "decide_observe_state",
     "decide_summary",
     "decide_supervisor_register",
+    "default_azure_storage_token_provider",
+    "derive_artifacts_blob_url",
     "evaluate_work_completion",
+    "exec_queue_enabled",
+    "fetch_and_save_all_receipt_artifacts",
     "fetch_and_save_receipt_artifact",
     "format_exec_result_wake",
     "load_role_catalog",
     "make_ack_envelope",
     "make_child_file_envelope",
     "make_http_envelope",
+    "make_queue_ack_envelope",
     "make_queue_blob_envelope",
+    "make_queue_cancel_envelope",
     "make_queue_inline_envelope",
     "make_supervisor_register_envelope",
     "observe_http_work",
@@ -122,7 +153,9 @@ __all__ = [
     "reconcile_cancel_http_work",
     "resolve_exec_kernel_bin",
     "resolve_role",
+    "stable_cancel_operation_id",
     "translate_role_to_workspec",
+    "validate_ack_cursor",
     "validate_ack_envelope",
     "validate_base_url",
     "validate_cancel_response",
@@ -133,4 +166,5 @@ __all__ = [
     "validate_supervisor_id",
     "validate_supervisor_register_envelope",
     "validate_workspec",
+    "work_artifact_blob_path",
 ]
