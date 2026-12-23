@@ -670,7 +670,6 @@ class TestExecClientWiring(Base):
                 ("fk-2589-ro", "tester", 300, "", ""),
                 ("fk-2589-ao", "policy-auditor", 300, "", ""),
                 ("fk-2589-coder", "coder", 1200, "work/fk-2589-coder", "refs/heads/main"),
-                ("fk-2589-cwriter", "custom-writer", 600, "work/fk-2589-cwriter", ""),
             ):
                 code, _, _ = self._call_launch_floor(self._args(name=name, role=role, hard=hard))
                 self.assertEqual(code, 0, f"role={role}")
@@ -681,6 +680,14 @@ class TestExecClientWiring(Base):
                 # Clamped strictly below hard (with clock margin), never raising deadline
                 self.assertLess(sent_spec["limits"]["timeout_seconds"], hard)
                 self.assertEqual(sent_spec["limits"]["deadline_epoch_s"], int(self.clock[0]) + hard)
+
+            # Custom write-capable role without gated landing is refused before sending any admission POST (#2622)
+            before_cwriter = self.server.count("POST", "/v1/work/admissions")
+            with self.assertRaises(self.m.Refusal) as cm_cw:
+                self._call_launch_floor(self._args(name="fk-2589-cwriter", role="custom-writer", hard=600))
+            self.assertIn("without gated landing", str(cm_cw.exception))
+            self.assertIn("nothing was created", str(cm_cw.exception))
+            self.assertEqual(self.server.count("POST", "/v1/work/admissions"), before_cwriter)
 
             # --preview refused before sending when role grant has preview_access="none"
             before = self.server.count("POST", "/v1/work/admissions")
