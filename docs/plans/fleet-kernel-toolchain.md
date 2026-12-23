@@ -3,7 +3,7 @@
 Lean exemption: infrastructure configuration (toolchain and dependency pins), no policy or state machine.
 Owner order: pin the four libraries and move to Lean 4.36 in one change; the libraries declare that toolchain.
 
-Toolchain pin: `leanprover/lean4:v4.36.0` (file `fsm/lean-toolchain`).
+Toolchain pin: `leanprover/lean4:v4.37.0` (file `fsm/lean-toolchain`).
 
 ## Pinned libraries (Apache-2.0)
 
