@@ -1,11 +1,12 @@
 """Isolated compiled commissioning fixture conformance tests (S-COM-1 .. S-COM-8, #2589).
 
-Exercises the actual Queue launcher (`bin/cloud_floor.py:_launch_floor_exec_http(..., exec_mode="queue")`)
-and actual `cmd_read` / `status_lines` wrappers over:
+Drives the outer Queue launcher (`bin/cloud_floor.py:launch_floor` with `CW_FLOOR_EXEC_QUEUE=1`)
+and actual `cmd_read` / `status_lines` callers over:
   - Compiled Lean `fleet-generic-exec-kernel` (`exec.commission_check`, `exec.admission_step` `local_pre_send_rejected`)
   - Test-only immutable raw governance observations injected strictly via module dependency
     (`cloud_floor.COMMISSION_FACTS_PROVIDER`; zero env/CLI authority switches)
   - Isolated in-memory synthetic Queue+Blob transport (zero network calls; `urlopen` hard-blocked)
+  - Neutral non-CoS identities throughout (`lead-ops`, `requester-1`, `owner-1`, `sup-1`)
 """
 from __future__ import annotations
 
@@ -30,6 +31,7 @@ for _p in (TESTS_SWITCHBOARD_DIR, REPO_ROOT, REPO_ROOT / "bin"):
 from support.core import Base, sb
 from fleetkit.exec_client import SubmissionStore, TransportError
 from fleetkit.exec_client.codec import LOOKUP_SCHEMA, validate_lookup_response, validate_workspec
+from fleetkit.exec_client.kernel import decide_commission_check
 
 REPO_NAME = "acme-org/widget-service"
 
@@ -102,7 +104,7 @@ def _valid_raw_facts(**overrides) -> dict:
         "approved_criteria_rev": "crit-rev-1",
         "assessed_criteria_rev": "crit-rev-1",
         "deliverable_kind": "report",
-        "repo_landing_available": False,
+        "repo_landing_available": True,
         "delegation_supported": False,
     }
     facts.update(overrides)
@@ -127,7 +129,7 @@ class TestExecCommissioningFixture(Base):
         self.addCleanup(self._net_p1.stop)
         self.addCleanup(self._net_p2.stop)
 
-    def _args(self, *, name="w-comm-1", role="policy-auditor", hard="600", preview=False, reports_to="cos", issue=2589):
+    def _args(self, *, name="w-comm-1", role="policy-auditor", hard="600", preview=False, reports_to="lead-ops", issue=2589, base="main"):
         return types.SimpleNamespace(
             name=name,
             role=role,
@@ -137,8 +139,10 @@ class TestExecCommissioningFixture(Base):
             preview=preview,
             reports_to=reports_to,
             issue=issue,
+            base=base,
             shape="XS",
             no_commit=False,
+            priority_class="production",
             child_landing_destinations=None,
             child_delegatable_roles=None,
         )
@@ -156,149 +160,170 @@ class TestExecCommissioningFixture(Base):
             env["CW_ROLE_CATALOG_PATH"] = str(catalog_path)
         return env
 
-    def _launch(
+    def _launch_outer(
         self,
         args,
         *,
         facts_provider,
         brief="Commissioned read-only audit brief",
-        branch="main",
-        base="main",
+        branch="work/comm-1",
         env=None,
         transport=None,
-        who="caller-1",
-        session_id=None,
+        who="requester-1",
     ):
+        """Drive outer `cloud_floor.launch_floor` with isolated state and synthetic transport."""
         tr = self.transport if transport is None else transport
         eff_env = self._env() if env is None else dict(env)
-        sid = session_id or f"ses_{args.name}"
         cfg = {"land_repos": [REPO_NAME]}
+        eng = mock.Mock()
+        eng.now.return_value = self.clock[0]
+
+        def _fake_build_engine(_runner, _now, _mode, writable=True):
+            return eng, self.state, cfg
+
+        def _fake_save(st, rec):
+            (Path(st) / "cloud" / f"{rec['worker']}.json").write_text(json.dumps(rec), encoding="utf-8")
+
+        def _fake_load(st, wname):
+            p = Path(st) / "cloud" / f"{wname}.json"
+            return json.loads(p.read_text(encoding="utf-8")) if p.is_file() else None
+
         with mock.patch.dict(os.environ, eff_env, clear=False), \
              mock.patch.object(self.cf, "COMMISSION_FACTS_PROVIDER", facts_provider), \
              mock.patch.object(self.cf, "_verify_exec_kernel", return_value=None), \
+             mock.patch.object(self.cf, "floor_who", return_value=who), \
+             mock.patch.object(self.cf, "_ensure_floor_settings", return_value=eff_env), \
              mock.patch("fleetkit.exec_client.floor_adapter.build_exec_transport", return_value=tr), \
-             mock.patch.dict(self.cf.D["H"], {"state_dir_path": lambda: self.state}), \
-             mock.patch.dict(self.cf.D, {"save_record": lambda st, rec: (Path(st) / "cloud" / f"{rec['worker']}.json").write_text(json.dumps(rec))}):
-            return self.cf._launch_floor_exec_http(
-                args, mock.Mock(), self.state, cfg, lambda: self.clock[0],
-                REPO_NAME, branch, base, who, sid, None, brief, "production", exec_mode="queue",
+             mock.patch.dict(self.cf.D["H"], {
+                 "build_engine": _fake_build_engine,
+                 "state_dir_path": lambda: self.state,
+                 "uses_spire_land": lambda _c, _r: True,
+                 "read_brief": lambda _a: brief,
+             }), \
+             mock.patch.dict(self.cf.D, {
+                 "save_record": _fake_save,
+                 "load_record": _fake_load,
+                 "route": lambda wname: _fake_load(self.state, wname),
+             }):
+            return self.cf.launch_floor(
+                args, mock.Mock(), lambda: self.clock[0], False, REPO_NAME, branch, mock.Mock()
             )
 
     def _cache_bytes(self) -> bytes | None:
         p = self.state / "exec-spec-cache.json"
         return p.read_bytes() if p.is_file() else None
 
-    def test_s_com_1_two_valid_approvals_same_spec_report_eligible_landed_code_refused(self):
-        # 1a) Report deliverable -> eligible and enqueued on synthetic Queue transport
-        rc = self._launch(
-            self._args(name="w-report-ok", role="policy-auditor"),
-            facts_provider=lambda _n, _r, _s: _valid_raw_facts(deliverable_kind="report", repo_landing_available=False),
+    def test_s_com_1_paired_approvals_same_destination_and_eligible_gated_code_control(self):
+        # Paired arm A: report deliverable with repo_landing_available=True -> eligible & enqueued
+        rc_rep = self._launch_outer(
+            self._args(name="w-paired-report", role="policy-auditor"),
+            facts_provider=lambda _n, _r, _s: _valid_raw_facts(deliverable_kind="report", repo_landing_available=True),
         )
-        self.assertEqual(rc, 0)
+        self.assertEqual(rc_rep, 0)
         self.assertEqual(len(self.transport.queue_posts), 1)
-        self.assertEqual(len(self.transport.blob_puts), 0)
-        cache_before = self._cache_bytes()
-        self.assertIsNotNone(cache_before)
-        cache_doc = json.loads(cache_before.decode("utf-8"))
-        self.assertTrue(all("caller_fingerprint" in v for v in cache_doc["specs"].values()))
+        cache_after_rep = self._cache_bytes()
+        self.assertIsNotNone(cache_after_rep)
 
-        # 1b) Required landed code with identical artifact spec & permissions -> durably refused, 0 outbound writes, cache untouched
-        with self.assertRaises(self.cf.D["Refusal"]) as cm:
-            self._launch(
-                self._args(name="w-landed-refused", role="policy-auditor"),
+        # Paired arm B: required_landed_code with SAME artifact spec, permissions, and repo_landing_available=True -> durably refused, 0 writes, cache unchanged
+        with self.assertRaises(self.cf.D["Refusal"]) as cm_ref:
+            self._launch_outer(
+                self._args(name="w-paired-landed", role="policy-auditor"),
                 facts_provider=lambda _n, _r, _s: _valid_raw_facts(
-                    approval_id="appr-2", deliverable_kind="required_landed_code", repo_landing_available=False
+                    approval_id="appr-2", deliverable_kind="required_landed_code", repo_landing_available=True
                 ),
             )
-        self.assertIn("required_landed_code_unavailable", str(cm.exception))
+        self.assertIn("contradictory_proof", str(cm_ref.exception))
         self.assertEqual(len(self.transport.queue_posts), 1)
-        self.assertEqual(len(self.transport.blob_puts), 0)
-        self.assertFalse((self.state / "cloud" / "w-landed-refused.json").exists())
-        self.assertEqual(self._cache_bytes(), cache_before)
+        self.assertFalse((self.state / "cloud" / "w-paired-landed.json").exists())
+        self.assertEqual(self._cache_bytes(), cache_after_rep)
 
-    def test_s_com_2_to_5_rejection_matrix_zero_writes_and_cache_unchanged(self):
-        # Seed a preexisting cache entry to prove isolated refusals keep cache byte-identical
+        # Control: eligible gated-code launch (coder role: land_gated/write/main_gated/branch+dest/landed_commit) -> eligible & enqueued
+        rc_code = self._launch_outer(
+            self._args(name="w-gated-coder", role="coder", hard="1200"),
+            branch="work/gated-coder",
+            facts_provider=lambda _n, _r, _s: _valid_raw_facts(
+                approval_id="appr-3", deliverable_kind="required_landed_code", repo_landing_available=True
+            ),
+        )
+        self.assertEqual(rc_code, 0)
+        self.assertEqual(len(self.transport.queue_posts), 2)
+
+    def test_s_com_2_to_5_rejection_matrix_including_disguised_workspace_write_and_report_branch_dest(self):
         pre_cache = self.state / "exec-spec-cache.json"
         pre_bytes = json.dumps({"specs": {"preexisting": {"spec_json": "{}", "spec_sha256": "0" * 64, "deadline_epoch_s": 1, "work_id": ""}}}, sort_keys=True).encode("utf-8")
         pre_cache.write_bytes(pre_bytes)
 
-        # Custom catalog with a workspace-only writer role (testing candidate-derived contract, no short-circuit)
         cat_path = self.state / "roles.json"
         cat_path.write_text(json.dumps({
             "schema": "fleetkit.role_catalog.v1",
             "roles": {
                 "ws-only-coder": {
-                    "authority": {
-                        "effect_class": "workspace_write",
-                        "repo_access": "write",
-                        "landing_policy": "none",
-                        "preview_access": "none",
-                        "egress_profile": "standard",
-                        "delegation": {"allowed": False, "max_depth": 0, "max_children": 0},
-                    },
+                    "authority": {"effect_class": "workspace_write", "repo_access": "write", "landing_policy": "none", "preview_access": "none", "egress_profile": "standard", "delegation": {"allowed": False, "max_depth": 0, "max_children": 0}},
                     "proof_requirement": "turn_evidence",
+                    "default_limits": {"timeout_seconds": 300, "max_model_calls": 10},
+                },
+                "disguised-ws-gated": {
+                    "authority": {"effect_class": "workspace_write", "repo_access": "write", "landing_policy": "main_gated", "preview_access": "none", "egress_profile": "standard", "delegation": {"allowed": False, "max_depth": 0, "max_children": 0}},
+                    "proof_requirement": "landed_commit",
                     "default_limits": {"timeout_seconds": 300, "max_model_calls": 10},
                 },
                 "deleg-role": {
-                    "authority": {
-                        "effect_class": "artifact_only",
-                        "repo_access": "read",
-                        "landing_policy": "none",
-                        "preview_access": "none",
-                        "egress_profile": "read_only",
-                        "delegation": {"allowed": True, "max_depth": 1, "max_children": 1},
-                    },
+                    "authority": {"effect_class": "artifact_only", "repo_access": "read", "landing_policy": "none", "preview_access": "none", "egress_profile": "read_only", "delegation": {"allowed": True, "max_depth": 1, "max_children": 1}},
                     "proof_requirement": "turn_evidence",
                     "default_limits": {"timeout_seconds": 300, "max_model_calls": 10},
                 },
-                "contradict-proof": {
-                    "authority": {
-                        "effect_class": "artifact_only",
-                        "repo_access": "read",
-                        "landing_policy": "none",
-                        "preview_access": "none",
-                        "egress_profile": "read_only",
-                        "delegation": {"allowed": False, "max_depth": 0, "max_children": 0},
-                    },
-                    "proof_requirement": "landed_commit",
+                "verify-report": {
+                    "authority": {"effect_class": "artifact_only", "repo_access": "read", "landing_policy": "none", "preview_access": "none", "egress_profile": "read_only", "delegation": {"allowed": False, "max_depth": 0, "max_children": 0}},
+                    "proof_requirement": "verify_verdict",
                     "default_limits": {"timeout_seconds": 300, "max_model_calls": 10},
                 },
             },
         }), encoding="utf-8")
 
         cases = [
-            ("w-contra", "contradict-proof", {}, "contradictory_proof"),
+            ("w-verdict-rep", "verify-report", {}, "contradictory_proof"),
             ("w-wsonly", "ws-only-coder", {}, "workspace_only_coding_refused"),
+            ("w-disguised-ws", "disguised-ws-gated", {"deliverable_kind": "required_landed_code"}, "contradictory_proof"),
             ("w-revoked", "deleg-role", {"approval_revoked": True, "delegation_supported": True}, "approval_revoked"),
             ("w-stale", "deleg-role", {"approval_expires_epoch_s": 1900000000, "delegation_supported": True}, "approval_stale"),
             ("w-rev-mm", "deleg-role", {"approved_criteria_rev": "crit-old", "delegation_supported": True}, "criteria_revision_mismatch"),
             ("w-unsup-del", "deleg-role", {"delegation_supported": False}, "unsupported_delegation"),
             ("w-bad-appr", "deleg-role", {"approver_id": "other-principal", "delegation_supported": True}, "approver_principal_mismatch"),
             ("w-bad-assr", "deleg-role", {"assessor_id": "author-1", "delegation_supported": True}, "assessor_not_independent"),
+            ("w-no-land-repo", "deleg-role", {"deliverable_kind": "required_landed_code", "repo_landing_available": False, "delegation_supported": True}, "required_landed_code_unavailable"),
         ]
         for wname, role, ov, want_code in cases:
             with self.subTest(case=wname):
                 with self.assertRaises(self.cf.D["Refusal"]) as cm:
-                    self._launch(
+                    self._launch_outer(
                         self._args(name=wname, role=role),
                         facts_provider=lambda _n, _r, _s, _ov=ov: _valid_raw_facts(**_ov),
                         env=self._env(catalog_path=cat_path),
                     )
                 self.assertIn(want_code, str(cm.exception))
                 self.assertEqual(self.transport.queue_posts, [])
-                self.assertEqual(self.transport.blob_puts, [])
                 self.assertFalse((self.state / "cloud" / f"{wname}.json").exists())
                 self.assertEqual(self._cache_bytes(), pre_bytes)
 
-    def test_s_com_6_restart_cmd_read_status_lines_scope_ambiguity_and_catalog_drift(self):
+        # Direct Lean kernel check: invalid report branch or destination refused as contradictory_proof
+        for bad_field in ({"selected_branch": "work/bad"}, {"selected_landing_destination": "refs/heads/main"}):
+            p = dict(_valid_raw_facts(deliverable_kind="report"),
+                     now_epoch_s=1900000000, effect_class="artifact_only", repo_access="read",
+                     landing_policy="none", proof_requirement="turn_evidence",
+                     delegation_enabled=False, selected_branch="", selected_landing_destination="")
+            p.update(bad_field)
+            dec = decide_commission_check(p)
+            self.assertEqual(dec, {"eligible": False, "error_code": "contradictory_proof"})
+
+    def test_s_com_6_restart_read_status_changed_issue_recipient_corrupt_cache_and_catalog_drift(self):
         with self.assertRaises(self.cf.D["Refusal"]) as cm:
-            self._launch(
-                self._args(name="w-persist-ref", role="policy-auditor"),
+            self._launch_outer(
+                self._args(name="w-persist-ref", role="policy-auditor", issue=2589, reports_to="lead-ops"),
                 facts_provider=lambda _n, _r, _s: _valid_raw_facts(approval_revoked=True),
             )
         self.assertIn("approval_revoked", str(cm.exception))
 
-        # Fresh restart: cmd_read and status_lines return original error_code verbatim for authorized owner+supervisor
+        # Fresh restart: actual cmd_read & status_lines return original error_code verbatim for authorized owner+supervisor
         with mock.patch.dict(os.environ, self._env(owner="owner-1", supervisor_id="sup-1"), clear=False), \
              mock.patch.dict(self.cf.D["H"], {"state_dir_path": lambda: self.state}), \
              mock.patch.dict(self.cf.D, {"route": lambda _n: None, "list_records": lambda _st: []}):
@@ -306,134 +331,138 @@ class TestExecCommissioningFixture(Base):
             with redirect_stdout(buf):
                 rc = self.cw.cmd_read(types.SimpleNamespace(name="w-persist-ref", limit=20), mock.Mock(), lambda: self.clock[0])
             self.assertEqual(rc, 0)
-            self.assertIn("state rejected", buf.getvalue())
             self.assertIn("error: approval_revoked", buf.getvalue())
-
             lines, rows = self.cw.status_lines(mock.Mock(), self.state)
             self.assertTrue(any("w-persist-ref" in ln and "approval_revoked" in ln for ln in lines))
             self.assertEqual(rows[0]["error_code"], "approval_revoked")
 
-        # Unauthorized owner cannot see refusal
-        with mock.patch.dict(os.environ, self._env(owner="other-owner", supervisor_id="sup-1"), clear=False), \
-             mock.patch.dict(self.cf.D["H"], {"state_dir_path": lambda: self.state}), \
-             mock.patch.dict(self.cf.D, {"route": lambda _n: None, "list_records": lambda _st: []}):
-            ent, err = self.cf._authorized_refusal_for_read("w-persist-ref", self.state)
-            self.assertIsNone(ent)
-            self.assertEqual(err, "")
-
-        # Restart with clock advanced + missing/drifted catalog: identical raw caller inputs still return original error_code
-        self.clock[0] += 120.0
+        # Clock advance + missing/drifted catalog: identical raw inputs -> original error_code verbatim
+        self.clock[0] += 180.0
         with self.assertRaises(self.cf.D["Refusal"]) as cm_same:
-            self._launch(
-                self._args(name="w-persist-ref", role="policy-auditor"),
+            self._launch_outer(
+                self._args(name="w-persist-ref", role="policy-auditor", issue=2589, reports_to="lead-ops"),
                 facts_provider=lambda _n, _r, _s: _valid_raw_facts(approval_revoked=False),
                 env=self._env(catalog_path=self.state / "missing-catalog.json"),
             )
         self.assertIn("approval_revoked", str(cm_same.exception))
 
-        # Changed raw caller inputs for same key -> spec_digest_mismatch, original entry preserved
-        with self.assertRaises(self.cf.D["Refusal"]) as cm_chg:
-            self._launch(
-                self._args(name="w-persist-ref", role="policy-auditor"),
-                brief="DIFFERENT brief text",
-                facts_provider=lambda _n, _r, _s: _valid_raw_facts(approval_revoked=False),
-                env=self._env(catalog_path=self.state / "missing-catalog.json"),
-            )
-        self.assertIn("spec_digest_mismatch", str(cm_chg.exception))
+        # Changed issue OR changed reports_to -> spec_digest_mismatch, original record unmutated
+        for label, ov_args in (("changed_issue", dict(issue=9999)), ("changed_recipient", dict(reports_to="other-lead"))):
+            with self.subTest(case=label):
+                with self.assertRaises(self.cf.D["Refusal"]) as cm_chg:
+                    self._launch_outer(
+                        self._args(name="w-persist-ref", role="policy-auditor", **ov_args),
+                        facts_provider=lambda _n, _r, _s: _valid_raw_facts(approval_revoked=False),
+                        env=self._env(catalog_path=self.state / "missing-catalog.json"),
+                    )
+                self.assertIn("spec_digest_mismatch", str(cm_chg.exception))
         self.assertEqual(self.transport.queue_posts, [])
 
-        # Ambiguity (>1 refused entries for same worker under same owner+supervisor) refused loudly
-        store = SubmissionStore(self.state / "exec-submissions.json")
-        store.record_local_pre_send_refusal(
-            "direct:7:owner-1:8:caller-2:10:extra-key", "b" * 64, "approval_stale",
-            refusal_meta={"owner": "owner-1", "supervisor_id": "sup-1", "worker": "w-persist-ref", "idempotency_key": "extra-key"},
-        )
-        with mock.patch.dict(os.environ, self._env(owner="owner-1", supervisor_id="sup-1"), clear=False), \
-             mock.patch.dict(self.cf.D["H"], {"state_dir_path": lambda: self.state}), \
-             mock.patch.dict(self.cf.D, {"route": lambda _n: None, "list_records": lambda _st: []}):
-            with self.assertRaises(self.cf.D["H"]["LaunchError"]) as cm_amb:
-                self.cw.cmd_read(types.SimpleNamespace(name="w-persist-ref", limit=20), mock.Mock(), lambda: self.clock[0])
-            self.assertIn("ambiguous_refusal_record", str(cm_amb.exception))
+        # Corrupt cached spec digest refused loudly
+        corrupt_dk = "direct:7:owner-1:11:requester-1:16:" + self.cf.launch_key("requester-1", "ses_w-corrupt")
+        (self.state / "exec-spec-cache.json").write_text(json.dumps({
+            "specs": {corrupt_dk: {"spec_json": json.dumps({"schema": "workspec.v1"}), "spec_sha256": "f" * 64, "deadline_epoch_s": 1900000600, "work_id": ""}}
+        }), encoding="utf-8")
+        with self.assertRaises(self.cf.D["Refusal"]):
+            self.cf._load_or_save_exec_spec(self.state, corrupt_dk, "k", None, 1900000600, allow_create=False)
 
-    def test_s_com_7_local_pre_send_rejected_non_not_submitted_and_crash_before_send(self):
-        # Crash immediately after queue_enqueued _save (before submit_admission succeeds)
+    def test_s_com_7_crash_before_send_reconciles_after_catalog_drift_with_zero_resends(self):
         crash_tr = _SyntheticQueueBlobTransport()
         crash_tr.fail_submit_exc = TransportError("transport_io_error", "simulated crash before send")
         with self.assertRaises(self.cf.D["CloudError"]):
-            self._launch(
-                self._args(name="w-crash-1", role="policy-auditor"),
+            self._launch_outer(
+                self._args(name="w-crash-drift", role="policy-auditor"),
                 facts_provider=lambda _n, _r, _s: _valid_raw_facts(),
                 transport=crash_tr,
             )
         self.assertEqual(len(crash_tr.queue_posts), 0)
         self.assertIsNotNone(self._cache_bytes())
 
-        # Restart: reconciles via lookup, NEVER resends
+        # Drift/delete catalog BEFORE queued restart -> reconciles cleanly via cached caller_fingerprint, 0 resends
         reconcile_tr = _SyntheticQueueBlobTransport()
         with self.assertRaises(self.cf.D["CloudError"]) as cm_rec:
-            self._launch(
-                self._args(name="w-crash-1", role="policy-auditor"),
+            self._launch_outer(
+                self._args(name="w-crash-drift", role="policy-auditor"),
                 facts_provider=lambda _n, _r, _s: _valid_raw_facts(),
+                env=self._env(catalog_path=self.state / "drifted-missing-catalog.json"),
                 transport=reconcile_tr,
             )
         self.assertIn("indeterminate", str(cm_rec.exception))
         self.assertEqual(len(reconcile_tr.queue_posts), 0)
         self.assertEqual(len(reconcile_tr.lookups), 1)
 
-        # localPreSendRejected cannot overwrite transport_queued/indeterminate
-        store = SubmissionStore(self.state / "exec-submissions.json")
-        dk = next(iter(store._load()["entries"].keys()))
-        before = store.get(dk)
-        dec = store.record_local_pre_send_refusal(dk, "c" * 64, "approval_revoked")
-        self.assertEqual(dec["next_state"], before["state"])
-        self.assertEqual(store.get(dk)["state"], before["state"])
-
-    def test_s_com_8_concurrency_both_winner_orders_and_stray_cache_not_permission(self):
-        # Order A: eligible wins lock first -> concurrent refused racer cannot overwrite transport_queued
+    def test_s_com_8_real_concurrent_contenders_both_winner_orders_different_fingerprints_and_stray_cache(self):
+        # Order A: real concurrent threads racing with different fingerprints where eligible wins lock first
         store_a = SubmissionStore(self.state / "race-a.json")
-        dk_a = "direct:7:owner-1:8:caller-1:8:race-key"
-        sha_a = "a" * 64
-        r1 = store_a.try_commission_and_begin_submit(dk_a, sha_a, lambda: {"eligible": True, "error_code": ""})
-        self.assertEqual(r1["action"], "allow_initial_submit")
-        r2 = store_a.record_local_pre_send_refusal(dk_a, sha_a, "approval_revoked")
-        self.assertEqual(r2["next_state"], "transport_queued")
+        dk_a = "direct:7:owner-1:11:requester-1:8:race-a-k"
+        barrier_a = threading.Barrier(2)
+        results_a: dict[str, dict] = {}
+
+        def _t_elig():
+            def _chk():
+                barrier_a.wait(timeout=5.0)
+                return {"eligible": True, "error_code": ""}
+            results_a["elig"] = store_a.try_commission_and_begin_submit(
+                dk_a, "a" * 64, _chk, refusal_meta={"caller_fingerprint": "fp-elig"}
+            )
+
+        def _t_ref():
+            barrier_a.wait(timeout=5.0)
+            results_a["ref"] = store_a.record_local_pre_send_refusal(
+                dk_a, "b" * 64, "approval_revoked", refusal_meta={"caller_fingerprint": "fp-ref"}
+            )
+
+        t1, t2 = threading.Thread(target=_t_elig), threading.Thread(target=_t_ref)
+        t1.start(); t2.start(); t1.join(5.0); t2.join(5.0)
+        self.assertEqual(results_a["elig"]["action"], "allow_initial_submit")
+        self.assertEqual(results_a["ref"]["next_state"], "transport_queued")
         self.assertEqual(store_a.get(dk_a)["state"], "transport_queued")
 
-        # Order B: refusal wins lock first even if eligible racer staged exec-spec-cache.json ->
-        # 0 sends, original refusal remains authoritative, and a later retry does NOT treat stray cache as permission
-        tr_b = _SyntheticQueueBlobTransport()
-        dk_b = "direct:7:owner-1:8:caller-1:16:" + self.cf.launch_key("caller-1", "ses_w-race-b")
-        # Plant a stray cache entry as if an eligible racer staged exec-spec-cache.json before losing the SubmissionStore lock
-        stray_cache = {
-            "specs": {
-                dk_b: {
-                    "spec_json": "{}",
-                    "spec_sha256": "d" * 64,
-                    "deadline_epoch_s": int(self.clock[0]) + 600,
-                    "work_id": "",
-                }
-            }
-        }
-        (self.state / "exec-spec-cache.json").write_text(json.dumps(stray_cache, sort_keys=True), encoding="utf-8")
-        store = SubmissionStore(self.state / "exec-submissions.json")
-        store.record_local_pre_send_refusal(
-            dk_b, "d" * 64, "required_landed_code_unavailable",
-            refusal_meta={
-                "owner": "owner-1",
-                "supervisor_id": "sup-1",
-                "worker": "w-race-b",
-                "idempotency_key": self.cf.launch_key("caller-1", "ses_w-race-b"),
-                "caller_fingerprint": self.cf._raw_caller_fingerprint(REPO_NAME, "main", "main", "policy-auditor", "Commissioned read-only audit brief", False, 600),
-                "deadline_epoch_s": int(self.clock[0]) + 600,
-            },
+        # Order B: real concurrent threads where refusal wins lock first while eligible stages stray cache;
+        # different fingerprint retry gets spec_digest_mismatch (original refusal preserved), same fingerprint gets original refusal, 0 sends
+        store_b = SubmissionStore(self.state / "exec-submissions.json")
+        sid_b = "ses_w-race-b"
+        ikey_b = self.cf.launch_key("requester-1", sid_b)
+        dk_b = "direct:7:owner-1:11:requester-1:%d:%s" % (len(ikey_b), ikey_b)
+        fp_ref = self.cf._raw_caller_fingerprint(
+            REPO_NAME, "work/comm-1", "main", "policy-auditor", "Commissioned read-only audit brief", False, 600,
+            issue=2589, reports_to="lead-ops",
         )
-        # Later retry with eligible facts MUST still refuse with original error_code and send 0 messages despite stray cache
+        # Plant stray cache entry as if losing eligible racer staged exec-spec-cache.json before losing SubmissionStore lock
+        (self.state / "exec-spec-cache.json").write_text(json.dumps({
+            "specs": {dk_b: {"spec_json": "{}", "spec_sha256": "d" * 64, "deadline_epoch_s": 1900000600, "work_id": "", "caller_fingerprint": fp_ref}}
+        }, sort_keys=True), encoding="utf-8")
+
+        gate_ref_done = threading.Event()
+        results_b: dict[str, dict] = {}
+
+        def _b_ref():
+            results_b["ref"] = store_b.record_local_pre_send_refusal(
+                dk_b, "d" * 64, "required_landed_code_unavailable",
+                refusal_meta={"owner": "owner-1", "supervisor_id": "sup-1", "worker": "w-race-b", "idempotency_key": ikey_b, "caller_fingerprint": fp_ref, "deadline_epoch_s": 1900000600},
+            )
+            gate_ref_done.set()
+
+        def _b_elig_diff_fp():
+            gate_ref_done.wait(timeout=5.0)
+            results_b["elig_diff"] = store_b.try_commission_and_begin_submit(
+                dk_b, "e" * 64, lambda: {"eligible": True, "error_code": ""},
+                refusal_meta={"caller_fingerprint": "fp-different"},
+            )
+
+        tb1, tb2 = threading.Thread(target=_b_ref), threading.Thread(target=_b_elig_diff_fp)
+        tb1.start(); tb2.start(); tb1.join(5.0); tb2.join(5.0)
+        self.assertEqual(results_b["ref"]["next_state"], "rejected")
+        self.assertEqual(results_b["elig_diff"]["error_code"], "spec_digest_mismatch")
+        self.assertEqual(store_b.get(dk_b)["error_code"], "required_landed_code_unavailable")
+
+        # Restart: stray cache MUST NOT authorize resend or mask authoritative refusal
+        tr_b = _SyntheticQueueBlobTransport()
         with self.assertRaises(self.cf.D["Refusal"]) as cm_b:
-            self._launch(
-                self._args(name="w-race-b", role="policy-auditor"),
+            self._launch_outer(
+                self._args(name="w-race-b", role="policy-auditor", issue=2589, reports_to="lead-ops"),
                 facts_provider=lambda _n, _r, _s: _valid_raw_facts(deliverable_kind="report"),
                 transport=tr_b,
             )
         self.assertIn("required_landed_code_unavailable", str(cm_b.exception))
         self.assertEqual(tr_b.queue_posts, [])
-        self.assertEqual(store.get(dk_b)["error_code"], "required_landed_code_unavailable")

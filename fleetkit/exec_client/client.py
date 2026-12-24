@@ -545,6 +545,38 @@ class SubmissionStore:
         if isinstance(dl, int) and not isinstance(dl, bool) and dl > 0 and not entry.get("deadline_epoch_s"):
             entry["deadline_epoch_s"] = dl
 
+    def _existing_rejection_reply(self, cur: dict, incoming_spec_sha256: str, refusal_meta: dict | None) -> dict:
+        """Return authoritative reply for an already-rejected entry without mutating it; never mask digest/fingerprint conflicts."""
+        incoming_fp = str((refusal_meta or {}).get("caller_fingerprint") or "").strip()
+        stored_fp = str(cur.get("caller_fingerprint") or "").strip()
+        stored_sha = str(cur.get("spec_sha256") or "").strip()
+        if stored_fp and incoming_fp and stored_fp != incoming_fp:
+            return {
+                "next_state": "rejected",
+                "action": "reject",
+                "error_code": "spec_digest_mismatch",
+                "work_id": "",
+                "allow_new_execution": False,
+                "preserved_existing": True,
+            }
+        if not stored_fp and stored_sha and incoming_spec_sha256 and stored_sha != incoming_spec_sha256:
+            return {
+                "next_state": "rejected",
+                "action": "reject",
+                "error_code": "spec_digest_mismatch",
+                "work_id": "",
+                "allow_new_execution": False,
+                "preserved_existing": True,
+            }
+        return {
+            "next_state": "rejected",
+            "action": "reject",
+            "error_code": str(cur.get("error_code") or "commissioning_refused"),
+            "work_id": "",
+            "allow_new_execution": False,
+            "preserved_existing": True,
+        }
+
     def record_local_pre_send_refusal(
         self,
         domain_key: str,
@@ -558,13 +590,20 @@ class SubmissionStore:
             doc = self._load()
             cur = doc["entries"].get(domain_key)
             if cur is not None and cur.get("state") != "not_submitted":
-                dec = self._step_unlocked(doc, domain_key, spec_sha256, "local_pre_send_rejected", error_code=error_code)
-                self._save(doc)
-                if cur.get("state") == "rejected" and cur.get("error_code"):
-                    dec = dict(dec, error_code=str(cur["error_code"]), preserved_existing=True)
-                else:
-                    dec = dict(dec, preserved_existing=True)
-                return dec
+                if cur.get("state") == "rejected":
+                    return self._existing_rejection_reply(cur, spec_sha256, refusal_meta)
+                dec = decide_admission_step(
+                    {
+                        "state": cur["state"],
+                        "stored_spec_sha256": cur["spec_sha256"],
+                        "stored_work_id": cur["work_id"],
+                        "event": "local_pre_send_rejected",
+                        "error_code": error_code,
+                    },
+                    binary=self.binary,
+                    expected_sha256=self.expected_sha256,
+                )
+                return dict(dec, preserved_existing=True)
             dec = self._step_unlocked(doc, domain_key, spec_sha256, "local_pre_send_rejected", error_code=error_code)
             self._attach_refusal_meta(doc["entries"][domain_key], refusal_meta)
             self._save(doc)
@@ -582,11 +621,12 @@ class SubmissionStore:
         with _file_lock(self.path):
             doc = self._load()
             cur = doc["entries"].get(domain_key)
+            if cur is not None and cur.get("state") == "rejected":
+                return self._existing_rejection_reply(cur, spec_sha256, refusal_meta)
             pre = self._step_unlocked(doc, domain_key, spec_sha256, "submit_retry", incoming_spec_sha256=spec_sha256)
             if pre["action"] != "allow_initial_submit":
-                self._save(doc)
-                if cur is not None and cur.get("state") == "rejected" and cur.get("error_code"):
-                    return dict(pre, error_code=str(cur["error_code"]), preserved_existing=True)
+                if cur is None or cur.get("state") == "not_submitted":
+                    self._save(doc)
                 return pre
             comm = commission_check_fn()
             if not comm.get("eligible"):
@@ -598,6 +638,33 @@ class SubmissionStore:
             self._step_unlocked(doc, domain_key, spec_sha256, "queue_enqueued")
             self._save(doc)
             return pre
+
+    def list_authorized_refusals(
+        self,
+        *,
+        owner: str,
+        supervisor_id: str,
+    ) -> dict[str, list[dict]]:
+        """Lock-scoped public read of all `rejected` entries belonging to `(owner, supervisor_id)`, grouped by worker."""
+        own = str(owner or "").strip()
+        sup = str(supervisor_id or "").strip()
+        if not own or not sup:
+            return {}
+        by_worker: dict[str, list[dict]] = {}
+        with _file_lock(self.path):
+            entries = self._load().get("entries") or {}
+            for dk, ent in entries.items():
+                if not isinstance(ent, dict) or ent.get("state") != "rejected":
+                    continue
+                if ent.get("owner") != own or ent.get("supervisor_id") != sup:
+                    continue
+                w = str(ent.get("worker") or "").strip()
+                if not w:
+                    continue
+                item = dict(ent)
+                item["domain_key"] = dk
+                by_worker.setdefault(w, []).append(item)
+        return by_worker
 
     def get_authorized_refusal(
         self,

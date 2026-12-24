@@ -474,8 +474,8 @@ def _verify_exec_kernel(binary=None, expected_sha256=None):
 AGENT_MODES = ("research-assistant", "orchestrator", "caretaker")
 COMMISSION_FACTS_PROVIDER = None   # test-only trusted module dependency (None in production; never set via CLI or env)
 
-def _raw_caller_fingerprint(repo, branch, base, role_name, brief, preview, hard_s):
-    """SHA-256 of raw caller inputs, independent of role catalog drift and regenerated wall-clock deadlines."""
+def _raw_caller_fingerprint(repo, branch, base, role_name, brief, preview, hard_s, *, issue=None, reports_to=""):
+    """SHA-256 of raw caller inputs (including issue & reports_to), independent of role catalog drift and regenerated wall-clock deadlines."""
     payload = {
         "repo": str(repo or ""),
         "branch": str(branch or ""),
@@ -484,6 +484,8 @@ def _raw_caller_fingerprint(repo, branch, base, role_name, brief, preview, hard_
         "brief_sha256": hashlib.sha256(str(brief or "").encode("utf-8")).hexdigest(),
         "preview": bool(preview),
         "hard_s": int(hard_s),
+        "issue": None if issue is None else int(issue),
+        "reports_to": str(reports_to or ""),
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
@@ -761,10 +763,16 @@ def _load_or_save_exec_spec(state, domain_key, idem_key, build_spec_fn, default_
                 raise D["Refusal"]("refused: corrupt cached spec for %s; nothing was sent" % idem_key)
             cached_spec = parse_strict_json(spec_json)
             validate_workspec(cached_spec)
-            cached_sha = str(cached.get("spec_sha256") or canonical_spec_sha256(cached_spec))
+            actual_sha = canonical_spec_sha256(cached_spec)
+            stored_sha = str(cached.get("spec_sha256") or "")
+            if stored_sha and stored_sha != actual_sha:
+                raise D["Refusal"]("refused: corrupt cached spec digest for %s; nothing was sent" % idem_key)
+            cached_sha = stored_sha or actual_sha
             cached_fp = str(cached.get("caller_fingerprint") or "")
-            if caller_fingerprint and cached_fp and cached_fp != caller_fingerprint:
-                raise D["Refusal"]("refused: launch inputs changed for existing submission key %s (spec_digest_mismatch); nothing was sent" % idem_key)
+            if caller_fingerprint and cached_fp:
+                if cached_fp != caller_fingerprint:
+                    raise D["Refusal"]("refused: launch inputs changed for existing submission key %s (spec_digest_mismatch); nothing was sent" % idem_key)
+                return cached_spec, cached_sha
             if build_spec_fn is not None:
                 candidate_spec = build_spec_fn(int(cached_deadline))
                 validate_workspec(candidate_spec)
@@ -881,13 +889,25 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
     idem_key = launch_key(who, session_id)
     # 3-part Lean-aligned domain key: direct:<len>:<owner>:<len>:<caller_id>:<len>:<idempotency_key>
     domain_key = "direct:%d:%s:%d:%s:%d:%s" % (len(owner), owner, len(who), who, len(idem_key), idem_key)
-    caller_fp = _raw_caller_fingerprint(repo, branch, base, role_name, brief, preview, hard_s)
+    caller_fp = _raw_caller_fingerprint(
+        repo, branch, base, role_name, brief, preview, hard_s,
+        issue=getattr(args, "issue", None), reports_to=getattr(args, "reports_to", None) or "",
+    )
 
     store_path = os.path.join(str(state), "exec-submissions.json")
     store = SubmissionStore(store_path)
-    # Check persisted pre-send refusal BEFORE catalog lookup so catalog drift cannot mask a durable refusal
-    # and stray exec-spec-cache.json entries can never override an authoritative rejected SubmissionStore entry.
-    if existing is None:
+    # Check persisted refusal or in-flight/cached submission BEFORE live catalog lookup so catalog drift
+    # cannot mask a durable refusal or break reconciliation/replay for an unchanged caller fingerprint.
+    if existing is not None:
+        cached_spec, _cached_sha = _load_or_save_exec_spec(
+            state, domain_key, idem_key, None, int(stamp) + hard_s, allow_create=False, caller_fingerprint=caller_fp
+        )
+        if cached_spec is not None:
+            D["cloud_launch_again"].RETURNED.add(name)
+            print("exists: returned worker %s (Floor session %s)" % (name, session_id), file=sys.stderr)
+            print(_json(D["cloud_launch_again"]._launch_line(existing, existing=True)))
+            return D["H"]["EXIT_OK"]
+    else:
         prior = store.get(domain_key)
         if prior is not None and prior.get("state") == "rejected":
             prior_fp = str(prior.get("caller_fingerprint") or "")
@@ -895,6 +915,52 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
                 raise D["Refusal"]("refused: launch inputs changed for existing submission key %s (spec_digest_mismatch); nothing was sent" % idem_key)
             prior_code = str(prior.get("error_code") or "commissioning_refused")
             raise D["Refusal"]("refused: commissioning refused (%s); nothing was sent" % scrub(prior_code, 80))
+        if prior is not None and prior.get("state") in ("indeterminate", "transport_queued", "in_flight"):
+            cached_spec, cached_sha = _load_or_save_exec_spec(
+                state, domain_key, idem_key, None, int(stamp) + hard_s, allow_create=False, caller_fingerprint=caller_fp
+            )
+            reconcile_sha = cached_sha or str(prior.get("spec_sha256") or "")
+            _verify_exec_kernel()
+            token_provider, auth_scheme = (_exec_http_token_and_scheme() if exec_mode == "http" else (None, "bearer"))
+            try:
+                exec_transport = build_exec_transport(token_provider=token_provider, auth_scheme=auth_scheme, env=env_of())
+            except (TransportError, CodecError) as err:
+                raise D["Refusal"]("refused: generic execution transport misconfigured (%s); nothing was sent" % scrub(err, 120)) from None
+            client = ExecHttpClient(transport=exec_transport, store=store)
+            try:
+                rec = client.reconcile(idem_key, domain_key, reconcile_sha)
+            except (KernelError, TransportError, CodecError) as err:
+                raise D["CloudError"]("Floor: %s" % scrub(err, 120)) from None
+            dec = rec["decision"]
+            if dec.get("action") == "reject" or dec.get("error_code"):
+                err_code = dec.get("error_code") or "rejected"
+                if dec.get("next_state") == "indeterminate" and err_code == "ambiguous_dispatch_no_replay":
+                    raise D["CloudError"]("Floor: submission %s is indeterminate (not confirmed by lookup; never resent)" % idem_key)
+                raise D["CloudError"]("Floor: submission %s reconciliation rejected (%s)" % (idem_key, scrub(err_code, 80)))
+            work_id = dec.get("work_id") or ""
+            if dec.get("next_state") != "admitted" or not work_id:
+                raise D["CloudError"]("Floor: submission %s is indeterminate (not confirmed by lookup; never resent)" % idem_key)
+            confirmed_sha = (rec.get("lookup") or {}).get("spec_sha256")
+            if isinstance(confirmed_sha, str) and len(confirmed_sha) == 64:
+                reconcile_sha = confirmed_sha
+            _record_exec_spec_work_id(state, domain_key, work_id)
+            rec_deadline = int((cached_spec or {}).get("limits", {}).get("deadline_epoch_s") or (int(stamp) + hard_s))
+            record = {"worker": name, "backend": "floor", "exec_transport": exec_mode, "exec_role": role_name,
+                      "exec_idempotency_key": idem_key, "exec_spec_sha256": reconcile_sha,
+                      "exec_deadline_epoch_s": rec_deadline, "exec_domain_key": domain_key,
+                      "session": session_id, "work_id": work_id, "runtime_id": "floor/" + session_id, "url": ENDPOINT_URL,
+                      "seq": 1, "repo": repo, "branch": branch, "base": base, "agent": args.agent, "priority_class": pclass,
+                      **({"preview": True} if preview else {}),
+                      "idle_deadline": _stamp(_seconds(getattr(args, "idle", None), 3600), stamp), "hard_deadline": _stamp(hard_s, stamp),
+                      "started_at": int(stamp), "summary": brief_summary(brief, name)}
+            if getattr(args, "reports_to", None): record.update(reports_to=args.reports_to)
+            if isinstance(getattr(args, "shape", None), str) and args.shape: record["shape"] = args.shape
+            issue = getattr(args, "issue", None)
+            record["issue"] = None if issue is None else int(issue)
+            D["save_record"](state, record)
+            print("launched %s on Floor (session %s)" % (name, session_id), file=sys.stderr)
+            print(_json(D["cloud_launch_again"]._launch_line(record, existing=False)))
+            return D["H"]["EXIT_OK"]
 
     cat_path = (env_of().get("CW_ROLE_CATALOG_PATH") or "").strip() or None
     try:
@@ -3615,17 +3681,11 @@ def _status_authorized_refusals(state, seen_workers):
     if not owner or not supervisor_id:
         return [], []
     store = SubmissionStore(store_path)
-    doc = store._load()
-    by_worker = {}
-    for dk, ent in (doc.get("entries") or {}).items():
-        if not isinstance(ent, dict) or ent.get("state") != "rejected":
-            continue
-        if ent.get("owner") != owner or ent.get("supervisor_id") != supervisor_id:
-            continue
-        w = str(ent.get("worker") or "").strip()
-        if not w or w in seen_workers:
-            continue
-        by_worker.setdefault(w, []).append((dk, ent))
+    by_worker = {
+        w: [(str(ent.get("domain_key") or ""), ent) for ent in items]
+        for w, items in store.list_authorized_refusals(owner=owner, supervisor_id=supervisor_id).items()
+        if w not in seen_workers
+    }
     lines, rows = [], []
     for w in sorted(by_worker):
         items = by_worker[w]

@@ -1325,14 +1325,19 @@ def decideCommissionCheck (inp : CommissionCheckInput) : CommissionCheckDecision
   else
     match inp.deliverableKind with
     | .report =>
-        if writesRepo || gatedLanding || inp.proofRequirement == .landedCommit then
+        let readLike := inp.effectClass == .readOnly || inp.effectClass == .artifactOnly
+        if !readLike || inp.repoAccess != .read || inp.landingPolicy != .none ||
+           !inp.selectedBranch.isEmpty || !inp.selectedLandingDestination.isEmpty ||
+           inp.proofRequirement != .turnEvidence then
           { eligible := false, errorCode := "contradictory_proof" }
         else
           { eligible := true, errorCode := "" }
     | .requiredLandedCode =>
         if !inp.repoLandingAvailable then
           { eligible := false, errorCode := "required_landed_code_unavailable" }
-        else if !writesRepo || !gatedLanding || inp.proofRequirement != .landedCommit then
+        else if inp.effectClass != .landGated || inp.repoAccess != .write ||
+                !gatedLanding || inp.selectedBranch.isEmpty ||
+                inp.selectedLandingDestination.isEmpty || inp.proofRequirement != .landedCommit then
           { eligible := false, errorCode := "contradictory_proof" }
         else
           { eligible := true, errorCode := "" }
@@ -1414,5 +1419,70 @@ theorem commission_required_landed_code_unavailable_refused (inp : CommissionChe
       simp only [hKind, hNoLand, Bool.not_false, ite_true] at h
       repeat (have ⟨_, h⟩ := ite_commission_refuse h)
       cases h
+
+/-- Any eligible `.report` deliverable MUST satisfy exact read-like, read-only, landing=none, empty branch/dest, and turnEvidence proof. -/
+theorem commission_report_requires_exact_contract (inp : CommissionCheckInput)
+    (hKind : inp.deliverableKind = .report)
+    (hElig : (decideCommissionCheck inp).eligible = true) :
+    (inp.effectClass = .readOnly ∨ inp.effectClass = .artifactOnly) ∧
+    inp.repoAccess = .read ∧
+    inp.landingPolicy = .none ∧
+    inp.selectedBranch.isEmpty = true ∧
+    inp.selectedLandingDestination.isEmpty = true ∧
+    inp.proofRequirement = .turnEvidence := by
+  unfold decideCommissionCheck at hElig
+  repeat (have ⟨_, hElig⟩ := ite_commission_refuse hElig)
+  simp only [hKind] at hElig
+  have ⟨hNotBad, _⟩ := ite_commission_refuse hElig
+  by_cases h1 : (inp.effectClass == .readOnly || inp.effectClass == .artifactOnly) = true
+  · by_cases h2 : inp.repoAccess = .read
+    · by_cases h3 : inp.landingPolicy = .none
+      · by_cases h4 : inp.selectedBranch.isEmpty = true
+        · by_cases h5 : inp.selectedLandingDestination.isEmpty = true
+          · by_cases h6 : inp.proofRequirement = .turnEvidence
+            · simp only [Bool.or_eq_true, beq_iff_eq] at h1
+              exact ⟨h1, h2, h3, h4, h5, h6⟩
+            · exfalso; apply hNotBad; simp [h1, h2, h3, h4, h5, h6]
+          · exfalso; apply hNotBad; simp [h1, h2, h3, h4, h5]
+        · exfalso; apply hNotBad; simp [h1, h2, h3, h4]
+      · exfalso; apply hNotBad; simp [h1, h2, h3]
+    · exfalso; apply hNotBad; simp [h1, h2]
+  · exfalso; apply hNotBad; simp [h1]
+
+/-- Any eligible `.requiredLandedCode` deliverable MUST satisfy repoLandingAvailable, landGated, write, gatedLanding, non-empty branch/dest, and landedCommit proof. -/
+theorem commission_landed_code_requires_exact_contract (inp : CommissionCheckInput)
+    (hKind : inp.deliverableKind = .requiredLandedCode)
+    (hElig : (decideCommissionCheck inp).eligible = true) :
+    inp.repoLandingAvailable = true ∧
+    inp.effectClass = .landGated ∧
+    inp.repoAccess = .write ∧
+    (inp.landingPolicy = .mainGated ∨ inp.landingPolicy = .branchGated) ∧
+    inp.selectedBranch.isEmpty = false ∧
+    inp.selectedLandingDestination.isEmpty = false ∧
+    inp.proofRequirement = .landedCommit := by
+  unfold decideCommissionCheck at hElig
+  repeat (have ⟨_, hElig⟩ := ite_commission_refuse hElig)
+  simp only [hKind] at hElig
+  have ⟨hLandAvail, hElig⟩ := ite_commission_refuse hElig
+  have ⟨hNotBad, _⟩ := ite_commission_refuse hElig
+  have hAvail : inp.repoLandingAvailable = true := by
+    cases h : inp.repoLandingAvailable with
+    | true => rfl
+    | false => exfalso; apply hLandAvail; simp [h]
+  by_cases h1 : inp.effectClass = .landGated
+  · by_cases h2 : inp.repoAccess = .write
+    · by_cases h3 : commissionGatedLanding inp = true
+      · by_cases h4 : inp.selectedBranch.isEmpty = false
+        · by_cases h5 : inp.selectedLandingDestination.isEmpty = false
+          · by_cases h6 : inp.proofRequirement = .landedCommit
+            · unfold commissionGatedLanding at h3
+              simp only [Bool.or_eq_true, beq_iff_eq] at h3
+              exact ⟨hAvail, h1, h2, h3, h4, h5, h6⟩
+            · exfalso; apply hNotBad; simp [h1, h2, h3, h4, h5, h6]
+          · exfalso; apply hNotBad; simp [h1, h2, h3, h4, h5]
+        · exfalso; apply hNotBad; simp [h1, h2, h3, h4]
+      · exfalso; apply hNotBad; simp [h1, h2, h3]
+    · exfalso; apply hNotBad; simp [h1, h2]
+  · exfalso; apply hNotBad; simp [h1]
 
 end GenericExecKernel
