@@ -577,6 +577,19 @@ def check_floor_admission(args, repo, brief, config):
         try:
             role_def = resolve_role(str(role_name), path=cat_path)
         except RoleCatalogError as err:
+            if COMMISSION_FACTS_PROVIDER is not None:
+                from fleetkit.exec_client import SubmissionStore
+                _st = D["H"]["state_dir_path"]()
+                _sp = os.path.join(str(_st), "exec-submissions.json")
+                if os.path.isfile(_sp):
+                    _owner, _ = _exec_supervisor_identity(_ensure_floor_settings())
+                    _who = floor_who()
+                    _sid = session_key(_who, getattr(args, "name", ""), repo)
+                    _ik = launch_key(_who, _sid)
+                    _dk = "direct:%d:%s:%d:%s:%d:%s" % (len(_owner), _owner, len(_who), _who, len(_ik), _ik)
+                    _prior = SubmissionStore(_sp).get(_dk)
+                    if _prior is not None and _prior.get("state") in ("rejected", "indeterminate", "transport_queued", "in_flight"):
+                        return   # allow terminal refusal retrieval or read-only pending reconciliation
             raise Refusal("refused: %s routes to Floor: role could not be resolved (%s); nothing was created" % (repo, err.code)) from None
         if _role_skips_land(role_def) and COMMISSION_FACTS_PROVIDER is None:
             raise Refusal("refused: %s routes to Floor: role %s writes to the repository without gated landing (coding work must enter Land); nothing was created" % (repo, scrub(role_name, 48)))
@@ -743,11 +756,13 @@ class _ExecSpecCacheLock:
                 pass
             self._fd = None
 
-def _load_or_save_exec_spec(state, domain_key, idem_key, build_spec_fn, default_deadline_epoch_s, allow_create=True, *, caller_fingerprint="", prebuilt_spec=None):
+def _load_or_save_exec_spec(state, domain_key, idem_key, build_spec_fn, default_deadline_epoch_s, allow_create=True, *, caller_fingerprint="", prebuilt_spec=None, allow_fingerprint_reuse=False):
     """Persist exact spec bytes, deadline, digest, and caller fingerprint under a cross-process lock; reuse on retry or refuse any changed request.
 
     Compares the FULL translated spec (carrying over ONLY the saved `deadline_epoch_s`).
     Never evicts potentially in-flight entries; refuses clearly when full.
+    `allow_fingerprint_reuse=True` is restricted strictly to read-only pending reconciliation of an
+    already-dispatched submission (never for existing admission return or authorizing a new effect).
     """
     from fleetkit.exec_client.codec import canonical_spec_sha256, parse_strict_json, validate_workspec
     path = os.path.join(str(state), "exec-spec-cache.json")
@@ -768,11 +783,12 @@ def _load_or_save_exec_spec(state, domain_key, idem_key, build_spec_fn, default_
             if stored_sha and stored_sha != actual_sha:
                 raise D["Refusal"]("refused: corrupt cached spec digest for %s; nothing was sent" % idem_key)
             cached_sha = stored_sha or actual_sha
-            cached_fp = str(cached.get("caller_fingerprint") or "")
-            if caller_fingerprint and cached_fp:
-                if cached_fp != caller_fingerprint:
+            if allow_fingerprint_reuse and caller_fingerprint:
+                cached_fp = str(cached.get("caller_fingerprint") or "")
+                if cached_fp and cached_fp != caller_fingerprint:
                     raise D["Refusal"]("refused: launch inputs changed for existing submission key %s (spec_digest_mismatch); nothing was sent" % idem_key)
-                return cached_spec, cached_sha
+                if cached_fp:
+                    return cached_spec, cached_sha
             if build_spec_fn is not None:
                 candidate_spec = build_spec_fn(int(cached_deadline))
                 validate_workspec(candidate_spec)
@@ -896,18 +912,9 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
 
     store_path = os.path.join(str(state), "exec-submissions.json")
     store = SubmissionStore(store_path)
-    # Check persisted refusal or in-flight/cached submission BEFORE live catalog lookup so catalog drift
-    # cannot mask a durable refusal or break reconciliation/replay for an unchanged caller fingerprint.
-    if existing is not None:
-        cached_spec, _cached_sha = _load_or_save_exec_spec(
-            state, domain_key, idem_key, None, int(stamp) + hard_s, allow_create=False, caller_fingerprint=caller_fp
-        )
-        if cached_spec is not None:
-            D["cloud_launch_again"].RETURNED.add(name)
-            print("exists: returned worker %s (Floor session %s)" % (name, session_id), file=sys.stderr)
-            print(_json(D["cloud_launch_again"]._launch_line(existing, existing=True)))
-            return D["H"]["EXIT_OK"]
-    else:
+    # Pre-catalog shortcut strictly for isolated commissioning terminal refusal retrieval or read-only
+    # pending reconciliation (NEVER for existing admission return, fresh claim, or non-commissioned paths).
+    if COMMISSION_FACTS_PROVIDER is not None and existing is None:
         prior = store.get(domain_key)
         if prior is not None and prior.get("state") == "rejected":
             prior_fp = str(prior.get("caller_fingerprint") or "")
@@ -917,9 +924,12 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
             raise D["Refusal"]("refused: commissioning refused (%s); nothing was sent" % scrub(prior_code, 80))
         if prior is not None and prior.get("state") in ("indeterminate", "transport_queued", "in_flight"):
             cached_spec, cached_sha = _load_or_save_exec_spec(
-                state, domain_key, idem_key, None, int(stamp) + hard_s, allow_create=False, caller_fingerprint=caller_fp
+                state, domain_key, idem_key, None, int(stamp) + hard_s,
+                allow_create=False, caller_fingerprint=caller_fp, allow_fingerprint_reuse=True,
             )
             reconcile_sha = cached_sha or str(prior.get("spec_sha256") or "")
+            if not isinstance(reconcile_sha, str) or len(reconcile_sha) != 64:
+                raise D["Refusal"]("refused: pending submission %s is missing authoritative spec digest; nothing was sent" % idem_key)
             _verify_exec_kernel()
             token_provider, auth_scheme = (_exec_http_token_and_scheme() if exec_mode == "http" else (None, "bearer"))
             try:
@@ -941,8 +951,8 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
             if dec.get("next_state") != "admitted" or not work_id:
                 raise D["CloudError"]("Floor: submission %s is indeterminate (not confirmed by lookup; never resent)" % idem_key)
             confirmed_sha = (rec.get("lookup") or {}).get("spec_sha256")
-            if isinstance(confirmed_sha, str) and len(confirmed_sha) == 64:
-                reconcile_sha = confirmed_sha
+            if not isinstance(confirmed_sha, str) or len(confirmed_sha) != 64 or confirmed_sha != reconcile_sha:
+                raise D["CloudError"]("Floor: submission %s reconciliation rejected (spec_digest_mismatch)" % idem_key)
             _record_exec_spec_work_id(state, domain_key, work_id)
             rec_deadline = int((cached_spec or {}).get("limits", {}).get("deadline_epoch_s") or (int(stamp) + hard_s))
             record = {"worker": name, "backend": "floor", "exec_transport": exec_mode, "exec_role": role_name,
