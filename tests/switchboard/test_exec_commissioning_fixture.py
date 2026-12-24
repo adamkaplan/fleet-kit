@@ -129,7 +129,7 @@ class TestExecCommissioningFixture(Base):
         self.addCleanup(self._net_p1.stop)
         self.addCleanup(self._net_p2.stop)
 
-    def _args(self, *, name="w-comm-1", role="policy-auditor", hard="600", preview=False, reports_to="lead-ops", issue=2589, base="main"):
+    def _args(self, *, name="w-comm-1", role="policy-auditor", hard="600", preview=False, reports_to="lead-ops", issue=2589, base="main", brief_file=None):
         return types.SimpleNamespace(
             name=name,
             role=role,
@@ -140,6 +140,7 @@ class TestExecCommissioningFixture(Base):
             reports_to=reports_to,
             issue=issue,
             base=base,
+            brief_file=brief_file,
             shape="XS",
             no_commit=False,
             priority_class="production",
@@ -154,6 +155,8 @@ class TestExecCommissioningFixture(Base):
             "CW_FLOOR_EXEC_OWNER": owner,
             "CW_FLOOR_EXEC_SUPERVISOR_ID": supervisor_id,
             "CW_FLOOR_CALLER": supervisor_id,
+            "CW_ALLOWED_REPOS": REPO_NAME,
+            "CW_FLOOR_REPOS": REPO_NAME,
             "CW_SWITCHBOARD_AUTHORITY": "local",
         }
         if catalog_path is not None:
@@ -177,9 +180,15 @@ class TestExecCommissioningFixture(Base):
         cfg = {"land_repos": [REPO_NAME]}
         eng = mock.Mock()
         eng.now.return_value = self.clock[0]
+        brief_path = self.state / f"{args.name}.brief.txt"
+        brief_path.write_text(brief, encoding="utf-8")
+        args.brief_file = str(brief_path)
 
         def _fake_build_engine(_runner, _now, _mode, writable=True):
             return eng, self.state, cfg
+
+        def _fake_read_brief(path_arg, _stdin):
+            return Path(path_arg).read_text(encoding="utf-8")
 
         def _fake_save(st, rec):
             (Path(st) / "cloud" / f"{rec['worker']}.json").write_text(json.dumps(rec), encoding="utf-8")
@@ -198,7 +207,7 @@ class TestExecCommissioningFixture(Base):
                  "build_engine": _fake_build_engine,
                  "state_dir_path": lambda: self.state,
                  "uses_spire_land": lambda _c, _r: True,
-                 "read_brief": lambda _a: brief,
+                 "read_brief": _fake_read_brief,
              }), \
              mock.patch.dict(self.cf.D, {
                  "save_record": _fake_save,
@@ -206,7 +215,7 @@ class TestExecCommissioningFixture(Base):
                  "route": lambda wname: _fake_load(self.state, wname),
              }):
             return self.cf.launch_floor(
-                args, mock.Mock(), lambda: self.clock[0], False, REPO_NAME, branch, mock.Mock()
+                args, mock.Mock(), lambda: self.clock[0], lambda _state: None, REPO_NAME, branch, mock.Mock()
             )
 
     def _cache_bytes(self) -> bytes | None:
@@ -336,6 +345,17 @@ class TestExecCommissioningFixture(Base):
             self.assertTrue(any("w-persist-ref" in ln and "approval_revoked" in ln for ln in lines))
             self.assertEqual(rows[0]["error_code"], "approval_revoked")
 
+        # Unauthorized owner/supervisor cannot see refusal via cmd_read or status_lines
+        with mock.patch.dict(os.environ, self._env(owner="other-owner", supervisor_id="sup-1"), clear=False), \
+             mock.patch.dict(self.cf.D["H"], {"state_dir_path": lambda: self.state}), \
+             mock.patch.dict(self.cf.D, {"route": lambda _n: None, "list_records": lambda _st: []}):
+            ent, err = self.cf._authorized_refusal_for_read("w-persist-ref", self.state)
+            self.assertIsNone(ent)
+            self.assertEqual(err, "")
+            u_lines, u_rows = self.cf._status_authorized_refusals(self.state, set())
+            self.assertEqual(u_lines, [])
+            self.assertEqual(u_rows, [])
+
         # Clock advance + missing/drifted catalog: identical raw inputs -> original error_code verbatim
         self.clock[0] += 180.0
         with self.assertRaises(self.cf.D["Refusal"]) as cm_same:
@@ -357,6 +377,22 @@ class TestExecCommissioningFixture(Base):
                     )
                 self.assertIn("spec_digest_mismatch", str(cm_chg.exception))
         self.assertEqual(self.transport.queue_posts, [])
+
+        # Ambiguous worker name (>1 refused entries under same owner+supervisor) refused loudly in cmd_read & status_lines
+        store = SubmissionStore(self.state / "exec-submissions.json")
+        store.record_local_pre_send_refusal(
+            "direct:7:owner-1:11:requester-2:10:extra-key", "b" * 64, "approval_stale",
+            refusal_meta={"owner": "owner-1", "supervisor_id": "sup-1", "worker": "w-persist-ref", "idempotency_key": "extra-key"},
+        )
+        with mock.patch.dict(os.environ, self._env(owner="owner-1", supervisor_id="sup-1"), clear=False), \
+             mock.patch.dict(self.cf.D["H"], {"state_dir_path": lambda: self.state}), \
+             mock.patch.dict(self.cf.D, {"route": lambda _n: None, "list_records": lambda _st: []}):
+            with self.assertRaises(self.cf.D["H"]["LaunchError"]) as cm_amb:
+                self.cw.cmd_read(types.SimpleNamespace(name="w-persist-ref", limit=20), mock.Mock(), lambda: self.clock[0])
+            self.assertIn("ambiguous_refusal_record", str(cm_amb.exception))
+            a_lines, a_rows = self.cw.status_lines(mock.Mock(), self.state)
+            self.assertTrue(any("ambiguous_refusal_record" in ln for ln in a_lines))
+            self.assertEqual(a_rows[0]["error_code"], "ambiguous_refusal_record")
 
         # Corrupt cached spec digest refused loudly
         corrupt_dk = "direct:7:owner-1:11:requester-1:16:" + self.cf.launch_key("requester-1", "ses_w-corrupt")
