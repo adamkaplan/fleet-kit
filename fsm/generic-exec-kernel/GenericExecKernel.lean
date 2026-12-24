@@ -366,6 +366,7 @@ inductive AdmissionEvent where
   | queueEnqueued
   | durableAdmitted (workId : String)
   | durableRejected (errorCode : String)
+  | localPreSendRejected (errorCode : String)
   | retryableRejected (errorCode : String)
   | replyLost
   | submitRetry (incomingSpecSha256 : String)
@@ -416,6 +417,13 @@ def decideAdmissionStep (inp : AdmissionStepInput) : AdmissionStepDecision :=
       let code := if errCode.isEmpty then "unknown_field" else errCode
       match inp.state with
       | .notSubmitted | .transportQueued =>
+          { nextState := .rejected, action := "reject", errorCode := code, workId := "", allowNewExecution := false }
+      | other =>
+          { nextState := other, action := "reject", errorCode := "invalid_state_transition", workId := inp.storedWorkId, allowNewExecution := false }
+  | .localPreSendRejected errCode =>
+      let code := if errCode.isEmpty then "commissioning_refused" else errCode
+      match inp.state with
+      | .notSubmitted =>
           { nextState := .rejected, action := "reject", errorCode := code, workId := "", allowNewExecution := false }
       | other =>
           { nextState := other, action := "reject", errorCode := "invalid_state_transition", workId := inp.storedWorkId, allowNewExecution := false }
@@ -1205,5 +1213,206 @@ theorem artifact_read_denied_same_as_unknown (inp : ArtifactReadAuthInput)
 theorem summary_unverified_never_leaks (hasAns : Bool) (raw : String) (mc : Nat) :
     decideSummary { hasAnswer := hasAns, verified := false, rawSummary := raw, maxChars := mc } =
       { summary := "unverified result (no verified answer)", truncated := false } := rfl
+
+inductive DeliverableKind where
+  | report
+  | requiredLandedCode
+  deriving DecidableEq, Repr
+
+inductive AssessmentVerdict where
+  | pass
+  | fail
+  deriving DecidableEq, Repr
+
+structure CommissionCheckInput where
+  authenticatedPrincipalId : String
+  approverId : String
+  authorId : String
+  assessorId : String
+  approvalId : String
+  assessmentId : String
+  approvedAssessmentId : String
+  approvalRevoked : Bool
+  approvalExpiresEpochS : Nat
+  nowEpochS : Nat
+  assessmentVerdict : AssessmentVerdict
+  requestedDeliverableRev : String
+  approvedDeliverableRev : String
+  assessedDeliverableRev : String
+  requestedPlanRev : String
+  approvedPlanRev : String
+  assessedPlanRev : String
+  requestedCriteriaRev : String
+  approvedCriteriaRev : String
+  assessedCriteriaRev : String
+  deliverableKind : DeliverableKind
+  repoLandingAvailable : Bool
+  effectClass : EffectClass
+  repoAccess : RepoAccess
+  landingPolicy : LandingPolicy
+  proofRequirement : ProofRequirement
+  delegationEnabled : Bool
+  delegationSupported : Bool
+  selectedBranch : String
+  selectedLandingDestination : String
+  deriving DecidableEq, Repr
+
+structure CommissionCheckDecision where
+  eligible : Bool
+  errorCode : String
+  deriving DecidableEq, Repr
+
+def commissionIdsNonEmpty (inp : CommissionCheckInput) : Bool :=
+  !inp.authenticatedPrincipalId.isEmpty &&
+  !inp.approverId.isEmpty &&
+  !inp.authorId.isEmpty &&
+  !inp.assessorId.isEmpty &&
+  !inp.approvalId.isEmpty &&
+  !inp.assessmentId.isEmpty &&
+  !inp.approvedAssessmentId.isEmpty &&
+  !inp.requestedDeliverableRev.isEmpty &&
+  !inp.approvedDeliverableRev.isEmpty &&
+  !inp.assessedDeliverableRev.isEmpty &&
+  !inp.requestedPlanRev.isEmpty &&
+  !inp.approvedPlanRev.isEmpty &&
+  !inp.assessedPlanRev.isEmpty &&
+  !inp.requestedCriteriaRev.isEmpty &&
+  !inp.approvedCriteriaRev.isEmpty &&
+  !inp.assessedCriteriaRev.isEmpty
+
+def commissionWritesRepo (inp : CommissionCheckInput) : Bool :=
+  inp.repoAccess == .write || inp.effectClass == .workspaceWrite || inp.effectClass == .landGated
+
+def commissionGatedLanding (inp : CommissionCheckInput) : Bool :=
+  inp.landingPolicy == .mainGated || inp.landingPolicy == .branchGated
+
+def decideCommissionCheck (inp : CommissionCheckInput) : CommissionCheckDecision :=
+  let writesRepo := commissionWritesRepo inp
+  let gatedLanding := commissionGatedLanding inp
+  if !commissionIdsNonEmpty inp then
+    { eligible := false, errorCode := "missing_required_field" }
+  else if inp.approverId != inp.authenticatedPrincipalId then
+    { eligible := false, errorCode := "approver_principal_mismatch" }
+  else if inp.authorId == inp.approverId then
+    { eligible := false, errorCode := "author_approver_conflict" }
+  else if inp.assessorId == inp.authorId || inp.assessorId == inp.approverId then
+    { eligible := false, errorCode := "assessor_not_independent" }
+  else if inp.approvalRevoked then
+    { eligible := false, errorCode := "approval_revoked" }
+  else if inp.approvalExpiresEpochS <= inp.nowEpochS then
+    { eligible := false, errorCode := "approval_stale" }
+  else if inp.assessmentVerdict != .pass then
+    { eligible := false, errorCode := "assessment_not_passed" }
+  else if inp.approvedAssessmentId != inp.assessmentId then
+    { eligible := false, errorCode := "assessment_binding_mismatch" }
+  else if inp.requestedDeliverableRev != inp.approvedDeliverableRev ||
+          inp.requestedDeliverableRev != inp.assessedDeliverableRev then
+    { eligible := false, errorCode := "deliverable_revision_mismatch" }
+  else if inp.requestedPlanRev != inp.approvedPlanRev ||
+          inp.requestedPlanRev != inp.assessedPlanRev then
+    { eligible := false, errorCode := "plan_revision_mismatch" }
+  else if inp.requestedCriteriaRev != inp.approvedCriteriaRev ||
+          inp.requestedCriteriaRev != inp.assessedCriteriaRev then
+    { eligible := false, errorCode := "criteria_revision_mismatch" }
+  else if inp.delegationEnabled && !inp.delegationSupported then
+    { eligible := false, errorCode := "unsupported_delegation" }
+  else if writesRepo && !gatedLanding then
+    { eligible := false, errorCode := "workspace_only_coding_refused" }
+  else if gatedLanding && inp.selectedLandingDestination.isEmpty then
+    { eligible := false, errorCode := "missing_landing_destination" }
+  else if writesRepo && inp.selectedBranch.isEmpty then
+    { eligible := false, errorCode := "missing_branch" }
+  else
+    match inp.deliverableKind with
+    | .report =>
+        if writesRepo || gatedLanding || inp.proofRequirement == .landedCommit then
+          { eligible := false, errorCode := "contradictory_proof" }
+        else
+          { eligible := true, errorCode := "" }
+    | .requiredLandedCode =>
+        if !inp.repoLandingAvailable then
+          { eligible := false, errorCode := "required_landed_code_unavailable" }
+        else if !writesRepo || !gatedLanding || inp.proofRequirement != .landedCommit then
+          { eligible := false, errorCode := "contradictory_proof" }
+        else
+          { eligible := true, errorCode := "" }
+
+private theorem ite_commission_refuse {c : Prop} [Decidable c] {e : String} {b : CommissionCheckDecision}
+    (h : (if c then { eligible := false, errorCode := e } else b).eligible = true) :
+    ¬ c ∧ b.eligible = true := by
+  by_cases hc : c
+  · simp [hc] at h
+  · simp [hc] at h; exact ⟨hc, h⟩
+
+/-- `localPreSendRejected` NEVER overwrites any non-`notSubmitted` state and NEVER allows new execution. -/
+theorem local_pre_send_rejected_only_from_not_submitted (inp : AdmissionStepInput) (code : String)
+    (hEv : inp.event = .localPreSendRejected code) (hNe : inp.state ≠ .notSubmitted) :
+    (decideAdmissionStep inp).nextState = inp.state ∧
+    (decideAdmissionStep inp).allowNewExecution = false := by
+  cases inp with
+  | mk st sha wid ev =>
+      simp only at hEv hNe
+      subst hEv
+      cases st <;> simp [decideAdmissionStep] at hNe ⊢
+
+/-- A revoked principal approval is ALWAYS refused by `decideCommissionCheck`. -/
+theorem commission_revoked_always_refused (inp : CommissionCheckInput)
+    (hRev : inp.approvalRevoked = true) :
+    (decideCommissionCheck inp).eligible = false := by
+  cases h : (decideCommissionCheck inp).eligible with
+  | false => rfl
+  | true =>
+      unfold decideCommissionCheck at h
+      simp only [hRev, ite_true] at h
+      repeat (have ⟨_, h⟩ := ite_commission_refuse h)
+      cases h
+
+/-- An expired/stale principal approval is ALWAYS refused by `decideCommissionCheck`. -/
+theorem commission_stale_always_refused (inp : CommissionCheckInput)
+    (hStale : inp.approvalExpiresEpochS <= inp.nowEpochS) :
+    (decideCommissionCheck inp).eligible = false := by
+  cases h : (decideCommissionCheck inp).eligible with
+  | false => rfl
+  | true =>
+      unfold decideCommissionCheck at h
+      simp only [hStale, ite_true] at h
+      repeat (have ⟨_, h⟩ := ite_commission_refuse h)
+      cases h
+
+/-- Workspace-only coding (writing repo without gated landing) is ALWAYS refused. -/
+theorem commission_workspace_only_coding_refused (inp : CommissionCheckInput)
+    (hW : commissionWritesRepo inp = true) (hNoG : commissionGatedLanding inp = false) :
+    (decideCommissionCheck inp).eligible = false := by
+  cases h : (decideCommissionCheck inp).eligible with
+  | false => rfl
+  | true =>
+      unfold decideCommissionCheck at h
+      simp only [hW, hNoG, Bool.not_false, Bool.and_true, ite_true] at h
+      repeat (have ⟨_, h⟩ := ite_commission_refuse h)
+      cases h
+
+/-- Unsupported delegation is ALWAYS refused. -/
+theorem commission_unsupported_delegation_refused (inp : CommissionCheckInput)
+    (hEn : inp.delegationEnabled = true) (hUnsup : inp.delegationSupported = false) :
+    (decideCommissionCheck inp).eligible = false := by
+  cases h : (decideCommissionCheck inp).eligible with
+  | false => rfl
+  | true =>
+      unfold decideCommissionCheck at h
+      simp only [hEn, hUnsup, Bool.not_false, Bool.and_true, ite_true] at h
+      repeat (have ⟨_, h⟩ := ite_commission_refuse h)
+      cases h
+
+/-- Required landed code on a repository without landing is ALWAYS refused. -/
+theorem commission_required_landed_code_unavailable_refused (inp : CommissionCheckInput)
+    (hKind : inp.deliverableKind = .requiredLandedCode) (hNoLand : inp.repoLandingAvailable = false) :
+    (decideCommissionCheck inp).eligible = false := by
+  cases h : (decideCommissionCheck inp).eligible with
+  | false => rfl
+  | true =>
+      unfold decideCommissionCheck at h
+      simp only [hKind, hNoLand, Bool.not_false, ite_true] at h
+      repeat (have ⟨_, h⟩ := ite_commission_refuse h)
+      cases h
 
 end GenericExecKernel

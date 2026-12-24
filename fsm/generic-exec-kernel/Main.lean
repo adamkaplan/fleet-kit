@@ -37,7 +37,8 @@ private def helloJson : Json :=
       Json.str "exec.cancel_step",
       Json.str "exec.observe_state",
       Json.str "exec.artifact_read_auth",
-      Json.str "exec.format_summary"
+      Json.str "exec.format_summary",
+      Json.str "exec.commission_check"
     ])
   ]
 
@@ -244,6 +245,7 @@ private def handleAdmissionStep (p : Json) : Except String Json := do
     | "queue_enqueued" => pure .queueEnqueued
     | "durable_admitted" => pure (.durableAdmitted (← p.getObjValAs? String "work_id"))
     | "durable_rejected" => pure (.durableRejected ((p.getObjValAs? String "error_code").toOption.getD ""))
+    | "local_pre_send_rejected" => pure (.localPreSendRejected ((p.getObjValAs? String "error_code").toOption.getD ""))
     | "retryable_rejected" => pure (.retryableRejected ((p.getObjValAs? String "error_code").toOption.getD ""))
     | "reply_lost" => pure .replyLost
     | "submit_retry" => pure (.submitRetry (← p.getObjValAs? String "incoming_spec_sha256"))
@@ -428,6 +430,64 @@ private def handleFormatSummary (p : Json) : Except String Json := do
     ("truncated", Json.bool dec.truncated)
   ])
 
+private def parseDeliverableKind : String -> Except String DeliverableKind
+  | "report" => pure .report
+  | "required_landed_code" => pure .requiredLandedCode
+  | other => throw s!"invalid deliverable_kind: {other}"
+
+private def parseAssessmentVerdict : String -> Except String AssessmentVerdict
+  | "pass" => pure .pass
+  | "fail" => pure .fail
+  | other => throw s!"invalid assessment_verdict: {other}"
+
+private def handleCommissionCheck (p : Json) : Except String Json := do
+  let authenticatedPrincipalId ← p.getObjValAs? String "authenticated_principal_id"
+  let approverId ← p.getObjValAs? String "approver_id"
+  let authorId ← p.getObjValAs? String "author_id"
+  let assessorId ← p.getObjValAs? String "assessor_id"
+  let approvalId ← p.getObjValAs? String "approval_id"
+  let assessmentId ← p.getObjValAs? String "assessment_id"
+  let approvedAssessmentId ← p.getObjValAs? String "approved_assessment_id"
+  let approvalRevoked ← p.getObjValAs? Bool "approval_revoked"
+  let approvalExpiresEpochS ← p.getObjValAs? Nat "approval_expires_epoch_s"
+  let nowEpochS ← p.getObjValAs? Nat "now_epoch_s"
+  let assessmentVerdict ← parseAssessmentVerdict (← p.getObjValAs? String "assessment_verdict")
+  let requestedDeliverableRev ← p.getObjValAs? String "requested_deliverable_rev"
+  let approvedDeliverableRev ← p.getObjValAs? String "approved_deliverable_rev"
+  let assessedDeliverableRev ← p.getObjValAs? String "assessed_deliverable_rev"
+  let requestedPlanRev ← p.getObjValAs? String "requested_plan_rev"
+  let approvedPlanRev ← p.getObjValAs? String "approved_plan_rev"
+  let assessedPlanRev ← p.getObjValAs? String "assessed_plan_rev"
+  let requestedCriteriaRev ← p.getObjValAs? String "requested_criteria_rev"
+  let approvedCriteriaRev ← p.getObjValAs? String "approved_criteria_rev"
+  let assessedCriteriaRev ← p.getObjValAs? String "assessed_criteria_rev"
+  let deliverableKind ← parseDeliverableKind (← p.getObjValAs? String "deliverable_kind")
+  let repoLandingAvailable ← p.getObjValAs? Bool "repo_landing_available"
+  let effectClass ← parseEffectClass (← p.getObjValAs? String "effect_class")
+  let repoAccess ← parseRepoAccess (← p.getObjValAs? String "repo_access")
+  let landingPolicy ← parseLandingPolicy (← p.getObjValAs? String "landing_policy")
+  let proofRequirement ← parseProofRequirement (← p.getObjValAs? String "proof_requirement")
+  let delegationEnabled ← p.getObjValAs? Bool "delegation_enabled"
+  let delegationSupported ← p.getObjValAs? Bool "delegation_supported"
+  let selectedBranch := (p.getObjValAs? String "selected_branch").toOption.getD ""
+  let selectedLandingDestination := (p.getObjValAs? String "selected_landing_destination").toOption.getD ""
+  let dec := decideCommissionCheck {
+    authenticatedPrincipalId, approverId, authorId, assessorId,
+    approvalId, assessmentId, approvedAssessmentId,
+    approvalRevoked, approvalExpiresEpochS, nowEpochS, assessmentVerdict,
+    requestedDeliverableRev, approvedDeliverableRev, assessedDeliverableRev,
+    requestedPlanRev, approvedPlanRev, assessedPlanRev,
+    requestedCriteriaRev, approvedCriteriaRev, assessedCriteriaRev,
+    deliverableKind, repoLandingAvailable,
+    effectClass, repoAccess, landingPolicy, proofRequirement,
+    delegationEnabled, delegationSupported,
+    selectedBranch, selectedLandingDestination
+  }
+  pure (Json.mkObj [
+    ("eligible", Json.bool dec.eligible),
+    ("error_code", Json.str dec.errorCode)
+  ])
+
 private def dispatchMethod (method : String) (params : Json) : Except String Json :=
   if method == "exec.admit" then handleAdmit params
   else if method == "exec.admission_step" then handleAdmissionStep params
@@ -438,6 +498,7 @@ private def dispatchMethod (method : String) (params : Json) : Except String Jso
   else if method == "exec.observe_state" then handleObserveState params
   else if method == "exec.artifact_read_auth" then handleArtifactReadAuth params
   else if method == "exec.format_summary" then handleFormatSummary params
+  else if method == "exec.commission_check" then handleCommissionCheck params
   else throw s!"unknown method: {method}"
 
 private def handleLine (line : String) : Json × Bool :=
@@ -456,7 +517,7 @@ private def handleLine (line : String) : Json × Bool :=
                   method == "exec.evaluate_completion" || method == "exec.delivery_ack" ||
                   method == "exec.supervisor_register" || method == "exec.cancel_step" ||
                   method == "exec.observe_state" || method == "exec.artifact_read_auth" ||
-                  method == "exec.format_summary" then
+                  method == "exec.format_summary" || method == "exec.commission_check" then
             match dispatchMethod method params with
             | .ok r => (okResp id r, false)
             | .error e => (errResp id (-32602) "Invalid params" (some e), false)
