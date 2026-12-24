@@ -211,3 +211,17 @@ def decide_summary(params: dict, binary: str | None = None, expected_sha256: str
     if not isinstance(res.get("summary"), str) or not isinstance(res.get("truncated"), bool):
         raise KernelError("invalid exec.format_summary response shape")
     return dict(res)
+
+
+def decide_commission_check(params: dict, binary: str | None = None, expected_sha256: str | None = None) -> dict:
+    """Call compiled Lean `exec.commission_check` and validate the response shape strictly."""
+    res = _call_serialized("exec.commission_check", params, binary=binary, expected_sha256=expected_sha256)
+    if set(res.keys()) != {"eligible", "error_code"}:
+        raise KernelError("unexpected keys in exec.commission_check response")
+    if not isinstance(res.get("eligible"), bool) or not isinstance(res.get("error_code"), str):
+        raise KernelError("invalid exec.commission_check response shape")
+    if res["eligible"] and res["error_code"]:
+        raise KernelError("eligible exec.commission_check response must not carry error_code")
+    if not res["eligible"] and not res["error_code"]:
+        raise KernelError("refused exec.commission_check response must carry non-empty error_code")
+    return dict(res)

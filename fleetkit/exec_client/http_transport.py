@@ -865,19 +865,33 @@ class ExecHttpClient:
         self.transport = transport
         self.store = store
 
-    def submit(self, spec: dict, domain_key: str) -> dict:
+    def submit(
+        self,
+        spec: dict,
+        domain_key: str,
+        *,
+        commission_check=None,
+        refusal_meta: dict | None = None,
+        prepared=None,
+    ) -> dict:
         """Submit `spec` safely; persists in-flight state BEFORE sending and refuses blind replay."""
         meta = validate_workspec(spec)
         spec_sha = meta["spec_sha256"]
-        existing = self.store.get(domain_key)
-        prepared: tuple[bytes, str] | None = None
-        if existing is None or existing.get("state") == "not_submitted":
-            # Validate encoded request size and bearer token BEFORE persisting `transport_queued`,
-            # so pre-send configuration/token errors never burn the domain_key.
-            prepared = self.transport.prepare_admission(spec)
-        # Atomically check `submit_retry` and persist `transport_queued` under cross-process lock
-        # BEFORE any network send, so neither concurrent callers nor crashes can blind-replay.
-        pre = self.store.try_begin_submit(domain_key, spec_sha)
+        if prepared is None:
+            existing = self.store.get(domain_key)
+            if existing is None or existing.get("state") == "not_submitted":
+                # Validate encoded request size and bearer token BEFORE persisting `transport_queued`,
+                # so pre-send configuration/token errors never burn the domain_key.
+                prepared = self.transport.prepare_admission(spec)
+        # Atomically check `submit_retry` (and optional compiled commissioning recheck) and persist
+        # `transport_queued` (or `rejected`) under one cross-process lock BEFORE any network send,
+        # so neither concurrent callers nor crashes can double-claim or blind-replay.
+        if commission_check is not None:
+            pre = self.store.try_commission_and_begin_submit(
+                domain_key, spec_sha, commission_check, refusal_meta=refusal_meta
+            )
+        else:
+            pre = self.store.try_begin_submit(domain_key, spec_sha)
         if pre["action"] != "allow_initial_submit":
             return {
                 "decision": pre,
