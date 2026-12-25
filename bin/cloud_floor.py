@@ -1845,7 +1845,7 @@ def _fetch_github_issue_and_comments(issue_repo, issue_number, *, gh_bin="gh", t
         )
         if r_issue.returncode != 0:
             return None, None
-        issue_doc = json.loads(r_issue.stdout or "")
+        issue_doc = D["parse_bounded"](r_issue.stdout or "")
         if not isinstance(issue_doc, dict) or not isinstance(issue_doc.get("body"), str):
             return None, None
         r_com = run(
@@ -1854,7 +1854,7 @@ def _fetch_github_issue_and_comments(issue_repo, issue_number, *, gh_bin="gh", t
         )
         if r_com.returncode != 0:
             return None, None
-        raw_comments = json.loads(r_com.stdout or "")
+        raw_comments = D["parse_bounded"](r_com.stdout or "")
         if not isinstance(raw_comments, list):
             return None, None
         norm = [_normalize_gh_comment(c) for c in raw_comments]
@@ -1894,7 +1894,7 @@ def parse_assessment_issue_comments(comments, *, expected_comment_authors=None):
                 return {"lookup": "unreadable", "assessment": None}
         for match in matches:
             try:
-                parsed = json.loads(match.group(1))
+                parsed = D["parse_bounded"](match.group(1))
             except ValueError:
                 return {"lookup": "unreadable", "assessment": None}
             if not isinstance(parsed, dict):
@@ -2106,7 +2106,7 @@ def parse_mandate_issue_comments(comments, *, expected_comment_authors=None):
                 return {"lookup": "unreadable", "events": []}
         for match in matches:
             try:
-                ev = json.loads(match.group(1))
+                ev = D["parse_bounded"](match.group(1))
             except ValueError:
                 return {"lookup": "unreadable", "events": []}
             if not isinstance(ev, dict) or ev.get("kind") not in ("issued", "withdrawn"):
@@ -2184,7 +2184,7 @@ def extract_exact_plan_revisions(issue_body, *, comments=None):
                 continue
             for match in _ASSESSMENT_BLOCK_RE.finditer(item["body"]):
                 try:
-                    parsed = json.loads(match.group(1))
+                    parsed = D["parse_bounded"](match.group(1))
                 except ValueError:
                     assessment = None
                     continue
@@ -4570,7 +4570,7 @@ class ExecSupervisorRunner:
                     m_state = provider(rec, source)
                 elif comments_file:
                     # CW_MANDATE_COMMENTS_FILE is local test-only; production reads comments from GitHub.
-                    raw_comments = json.loads(Path(comments_file).read_text(encoding="utf-8"))
+                    raw_comments = D["parse_bounded"](Path(comments_file).read_text(encoding="utf-8"))
                     m_state = parse_mandate_issue_comments(raw_comments, expected_comment_authors=allowed_authors)
                 else:
                     m_repo = str(rec.get("exec_mandate_repo") or rec.get("repo") or "").strip()
