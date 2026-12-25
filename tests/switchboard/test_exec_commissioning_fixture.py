@@ -1827,6 +1827,60 @@ class TestExecCommissioningFixture(Base):
             r3 = runner._reconcile_mandate_works(_NoopTr(), env_poll, 1900000236, gh_runner=_fake_gh, monotonic_fn=lambda: mono_now[0])
             self.assertEqual(len(r3), 2)
             self.assertEqual(len(gh_calls), 4)
+
+            # Safety hole checks:
+            # (a) Same worker name reused (old wrk-old is 'done', new wrk-new is running) + withdrawn -> cancel MUST be sent for wrk-new!
+            # (b) 'indeterminate' job (wrk-indet) + withdrawn -> cancel MUST be sent for wrk-indet!
+            # (c) Finished job with matching work_id (wrk-done) -> skipped with 0 GitHub calls!
+            for old_f in ("w-act-1.json", "w-act-2.json"):
+                (self.state / "cloud" / old_f).unlink(missing_ok=True)
+            (self.state / "exec-delivered-results.json").write_text(json.dumps({
+                "delivered": {
+                    "res_done_only": {"worker": "w-done", "work_id": "wrk-done", "status": "done", "seq": 1},
+                    "res_old_reused": {"worker": "w-reused", "work_id": "wrk-old", "status": "done", "seq": 2},
+                    "res_indet": {"worker": "w-indet", "work_id": "wrk-indet", "status": "indeterminate", "seq": 3},
+                }
+            }), encoding="utf-8")
+            (self.state / "cloud" / "w-reused.json").write_text(json.dumps({
+                "worker": "w-reused", "backend": "floor", "exec_transport": "queue", "work_id": "wrk-new",
+                "exec_idempotency_key": "c-reused-new", "exec_client_label": "mnd-deleg-1.v1",
+                "repo": REPO_NAME, "exec_mandate_repo": "acme-org/project-repo", "exec_mandate_issue": 502,
+            }), encoding="utf-8")
+            (self.state / "cloud" / "w-indet.json").write_text(json.dumps({
+                "worker": "w-indet", "backend": "floor", "exec_transport": "queue", "work_id": "wrk-indet",
+                "exec_idempotency_key": "c-indet", "exec_client_label": "mnd-deleg-1.v1",
+                "repo": REPO_NAME, "exec_mandate_repo": "acme-org/project-repo", "exec_mandate_issue": 502,
+            }), encoding="utf-8")
+
+            gh_calls_safety = []
+
+            def _gh_withdrawn_502(argv, **_kw):
+                gh_calls_safety.append(argv[-1])
+                if argv[-1].endswith("issues/502"):
+                    return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"body": issue_body_p}), stderr="")
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps([
+                    {"id": 1, "user": {"login": "cos-bot"}, "created_at": ts, "updated_at": ts,
+                     "body": self.cf.format_mandate_issue_comment({"kind": "issued", "record": rec_deleg})},
+                    {"id": 2, "user": {"login": "cos-bot"}, "created_at": ts, "updated_at": ts,
+                     "body": self.cf.format_mandate_issue_comment({"kind": "withdrawn", "mandate_id": "mnd-deleg-1", "grant_version": 1})},
+                ]), stderr="")
+
+            class _RecCancelTr:
+                def __init__(self):
+                    self.cancelled = []
+
+                def cancel_admission(self, work_id, operation_id=None, idempotency_key=""):
+                    self.cancelled.append(work_id)
+                    return {"outcome": "confirmed", "work_id": work_id, "state": "cancelled", "terminal_preserved": False}
+
+            ctr = _RecCancelTr()
+            mono_now[0] += 40.0
+            rs = runner._reconcile_mandate_works(ctr, env_poll, 1900000300, gh_runner=_gh_withdrawn_502, monotonic_fn=lambda: mono_now[0])
+            self.assertEqual(sorted(ctr.cancelled), ["wrk-indet", "wrk-new"])
+            self.assertEqual(sorted(x["worker"] for x in rs), ["w-indet", "w-reused"])
+            # Only issue 502 was polled; finished w-done (issue 500) caused 0 GitHub calls!
+            self.assertTrue(all("issues/502" in p for p in gh_calls_safety))
+            self.assertEqual(len(gh_calls_safety), 2)
         finally:
             runner.close()
 

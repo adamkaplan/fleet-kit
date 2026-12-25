@@ -1736,7 +1736,7 @@ _REV_LINE_RE = re.compile(r"^\s*(goal_rev|plan_rev|criteria_rev|delivery_rev)\s*
 
 _GH_MANDATE_READ_TIMEOUT_S = 3.0
 _MANDATE_ISSUE_POLL_MIN_GAP_S = 30.0
-_TERMINAL_DELIVERED_STATES = frozenset({"done", "failed", "cancelled", "indeterminate"})
+_TERMINAL_DELIVERED_STATES = frozenset({"done", "failed", "cancelled"})
 
 
 def _normalize_gh_comment(item):
@@ -4005,6 +4005,17 @@ class ExecSupervisorRunner:
                 journal_doc["delivered"].pop(rid, None)
                 print("exec_supervisor: failed to persist delivered journal for %s (%s)" % (scrub(rid, 40), type(err).__name__), file=sys.stderr)
                 return ""
+            # Persist work_id onto the cloud record when learned from a delivered receipt so finished queue jobs are skipped by work_id.
+            rcpt_wid = str(rcpt.get("work_id") or "").strip()
+            rec_worker = str((record or {}).get("worker") or "").strip()
+            if rcpt_wid and rec_worker and not str((record or {}).get("work_id") or "").strip():
+                rec_path = os.path.join(runner_self.state_dir, "cloud", rec_worker + ".json")
+                if os.path.isfile(rec_path):
+                    try:
+                        updated_rec = dict(record, work_id=rcpt_wid)
+                        _write_private(rec_path, json.dumps(updated_rec, sort_keys=True))
+                    except OSError:
+                        pass
 
             if artifact_pending:
                 pending_art_doc["pending"][rid] = {
@@ -4227,17 +4238,16 @@ class ExecSupervisorRunner:
         records_dir = os.path.join(self.state_dir, "cloud")
         if not os.path.isdir(records_dir):
             return []
-        # Collect already-confirmed terminal work_ids and worker names so finished jobs are never polled again.
+        # Collect already-confirmed terminal work_ids ONLY (never worker names, which get reused;
+        # never 'indeterminate', which may still be running) so finished jobs are not polled again.
         terminal_work_ids = set()
-        terminal_workers = set()
         delivered_doc = _read_safe_json_obj(os.path.join(self.state_dir, "exec-delivered-results.json"), max_bytes=2 * 1024 * 1024)
         if isinstance(delivered_doc, dict) and isinstance(delivered_doc.get("delivered"), dict):
             for ent in delivered_doc["delivered"].values():
                 if isinstance(ent, dict) and str(ent.get("status") or "") in _TERMINAL_DELIVERED_STATES:
-                    if ent.get("work_id"):
-                        terminal_work_ids.add(str(ent["work_id"]))
-                    if ent.get("worker"):
-                        terminal_workers.add(str(ent["worker"]))
+                    wid_done = str(ent.get("work_id") or "").strip()
+                    if wid_done:
+                        terminal_work_ids.add(wid_done)
         authors_raw = (source.get("CW_MANDATE_COMMENT_AUTHORS") or "").strip()
         allowed_authors = {a.strip() for a in authors_raw.split(",") if a.strip()} if authors_raw else None
         gh_bin = (source.get("CW_GH_BIN") or "gh").strip() or "gh"
@@ -4258,7 +4268,8 @@ class ExecSupervisorRunner:
                 continue
             if str(rec.get("exec_cancel_state") or "") in ("cancelled", "terminal_preserved"):
                 continue
-            if (rec.get("work_id") and str(rec["work_id"]) in terminal_work_ids) or (rec.get("worker") and str(rec["worker"]) in terminal_workers):
+            rec_wid = str(rec.get("work_id") or "").strip()
+            if rec_wid and rec_wid in terminal_work_ids:
                 continue
             try:
                 if provider is not None:
