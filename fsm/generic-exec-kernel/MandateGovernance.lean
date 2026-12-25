@@ -35,8 +35,9 @@ structure MandateRecord where
   mandateId : String
   grantVersion : Nat
   principalId : String
+  tenantId : String
+  environment : String
   goalRev : String
-  planRev : String
   criteriaRev : String
   deliveryRev : String
   deliverableKind : DeliverableKind
@@ -123,6 +124,8 @@ structure MandateCommissionInput where
   modeChooserId : String
   actionHeld : Bool
   requestedGoalRev : String
+  requestedTenantId : String
+  requestedEnvironment : String
   requestedRepo : String
   requestedSourceRef : String
   requestedDeadlineEpochS : Nat
@@ -145,6 +148,8 @@ def expectedApprovalId (mid : String) (ver : Nat) : String :=
   s!"{mid}:{ver}"
 
 def ceilingPermitsRequest (rec : MandateRecord) (inp : MandateCommissionInput) : Bool :=
+  inp.requestedTenantId == rec.tenantId &&
+  inp.requestedEnvironment == rec.environment &&
   inp.base.effectClass.rank <= rec.ceiling.effectClass.rank &&
   inp.base.repoAccess.rank <= rec.ceiling.repoAccess.rank &&
   inp.base.landingPolicy.rank <= rec.ceiling.landingPolicy.rank &&
@@ -184,8 +189,7 @@ def decideMandateCommission (inp : MandateCommissionInput) : MandateCommissionDe
         refuseMandate "goal_revision_mismatch"
       else if inp.base.deliverableKind != rec.deliverableKind then
         refuseMandate "deliverable_kind_mismatch"
-      else if inp.base.approvedPlanRev != rec.planRev ||
-              inp.base.approvedCriteriaRev != rec.criteriaRev ||
+      else if inp.base.approvedCriteriaRev != rec.criteriaRev ||
               inp.base.approvedDeliverableRev != rec.deliveryRev then
         refuseMandate "mandate_revision_mismatch"
       else if inp.base.deliverableKind == .requiredLandedCode &&
@@ -684,8 +688,9 @@ private def sampleRecord (ver : Nat) : MandateRecord := {
   mandateId := "mnd-example-1"
   grantVersion := ver
   principalId := "owner-1"
+  tenantId := "tenant-1"
+  environment := "staging"
   goalRev := "goal-r1"
-  planRev := "plan-r1"
   criteriaRev := "crit-r1"
   deliveryRev := "deliv-r1"
   deliverableKind := .requiredLandedCode
@@ -740,6 +745,8 @@ private def sampleInput : MandateCommissionInput := {
   modeChooserId := "owner-1"
   actionHeld := false
   requestedGoalRev := "goal-r1"
+  requestedTenantId := "tenant-1"
+  requestedEnvironment := "staging"
   requestedRepo := "acme-org/widget-service"
   requestedSourceRef := "refs/heads/main"
   requestedDeadlineEpochS := 1900
@@ -786,5 +793,23 @@ theorem counterexample_6_empty_actor_refused :
     let badRec := { sampleRecord 1 with grantedCommissionActor := "" }
     decideMandateCommission { sampleInput with events := [.issued badRec], commissionerId := "" } =
       refuseMandate "missing_actor_id" := rfl
+
+/-- Counterexample 7a: A staging approval must never start production work. -/
+theorem counterexample_7a_staging_approval_refuses_production :
+    decideMandateCommission { sampleInput with requestedEnvironment := "production" } =
+      refuseMandate "mandate_ceiling_exceeded" := rfl
+
+/-- Counterexample 7b: A wrong tenant is refused. -/
+theorem counterexample_7b_wrong_tenant_refused :
+    decideMandateCommission { sampleInput with requestedTenantId := "tenant-other" } =
+      refuseMandate "mandate_ceiling_exceeded" := rfl
+
+/-- Witness: Changing `planRev` (with matching `approvedPlanRev` and `assessedPlanRev`) remains
+    eligible under the same owner approval (plan revision is per-commission, not baked into the approval). -/
+theorem witness_plan_rev_change_permitted_under_same_approval :
+    decideMandateCommission {
+      sampleInput with
+      base := { sampleBase with requestedPlanRev := "plan-r2", approvedPlanRev := "plan-r2", assessedPlanRev := "plan-r2" }
+    } = { eligible := true, mandateId := "mnd-example-1", grantVersion := 1, errorCode := "" } := rfl
 
 end MandateGovernance
