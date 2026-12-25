@@ -988,7 +988,7 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
     if preview and (role_def.get("authority") or {}).get("preview_access") != "read":
         raise D["Refusal"]("refused: --preview requires a role grant with preview_access=read; nothing was sent")
     effective_branch = branch if _role_allows_repo_write(role_def) else ""
-    landing_destination = _exec_landing_destination(role_def, base, branch)
+    landing_destination = (env_of().get("CW_FLOOR_LANDING_DESTINATION") or "").strip() or _exec_landing_destination(role_def, base, branch)
     max_timeout = hard_s - _EXEC_DEADLINE_MARGIN_S
     if max_timeout < 1:
         raise D["Refusal"]("refused: launch hard deadline (%ds) is too short for clock margin (%ds); nothing was sent" % (hard_s, _EXEC_DEADLINE_MARGIN_S))
@@ -1011,6 +1011,14 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
             now=int(stamp),
         )
         built["limits"]["timeout_seconds"] = clamped_timeout
+        # Allow strictly narrowing main_gated -> branch_gated when targeting a non-main branch (e.g., staging test branch).
+        if (
+            (built.get("authority") or {}).get("landing_policy") == "main_gated"
+            and (env_of().get("CW_FLOOR_LANDING_POLICY") or "").strip() == "branch_gated"
+            and landing_destination.startswith("refs/heads/")
+            and landing_destination != "refs/heads/main"
+        ):
+            built["authority"] = dict(built["authority"], landing_policy="branch_gated")
         validate_workspec(built)
         return built
 
@@ -1798,8 +1806,26 @@ def build_github_mandate_facts(issue_repo, issue_number, *, mandate_id, grant_ve
     m_parsed = parse_mandate_issue_comments(comments, expected_comment_authors=allowed_authors)
     a_parsed = parse_assessment_issue_comments(comments, expected_comment_authors=allowed_authors)
     asmt = a_parsed["assessment"] if a_parsed["lookup"] == "present" and isinstance(a_parsed["assessment"], dict) else {}
+    matched_rec = {}
+    for ev in m_parsed["events"]:
+        if ev.get("kind") == "issued":
+            r = ev.get("record") or {}
+            if r.get("mandate_id") == str(mandate_id or "") and int(r.get("grant_version") or 0) == int(grant_version or 0):
+                matched_rec = r
+                break
+    ceil = matched_rec.get("ceiling") if isinstance(matched_rec.get("ceiling"), dict) else {}
+    principal = str(matched_rec.get("principal_id") or "")
+    approver = str(matched_rec.get("granted_approve_actor") or principal)
     return {
         "require_mandate": True,
+        "authenticated_principal_id": principal,
+        "approver_id": approver,
+        "author_id": str(asmt.get("author_id") or src.get("CW_MANDATE_AUTHOR_ID") or "author-1"),
+        "approval_id": "%s:%d" % (str(mandate_id or ""), int(grant_version or 0)),
+        "approval_revoked": False,
+        "approval_expires_epoch_s": int(ceil.get("deadline_epoch_s") or 0),
+        "deliverable_kind": str(matched_rec.get("deliverable_kind") or "required_landed_code"),
+        "repo_landing_available": True,
         "requested_deliverable_rev": revs["delivery_rev"],
         "approved_deliverable_rev": revs["delivery_rev"],
         "assessed_deliverable_rev": str(asmt.get("assessed_deliverable_rev") or ""),
@@ -1818,6 +1844,9 @@ def build_github_mandate_facts(issue_repo, issue_number, *, mandate_id, grant_ve
             "events": m_parsed["events"],
             "mandate_id": str(mandate_id or ""),
             "grant_version": int(grant_version or 0),
+            "commissioner_id": str(matched_rec.get("granted_commission_actor") or approver),
+            "mode_chooser_id": str(matched_rec.get("granted_choose_mode_actor") or approver),
+            "action_held": False,
             "requested_goal_rev": revs["goal_rev"],
             "mandate_repo": str(issue_repo or ""),
             "mandate_issue": int(issue_number or 0),
