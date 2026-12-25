@@ -1885,7 +1885,12 @@ def build_github_mandate_facts(
     gh_bin = (src.get("CW_GH_BIN") or "gh").strip() or "gh"
     body, comments = _fetch_github_issue_and_comments(issue_repo, issue_number, gh_bin=gh_bin, timeout_s=timeout_s, runner=runner)
     if body is None or comments is None:
-        return {"require_mandate": True, "mandate": {"lookup": "unreadable", "events": [], "mandate_id": mandate_id, "grant_version": grant_version}}
+        return {
+            "require_mandate": True,
+            "deliverable_kind": "report",
+            "assessment_verdict": "fail",
+            "mandate": {"lookup": "unreadable", "events": [], "mandate_id": str(mandate_id or ""), "grant_version": int(grant_version or 0)},
+        }
     revs = extract_exact_plan_revisions(body)
     m_parsed = parse_mandate_issue_comments(comments, expected_comment_authors=allowed_authors)
     a_parsed = parse_assessment_issue_comments(comments, expected_comment_authors=allowed_authors)
@@ -1907,8 +1912,25 @@ def build_github_mandate_facts(
     caller_oid = str(principal_oid_provider() if callable(principal_oid_provider) else _resolve_signed_in_principal_oid(src)).strip()
     deliverable_kind = str(matched_rec.get("deliverable_kind") or "")
     if deliverable_kind not in ("report", "required_landed_code"):
-        # Fail closed when approval record omits deliverable_kind instead of inventing a default.
-        return {"require_mandate": True, "mandate": {"lookup": "absent" if not matched_rec else "unreadable", "events": m_parsed["events"], "mandate_id": str(mandate_id or ""), "grant_version": int(grant_version or 0)}}
+        # Pass syntactically valid wire enums so Lean's checkMandateActive runs first and returns
+        # a typed refusal (mandate_absent / mandate_unreadable, rc 2, recorded & readable)
+        # instead of JSON-RPC -32602 Invalid params.
+        fail_lookup = "absent" if (m_parsed["lookup"] == "absent" or not matched_rec) else "unreadable"
+        if m_parsed["lookup"] == "unreadable":
+            fail_lookup = "unreadable"
+        return {
+            "require_mandate": True,
+            "deliverable_kind": "report",
+            "assessment_verdict": "fail",
+            "mandate": {
+                "lookup": fail_lookup,
+                "events": m_parsed["events"],
+                "mandate_id": str(mandate_id or ""),
+                "grant_version": int(grant_version or 0),
+                "mandate_repo": str(issue_repo or ""),
+                "mandate_issue": int(issue_number or 0),
+            },
+        }
     return {
         "require_mandate": True,
         "authenticated_principal_id": caller_oid,

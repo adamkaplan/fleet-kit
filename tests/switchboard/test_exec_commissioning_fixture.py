@@ -1457,6 +1457,51 @@ class TestExecCommissioningFixture(Base):
         self.assertFalse(d5["eligible"])
         self.assertEqual(d5["error_code"], "mandate_withdrawn")
 
+        # 6) Untrusted author approval -> typed Refusal (mandate_absent, rc 2, NOT Invalid params rc 1) and readable via cmd_read!
+        def _gh_untrusted(argv, **_kw):
+            if argv[-1].endswith("issues/88"):
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"body": orig_body}), stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps([
+                {"id": 10, "user": {"login": "untrusted-stranger"}, "created_at": ts, "updated_at": ts,
+                 "body": self.cf.format_mandate_issue_comment({"kind": "issued", "record": rec_v1})},
+            ]), stderr="")
+
+        orig_env = dict(os.environ)
+        try:
+            os.environ["CW_FLOOR_OWNER"] = "owner-1"
+            os.environ["CW_FLOOR_EXEC_SUPERVISOR_ID"] = "sup-1"
+            os.environ["CW_FLOOR_REQUIRE_MANDATE"] = "1"
+            os.environ["CW_MANDATE_COMMENT_AUTHORS"] = "trusted-cos"
+            os.environ["CW_FLOOR_ENVIRONMENT"] = "staging"
+            os.environ["CW_FLOOR_TENANT_ID"] = "tenant-1"
+            os.environ["CW_MANDATE_ISSUE_REPO"] = "acme-org/project-repo"
+            os.environ["CW_MANDATE_ID"] = "mnd-taut-1"
+            os.environ["CW_MANDATE_GRANT_VERSION"] = "1"
+            tr_untrusted = _SyntheticQueueBlobTransport()
+            with mock.patch.object(subprocess, "run", side_effect=_gh_untrusted):
+                with self.assertRaises(self.cf.D["Refusal"]) as cm_untr:
+                    self._launch_outer(
+                        self._args(name="w-untrusted-auth", role="policy-auditor", issue=88, reports_to="lead-ops"),
+                        facts_provider=None,
+                        transport=tr_untrusted,
+                    )
+            self.assertIn("mandate_absent", str(cm_untr.exception))
+            self.assertEqual(tr_untrusted.queue_posts, [])
+            env_auth = self._env(owner="owner-1", supervisor_id="sup-1")
+            out_ref = io.StringIO()
+            with mock.patch.dict(os.environ, env_auth, clear=False), \
+                 mock.patch.object(self.cf, "_ensure_floor_settings", return_value=env_auth), \
+                 mock.patch.dict(self.cw.H, {"state_dir_path": lambda: self.state}), \
+                 mock.patch.object(self.cw, "route", lambda _w: None), \
+                 redirect_stdout(out_ref):
+                rc_ref = self.cw.cmd_read(types.SimpleNamespace(name="w-untrusted-auth", limit=20), mock.Mock(), lambda: self.clock[0])
+            self.assertEqual(rc_ref, self.cf.D["H"]["EXIT_OK"])
+            self.assertIn("floor: state rejected", out_ref.getvalue())
+            self.assertIn("error: mandate_absent", out_ref.getvalue())
+        finally:
+            os.environ.clear()
+            os.environ.update(orig_env)
+
     def test_requester_return_save_before_ack_confirmed_cursor_and_readonly_refetch(self):
         """#586/#587 requester return end-to-end with REAL ExecQueueBlobTransport, REAL SupervisorReceiptStore,
         REAL SupervisorLoop, and REAL compiled Lean kernel (only _http_once faked):
