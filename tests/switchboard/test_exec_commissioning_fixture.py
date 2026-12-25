@@ -2825,7 +2825,7 @@ class TestExecCommissioningFixture(Base):
 
             args = types.SimpleNamespace(
                 name=f"w-{case_name}", repo=REPO_NAME, base="main", branch="main",
-                role="tester", agent="coder", issue=604, reports_to="cos",
+                role="policy-auditor", agent="coder", issue=604, reports_to="cos",
                 hard="10m", idle="10m", brief_file=None,
                 shape=None, pr_labels=None, preview=False,
                 mandate_id="mnd-shard-1", mandate_version=1, mandate_repo="acme-org/project-repo",
