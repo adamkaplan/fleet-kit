@@ -1496,7 +1496,10 @@ _EXEC_ARTIFACT_FETCH_TIMEOUT_S = 1.5
 def _ensure_floor_settings(env=None):
     """ONE shared settings loader for every Floor CLI/lifecycle command: applies cloud.env when `env` is None."""
     if env is None:
-        use_settings = D.get("use_settings") if isinstance(D, dict) else None
+        try:
+            use_settings = D["use_settings"] if D is not None else None
+        except (KeyError, TypeError):
+            use_settings = None
         if callable(use_settings):
             use_settings()
         return env_of()
@@ -4765,12 +4768,17 @@ def close_exec_supervisor(engine):
         engine._exec_supervisor_key = None
 
 def exec_supervisor_tick(state_dir, engine=None, env=None):
-    """One bounded switchboard-daemon supervisor tick (`CW_FLOOR_EXEC_HTTP=1`). Off by default; never blocks other delivery."""
-    source = env_of() if env is None else env
-    if not exec_http_enabled(source):
-        return {"enabled": False}
+    """One bounded switchboard-daemon supervisor tick (`CW_FLOOR_EXEC_HTTP=1`, `CW_FLOOR_EXEC_QUEUE=1`,
+    or per-launch opt-in records in `state_dir/cloud/`). Off by default; never blocks other delivery."""
+    if env is None:
+        try:
+            source = _ensure_floor_settings()
+        except Exception:
+            source = env_of()
+    else:
+        source = env
     owner, sup_id = _exec_supervisor_identity(source)
-    key = (str(state_dir), (source.get("CW_FLOOR_EXEC_BASE_URL") or "").strip(), owner, sup_id)
+    key = (str(state_dir), (source.get("CW_FLOOR_EXEC_BASE_URL") or "").strip(), owner, sup_id, (source.get("CW_FLOOR_ENVIRONMENT") or "").strip())
     if engine is None:
         runner = ExecSupervisorRunner(state_dir, env=source)
         try:
