@@ -2736,7 +2736,8 @@ def handle_switchboard_v1(method, path, headers, body_bytes, expected_secret, st
                     return 409, {"error": "dedup_key_conflict", "message": "dedup_key reused with different recipient or text"}
         state.pop("_v1_action_failed", None)
         _emit_action()
-        if state.pop("_v1_action_failed", False):
+        failed_act = state.pop("_v1_action_failed", False)
+        if dedup_full_key is not None and failed_act:
             return 502, {"error": "send_failed"}
         message = {"from": sender, "session": auth["session"], "to": to, "text": text, "issue": body.get("issue"), "repo": body.get("repo")}
         if dedup_full_key is not None:

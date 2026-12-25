@@ -3506,13 +3506,17 @@ class TestExecCommissioningFixture(Base):
         self.assertTrue(a_dup.get("dedup"))
         self.assertEqual(len(st2["pane_outbox"]), 0)
 
-        # 6) If on_v1_action signals eng.send failure (_v1_action_failed), returns 502, nothing queued or recorded, retry succeeds!
+        # 6) If on_v1_action signals eng.send failure (_v1_action_failed), keyed send returns 502 & retries cleanly,
+        #    while unkeyed send still returns 200 and queues in pane_outbox (Condition 1: no key = exact behaviour as today).
         def _send_failed(_route, _auth, _body, st_arg):
             st_arg["_v1_action_failed"] = True
         st_efail = _mk_state(on_action=_send_failed)
         c_ef, _ = self.cf.handle_switchboard_v1("POST", "/v1/send", h_exec, json.dumps({"to": "cos", "text": "retry-me", "dedup_key": "res_engfail"}).encode(), secret, state=st_efail)
         self.assertEqual(c_ef, 502)
         self.assertEqual(len(st_efail["pane_outbox"]), 0)
+        c_unkeyed, _ = self.cf.handle_switchboard_v1("POST", "/v1/send", h_exec, json.dumps({"to": "cos", "text": "plain-unkeyed"}).encode(), secret, state=st_efail)
+        self.assertEqual(c_unkeyed, 200)
+        self.assertEqual(len(st_efail["pane_outbox"]), 1)
         c_ef2, a_ef2 = self.cf.handle_switchboard_v1("POST", "/v1/send", h_exec, json.dumps({"to": "cos", "text": "retry-me", "dedup_key": "res_engfail"}).encode(), secret, state=_mk_state())
         self.assertEqual(c_ef2, 200)
         self.assertFalse(a_ef2.get("dedup", False))
