@@ -30,7 +30,7 @@ for _p in (TESTS_SWITCHBOARD_DIR, REPO_ROOT, REPO_ROOT / "bin"):
 
 from support.core import Base, sb
 from fleetkit.exec_client import SubmissionStore, TransportError
-from fleetkit.exec_client.codec import LOOKUP_SCHEMA, validate_lookup_response, validate_workspec
+from fleetkit.exec_client.codec import LOOKUP_SCHEMA, canonical_spec_sha256, validate_lookup_response, validate_workspec
 from fleetkit.exec_client.kernel import decide_commission_check
 
 REPO_NAME = "acme-org/widget-service"
@@ -731,3 +731,316 @@ class TestExecCommissioningFixture(Base):
             "now_epoch_s": 2000000000,
         })
         self.assertEqual(exp, {"issue_cancel": True, "allow_new_children": False, "allow_landing": False})
+
+    def test_issue_comment_approval_and_exact_plan_rev_end_to_end(self):
+        """#581 + #582: issue-comment approval record + exact plan revision hashing -> compiled Lean kernel."""
+        from fleetkit.exec_client.kernel import decide_mandate_commission
+
+        issue_body = (
+            "## Goal\nShip widget pagination.\n\n"
+            "## Plan\n1. Add cursor field.\n2. Update tests.\n\n"
+            "## Done when\nAll pagination tests pass.\n\n"
+            "## Delivery\nLand on refs/heads/main via gated checks.\n"
+        )
+        revs = self.cf.extract_exact_plan_revisions(issue_body)
+        self.assertTrue(revs["goal_rev"].startswith("sha256:"))
+        self.assertTrue(revs["plan_rev"].startswith("sha256:"))
+        self.assertTrue(revs["criteria_rev"].startswith("sha256:"))
+        self.assertTrue(revs["delivery_rev"].startswith("sha256:"))
+
+        rec_v1 = {
+            "mandate_id": "mnd-issue-581",
+            "grant_version": 1,
+            "principal_id": "owner-1",
+            "tenant_id": "tenant-1",
+            "environment": "staging",
+            "goal_rev": revs["goal_rev"],
+            "criteria_rev": revs["criteria_rev"],
+            "delivery_rev": revs["delivery_rev"],
+            "deliverable_kind": "required_landed_code",
+            "granted_approve_actor": "owner-1",
+            "granted_commission_actor": "owner-1",
+            "granted_choose_mode_actor": "owner-1",
+            "ceiling": {
+                "effect_class": "land_gated",
+                "repo_access": "write",
+                "landing_policy": "main_gated",
+                "preview_access": "none",
+                "egress_profile": "standard",
+                "github_api_access": "none",
+                "delegation_allowed": False,
+                "remaining_depth": 0,
+                "remaining_children": 0,
+                "min_proof_requirement": "landed_commit",
+                "deadline_epoch_s": 2000000000,
+                "remaining_timeout_seconds": 900,
+                "remaining_seats": 1,
+                "max_inflight": 1,
+                "current_inflight": 0,
+                "max_brief_bytes": 4096,
+            },
+            "allowed_repos": ["acme-org/widget-service"],
+            "allowed_source_refs": ["refs/heads/main"],
+            "allowed_landing_destinations": ["refs/heads/main"],
+        }
+        comments = [
+            {"id": 1, "author": "cos-bot", "body": self.cf.format_mandate_issue_comment({"kind": "issued", "record": rec_v1})},
+            # Spoofed withdrawal by an untrusted author must be ignored when expected_comment_authors is pinned.
+            {"id": 2, "author": "untrusted-user", "body": self.cf.format_mandate_issue_comment({"kind": "withdrawn", "mandate_id": "mnd-issue-581", "grant_version": 1})},
+        ]
+        parsed = self.cf.parse_mandate_issue_comments(comments, expected_comment_authors={"cos-bot"})
+        self.assertEqual(parsed["lookup"], "present")
+        self.assertEqual(len(parsed["events"]), 1)
+
+        base = {
+            "authenticated_principal_id": "owner-1",
+            "approver_id": "owner-1",
+            "author_id": "author-1",
+            "assessor_id": "assessor-1",
+            "approval_id": "mnd-issue-581:1",
+            "assessment_id": "assess-1",
+            "approved_assessment_id": "assess-1",
+            "approval_revoked": False,
+            "approval_expires_epoch_s": 2000000000,
+            "now_epoch_s": 1900000000,
+            "assessment_verdict": "pass",
+            "requested_deliverable_rev": revs["delivery_rev"],
+            "approved_deliverable_rev": revs["delivery_rev"],
+            "assessed_deliverable_rev": revs["delivery_rev"],
+            "requested_plan_rev": revs["plan_rev"],
+            "approved_plan_rev": revs["plan_rev"],
+            "assessed_plan_rev": revs["plan_rev"],
+            "requested_criteria_rev": revs["criteria_rev"],
+            "approved_criteria_rev": revs["criteria_rev"],
+            "assessed_criteria_rev": revs["criteria_rev"],
+            "deliverable_kind": "required_landed_code",
+            "repo_landing_available": True,
+            "effect_class": "land_gated",
+            "repo_access": "write",
+            "landing_policy": "main_gated",
+            "proof_requirement": "landed_commit",
+            "delegation_enabled": False,
+            "delegation_supported": False,
+            "selected_branch": "feat/example",
+            "selected_landing_destination": "refs/heads/main",
+        }
+        req = {
+            "lookup": parsed["lookup"],
+            "events": parsed["events"],
+            "mandate_id": "mnd-issue-581",
+            "grant_version": 1,
+            "commissioner_id": "owner-1",
+            "mode_chooser_id": "owner-1",
+            "action_held": False,
+            "requested_goal_rev": revs["goal_rev"],
+            "requested_tenant_id": "tenant-1",
+            "requested_environment": "staging",
+            "requested_repo": "acme-org/widget-service",
+            "requested_source_ref": "refs/heads/main",
+            "requested_deadline_epoch_s": 1900000900,
+            "requested_timeout_seconds": 600,
+            "requested_seats": 1,
+            "requested_brief_bytes": 256,
+            "requested_deleg_depth": 0,
+            "requested_deleg_children": 0,
+            "base": base,
+        }
+        ok = decide_mandate_commission(req)
+        self.assertEqual(ok, {"eligible": True, "mandate_id": "mnd-issue-581", "grant_version": 1, "error_code": ""})
+
+        # Mutating one word of the Plan changes plan_rev -> refused with plan_revision_mismatch.
+        edited_revs = self.cf.extract_exact_plan_revisions(issue_body.replace("Add cursor field.", "Add offset field."))
+        self.assertNotEqual(edited_revs["plan_rev"], revs["plan_rev"])
+        stale = decide_mandate_commission({**req, "base": {**base, "requested_plan_rev": edited_revs["plan_rev"]}})
+        self.assertFalse(stale["eligible"])
+        self.assertEqual(stale["error_code"], "plan_revision_mismatch")
+
+        # Malformed comment block fails closed as lookup='unreadable'.
+        corrupt = self.cf.parse_mandate_issue_comments([{"id": 3, "author": "cos-bot", "body": "```fleet-mandate-event\n{bad json\n```"}], expected_comment_authors={"cos-bot"})
+        self.assertEqual(corrupt["lookup"], "unreadable")
+        unr = decide_mandate_commission({**req, "lookup": corrupt["lookup"], "events": corrupt["events"]})
+        self.assertFalse(unr["eligible"])
+        self.assertEqual(unr["error_code"], "mandate_unreadable")
+
+    def test_mandate_real_launch_crash_relaunch_env_guard_absent_refusal_and_supervisor_loop(self):
+        """Covers all 4 #581/#582 integration checks through the real launch & supervisor paths:
+        1) Crash before reply + relaunch keeps client_label & spec digest (one job, label in posted body).
+        2) Staging approval sent to production Floor (or unknown env) is refused.
+        3) Missing 'mandate' on unattended route goes to Lean as lookup='absent' and is refused.
+        4) ExecSupervisorRunner._reconcile_mandate_works drives cancel retry until Floor confirms."""
+        rec_v1 = {
+            "mandate_id": "mnd-crash-1",
+            "grant_version": 1,
+            "principal_id": "owner-1",
+            "tenant_id": "tenant-1",
+            "environment": "staging",
+            "goal_rev": "goal-r1",
+            "criteria_rev": "crit-rev-1",
+            "delivery_rev": "deliv-rev-1",
+            "deliverable_kind": "report",
+            "granted_approve_actor": "owner-1",
+            "granted_commission_actor": "owner-1",
+            "granted_choose_mode_actor": "owner-1",
+            "ceiling": {
+                "effect_class": "artifact_only",
+                "repo_access": "read",
+                "landing_policy": "none",
+                "preview_access": "none",
+                "egress_profile": "standard",
+                "github_api_access": "none",
+                "delegation_allowed": False,
+                "remaining_depth": 0,
+                "remaining_children": 0,
+                "min_proof_requirement": "turn_evidence",
+                "deadline_epoch_s": 2000000000,
+                "remaining_timeout_seconds": 3600,
+                "remaining_seats": 1,
+                "max_inflight": 1,
+                "current_inflight": 0,
+                "max_brief_bytes": 65536,
+            },
+            "allowed_repos": ["acme-org/widget-service"],
+            "allowed_source_refs": ["main"],
+            "allowed_landing_destinations": [],
+        }
+
+        def _facts_with_mandate(_n, _r, _s):
+            f = _valid_raw_facts(deliverable_kind="report")
+            f["authenticated_principal_id"] = "owner-1"
+            f["approver_id"] = "owner-1"
+            f["approval_id"] = "mnd-crash-1:1"
+            f["mandate"] = {
+                "lookup": "present",
+                "events": [{"kind": "issued", "record": rec_v1}],
+                "mandate_id": "mnd-crash-1",
+                "grant_version": 1,
+                "commissioner_id": "owner-1",
+                "mode_chooser_id": "owner-1",
+                "action_held": False,
+                "requested_goal_rev": "goal-r1",
+                # Deliberately spoofed in facts to prove cloud_floor ignores it and uses real target env/tenant:
+                "requested_environment": "staging",
+                "requested_tenant_id": "tenant-1",
+            }
+            return f
+
+        # Check 2: Staging approval sent to production Floor is REFUSED (real target env wins over facts).
+        orig_env = dict(os.environ)
+        try:
+            os.environ["CW_FLOOR_ENVIRONMENT"] = "production"
+            os.environ["CW_FLOOR_TENANT_ID"] = "tenant-1"
+            tr_prod = _SyntheticQueueBlobTransport()
+            with self.assertRaises(self.cf.D["Refusal"]) as cm_prod:
+                self._launch_outer(
+                    self._args(name="w-prod-refuse", role="policy-auditor", issue=581, reports_to="lead-ops"),
+                    facts_provider=_facts_with_mandate,
+                    transport=tr_prod,
+                )
+            self.assertIn("mandate_ceiling_exceeded", str(cm_prod.exception))
+            self.assertEqual(tr_prod.queue_posts, [])
+
+            # Check 3: Unattended route with missing "mandate" goes to Lean as lookup='absent' and is refused.
+            os.environ["CW_FLOOR_ENVIRONMENT"] = "staging"
+            os.environ["CW_FLOOR_REQUIRE_MANDATE"] = "1"
+            tr_abs = _SyntheticQueueBlobTransport()
+            with self.assertRaises(self.cf.D["Refusal"]) as cm_abs:
+                self._launch_outer(
+                    self._args(name="w-abs-refuse", role="policy-auditor", issue=581, reports_to="lead-ops"),
+                    facts_provider=lambda _n, _r, _s: _valid_raw_facts(deliverable_kind="report"),
+                    transport=tr_abs,
+                )
+            self.assertIn("mandate_absent", str(cm_abs.exception))
+            self.assertEqual(tr_abs.queue_posts, [])
+
+            # Check 1: Real launch -> crash before reply -> relaunch with same key => one job, same digest, client_label kept & posted!
+            class _CrashBeforeReplyTransport(_SyntheticQueueBlobTransport):
+                def submit_admission(self, spec: dict, *, prepared=None) -> dict:
+                    self.queue_posts.append(dict(spec))
+                    raise TransportError("reply_lost", "connection dropped before reply")
+
+                def lookup_by_idempotency_key(self, idempotency_key: str) -> dict:
+                    self.lookups.append(idempotency_key)
+                    posted = self.queue_posts[0]
+                    return validate_lookup_response({
+                        "schema": LOOKUP_SCHEMA,
+                        "lookup_status": "admitted",
+                        "idempotency_key": idempotency_key,
+                        "work_id": "wrk-crash-1",
+                        "state": "running",
+                        "spec_sha256": canonical_spec_sha256(posted),
+                        "first_operation_id": posted["operation_id"],
+                        "last_operation_id": posted["operation_id"],
+                        "resolved_rev": "main",
+                        "result_id": "",
+                    })
+
+            tr_crash = _CrashBeforeReplyTransport()
+            with self.assertRaises(self.cf.D["CloudError"]) as cm_crash:
+                self._launch_outer(
+                    self._args(name="w-crash-label", role="policy-auditor", issue=581, reports_to="lead-ops"),
+                    facts_provider=_facts_with_mandate,
+                    transport=tr_crash,
+                )
+            self.assertEqual(len(tr_crash.queue_posts), 1, f"unexpected CloudError before post: {cm_crash.exception}")
+            posted_spec = tr_crash.queue_posts[0]
+            self.assertEqual(posted_spec.get("client_label"), "mnd-crash-1.v1")
+
+            # Relaunch #1 with same key: reconciles existing admission, zero second post, label & digest preserved!
+            rc = self._launch_outer(
+                self._args(name="w-crash-label", role="policy-auditor", issue=581, reports_to="lead-ops"),
+                facts_provider=_facts_with_mandate,
+                transport=tr_crash,
+            )
+            self.assertEqual(rc, self.cf.D["H"]["EXIT_OK"])
+            self.assertEqual(len(tr_crash.queue_posts), 1)
+            saved_rec = json.loads((self.state / "cloud" / "w-crash-label.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved_rec.get("exec_client_label"), "mnd-crash-1.v1")
+            self.assertEqual(saved_rec.get("exec_spec_sha256"), canonical_spec_sha256(posted_spec))
+
+            # Relaunch #2 (existing record path): carries saved client_label over without spec_digest_mismatch!
+            rc2 = self._launch_outer(
+                self._args(name="w-crash-label", role="policy-auditor", issue=581, reports_to="lead-ops"),
+                facts_provider=_facts_with_mandate,
+                transport=tr_crash,
+            )
+            self.assertEqual(rc2, self.cf.D["H"]["EXIT_OK"])
+            self.assertEqual(len(tr_crash.queue_posts), 1)
+
+            # Check 4: ExecSupervisorRunner._reconcile_mandate_works drives cancel retry until Floor confirms cancelled.
+            class _SupCancelTransport:
+                def __init__(self):
+                    self.cancel_calls = 0
+                    self.lookup_calls = 0
+                    self.work_state = "cancelling"
+
+                def cancel_admission(self, work_id, operation_id=None, idempotency_key=""):
+                    self.cancel_calls += 1
+                    return {"outcome": "confirmed", "work_id": work_id, "state": self.work_state, "terminal_preserved": False}
+
+                def lookup_by_idempotency_key(self, idem_key):
+                    self.lookup_calls += 1
+                    return {"lookup_status": "admitted", "idempotency_key": idem_key, "work_id": saved_rec["work_id"], "state": self.work_state, "lookup_seq": self.lookup_calls}
+
+            sup_tr = _SupCancelTransport()
+            runner = self.cf.ExecSupervisorRunner(self.state, env=dict(os.environ))
+            withdrawn = [{"kind": "issued", "record": rec_v1}, {"kind": "withdrawn", "mandate_id": "mnd-crash-1", "grant_version": 1}]
+            old_prov = self.cf.MANDATE_EVENTS_PROVIDER
+            try:
+                self.cf.MANDATE_EVENTS_PROVIDER = lambda _r, _e: {"lookup": "present", "events": withdrawn}
+                res1 = runner._reconcile_mandate_works(sup_tr, dict(os.environ), 1900000200)
+                self.assertEqual(len(res1), 1)
+                self.assertTrue(res1[0]["issue_cancel"])
+                self.assertFalse(res1[0]["confirmed"])
+                self.assertEqual(sup_tr.cancel_calls, 1)
+
+                sup_tr.work_state = "cancelled"
+                res2 = runner._reconcile_mandate_works(sup_tr, dict(os.environ), 1900000205)
+                self.assertEqual(len(res2), 1)
+                self.assertTrue(res2[0]["confirmed"])
+                self.assertEqual(sup_tr.lookup_calls, 1)
+            finally:
+                self.cf.MANDATE_EVENTS_PROVIDER = old_prov
+                runner.close()
+        finally:
+            os.environ.clear()
+            os.environ.update(orig_env)

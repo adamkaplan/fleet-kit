@@ -791,6 +791,10 @@ def _load_or_save_exec_spec(state, domain_key, idem_key, build_spec_fn, default_
                     return cached_spec, cached_sha
             if build_spec_fn is not None:
                 candidate_spec = build_spec_fn(int(cached_deadline))
+                cached_label = str(cached_spec.get("client_label") or "")
+                if cached_label:
+                    candidate_spec = dict(candidate_spec)
+                    candidate_spec["client_label"] = cached_label
                 validate_workspec(candidate_spec)
                 if canonical_spec_sha256(candidate_spec) != cached_sha:
                     raise D["Refusal"]("refused: launch inputs changed for existing submission key %s (spec_digest_mismatch); nothing was sent" % idem_key)
@@ -955,9 +959,11 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
                 raise D["CloudError"]("Floor: submission %s reconciliation rejected (spec_digest_mismatch)" % idem_key)
             _record_exec_spec_work_id(state, domain_key, work_id)
             rec_deadline = int((cached_spec or {}).get("limits", {}).get("deadline_epoch_s") or (int(stamp) + hard_s))
+            rec_label = str((cached_spec or {}).get("client_label") or "")
             record = {"worker": name, "backend": "floor", "exec_transport": exec_mode, "exec_role": role_name,
                       "exec_idempotency_key": idem_key, "exec_spec_sha256": reconcile_sha,
                       "exec_deadline_epoch_s": rec_deadline, "exec_domain_key": domain_key,
+                      **({"exec_client_label": rec_label} if rec_label else {}),
                       "session": session_id, "work_id": work_id, "runtime_id": "floor/" + session_id, "url": ENDPOINT_URL,
                       "seq": 1, "repo": repo, "branch": branch, "base": base, "agent": args.agent, "priority_class": pclass,
                       **({"preview": True} if preview else {}),
@@ -1034,6 +1040,10 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
                 raise D["Refusal"]("refused: launch inputs changed for existing submission key %s (spec_digest_mismatch); nothing was sent" % idem_key)
             try:
                 candidate = _build_spec(int(saved_deadline))
+                saved_label = str(existing.get("exec_client_label") or "")
+                if saved_label:
+                    candidate = dict(candidate)
+                    candidate["client_label"] = saved_label
             except (CodecError, FloorError, OSError) as err:
                 raise D["Refusal"]("refused: could not verify existing launch spec (%s); nothing was sent" % scrub(err, 120)) from None
             if canonical_spec_sha256(candidate) != saved_sha:
@@ -1083,27 +1093,41 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
             raw_facts = COMMISSION_FACTS_PROVIDER(name, repo, spec) or {}
             base_params = _build_commission_check_params(spec, raw_facts, int(stamp))
             mandate_facts = raw_facts.get("mandate")
-            if isinstance(mandate_facts, dict):
+            require_mandate = (
+                isinstance(mandate_facts, dict)
+                or bool(raw_facts.get("require_mandate"))
+                or MANDATE_EVENTS_PROVIDER is not None
+                or (env_of().get("CW_FLOOR_REQUIRE_MANDATE") or "").strip().lower() in ("1", "true", "yes")
+            )
+            if require_mandate:
+                target_env, target_tenant = _resolve_target_floor_env_and_tenant(env_of())
+                mf = mandate_facts if isinstance(mandate_facts, dict) else {}
                 limits = spec.get("limits") or {}
                 deleg = spec.get("delegation") or {}
                 target = spec.get("target") or {}
+                brief_obj = spec.get("brief")
+                brief_bytes = (
+                    int(brief_obj.get("bytes") or 0)
+                    if isinstance(brief_obj, dict)
+                    else len(str(brief_obj or "").encode("utf-8"))
+                )
                 m_params = {
-                    "lookup": str(mandate_facts.get("lookup") or "absent"),
-                    "events": list(mandate_facts.get("events") or []),
-                    "mandate_id": str(mandate_facts.get("mandate_id") or ""),
-                    "grant_version": int(mandate_facts.get("grant_version") or 0),
-                    "commissioner_id": str(mandate_facts.get("commissioner_id") or ""),
-                    "mode_chooser_id": str(mandate_facts.get("mode_chooser_id") or ""),
-                    "action_held": bool(mandate_facts.get("action_held", False)),
-                    "requested_goal_rev": str(mandate_facts.get("requested_goal_rev") or ""),
-                    "requested_tenant_id": str(mandate_facts.get("requested_tenant_id") or ""),
-                    "requested_environment": str(mandate_facts.get("requested_environment") or ""),
+                    "lookup": str(mf.get("lookup") or "absent"),
+                    "events": list(mf.get("events") or []),
+                    "mandate_id": str(mf.get("mandate_id") or ""),
+                    "grant_version": int(mf.get("grant_version") or 0),
+                    "commissioner_id": str(mf.get("commissioner_id") or ""),
+                    "mode_chooser_id": str(mf.get("mode_chooser_id") or ""),
+                    "action_held": bool(mf.get("action_held", False)),
+                    "requested_goal_rev": str(mf.get("requested_goal_rev") or ""),
+                    "requested_tenant_id": target_tenant,
+                    "requested_environment": target_env,
                     "requested_repo": str(target.get("repo") or repo or ""),
                     "requested_source_ref": str(target.get("ref") or ""),
                     "requested_deadline_epoch_s": int(limits.get("deadline_epoch_s") or 0),
                     "requested_timeout_seconds": int(limits.get("timeout_seconds") or 0),
                     "requested_seats": int(limits.get("max_seats") or 1),
-                    "requested_brief_bytes": int(len((spec.get("brief") or "").encode("utf-8"))),
+                    "requested_brief_bytes": brief_bytes,
                     "requested_deleg_depth": int(deleg.get("max_depth") or 0),
                     "requested_deleg_children": int(deleg.get("max_children") or 0),
                     "base": base_params,
@@ -1121,9 +1145,9 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
             out_code = str(rec_dec.get("error_code") or ref_code)
             raise D["Refusal"]("refused: commissioning refused (%s); nothing was sent" % scrub(out_code, 80))
         if pre_comm.get("mandate_id") and int(pre_comm.get("grant_version") or 0) > 0:
-            # Stamp opaque approval reference in client_label (stored & returned by Floor, never interpreted).
+            # Stamp opaque approval reference in client_label (matches workspec _LABEL_RE ^[A-Za-z0-9._-]{0,64}$).
             spec = dict(spec)
-            spec["client_label"] = "%s:%d" % (pre_comm["mandate_id"], int(pre_comm["grant_version"]))
+            spec["client_label"] = "%s.v%d" % (pre_comm["mandate_id"], int(pre_comm["grant_version"]))
             spec_sha256 = canonical_spec_sha256(spec)
         try:
             spec, spec_sha256 = _load_or_save_exec_spec(
@@ -1196,9 +1220,11 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
     if work_id:
         _record_exec_spec_work_id(state, domain_key, work_id)
 
+    spec_label = str(spec.get("client_label") or "")
     record = {"worker": name, "backend": "floor", "exec_transport": exec_mode, "exec_role": role_name,
               "exec_idempotency_key": idem_key, "exec_spec_sha256": spec_sha256,
               "exec_deadline_epoch_s": int(spec["limits"]["deadline_epoch_s"]), "exec_domain_key": domain_key,
+              **({"exec_client_label": spec_label} if spec_label else {}),
               "session": session_id, "work_id": work_id, "runtime_id": "floor/" + session_id, "url": ENDPOINT_URL,
               "seq": 1, "repo": repo, "branch": branch, "base": base, "agent": args.agent, "priority_class": pclass,
               **({"preview": True} if preview else {}),
@@ -1634,6 +1660,137 @@ def _acp_floor(args, runner, now):
         os.execvp(bin_path, argv)
     except OSError as err:
         raise LaunchError("cannot exec %s for %s (%s): %s" % (bin_path, args.name, sid, scrub(err, 80))) from None
+
+MANDATE_EVENTS_PROVIDER = None  # seam: callable(record, env) -> {'lookup': ..., 'events': ...}
+
+_MANDATE_EVENT_BLOCK_RE = re.compile(r"```fleet-mandate-event\s*\n(.*?)\n```", re.DOTALL)
+_ASSESSMENT_BLOCK_RE = re.compile(r"```fleet-assessment\s*\n(.*?)\n```", re.DOTALL)
+_REV_LINE_RE = re.compile(r"^\s*(goal_rev|plan_rev|criteria_rev|delivery_rev)\s*:\s*([A-Za-z0-9._:/-]{1,128})\s*$", re.MULTILINE)
+
+
+def _resolve_target_floor_env_and_tenant(env=None):
+    """Derive target Floor (environment, tenant_id) strictly from transport/Floor config,
+    NEVER from approval facts. Unknown values return '' so Lean refuses fail-closed."""
+    src = env_of() if env is None else env
+    target_env = (src.get("CW_FLOOR_ENVIRONMENT") or src.get("FLOOR_ENVIRONMENT") or "").strip().lower()
+    if not target_env:
+        base_url = (src.get("CW_FLOOR_EXEC_BASE_URL") or src.get("FLOOR_URL") or "").strip().lower()
+        if "-stg." in base_url or "-stg/" in base_url:
+            target_env = "staging"
+    target_tenant = (src.get("CW_FLOOR_TENANT_ID") or src.get("FLOOR_TENANT_ID") or "").strip()
+    return target_env, target_tenant
+
+
+def _parse_client_label_mandate(label):
+    """Parse '<mandate_id>.v<grant_version>' from client_label; returns (mandate_id, version) or ('', 0)."""
+    raw = str(label or "").strip()
+    if ".v" not in raw:
+        return "", 0
+    mid, _, ver_s = raw.rpartition(".v")
+    if not mid or not ver_s.isdigit() or int(ver_s) <= 0:
+        return "", 0
+    return mid, int(ver_s)
+
+
+def format_mandate_issue_comment(event):
+    """Format a mandate `issued` or `withdrawn` event as a Markdown issue comment block."""
+    if not isinstance(event, dict) or event.get("kind") not in ("issued", "withdrawn"):
+        raise ValueError("mandate event must be a dict with kind 'issued' or 'withdrawn'")
+    payload = json.dumps(event, sort_keys=True, indent=2)
+    return "```fleet-mandate-event\n%s\n```\n" % payload
+
+
+def parse_mandate_issue_comments(comments, *, expected_comment_authors=None):
+    """Parse append-only mandate events from GitHub issue comments (fail-closed).
+    Returns {'lookup': 'present'|'absent'|'unreadable', 'events': [...]}.
+    Any unreadable source or malformed fleet-mandate-event block returns lookup='unreadable'."""
+    if comments is None or not isinstance(comments, list):
+        return {"lookup": "unreadable", "events": []}
+    allowed = None
+    if expected_comment_authors is not None:
+        allowed = {str(a).strip().lower() for a in expected_comment_authors if str(a).strip()}
+    events = []
+    for item in comments:
+        if not isinstance(item, dict):
+            return {"lookup": "unreadable", "events": []}
+        author = str(item.get("author") or "").strip().lower()
+        if allowed is not None and author not in allowed:
+            continue
+        body = item.get("body")
+        if not isinstance(body, str):
+            return {"lookup": "unreadable", "events": []}
+        for match in _MANDATE_EVENT_BLOCK_RE.finditer(body):
+            try:
+                ev = json.loads(match.group(1))
+            except ValueError:
+                return {"lookup": "unreadable", "events": []}
+            if not isinstance(ev, dict) or ev.get("kind") not in ("issued", "withdrawn"):
+                return {"lookup": "unreadable", "events": []}
+            if ev["kind"] == "issued" and not isinstance(ev.get("record"), dict):
+                return {"lookup": "unreadable", "events": []}
+            if ev["kind"] == "withdrawn" and (not isinstance(ev.get("mandate_id"), str) or not isinstance(ev.get("grant_version"), int)):
+                return {"lookup": "unreadable", "events": []}
+            events.append(ev)
+    if not events:
+        return {"lookup": "absent", "events": []}
+    return {"lookup": "present", "events": events}
+
+
+def _markdown_section_text(body, headings):
+    """Extract normalized text under the first matching Markdown H2 heading, or '' if absent."""
+    lines = (body or "").splitlines()
+    wanted = {h.strip().lower() for h in headings}
+    collecting = False
+    buf = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("## "):
+            if collecting:
+                break
+            if stripped[3:].strip().lower() in wanted:
+                collecting = True
+            continue
+        if collecting:
+            buf.append(line.rstrip())
+    return "\n".join(buf).strip()
+
+
+def extract_exact_plan_revisions(issue_body, *, comments=None):
+    """Read exact goal_rev, plan_rev, criteria_rev, delivery_rev from an issue body.
+    Uses explicit `<key>: <rev>` lines when present; otherwise hashes the exact Markdown
+    section (`## Goal`, `## Plan`, `## Criteria`/`## Done when`, `## Delivery`) with sha256
+    so any change to the plan text produces a new revision. Missing sections return ''."""
+    if not isinstance(issue_body, str):
+        return {"goal_rev": "", "plan_rev": "", "criteria_rev": "", "delivery_rev": "", "assessment": None}
+    revs = {}
+    for m in _REV_LINE_RE.finditer(issue_body):
+        revs[m.group(1)] = m.group(2)
+    section_map = {
+        "goal_rev": ("goal", "intent"),
+        "plan_rev": ("plan",),
+        "criteria_rev": ("criteria", "done when"),
+        "delivery_rev": ("delivery",),
+    }
+    for key, headings in section_map.items():
+        if key not in revs:
+            sec = _markdown_section_text(issue_body, headings)
+            revs[key] = ("sha256:" + hashlib.sha256(sec.encode("utf-8")).hexdigest()[:16]) if sec else ""
+    assessment = None
+    if isinstance(comments, list):
+        for item in comments:
+            if not isinstance(item, dict) or not isinstance(item.get("body"), str):
+                continue
+            for match in _ASSESSMENT_BLOCK_RE.finditer(item["body"]):
+                try:
+                    parsed = json.loads(match.group(1))
+                except ValueError:
+                    assessment = None
+                    continue
+                if isinstance(parsed, dict):
+                    assessment = parsed
+    revs["assessment"] = assessment
+    return revs
+
 
 def reconcile_mandate_running_work(record, *, lookup, events, mandate_id, grant_version, now_epoch_s, transport, save_record=None):
     """Evaluate running work against compiled Lean `exec.mandate_running_action` and drive
@@ -3679,8 +3836,61 @@ class ExecSupervisorRunner:
             self._report_disabled(engine, "stale_supervisor_generation")
             summary["disabled"] = True
             summary["reason"] = self._disabled_reason
+        # Step 4: Reconcile active mandate-bound Floor jobs against governance approval events
+        # and retry Floor cancellation until Floor confirms terminal state.
+        if time.monotonic() < tick_deadline:
+            summary["mandate_reconciled"] = self._reconcile_mandate_works(exec_transport, source, int(time.time()))
         summary["enabled"] = True
         return summary
+
+    def _reconcile_mandate_works(self, exec_transport, source, now_epoch_s):
+        """Scan active exec_transport=http records carrying an approval client_label and drive
+        compiled-Lean `exec.mandate_running_action` + Floor cancel retries."""
+        provider = MANDATE_EVENTS_PROVIDER
+        comments_file = (source.get("CW_MANDATE_COMMENTS_FILE") or "").strip()
+        if provider is None and not comments_file:
+            return []
+        records_dir = os.path.join(self.state_dir, "cloud")
+        if not os.path.isdir(records_dir):
+            return []
+        results = []
+        for fname in sorted(os.listdir(records_dir)):
+            if not fname.endswith(".json"):
+                continue
+            rpath = os.path.join(records_dir, fname)
+            rec = _read_safe_json_obj(rpath, max_bytes=65536)
+            if not isinstance(rec, dict) or not is_exec_http(rec):
+                continue
+            mid, ver = _parse_client_label_mandate(rec.get("exec_client_label"))
+            if not mid or ver <= 0:
+                continue
+            if str(rec.get("exec_cancel_state") or "") in ("cancelled", "terminal_preserved"):
+                continue
+            try:
+                if provider is not None:
+                    m_state = provider(rec, source)
+                else:
+                    raw_comments = json.loads(Path(comments_file).read_text(encoding="utf-8"))
+                    m_state = parse_mandate_issue_comments(raw_comments)
+                lookup = str((m_state or {}).get("lookup") or "unreadable")
+                events = list((m_state or {}).get("events") or [])
+            except Exception:
+                lookup, events = "unreadable", []
+            try:
+                out = reconcile_mandate_running_work(
+                    rec,
+                    lookup=lookup,
+                    events=events,
+                    mandate_id=mid,
+                    grant_version=ver,
+                    now_epoch_s=now_epoch_s,
+                    transport=exec_transport,
+                    save_record=lambda updated, p=rpath: _write_private(p, json.dumps(updated, sort_keys=True)),
+                )
+                results.append({"worker": rec.get("worker"), "mandate_id": mid, "grant_version": ver, "confirmed": out["confirmed"], "issue_cancel": out["action"]["issue_cancel"]})
+            except Exception as err:
+                print("exec_supervisor: mandate reconcile failed for %s (%s)" % (scrub(rec.get("worker"), 40), scrub(err, 120)), file=sys.stderr)
+        return results
 
 def close_exec_supervisor(engine):
     """Release any held `ExecSupervisorRunner` lock attached to `engine`."""
