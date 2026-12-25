@@ -1394,6 +1394,47 @@
       }
     },
     {
+      "id": "observe-unavailable-lookup-is-unknown",
+      "method": "exec.observe_state",
+      "params": {
+        "lookup_status": "unavailable",
+        "platform_state": "",
+        "has_receipt": false
+      },
+      "expected": {
+        "status_word": "unknown",
+        "is_terminal": false
+      }
+    },
+    {
+      "id": "observe-rejected-lookup-is-terminal",
+      "method": "exec.observe_state",
+      "params": {
+        "lookup_status": "rejected",
+        "platform_state": "rejected",
+        "has_receipt": false
+      },
+      "expected": {
+        "status_word": "rejected",
+        "is_terminal": true
+      }
+    },
+    {
+      "id": "observe-receipt-wins-over-rejected-lookup",
+      "method": "exec.observe_state",
+      "params": {
+        "lookup_status": "rejected",
+        "platform_state": "rejected",
+        "has_receipt": true,
+        "receipt_terminal_state": "done",
+        "receipt_proof_satisfied": true
+      },
+      "expected": {
+        "status_word": "finished",
+        "is_terminal": true
+      }
+    },
+    {
       "id": "artifact-read-allowed-bound-supervisor",
       "method": "exec.artifact_read_auth",
       "params": {
@@ -1840,6 +1881,1955 @@
         "decision": "reject",
         "domain_key": "",
         "error_code": "landing_gate_bypass_forbidden"
+      }
+    },
+    {
+      "id": "com_01_valid_report_eligible",
+      "method": "exec.commission_check",
+      "params": {
+        "authenticated_principal_id": "principal-1",
+        "approver_id": "principal-1",
+        "author_id": "author-1",
+        "assessor_id": "assessor-1",
+        "approval_id": "appr-1",
+        "assessment_id": "asmt-1",
+        "approved_assessment_id": "asmt-1",
+        "approval_revoked": false,
+        "approval_expires_epoch_s": 2000000000,
+        "now_epoch_s": 1900000000,
+        "assessment_verdict": "pass",
+        "requested_deliverable_rev": "deliv-rev-1",
+        "approved_deliverable_rev": "deliv-rev-1",
+        "assessed_deliverable_rev": "deliv-rev-1",
+        "requested_plan_rev": "plan-rev-1",
+        "approved_plan_rev": "plan-rev-1",
+        "assessed_plan_rev": "plan-rev-1",
+        "requested_criteria_rev": "crit-rev-1",
+        "approved_criteria_rev": "crit-rev-1",
+        "assessed_criteria_rev": "crit-rev-1",
+        "deliverable_kind": "report",
+        "repo_landing_available": false,
+        "effect_class": "artifact_only",
+        "repo_access": "read",
+        "landing_policy": "none",
+        "proof_requirement": "turn_evidence",
+        "delegation_enabled": false,
+        "delegation_supported": false,
+        "selected_branch": "",
+        "selected_landing_destination": ""
+      },
+      "expected": {
+        "eligible": true,
+        "error_code": ""
+      }
+    },
+    {
+      "id": "com_02_required_landed_code_unavailable_refused",
+      "method": "exec.commission_check",
+      "params": {
+        "authenticated_principal_id": "principal-1",
+        "approver_id": "principal-1",
+        "author_id": "author-1",
+        "assessor_id": "assessor-1",
+        "approval_id": "appr-1",
+        "assessment_id": "asmt-1",
+        "approved_assessment_id": "asmt-1",
+        "approval_revoked": false,
+        "approval_expires_epoch_s": 2000000000,
+        "now_epoch_s": 1900000000,
+        "assessment_verdict": "pass",
+        "requested_deliverable_rev": "deliv-rev-1",
+        "approved_deliverable_rev": "deliv-rev-1",
+        "assessed_deliverable_rev": "deliv-rev-1",
+        "requested_plan_rev": "plan-rev-1",
+        "approved_plan_rev": "plan-rev-1",
+        "assessed_plan_rev": "plan-rev-1",
+        "requested_criteria_rev": "crit-rev-1",
+        "approved_criteria_rev": "crit-rev-1",
+        "assessed_criteria_rev": "crit-rev-1",
+        "deliverable_kind": "required_landed_code",
+        "repo_landing_available": false,
+        "effect_class": "artifact_only",
+        "repo_access": "read",
+        "landing_policy": "none",
+        "proof_requirement": "turn_evidence",
+        "delegation_enabled": false,
+        "delegation_supported": false,
+        "selected_branch": "",
+        "selected_landing_destination": ""
+      },
+      "expected": {
+        "eligible": false,
+        "error_code": "required_landed_code_unavailable"
+      }
+    },
+    {
+      "id": "com_03_contradictory_proof_report_with_landed_commit",
+      "method": "exec.commission_check",
+      "params": {
+        "authenticated_principal_id": "principal-1",
+        "approver_id": "principal-1",
+        "author_id": "author-1",
+        "assessor_id": "assessor-1",
+        "approval_id": "appr-1",
+        "assessment_id": "asmt-1",
+        "approved_assessment_id": "asmt-1",
+        "approval_revoked": false,
+        "approval_expires_epoch_s": 2000000000,
+        "now_epoch_s": 1900000000,
+        "assessment_verdict": "pass",
+        "requested_deliverable_rev": "deliv-rev-1",
+        "approved_deliverable_rev": "deliv-rev-1",
+        "assessed_deliverable_rev": "deliv-rev-1",
+        "requested_plan_rev": "plan-rev-1",
+        "approved_plan_rev": "plan-rev-1",
+        "assessed_plan_rev": "plan-rev-1",
+        "requested_criteria_rev": "crit-rev-1",
+        "approved_criteria_rev": "crit-rev-1",
+        "assessed_criteria_rev": "crit-rev-1",
+        "deliverable_kind": "report",
+        "repo_landing_available": false,
+        "effect_class": "artifact_only",
+        "repo_access": "read",
+        "landing_policy": "none",
+        "proof_requirement": "landed_commit",
+        "delegation_enabled": false,
+        "delegation_supported": false,
+        "selected_branch": "",
+        "selected_landing_destination": ""
+      },
+      "expected": {
+        "eligible": false,
+        "error_code": "contradictory_proof"
+      }
+    },
+    {
+      "id": "com_04_workspace_only_coding_refused",
+      "method": "exec.commission_check",
+      "params": {
+        "authenticated_principal_id": "principal-1",
+        "approver_id": "principal-1",
+        "author_id": "author-1",
+        "assessor_id": "assessor-1",
+        "approval_id": "appr-1",
+        "assessment_id": "asmt-1",
+        "approved_assessment_id": "asmt-1",
+        "approval_revoked": false,
+        "approval_expires_epoch_s": 2000000000,
+        "now_epoch_s": 1900000000,
+        "assessment_verdict": "pass",
+        "requested_deliverable_rev": "deliv-rev-1",
+        "approved_deliverable_rev": "deliv-rev-1",
+        "assessed_deliverable_rev": "deliv-rev-1",
+        "requested_plan_rev": "plan-rev-1",
+        "approved_plan_rev": "plan-rev-1",
+        "assessed_plan_rev": "plan-rev-1",
+        "requested_criteria_rev": "crit-rev-1",
+        "approved_criteria_rev": "crit-rev-1",
+        "assessed_criteria_rev": "crit-rev-1",
+        "deliverable_kind": "report",
+        "repo_landing_available": false,
+        "effect_class": "workspace_write",
+        "repo_access": "write",
+        "landing_policy": "none",
+        "proof_requirement": "turn_evidence",
+        "delegation_enabled": false,
+        "delegation_supported": false,
+        "selected_branch": "work/x",
+        "selected_landing_destination": ""
+      },
+      "expected": {
+        "eligible": false,
+        "error_code": "workspace_only_coding_refused"
+      }
+    },
+    {
+      "id": "com_05_revoked_approval_refused",
+      "method": "exec.commission_check",
+      "params": {
+        "authenticated_principal_id": "principal-1",
+        "approver_id": "principal-1",
+        "author_id": "author-1",
+        "assessor_id": "assessor-1",
+        "approval_id": "appr-1",
+        "assessment_id": "asmt-1",
+        "approved_assessment_id": "asmt-1",
+        "approval_revoked": true,
+        "approval_expires_epoch_s": 2000000000,
+        "now_epoch_s": 1900000000,
+        "assessment_verdict": "pass",
+        "requested_deliverable_rev": "deliv-rev-1",
+        "approved_deliverable_rev": "deliv-rev-1",
+        "assessed_deliverable_rev": "deliv-rev-1",
+        "requested_plan_rev": "plan-rev-1",
+        "approved_plan_rev": "plan-rev-1",
+        "assessed_plan_rev": "plan-rev-1",
+        "requested_criteria_rev": "crit-rev-1",
+        "approved_criteria_rev": "crit-rev-1",
+        "assessed_criteria_rev": "crit-rev-1",
+        "deliverable_kind": "report",
+        "repo_landing_available": false,
+        "effect_class": "artifact_only",
+        "repo_access": "read",
+        "landing_policy": "none",
+        "proof_requirement": "turn_evidence",
+        "delegation_enabled": false,
+        "delegation_supported": false,
+        "selected_branch": "",
+        "selected_landing_destination": ""
+      },
+      "expected": {
+        "eligible": false,
+        "error_code": "approval_revoked"
+      }
+    },
+    {
+      "id": "com_06_stale_approval_refused",
+      "method": "exec.commission_check",
+      "params": {
+        "authenticated_principal_id": "principal-1",
+        "approver_id": "principal-1",
+        "author_id": "author-1",
+        "assessor_id": "assessor-1",
+        "approval_id": "appr-1",
+        "assessment_id": "asmt-1",
+        "approved_assessment_id": "asmt-1",
+        "approval_revoked": false,
+        "approval_expires_epoch_s": 1900000000,
+        "now_epoch_s": 1900000000,
+        "assessment_verdict": "pass",
+        "requested_deliverable_rev": "deliv-rev-1",
+        "approved_deliverable_rev": "deliv-rev-1",
+        "assessed_deliverable_rev": "deliv-rev-1",
+        "requested_plan_rev": "plan-rev-1",
+        "approved_plan_rev": "plan-rev-1",
+        "assessed_plan_rev": "plan-rev-1",
+        "requested_criteria_rev": "crit-rev-1",
+        "approved_criteria_rev": "crit-rev-1",
+        "assessed_criteria_rev": "crit-rev-1",
+        "deliverable_kind": "report",
+        "repo_landing_available": false,
+        "effect_class": "artifact_only",
+        "repo_access": "read",
+        "landing_policy": "none",
+        "proof_requirement": "turn_evidence",
+        "delegation_enabled": false,
+        "delegation_supported": false,
+        "selected_branch": "",
+        "selected_landing_destination": ""
+      },
+      "expected": {
+        "eligible": false,
+        "error_code": "approval_stale"
+      }
+    },
+    {
+      "id": "com_07_criteria_revision_mismatch_refused",
+      "method": "exec.commission_check",
+      "params": {
+        "authenticated_principal_id": "principal-1",
+        "approver_id": "principal-1",
+        "author_id": "author-1",
+        "assessor_id": "assessor-1",
+        "approval_id": "appr-1",
+        "assessment_id": "asmt-1",
+        "approved_assessment_id": "asmt-1",
+        "approval_revoked": false,
+        "approval_expires_epoch_s": 2000000000,
+        "now_epoch_s": 1900000000,
+        "assessment_verdict": "pass",
+        "requested_deliverable_rev": "deliv-rev-1",
+        "approved_deliverable_rev": "deliv-rev-1",
+        "assessed_deliverable_rev": "deliv-rev-1",
+        "requested_plan_rev": "plan-rev-1",
+        "approved_plan_rev": "plan-rev-1",
+        "assessed_plan_rev": "plan-rev-1",
+        "requested_criteria_rev": "crit-rev-1",
+        "approved_criteria_rev": "crit-rev-old",
+        "assessed_criteria_rev": "crit-rev-1",
+        "deliverable_kind": "report",
+        "repo_landing_available": false,
+        "effect_class": "artifact_only",
+        "repo_access": "read",
+        "landing_policy": "none",
+        "proof_requirement": "turn_evidence",
+        "delegation_enabled": false,
+        "delegation_supported": false,
+        "selected_branch": "",
+        "selected_landing_destination": ""
+      },
+      "expected": {
+        "eligible": false,
+        "error_code": "criteria_revision_mismatch"
+      }
+    },
+    {
+      "id": "com_08_unsupported_delegation_refused",
+      "method": "exec.commission_check",
+      "params": {
+        "authenticated_principal_id": "principal-1",
+        "approver_id": "principal-1",
+        "author_id": "author-1",
+        "assessor_id": "assessor-1",
+        "approval_id": "appr-1",
+        "assessment_id": "asmt-1",
+        "approved_assessment_id": "asmt-1",
+        "approval_revoked": false,
+        "approval_expires_epoch_s": 2000000000,
+        "now_epoch_s": 1900000000,
+        "assessment_verdict": "pass",
+        "requested_deliverable_rev": "deliv-rev-1",
+        "approved_deliverable_rev": "deliv-rev-1",
+        "assessed_deliverable_rev": "deliv-rev-1",
+        "requested_plan_rev": "plan-rev-1",
+        "approved_plan_rev": "plan-rev-1",
+        "assessed_plan_rev": "plan-rev-1",
+        "requested_criteria_rev": "crit-rev-1",
+        "approved_criteria_rev": "crit-rev-1",
+        "assessed_criteria_rev": "crit-rev-1",
+        "deliverable_kind": "report",
+        "repo_landing_available": false,
+        "effect_class": "artifact_only",
+        "repo_access": "read",
+        "landing_policy": "none",
+        "proof_requirement": "turn_evidence",
+        "delegation_enabled": true,
+        "delegation_supported": false,
+        "selected_branch": "",
+        "selected_landing_destination": ""
+      },
+      "expected": {
+        "eligible": false,
+        "error_code": "unsupported_delegation"
+      }
+    },
+    {
+      "id": "com_09_approver_principal_mismatch_refused",
+      "method": "exec.commission_check",
+      "params": {
+        "authenticated_principal_id": "principal-1",
+        "approver_id": "principal-other",
+        "author_id": "author-1",
+        "assessor_id": "assessor-1",
+        "approval_id": "appr-1",
+        "assessment_id": "asmt-1",
+        "approved_assessment_id": "asmt-1",
+        "approval_revoked": false,
+        "approval_expires_epoch_s": 2000000000,
+        "now_epoch_s": 1900000000,
+        "assessment_verdict": "pass",
+        "requested_deliverable_rev": "deliv-rev-1",
+        "approved_deliverable_rev": "deliv-rev-1",
+        "assessed_deliverable_rev": "deliv-rev-1",
+        "requested_plan_rev": "plan-rev-1",
+        "approved_plan_rev": "plan-rev-1",
+        "assessed_plan_rev": "plan-rev-1",
+        "requested_criteria_rev": "crit-rev-1",
+        "approved_criteria_rev": "crit-rev-1",
+        "assessed_criteria_rev": "crit-rev-1",
+        "deliverable_kind": "report",
+        "repo_landing_available": false,
+        "effect_class": "artifact_only",
+        "repo_access": "read",
+        "landing_policy": "none",
+        "proof_requirement": "turn_evidence",
+        "delegation_enabled": false,
+        "delegation_supported": false,
+        "selected_branch": "",
+        "selected_landing_destination": ""
+      },
+      "expected": {
+        "eligible": false,
+        "error_code": "approver_principal_mismatch"
+      }
+    },
+    {
+      "id": "com_10_assessor_not_independent_refused",
+      "method": "exec.commission_check",
+      "params": {
+        "authenticated_principal_id": "principal-1",
+        "approver_id": "principal-1",
+        "author_id": "author-1",
+        "assessor_id": "author-1",
+        "approval_id": "appr-1",
+        "assessment_id": "asmt-1",
+        "approved_assessment_id": "asmt-1",
+        "approval_revoked": false,
+        "approval_expires_epoch_s": 2000000000,
+        "now_epoch_s": 1900000000,
+        "assessment_verdict": "pass",
+        "requested_deliverable_rev": "deliv-rev-1",
+        "approved_deliverable_rev": "deliv-rev-1",
+        "assessed_deliverable_rev": "deliv-rev-1",
+        "requested_plan_rev": "plan-rev-1",
+        "approved_plan_rev": "plan-rev-1",
+        "assessed_plan_rev": "plan-rev-1",
+        "requested_criteria_rev": "crit-rev-1",
+        "approved_criteria_rev": "crit-rev-1",
+        "assessed_criteria_rev": "crit-rev-1",
+        "deliverable_kind": "report",
+        "repo_landing_available": false,
+        "effect_class": "artifact_only",
+        "repo_access": "read",
+        "landing_policy": "none",
+        "proof_requirement": "turn_evidence",
+        "delegation_enabled": false,
+        "delegation_supported": false,
+        "selected_branch": "",
+        "selected_landing_destination": ""
+      },
+      "expected": {
+        "eligible": false,
+        "error_code": "assessor_not_independent"
+      }
+    },
+    {
+      "id": "adm_local_pre_send_rejected_from_not_submitted",
+      "method": "exec.admission_step",
+      "params": {
+        "state": "not_submitted",
+        "stored_spec_sha256": "",
+        "stored_work_id": "",
+        "event": "local_pre_send_rejected",
+        "error_code": "required_landed_code_unavailable"
+      },
+      "expected": {
+        "next_state": "rejected",
+        "action": "reject",
+        "error_code": "required_landed_code_unavailable",
+        "work_id": "",
+        "allow_new_execution": false
+      }
+    },
+    {
+      "id": "adm_local_pre_send_rejected_blocked_from_transport_queued",
+      "method": "exec.admission_step",
+      "params": {
+        "state": "transport_queued",
+        "stored_spec_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "stored_work_id": "",
+        "event": "local_pre_send_rejected",
+        "error_code": "approval_revoked"
+      },
+      "expected": {
+        "next_state": "transport_queued",
+        "action": "reject",
+        "error_code": "invalid_state_transition",
+        "work_id": "",
+        "allow_new_execution": false
+      }
+    },
+    {
+      "id": "com_11_report_verify_verdict_contradictory_refused",
+      "method": "exec.commission_check",
+      "params": {
+        "authenticated_principal_id": "principal-1",
+        "approver_id": "principal-1",
+        "author_id": "author-1",
+        "assessor_id": "assessor-1",
+        "approval_id": "appr-1",
+        "assessment_id": "asmt-1",
+        "approved_assessment_id": "asmt-1",
+        "approval_revoked": false,
+        "approval_expires_epoch_s": 2000000000,
+        "now_epoch_s": 1900000000,
+        "assessment_verdict": "pass",
+        "requested_deliverable_rev": "deliv-rev-1",
+        "approved_deliverable_rev": "deliv-rev-1",
+        "assessed_deliverable_rev": "deliv-rev-1",
+        "requested_plan_rev": "plan-rev-1",
+        "approved_plan_rev": "plan-rev-1",
+        "assessed_plan_rev": "plan-rev-1",
+        "requested_criteria_rev": "crit-rev-1",
+        "approved_criteria_rev": "crit-rev-1",
+        "assessed_criteria_rev": "crit-rev-1",
+        "deliverable_kind": "report",
+        "repo_landing_available": false,
+        "effect_class": "artifact_only",
+        "repo_access": "read",
+        "landing_policy": "none",
+        "proof_requirement": "verify_verdict",
+        "delegation_enabled": false,
+        "delegation_supported": false,
+        "selected_branch": "",
+        "selected_landing_destination": ""
+      },
+      "expected": {
+        "eligible": false,
+        "error_code": "contradictory_proof"
+      }
+    },
+    {
+      "id": "com_12_report_verify_only_landing_contradictory_refused",
+      "method": "exec.commission_check",
+      "params": {
+        "authenticated_principal_id": "principal-1",
+        "approver_id": "principal-1",
+        "author_id": "author-1",
+        "assessor_id": "assessor-1",
+        "approval_id": "appr-1",
+        "assessment_id": "asmt-1",
+        "approved_assessment_id": "asmt-1",
+        "approval_revoked": false,
+        "approval_expires_epoch_s": 2000000000,
+        "now_epoch_s": 1900000000,
+        "assessment_verdict": "pass",
+        "requested_deliverable_rev": "deliv-rev-1",
+        "approved_deliverable_rev": "deliv-rev-1",
+        "assessed_deliverable_rev": "deliv-rev-1",
+        "requested_plan_rev": "plan-rev-1",
+        "approved_plan_rev": "plan-rev-1",
+        "assessed_plan_rev": "plan-rev-1",
+        "requested_criteria_rev": "crit-rev-1",
+        "approved_criteria_rev": "crit-rev-1",
+        "assessed_criteria_rev": "crit-rev-1",
+        "deliverable_kind": "report",
+        "repo_landing_available": false,
+        "effect_class": "artifact_only",
+        "repo_access": "read",
+        "landing_policy": "verify_only",
+        "proof_requirement": "turn_evidence",
+        "delegation_enabled": false,
+        "delegation_supported": false,
+        "selected_branch": "",
+        "selected_landing_destination": ""
+      },
+      "expected": {
+        "eligible": false,
+        "error_code": "contradictory_proof"
+      }
+    },
+    {
+      "id": "com_13_report_nonempty_branch_contradictory_refused",
+      "method": "exec.commission_check",
+      "params": {
+        "authenticated_principal_id": "principal-1",
+        "approver_id": "principal-1",
+        "author_id": "author-1",
+        "assessor_id": "assessor-1",
+        "approval_id": "appr-1",
+        "assessment_id": "asmt-1",
+        "approved_assessment_id": "asmt-1",
+        "approval_revoked": false,
+        "approval_expires_epoch_s": 2000000000,
+        "now_epoch_s": 1900000000,
+        "assessment_verdict": "pass",
+        "requested_deliverable_rev": "deliv-rev-1",
+        "approved_deliverable_rev": "deliv-rev-1",
+        "assessed_deliverable_rev": "deliv-rev-1",
+        "requested_plan_rev": "plan-rev-1",
+        "approved_plan_rev": "plan-rev-1",
+        "assessed_plan_rev": "plan-rev-1",
+        "requested_criteria_rev": "crit-rev-1",
+        "approved_criteria_rev": "crit-rev-1",
+        "assessed_criteria_rev": "crit-rev-1",
+        "deliverable_kind": "report",
+        "repo_landing_available": false,
+        "effect_class": "artifact_only",
+        "repo_access": "read",
+        "landing_policy": "none",
+        "proof_requirement": "turn_evidence",
+        "delegation_enabled": false,
+        "delegation_supported": false,
+        "selected_branch": "work/x",
+        "selected_landing_destination": ""
+      },
+      "expected": {
+        "eligible": false,
+        "error_code": "contradictory_proof"
+      }
+    },
+    {
+      "id": "com_14_report_nonempty_dest_contradictory_refused",
+      "method": "exec.commission_check",
+      "params": {
+        "authenticated_principal_id": "principal-1",
+        "approver_id": "principal-1",
+        "author_id": "author-1",
+        "assessor_id": "assessor-1",
+        "approval_id": "appr-1",
+        "assessment_id": "asmt-1",
+        "approved_assessment_id": "asmt-1",
+        "approval_revoked": false,
+        "approval_expires_epoch_s": 2000000000,
+        "now_epoch_s": 1900000000,
+        "assessment_verdict": "pass",
+        "requested_deliverable_rev": "deliv-rev-1",
+        "approved_deliverable_rev": "deliv-rev-1",
+        "assessed_deliverable_rev": "deliv-rev-1",
+        "requested_plan_rev": "plan-rev-1",
+        "approved_plan_rev": "plan-rev-1",
+        "assessed_plan_rev": "plan-rev-1",
+        "requested_criteria_rev": "crit-rev-1",
+        "approved_criteria_rev": "crit-rev-1",
+        "assessed_criteria_rev": "crit-rev-1",
+        "deliverable_kind": "report",
+        "repo_landing_available": false,
+        "effect_class": "artifact_only",
+        "repo_access": "read",
+        "landing_policy": "none",
+        "proof_requirement": "turn_evidence",
+        "delegation_enabled": false,
+        "delegation_supported": false,
+        "selected_branch": "",
+        "selected_landing_destination": "refs/heads/main"
+      },
+      "expected": {
+        "eligible": false,
+        "error_code": "contradictory_proof"
+      }
+    },
+    {
+      "id": "com_15_landed_code_workspace_write_contradictory_refused",
+      "method": "exec.commission_check",
+      "params": {
+        "authenticated_principal_id": "principal-1",
+        "approver_id": "principal-1",
+        "author_id": "author-1",
+        "assessor_id": "assessor-1",
+        "approval_id": "appr-1",
+        "assessment_id": "asmt-1",
+        "approved_assessment_id": "asmt-1",
+        "approval_revoked": false,
+        "approval_expires_epoch_s": 2000000000,
+        "now_epoch_s": 1900000000,
+        "assessment_verdict": "pass",
+        "requested_deliverable_rev": "deliv-rev-1",
+        "approved_deliverable_rev": "deliv-rev-1",
+        "assessed_deliverable_rev": "deliv-rev-1",
+        "requested_plan_rev": "plan-rev-1",
+        "approved_plan_rev": "plan-rev-1",
+        "assessed_plan_rev": "plan-rev-1",
+        "requested_criteria_rev": "crit-rev-1",
+        "approved_criteria_rev": "crit-rev-1",
+        "assessed_criteria_rev": "crit-rev-1",
+        "deliverable_kind": "required_landed_code",
+        "repo_landing_available": true,
+        "effect_class": "workspace_write",
+        "repo_access": "write",
+        "landing_policy": "main_gated",
+        "proof_requirement": "landed_commit",
+        "delegation_enabled": false,
+        "delegation_supported": false,
+        "selected_branch": "work/x",
+        "selected_landing_destination": "refs/heads/main"
+      },
+      "expected": {
+        "eligible": false,
+        "error_code": "contradictory_proof"
+      }
+    },
+    {
+      "id": "com_16_landed_code_exact_contract_eligible",
+      "method": "exec.commission_check",
+      "params": {
+        "authenticated_principal_id": "principal-1",
+        "approver_id": "principal-1",
+        "author_id": "author-1",
+        "assessor_id": "assessor-1",
+        "approval_id": "appr-1",
+        "assessment_id": "asmt-1",
+        "approved_assessment_id": "asmt-1",
+        "approval_revoked": false,
+        "approval_expires_epoch_s": 2000000000,
+        "now_epoch_s": 1900000000,
+        "assessment_verdict": "pass",
+        "requested_deliverable_rev": "deliv-rev-1",
+        "approved_deliverable_rev": "deliv-rev-1",
+        "assessed_deliverable_rev": "deliv-rev-1",
+        "requested_plan_rev": "plan-rev-1",
+        "approved_plan_rev": "plan-rev-1",
+        "assessed_plan_rev": "plan-rev-1",
+        "requested_criteria_rev": "crit-rev-1",
+        "approved_criteria_rev": "crit-rev-1",
+        "assessed_criteria_rev": "crit-rev-1",
+        "deliverable_kind": "required_landed_code",
+        "repo_landing_available": true,
+        "effect_class": "land_gated",
+        "repo_access": "write",
+        "landing_policy": "main_gated",
+        "proof_requirement": "landed_commit",
+        "delegation_enabled": false,
+        "delegation_supported": false,
+        "selected_branch": "work/x",
+        "selected_landing_destination": "refs/heads/main"
+      },
+      "expected": {
+        "eligible": true,
+        "error_code": ""
+      }
+    },
+    {
+      "id": "mnd_01_direct_owner_eligible",
+      "method": "exec.mandate_commission_check",
+      "params": {
+        "lookup": "present",
+        "events": [
+          {
+            "kind": "issued",
+            "record": {
+              "mandate_id": "mnd-example-1",
+              "grant_version": 1,
+              "principal_id": "owner-1",
+              "tenant_id": "tenant-1",
+              "environment": "staging",
+              "goal_rev": "goal-r1",
+              "criteria_rev": "crit-r1",
+              "delivery_rev": "deliv-r1",
+              "deliverable_kind": "required_landed_code",
+              "granted_approve_actor": "owner-1",
+              "granted_commission_actor": "owner-1",
+              "granted_choose_mode_actor": "owner-1",
+              "ceiling": {
+                "effect_class": "land_gated",
+                "repo_access": "write",
+                "landing_policy": "main_gated",
+                "preview_access": "none",
+                "egress_profile": "standard",
+                "github_api_access": "none",
+                "delegation_allowed": false,
+                "remaining_depth": 0,
+                "remaining_children": 0,
+                "min_proof_requirement": "landed_commit",
+                "deadline_epoch_s": 2000,
+                "remaining_timeout_seconds": 900,
+                "remaining_seats": 1,
+                "max_inflight": 1,
+                "current_inflight": 0,
+                "max_brief_bytes": 4096
+              },
+              "allowed_repos": [
+                "acme-org/widget-service"
+              ],
+              "allowed_source_refs": [
+                "refs/heads/main"
+              ],
+              "allowed_landing_destinations": [
+                "refs/heads/main"
+              ]
+            }
+          }
+        ],
+        "mandate_id": "mnd-example-1",
+        "grant_version": 1,
+        "commissioner_id": "owner-1",
+        "mode_chooser_id": "owner-1",
+        "action_held": false,
+        "requested_goal_rev": "goal-r1",
+        "requested_tenant_id": "tenant-1",
+        "requested_environment": "staging",
+        "requested_repo": "acme-org/widget-service",
+        "requested_source_ref": "refs/heads/main",
+        "requested_deadline_epoch_s": 1900,
+        "requested_timeout_seconds": 600,
+        "requested_seats": 1,
+        "requested_brief_bytes": 512,
+        "requested_deleg_depth": 0,
+        "requested_deleg_children": 0,
+        "base": {
+          "authenticated_principal_id": "owner-1",
+          "approver_id": "owner-1",
+          "author_id": "author-1",
+          "assessor_id": "assessor-1",
+          "approval_id": "mnd-example-1:1",
+          "assessment_id": "assess-1",
+          "approved_assessment_id": "assess-1",
+          "approval_revoked": false,
+          "approval_expires_epoch_s": 2000,
+          "now_epoch_s": 1000,
+          "assessment_verdict": "pass",
+          "requested_deliverable_rev": "deliv-r1",
+          "approved_deliverable_rev": "deliv-r1",
+          "assessed_deliverable_rev": "deliv-r1",
+          "requested_plan_rev": "plan-r1",
+          "approved_plan_rev": "plan-r1",
+          "assessed_plan_rev": "plan-r1",
+          "requested_criteria_rev": "crit-r1",
+          "approved_criteria_rev": "crit-r1",
+          "assessed_criteria_rev": "crit-r1",
+          "deliverable_kind": "required_landed_code",
+          "repo_landing_available": true,
+          "effect_class": "land_gated",
+          "repo_access": "write",
+          "landing_policy": "main_gated",
+          "proof_requirement": "landed_commit",
+          "delegation_enabled": false,
+          "delegation_supported": false,
+          "selected_branch": "feat/example",
+          "selected_landing_destination": "refs/heads/main"
+        }
+      },
+      "expected": {
+        "eligible": true,
+        "mandate_id": "mnd-example-1",
+        "grant_version": 1,
+        "error_code": ""
+      }
+    },
+    {
+      "id": "mnd_02_out_of_order_superseded",
+      "method": "exec.mandate_commission_check",
+      "params": {
+        "lookup": "present",
+        "events": [
+          {
+            "kind": "issued",
+            "record": {
+              "mandate_id": "mnd-example-1",
+              "grant_version": 2,
+              "principal_id": "owner-1",
+              "tenant_id": "tenant-1",
+              "environment": "staging",
+              "goal_rev": "goal-r1",
+              "criteria_rev": "crit-r1",
+              "delivery_rev": "deliv-r1",
+              "deliverable_kind": "required_landed_code",
+              "granted_approve_actor": "owner-1",
+              "granted_commission_actor": "owner-1",
+              "granted_choose_mode_actor": "owner-1",
+              "ceiling": {
+                "effect_class": "land_gated",
+                "repo_access": "write",
+                "landing_policy": "main_gated",
+                "preview_access": "none",
+                "egress_profile": "standard",
+                "github_api_access": "none",
+                "delegation_allowed": false,
+                "remaining_depth": 0,
+                "remaining_children": 0,
+                "min_proof_requirement": "landed_commit",
+                "deadline_epoch_s": 2000,
+                "remaining_timeout_seconds": 900,
+                "remaining_seats": 1,
+                "max_inflight": 1,
+                "current_inflight": 0,
+                "max_brief_bytes": 4096
+              },
+              "allowed_repos": [
+                "acme-org/widget-service"
+              ],
+              "allowed_source_refs": [
+                "refs/heads/main"
+              ],
+              "allowed_landing_destinations": [
+                "refs/heads/main"
+              ]
+            }
+          },
+          {
+            "kind": "issued",
+            "record": {
+              "mandate_id": "mnd-example-1",
+              "grant_version": 1,
+              "principal_id": "owner-1",
+              "tenant_id": "tenant-1",
+              "environment": "staging",
+              "goal_rev": "goal-r1",
+              "criteria_rev": "crit-r1",
+              "delivery_rev": "deliv-r1",
+              "deliverable_kind": "required_landed_code",
+              "granted_approve_actor": "owner-1",
+              "granted_commission_actor": "owner-1",
+              "granted_choose_mode_actor": "owner-1",
+              "ceiling": {
+                "effect_class": "land_gated",
+                "repo_access": "write",
+                "landing_policy": "main_gated",
+                "preview_access": "none",
+                "egress_profile": "standard",
+                "github_api_access": "none",
+                "delegation_allowed": false,
+                "remaining_depth": 0,
+                "remaining_children": 0,
+                "min_proof_requirement": "landed_commit",
+                "deadline_epoch_s": 2000,
+                "remaining_timeout_seconds": 900,
+                "remaining_seats": 1,
+                "max_inflight": 1,
+                "current_inflight": 0,
+                "max_brief_bytes": 4096
+              },
+              "allowed_repos": [
+                "acme-org/widget-service"
+              ],
+              "allowed_source_refs": [
+                "refs/heads/main"
+              ],
+              "allowed_landing_destinations": [
+                "refs/heads/main"
+              ]
+            }
+          }
+        ],
+        "mandate_id": "mnd-example-1",
+        "grant_version": 1,
+        "commissioner_id": "owner-1",
+        "mode_chooser_id": "owner-1",
+        "action_held": false,
+        "requested_goal_rev": "goal-r1",
+        "requested_tenant_id": "tenant-1",
+        "requested_environment": "staging",
+        "requested_repo": "acme-org/widget-service",
+        "requested_source_ref": "refs/heads/main",
+        "requested_deadline_epoch_s": 1900,
+        "requested_timeout_seconds": 600,
+        "requested_seats": 1,
+        "requested_brief_bytes": 512,
+        "requested_deleg_depth": 0,
+        "requested_deleg_children": 0,
+        "base": {
+          "authenticated_principal_id": "owner-1",
+          "approver_id": "owner-1",
+          "author_id": "author-1",
+          "assessor_id": "assessor-1",
+          "approval_id": "mnd-example-1:1",
+          "assessment_id": "assess-1",
+          "approved_assessment_id": "assess-1",
+          "approval_revoked": false,
+          "approval_expires_epoch_s": 2000,
+          "now_epoch_s": 1000,
+          "assessment_verdict": "pass",
+          "requested_deliverable_rev": "deliv-r1",
+          "approved_deliverable_rev": "deliv-r1",
+          "assessed_deliverable_rev": "deliv-r1",
+          "requested_plan_rev": "plan-r1",
+          "approved_plan_rev": "plan-r1",
+          "assessed_plan_rev": "plan-r1",
+          "requested_criteria_rev": "crit-r1",
+          "approved_criteria_rev": "crit-r1",
+          "assessed_criteria_rev": "crit-r1",
+          "deliverable_kind": "required_landed_code",
+          "repo_landing_available": true,
+          "effect_class": "land_gated",
+          "repo_access": "write",
+          "landing_policy": "main_gated",
+          "proof_requirement": "landed_commit",
+          "delegation_enabled": false,
+          "delegation_supported": false,
+          "selected_branch": "feat/example",
+          "selected_landing_destination": "refs/heads/main"
+        }
+      },
+      "expected": {
+        "eligible": false,
+        "mandate_id": "",
+        "grant_version": 0,
+        "error_code": "mandate_superseded"
+      }
+    },
+    {
+      "id": "mnd_03_deadline_exceeded",
+      "method": "exec.mandate_commission_check",
+      "params": {
+        "lookup": "present",
+        "events": [
+          {
+            "kind": "issued",
+            "record": {
+              "mandate_id": "mnd-example-1",
+              "grant_version": 1,
+              "principal_id": "owner-1",
+              "tenant_id": "tenant-1",
+              "environment": "staging",
+              "goal_rev": "goal-r1",
+              "criteria_rev": "crit-r1",
+              "delivery_rev": "deliv-r1",
+              "deliverable_kind": "required_landed_code",
+              "granted_approve_actor": "owner-1",
+              "granted_commission_actor": "owner-1",
+              "granted_choose_mode_actor": "owner-1",
+              "ceiling": {
+                "effect_class": "land_gated",
+                "repo_access": "write",
+                "landing_policy": "main_gated",
+                "preview_access": "none",
+                "egress_profile": "standard",
+                "github_api_access": "none",
+                "delegation_allowed": false,
+                "remaining_depth": 0,
+                "remaining_children": 0,
+                "min_proof_requirement": "landed_commit",
+                "deadline_epoch_s": 2000,
+                "remaining_timeout_seconds": 900,
+                "remaining_seats": 1,
+                "max_inflight": 1,
+                "current_inflight": 0,
+                "max_brief_bytes": 4096
+              },
+              "allowed_repos": [
+                "acme-org/widget-service"
+              ],
+              "allowed_source_refs": [
+                "refs/heads/main"
+              ],
+              "allowed_landing_destinations": [
+                "refs/heads/main"
+              ]
+            }
+          }
+        ],
+        "mandate_id": "mnd-example-1",
+        "grant_version": 1,
+        "commissioner_id": "owner-1",
+        "mode_chooser_id": "owner-1",
+        "action_held": false,
+        "requested_goal_rev": "goal-r1",
+        "requested_tenant_id": "tenant-1",
+        "requested_environment": "staging",
+        "requested_repo": "acme-org/widget-service",
+        "requested_source_ref": "refs/heads/main",
+        "requested_deadline_epoch_s": 2001,
+        "requested_timeout_seconds": 600,
+        "requested_seats": 1,
+        "requested_brief_bytes": 512,
+        "requested_deleg_depth": 0,
+        "requested_deleg_children": 0,
+        "base": {
+          "authenticated_principal_id": "owner-1",
+          "approver_id": "owner-1",
+          "author_id": "author-1",
+          "assessor_id": "assessor-1",
+          "approval_id": "mnd-example-1:1",
+          "assessment_id": "assess-1",
+          "approved_assessment_id": "assess-1",
+          "approval_revoked": false,
+          "approval_expires_epoch_s": 2000,
+          "now_epoch_s": 1000,
+          "assessment_verdict": "pass",
+          "requested_deliverable_rev": "deliv-r1",
+          "approved_deliverable_rev": "deliv-r1",
+          "assessed_deliverable_rev": "deliv-r1",
+          "requested_plan_rev": "plan-r1",
+          "approved_plan_rev": "plan-r1",
+          "assessed_plan_rev": "plan-r1",
+          "requested_criteria_rev": "crit-r1",
+          "approved_criteria_rev": "crit-r1",
+          "assessed_criteria_rev": "crit-r1",
+          "deliverable_kind": "required_landed_code",
+          "repo_landing_available": true,
+          "effect_class": "land_gated",
+          "repo_access": "write",
+          "landing_policy": "main_gated",
+          "proof_requirement": "landed_commit",
+          "delegation_enabled": false,
+          "delegation_supported": false,
+          "selected_branch": "feat/example",
+          "selected_landing_destination": "refs/heads/main"
+        }
+      },
+      "expected": {
+        "eligible": false,
+        "mandate_id": "",
+        "grant_version": 0,
+        "error_code": "mandate_ceiling_exceeded"
+      }
+    },
+    {
+      "id": "mnd_04_staging_refuses_production",
+      "method": "exec.mandate_commission_check",
+      "params": {
+        "lookup": "present",
+        "events": [
+          {
+            "kind": "issued",
+            "record": {
+              "mandate_id": "mnd-example-1",
+              "grant_version": 1,
+              "principal_id": "owner-1",
+              "tenant_id": "tenant-1",
+              "environment": "staging",
+              "goal_rev": "goal-r1",
+              "criteria_rev": "crit-r1",
+              "delivery_rev": "deliv-r1",
+              "deliverable_kind": "required_landed_code",
+              "granted_approve_actor": "owner-1",
+              "granted_commission_actor": "owner-1",
+              "granted_choose_mode_actor": "owner-1",
+              "ceiling": {
+                "effect_class": "land_gated",
+                "repo_access": "write",
+                "landing_policy": "main_gated",
+                "preview_access": "none",
+                "egress_profile": "standard",
+                "github_api_access": "none",
+                "delegation_allowed": false,
+                "remaining_depth": 0,
+                "remaining_children": 0,
+                "min_proof_requirement": "landed_commit",
+                "deadline_epoch_s": 2000,
+                "remaining_timeout_seconds": 900,
+                "remaining_seats": 1,
+                "max_inflight": 1,
+                "current_inflight": 0,
+                "max_brief_bytes": 4096
+              },
+              "allowed_repos": [
+                "acme-org/widget-service"
+              ],
+              "allowed_source_refs": [
+                "refs/heads/main"
+              ],
+              "allowed_landing_destinations": [
+                "refs/heads/main"
+              ]
+            }
+          }
+        ],
+        "mandate_id": "mnd-example-1",
+        "grant_version": 1,
+        "commissioner_id": "owner-1",
+        "mode_chooser_id": "owner-1",
+        "action_held": false,
+        "requested_goal_rev": "goal-r1",
+        "requested_tenant_id": "tenant-1",
+        "requested_environment": "production",
+        "requested_repo": "acme-org/widget-service",
+        "requested_source_ref": "refs/heads/main",
+        "requested_deadline_epoch_s": 1900,
+        "requested_timeout_seconds": 600,
+        "requested_seats": 1,
+        "requested_brief_bytes": 512,
+        "requested_deleg_depth": 0,
+        "requested_deleg_children": 0,
+        "base": {
+          "authenticated_principal_id": "owner-1",
+          "approver_id": "owner-1",
+          "author_id": "author-1",
+          "assessor_id": "assessor-1",
+          "approval_id": "mnd-example-1:1",
+          "assessment_id": "assess-1",
+          "approved_assessment_id": "assess-1",
+          "approval_revoked": false,
+          "approval_expires_epoch_s": 2000,
+          "now_epoch_s": 1000,
+          "assessment_verdict": "pass",
+          "requested_deliverable_rev": "deliv-r1",
+          "approved_deliverable_rev": "deliv-r1",
+          "assessed_deliverable_rev": "deliv-r1",
+          "requested_plan_rev": "plan-r1",
+          "approved_plan_rev": "plan-r1",
+          "assessed_plan_rev": "plan-r1",
+          "requested_criteria_rev": "crit-r1",
+          "approved_criteria_rev": "crit-r1",
+          "assessed_criteria_rev": "crit-r1",
+          "deliverable_kind": "required_landed_code",
+          "repo_landing_available": true,
+          "effect_class": "land_gated",
+          "repo_access": "write",
+          "landing_policy": "main_gated",
+          "proof_requirement": "landed_commit",
+          "delegation_enabled": false,
+          "delegation_supported": false,
+          "selected_branch": "feat/example",
+          "selected_landing_destination": "refs/heads/main"
+        }
+      },
+      "expected": {
+        "eligible": false,
+        "mandate_id": "",
+        "grant_version": 0,
+        "error_code": "mandate_ceiling_exceeded"
+      }
+    },
+    {
+      "id": "mnd_05_wrong_tenant_refused",
+      "method": "exec.mandate_commission_check",
+      "params": {
+        "lookup": "present",
+        "events": [
+          {
+            "kind": "issued",
+            "record": {
+              "mandate_id": "mnd-example-1",
+              "grant_version": 1,
+              "principal_id": "owner-1",
+              "tenant_id": "tenant-1",
+              "environment": "staging",
+              "goal_rev": "goal-r1",
+              "criteria_rev": "crit-r1",
+              "delivery_rev": "deliv-r1",
+              "deliverable_kind": "required_landed_code",
+              "granted_approve_actor": "owner-1",
+              "granted_commission_actor": "owner-1",
+              "granted_choose_mode_actor": "owner-1",
+              "ceiling": {
+                "effect_class": "land_gated",
+                "repo_access": "write",
+                "landing_policy": "main_gated",
+                "preview_access": "none",
+                "egress_profile": "standard",
+                "github_api_access": "none",
+                "delegation_allowed": false,
+                "remaining_depth": 0,
+                "remaining_children": 0,
+                "min_proof_requirement": "landed_commit",
+                "deadline_epoch_s": 2000,
+                "remaining_timeout_seconds": 900,
+                "remaining_seats": 1,
+                "max_inflight": 1,
+                "current_inflight": 0,
+                "max_brief_bytes": 4096
+              },
+              "allowed_repos": [
+                "acme-org/widget-service"
+              ],
+              "allowed_source_refs": [
+                "refs/heads/main"
+              ],
+              "allowed_landing_destinations": [
+                "refs/heads/main"
+              ]
+            }
+          }
+        ],
+        "mandate_id": "mnd-example-1",
+        "grant_version": 1,
+        "commissioner_id": "owner-1",
+        "mode_chooser_id": "owner-1",
+        "action_held": false,
+        "requested_goal_rev": "goal-r1",
+        "requested_tenant_id": "tenant-other",
+        "requested_environment": "staging",
+        "requested_repo": "acme-org/widget-service",
+        "requested_source_ref": "refs/heads/main",
+        "requested_deadline_epoch_s": 1900,
+        "requested_timeout_seconds": 600,
+        "requested_seats": 1,
+        "requested_brief_bytes": 512,
+        "requested_deleg_depth": 0,
+        "requested_deleg_children": 0,
+        "base": {
+          "authenticated_principal_id": "owner-1",
+          "approver_id": "owner-1",
+          "author_id": "author-1",
+          "assessor_id": "assessor-1",
+          "approval_id": "mnd-example-1:1",
+          "assessment_id": "assess-1",
+          "approved_assessment_id": "assess-1",
+          "approval_revoked": false,
+          "approval_expires_epoch_s": 2000,
+          "now_epoch_s": 1000,
+          "assessment_verdict": "pass",
+          "requested_deliverable_rev": "deliv-r1",
+          "approved_deliverable_rev": "deliv-r1",
+          "assessed_deliverable_rev": "deliv-r1",
+          "requested_plan_rev": "plan-r1",
+          "approved_plan_rev": "plan-r1",
+          "assessed_plan_rev": "plan-r1",
+          "requested_criteria_rev": "crit-r1",
+          "approved_criteria_rev": "crit-r1",
+          "assessed_criteria_rev": "crit-r1",
+          "deliverable_kind": "required_landed_code",
+          "repo_landing_available": true,
+          "effect_class": "land_gated",
+          "repo_access": "write",
+          "landing_policy": "main_gated",
+          "proof_requirement": "landed_commit",
+          "delegation_enabled": false,
+          "delegation_supported": false,
+          "selected_branch": "feat/example",
+          "selected_landing_destination": "refs/heads/main"
+        }
+      },
+      "expected": {
+        "eligible": false,
+        "mandate_id": "",
+        "grant_version": 0,
+        "error_code": "mandate_ceiling_exceeded"
+      }
+    },
+    {
+      "id": "mnd_06_goal_rev_mismatch",
+      "method": "exec.mandate_commission_check",
+      "params": {
+        "lookup": "present",
+        "events": [
+          {
+            "kind": "issued",
+            "record": {
+              "mandate_id": "mnd-example-1",
+              "grant_version": 1,
+              "principal_id": "owner-1",
+              "tenant_id": "tenant-1",
+              "environment": "staging",
+              "goal_rev": "goal-r1",
+              "criteria_rev": "crit-r1",
+              "delivery_rev": "deliv-r1",
+              "deliverable_kind": "required_landed_code",
+              "granted_approve_actor": "owner-1",
+              "granted_commission_actor": "owner-1",
+              "granted_choose_mode_actor": "owner-1",
+              "ceiling": {
+                "effect_class": "land_gated",
+                "repo_access": "write",
+                "landing_policy": "main_gated",
+                "preview_access": "none",
+                "egress_profile": "standard",
+                "github_api_access": "none",
+                "delegation_allowed": false,
+                "remaining_depth": 0,
+                "remaining_children": 0,
+                "min_proof_requirement": "landed_commit",
+                "deadline_epoch_s": 2000,
+                "remaining_timeout_seconds": 900,
+                "remaining_seats": 1,
+                "max_inflight": 1,
+                "current_inflight": 0,
+                "max_brief_bytes": 4096
+              },
+              "allowed_repos": [
+                "acme-org/widget-service"
+              ],
+              "allowed_source_refs": [
+                "refs/heads/main"
+              ],
+              "allowed_landing_destinations": [
+                "refs/heads/main"
+              ]
+            }
+          }
+        ],
+        "mandate_id": "mnd-example-1",
+        "grant_version": 1,
+        "commissioner_id": "owner-1",
+        "mode_chooser_id": "owner-1",
+        "action_held": false,
+        "requested_goal_rev": "goal-r2",
+        "requested_tenant_id": "tenant-1",
+        "requested_environment": "staging",
+        "requested_repo": "acme-org/widget-service",
+        "requested_source_ref": "refs/heads/main",
+        "requested_deadline_epoch_s": 1900,
+        "requested_timeout_seconds": 600,
+        "requested_seats": 1,
+        "requested_brief_bytes": 512,
+        "requested_deleg_depth": 0,
+        "requested_deleg_children": 0,
+        "base": {
+          "authenticated_principal_id": "owner-1",
+          "approver_id": "owner-1",
+          "author_id": "author-1",
+          "assessor_id": "assessor-1",
+          "approval_id": "mnd-example-1:1",
+          "assessment_id": "assess-1",
+          "approved_assessment_id": "assess-1",
+          "approval_revoked": false,
+          "approval_expires_epoch_s": 2000,
+          "now_epoch_s": 1000,
+          "assessment_verdict": "pass",
+          "requested_deliverable_rev": "deliv-r1",
+          "approved_deliverable_rev": "deliv-r1",
+          "assessed_deliverable_rev": "deliv-r1",
+          "requested_plan_rev": "plan-r1",
+          "approved_plan_rev": "plan-r1",
+          "assessed_plan_rev": "plan-r1",
+          "requested_criteria_rev": "crit-r1",
+          "approved_criteria_rev": "crit-r1",
+          "assessed_criteria_rev": "crit-r1",
+          "deliverable_kind": "required_landed_code",
+          "repo_landing_available": true,
+          "effect_class": "land_gated",
+          "repo_access": "write",
+          "landing_policy": "main_gated",
+          "proof_requirement": "landed_commit",
+          "delegation_enabled": false,
+          "delegation_supported": false,
+          "selected_branch": "feat/example",
+          "selected_landing_destination": "refs/heads/main"
+        }
+      },
+      "expected": {
+        "eligible": false,
+        "mandate_id": "",
+        "grant_version": 0,
+        "error_code": "goal_revision_mismatch"
+      }
+    },
+    {
+      "id": "mnd_07_approval_id_unbound",
+      "method": "exec.mandate_commission_check",
+      "params": {
+        "lookup": "present",
+        "events": [
+          {
+            "kind": "issued",
+            "record": {
+              "mandate_id": "mnd-example-1",
+              "grant_version": 1,
+              "principal_id": "owner-1",
+              "tenant_id": "tenant-1",
+              "environment": "staging",
+              "goal_rev": "goal-r1",
+              "criteria_rev": "crit-r1",
+              "delivery_rev": "deliv-r1",
+              "deliverable_kind": "required_landed_code",
+              "granted_approve_actor": "owner-1",
+              "granted_commission_actor": "owner-1",
+              "granted_choose_mode_actor": "owner-1",
+              "ceiling": {
+                "effect_class": "land_gated",
+                "repo_access": "write",
+                "landing_policy": "main_gated",
+                "preview_access": "none",
+                "egress_profile": "standard",
+                "github_api_access": "none",
+                "delegation_allowed": false,
+                "remaining_depth": 0,
+                "remaining_children": 0,
+                "min_proof_requirement": "landed_commit",
+                "deadline_epoch_s": 2000,
+                "remaining_timeout_seconds": 900,
+                "remaining_seats": 1,
+                "max_inflight": 1,
+                "current_inflight": 0,
+                "max_brief_bytes": 4096
+              },
+              "allowed_repos": [
+                "acme-org/widget-service"
+              ],
+              "allowed_source_refs": [
+                "refs/heads/main"
+              ],
+              "allowed_landing_destinations": [
+                "refs/heads/main"
+              ]
+            }
+          }
+        ],
+        "mandate_id": "mnd-example-1",
+        "grant_version": 1,
+        "commissioner_id": "owner-1",
+        "mode_chooser_id": "owner-1",
+        "action_held": false,
+        "requested_goal_rev": "goal-r1",
+        "requested_tenant_id": "tenant-1",
+        "requested_environment": "staging",
+        "requested_repo": "acme-org/widget-service",
+        "requested_source_ref": "refs/heads/main",
+        "requested_deadline_epoch_s": 1900,
+        "requested_timeout_seconds": 600,
+        "requested_seats": 1,
+        "requested_brief_bytes": 512,
+        "requested_deleg_depth": 0,
+        "requested_deleg_children": 0,
+        "base": {
+          "authenticated_principal_id": "owner-1",
+          "approver_id": "owner-1",
+          "author_id": "author-1",
+          "assessor_id": "assessor-1",
+          "approval_id": "other-mandate:1",
+          "assessment_id": "assess-1",
+          "approved_assessment_id": "assess-1",
+          "approval_revoked": false,
+          "approval_expires_epoch_s": 2000,
+          "now_epoch_s": 1000,
+          "assessment_verdict": "pass",
+          "requested_deliverable_rev": "deliv-r1",
+          "approved_deliverable_rev": "deliv-r1",
+          "assessed_deliverable_rev": "deliv-r1",
+          "requested_plan_rev": "plan-r1",
+          "approved_plan_rev": "plan-r1",
+          "assessed_plan_rev": "plan-r1",
+          "requested_criteria_rev": "crit-r1",
+          "approved_criteria_rev": "crit-r1",
+          "assessed_criteria_rev": "crit-r1",
+          "deliverable_kind": "required_landed_code",
+          "repo_landing_available": true,
+          "effect_class": "land_gated",
+          "repo_access": "write",
+          "landing_policy": "main_gated",
+          "proof_requirement": "landed_commit",
+          "delegation_enabled": false,
+          "delegation_supported": false,
+          "selected_branch": "feat/example",
+          "selected_landing_destination": "refs/heads/main"
+        }
+      },
+      "expected": {
+        "eligible": false,
+        "mandate_id": "",
+        "grant_version": 0,
+        "error_code": "approval_id_mismatch"
+      }
+    },
+    {
+      "id": "mnd_08_coding_landing_policy_mismatch",
+      "method": "exec.mandate_commission_check",
+      "params": {
+        "lookup": "present",
+        "events": [
+          {
+            "kind": "issued",
+            "record": {
+              "mandate_id": "mnd-example-1",
+              "grant_version": 1,
+              "principal_id": "owner-1",
+              "tenant_id": "tenant-1",
+              "environment": "staging",
+              "goal_rev": "goal-r1",
+              "criteria_rev": "crit-r1",
+              "delivery_rev": "deliv-r1",
+              "deliverable_kind": "required_landed_code",
+              "granted_approve_actor": "owner-1",
+              "granted_commission_actor": "owner-1",
+              "granted_choose_mode_actor": "owner-1",
+              "ceiling": {
+                "effect_class": "land_gated",
+                "repo_access": "write",
+                "landing_policy": "main_gated",
+                "preview_access": "none",
+                "egress_profile": "standard",
+                "github_api_access": "none",
+                "delegation_allowed": false,
+                "remaining_depth": 0,
+                "remaining_children": 0,
+                "min_proof_requirement": "landed_commit",
+                "deadline_epoch_s": 2000,
+                "remaining_timeout_seconds": 900,
+                "remaining_seats": 1,
+                "max_inflight": 1,
+                "current_inflight": 0,
+                "max_brief_bytes": 4096
+              },
+              "allowed_repos": [
+                "acme-org/widget-service"
+              ],
+              "allowed_source_refs": [
+                "refs/heads/main"
+              ],
+              "allowed_landing_destinations": [
+                "refs/heads/main"
+              ]
+            }
+          }
+        ],
+        "mandate_id": "mnd-example-1",
+        "grant_version": 1,
+        "commissioner_id": "owner-1",
+        "mode_chooser_id": "owner-1",
+        "action_held": false,
+        "requested_goal_rev": "goal-r1",
+        "requested_tenant_id": "tenant-1",
+        "requested_environment": "staging",
+        "requested_repo": "acme-org/widget-service",
+        "requested_source_ref": "refs/heads/main",
+        "requested_deadline_epoch_s": 1900,
+        "requested_timeout_seconds": 600,
+        "requested_seats": 1,
+        "requested_brief_bytes": 512,
+        "requested_deleg_depth": 0,
+        "requested_deleg_children": 0,
+        "base": {
+          "authenticated_principal_id": "owner-1",
+          "approver_id": "owner-1",
+          "author_id": "author-1",
+          "assessor_id": "assessor-1",
+          "approval_id": "mnd-example-1:1",
+          "assessment_id": "assess-1",
+          "approved_assessment_id": "assess-1",
+          "approval_revoked": false,
+          "approval_expires_epoch_s": 2000,
+          "now_epoch_s": 1000,
+          "assessment_verdict": "pass",
+          "requested_deliverable_rev": "deliv-r1",
+          "approved_deliverable_rev": "deliv-r1",
+          "assessed_deliverable_rev": "deliv-r1",
+          "requested_plan_rev": "plan-r1",
+          "approved_plan_rev": "plan-r1",
+          "assessed_plan_rev": "plan-r1",
+          "requested_criteria_rev": "crit-r1",
+          "approved_criteria_rev": "crit-r1",
+          "assessed_criteria_rev": "crit-r1",
+          "deliverable_kind": "required_landed_code",
+          "repo_landing_available": true,
+          "effect_class": "land_gated",
+          "repo_access": "write",
+          "landing_policy": "branch_gated",
+          "proof_requirement": "landed_commit",
+          "delegation_enabled": false,
+          "delegation_supported": false,
+          "selected_branch": "feat/example",
+          "selected_landing_destination": "refs/heads/main"
+        }
+      },
+      "expected": {
+        "eligible": false,
+        "mandate_id": "",
+        "grant_version": 0,
+        "error_code": "landing_policy_mismatch"
+      }
+    },
+    {
+      "id": "mnd_09_empty_commissioner_refused",
+      "method": "exec.mandate_commission_check",
+      "params": {
+        "lookup": "present",
+        "events": [
+          {
+            "kind": "issued",
+            "record": {
+              "mandate_id": "mnd-example-1",
+              "grant_version": 1,
+              "principal_id": "owner-1",
+              "tenant_id": "tenant-1",
+              "environment": "staging",
+              "goal_rev": "goal-r1",
+              "criteria_rev": "crit-r1",
+              "delivery_rev": "deliv-r1",
+              "deliverable_kind": "required_landed_code",
+              "granted_approve_actor": "owner-1",
+              "granted_commission_actor": "",
+              "granted_choose_mode_actor": "owner-1",
+              "ceiling": {
+                "effect_class": "land_gated",
+                "repo_access": "write",
+                "landing_policy": "main_gated",
+                "preview_access": "none",
+                "egress_profile": "standard",
+                "github_api_access": "none",
+                "delegation_allowed": false,
+                "remaining_depth": 0,
+                "remaining_children": 0,
+                "min_proof_requirement": "landed_commit",
+                "deadline_epoch_s": 2000,
+                "remaining_timeout_seconds": 900,
+                "remaining_seats": 1,
+                "max_inflight": 1,
+                "current_inflight": 0,
+                "max_brief_bytes": 4096
+              },
+              "allowed_repos": [
+                "acme-org/widget-service"
+              ],
+              "allowed_source_refs": [
+                "refs/heads/main"
+              ],
+              "allowed_landing_destinations": [
+                "refs/heads/main"
+              ]
+            }
+          }
+        ],
+        "mandate_id": "mnd-example-1",
+        "grant_version": 1,
+        "commissioner_id": "",
+        "mode_chooser_id": "owner-1",
+        "action_held": false,
+        "requested_goal_rev": "goal-r1",
+        "requested_tenant_id": "tenant-1",
+        "requested_environment": "staging",
+        "requested_repo": "acme-org/widget-service",
+        "requested_source_ref": "refs/heads/main",
+        "requested_deadline_epoch_s": 1900,
+        "requested_timeout_seconds": 600,
+        "requested_seats": 1,
+        "requested_brief_bytes": 512,
+        "requested_deleg_depth": 0,
+        "requested_deleg_children": 0,
+        "base": {
+          "authenticated_principal_id": "owner-1",
+          "approver_id": "owner-1",
+          "author_id": "author-1",
+          "assessor_id": "assessor-1",
+          "approval_id": "mnd-example-1:1",
+          "assessment_id": "assess-1",
+          "approved_assessment_id": "assess-1",
+          "approval_revoked": false,
+          "approval_expires_epoch_s": 2000,
+          "now_epoch_s": 1000,
+          "assessment_verdict": "pass",
+          "requested_deliverable_rev": "deliv-r1",
+          "approved_deliverable_rev": "deliv-r1",
+          "assessed_deliverable_rev": "deliv-r1",
+          "requested_plan_rev": "plan-r1",
+          "approved_plan_rev": "plan-r1",
+          "assessed_plan_rev": "plan-r1",
+          "requested_criteria_rev": "crit-r1",
+          "approved_criteria_rev": "crit-r1",
+          "assessed_criteria_rev": "crit-r1",
+          "deliverable_kind": "required_landed_code",
+          "repo_landing_available": true,
+          "effect_class": "land_gated",
+          "repo_access": "write",
+          "landing_policy": "main_gated",
+          "proof_requirement": "landed_commit",
+          "delegation_enabled": false,
+          "delegation_supported": false,
+          "selected_branch": "feat/example",
+          "selected_landing_destination": "refs/heads/main"
+        }
+      },
+      "expected": {
+        "eligible": false,
+        "mandate_id": "",
+        "grant_version": 0,
+        "error_code": "missing_actor_id"
+      }
+    },
+    {
+      "id": "mnd_10_plan_rev_change_permitted",
+      "method": "exec.mandate_commission_check",
+      "params": {
+        "lookup": "present",
+        "events": [
+          {
+            "kind": "issued",
+            "record": {
+              "mandate_id": "mnd-example-1",
+              "grant_version": 1,
+              "principal_id": "owner-1",
+              "tenant_id": "tenant-1",
+              "environment": "staging",
+              "goal_rev": "goal-r1",
+              "criteria_rev": "crit-r1",
+              "delivery_rev": "deliv-r1",
+              "deliverable_kind": "required_landed_code",
+              "granted_approve_actor": "owner-1",
+              "granted_commission_actor": "owner-1",
+              "granted_choose_mode_actor": "owner-1",
+              "ceiling": {
+                "effect_class": "land_gated",
+                "repo_access": "write",
+                "landing_policy": "main_gated",
+                "preview_access": "none",
+                "egress_profile": "standard",
+                "github_api_access": "none",
+                "delegation_allowed": false,
+                "remaining_depth": 0,
+                "remaining_children": 0,
+                "min_proof_requirement": "landed_commit",
+                "deadline_epoch_s": 2000,
+                "remaining_timeout_seconds": 900,
+                "remaining_seats": 1,
+                "max_inflight": 1,
+                "current_inflight": 0,
+                "max_brief_bytes": 4096
+              },
+              "allowed_repos": [
+                "acme-org/widget-service"
+              ],
+              "allowed_source_refs": [
+                "refs/heads/main"
+              ],
+              "allowed_landing_destinations": [
+                "refs/heads/main"
+              ]
+            }
+          }
+        ],
+        "mandate_id": "mnd-example-1",
+        "grant_version": 1,
+        "commissioner_id": "owner-1",
+        "mode_chooser_id": "owner-1",
+        "action_held": false,
+        "requested_goal_rev": "goal-r1",
+        "requested_tenant_id": "tenant-1",
+        "requested_environment": "staging",
+        "requested_repo": "acme-org/widget-service",
+        "requested_source_ref": "refs/heads/main",
+        "requested_deadline_epoch_s": 1900,
+        "requested_timeout_seconds": 600,
+        "requested_seats": 1,
+        "requested_brief_bytes": 512,
+        "requested_deleg_depth": 0,
+        "requested_deleg_children": 0,
+        "base": {
+          "authenticated_principal_id": "owner-1",
+          "approver_id": "owner-1",
+          "author_id": "author-1",
+          "assessor_id": "assessor-1",
+          "approval_id": "mnd-example-1:1",
+          "assessment_id": "assess-1",
+          "approved_assessment_id": "assess-1",
+          "approval_revoked": false,
+          "approval_expires_epoch_s": 2000,
+          "now_epoch_s": 1000,
+          "assessment_verdict": "pass",
+          "requested_deliverable_rev": "deliv-r1",
+          "approved_deliverable_rev": "deliv-r1",
+          "assessed_deliverable_rev": "deliv-r1",
+          "requested_plan_rev": "plan-r2",
+          "approved_plan_rev": "plan-r2",
+          "assessed_plan_rev": "plan-r2",
+          "requested_criteria_rev": "crit-r1",
+          "approved_criteria_rev": "crit-r1",
+          "assessed_criteria_rev": "crit-r1",
+          "deliverable_kind": "required_landed_code",
+          "repo_landing_available": true,
+          "effect_class": "land_gated",
+          "repo_access": "write",
+          "landing_policy": "main_gated",
+          "proof_requirement": "landed_commit",
+          "delegation_enabled": false,
+          "delegation_supported": false,
+          "selected_branch": "feat/example",
+          "selected_landing_destination": "refs/heads/main"
+        }
+      },
+      "expected": {
+        "eligible": true,
+        "mandate_id": "mnd-example-1",
+        "grant_version": 1,
+        "error_code": ""
+      }
+    },
+    {
+      "id": "mnd_11_running_active_continues",
+      "method": "exec.mandate_running_action",
+      "params": {
+        "lookup": "present",
+        "events": [
+          {
+            "kind": "issued",
+            "record": {
+              "mandate_id": "mnd-example-1",
+              "grant_version": 1,
+              "principal_id": "owner-1",
+              "tenant_id": "tenant-1",
+              "environment": "staging",
+              "goal_rev": "goal-r1",
+              "criteria_rev": "crit-r1",
+              "delivery_rev": "deliv-r1",
+              "deliverable_kind": "required_landed_code",
+              "granted_approve_actor": "owner-1",
+              "granted_commission_actor": "owner-1",
+              "granted_choose_mode_actor": "owner-1",
+              "ceiling": {
+                "effect_class": "land_gated",
+                "repo_access": "write",
+                "landing_policy": "main_gated",
+                "preview_access": "none",
+                "egress_profile": "standard",
+                "github_api_access": "none",
+                "delegation_allowed": false,
+                "remaining_depth": 0,
+                "remaining_children": 0,
+                "min_proof_requirement": "landed_commit",
+                "deadline_epoch_s": 2000,
+                "remaining_timeout_seconds": 900,
+                "remaining_seats": 1,
+                "max_inflight": 1,
+                "current_inflight": 0,
+                "max_brief_bytes": 4096
+              },
+              "allowed_repos": [
+                "acme-org/widget-service"
+              ],
+              "allowed_source_refs": [
+                "refs/heads/main"
+              ],
+              "allowed_landing_destinations": [
+                "refs/heads/main"
+              ]
+            }
+          }
+        ],
+        "mandate_id": "mnd-example-1",
+        "grant_version": 1,
+        "now_epoch_s": 1000
+      },
+      "expected": {
+        "issue_cancel": false,
+        "allow_new_children": true,
+        "allow_landing": true
+      }
+    },
+    {
+      "id": "mnd_12_running_withdrawn_cancels",
+      "method": "exec.mandate_running_action",
+      "params": {
+        "lookup": "present",
+        "events": [
+          {
+            "kind": "issued",
+            "record": {
+              "mandate_id": "mnd-example-1",
+              "grant_version": 1,
+              "principal_id": "owner-1",
+              "tenant_id": "tenant-1",
+              "environment": "staging",
+              "goal_rev": "goal-r1",
+              "criteria_rev": "crit-r1",
+              "delivery_rev": "deliv-r1",
+              "deliverable_kind": "required_landed_code",
+              "granted_approve_actor": "owner-1",
+              "granted_commission_actor": "owner-1",
+              "granted_choose_mode_actor": "owner-1",
+              "ceiling": {
+                "effect_class": "land_gated",
+                "repo_access": "write",
+                "landing_policy": "main_gated",
+                "preview_access": "none",
+                "egress_profile": "standard",
+                "github_api_access": "none",
+                "delegation_allowed": false,
+                "remaining_depth": 0,
+                "remaining_children": 0,
+                "min_proof_requirement": "landed_commit",
+                "deadline_epoch_s": 2000,
+                "remaining_timeout_seconds": 900,
+                "remaining_seats": 1,
+                "max_inflight": 1,
+                "current_inflight": 0,
+                "max_brief_bytes": 4096
+              },
+              "allowed_repos": [
+                "acme-org/widget-service"
+              ],
+              "allowed_source_refs": [
+                "refs/heads/main"
+              ],
+              "allowed_landing_destinations": [
+                "refs/heads/main"
+              ]
+            }
+          },
+          {
+            "kind": "withdrawn",
+            "mandate_id": "mnd-example-1",
+            "grant_version": 1
+          }
+        ],
+        "mandate_id": "mnd-example-1",
+        "grant_version": 1,
+        "now_epoch_s": 1000
+      },
+      "expected": {
+        "issue_cancel": true,
+        "allow_new_children": false,
+        "allow_landing": false
+      }
+    },
+    {
+      "id": "mnd_13_running_absent_cancels",
+      "method": "exec.mandate_running_action",
+      "params": {
+        "lookup": "absent",
+        "events": [],
+        "mandate_id": "mnd-example-1",
+        "grant_version": 1,
+        "now_epoch_s": 1000
+      },
+      "expected": {
+        "issue_cancel": true,
+        "allow_new_children": false,
+        "allow_landing": false
+      }
+    },
+    {
+      "id": "mnd_14_running_unreadable_option_a",
+      "method": "exec.mandate_running_action",
+      "params": {
+        "lookup": "unreadable",
+        "events": [],
+        "mandate_id": "mnd-example-1",
+        "grant_version": 1,
+        "now_epoch_s": 1000
+      },
+      "expected": {
+        "issue_cancel": false,
+        "allow_new_children": false,
+        "allow_landing": true
       }
     }
   ]

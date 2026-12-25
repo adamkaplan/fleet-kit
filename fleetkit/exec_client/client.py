@@ -503,11 +503,18 @@ class SubmissionStore:
             **event_fields,
         }
         dec = decide_admission_step(params, binary=self.binary, expected_sha256=self.expected_sha256)
-        doc["entries"][domain_key] = {
-            "state": dec["next_state"],
-            "spec_sha256": cur["spec_sha256"],
-            "work_id": dec["work_id"] or cur["work_id"],
-        }
+        updated = dict(cur)
+        updated["state"] = dec["next_state"]
+        updated["spec_sha256"] = cur["spec_sha256"]
+        updated["work_id"] = dec["work_id"] or cur["work_id"]
+        if (
+            cur["state"] == "not_submitted"
+            and dec["next_state"] == "rejected"
+            and dec.get("error_code")
+            and not updated.get("error_code")
+        ):
+            updated["error_code"] = str(dec["error_code"])
+        doc["entries"][domain_key] = updated
         return dec
 
     def step(self, domain_key: str, spec_sha256: str, event: str, **event_fields) -> dict:
@@ -526,6 +533,172 @@ class SubmissionStore:
                 self._step_unlocked(doc, domain_key, spec_sha256, "queue_enqueued")
             self._save(doc)
             return pre
+
+    def _attach_refusal_meta(self, entry: dict, meta: dict | None) -> None:
+        if not isinstance(meta, dict):
+            return
+        for k in ("owner", "supervisor_id", "worker", "idempotency_key", "caller_fingerprint"):
+            val = str(meta.get(k) or "").strip()
+            if val and not entry.get(k):
+                entry[k] = val
+        dl = meta.get("deadline_epoch_s")
+        if isinstance(dl, int) and not isinstance(dl, bool) and dl > 0 and not entry.get("deadline_epoch_s"):
+            entry["deadline_epoch_s"] = dl
+
+    def _existing_rejection_reply(self, cur: dict, incoming_spec_sha256: str, refusal_meta: dict | None) -> dict:
+        """Return authoritative reply for an already-rejected entry without mutating it; never mask digest/fingerprint conflicts."""
+        incoming_fp = str((refusal_meta or {}).get("caller_fingerprint") or "").strip()
+        stored_fp = str(cur.get("caller_fingerprint") or "").strip()
+        stored_sha = str(cur.get("spec_sha256") or "").strip()
+        if stored_fp and incoming_fp and stored_fp != incoming_fp:
+            return {
+                "next_state": "rejected",
+                "action": "reject",
+                "error_code": "spec_digest_mismatch",
+                "work_id": "",
+                "allow_new_execution": False,
+                "preserved_existing": True,
+            }
+        if not stored_fp and stored_sha and incoming_spec_sha256 and stored_sha != incoming_spec_sha256:
+            return {
+                "next_state": "rejected",
+                "action": "reject",
+                "error_code": "spec_digest_mismatch",
+                "work_id": "",
+                "allow_new_execution": False,
+                "preserved_existing": True,
+            }
+        return {
+            "next_state": "rejected",
+            "action": "reject",
+            "error_code": str(cur.get("error_code") or "commissioning_refused"),
+            "work_id": "",
+            "allow_new_execution": False,
+            "preserved_existing": True,
+        }
+
+    def record_local_pre_send_refusal(
+        self,
+        domain_key: str,
+        spec_sha256: str,
+        error_code: str,
+        *,
+        refusal_meta: dict | None = None,
+    ) -> dict:
+        """Atomically record a compiled `local_pre_send_rejected` refusal ONLY from `not_submitted` under one lock."""
+        with _file_lock(self.path):
+            doc = self._load()
+            cur = doc["entries"].get(domain_key)
+            if cur is not None and cur.get("state") != "not_submitted":
+                if cur.get("state") == "rejected":
+                    return self._existing_rejection_reply(cur, spec_sha256, refusal_meta)
+                dec = decide_admission_step(
+                    {
+                        "state": cur["state"],
+                        "stored_spec_sha256": cur["spec_sha256"],
+                        "stored_work_id": cur["work_id"],
+                        "event": "local_pre_send_rejected",
+                        "error_code": error_code,
+                    },
+                    binary=self.binary,
+                    expected_sha256=self.expected_sha256,
+                )
+                return dict(dec, preserved_existing=True)
+            dec = self._step_unlocked(doc, domain_key, spec_sha256, "local_pre_send_rejected", error_code=error_code)
+            self._attach_refusal_meta(doc["entries"][domain_key], refusal_meta)
+            self._save(doc)
+            return dec
+
+    def try_commission_and_begin_submit(
+        self,
+        domain_key: str,
+        spec_sha256: str,
+        commission_check_fn,
+        *,
+        refusal_meta: dict | None = None,
+    ) -> dict:
+        """Atomically check state, re-evaluate compiled commissioning check, and either refuse or claim `transport_queued` under one lock."""
+        with _file_lock(self.path):
+            doc = self._load()
+            cur = doc["entries"].get(domain_key)
+            if cur is not None and cur.get("state") == "rejected":
+                return self._existing_rejection_reply(cur, spec_sha256, refusal_meta)
+            pre = self._step_unlocked(doc, domain_key, spec_sha256, "submit_retry", incoming_spec_sha256=spec_sha256)
+            if pre["action"] != "allow_initial_submit":
+                if cur is None or cur.get("state") == "not_submitted":
+                    self._save(doc)
+                return pre
+            comm = commission_check_fn()
+            if not comm.get("eligible"):
+                code = str(comm.get("error_code") or "commissioning_refused")
+                dec = self._step_unlocked(doc, domain_key, spec_sha256, "local_pre_send_rejected", error_code=code)
+                self._attach_refusal_meta(doc["entries"][domain_key], refusal_meta)
+                self._save(doc)
+                return dec
+            self._step_unlocked(doc, domain_key, spec_sha256, "queue_enqueued")
+            self._save(doc)
+            return pre
+
+    def list_authorized_refusals(
+        self,
+        *,
+        owner: str,
+        supervisor_id: str,
+    ) -> dict[str, list[dict]]:
+        """Lock-scoped public read of all `rejected` entries belonging to `(owner, supervisor_id)`, grouped by worker."""
+        own = str(owner or "").strip()
+        sup = str(supervisor_id or "").strip()
+        if not own or not sup:
+            return {}
+        by_worker: dict[str, list[dict]] = {}
+        with _file_lock(self.path):
+            entries = self._load().get("entries") or {}
+            for dk, ent in entries.items():
+                if not isinstance(ent, dict) or ent.get("state") != "rejected":
+                    continue
+                if ent.get("owner") != own or ent.get("supervisor_id") != sup:
+                    continue
+                w = str(ent.get("worker") or "").strip()
+                if not w:
+                    continue
+                item = dict(ent)
+                item["domain_key"] = dk
+                by_worker.setdefault(w, []).append(item)
+        return by_worker
+
+    def get_authorized_refusal(
+        self,
+        *,
+        owner: str,
+        supervisor_id: str,
+        worker: str = "",
+        idempotency_key: str = "",
+    ) -> tuple[dict | None, str]:
+        """Return `(entry, "")` for an exact owner+supervisor-scoped rejected submission, `(None, "ambiguous_refusal_record")` on >1 matches, else `(None, "")`."""
+        own = str(owner or "").strip()
+        sup = str(supervisor_id or "").strip()
+        wrk = str(worker or "").strip()
+        ikey = str(idempotency_key or "").strip()
+        if not own or not sup or (not wrk and not ikey):
+            return None, ""
+        with _file_lock(self.path):
+            entries = self._load().get("entries") or {}
+            matches = []
+            for dk, ent in entries.items():
+                if not isinstance(ent, dict) or ent.get("state") != "rejected":
+                    continue
+                if ent.get("owner") != own or ent.get("supervisor_id") != sup:
+                    continue
+                if wrk and ent.get("worker") != wrk:
+                    continue
+                if ikey and ent.get("idempotency_key") != ikey:
+                    continue
+                item = dict(ent)
+                item["domain_key"] = dk
+                matches.append(item)
+            if len(matches) > 1:
+                return None, "ambiguous_refusal_record"
+            return (matches[0], "") if len(matches) == 1 else (None, "")
 
 
 class ReceiptStore:

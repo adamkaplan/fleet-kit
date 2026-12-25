@@ -1,0 +1,2954 @@
+"""Isolated compiled commissioning fixture conformance tests (S-COM-1 .. S-COM-8, #2589).
+
+Drives the outer Queue launcher (`bin/cloud_floor.py:launch_floor` with `CW_FLOOR_EXEC_QUEUE=1`)
+and actual `cmd_read` / `status_lines` callers over:
+  - Compiled Lean `fleet-generic-exec-kernel` (`exec.commission_check`, `exec.admission_step` `local_pre_send_rejected`)
+  - Test-only immutable raw governance observations injected strictly via module dependency
+    (`cloud_floor.COMMISSION_FACTS_PROVIDER`; zero env/CLI authority switches)
+  - Isolated in-memory synthetic Queue+Blob transport (zero network calls; `urlopen` hard-blocked)
+  - Neutral non-CoS identities throughout (`lead-ops`, `requester-1`, `owner-1`, `sup-1`)
+"""
+from __future__ import annotations
+
+import io
+import json
+import os
+import sys
+import tempfile
+import threading
+import types
+import urllib.request
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+TESTS_SWITCHBOARD_DIR = Path(__file__).resolve().parent
+REPO_ROOT = TESTS_SWITCHBOARD_DIR.parents[1]
+for _p in (TESTS_SWITCHBOARD_DIR, REPO_ROOT, REPO_ROOT / "bin"):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+from support.core import Base, sb
+from fleetkit.exec_client import SubmissionStore, TransportError
+from fleetkit.exec_client.codec import LOOKUP_SCHEMA, canonical_spec_sha256, validate_lookup_response, validate_workspec
+from fleetkit.exec_client.kernel import decide_commission_check
+
+REPO_NAME = "acme-org/widget-service"
+
+
+def _blocked_network(*_args, **_kwargs):
+    raise AssertionError("network call forbidden in isolated commissioning fixture")
+
+
+class _SyntheticQueueBlobTransport:
+    """Pure in-memory synthetic Queue+Blob transport recording every outbound write."""
+
+    def __init__(self):
+        self.queue_posts: list[dict] = []
+        self.blob_puts: list[tuple[str, bytes]] = []
+        self.lookups: list[str] = []
+        self.fail_submit_exc: Exception | None = None
+
+    def prepare_admission(self, spec: dict):
+        validate_workspec(spec)
+        return ("prepared", spec["operation_id"])
+
+    def submit_admission(self, spec: dict, *, prepared=None) -> dict:
+        if self.fail_submit_exc is not None:
+            raise self.fail_submit_exc
+        self.queue_posts.append(dict(spec))
+        return {
+            "outcome": "queued",
+            "status_code": 201,
+            "decision": "transport_queued",
+            "work_id": "",
+            "state": "transport_queued",
+            "error_code": "",
+        }
+
+    def lookup_by_idempotency_key(self, idempotency_key: str) -> dict:
+        self.lookups.append(idempotency_key)
+        return validate_lookup_response({
+            "schema": LOOKUP_SCHEMA,
+            "lookup_status": "pending_or_unknown",
+            "idempotency_key": idempotency_key,
+            "work_id": "",
+            "state": "",
+            "spec_sha256": "",
+            "first_operation_id": "",
+            "last_operation_id": "",
+            "resolved_rev": "",
+            "result_id": "",
+        })
+
+
+def _valid_raw_facts(**overrides) -> dict:
+    facts = {
+        "authenticated_principal_id": "principal-1",
+        "approver_id": "principal-1",
+        "author_id": "author-1",
+        "assessor_id": "assessor-1",
+        "approval_id": "appr-1",
+        "assessment_id": "asmt-1",
+        "approved_assessment_id": "asmt-1",
+        "approval_revoked": False,
+        "approval_expires_epoch_s": 2000000000,
+        "assessment_verdict": "pass",
+        "requested_deliverable_rev": "deliv-rev-1",
+        "approved_deliverable_rev": "deliv-rev-1",
+        "assessed_deliverable_rev": "deliv-rev-1",
+        "requested_plan_rev": "plan-rev-1",
+        "approved_plan_rev": "plan-rev-1",
+        "assessed_plan_rev": "plan-rev-1",
+        "requested_criteria_rev": "crit-rev-1",
+        "approved_criteria_rev": "crit-rev-1",
+        "assessed_criteria_rev": "crit-rev-1",
+        "deliverable_kind": "report",
+        "repo_landing_available": True,
+        "delegation_supported": False,
+    }
+    facts.update(overrides)
+    return facts
+
+
+class TestExecCommissioningFixture(Base):
+    def setUp(self):
+        super().setUp()
+        self.cw = sb.load_module("cloud_worker").bind(vars(sb))
+        self.cf = self.cw.cloud_floor
+        self._td = tempfile.TemporaryDirectory(prefix="comm-fix-")
+        self.addCleanup(self._td.cleanup)
+        self.state = Path(self._td.name)
+        (self.state / "cloud").mkdir(parents=True, exist_ok=True)
+        self.clock = [1900000000.0]
+        self.transport = _SyntheticQueueBlobTransport()
+        self._net_p1 = mock.patch.object(urllib.request, "urlopen", side_effect=_blocked_network)
+        self._net_p2 = mock.patch.object(urllib.request.OpenerDirector, "open", side_effect=_blocked_network)
+        self._net_p1.start()
+        self._net_p2.start()
+        self.addCleanup(self._net_p1.stop)
+        self.addCleanup(self._net_p2.stop)
+
+    def _args(self, *, name="w-comm-1", role="policy-auditor", hard="600", preview=False, reports_to="lead-ops", issue=2589, base="main", brief_file=None):
+        return types.SimpleNamespace(
+            name=name,
+            role=role,
+            agent=role,
+            hard=hard,
+            idle="300",
+            preview=preview,
+            reports_to=reports_to,
+            issue=issue,
+            base=base,
+            brief_file=brief_file,
+            shape="XS",
+            no_commit=False,
+            priority_class="production",
+            child_landing_destinations=None,
+            child_delegatable_roles=None,
+        )
+
+    def _env(self, *, owner="owner-1", supervisor_id="sup-1", catalog_path=None):
+        env = {
+            "CW_REMOTE_BACKEND": "floor",
+            "CW_FLOOR_EXEC_QUEUE": "1",
+            "CW_FLOOR_EXEC_OWNER": owner,
+            "CW_FLOOR_EXEC_SUPERVISOR_ID": supervisor_id,
+            "CW_FLOOR_CALLER": supervisor_id,
+            "CW_ALLOWED_REPOS": REPO_NAME,
+            "CW_FLOOR_REPOS": REPO_NAME,
+            "CW_SWITCHBOARD_AUTHORITY": "local",
+        }
+        if catalog_path is not None:
+            env["CW_ROLE_CATALOG_PATH"] = str(catalog_path)
+        return env
+
+    def _launch_outer(
+        self,
+        args,
+        *,
+        facts_provider,
+        brief="Commissioned read-only audit brief",
+        branch="work/comm-1",
+        env=None,
+        transport=None,
+        who="requester-1",
+    ):
+        """Drive outer `cloud_floor.launch_floor` with isolated state and synthetic transport."""
+        tr = self.transport if transport is None else transport
+        eff_env = self._env() if env is None else dict(env)
+        cfg = {"land_repos": [REPO_NAME]}
+        eng = mock.Mock()
+        eng.now.return_value = self.clock[0]
+        brief_path = self.state / f"{args.name}.brief.txt"
+        brief_path.write_text(brief, encoding="utf-8")
+        args.brief_file = str(brief_path)
+
+        def _fake_build_engine(_runner, _now, _mode, writable=True):
+            return eng, self.state, cfg
+
+        def _fake_read_brief(path_arg, _stdin):
+            return Path(path_arg).read_text(encoding="utf-8")
+
+        def _fake_save(st, rec):
+            (Path(st) / "cloud" / f"{rec['worker']}.json").write_text(json.dumps(rec), encoding="utf-8")
+
+        def _fake_load(st, wname):
+            p = Path(st) / "cloud" / f"{wname}.json"
+            return json.loads(p.read_text(encoding="utf-8")) if p.is_file() else None
+
+        with mock.patch.dict(os.environ, eff_env, clear=False), \
+             mock.patch.object(self.cf, "COMMISSION_FACTS_PROVIDER", facts_provider), \
+             mock.patch.object(self.cf, "_verify_exec_kernel", return_value=None), \
+             mock.patch.object(self.cf, "floor_who", return_value=who), \
+             mock.patch.object(self.cf, "_ensure_floor_settings", return_value=eff_env), \
+             mock.patch("fleetkit.exec_client.floor_adapter.build_exec_transport", return_value=tr), \
+             mock.patch.dict(self.cw.H, {
+                 "build_engine": _fake_build_engine,
+                 "state_dir_path": lambda: self.state,
+                 "uses_spire_land": lambda _c, _r: True,
+                 "read_brief": _fake_read_brief,
+             }), \
+             mock.patch.object(self.cw, "save_record", _fake_save), \
+             mock.patch.object(self.cw, "load_record", _fake_load), \
+             mock.patch.object(self.cw, "route", lambda wname: _fake_load(self.state, wname)), \
+             mock.patch.object(self.cw, "_audit", lambda *a, **k: None), \
+             mock.patch.object(self.cw, "_registry_note", lambda *a, **k: None):
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                return self.cf.launch_floor(
+                    args, mock.Mock(), lambda: self.clock[0], lambda _state: None, REPO_NAME, branch, mock.Mock()
+                )
+
+    def _cache_bytes(self) -> bytes | None:
+        p = self.state / "exec-spec-cache.json"
+        return p.read_bytes() if p.is_file() else None
+
+    def _domain_key_for(self, worker_name: str, *, owner: str = "owner-1", who: str = "requester-1") -> str:
+        sid = self.cf.session_key(who, worker_name, REPO_NAME)
+        ikey = self.cf.launch_key(who, sid)
+        return "direct:%d:%s:%d:%s:%d:%s" % (len(owner), owner, len(who), who, len(ikey), ikey)
+
+    def test_s_com_1_paired_approvals_same_destination_and_eligible_gated_code_control(self):
+        import fleetkit.exec_client.kernel as kmod
+        real_decide = kmod.decide_commission_check
+        observed: list[tuple[dict, dict]] = []
+
+        def _spy_decide(params, **kwargs):
+            res = real_decide(params, **kwargs)
+            observed.append((dict(params), dict(res)))
+            return res
+
+        store = SubmissionStore(self.state / "exec-submissions.json")
+        with mock.patch.object(kmod, "decide_commission_check", side_effect=_spy_decide):
+            # Paired arm A: report deliverable with repo_landing_available=True -> eligible & enqueued
+            rc_rep = self._launch_outer(
+                self._args(name="w-paired-report", role="policy-auditor"),
+                facts_provider=lambda _n, _r, _s: _valid_raw_facts(deliverable_kind="report", repo_landing_available=True),
+            )
+            self.assertEqual(rc_rep, 0)
+            self.assertEqual(len(self.transport.queue_posts), 1)
+            arm_a_calls = [r for p, r in observed if p.get("approval_id") == "appr-1"]
+            self.assertGreaterEqual(len(arm_a_calls), 1)
+            self.assertTrue(all(r == {"eligible": True, "error_code": ""} for r in arm_a_calls))
+            ent_a = store.get(self._domain_key_for("w-paired-report"))
+            self.assertIsNotNone(ent_a)
+            self.assertEqual(ent_a["state"], "transport_queued")
+            self.assertTrue((self.state / "cloud" / "w-paired-report.json").is_file())
+            cache_after_rep = self._cache_bytes()
+            self.assertIsNotNone(cache_after_rep)
+
+            # Paired arm B: required_landed_code with SAME artifact spec, permissions, and repo_landing_available=True -> durably refused, 0 writes, cache unchanged
+            with self.assertRaises(self.cw.Refusal) as cm_ref:
+                self._launch_outer(
+                    self._args(name="w-paired-landed", role="policy-auditor"),
+                    facts_provider=lambda _n, _r, _s: _valid_raw_facts(
+                        approval_id="appr-2", deliverable_kind="required_landed_code", repo_landing_available=True
+                    ),
+                )
+            self.assertIn("contradictory_proof", str(cm_ref.exception))
+            self.assertEqual(len(self.transport.queue_posts), 1)
+            arm_b_calls = [r for p, r in observed if p.get("approval_id") == "appr-2"]
+            self.assertGreaterEqual(len(arm_b_calls), 1)
+            self.assertTrue(all(r == {"eligible": False, "error_code": "contradictory_proof"} for r in arm_b_calls))
+            ent_b = store.get(self._domain_key_for("w-paired-landed"))
+            self.assertIsNotNone(ent_b)
+            self.assertEqual(ent_b["state"], "rejected")
+            self.assertEqual(ent_b["error_code"], "contradictory_proof")
+            self.assertFalse((self.state / "cloud" / "w-paired-landed.json").exists())
+            self.assertEqual(self._cache_bytes(), cache_after_rep)
+
+            # Control: eligible gated-code launch (coder role: land_gated/write/main_gated/branch+dest/landed_commit) -> eligible & enqueued
+            rc_code = self._launch_outer(
+                self._args(name="w-gated-coder", role="coder", hard="1200"),
+                branch="work/gated-coder",
+                facts_provider=lambda _n, _r, _s: _valid_raw_facts(
+                    approval_id="appr-3", deliverable_kind="required_landed_code", repo_landing_available=True
+                ),
+            )
+            self.assertEqual(rc_code, 0)
+            self.assertEqual(len(self.transport.queue_posts), 2)
+            ctrl_calls = [r for p, r in observed if p.get("approval_id") == "appr-3"]
+            self.assertGreaterEqual(len(ctrl_calls), 1)
+            self.assertTrue(all(r == {"eligible": True, "error_code": ""} for r in ctrl_calls))
+            ent_c = store.get(self._domain_key_for("w-gated-coder"))
+            self.assertIsNotNone(ent_c)
+            self.assertEqual(ent_c["state"], "transport_queued")
+            self.assertTrue((self.state / "cloud" / "w-gated-coder.json").is_file())
+
+    def test_s_com_2_to_5_rejection_matrix_including_disguised_workspace_write_and_report_branch_dest(self):
+        pre_cache = self.state / "exec-spec-cache.json"
+        pre_bytes = json.dumps({"specs": {"preexisting": {"spec_json": "{}", "spec_sha256": "0" * 64, "deadline_epoch_s": 1, "work_id": ""}}}, sort_keys=True).encode("utf-8")
+        pre_cache.write_bytes(pre_bytes)
+
+        base_cat = json.loads((REPO_ROOT / "agents" / "role-catalog.json").read_text(encoding="utf-8"))
+        auditor_tpl = base_cat["roles"]["policy-auditor"]
+
+        def _mk_role(rname: str, *, auth_ov: dict, proof: str) -> dict:
+            return {
+                **auditor_tpl,
+                "client_label": rname,
+                "description": f"Synthetic test role {rname}",
+                "authority": {**auditor_tpl["authority"], **auth_ov},
+                "proof_requirement": proof,
+            }
+
+        cat_path = self.state / "roles.json"
+        cat_path.write_text(json.dumps({
+            "schema": "fleetkit.role_catalog.v1",
+            "roles": {
+                "ws-only-coder": _mk_role(
+                    "ws-only-coder",
+                    auth_ov={"effect_class": "workspace_write", "repo_access": "write", "landing_policy": "none", "egress_profile": "standard"},
+                    proof="turn_evidence",
+                ),
+                "disguised-ws-gated": _mk_role(
+                    "disguised-ws-gated",
+                    auth_ov={"effect_class": "workspace_write", "repo_access": "write", "landing_policy": "main_gated", "egress_profile": "standard"},
+                    proof="landed_commit",
+                ),
+                "deleg-role": _mk_role(
+                    "deleg-role",
+                    auth_ov={"effect_class": "artifact_only", "repo_access": "read", "landing_policy": "none", "delegation": {"allowed": True, "max_depth": 1, "max_children": 1}},
+                    proof="turn_evidence",
+                ),
+                "verify-report": _mk_role(
+                    "verify-report",
+                    auth_ov={"effect_class": "artifact_only", "repo_access": "read", "landing_policy": "none"},
+                    proof="verify_verdict",
+                ),
+            },
+        }), encoding="utf-8")
+
+        cases = [
+            ("w-verdict-rep", "verify-report", {}, "contradictory_proof"),
+            ("w-wsonly", "ws-only-coder", {}, "workspace_only_coding_refused"),
+            ("w-disguised-ws", "disguised-ws-gated", {"deliverable_kind": "required_landed_code"}, "contradictory_proof"),
+            ("w-revoked", "deleg-role", {"approval_revoked": True, "delegation_supported": True}, "approval_revoked"),
+            ("w-stale", "deleg-role", {"approval_expires_epoch_s": 1900000000, "delegation_supported": True}, "approval_stale"),
+            ("w-rev-mm", "deleg-role", {"approved_criteria_rev": "crit-old", "delegation_supported": True}, "criteria_revision_mismatch"),
+            ("w-unsup-del", "deleg-role", {"delegation_supported": False}, "unsupported_delegation"),
+            ("w-bad-appr", "deleg-role", {"approver_id": "other-principal", "delegation_supported": True}, "approver_principal_mismatch"),
+            ("w-bad-assr", "deleg-role", {"assessor_id": "author-1", "delegation_supported": True}, "assessor_not_independent"),
+            ("w-no-land-repo", "deleg-role", {"deliverable_kind": "required_landed_code", "repo_landing_available": False, "delegation_supported": True}, "required_landed_code_unavailable"),
+        ]
+        for wname, role, ov, want_code in cases:
+            with self.subTest(case=wname):
+                with self.assertRaises(self.cf.D["Refusal"]) as cm:
+                    self._launch_outer(
+                        self._args(name=wname, role=role),
+                        facts_provider=lambda _n, _r, _s, _ov=ov: _valid_raw_facts(**_ov),
+                        env=self._env(catalog_path=cat_path),
+                    )
+                self.assertIn(want_code, str(cm.exception))
+                self.assertEqual(self.transport.queue_posts, [])
+                self.assertFalse((self.state / "cloud" / f"{wname}.json").exists())
+                self.assertEqual(self._cache_bytes(), pre_bytes)
+
+        # Direct Lean kernel check: invalid report branch or destination refused as contradictory_proof
+        for bad_field in ({"selected_branch": "work/bad"}, {"selected_landing_destination": "refs/heads/main"}):
+            p = dict(_valid_raw_facts(deliverable_kind="report"),
+                     now_epoch_s=1900000000, effect_class="artifact_only", repo_access="read",
+                     landing_policy="none", proof_requirement="turn_evidence",
+                     delegation_enabled=False, selected_branch="", selected_landing_destination="")
+            p.update(bad_field)
+            dec = decide_commission_check(p)
+            self.assertEqual(dec, {"eligible": False, "error_code": "contradictory_proof"})
+
+    def test_s_com_6_restart_read_status_changed_issue_recipient_corrupt_cache_and_catalog_drift(self):
+        with self.assertRaises(self.cf.D["Refusal"]) as cm:
+            self._launch_outer(
+                self._args(name="w-persist-ref", role="policy-auditor", issue=2589, reports_to="lead-ops"),
+                facts_provider=lambda _n, _r, _s: _valid_raw_facts(approval_revoked=True),
+            )
+        self.assertIn("approval_revoked", str(cm.exception))
+
+        # Fresh restart: actual cmd_read & status_lines return original error_code verbatim for authorized owner+supervisor
+        env_auth = self._env(owner="owner-1", supervisor_id="sup-1")
+        with mock.patch.dict(os.environ, env_auth, clear=False), \
+             mock.patch.object(self.cf, "_ensure_floor_settings", return_value=env_auth), \
+             mock.patch.dict(self.cw.H, {"state_dir_path": lambda: self.state}), \
+             mock.patch.object(self.cw, "route", lambda _n: None), \
+             mock.patch.object(self.cw, "list_records", lambda _st: []):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = self.cw.cmd_read(types.SimpleNamespace(name="w-persist-ref", limit=20), mock.Mock(), lambda: self.clock[0])
+            self.assertEqual(rc, 0)
+            self.assertIn("error: approval_revoked", buf.getvalue())
+            lines, rows = self.cw.status_lines(mock.Mock(), self.state)
+            self.assertTrue(any("w-persist-ref" in ln and "approval_revoked" in ln for ln in lines))
+            self.assertEqual(rows[0]["error_code"], "approval_revoked")
+
+        # Unauthorized owner/supervisor cannot see refusal via cmd_read or status_lines
+        env_other = self._env(owner="other-owner", supervisor_id="sup-1")
+        with mock.patch.dict(os.environ, env_other, clear=False), \
+             mock.patch.object(self.cf, "_ensure_floor_settings", return_value=env_other), \
+             mock.patch.dict(self.cw.H, {"state_dir_path": lambda: self.state}), \
+             mock.patch.object(self.cw, "route", lambda _n: None), \
+             mock.patch.object(self.cw, "list_records", lambda _st: []):
+            ent, err = self.cf._authorized_refusal_for_read("w-persist-ref", self.state)
+            self.assertIsNone(ent)
+            self.assertEqual(err, "")
+            u_lines, u_rows = self.cf._status_authorized_refusals(self.state, set())
+            self.assertEqual(u_lines, [])
+            self.assertEqual(u_rows, [])
+
+        # Clock advance + missing/drifted catalog: identical raw inputs -> original error_code verbatim
+        self.clock[0] += 180.0
+        with self.assertRaises(self.cf.D["Refusal"]) as cm_same:
+            self._launch_outer(
+                self._args(name="w-persist-ref", role="policy-auditor", issue=2589, reports_to="lead-ops"),
+                facts_provider=lambda _n, _r, _s: _valid_raw_facts(approval_revoked=False),
+                env=self._env(catalog_path=self.state / "missing-catalog.json"),
+            )
+        self.assertIn("approval_revoked", str(cm_same.exception))
+
+        # Changed issue OR changed reports_to -> spec_digest_mismatch, original record unmutated
+        for label, ov_args in (("changed_issue", dict(issue=9999)), ("changed_recipient", dict(reports_to="other-lead"))):
+            with self.subTest(case=label):
+                with self.assertRaises(self.cf.D["Refusal"]) as cm_chg:
+                    self._launch_outer(
+                        self._args(name="w-persist-ref", role="policy-auditor", **ov_args),
+                        facts_provider=lambda _n, _r, _s: _valid_raw_facts(approval_revoked=False),
+                        env=self._env(catalog_path=self.state / "missing-catalog.json"),
+                    )
+                self.assertIn("spec_digest_mismatch", str(cm_chg.exception))
+        self.assertEqual(self.transport.queue_posts, [])
+
+        # Ambiguous worker name (>1 refused entries under same owner+supervisor) refused loudly in cmd_read & status_lines
+        store = SubmissionStore(self.state / "exec-submissions.json")
+        store.record_local_pre_send_refusal(
+            "direct:7:owner-1:11:requester-2:10:extra-key", "b" * 64, "approval_stale",
+            refusal_meta={"owner": "owner-1", "supervisor_id": "sup-1", "worker": "w-persist-ref", "idempotency_key": "extra-key"},
+        )
+        with mock.patch.dict(os.environ, env_auth, clear=False), \
+             mock.patch.object(self.cf, "_ensure_floor_settings", return_value=env_auth), \
+             mock.patch.dict(self.cw.H, {"state_dir_path": lambda: self.state}), \
+             mock.patch.object(self.cw, "route", lambda _n: None), \
+             mock.patch.object(self.cw, "list_records", lambda _st: []):
+            with self.assertRaises(self.cw.H["LaunchError"]) as cm_amb:
+                self.cw.cmd_read(types.SimpleNamespace(name="w-persist-ref", limit=20), mock.Mock(), lambda: self.clock[0])
+            self.assertIn("ambiguous_refusal_record", str(cm_amb.exception))
+            a_lines, a_rows = self.cw.status_lines(mock.Mock(), self.state)
+            self.assertTrue(any("ambiguous_refusal_record" in ln for ln in a_lines))
+            self.assertEqual(a_rows[0]["error_code"], "ambiguous_refusal_record")
+
+        # Corrupt cached spec digest refused loudly (valid workspec.v1 JSON with tampered spec_sha256)
+        self.assertEqual(
+            self._launch_outer(
+                self._args(name="w-corrupt-cache", role="policy-auditor"),
+                facts_provider=lambda _n, _r, _s: _valid_raw_facts(),
+            ),
+            0,
+        )
+        corrupt_dk = self._domain_key_for("w-corrupt-cache")
+        cache_doc = json.loads((self.state / "exec-spec-cache.json").read_text(encoding="utf-8"))
+        cache_doc["specs"][corrupt_dk]["spec_sha256"] = "f" * 64
+        (self.state / "exec-spec-cache.json").write_text(json.dumps(cache_doc), encoding="utf-8")
+        with self.assertRaises(self.cw.Refusal) as cm_cor:
+            self.cf._load_or_save_exec_spec(self.state, corrupt_dk, "k", None, 1900000600, allow_create=False)
+        self.assertIn("corrupt cached spec digest", str(cm_cor.exception))
+
+    def test_s_com_7_crash_before_send_reconciles_after_catalog_drift_with_zero_resends(self):
+        crash_tr = _SyntheticQueueBlobTransport()
+        crash_tr.fail_submit_exc = TransportError("transport_io_error", "simulated crash before send")
+        with self.assertRaises(self.cf.D["CloudError"]):
+            self._launch_outer(
+                self._args(name="w-crash-drift", role="policy-auditor"),
+                facts_provider=lambda _n, _r, _s: _valid_raw_facts(),
+                transport=crash_tr,
+            )
+        self.assertEqual(len(crash_tr.queue_posts), 0)
+        self.assertIsNotNone(self._cache_bytes())
+
+        # Drift/delete catalog BEFORE queued restart -> reconciles cleanly via cached caller_fingerprint, 0 resends
+        reconcile_tr = _SyntheticQueueBlobTransport()
+        with self.assertRaises(self.cf.D["CloudError"]) as cm_rec:
+            self._launch_outer(
+                self._args(name="w-crash-drift", role="policy-auditor"),
+                facts_provider=lambda _n, _r, _s: _valid_raw_facts(),
+                env=self._env(catalog_path=self.state / "drifted-missing-catalog.json"),
+                transport=reconcile_tr,
+            )
+        self.assertIn("indeterminate", str(cm_rec.exception))
+        self.assertEqual(len(reconcile_tr.queue_posts), 0)
+        self.assertEqual(len(reconcile_tr.lookups), 1)
+
+    def test_s_com_8_real_concurrent_contenders_both_winner_orders_different_fingerprints_and_stray_cache(self):
+        # Order A: real concurrent threads racing with different fingerprints where eligible wins lock first
+        store_a = SubmissionStore(self.state / "race-a.json")
+        dk_a = "direct:7:owner-1:11:requester-1:8:race-a-k"
+        barrier_a = threading.Barrier(2)
+        results_a: dict[str, dict] = {}
+
+        def _t_elig():
+            def _chk():
+                barrier_a.wait(timeout=5.0)
+                return {"eligible": True, "error_code": ""}
+            results_a["elig"] = store_a.try_commission_and_begin_submit(
+                dk_a, "a" * 64, _chk, refusal_meta={"caller_fingerprint": "fp-elig"}
+            )
+
+        def _t_ref():
+            barrier_a.wait(timeout=5.0)
+            results_a["ref"] = store_a.record_local_pre_send_refusal(
+                dk_a, "b" * 64, "approval_revoked", refusal_meta={"caller_fingerprint": "fp-ref"}
+            )
+
+        t1, t2 = threading.Thread(target=_t_elig), threading.Thread(target=_t_ref)
+        t1.start(); t2.start(); t1.join(5.0); t2.join(5.0)
+        self.assertEqual(results_a["elig"]["action"], "allow_initial_submit")
+        self.assertEqual(results_a["ref"]["next_state"], "transport_queued")
+        self.assertEqual(store_a.get(dk_a)["state"], "transport_queued")
+
+        # Order B: real concurrent threads where refusal wins lock first while eligible stages stray cache;
+        # different fingerprint retry gets spec_digest_mismatch (original refusal preserved), same fingerprint gets original refusal, 0 sends
+        store_b = SubmissionStore(self.state / "exec-submissions.json")
+        sid_b = self.cf.session_key("requester-1", "w-race-b", REPO_NAME)
+        ikey_b = self.cf.launch_key("requester-1", sid_b)
+        dk_b = "direct:7:owner-1:11:requester-1:%d:%s" % (len(ikey_b), ikey_b)
+        fp_ref = self.cf._raw_caller_fingerprint(
+            REPO_NAME, "work/comm-1", "main", "policy-auditor", "Commissioned read-only audit brief", False, 600,
+            issue=2589, reports_to="lead-ops",
+        )
+        # Plant stray cache entry as if losing eligible racer staged exec-spec-cache.json before losing SubmissionStore lock
+        (self.state / "exec-spec-cache.json").write_text(json.dumps({
+            "specs": {dk_b: {"spec_json": "{}", "spec_sha256": "d" * 64, "deadline_epoch_s": 1900000600, "work_id": "", "caller_fingerprint": fp_ref}}
+        }, sort_keys=True), encoding="utf-8")
+
+        gate_ref_done = threading.Event()
+        results_b: dict[str, dict] = {}
+
+        def _b_ref():
+            results_b["ref"] = store_b.record_local_pre_send_refusal(
+                dk_b, "d" * 64, "required_landed_code_unavailable",
+                refusal_meta={"owner": "owner-1", "supervisor_id": "sup-1", "worker": "w-race-b", "idempotency_key": ikey_b, "caller_fingerprint": fp_ref, "deadline_epoch_s": 1900000600},
+            )
+            gate_ref_done.set()
+
+        def _b_elig_diff_fp():
+            gate_ref_done.wait(timeout=5.0)
+            results_b["elig_diff"] = store_b.try_commission_and_begin_submit(
+                dk_b, "e" * 64, lambda: {"eligible": True, "error_code": ""},
+                refusal_meta={"caller_fingerprint": "fp-different"},
+            )
+
+        tb1, tb2 = threading.Thread(target=_b_ref), threading.Thread(target=_b_elig_diff_fp)
+        tb1.start(); tb2.start(); tb1.join(5.0); tb2.join(5.0)
+        self.assertEqual(results_b["ref"]["next_state"], "rejected")
+        self.assertEqual(results_b["elig_diff"]["error_code"], "spec_digest_mismatch")
+        self.assertEqual(store_b.get(dk_b)["error_code"], "required_landed_code_unavailable")
+
+        # Restart: stray cache MUST NOT authorize resend or mask authoritative refusal
+        tr_b = _SyntheticQueueBlobTransport()
+        with self.assertRaises(self.cf.D["Refusal"]) as cm_b:
+            self._launch_outer(
+                self._args(name="w-race-b", role="policy-auditor", issue=2589, reports_to="lead-ops"),
+                facts_provider=lambda _n, _r, _s: _valid_raw_facts(deliverable_kind="report"),
+                transport=tr_b,
+            )
+        self.assertIn("required_landed_code_unavailable", str(cm_b.exception))
+        self.assertEqual(tr_b.queue_posts, [])
+
+    def test_mandate_governance_client_label_cancel_retry_and_r7b_option_a(self):
+        """End-to-end mandate governance via compiled Lean kernel:
+        - Approval record from issue comment -> client_label carries '<mandate_id>:<grant_version>'
+        - Unreadable approval (R7b Option A): refuses new starts, never cancels running work, allow_landing=True
+        - Withdrawal / expiry / supersession: triggers Floor cancel and retries until Floor confirms cancelled."""
+        from fleetkit.exec_client.kernel import decide_mandate_commission, decide_mandate_running_action
+
+        rec_v1 = {
+            "mandate_id": "mnd-issue-580",
+            "grant_version": 1,
+            "principal_id": "owner-1",
+            "tenant_id": "tenant-1",
+            "environment": "staging",
+            "goal_rev": "goal-r1",
+            "criteria_rev": "crit-r1",
+            "delivery_rev": "deliv-r1",
+            "deliverable_kind": "required_landed_code",
+            "granted_approve_actor": "owner-1",
+            "granted_commission_actor": "owner-1",
+            "granted_choose_mode_actor": "owner-1",
+            "ceiling": {
+                "effect_class": "land_gated",
+                "repo_access": "write",
+                "landing_policy": "main_gated",
+                "preview_access": "none",
+                "egress_profile": "standard",
+                "github_api_access": "none",
+                "delegation_allowed": False,
+                "remaining_depth": 0,
+                "remaining_children": 0,
+                "min_proof_requirement": "landed_commit",
+                "deadline_epoch_s": 2000000000,
+                "remaining_timeout_seconds": 900,
+                "remaining_seats": 1,
+                "max_inflight": 1,
+                "current_inflight": 0,
+                "max_brief_bytes": 4096,
+            },
+            "allowed_repos": ["acme-org/widget-service"],
+            "allowed_source_refs": ["refs/heads/main"],
+            "allowed_landing_destinations": ["refs/heads/main"],
+        }
+        base = {
+            "authenticated_principal_id": "owner-1",
+            "approver_id": "owner-1",
+            "author_id": "author-1",
+            "assessor_id": "assessor-1",
+            "approval_id": "mnd-issue-580:1",
+            "assessment_id": "assess-1",
+            "approved_assessment_id": "assess-1",
+            "approval_revoked": False,
+            "approval_expires_epoch_s": 2000000000,
+            "now_epoch_s": 1900000000,
+            "assessment_verdict": "pass",
+            "requested_deliverable_rev": "deliv-r1",
+            "approved_deliverable_rev": "deliv-r1",
+            "assessed_deliverable_rev": "deliv-r1",
+            "requested_plan_rev": "plan-r1",
+            "approved_plan_rev": "plan-r1",
+            "assessed_plan_rev": "plan-r1",
+            "requested_criteria_rev": "crit-r1",
+            "approved_criteria_rev": "crit-r1",
+            "assessed_criteria_rev": "crit-r1",
+            "deliverable_kind": "required_landed_code",
+            "repo_landing_available": True,
+            "effect_class": "land_gated",
+            "repo_access": "write",
+            "landing_policy": "main_gated",
+            "proof_requirement": "landed_commit",
+            "delegation_enabled": False,
+            "delegation_supported": False,
+            "selected_branch": "feat/example",
+            "selected_landing_destination": "refs/heads/main",
+        }
+        m_req = {
+            "lookup": "present",
+            "events": [{"kind": "issued", "record": rec_v1}],
+            "mandate_id": "mnd-issue-580",
+            "grant_version": 1,
+            "commissioner_id": "owner-1",
+            "mode_chooser_id": "owner-1",
+            "action_held": False,
+            "requested_goal_rev": "goal-r1",
+            "requested_tenant_id": "tenant-1",
+            "requested_environment": "staging",
+            "requested_repo": "acme-org/widget-service",
+            "requested_source_ref": "refs/heads/main",
+            "requested_deadline_epoch_s": 1900000900,
+            "requested_timeout_seconds": 600,
+            "requested_seats": 1,
+            "requested_brief_bytes": 256,
+            "requested_deleg_depth": 0,
+            "requested_deleg_children": 0,
+            "base": base,
+        }
+
+        # 1) Eligible direct-owner approval returns (mandate_id, grant_version) for client_label.
+        dec = decide_mandate_commission(m_req)
+        self.assertEqual(dec, {"eligible": True, "mandate_id": "mnd-issue-580", "grant_version": 1, "error_code": ""})
+        client_label = f"{dec['mandate_id']}:{dec['grant_version']}"
+        self.assertEqual(client_label, "mnd-issue-580:1")
+
+        # 2) Staging approval refuses production; unreadable approval refuses new start.
+        prod_dec = decide_mandate_commission({**m_req, "requested_environment": "production"})
+        self.assertFalse(prod_dec["eligible"])
+        self.assertEqual(prod_dec["error_code"], "mandate_ceiling_exceeded")
+        unr_dec = decide_mandate_commission({**m_req, "lookup": "unreadable"})
+        self.assertFalse(unr_dec["eligible"])
+        self.assertEqual(unr_dec["error_code"], "mandate_unreadable")
+
+        # 3) R7b Option A: unreadable running check makes ZERO Floor cancel calls & honestly sets allow_landing=True.
+        class _FakeCancelTransport:
+            def __init__(self):
+                self.cancel_calls = 0
+                self.lookup_calls = 0
+                self.work_state = "cancelling"
+
+            def cancel_admission(self, work_id, operation_id=None, idempotency_key=""):
+                self.cancel_calls += 1
+                return {"outcome": "confirmed", "work_id": work_id, "state": self.work_state, "terminal_preserved": False}
+
+            def lookup_by_idempotency_key(self, idem_key):
+                self.lookup_calls += 1
+                return {"lookup_status": "admitted", "idempotency_key": idem_key, "work_id": "wrk-1", "state": self.work_state, "lookup_seq": self.lookup_calls}
+
+        tr = _FakeCancelTransport()
+        record = {"work_id": "wrk-1", "exec_idempotency_key": "idem-1", "exec_cancel_state": "active", "client_label": client_label}
+        r7b = self.cf.reconcile_mandate_running_work(
+            record, lookup="unreadable", events=[], mandate_id="mnd-issue-580", grant_version=1, now_epoch_s=1900000100, transport=tr
+        )
+        self.assertEqual(r7b["action"], {"issue_cancel": False, "allow_new_children": False, "allow_landing": True})
+        self.assertEqual(tr.cancel_calls, 0)
+        self.assertEqual(record["exec_cancel_state"], "active")
+
+        # 4) Withdrawal triggers Floor cancel and retries until Floor confirms cancelled.
+        withdrawn_events = [{"kind": "issued", "record": rec_v1}, {"kind": "withdrawn", "mandate_id": "mnd-issue-580", "grant_version": 1}]
+        pass1 = self.cf.reconcile_mandate_running_work(
+            record, lookup="present", events=withdrawn_events, mandate_id="mnd-issue-580", grant_version=1, now_epoch_s=1900000200, transport=tr
+        )
+        self.assertTrue(pass1["action"]["issue_cancel"])
+        self.assertFalse(pass1["confirmed"])
+        self.assertEqual(record["exec_cancel_state"], "cancelling")
+        self.assertEqual(tr.cancel_calls, 1)
+
+        # Floor confirms cancelled on retry via reconcile_cancel_http_work.
+        tr.work_state = "cancelled"
+        pass2 = self.cf.reconcile_mandate_running_work(
+            record, lookup="present", events=withdrawn_events, mandate_id="mnd-issue-580", grant_version=1, now_epoch_s=1900000205, transport=tr
+        )
+        self.assertTrue(pass2["confirmed"])
+        self.assertEqual(record["exec_cancel_state"], "cancelled")
+        self.assertEqual(tr.lookup_calls, 1)
+
+        # 5) Expiry also returns issue_cancel=True.
+        exp = decide_mandate_running_action({
+            "lookup": "present",
+            "events": [{"kind": "issued", "record": rec_v1}],
+            "mandate_id": "mnd-issue-580",
+            "grant_version": 1,
+            "now_epoch_s": 2000000000,
+        })
+        self.assertEqual(exp, {"issue_cancel": True, "allow_new_children": False, "allow_landing": False})
+
+    def test_issue_comment_approval_and_exact_plan_rev_end_to_end(self):
+        """#581 + #582: issue-comment approval record + exact plan revision hashing -> compiled Lean kernel."""
+        from fleetkit.exec_client.kernel import decide_mandate_commission
+
+        issue_body = (
+            "## Goal\nShip widget pagination.\n\n"
+            "## Plan\n1. Add cursor field.\n2. Update tests.\n\n"
+            "## Done when\nAll pagination tests pass.\n\n"
+            "## Delivery\nLand on refs/heads/main via gated checks.\n"
+        )
+        revs = self.cf.extract_exact_plan_revisions(issue_body)
+        self.assertEqual(len(revs["goal_rev"]), 7 + 64)
+        self.assertEqual(len(revs["plan_rev"]), 7 + 64)
+        self.assertEqual(len(revs["criteria_rev"]), 7 + 64)
+        self.assertEqual(len(revs["delivery_rev"]), 7 + 64)
+        self.assertTrue(revs["goal_rev"].startswith("sha256:"))
+        self.assertTrue(revs["plan_rev"].startswith("sha256:"))
+        self.assertTrue(revs["criteria_rev"].startswith("sha256:"))
+        self.assertTrue(revs["delivery_rev"].startswith("sha256:"))
+
+        rec_v1 = {
+            "mandate_id": "mnd-issue-581",
+            "grant_version": 1,
+            "principal_id": "owner-1",
+            "tenant_id": "tenant-1",
+            "environment": "staging",
+            "goal_rev": revs["goal_rev"],
+            "criteria_rev": revs["criteria_rev"],
+            "delivery_rev": revs["delivery_rev"],
+            "deliverable_kind": "required_landed_code",
+            "granted_approve_actor": "owner-1",
+            "granted_commission_actor": "owner-1",
+            "granted_choose_mode_actor": "owner-1",
+            "ceiling": {
+                "effect_class": "land_gated",
+                "repo_access": "write",
+                "landing_policy": "main_gated",
+                "preview_access": "none",
+                "egress_profile": "standard",
+                "github_api_access": "none",
+                "delegation_allowed": False,
+                "remaining_depth": 0,
+                "remaining_children": 0,
+                "min_proof_requirement": "landed_commit",
+                "deadline_epoch_s": 2000000000,
+                "remaining_timeout_seconds": 900,
+                "remaining_seats": 1,
+                "max_inflight": 1,
+                "current_inflight": 0,
+                "max_brief_bytes": 4096,
+            },
+            "allowed_repos": ["acme-org/widget-service"],
+            "allowed_source_refs": ["refs/heads/main"],
+            "allowed_landing_destinations": ["refs/heads/main"],
+        }
+        comments = [
+            {"id": 1, "author": "cos-bot", "created_at": "2026-12-25T03:00:00Z", "updated_at": "2026-12-25T03:00:00Z",
+             "body": self.cf.format_mandate_issue_comment({"kind": "issued", "record": rec_v1})},
+            # Spoofed withdrawal by an untrusted author must be ignored when expected_comment_authors is pinned.
+            {"id": 2, "author": "untrusted-user", "created_at": "2026-12-25T03:01:00Z", "updated_at": "2026-12-25T03:01:00Z",
+             "body": self.cf.format_mandate_issue_comment({"kind": "withdrawn", "mandate_id": "mnd-issue-581", "grant_version": 1})},
+        ]
+        # Bypass 1: missing or empty expected_comment_authors MUST fail closed as unreadable.
+        self.assertEqual(self.cf.parse_mandate_issue_comments(comments, expected_comment_authors=None)["lookup"], "unreadable")
+        self.assertEqual(self.cf.parse_mandate_issue_comments(comments, expected_comment_authors=set())["lookup"], "unreadable")
+        parsed = self.cf.parse_mandate_issue_comments(comments, expected_comment_authors={"cos-bot"})
+        self.assertEqual(parsed["lookup"], "present")
+        self.assertEqual(len(parsed["events"]), 1)
+
+        # Bypass 3: edited comment (updated_at != created_at) MUST fail closed as unreadable.
+        edited_comments = [
+            {"id": 1, "author": "cos-bot", "created_at": "2026-12-25T03:00:00Z", "updated_at": "2026-12-25T03:05:00Z",
+             "body": self.cf.format_mandate_issue_comment({"kind": "issued", "record": rec_v1})},
+        ]
+        self.assertEqual(self.cf.parse_mandate_issue_comments(edited_comments, expected_comment_authors={"cos-bot"})["lookup"], "unreadable")
+
+        base = {
+            "authenticated_principal_id": "owner-1",
+            "approver_id": "owner-1",
+            "author_id": "author-1",
+            "assessor_id": "assessor-1",
+            "approval_id": "mnd-issue-581:1",
+            "assessment_id": "assess-1",
+            "approved_assessment_id": "assess-1",
+            "approval_revoked": False,
+            "approval_expires_epoch_s": 2000000000,
+            "now_epoch_s": 1900000000,
+            "assessment_verdict": "pass",
+            "requested_deliverable_rev": revs["delivery_rev"],
+            "approved_deliverable_rev": revs["delivery_rev"],
+            "assessed_deliverable_rev": revs["delivery_rev"],
+            "requested_plan_rev": revs["plan_rev"],
+            "approved_plan_rev": revs["plan_rev"],
+            "assessed_plan_rev": revs["plan_rev"],
+            "requested_criteria_rev": revs["criteria_rev"],
+            "approved_criteria_rev": revs["criteria_rev"],
+            "assessed_criteria_rev": revs["criteria_rev"],
+            "deliverable_kind": "required_landed_code",
+            "repo_landing_available": True,
+            "effect_class": "land_gated",
+            "repo_access": "write",
+            "landing_policy": "main_gated",
+            "proof_requirement": "landed_commit",
+            "delegation_enabled": False,
+            "delegation_supported": False,
+            "selected_branch": "feat/example",
+            "selected_landing_destination": "refs/heads/main",
+        }
+        req = {
+            "lookup": parsed["lookup"],
+            "events": parsed["events"],
+            "mandate_id": "mnd-issue-581",
+            "grant_version": 1,
+            "commissioner_id": "owner-1",
+            "mode_chooser_id": "owner-1",
+            "action_held": False,
+            "requested_goal_rev": revs["goal_rev"],
+            "requested_tenant_id": "tenant-1",
+            "requested_environment": "staging",
+            "requested_repo": "acme-org/widget-service",
+            "requested_source_ref": "refs/heads/main",
+            "requested_deadline_epoch_s": 1900000900,
+            "requested_timeout_seconds": 600,
+            "requested_seats": 1,
+            "requested_brief_bytes": 256,
+            "requested_deleg_depth": 0,
+            "requested_deleg_children": 0,
+            "base": base,
+        }
+        ok = decide_mandate_commission(req)
+        self.assertEqual(ok, {"eligible": True, "mandate_id": "mnd-issue-581", "grant_version": 1, "error_code": ""})
+
+        # Mutating one word of the Plan changes plan_rev -> refused with plan_revision_mismatch.
+        edited_revs = self.cf.extract_exact_plan_revisions(issue_body.replace("Add cursor field.", "Add offset field."))
+        self.assertNotEqual(edited_revs["plan_rev"], revs["plan_rev"])
+        stale = decide_mandate_commission({**req, "base": {**base, "requested_plan_rev": edited_revs["plan_rev"]}})
+        self.assertFalse(stale["eligible"])
+        self.assertEqual(stale["error_code"], "plan_revision_mismatch")
+
+        # Bypass 2a: a written `plan_rev: fake` line cannot override the real hash -> refused by Lean.
+        spoofed_revs = self.cf.extract_exact_plan_revisions("plan_rev: fake-rev\n\n" + issue_body)
+        self.assertEqual(spoofed_revs["plan_rev"], "")
+        spoofed_dec = decide_mandate_commission({**req, "base": {**base, "requested_plan_rev": spoofed_revs["plan_rev"]}})
+        self.assertFalse(spoofed_dec["eligible"])
+        self.assertEqual(spoofed_dec["error_code"], "missing_required_field")
+
+        # Bypass 2b: a missing section (`## Done when` removed) -> empty criteria_rev -> refused by Lean.
+        missing_sec_revs = self.cf.extract_exact_plan_revisions("## Goal\nG\n\n## Plan\nP\n\n## Delivery\nD\n")
+        self.assertEqual(missing_sec_revs["criteria_rev"], "")
+        missing_dec = decide_mandate_commission({**req, "base": {**base, "requested_criteria_rev": missing_sec_revs["criteria_rev"]}})
+        self.assertFalse(missing_dec["eligible"])
+        self.assertEqual(missing_dec["error_code"], "missing_required_field")
+
+        # Bypass 2c: `## ` inside a code fence does not end the section early.
+        fenced_body = "## Goal\nLine 1\n```md\n## Not a heading\n```\nLine 2\n\n## Plan\nP\n\n## Done when\nC\n\n## Delivery\nD\n"
+        fenced_revs_1 = self.cf.extract_exact_plan_revisions(fenced_body)
+        fenced_revs_2 = self.cf.extract_exact_plan_revisions(fenced_body.replace("Line 2", "Line 2 changed"))
+        self.assertNotEqual(fenced_revs_1["goal_rev"], fenced_revs_2["goal_rev"])
+        self.assertNotEqual(fenced_revs_1["plan_rev"], fenced_revs_2["plan_rev"])
+
+        # Malformed comment block fails closed as lookup='unreadable'.
+        corrupt = self.cf.parse_mandate_issue_comments([{"id": 3, "author": "cos-bot", "created_at": "2026-12-25T03:00:00Z", "updated_at": "2026-12-25T03:00:00Z", "body": "```fleet-mandate-event\n{bad json\n```"}], expected_comment_authors={"cos-bot"})
+        self.assertEqual(corrupt["lookup"], "unreadable")
+        unr = decide_mandate_commission({**req, "lookup": corrupt["lookup"], "events": corrupt["events"]})
+        self.assertFalse(unr["eligible"])
+        self.assertEqual(unr["error_code"], "mandate_unreadable")
+
+    def test_mandate_real_launch_crash_relaunch_env_guard_absent_refusal_and_supervisor_loop(self):
+        """Covers all 4 #581/#582 integration checks through the real launch & supervisor paths:
+        1) Crash before reply + relaunch keeps client_label & spec digest (one job, label in posted body).
+        2) Staging approval sent to production Floor (or unknown env) is refused.
+        3) Missing 'mandate' on unattended route goes to Lean as lookup='absent' and is refused.
+        4) ExecSupervisorRunner._reconcile_mandate_works drives cancel retry until Floor confirms."""
+        rec_v1 = {
+            "mandate_id": "mnd-crash-1",
+            "grant_version": 1,
+            "principal_id": "owner-1",
+            "tenant_id": "tenant-1",
+            "environment": "staging",
+            "goal_rev": "goal-r1",
+            "criteria_rev": "crit-rev-1",
+            "delivery_rev": "deliv-rev-1",
+            "deliverable_kind": "report",
+            "granted_approve_actor": "owner-1",
+            "granted_commission_actor": "owner-1",
+            "granted_choose_mode_actor": "owner-1",
+            "ceiling": {
+                "effect_class": "artifact_only",
+                "repo_access": "read",
+                "landing_policy": "none",
+                "preview_access": "none",
+                "egress_profile": "standard",
+                "github_api_access": "none",
+                "delegation_allowed": False,
+                "remaining_depth": 0,
+                "remaining_children": 0,
+                "min_proof_requirement": "turn_evidence",
+                "deadline_epoch_s": 2000000000,
+                "remaining_timeout_seconds": 3600,
+                "remaining_seats": 1,
+                "max_inflight": 1,
+                "current_inflight": 0,
+                "max_brief_bytes": 65536,
+            },
+            "allowed_repos": ["acme-org/widget-service"],
+            "allowed_source_refs": ["main"],
+            "allowed_landing_destinations": [],
+        }
+
+        def _facts_with_mandate(_n, _r, _s):
+            f = _valid_raw_facts(deliverable_kind="report")
+            f["authenticated_principal_id"] = "owner-1"
+            f["approver_id"] = "owner-1"
+            f["approval_id"] = "mnd-crash-1:1"
+            f["mandate"] = {
+                "lookup": "present",
+                "events": [{"kind": "issued", "record": rec_v1}],
+                "mandate_id": "mnd-crash-1",
+                "grant_version": 1,
+                "commissioner_id": "owner-1",
+                "mode_chooser_id": "owner-1",
+                "action_held": False,
+                "requested_goal_rev": "goal-r1",
+                # Deliberately spoofed in facts to prove cloud_floor ignores it and uses real target env/tenant:
+                "requested_environment": "staging",
+                "requested_tenant_id": "tenant-1",
+            }
+            return f
+
+        # Check 2: Staging approval sent to production Floor is REFUSED (real target env wins over facts).
+        orig_env = dict(os.environ)
+        try:
+            os.environ["CW_FLOOR_ENVIRONMENT"] = "production"
+            os.environ["CW_FLOOR_TENANT_ID"] = "tenant-1"
+            tr_prod = _SyntheticQueueBlobTransport()
+            with self.assertRaises(self.cf.D["Refusal"]) as cm_prod:
+                self._launch_outer(
+                    self._args(name="w-prod-refuse", role="policy-auditor", issue=581, reports_to="lead-ops"),
+                    facts_provider=_facts_with_mandate,
+                    transport=tr_prod,
+                )
+            self.assertIn("mandate_ceiling_exceeded", str(cm_prod.exception))
+            self.assertEqual(tr_prod.queue_posts, [])
+
+            # Check 3: Unattended route with missing "mandate" goes to Lean as lookup='absent' and is refused.
+            os.environ["CW_FLOOR_ENVIRONMENT"] = "staging"
+            os.environ["CW_FLOOR_REQUIRE_MANDATE"] = "1"
+            tr_abs = _SyntheticQueueBlobTransport()
+            with self.assertRaises(self.cf.D["Refusal"]) as cm_abs:
+                self._launch_outer(
+                    self._args(name="w-abs-refuse", role="policy-auditor", issue=581, reports_to="lead-ops"),
+                    facts_provider=lambda _n, _r, _s: _valid_raw_facts(deliverable_kind="report"),
+                    transport=tr_abs,
+                )
+            self.assertIn("mandate_absent", str(cm_abs.exception))
+            self.assertEqual(tr_abs.queue_posts, [])
+
+            # Check 1: Real launch -> crash before reply -> relaunch with same key => one job, same digest, client_label kept & posted!
+            class _CrashBeforeReplyTransport(_SyntheticQueueBlobTransport):
+                def submit_admission(self, spec: dict, *, prepared=None) -> dict:
+                    self.queue_posts.append(dict(spec))
+                    raise TransportError("reply_lost", "connection dropped before reply")
+
+                def lookup_by_idempotency_key(self, idempotency_key: str) -> dict:
+                    self.lookups.append(idempotency_key)
+                    posted = self.queue_posts[0]
+                    return validate_lookup_response({
+                        "schema": LOOKUP_SCHEMA,
+                        "lookup_status": "admitted",
+                        "idempotency_key": idempotency_key,
+                        "work_id": "wrk-crash-1",
+                        "state": "running",
+                        "spec_sha256": canonical_spec_sha256(posted),
+                        "first_operation_id": posted["operation_id"],
+                        "last_operation_id": posted["operation_id"],
+                        "resolved_rev": "main",
+                        "result_id": "",
+                    })
+
+            tr_crash = _CrashBeforeReplyTransport()
+            with self.assertRaises(self.cf.D["CloudError"]) as cm_crash:
+                self._launch_outer(
+                    self._args(name="w-crash-label", role="policy-auditor", issue=581, reports_to="lead-ops"),
+                    facts_provider=_facts_with_mandate,
+                    transport=tr_crash,
+                )
+            self.assertEqual(len(tr_crash.queue_posts), 1, f"unexpected CloudError before post: {cm_crash.exception}")
+            posted_spec = tr_crash.queue_posts[0]
+            self.assertEqual(posted_spec.get("client_label"), "mnd-crash-1.v1")
+
+            # Relaunch #1 with same key: reconciles existing admission, zero second post, label & digest preserved!
+            rc = self._launch_outer(
+                self._args(name="w-crash-label", role="policy-auditor", issue=581, reports_to="lead-ops"),
+                facts_provider=_facts_with_mandate,
+                transport=tr_crash,
+            )
+            self.assertEqual(rc, self.cf.D["H"]["EXIT_OK"])
+            self.assertEqual(len(tr_crash.queue_posts), 1)
+            saved_rec = json.loads((self.state / "cloud" / "w-crash-label.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved_rec.get("exec_client_label"), "mnd-crash-1.v1")
+            self.assertEqual(saved_rec.get("exec_spec_sha256"), canonical_spec_sha256(posted_spec))
+
+            # Relaunch #2 (existing record path): carries saved client_label over without spec_digest_mismatch!
+            rc2 = self._launch_outer(
+                self._args(name="w-crash-label", role="policy-auditor", issue=581, reports_to="lead-ops"),
+                facts_provider=_facts_with_mandate,
+                transport=tr_crash,
+            )
+            self.assertEqual(rc2, self.cf.D["H"]["EXIT_OK"])
+            self.assertEqual(len(tr_crash.queue_posts), 1)
+
+            # Check 4: ExecSupervisorRunner._reconcile_mandate_works drives cancel retry until Floor confirms cancelled.
+            class _SupCancelTransport:
+                def __init__(self):
+                    self.cancel_calls = 0
+                    self.lookup_calls = 0
+                    self.work_state = "cancelling"
+
+                def cancel_admission(self, work_id, operation_id=None, idempotency_key=""):
+                    self.cancel_calls += 1
+                    return {"outcome": "confirmed", "work_id": work_id, "state": self.work_state, "terminal_preserved": False}
+
+                def lookup_by_idempotency_key(self, idem_key):
+                    self.lookup_calls += 1
+                    return {"lookup_status": "admitted", "idempotency_key": idem_key, "work_id": saved_rec["work_id"], "state": self.work_state, "lookup_seq": self.lookup_calls}
+
+            sup_tr = _SupCancelTransport()
+            runner = self.cf.ExecSupervisorRunner(self.state, env=dict(os.environ))
+            withdrawn = [{"kind": "issued", "record": rec_v1}, {"kind": "withdrawn", "mandate_id": "mnd-crash-1", "grant_version": 1}]
+            old_prov = self.cf.MANDATE_EVENTS_PROVIDER
+            try:
+                self.cf.MANDATE_EVENTS_PROVIDER = lambda _r, _e: {"lookup": "present", "events": withdrawn}
+                res1 = runner._reconcile_mandate_works(sup_tr, dict(os.environ), 1900000200)
+                self.assertEqual(len(res1), 1)
+                self.assertTrue(res1[0]["issue_cancel"])
+                self.assertFalse(res1[0]["confirmed"])
+                self.assertEqual(sup_tr.cancel_calls, 1)
+
+                sup_tr.work_state = "cancelled"
+                res2 = runner._reconcile_mandate_works(sup_tr, dict(os.environ), 1900000205)
+                self.assertEqual(len(res2), 1)
+                self.assertTrue(res2[0]["confirmed"])
+                self.assertEqual(sup_tr.lookup_calls, 1)
+            finally:
+                self.cf.MANDATE_EVENTS_PROVIDER = old_prov
+                runner.close()
+        finally:
+            os.environ.clear()
+            os.environ.update(orig_env)
+
+    def test_github_mandate_assessment_reader_off_by_default_and_per_job_isolation(self):
+        """Items (a), (b), (c):
+        - Off by default when CW_FLOOR_REQUIRE_MANDATE is unset.
+        - build_github_mandate_facts + parse_assessment_issue_comments enforce author pinning and unedited timestamps.
+        - Failed comment read on Job A never slows or blocks withdrawal cancellation of Job B (using exec_mandate_repo/issue)."""
+        import subprocess
+        from fleetkit.exec_client.kernel import decide_mandate_commission
+
+        issue_body = "## Goal\nShip it.\n\n## Plan\nStep 1.\n\n## Criteria\nTests pass.\n\n## Delivery\nReport only.\n"
+        revs = self.cf.extract_exact_plan_revisions(issue_body)
+        rec_b = {
+            "mandate_id": "mnd-gh-b",
+            "grant_version": 1,
+            "principal_id": "owner-1",
+            "tenant_id": "tenant-1",
+            "environment": "staging",
+            "goal_rev": revs["goal_rev"],
+            "plan_rev": revs["plan_rev"],
+            "approved_assessment_id": "asmt-gh-1",
+            "criteria_rev": revs["criteria_rev"],
+            "delivery_rev": revs["delivery_rev"],
+            "deliverable_kind": "report",
+            "granted_approve_actor": "owner-1",
+            "granted_commission_actor": "owner-1",
+            "granted_choose_mode_actor": "owner-1",
+            "ceiling": {
+                "effect_class": "artifact_only",
+                "repo_access": "read",
+                "landing_policy": "none",
+                "preview_access": "none",
+                "egress_profile": "standard",
+                "github_api_access": "none",
+                "delegation_allowed": False,
+                "remaining_depth": 0,
+                "remaining_children": 0,
+                "min_proof_requirement": "turn_evidence",
+                "deadline_epoch_s": 2000000000,
+                "remaining_timeout_seconds": 900,
+                "remaining_seats": 1,
+                "max_inflight": 1,
+                "current_inflight": 0,
+                "max_brief_bytes": 65536,
+            },
+            "allowed_repos": ["acme-org/widget-service"],
+            "allowed_source_refs": ["main"],
+            "allowed_landing_destinations": [],
+        }
+        ts = "2026-12-25T04:00:00Z"
+        asmt_comment = "```fleet-assessment\n" + json.dumps({
+            "assessor_id": "assessor-1",
+            "assessment_id": "asmt-gh-1",
+            "approved_assessment_id": "asmt-gh-1",
+            "assessment_verdict": "pass",
+            "assessed_plan_rev": revs["plan_rev"],
+            "assessed_criteria_rev": revs["criteria_rev"],
+            "assessed_deliverable_rev": revs["delivery_rev"],
+        }) + "\n```"
+
+        gh_calls = []
+
+        def _fake_gh_runner(argv, **_kwargs):
+            gh_calls.append(argv)
+            path = argv[-1]
+            if "issues/10" in path:
+                # Job A: simulate GitHub failure/timeout
+                return subprocess.CompletedProcess(argv, 1, stdout="", stderr="502 Bad Gateway")
+            if path.endswith("issues/99"):
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"body": issue_body}), stderr="")
+            if "issues/99/comments" in path:
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps([
+                    {"id": 1, "user": {"login": "cos-bot"}, "created_at": ts, "updated_at": ts,
+                     "body": self.cf.format_mandate_issue_comment({"kind": "issued", "record": rec_b})},
+                    {"id": 2, "user": {"login": "cos-bot"}, "created_at": ts, "updated_at": ts, "body": asmt_comment},
+                    {"id": 3, "user": {"login": "cos-bot"}, "created_at": ts, "updated_at": ts,
+                     "body": self.cf.format_mandate_issue_comment({"kind": "withdrawn", "mandate_id": "mnd-gh-b", "grant_version": 1})},
+                ]), stderr="")
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="not found")
+
+        # 1) Edited assessment comment fails closed as unreadable.
+        edited_asmt = [{"id": 2, "author": "cos-bot", "created_at": ts, "updated_at": "2026-12-25T04:05:00Z", "body": asmt_comment}]
+        self.assertEqual(self.cf.parse_assessment_issue_comments(edited_asmt, expected_comment_authors={"cos-bot"})["lookup"], "unreadable")
+        self.assertEqual(self.cf.parse_assessment_issue_comments(edited_asmt, expected_comment_authors=None)["lookup"], "unreadable")
+
+        # 2) build_github_mandate_facts reads issue + comments + assessment and fails closed on gh error.
+        env_on = {"CW_FLOOR_REQUIRE_MANDATE": "1", "CW_MANDATE_COMMENT_AUTHORS": "cos-bot"}
+        failed_facts = self.cf.build_github_mandate_facts("acme-org/project-repo", 10, mandate_id="mnd-gh-a", grant_version=1, env=env_on, runner=_fake_gh_runner, principal_oid_provider=lambda: "owner-1")
+        self.assertEqual(failed_facts["mandate"]["lookup"], "unreadable")
+        ok_facts = self.cf.build_github_mandate_facts("acme-org/project-repo", 99, mandate_id="mnd-gh-b", grant_version=1, env=env_on, runner=_fake_gh_runner, principal_oid_provider=lambda: "owner-1")
+        self.assertEqual(ok_facts["mandate"]["lookup"], "present")
+        self.assertEqual(ok_facts["assessor_id"], "assessor-1")
+        self.assertEqual(ok_facts["assessment_verdict"], "pass")
+        self.assertEqual(ok_facts["assessed_plan_rev"], revs["plan_rev"])
+        self.assertTrue(ok_facts["approval_revoked"])
+
+        class _MultiCancelTransport:
+            def __init__(self):
+                self.cancelled = []
+
+            def cancel_admission(self, work_id, operation_id=None, idempotency_key=""):
+                self.cancelled.append(work_id)
+                return {"outcome": "confirmed", "work_id": work_id, "state": "cancelled", "terminal_preserved": False}
+
+        # 3) Off by default for plain records without exec_mandate_repo when CW_FLOOR_REQUIRE_MANDATE is unset (0 gh calls).
+        (self.state / "cloud" / "w-plain.json").write_text(json.dumps({
+            "worker": "w-plain", "backend": "floor", "exec_transport": "queue", "work_id": "wrk-plain",
+            "exec_idempotency_key": "idem-plain", "exec_client_label": "plain-worker",
+            "repo": "acme-org/widget-service",
+        }), encoding="utf-8")
+        tr_plain = _MultiCancelTransport()
+        runner_plain = self.cf.ExecSupervisorRunner(self.state, env={})
+        try:
+            gh_calls.clear()
+            self.assertEqual(runner_plain._reconcile_mandate_works(tr_plain, {}, 1900000200, gh_runner=_fake_gh_runner), [])
+            self.assertEqual(gh_calls, [])
+            self.assertEqual(tr_plain.cancelled, [])
+        finally:
+            runner_plain.close()
+        (self.state / "cloud" / "w-plain.json").unlink(missing_ok=True)
+
+        (self.state / "cloud" / "w-a.json").write_text(json.dumps({
+            "worker": "w-a", "backend": "floor", "exec_transport": "queue", "work_id": "wrk-a",
+            "exec_owner": "fleet", "exec_supervisor_id": "fleet", "exec_environment": "production",
+            "exec_idempotency_key": "idem-a", "exec_client_label": "mnd-gh-a.v1",
+            "repo": "acme-org/widget-service", "exec_mandate_repo": "acme-org/project-repo", "exec_mandate_issue": 10,
+        }), encoding="utf-8")
+        (self.state / "cloud" / "w-b.json").write_text(json.dumps({
+            "worker": "w-b", "backend": "floor", "exec_transport": "queue", "work_id": "wrk-b",
+            "exec_owner": "fleet", "exec_supervisor_id": "fleet", "exec_environment": "production",
+            "exec_idempotency_key": "idem-b", "exec_client_label": "mnd-gh-b.v1",
+            "repo": "acme-org/widget-service", "exec_mandate_repo": "acme-org/project-repo", "exec_mandate_issue": 99,
+        }), encoding="utf-8")
+
+        tr = _MultiCancelTransport()
+        runner = self.cf.ExecSupervisorRunner(self.state, env={"CW_FLOOR_EXEC_OWNER": "fleet", "CW_FLOOR_EXEC_SUPERVISOR_ID": "fleet"})
+        try:
+            # 4) Per-record watching: even with CW_FLOOR_REQUIRE_MANDATE unset, records with exec_client_label + exec_mandate_repo
+            # are reconciled; Job A's gh failure is isolated (unreadable -> R7b Option A no cancel) AND Job B still cancels!
+            res = runner._reconcile_mandate_works(tr, {"CW_MANDATE_COMMENT_AUTHORS": "cos-bot"}, 1900000200, gh_runner=_fake_gh_runner)
+            by_worker = {r["worker"]: r for r in res}
+            self.assertFalse(by_worker["w-a"]["issue_cancel"])
+            self.assertTrue(by_worker["w-b"]["issue_cancel"])
+            self.assertTrue(by_worker["w-b"]["confirmed"])
+            self.assertEqual(tr.cancelled, ["wrk-b"])
+
+            # 5) Queue-mode async launch with work_id='' resolves work_id via lookup before cancel_admission!
+            class _AsyncQueueCancelTransport:
+                def __init__(self):
+                    self.cancelled = []
+                    self.state = "running"
+
+                def lookup_by_idempotency_key(self, idem_key):
+                    return {"lookup_status": "admitted", "idempotency_key": idem_key, "work_id": "wrk-resolved-99", "state": self.state, "lookup_seq": 1}
+
+                def cancel_admission(self, work_id, operation_id=None, idempotency_key=""):
+                    assert work_id == "wrk-resolved-99"
+                    self.cancelled.append(work_id)
+                    return {"outcome": "unknown", "work_id": work_id, "state": "", "terminal_preserved": False}
+
+            qtr = _AsyncQueueCancelTransport()
+            qrec = {"worker": "w-q", "backend": "floor", "exec_transport": "queue", "work_id": "", "exec_idempotency_key": "c-async-99", "exec_client_label": "mnd-gh-b.v1"}
+            withdrawn_evs = [{"kind": "issued", "record": rec_b}, {"kind": "withdrawn", "mandate_id": "mnd-gh-b", "grant_version": 1}]
+            p1 = self.cf.reconcile_mandate_running_work(qrec, lookup="present", events=withdrawn_evs, mandate_id="mnd-gh-b", grant_version=1, now_epoch_s=1900000200, transport=qtr)
+            self.assertEqual(qrec["work_id"], "wrk-resolved-99")
+            self.assertEqual(qtr.cancelled, ["wrk-resolved-99"])
+            self.assertEqual(qrec["exec_cancel_state"], "cancel_unknown")
+            self.assertFalse(p1["confirmed"])
+
+            qtr.state = "cancelled"
+            p2 = self.cf.reconcile_mandate_running_work(qrec, lookup="present", events=withdrawn_evs, mandate_id="mnd-gh-b", grant_version=1, now_epoch_s=1900000205, transport=qtr)
+            self.assertTrue(p2["confirmed"])
+            self.assertEqual(qrec["exec_cancel_state"], "cancelled")
+        finally:
+            runner.close()
+
+    def test_real_queue_transport_codec_launch_key_cancel_and_loud_alert(self):
+        """Root-cause regression test (#584):
+        Uses REAL ExecQueueBlobTransport, REAL codec, REAL cloud_floor.launch_key (c-<hex>),
+        and ONLY fakes the HTTP layer (_http_once):
+        - work_id='' before Floor dequeues -> retries cleanly without crashing.
+        - Floor dequeues -> resolves work_id, posts real workspec.envelope.v1 op='cancel' XML, confirms cancelled.
+        - Failed cancel emits a loud visible switchboard message via engine.send on the first failed pass."""
+        import base64, re as _re
+        from fleetkit.exec_client.queue_transport import ExecQueueBlobTransport
+
+        sid = self.cf.session_key("requester-1", "stg-job2-real", REPO_NAME)
+        real_key = self.cf.launch_key("requester-1", sid)
+        self.assertTrue(real_key.startswith("c-"))
+
+        posted_envelopes = []
+        floor_state = {"mode": "not_found"}  # not_found -> running -> cancelled
+
+        tr = ExecQueueBlobTransport(
+            queue_url="https://example.queue.core.windows.net/cmd-stg",
+            blob_url="https://example.blob.core.windows.net/floor-stg",
+            azure_token_provider=lambda: "tok-test-123",
+        )
+
+        def _fake_http_once(method, url, *, body=None, headers=None, **_kw):
+            if method == "GET" and "/work/by-key/" in url:
+                if floor_state["mode"] == "not_found":
+                    return 404, b""
+                payload = {
+                    "schema": LOOKUP_SCHEMA,
+                    "lookup_status": "admitted",
+                    "idempotency_key": real_key,
+                    "work_id": "wrk_real_cancel_99",
+                    "state": floor_state["mode"],
+                    "spec_sha256": "a" * 64,
+                    "first_operation_id": "op_1",
+                    "last_operation_id": "op_1",
+                    "resolved_rev": "main",
+                    "result_id": "",
+                    "lookup_seq": 1,
+                }
+                return 200, json.dumps(payload).encode("utf-8")
+            if method == "POST" and "/messages" in url:
+                m = _re.search(rb"<MessageText>([^<]+)</MessageText>", body or b"")
+                assert m is not None, f"missing MessageText in {body!r}"
+                env_obj = json.loads(base64.b64decode(m.group(1)).decode("utf-8"))
+                posted_envelopes.append(env_obj)
+                return 201, b""
+            raise AssertionError(f"unexpected HTTP {method} {url}")
+
+        tr._http_once = _fake_http_once
+
+        rec_v1 = {
+            "mandate_id": "mnd-real-q", "grant_version": 1, "principal_id": "owner-1",
+            "tenant_id": "tenant-1", "environment": "staging",
+            "goal_rev": "g1", "criteria_rev": "c1", "delivery_rev": "d1",
+            "deliverable_kind": "report",
+            "granted_approve_actor": "owner-1", "granted_commission_actor": "owner-1", "granted_choose_mode_actor": "owner-1",
+            "ceiling": {
+                "effect_class": "artifact_only", "repo_access": "read", "landing_policy": "none",
+                "preview_access": "none", "egress_profile": "standard", "github_api_access": "none",
+                "delegation_allowed": False, "remaining_depth": 0, "remaining_children": 0,
+                "min_proof_requirement": "turn_evidence", "deadline_epoch_s": 2000000000,
+                "remaining_timeout_seconds": 900, "remaining_seats": 1, "max_inflight": 1, "current_inflight": 0, "max_brief_bytes": 65536,
+            },
+            "allowed_repos": [REPO_NAME], "allowed_source_refs": ["main"], "allowed_landing_destinations": [],
+        }
+        withdrawn_evs = [{"kind": "issued", "record": rec_v1}, {"kind": "withdrawn", "mandate_id": "mnd-real-q", "grant_version": 1}]
+        qrec = {"worker": "stg-job2-real", "backend": "floor", "exec_transport": "queue", "work_id": "", "exec_idempotency_key": real_key, "exec_client_label": "mnd-real-q.v1"}
+
+        # Pass 1: Floor has not dequeued yet (404 lookup) -> no crash, no cancel posted yet.
+        r1 = self.cf.reconcile_mandate_running_work(qrec, lookup="present", events=withdrawn_evs, mandate_id="mnd-real-q", grant_version=1, now_epoch_s=1900000200, transport=tr)
+        self.assertFalse(r1["confirmed"])
+        self.assertEqual(posted_envelopes, [])
+
+        # Pass 2: Floor dequeued -> resolves work_id, posts REAL workspec.envelope.v1 op='cancel' XML!
+        floor_state["mode"] = "running"
+        r2 = self.cf.reconcile_mandate_running_work(qrec, lookup="present", events=withdrawn_evs, mandate_id="mnd-real-q", grant_version=1, now_epoch_s=1900000205, transport=tr)
+        self.assertEqual(qrec["work_id"], "wrk_real_cancel_99")
+        self.assertEqual(len(posted_envelopes), 1)
+        self.assertEqual(posted_envelopes[0]["op"], "cancel")
+        self.assertEqual(posted_envelopes[0]["work_id"], "wrk_real_cancel_99")
+        self.assertEqual(qrec["exec_cancel_state"], "cancel_unknown")
+        self.assertFalse(r2["confirmed"])
+
+        # Pass 3: Floor confirms cancelled via lookup -> confirmed=True!
+        floor_state["mode"] = "cancelled"
+        r3 = self.cf.reconcile_mandate_running_work(qrec, lookup="present", events=withdrawn_evs, mandate_id="mnd-real-q", grant_version=1, now_epoch_s=1900000210, transport=tr)
+        self.assertTrue(r3["confirmed"])
+        self.assertEqual(qrec["exec_cancel_state"], "cancelled")
+
+        # Loud alert check: when cancel cannot be sent, first failed pass sends visible switchboard alert via engine.send.
+        (self.state / "cloud" / "w-loud.json").write_text(json.dumps({
+            "worker": "w-loud", "backend": "floor", "exec_transport": "queue", "work_id": "wrk_loud_1",
+            "exec_idempotency_key": real_key, "exec_client_label": "mnd-real-q.v1",
+            "repo": REPO_NAME, "issue": 592,
+        }), encoding="utf-8")
+        alerts = []
+
+        class _AlertEngine:
+            def send(self, sender, recipient, text, **kw):
+                alerts.append((sender, recipient, text, kw))
+                return {"sent": True}
+
+        bad_tr = ExecQueueBlobTransport(
+            queue_url="https://example.queue.core.windows.net/cmd-stg",
+            blob_url="https://example.blob.core.windows.net/floor-stg",
+            azure_token_provider=lambda: (_ for _ in ()).throw(TransportError("azure_login_expired", "token expired")),
+        )
+        runner = self.cf.ExecSupervisorRunner(self.state, env={})
+        old_prov = self.cf.MANDATE_EVENTS_PROVIDER
+        try:
+            self.cf.MANDATE_EVENTS_PROVIDER = lambda _r, _e: {"lookup": "present", "events": withdrawn_evs}
+            runner._reconcile_mandate_works(bad_tr, {}, 1900000220, engine=_AlertEngine())
+            self.assertEqual(len(alerts), 1)
+            self.assertIn("[mandate cancel error]", alerts[0][2])
+            self.assertIn("w-loud", alerts[0][2])
+        finally:
+            self.cf.MANDATE_EVENTS_PROVIDER = old_prov
+            runner.close()
+
+    def test_build_github_mandate_facts_no_tautology_five_refusals(self):
+        """Proves build_github_mandate_facts never copies current/approved values onto each other,
+        running all 5 refusal cases against the real compiled Lean kernel:
+        1) launched by another identity, 2) plan changed after approval,
+        3) delivery changed after approval, 4) same person as author & assessor, 5) revoked."""
+        import subprocess
+        from fleetkit.exec_client.kernel import decide_mandate_commission
+
+        orig_body = "## Goal\nShip widget.\n\n## Plan\nStep 1.\n\n## Criteria\nTests pass.\n\n## Delivery\nReport only.\n"
+        orig_revs = self.cf.extract_exact_plan_revisions(orig_body)
+        rec_v1 = {
+            "mandate_id": "mnd-taut-1", "grant_version": 1, "principal_id": "owner-1",
+            "tenant_id": "tenant-1", "environment": "staging",
+            "goal_rev": orig_revs["goal_rev"], "plan_rev": orig_revs["plan_rev"], "approved_assessment_id": "asmt-1",
+            "criteria_rev": orig_revs["criteria_rev"], "delivery_rev": orig_revs["delivery_rev"],
+            "deliverable_kind": "report",
+            "granted_approve_actor": "owner-1", "granted_commission_actor": "owner-1", "granted_choose_mode_actor": "owner-1",
+            "ceiling": {
+                "effect_class": "artifact_only", "repo_access": "read", "landing_policy": "none",
+                "preview_access": "none", "egress_profile": "standard", "github_api_access": "none",
+                "delegation_allowed": False, "remaining_depth": 0, "remaining_children": 0,
+                "min_proof_requirement": "turn_evidence", "deadline_epoch_s": 2000000000,
+                "remaining_timeout_seconds": 900, "remaining_seats": 1, "max_inflight": 1, "current_inflight": 0, "max_brief_bytes": 65536,
+            },
+            "allowed_repos": [REPO_NAME], "allowed_source_refs": ["main"], "allowed_landing_destinations": [],
+        }
+        ts = "2026-12-25T05:00:00Z"
+
+        def _eval(issue_body, *, caller_oid="owner-1", author_id="author-1", assessor_id="assessor-1", revoked=False):
+            asmt = {
+                "author_id": author_id, "assessor_id": assessor_id,
+                "assessment_id": "asmt-1", "approved_assessment_id": "asmt-1", "assessment_verdict": "pass",
+                "approved_plan_rev": orig_revs["plan_rev"], "assessed_plan_rev": orig_revs["plan_rev"],
+                "assessed_criteria_rev": orig_revs["criteria_rev"], "assessed_deliverable_rev": orig_revs["delivery_rev"],
+            }
+            comments = [
+                {"id": 1, "user": {"login": "cos-bot"}, "created_at": ts, "updated_at": ts,
+                 "body": self.cf.format_mandate_issue_comment({"kind": "issued", "record": rec_v1})},
+                {"id": 2, "user": {"login": "cos-bot"}, "created_at": ts, "updated_at": ts,
+                 "body": "```fleet-assessment\n" + json.dumps(asmt) + "\n```"},
+            ]
+            if revoked:
+                comments.append({
+                    "id": 3, "user": {"login": "cos-bot"}, "created_at": ts, "updated_at": ts,
+                    "body": self.cf.format_mandate_issue_comment({"kind": "withdrawn", "mandate_id": "mnd-taut-1", "grant_version": 1}),
+                })
+
+            def _gh(argv, **_kw):
+                if argv[-1].endswith("issues/77"):
+                    return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"body": issue_body}), stderr="")
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(comments), stderr="")
+
+            env = {"CW_FLOOR_REQUIRE_MANDATE": "1", "CW_MANDATE_COMMENT_AUTHORS": "cos-bot", "CW_FLOOR_ENVIRONMENT": "staging", "CW_FLOOR_TENANT_ID": "tenant-1"}
+            facts = self.cf.build_github_mandate_facts(
+                "acme-org/project-repo", 77, mandate_id="mnd-taut-1", grant_version=1,
+                env=env, runner=_gh, principal_oid_provider=lambda: caller_oid, repo_landing_available=False,
+            )
+            spec = {
+                "target": {"repo": REPO_NAME, "ref": "main", "branch": "", "landing_destination": ""},
+                "authority": {"effect_class": "artifact_only", "repo_access": "read", "landing_policy": "none", "delegation": {"allowed": False}},
+                "limits": {"deadline_epoch_s": 1900000900, "timeout_seconds": 600, "max_seats": 1},
+                "proof_requirement": "turn_evidence",
+                "brief": {"bytes": 128},
+            }
+            base = self.cf._build_commission_check_params(spec, facts, 1900000000)
+            mf = facts["mandate"]
+            return decide_mandate_commission({
+                "lookup": mf["lookup"], "events": mf["events"], "mandate_id": mf["mandate_id"], "grant_version": mf["grant_version"],
+                "commissioner_id": mf["commissioner_id"], "mode_chooser_id": mf["mode_chooser_id"], "action_held": mf["action_held"],
+                "requested_goal_rev": mf["requested_goal_rev"], "requested_tenant_id": "tenant-1", "requested_environment": "staging",
+                "requested_repo": REPO_NAME, "requested_source_ref": "main",
+                "requested_deadline_epoch_s": 1900000900, "requested_timeout_seconds": 600, "requested_seats": 1,
+                "requested_brief_bytes": 128, "requested_deleg_depth": 0, "requested_deleg_children": 0, "base": base,
+            })
+
+        # Control: untouched issue + real owner + distinct author/assessor -> eligible.
+        self.assertTrue(_eval(orig_body)["eligible"])
+        # 1) Launched by another identity -> refused.
+        d1 = _eval(orig_body, caller_oid="other-user-oid")
+        self.assertFalse(d1["eligible"])
+        self.assertEqual(d1["error_code"], "unauthorized_commissioner")
+        # 2) Plan changed after approval -> refused.
+        d2 = _eval(orig_body.replace("Step 1.", "Step 1 modified."))
+        self.assertFalse(d2["eligible"])
+        self.assertEqual(d2["error_code"], "plan_revision_mismatch")
+        # 3) Delivery changed after approval -> refused.
+        d3 = _eval(orig_body.replace("Report only.", "Write and push."))
+        self.assertFalse(d3["eligible"])
+        self.assertIn(d3["error_code"], ("deliverable_revision_mismatch", "plan_revision_mismatch"))
+        # 4) Same person as author and assessor -> refused.
+        d4 = _eval(orig_body, author_id="same-person", assessor_id="same-person")
+        self.assertFalse(d4["eligible"])
+        self.assertEqual(d4["error_code"], "assessor_not_independent")
+        # 5) Revoked -> refused.
+        d5 = _eval(orig_body, revoked=True)
+        self.assertFalse(d5["eligible"])
+        self.assertEqual(d5["error_code"], "mandate_withdrawn")
+
+        # 6) Untrusted author approval -> typed Refusal (mandate_absent, rc 2, NOT Invalid params rc 1) and readable via cmd_read!
+        def _gh_untrusted(argv, **_kw):
+            if argv[-1].endswith("issues/88"):
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"body": orig_body}), stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps([
+                {"id": 10, "user": {"login": "untrusted-stranger"}, "created_at": ts, "updated_at": ts,
+                 "body": self.cf.format_mandate_issue_comment({"kind": "issued", "record": rec_v1})},
+            ]), stderr="")
+
+        orig_env = dict(os.environ)
+        try:
+            os.environ["CW_FLOOR_OWNER"] = "owner-1"
+            os.environ["CW_FLOOR_EXEC_SUPERVISOR_ID"] = "sup-1"
+            os.environ["CW_FLOOR_REQUIRE_MANDATE"] = "1"
+            os.environ["CW_MANDATE_COMMENT_AUTHORS"] = "trusted-cos"
+            os.environ["CW_FLOOR_ENVIRONMENT"] = "staging"
+            os.environ["CW_FLOOR_TENANT_ID"] = "tenant-1"
+            os.environ["CW_MANDATE_ISSUE_REPO"] = "acme-org/project-repo"
+            os.environ["CW_MANDATE_ID"] = "mnd-taut-1"
+            os.environ["CW_MANDATE_GRANT_VERSION"] = "1"
+            tr_untrusted = _SyntheticQueueBlobTransport()
+            with mock.patch.object(subprocess, "run", side_effect=_gh_untrusted):
+                with self.assertRaises(self.cf.D["Refusal"]) as cm_untr:
+                    self._launch_outer(
+                        self._args(name="w-untrusted-auth", role="policy-auditor", issue=88, reports_to="lead-ops"),
+                        facts_provider=None,
+                        transport=tr_untrusted,
+                    )
+            self.assertIn("mandate_absent", str(cm_untr.exception))
+            self.assertEqual(tr_untrusted.queue_posts, [])
+            env_auth = self._env(owner="owner-1", supervisor_id="sup-1")
+            out_ref = io.StringIO()
+            with mock.patch.dict(os.environ, env_auth, clear=False), \
+                 mock.patch.object(self.cf, "_ensure_floor_settings", return_value=env_auth), \
+                 mock.patch.dict(self.cw.H, {"state_dir_path": lambda: self.state}), \
+                 mock.patch.object(self.cw, "route", lambda _w: None), \
+                 redirect_stdout(out_ref):
+                rc_ref = self.cw.cmd_read(types.SimpleNamespace(name="w-untrusted-auth", limit=20), mock.Mock(), lambda: self.clock[0])
+            self.assertEqual(rc_ref, self.cf.D["H"]["EXIT_OK"])
+            self.assertIn("floor: state rejected", out_ref.getvalue())
+            self.assertIn("error: mandate_absent", out_ref.getvalue())
+        finally:
+            os.environ.clear()
+            os.environ.update(orig_env)
+
+    def test_requester_return_save_before_ack_confirmed_cursor_and_readonly_refetch(self):
+        """#586/#587 requester return end-to-end with REAL ExecQueueBlobTransport, REAL SupervisorReceiptStore,
+        REAL SupervisorLoop, and REAL compiled Lean kernel (only _http_once faked):
+        1) Result + verified artifact saved on disk STRICTLY BEFORE the first ack_receipt POST.
+        2) Confirmed remote cursor (read_ack_cursor advances last_acked_seq) prevents duplicate wakes/ACKs.
+        3) Second read-only fetch (observe_http_work & _lookup_delivered_result_for_read) returns identical result with 0 ACKs."""
+        import base64, hashlib, re as _re
+        from fleetkit.exec_client import SupervisorLoop, SupervisorReceiptStore, observe_http_work
+        from fleetkit.exec_client.codec import blob_receipt_path, compute_result_id
+        from fleetkit.exec_client.lifecycle import fetch_and_save_receipt_artifact
+        from fleetkit.exec_client.queue_transport import ExecQueueBlobTransport
+        rcpt_blob_name = blob_receipt_path("sup-1", 1)
+
+        artifact_bytes = b"report: all checks passed\n"
+        artifact_sha = hashlib.sha256(artifact_bytes).hexdigest()
+        rid = compute_result_id("wrk_req_return_1", 1, "done", artifact_sha)
+        receipt = {
+            "schema": "workspec.result.v1",
+            "result_id": rid,
+            "work_id": "wrk_req_return_1",
+            "operation_id": "op_req_return_1",
+            "idempotency_key": "c-0123456789abcdef",
+            "origin": "direct",
+            "owner": "owner-1",
+            "parent_work_id": "",
+            "supervisor_id": "sup-1",
+            "supervisor_generation": 1,
+            "seq": 1,
+            "terminal_state": "done",
+            "consumed": True,
+            "client_label": "mnd-ret-1.v1",
+            "resolved_rev": "deadbeef" * 5,
+            "proof": {"requirement": "turn_evidence", "satisfied": True, "evidence_sha256": artifact_sha, "landed_sha": ""},
+            "artifacts": [{"name": "report.txt", "kind": "text", "sha256": artifact_sha, "bytes": len(artifact_bytes), "path": "wrk_req_return_1/report.txt"}],
+            "error_code": "",
+            "summary": "Report finished cleanly.",
+        }
+
+        remote_cursor = {"last_acked_seq": 0, "active_generation": 1}
+        ack_posts = []
+        saved_before_first_ack = []
+        results_dir = self.state / "exec-results"
+        journal_path = self.state / "exec-delivered-results.json"
+
+        tr = ExecQueueBlobTransport(
+            queue_url="https://example.queue.core.windows.net/cmd-stg",
+            blob_url="https://example.blob.core.windows.net/floor-stg",
+            artifacts_blob_url="https://example.blob.core.windows.net/floor-artifacts-stg",
+            azure_token_provider=lambda: "tok-test-ret",
+        )
+
+        def _fake_http_once(method, url, *, body=None, headers=None, **_kw):
+            if method == "GET" and "/work/cursors/" in url:
+                return 200, json.dumps({
+                    "schema": "workspec.cursor.v1",
+                    "supervisor_id": "sup-1",
+                    "active_generation": remote_cursor["active_generation"],
+                    "last_acked_seq": remote_cursor["last_acked_seq"],
+                    "updated_at": "2026-12-25T05:30:00Z",
+                    "updated_epoch_s": 1900000300,
+                }).encode("utf-8")
+            if method == "GET" and "restype=container" in url and "comp=list" in url:
+                xml = (
+                    f'<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs>'
+                    f'<Blob><Name>{rcpt_blob_name}</Name></Blob>'
+                    f'</Blobs><NextMarker /></EnumerationResults>'
+                ).encode("utf-8")
+                return 200, xml
+            if method == "GET" and rcpt_blob_name in url:
+                return 200, json.dumps(receipt).encode("utf-8")
+            if method == "GET" and "floor-artifacts-stg" in url:
+                return 200, artifact_bytes
+            if method == "GET" and "/work/by-key/" in url:
+                return 200, json.dumps({
+                    "schema": LOOKUP_SCHEMA,
+                    "lookup_status": "admitted",
+                    "idempotency_key": "c-0123456789abcdef",
+                    "work_id": "wrk_req_return_1",
+                    "state": "done",
+                    "spec_sha256": "b" * 64,
+                    "first_operation_id": "op_req_return_1",
+                    "last_operation_id": "op_req_return_1",
+                    "resolved_rev": "deadbeef" * 5,
+                    "result_id": rid,
+                    "lookup_seq": 1,
+                }).encode("utf-8")
+            if method == "POST" and "/messages" in url:
+                # Assert result + verified artifact + delivered journal are ALL on disk BEFORE first ACK!
+                m = _re.search(rb"<MessageText>([^<]+)</MessageText>", body or b"")
+                env_obj = json.loads(base64.b64decode(m.group(1)).decode("utf-8"))
+                ack_posts.append(env_obj)
+                art_files = list(results_dir.glob("*report.txt")) if results_dir.is_dir() else []
+                saved_before_first_ack.append({
+                    "receipt_store_exists": (self.state / "exec-receipts.json").is_file(),
+                    "journal_exists": journal_path.is_file(),
+                    "artifact_exists": bool(art_files) and art_files[0].read_bytes() == artifact_bytes,
+                })
+                return 201, b""
+            raise AssertionError(f"unexpected HTTP {method} {url}")
+
+        tr._http_once = _fake_http_once
+        store = SupervisorReceiptStore(self.state / "exec-receipts.json")
+        deliveries = []
+
+        def _deliver(rcpt):
+            deliveries.append(rcpt["result_id"])
+            saved_info = fetch_and_save_receipt_artifact(transport=tr, rcpt=rcpt, dest_dir=results_dir)
+            saved_path = (saved_info.get("saved_path") or saved_info.get("path") or "") if isinstance(saved_info, dict) else str(saved_info)
+            journal_doc = {"delivered": {rcpt["result_id"]: {
+                "disposition": "accepted", "work_id": rcpt["work_id"], "worker": "w-ret-1",
+                "seq": rcpt["seq"], "target": "lead-ops", "delivered_at": 1900000300,
+                "status": rcpt["terminal_state"], "resolved_rev": rcpt["resolved_rev"],
+                "landed_sha": "1234567890abcdef" * 2 + "12345678",
+                "proof_satisfied": bool((rcpt.get("proof") or {}).get("satisfied", False)),
+                "summary": rcpt["summary"], "error_code": rcpt["error_code"],
+                "client_label": rcpt["client_label"], "artifact_paths": [str(saved_path)],
+            }}}
+            journal_path.write_text(json.dumps(journal_doc, sort_keys=True), encoding="utf-8")
+            return "accepted"
+
+        with SupervisorLoop(transport=tr, store=store, owner="owner-1", supervisor_id="sup-1", generation_provider=1, deliver_fn=_deliver) as loop:
+            # Pass 1: fetches receipt, saves artifact + journal on laptop BEFORE first ACK POST.
+            s1 = loop.poll_once()
+            self.assertEqual(s1["delivered"], 1, f"s1={s1}")
+            self.assertEqual(len(ack_posts), 1)
+            self.assertEqual(ack_posts[0]["op"], "ack")
+            self.assertEqual(saved_before_first_ack, [{"receipt_store_exists": True, "journal_exists": True, "artifact_exists": True}])
+
+            # Pass 2: remote cursor confirms last_acked_seq=1 -> commits ack, 0 duplicate deliveries, 0 extra ACK POSTs.
+            remote_cursor["last_acked_seq"] = 1
+            s2 = loop.poll_once()
+            self.assertEqual(s2["acked"], [1])
+            self.assertEqual(store.last_acked_seq("owner-1", "sup-1"), 1)
+            self.assertEqual(len(deliveries), 1)
+            self.assertEqual(len(ack_posts), 1)
+
+        # Read-only fetches (1st and 2nd) find the exact same saved result & artifact with 0 new ACKs.
+        obs1 = observe_http_work(transport=tr, idempotency_key="c-0123456789abcdef", receipt_store=store, owner="owner-1", supervisor_id="sup-1", work_id="wrk_req_return_1")
+        obs2 = observe_http_work(transport=tr, idempotency_key="c-0123456789abcdef", receipt_store=store, owner="owner-1", supervisor_id="sup-1", work_id="wrk_req_return_1")
+        self.assertEqual(obs1["status"], "finished")
+        self.assertEqual(obs1, obs2)
+        saved1 = self.cf._lookup_delivered_result_for_read(self.state, worker_name="w-ret-1")
+        saved2 = self.cf._lookup_delivered_result_for_read(self.state, work_id="wrk_req_return_1")
+        self.assertEqual(saved1, saved2)
+        self.assertEqual(saved1["result_id"], rid)
+        self.assertEqual(Path(saved1["artifact_paths"][0]).read_bytes(), artifact_bytes)
+        self.assertEqual(len(ack_posts), 1)
+
+        # Verify post-retire cmd_read shows landed_sha + proof_satisfied, and missing status prints "unknown" (never "done").
+        out_ok = io.StringIO()
+        with mock.patch.dict(self.cw.H, {"state_dir_path": lambda: self.state}), \
+             mock.patch.object(self.cw, "route", lambda _w: None), \
+             redirect_stdout(out_ok):
+            rc_read = self.cw.cmd_read(types.SimpleNamespace(name="w-ret-1", limit=20), mock.Mock(), lambda: self.clock[0])
+        self.assertEqual(rc_read, self.cf.D["H"]["EXIT_OK"])
+        text_ok = out_ok.getvalue()
+        self.assertIn("floor: state done", text_ok)
+        self.assertIn("landed_sha: " + ("1234567890abcdef" * 2 + "12345678"), text_ok)
+        self.assertIn("proof_satisfied: yes", text_ok)
+        self.assertIn("saved_artifacts:", text_ok)
+
+        # Incomplete saved entry (empty status) must print "unknown", NEVER "done".
+        jdoc = json.loads(journal_path.read_text(encoding="utf-8"))
+        jdoc["delivered"]["res_incomplete"] = {"worker": "w-old-incomplete", "seq": 2, "status": "", "proof_satisfied": False}
+        journal_path.write_text(json.dumps(jdoc, sort_keys=True), encoding="utf-8")
+        out_unk = io.StringIO()
+        with mock.patch.dict(self.cw.H, {"state_dir_path": lambda: self.state}), \
+             mock.patch.object(self.cw, "route", lambda _w: None), \
+             redirect_stdout(out_unk):
+            self.cw.cmd_read(types.SimpleNamespace(name="w-old-incomplete", limit=20), mock.Mock(), lambda: self.clock[0])
+        self.assertIn("floor: state unknown", out_unk.getvalue())
+        self.assertIn("proof_satisfied: no", out_unk.getvalue())
+        self.assertNotIn("floor: state done", out_unk.getvalue())
+
+    def test_merge_review_delegation_limits_gh_poll_bounds_and_missing_approved_plan_rev(self):
+        """Merge-review fixes (#584):
+        1) authority.delegation from a REAL built workspec.v1: depth=2/children=2 refused against ceiling=1, depth=1/children=1 eligible.
+        2) _reconcile_mandate_works: skips confirmed terminal records, reads each issue once per tick across multiple jobs, and at most once per 30s.
+        3) build_github_mandate_facts: omitted approved_plan_rev never falls back to assessed_plan_rev -> Lean refuses."""
+        import subprocess
+        from fleetkit.exec_client.kernel import decide_mandate_commission
+
+        base_cat = json.loads((REPO_ROOT / "agents" / "role-catalog.json").read_text(encoding="utf-8"))
+        deleg_cat = json.loads(json.dumps(base_cat))
+        for rname, depth, children in (("deleg-two", 2, 2), ("deleg-one", 1, 1)):
+            r = json.loads(json.dumps(base_cat["roles"]["policy-auditor"]))
+            r["client_label"] = rname
+            r["authority"]["delegation"] = {"allowed": True, "max_depth": depth, "max_children": children, "delegatable_roles": ["policy-auditor"]}
+            deleg_cat["roles"][rname] = r
+        cat_path = self.state / "deleg-role-catalog.json"
+        cat_path.write_text(json.dumps(deleg_cat), encoding="utf-8")
+
+        issue_body_p = "## Goal\nDelegate one child.\n\n## Plan\nSpawn child.\n\n## Criteria\nChild completes.\n\n## Delivery\nReport only.\n"
+        revs_p = self.cf.extract_exact_plan_revisions(issue_body_p)
+        rec_deleg = {
+            "mandate_id": "mnd-deleg-1", "grant_version": 1, "principal_id": "owner-1",
+            "tenant_id": "tenant-1", "environment": "staging",
+            "goal_rev": revs_p["goal_rev"], "plan_rev": revs_p["plan_rev"], "approved_assessment_id": "asmt-p-1",
+            "criteria_rev": revs_p["criteria_rev"], "delivery_rev": revs_p["delivery_rev"],
+            "deliverable_kind": "report",
+            "granted_approve_actor": "owner-1", "granted_commission_actor": "owner-1", "granted_choose_mode_actor": "owner-1",
+            "ceiling": {
+                "effect_class": "artifact_only", "repo_access": "read", "landing_policy": "none",
+                "preview_access": "none", "egress_profile": "standard", "github_api_access": "none",
+                "delegation_allowed": True, "remaining_depth": 1, "remaining_children": 1,
+                "min_proof_requirement": "turn_evidence", "deadline_epoch_s": 2000000000,
+                "remaining_timeout_seconds": 3600, "remaining_seats": 1, "max_inflight": 1, "current_inflight": 0, "max_brief_bytes": 65536,
+            },
+            "allowed_repos": [REPO_NAME], "allowed_source_refs": ["main"], "allowed_landing_destinations": [],
+        }
+        ts_p = "2026-12-25T06:30:00Z"
+        asmt_p = {
+            "author_id": "author-1", "assessor_id": "assessor-1",
+            "assessment_id": "asmt-p-1", "approved_assessment_id": "asmt-p-1", "assessment_verdict": "pass",
+            "approved_plan_rev": revs_p["plan_rev"], "assessed_plan_rev": revs_p["plan_rev"],
+            "assessed_criteria_rev": revs_p["criteria_rev"], "assessed_deliverable_rev": revs_p["delivery_rev"],
+        }
+
+        def _gh_p(argv, **_kw):
+            if argv[-1].endswith("issues/584"):
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"body": issue_body_p}), stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps([
+                {"id": 1, "user": {"login": "cos-bot"}, "created_at": ts_p, "updated_at": ts_p,
+                 "body": self.cf.format_mandate_issue_comment({"kind": "issued", "record": rec_deleg})},
+                {"id": 2, "user": {"login": "cos-bot"}, "created_at": ts_p, "updated_at": ts_p,
+                 "body": "```fleet-assessment\n" + json.dumps(asmt_p) + "\n```"},
+            ]), stderr="")
+
+        orig_env = dict(os.environ)
+        try:
+            os.environ["CW_ROLE_CATALOG_PATH"] = str(cat_path)
+            os.environ["CW_FLOOR_ENVIRONMENT"] = "staging"
+            os.environ["CW_FLOOR_TENANT_ID"] = "tenant-1"
+            os.environ["CW_FLOOR_REQUIRE_MANDATE"] = "1"
+            os.environ["CW_MANDATE_COMMENT_AUTHORS"] = "cos-bot"
+            os.environ["CW_MANDATE_ISSUE_REPO"] = "acme-org/project-repo"
+            os.environ["CW_MANDATE_ID"] = "mnd-deleg-1"
+            os.environ["CW_MANDATE_GRANT_VERSION"] = "1"
+            os.environ.pop("CW_FLOOR_DELEGATION_SUPPORTED", None)
+
+            with mock.patch.object(subprocess, "run", side_effect=_gh_p), \
+                 mock.patch.object(self.cf, "_resolve_signed_in_principal_oid", return_value="owner-1"):
+                # 1a) CW_FLOOR_DELEGATION_SUPPORTED unset (default off) via REAL provider -> Refusal unsupported_delegation, 0 posts!
+                tr_off = _SyntheticQueueBlobTransport()
+                with self.assertRaises(self.cf.D["Refusal"]) as cm_off:
+                    self._launch_outer(
+                        self._args(name="w-deleg-off", role="deleg-one", issue=584, reports_to="lead-ops"),
+                        facts_provider=None,
+                        transport=tr_off,
+                    )
+                self.assertIn("unsupported_delegation", str(cm_off.exception))
+                self.assertEqual(tr_off.queue_posts, [])
+
+                # 1b) CW_FLOOR_DELEGATION_SUPPORTED=1, REAL built spec asking depth=2/children=2 vs ceiling=1 -> Refusal, 0 posts!
+                os.environ["CW_FLOOR_DELEGATION_SUPPORTED"] = "1"
+                tr_over = _SyntheticQueueBlobTransport()
+                with self.assertRaises(self.cf.D["Refusal"]) as cm_over:
+                    self._launch_outer(
+                        self._args(name="w-deleg-over", role="deleg-two", issue=584, reports_to="lead-ops"),
+                        facts_provider=None,
+                        transport=tr_over,
+                    )
+                self.assertIn("mandate_ceiling_exceeded", str(cm_over.exception))
+                self.assertEqual(tr_over.queue_posts, [])
+
+                # 1c) CW_FLOOR_DELEGATION_SUPPORTED=1, REAL built spec asking depth=1/children=1 vs ceiling=1 -> eligible, message sent!
+                tr_ok = _SyntheticQueueBlobTransport()
+                rc_ok = self._launch_outer(
+                    self._args(name="w-deleg-ok", role="deleg-one", issue=584, reports_to="lead-ops"),
+                    facts_provider=None,
+                    transport=tr_ok,
+                )
+                self.assertEqual(rc_ok, self.cf.D["H"]["EXIT_OK"])
+                self.assertEqual(len(tr_ok.queue_posts), 1)
+        finally:
+            os.environ.clear()
+            os.environ.update(orig_env)
+
+        # 2) _reconcile_mandate_works: skip terminal, 1 read per issue per tick, at most 1 read per 30s.
+        (self.state / "cloud" / "w-deleg-ok.json").unlink(missing_ok=True)
+        ts = "2026-12-25T06:30:00Z"
+        gh_calls = []
+
+        def _fake_gh(argv, **_kw):
+            gh_calls.append(argv[-1])
+            if argv[-1].endswith("issues/500"):
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"body": "## Goal\nG\n\n## Plan\nP\n\n## Criteria\nC\n\n## Delivery\nD\n"}), stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps([
+                {"id": 1, "user": {"login": "cos-bot"}, "created_at": ts, "updated_at": ts,
+                 "body": self.cf.format_mandate_issue_comment({"kind": "issued", "record": rec_deleg})},
+            ]), stderr="")
+
+        (self.state / "exec-delivered-results.json").write_text(json.dumps({
+            "delivered": {"res_done_1": {"worker": "w-done", "work_id": "wrk-done", "status": "done", "seq": 1}}
+        }), encoding="utf-8")
+        for wname, wid in (("w-done", "wrk-done"), ("w-act-1", "wrk-act-1"), ("w-act-2", "wrk-act-2")):
+            (self.state / "cloud" / f"{wname}.json").write_text(json.dumps({
+                "worker": wname, "backend": "floor", "exec_transport": "queue", "work_id": wid,
+                "exec_idempotency_key": f"c-{wname}", "exec_client_label": "mnd-deleg-1.v1",
+                "repo": REPO_NAME, "exec_mandate_repo": "acme-org/project-repo", "exec_mandate_issue": 500,
+            }), encoding="utf-8")
+
+        class _NoopTr:
+            def cancel_admission(self, *a, **k):
+                raise AssertionError("active mandate must not cancel")
+
+        mono_now = [1000.0]
+        env_poll = {"CW_FLOOR_REQUIRE_MANDATE": "1", "CW_MANDATE_COMMENT_AUTHORS": "cos-bot"}
+        runner = self.cf.ExecSupervisorRunner(self.state, env=env_poll)
+        try:
+            # Tick 1: w-done skipped; w-act-1 & w-act-2 share issue 500 -> exactly 1 issue read + 1 comments read (2 gh calls).
+            r1 = runner._reconcile_mandate_works(_NoopTr(), env_poll, 1900000200, gh_runner=_fake_gh, monotonic_fn=lambda: mono_now[0])
+            self.assertEqual([x["worker"] for x in r1], ["w-act-1", "w-act-2"])
+            self.assertEqual(len(gh_calls), 2)
+
+            # Tick 2 (+5s < 30s): cached -> 0 new gh calls!
+            mono_now[0] += 5.0
+            r2 = runner._reconcile_mandate_works(_NoopTr(), env_poll, 1900000205, gh_runner=_fake_gh, monotonic_fn=lambda: mono_now[0])
+            self.assertEqual(len(r2), 2)
+            self.assertEqual(len(gh_calls), 2)
+
+            # Tick 3 (+31s >= 30s): cache expired -> 2 new gh calls (still 1 per issue, w-done still skipped).
+            mono_now[0] += 31.0
+            r3 = runner._reconcile_mandate_works(_NoopTr(), env_poll, 1900000236, gh_runner=_fake_gh, monotonic_fn=lambda: mono_now[0])
+            self.assertEqual(len(r3), 2)
+            self.assertEqual(len(gh_calls), 4)
+
+            # Safety hole checks:
+            # (a) Same worker name reused (old wrk-old is 'done', new wrk-new is running) + withdrawn -> cancel MUST be sent for wrk-new!
+            # (b) 'indeterminate' job (wrk-indet) + withdrawn -> cancel MUST be sent for wrk-indet!
+            # (c) Finished job with matching work_id (wrk-done) -> skipped with 0 GitHub calls!
+            for old_f in ("w-act-1.json", "w-act-2.json"):
+                (self.state / "cloud" / old_f).unlink(missing_ok=True)
+            (self.state / "exec-delivered-results.json").write_text(json.dumps({
+                "delivered": {
+                    "res_done_only": {"worker": "w-done", "work_id": "wrk-done", "status": "done", "seq": 1},
+                    "res_old_reused": {"worker": "w-reused", "work_id": "wrk-old", "status": "done", "seq": 2},
+                    "res_indet": {"worker": "w-indet", "work_id": "wrk-indet", "status": "indeterminate", "seq": 3},
+                }
+            }), encoding="utf-8")
+            (self.state / "cloud" / "w-reused.json").write_text(json.dumps({
+                "worker": "w-reused", "backend": "floor", "exec_transport": "queue", "work_id": "wrk-new",
+                "exec_idempotency_key": "c-reused-new", "exec_client_label": "mnd-deleg-1.v1",
+                "repo": REPO_NAME, "exec_mandate_repo": "acme-org/project-repo", "exec_mandate_issue": 502,
+            }), encoding="utf-8")
+            (self.state / "cloud" / "w-indet.json").write_text(json.dumps({
+                "worker": "w-indet", "backend": "floor", "exec_transport": "queue", "work_id": "wrk-indet",
+                "exec_idempotency_key": "c-indet", "exec_client_label": "mnd-deleg-1.v1",
+                "repo": REPO_NAME, "exec_mandate_repo": "acme-org/project-repo", "exec_mandate_issue": 502,
+            }), encoding="utf-8")
+
+            gh_calls_safety = []
+
+            def _gh_withdrawn_502(argv, **_kw):
+                gh_calls_safety.append(argv[-1])
+                if argv[-1].endswith("issues/502"):
+                    return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"body": issue_body_p}), stderr="")
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps([
+                    {"id": 1, "user": {"login": "cos-bot"}, "created_at": ts, "updated_at": ts,
+                     "body": self.cf.format_mandate_issue_comment({"kind": "issued", "record": rec_deleg})},
+                    {"id": 2, "user": {"login": "cos-bot"}, "created_at": ts, "updated_at": ts,
+                     "body": self.cf.format_mandate_issue_comment({"kind": "withdrawn", "mandate_id": "mnd-deleg-1", "grant_version": 1})},
+                ]), stderr="")
+
+            class _RecCancelTr:
+                def __init__(self):
+                    self.cancelled = []
+
+                def cancel_admission(self, work_id, operation_id=None, idempotency_key=""):
+                    self.cancelled.append(work_id)
+                    return {"outcome": "confirmed", "work_id": work_id, "state": "cancelled", "terminal_preserved": False}
+
+            ctr = _RecCancelTr()
+            mono_now[0] += 40.0
+            rs = runner._reconcile_mandate_works(ctr, env_poll, 1900000300, gh_runner=_gh_withdrawn_502, monotonic_fn=lambda: mono_now[0])
+            self.assertEqual(sorted(ctr.cancelled), ["wrk-indet", "wrk-new"])
+            self.assertEqual(sorted(x["worker"] for x in rs), ["w-indet", "w-reused"])
+            # Only issue 502 was polled; finished w-done (issue 500) caused 0 GitHub calls!
+            self.assertTrue(all("issues/502" in p for p in gh_calls_safety))
+            self.assertEqual(len(gh_calls_safety), 2)
+        finally:
+            runner.close()
+
+        # 3) Missing plan_rev in fleet-mandate-event MUST NOT fall back to fleet-assessment -> Lean refuses!
+        issue_body = "## Goal\nG\n\n## Plan\nP\n\n## Criteria\nC\n\n## Delivery\nD\n"
+        revs = self.cf.extract_exact_plan_revisions(issue_body)
+        rec_p = json.loads(json.dumps(rec_deleg))
+        rec_p["goal_rev"], rec_p["criteria_rev"], rec_p["delivery_rev"] = revs["goal_rev"], revs["criteria_rev"], revs["delivery_rev"]
+        rec_p.pop("plan_rev", None)
+        rec_p["approved_assessment_id"] = "asmt-1"
+        asmt_no_app = {
+            "author_id": "author-1", "assessor_id": "assessor-1",
+            "assessment_id": "asmt-1", "approved_assessment_id": "asmt-1", "assessment_verdict": "pass",
+            "approved_plan_rev": revs["plan_rev"],  # in assessment ONLY — MUST be ignored!
+            "assessed_plan_rev": revs["plan_rev"], "assessed_criteria_rev": revs["criteria_rev"], "assessed_deliverable_rev": revs["delivery_rev"],
+        }
+
+        def _gh_no_app_plan(argv, **_kw):
+            if argv[-1].endswith("issues/501"):
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"body": issue_body}), stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps([
+                {"id": 1, "user": {"login": "cos-bot"}, "created_at": ts, "updated_at": ts,
+                 "body": self.cf.format_mandate_issue_comment({"kind": "issued", "record": rec_p})},
+                {"id": 2, "user": {"login": "cos-bot"}, "created_at": ts, "updated_at": ts,
+                 "body": "```fleet-assessment\n" + json.dumps(asmt_no_app) + "\n```"},
+            ]), stderr="")
+
+        facts_no_app = self.cf.build_github_mandate_facts(
+            "acme-org/project-repo", 501, mandate_id="mnd-deleg-1", grant_version=1,
+            env=env_poll, runner=_gh_no_app_plan, principal_oid_provider=lambda: "owner-1",
+        )
+        self.assertEqual(facts_no_app["approved_plan_rev"], "")
+        spec_min = {
+            "target": {"repo": REPO_NAME, "ref": "main", "branch": "", "landing_destination": ""},
+            "authority": {"effect_class": "artifact_only", "repo_access": "read", "landing_policy": "none", "delegation": {"allowed": False}},
+            "limits": {"deadline_epoch_s": 1900000900, "timeout_seconds": 600, "max_seats": 1},
+            "proof_requirement": "turn_evidence", "brief": {"bytes": 64},
+        }
+        base_no_app = self.cf._build_commission_check_params(spec_min, facts_no_app, 1900000000)
+        mf = facts_no_app["mandate"]
+        dec_no_app = decide_mandate_commission({
+            "lookup": mf["lookup"], "events": mf["events"], "mandate_id": mf["mandate_id"], "grant_version": mf["grant_version"],
+            "commissioner_id": mf["commissioner_id"], "mode_chooser_id": mf["mode_chooser_id"], "action_held": mf["action_held"],
+            "requested_goal_rev": mf["requested_goal_rev"], "requested_tenant_id": "tenant-1", "requested_environment": "staging",
+            "requested_repo": REPO_NAME, "requested_source_ref": "main",
+            "requested_deadline_epoch_s": 1900000900, "requested_timeout_seconds": 600, "requested_seats": 1,
+            "requested_brief_bytes": 64, "requested_deleg_depth": 0, "requested_deleg_children": 0, "base": base_no_app,
+        })
+        self.assertFalse(dec_no_app["eligible"])
+        self.assertEqual(dec_no_app["error_code"], "missing_required_field")
+
+    def test_per_launch_cli_optin_legacy_untouched_and_empty_store_cursor3_crash_restart(self):
+        """Conditions 1-5 (#593):
+        1) CLI opt-in (--mandate-id/--mandate-version/--mandate-repo): incomplete flags refused (never legacy);
+           complete flags launch on workspec.v1 even when CW_FLOOR_EXEC_QUEUE & CW_FLOOR_REQUIRE_MANDATE are unset.
+        2/3) Active polling continues until result is saved AND ACK confirmed by cursor (not merely terminal).
+        4) No approval named with global flags unset => 0 kernel, 0 gh, 0 queue/blob calls (byte-identical legacy path).
+        5) Empty receipt store with remote cursor=3 + receipts 1..4: skips 1..3, delivers & saves seq=4, crashes before ACK,
+           restarts => 0 second delivery, sends ACK for seq=4, confirms cursor=4."""
+        import base64, hashlib, re as _re, subprocess
+        from fleetkit.exec_client import SupervisorLoop, SupervisorReceiptStore
+        from fleetkit.exec_client.codec import blob_receipt_path, compute_result_id
+        from fleetkit.exec_client.queue_transport import ExecQueueBlobTransport
+
+        # Condition 1a & Item 2: Incomplete OR empty CLI/env opt-in (including --mandate-id "" or CW_MANDATE_ID="")
+        # -> Refusal, NEVER falls back to legacy!
+        for bad_args, bad_env in (
+            (types.SimpleNamespace(mandate_id="mnd-1", mandate_version=None, mandate_repo="acme-org/proj", issue=10), {}),
+            (types.SimpleNamespace(mandate_id="mnd-1", mandate_version=1, mandate_repo=None, issue=10), {}),
+            (types.SimpleNamespace(mandate_id="mnd-1", mandate_version=1, mandate_repo="acme-org/proj", issue=None), {}),
+            (types.SimpleNamespace(mandate_id="", mandate_version=None, mandate_repo=None, issue=10), {}),
+            (types.SimpleNamespace(mandate_id=None, mandate_version=None, mandate_repo="", issue=10), {}),
+            (types.SimpleNamespace(mandate_id=None, mandate_version=None, mandate_repo=None, issue=10), {"CW_MANDATE_ID": ""}),
+        ):
+            with self.assertRaises(self.cf.D["Refusal"]):
+                self.cf._resolve_launch_mandate_optin(bad_args, env=bad_env)
+
+        # Item 1 (HOLE): Re-launch of a mandate-labelled record WITHOUT flags MUST enforce the record's approval
+        # (never skip approval when submission is absent/not_submitted); differing flags or incomplete record -> Refusal!
+        relaunch_state = Path(self._td.name) / "relaunch-mandate-state"
+        (relaunch_state / "cloud").mkdir(parents=True, exist_ok=True)
+        existing_rec = {
+            "worker": "w-rel", "backend": "floor", "exec_transport": "queue", "work_id": "",
+            "exec_owner": "owner-1", "exec_supervisor_id": "sup-1", "exec_environment": "production",
+            "exec_idempotency_key": "c-rel-1", "exec_client_label": "mnd-rel.v1",
+            "exec_mandate_repo": "acme-org/proj", "exec_mandate_issue": 42, "issue": 42,
+            "exec_deadline_epoch_s": 1900003600, "exec_spec_sha256": "a" * 64, "exec_domain_key": "dk-rel",
+            "repo": REPO_NAME, "branch": "feat/x", "base": "main", "agent": "coder", "session": "ses_rel",
+        }
+        (relaunch_state / "cloud" / "w-rel.json").write_text(json.dumps(existing_rec), encoding="utf-8")
+        brief_f = relaunch_state / "brief.md"
+        brief_f.write_text("brief\n", encoding="utf-8")
+        def _rel_args(**over):
+            d = dict(name="w-rel", base="main", agent="coder", role="coder", issue=42, brief_file=str(brief_f),
+                     hard=None, idle=None, reports_to=None, shape=None, pr_labels=None,
+                     mandate_id=None, mandate_version=None, mandate_repo=None)
+            d.update(over)
+            return types.SimpleNamespace(**d)
+        captured_optins = []
+        def _rel_load(st, wname):
+            p = Path(st) / "cloud" / f"{wname}.json"
+            return json.loads(p.read_text(encoding="utf-8")) if p.is_file() else None
+        with mock.patch.dict(os.environ, {"CW_ALLOWED_REPOS": REPO_NAME}, clear=False), \
+             mock.patch.object(self.cf, "_ensure_floor_settings", return_value={"CW_ALLOWED_REPOS": REPO_NAME}), \
+             mock.patch.object(self.cf, "_launch_floor_exec_http", side_effect=lambda *a, **kw: (captured_optins.append(kw.get("mandate_optin")), 0)[1]), \
+             mock.patch.object(self.cf, "check_floor_admission", return_value=None), \
+             mock.patch.object(self.cf, "floor_who", return_value="tester"), \
+             mock.patch.dict(self.cw.H, {"build_engine": lambda _r, _n, _s: (mock.Mock(), relaunch_state, {}), "read_brief": lambda _p, _in: "brief"}), \
+             mock.patch.object(self.cw, "load_record", _rel_load):
+            # (1a) Re-launch with NO approval flags -> inherits record's approval (mandate_optin is populated, never None!)
+            self.cf.launch_floor(_rel_args(), mock.Mock(), lambda: 1900000000.0, lambda _s: None, REPO_NAME, "feat/x", mock.Mock())
+            self.assertEqual(captured_optins, [{"mandate_id": "mnd-rel", "grant_version": 1, "mandate_repo": "acme-org/proj", "mandate_issue": 42}])
+            # (1b) Re-launch with DIFFERING approval flags -> Refusal!
+            with self.assertRaises(self.cf.D["Refusal"]):
+                self.cf.launch_floor(_rel_args(mandate_id="mnd-other", mandate_version=1, mandate_repo="acme-org/proj"), mock.Mock(), lambda: 1900000000.0, lambda _s: None, REPO_NAME, "feat/x", mock.Mock())
+            # (1c) Re-launch of an INCOMPLETE labelled record (missing exec_mandate_repo) -> Refusal!
+            (relaunch_state / "cloud" / "w-rel.json").write_text(json.dumps(dict(existing_rec, exec_mandate_repo="")), encoding="utf-8")
+            with self.assertRaises(self.cf.D["Refusal"]):
+                self.cf.launch_floor(_rel_args(), mock.Mock(), lambda: 1900000000.0, lambda _s: None, REPO_NAME, "feat/x", mock.Mock())
+
+        # Condition 1b: Complete CLI opt-in resolves cleanly even with empty env.
+        ok_args = types.SimpleNamespace(mandate_id="mnd-cli-1", mandate_version=2, mandate_repo="acme-org/proj", issue=42)
+        self.assertEqual(
+            self.cf._resolve_launch_mandate_optin(ok_args, env={}),
+            (True, "mnd-cli-1", 2, "acme-org/proj"),
+        )
+
+        # Condition 4 & Item 4: No approval named + foreign/legacy staging records in cloud/ ->
+        # ExecSupervisorRunner.tick() returns enabled=False with 0 kernel/gh/queue/blob calls!
+        plain_args = types.SimpleNamespace(mandate_id=None, mandate_version=None, mandate_repo=None, issue=42)
+        self.assertEqual(self.cf._resolve_launch_mandate_optin(plain_args, env={}), (False, "", 0, ""))
+        foreign_state = Path(self._td.name) / "foreign-records-state"
+        (foreign_state / "cloud").mkdir(parents=True, exist_ok=True)
+        # Old staging record without exec_owner/exec_supervisor_id/exec_environment (like stg-584-job2):
+        (foreign_state / "cloud" / "stg-old-1.json").write_text(json.dumps({
+            "worker": "stg-old-1", "backend": "floor", "exec_transport": "queue", "work_id": "",
+            "exec_idempotency_key": "c-stg-old", "exec_client_label": "mnd-stg.v1",
+            "exec_mandate_repo": "acme-org/proj", "exec_mandate_issue": 10, "repo": REPO_NAME,
+        }), encoding="utf-8")
+        # Foreign-environment / foreign-owner record:
+        (foreign_state / "cloud" / "stg-other-env.json").write_text(json.dumps({
+            "worker": "stg-other-env", "backend": "floor", "exec_transport": "queue", "work_id": "",
+            "exec_owner": "owner-1", "exec_supervisor_id": "sup-1", "exec_environment": "staging",
+            "exec_idempotency_key": "c-stg-env", "exec_client_label": "mnd-stg.v2",
+            "exec_mandate_repo": "acme-org/proj", "exec_mandate_issue": 11, "repo": REPO_NAME,
+        }), encoding="utf-8")
+        prod_env = {"CW_FLOOR_EXEC_OWNER": "owner-1", "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-1", "CW_FLOOR_ENVIRONMENT": "production"}
+        r_plain = self.cf.ExecSupervisorRunner(foreign_state, env=prod_env)
+        try:
+            self.assertFalse(r_plain._has_active_exec_works(source=prod_env))
+            self.assertEqual(r_plain.tick(env=prod_env), {"enabled": False})
+        finally:
+            r_plain.close()
+
+        # Condition 3: _has_active_exec_works stays True when saved but NOT yet ACK-confirmed by cursor, False once confirmed.
+        ack_state = Path(self._td.name) / "ack-active-state"
+        (ack_state / "cloud").mkdir(parents=True, exist_ok=True)
+        (ack_state / "cloud" / "w-act.json").write_text(json.dumps({
+            "worker": "w-act", "backend": "floor", "exec_transport": "queue", "work_id": "wrk-act-1",
+            "exec_owner": "owner-1", "exec_supervisor_id": "sup-1", "exec_environment": "production",
+            "exec_idempotency_key": "c-act-1", "exec_client_label": "mnd-act.v1",
+            "repo": REPO_NAME, "exec_mandate_repo": "acme-org/proj", "exec_mandate_issue": 42,
+        }), encoding="utf-8")
+        (ack_state / "exec-delivered-results.json").write_text(json.dumps({
+            "delivered": {"res-1": {"worker": "w-act", "work_id": "wrk-act-1", "status": "done", "seq": 1}}
+        }), encoding="utf-8")
+        st_act = SupervisorReceiptStore(ack_state / self.cf.EXEC_SUPERVISOR_RECEIPTS_FILENAME)
+        st_act.sync_remote_cursor("owner-1", "sup-1", 0)
+        r_act = self.cf.ExecSupervisorRunner(ack_state, env=prod_env)
+        try:
+            self.assertTrue(r_act._has_active_exec_works(source=prod_env))  # saved, but cursor still at 0 -> still active!
+            st_act.sync_remote_cursor("owner-1", "sup-1", 1)
+            self.assertFalse(r_act._has_active_exec_works(source=prod_env))  # saved AND cursor confirmed >= 1 -> no longer active!
+        finally:
+            r_act.close()
+
+        # Real Floor-rejected by-key lookup blob shape (synthetic neutral IDs, exact workspec.lookup.v1 fields):
+        # Verified through BOTH ordinary `_read_floor` AND `ExecSupervisorRunner.tick()` + restart!
+        import contextlib, io as _io
+        from fleetkit.exec_client import observe_http_work
+        from fleetkit.exec_client.codec import blob_lookup_path_for_key
+
+        rej_idem = "c-0f7fd5de3ea44357"
+        real_rejected_blob = {
+            "error_code": "delegation_forbidden",
+            "first_operation_id": "op_d10a09f7a1817e77",
+            "idempotency_key": rej_idem,
+            "last_operation_id": "op_d10a09f7a1817e77",
+            "lookup_seq": 1,
+            "lookup_status": "rejected",
+            "resolved_rev": "",
+            "result_id": "",
+            "schema": "workspec.lookup.v1",
+            "spec_sha256": "7f88a637d6bf0c3cf4ba3cb9f8065afe46d66ae7d5ee1f333b403b96994e7b7b",
+            "state": "rejected",
+            "updated_at": "2026-12-25T07:16:47Z",
+            "updated_epoch_s": 1798183007,
+            "work_id": "",
+        }
+        rej_blob_path = blob_lookup_path_for_key(rej_idem)
+        rej_queue_posts = []
+        rej_http_calls = []
+
+        tr_rej = ExecQueueBlobTransport(
+            queue_url="https://example.queue.core.windows.net/cmd-stg",
+            blob_url="https://example.blob.core.windows.net/floor-stg",
+            azure_token_provider=lambda: "tok-rej",
+        )
+
+        def _fake_http_rej(method, url, *, body=None, headers=None, **_kw):
+            rej_http_calls.append((method, url))
+            if method == "GET" and rej_blob_path in url:
+                return 200, json.dumps(real_rejected_blob).encode("utf-8")
+            if method == "GET" and "/work/cursors/" in url:
+                return 404, b""
+            if method == "GET" and "restype=container" in url and "comp=list" in url:
+                return 200, b'<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs /><NextMarker /></EnumerationResults>'
+            if method == "POST" and "/messages" in url:
+                rej_queue_posts.append(body)
+                return 201, b""
+            raise AssertionError(f"unexpected HTTP {method} {url}")
+
+        tr_rej._http_once = _fake_http_rej
+
+        # (a) Direct observe_http_work + ordinary `_read_floor`: prints 'floor: state rejected' + 'error: delegation_forbidden' (never 'unknown')!
+        obs_rej = observe_http_work(transport=tr_rej, idempotency_key=rej_idem)
+        self.assertEqual(obs_rej["status"], "rejected")
+        self.assertTrue(obs_rej["is_terminal"])
+        self.assertEqual(obs_rej["error_code"], "delegation_forbidden")
+
+        rej_state = Path(self._td.name) / "rej-state"
+        (rej_state / "cloud").mkdir(parents=True, exist_ok=True)
+        rej_rec = {
+            "worker": "pre-stg-p-085",
+            "backend": "floor",
+            "exec_transport": "queue",
+            "exec_owner": "owner-1",
+            "exec_supervisor_id": "sup-1",
+            "exec_environment": "production",
+            "work_id": "",
+            "exec_idempotency_key": rej_idem,
+            "exec_client_label": "mnd-rej.v1",
+            "repo": REPO_NAME,
+            "exec_mandate_repo": "acme-org/proj",
+            "exec_mandate_issue": 42,
+            "issue": 42,
+            "reports_to": "floor-landing-design",
+        }
+        (rej_state / "cloud" / "pre-stg-p-085.json").write_text(json.dumps(rej_rec), encoding="utf-8")
+        # Item 5: Add an already-admitted record (has work_id) and a saved-result record; neither should cause a lookup!
+        (rej_state / "cloud" / "w-admitted.json").write_text(json.dumps({
+            "worker": "w-admitted", "backend": "floor", "exec_transport": "queue",
+            "exec_owner": "owner-1", "exec_supervisor_id": "sup-1", "exec_environment": "production",
+            "work_id": "wrk-already-admitted", "exec_idempotency_key": "c-admitted-skip",
+            "repo": REPO_NAME,
+        }), encoding="utf-8")
+        (rej_state / "cloud" / "w-saved-done.json").write_text(json.dumps({
+            "worker": "w-saved-done", "backend": "floor", "exec_transport": "queue",
+            "exec_owner": "owner-1", "exec_supervisor_id": "sup-1", "exec_environment": "production",
+            "work_id": "", "exec_idempotency_key": "c-saved-skip", "repo": REPO_NAME,
+        }), encoding="utf-8")
+        (rej_state / "exec-delivered-results.json").write_text(json.dumps({
+            "delivered": {"res-saved": {"worker": "w-saved-done", "idempotency_key": "c-saved-skip", "work_id": "wrk-s", "status": "done", "seq": 1}}
+        }), encoding="utf-8")
+
+        orig_lt = self.cf._exec_http_lifecycle_transport
+        orig_sdp = self.cf.D["H"]["state_dir_path"]
+        self.cf._exec_http_lifecycle_transport = lambda env=None, record_mode=None: (tr_rej, None, "owner-1", "sup-1")
+        self.cf.D["H"]["state_dir_path"] = lambda: rej_state
+        try:
+            buf = _io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc_read = self.cf._read_floor(types.SimpleNamespace(name="pre-stg-p-085", limit=20), rej_rec)
+            self.assertEqual(rc_read, 0)
+            read_out = buf.getvalue()
+            self.assertIn("floor: state rejected, resolved_rev", read_out)
+            self.assertIn("error: delegation_forbidden", read_out)
+            self.assertNotIn("state unknown", read_out)
+        finally:
+            self.cf._exec_http_lifecycle_transport = orig_lt
+            self.cf.D["H"]["state_dir_path"] = orig_sdp
+
+        # (b) Supervisor path + Item 3 (send error / crash retry) + Item 5 (skip admitted/saved records):
+        # First send raises -> saved as notice_sent=False, stays active!
+        # Restart -> retries send with ZERO extra HTTP lookups, marks notice_sent=True + terminal, stops polling!
+        sent_notices = []
+        fail_first_send = [True]
+        journal_file = rej_state / "exec-delivered-results.json"
+
+        class _FlakyThenOkEngine:
+            def send(self, sender, target, text, **kw):
+                saved_doc = json.loads(journal_file.read_text(encoding="utf-8"))
+                ent = saved_doc.get("delivered", {}).get("rejected:" + rej_idem)
+                assert isinstance(ent, dict) and ent.get("notice_sent") is False
+                if fail_first_send[0]:
+                    fail_first_send[0] = False
+                    raise RuntimeError("simulated switchboard send failure")
+                sent_notices.append((target, text, kw))
+
+        rej_http_calls.clear()
+        r_rej1 = self.cf.ExecSupervisorRunner(rej_state, env=prod_env)
+        try:
+            self.assertTrue(r_rej1._has_active_exec_works(source=prod_env))
+            noticed1 = r_rej1._reconcile_rejected_admissions(tr_rej, engine=_FlakyThenOkEngine(), source=prod_env)
+            # Send failed -> saved as notice_sent=False, NOT marked sent yet, ONLY 1 lookup (admitted & saved skipped)!
+            self.assertEqual(noticed1, [])
+            self.assertEqual(len(sent_notices), 0)
+            self.assertEqual(len(rej_http_calls), 1)
+            self.assertIn(rej_blob_path, rej_http_calls[0][1])
+            saved_after_fail = json.loads(journal_file.read_text(encoding="utf-8"))
+            self.assertIs(saved_after_fail["delivered"]["rejected:" + rej_idem]["notice_sent"], False)
+            self.assertTrue(r_rej1._has_active_exec_works(source=prod_env))  # Still active until notice is sent!
+        finally:
+            r_rej1.close()
+
+        # Remove the two helper admitted/saved records so we can test polling-stop cleanly after retry:
+        (rej_state / "cloud" / "w-admitted.json").unlink()
+        (rej_state / "cloud" / "w-saved-done.json").unlink()
+
+        # Restart with a fresh ExecSupervisorRunner: retries pending notice with ZERO extra lookups, marks notice_sent=True, stops polling!
+        rej_http_calls.clear()
+        r_rej2 = self.cf.ExecSupervisorRunner(rej_state, env=prod_env)
+        try:
+            self.assertTrue(r_rej2._has_active_exec_works(source=prod_env))
+            noticed2 = r_rej2._reconcile_rejected_admissions(tr_rej, engine=_FlakyThenOkEngine(), source=prod_env)
+            self.assertEqual(len(noticed2), 1)
+            self.assertEqual(noticed2[0]["error_code"], "delegation_forbidden")
+            self.assertEqual(len(sent_notices), 1)
+            self.assertEqual(sent_notices[0][0], "floor-landing-design")
+            self.assertIn("delegation_forbidden", sent_notices[0][1])
+            self.assertEqual(rej_http_calls, [])               # ZERO repeat lookup!
+            self.assertEqual(rej_queue_posts, [])              # ZERO ACKs and ZERO resends!
+            saved_after_ok = json.loads(journal_file.read_text(encoding="utf-8"))
+            self.assertIs(saved_after_ok["delivered"]["rejected:" + rej_idem]["notice_sent"], True)
+            self.assertFalse(r_rej2._has_active_exec_works(source=prod_env))  # Polling stopped!
+            # Subsequent tick after restart: ZERO second notice, ZERO HTTP calls!
+            self.assertEqual(r_rej2.tick(engine=_FlakyThenOkEngine(), env=prod_env), {"enabled": False})
+            self.assertEqual(len(sent_notices), 1)
+            self.assertEqual(rej_http_calls, [])
+        finally:
+            r_rej2.close()
+
+        # Condition 5: Empty receipt store + remote cursor at seq=3 + receipts 1..4 + crash after save before ACK -> restart.
+        cur3_state = Path(self._td.name) / "cur3-state"
+        cur3_state.mkdir(parents=True, exist_ok=True)
+        journal_path = cur3_state / "exec-delivered-results.json"
+        remote_cursor = {"last_acked_seq": 3, "active_generation": 1}
+        fail_first_ack = [True]
+        ack_posts = []
+        deliveries = []
+
+        def _make_rcpt(seq):
+            ev_sha = hashlib.sha256(f"ev-{seq}".encode()).hexdigest()
+            return {
+                "schema": "workspec.result.v1",
+                "result_id": compute_result_id(f"wrk-{seq}", seq, "done", ev_sha),
+                "work_id": f"wrk-{seq}",
+                "operation_id": f"op-{seq}",
+                "idempotency_key": f"c-000000000000000{seq}",
+                "origin": "direct",
+                "owner": "owner-1",
+                "parent_work_id": "",
+                "supervisor_id": "sup-laptop-main",
+                "supervisor_generation": 1,
+                "seq": seq,
+                "terminal_state": "done",
+                "consumed": True,
+                "client_label": f"mnd-c3.v{seq}",
+                "resolved_rev": "deadbeef" * 5,
+                "proof": {"requirement": "turn_evidence", "satisfied": True, "evidence_sha256": ev_sha, "landed_sha": ""},
+                "artifacts": [],
+                "error_code": "",
+                "summary": f"Result {seq}",
+            }
+
+        rcpts_by_path = {blob_receipt_path("sup-laptop-main", s): _make_rcpt(s) for s in (1, 2, 3, 4)}
+
+        tr = ExecQueueBlobTransport(
+            queue_url="https://example.queue.core.windows.net/cmd-prod",
+            blob_url="https://example.blob.core.windows.net/floor-prod",
+            azure_token_provider=lambda: "tok-c3",
+        )
+
+        def _fake_http_c3(method, url, *, body=None, headers=None, **_kw):
+            if method == "GET" and "/work/cursors/" in url:
+                return 200, json.dumps({
+                    "schema": "workspec.cursor.v1", "supervisor_id": "sup-laptop-main",
+                    "active_generation": remote_cursor["active_generation"],
+                    "last_acked_seq": remote_cursor["last_acked_seq"],
+                    "updated_at": "2026-12-25T07:00:00Z", "updated_epoch_s": 1900000400,
+                }).encode("utf-8")
+            if method == "GET" and "restype=container" in url and "comp=list" in url:
+                blobs = "".join(f"<Blob><Name>{p}</Name></Blob>" for p in rcpts_by_path)
+                return 200, f'<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs>{blobs}</Blobs><NextMarker /></EnumerationResults>'.encode("utf-8")
+            if method == "GET":
+                for p, obj in rcpts_by_path.items():
+                    if p in url:
+                        return 200, json.dumps(obj).encode("utf-8")
+            if method == "POST" and "/messages" in url:
+                if fail_first_ack[0]:
+                    fail_first_ack[0] = False
+                    raise TransportError("transport_io_error", "simulated crash before ACK POST")
+                m = _re.search(rb"<MessageText>([^<]+)</MessageText>", body or b"")
+                ack_posts.append(json.loads(base64.b64decode(m.group(1)).decode("utf-8")))
+                return 201, b""
+            raise AssertionError(f"unexpected HTTP {method} {url}")
+
+        tr._http_once = _fake_http_c3
+
+        def _deliver_idempotent(rcpt):
+            jdoc = json.loads(journal_path.read_text(encoding="utf-8")) if journal_path.is_file() else {"delivered": {}}
+            if rcpt["result_id"] in jdoc["delivered"]:
+                return str(jdoc["delivered"][rcpt["result_id"]]["disposition"])
+            deliveries.append(rcpt["seq"])
+            jdoc["delivered"][rcpt["result_id"]] = {"disposition": "accepted", "work_id": rcpt["work_id"], "seq": rcpt["seq"], "status": rcpt["terminal_state"]}
+            journal_path.write_text(json.dumps(jdoc, sort_keys=True), encoding="utf-8")
+            return "accepted"
+
+        # Pass 1 (brand-new empty store): syncs cursor to 3, skips 1..3, delivers & saves seq=4, crashes before ACK!
+        store1 = SupervisorReceiptStore(cur3_state / "exec-receipts.json")
+        with SupervisorLoop(transport=tr, store=store1, owner="owner-1", supervisor_id="sup-laptop-main", generation_provider=1, deliver_fn=_deliver_idempotent) as loop1:
+            s1 = loop1.poll_once()
+            self.assertEqual(deliveries, [4])  # 1..3 NEVER repeated; only 4 delivered!
+            self.assertEqual(ack_posts, [])    # crashed before ACK POST!
+            self.assertEqual(store1.last_acked_seq("owner-1", "sup-laptop-main"), 3)
+
+        # Pass 2 (restart with fresh SupervisorLoop on same state dir): 0 second delivery, sends ACK for seq=4!
+        store2 = SupervisorReceiptStore(cur3_state / "exec-receipts.json")
+        with SupervisorLoop(transport=tr, store=store2, owner="owner-1", supervisor_id="sup-laptop-main", generation_provider=1, deliver_fn=_deliver_idempotent) as loop2:
+            s2 = loop2.poll_once()
+            self.assertEqual(deliveries, [4])  # STILL only 1 delivery ever!
+            self.assertEqual(len(ack_posts), 1)
+            self.assertEqual(ack_posts[0]["op"], "ack")
+            self.assertEqual(ack_posts[0]["seq"], 4)
+
+            # Pass 3 (remote cursor advances to 4): confirms cursor=4, 0 extra deliveries, 0 extra ACKs!
+            remote_cursor["last_acked_seq"] = 4
+            s3 = loop2.poll_once()
+            self.assertEqual(s3["acked"], [4])
+            self.assertEqual(store2.last_acked_seq("owner-1", "sup-laptop-main"), 4)
+            self.assertEqual(deliveries, [4])
+            self.assertEqual(len(ack_posts), 1)
+
+        # Item (c): Real end-to-end queue flow: record launched by queue with work_id="" ->
+        # ExecSupervisorRunner.tick() delivers receipt (persists work_id onto cloud/<worker>.json AND
+        # idempotency_key into exec-delivered-results.json) -> cursor confirmed -> next tick() returns
+        # {"enabled": False} WITHOUT removing the cloud record (and 0 extra HTTP/gh calls)!
+        e2e_state = Path(self._td.name) / "e2e-empty-wid-stop-state"
+        (e2e_state / "cloud").mkdir(parents=True, exist_ok=True)
+        e2e_rec_path = e2e_state / "cloud" / "w-q-done.json"
+        e2e_rec_path.write_text(json.dumps({
+            "worker": "w-q-done", "backend": "floor", "exec_transport": "queue",
+            "exec_owner": "owner-1", "exec_supervisor_id": "sup-laptop-main", "exec_environment": "production",
+            "work_id": "", "exec_idempotency_key": "c-0000000000000004",
+            "exec_client_label": "mnd-c3.v4", "exec_mandate_repo": "acme-org/proj", "exec_mandate_issue": 42,
+            "issue": 42, "repo": REPO_NAME, "reports_to": "floor-landing-design",
+        }), encoding="utf-8")
+        e2e_env = {
+            "CW_FLOOR_EXEC_OWNER": "owner-1",
+            "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-laptop-main",
+            "CW_FLOOR_ENVIRONMENT": "production",
+            "CW_FLOOR_EXEC_QUEUE_URL": "https://example.queue.core.windows.net/cmd-prod",
+            "CW_FLOOR_EXEC_BLOB_URL": "https://example.blob.core.windows.net/floor-prod",
+        }
+        e2e_remote_cursor = {"last_acked_seq": 3, "active_generation": 1}
+        e2e_http_calls = []
+
+        def _fake_http_e2e(method, url, *, body=None, headers=None, **_kw):
+            e2e_http_calls.append((method, url))
+            if method == "GET" and "/work/cursors/" in url:
+                return 200, json.dumps({
+                    "schema": "workspec.cursor.v1", "supervisor_id": "sup-laptop-main",
+                    "active_generation": 1, "last_acked_seq": e2e_remote_cursor["last_acked_seq"],
+                    "updated_at": "2026-12-25T07:00:00Z", "updated_epoch_s": 1900000400,
+                }).encode("utf-8")
+            if method == "GET" and "restype=container" in url and "comp=list" in url:
+                p4 = blob_receipt_path("sup-laptop-main", 4)
+                return 200, f'<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs><Blob><Name>{p4}</Name></Blob></Blobs><NextMarker /></EnumerationResults>'.encode("utf-8")
+            if method == "GET" and blob_receipt_path("sup-laptop-main", 4) in url:
+                return 200, json.dumps(_make_rcpt(4)).encode("utf-8")
+            if method == "GET" and "/work/by-key/" in url:
+                return 404, b""
+            if method == "POST" and "/messages" in url:
+                return 201, b""
+            raise AssertionError(f"unexpected HTTP {method} {url}")
+
+        class _OkEngine:
+            def send(self, sender, target, text, **kw):
+                return {"sent": True}
+
+        import fleetkit.exec_client.floor_adapter as _fa
+        orig_bet = _fa.build_exec_transport
+
+        def _make_e2e_tr(**_kw):
+            t = ExecQueueBlobTransport(
+                queue_url="https://example.queue.core.windows.net/cmd-prod",
+                blob_url="https://example.blob.core.windows.net/floor-prod",
+                azure_token_provider=lambda: "tok-e2e",
+            )
+            t._http_once = _fake_http_e2e
+            return t
+
+        _fa.build_exec_transport = _make_e2e_tr
+        r_e2e = self.cf.ExecSupervisorRunner(e2e_state, env=e2e_env)
+        try:
+            # Tick 1: delivers seq=4, persists work_id='wrk-4' onto cloud/w-q-done.json, sends ACK (cursor still 3 -> still active)
+            s_t1 = r_e2e.tick(engine=_OkEngine(), env=e2e_env)
+            self.assertTrue(s_t1["enabled"])
+            updated_disk = json.loads(e2e_rec_path.read_text(encoding="utf-8"))
+            self.assertEqual(updated_disk["work_id"], "wrk-4")
+            self.assertTrue(r_e2e._has_active_exec_works(source=e2e_env))  # cursor still 3 -> still active!
+            # Tick 2: remote cursor advances to 4 -> ACK confirmed!
+            e2e_remote_cursor["last_acked_seq"] = 4
+            s_t2 = r_e2e.tick(engine=_OkEngine(), env=e2e_env)
+            self.assertTrue(s_t2["enabled"])
+            # Tick 3 (WITHOUT removing cloud/w-q-done.json!): polling stops -> enabled=False, 0 HTTP calls!
+            e2e_http_calls.clear()
+            s_t3 = r_e2e.tick(engine=_OkEngine(), env=e2e_env)
+            self.assertEqual(s_t3, {"enabled": False})
+            self.assertEqual(e2e_http_calls, [])
+        finally:
+            r_e2e.close()
+            _fa.build_exec_transport = orig_bet
+
+    def test_cluster_relay_result_delivery_known_fallback_unknown_relay_down_local_and_no_record(self):
+        """Rule 1-4 (#593):
+        1) Cluster authority + known recipient -> /v1/send to recipient, saved durably BEFORE send, then ACKed.
+        2) Cluster authority + unknown recipient / supervisor_id -> falls back to cluster's known CoS ('cos').
+        3) Cluster authority + BOTH recipient and CoS unknown -> NO save-as-delivered, NO /v1/send, NO ACK.
+        4) Cluster authority + relay down -> NO ACK, retries and succeeds when relay recovers.
+        5) Local mode -> unchanged (calls engine.send, 0 cluster relay calls).
+        6) Result with NO local cloud/<worker>.json record -> falls back to cluster's known CoS ('cos'), delivers & ACKs."""
+        import base64, hashlib, re as _re
+        import fleetkit.exec_client.floor_adapter as _fa
+        from fleetkit.exec_client.codec import blob_receipt_path, compute_result_id
+        from fleetkit.exec_client.queue_transport import ExecQueueBlobTransport
+
+        def _rcpt(seq, idem, wid):
+            ev_sha = hashlib.sha256(f"ev-cr-{seq}".encode()).hexdigest()
+            return {
+                "schema": "workspec.result.v1",
+                "result_id": compute_result_id(wid, seq, "done", ev_sha),
+                "work_id": wid, "operation_id": f"op-cr-{seq}", "idempotency_key": idem,
+                "origin": "direct", "owner": "owner-1", "parent_work_id": "",
+                "supervisor_id": "sup-pass0-run2", "supervisor_generation": 1, "seq": seq,
+                "terminal_state": "done", "consumed": True, "client_label": f"mnd-cr.v{seq}",
+                "resolved_rev": "deadbeef" * 5,
+                "proof": {"requirement": "turn_evidence", "satisfied": True, "evidence_sha256": ev_sha, "landed_sha": ""},
+                "artifacts": [], "error_code": "", "summary": f"Cluster relay result {seq}",
+            }
+
+        def _run_case(case_name, *, authority, known_agents, reports_to, has_record=True, relay_down=False):
+            st = Path(self._td.name) / f"cr-{case_name}"
+            (st / "cloud").mkdir(parents=True, exist_ok=True)
+            if has_record:
+                (st / "cloud" / "w-cr.json").write_text(json.dumps({
+                    "worker": "w-cr", "backend": "floor", "exec_transport": "queue",
+                    "exec_owner": "owner-1", "exec_supervisor_id": "sup-pass0-run2", "exec_environment": "production",
+                    "work_id": "", "exec_idempotency_key": "c-cr-000000000001",
+                    "repo": REPO_NAME, "issue": 593, "reports_to": reports_to,
+                }), encoding="utf-8")
+            rcpt = _rcpt(1, "c-cr-000000000001", "wrk-cr-1")
+            p1 = blob_receipt_path("sup-pass0-run2", 1)
+            acks = []
+            relay_sends = []
+            local_sends = []
+            saved_before_send = []
+            jpath = st / "exec-delivered-results.json"
+
+            def _fake_http(method, url, *, body=None, headers=None, **_kw):
+                if method == "GET" and "/work/cursors/" in url:
+                    return 404, b""
+                if method == "GET" and "restype=container" in url and "comp=list" in url:
+                    return 200, f'<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs><Blob><Name>{p1}</Name></Blob></Blobs><NextMarker /></EnumerationResults>'.encode("utf-8")
+                if method == "GET" and p1 in url:
+                    return 200, json.dumps(rcpt).encode("utf-8")
+                if method == "GET" and "/work/by-key/" in url:
+                    return 404, b""
+                if method == "POST" and "/messages" in url:
+                    m = _re.search(rb"<MessageText>([^<]+)</MessageText>", body or b"")
+                    acks.append(json.loads(base64.b64decode(m.group(1)).decode("utf-8")))
+                    return 201, b""
+                raise AssertionError(f"unexpected HTTP {method} {url}")
+
+            def _make_tr(**_kw):
+                t = ExecQueueBlobTransport(
+                    queue_url="https://example.queue.core.windows.net/cmd-stg",
+                    blob_url="https://example.blob.core.windows.net/floor-stg",
+                    azure_token_provider=lambda: "tok-cr",
+                )
+                t._http_once = _fake_http
+                return t
+
+            def _fake_v1_send(path, payload, env=None, **_kw):
+                if relay_down:
+                    raise self.cf.FloorError(503, "relay down")
+                # Rule 3: Verify result was ALREADY saved durably on disk BEFORE /v1/send!
+                jdoc = json.loads(jpath.read_text(encoding="utf-8"))
+                ent = jdoc.get("delivered", {}).get(rcpt["result_id"])
+                saved_before_send.append(isinstance(ent, dict) and ent.get("notice_sent") is False)
+                relay_sends.append((path, dict(payload)))
+                return {"queued": "pane"}
+
+            class _LocalEng:
+                def send(self, sender, target, text, **kw):
+                    jdoc = json.loads(jpath.read_text(encoding="utf-8"))
+                    ent = jdoc.get("delivered", {}).get(rcpt["result_id"])
+                    saved_before_send.append(isinstance(ent, dict) and ent.get("notice_sent") is False)
+                    local_sends.append((target, text))
+                    return {"sent": True}
+
+            env_c = {
+                "CW_FLOOR_EXEC_QUEUE": "1",
+                "CW_FLOOR_EXEC_OWNER": "owner-1",
+                "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-pass0-run2",
+                "CW_FLOOR_ENVIRONMENT": "production",
+                "CW_FLOOR_EXEC_QUEUE_URL": "https://example.queue.core.windows.net/cmd-stg",
+                "CW_FLOOR_EXEC_BLOB_URL": "https://example.blob.core.windows.net/floor-stg",
+            }
+            runner = self.cf.ExecSupervisorRunner(st, env=env_c)
+            try:
+                with mock.patch.object(_fa, "build_exec_transport", side_effect=_make_tr), \
+                     mock.patch.object(self.cf, "switchboard_authority", return_value=authority), \
+                     mock.patch.object(self.cf, "_cluster_known_agents", return_value=(None if relay_down else known_agents)), \
+                     mock.patch.object(self.cf, "call_switchboard_v1", side_effect=_fake_v1_send):
+                    runner.tick(engine=_LocalEng(), env=env_c)
+                jfinal = json.loads(jpath.read_text(encoding="utf-8")) if jpath.is_file() else {"delivered": {}}
+                return {"acks": acks, "relay_sends": relay_sends, "local_sends": local_sends, "saved_before_send": saved_before_send, "journal": jfinal["delivered"], "state": st, "env": env_c, "make_tr": _make_tr, "rcpt": rcpt}
+            finally:
+                runner.close()
+
+        # 1) Known recipient under cluster authority
+        c1 = _run_case("known", authority="cluster", known_agents={"cos", "floor-landing-design"}, reports_to="floor-landing-design")
+        self.assertEqual([s[1]["to"] for s in c1["relay_sends"]], ["floor-landing-design"])
+        self.assertEqual(c1["local_sends"], [])
+        self.assertEqual(c1["saved_before_send"], [True])
+        self.assertEqual(len(c1["acks"]), 1)
+        self.assertIs(c1["journal"][c1["rcpt"]["result_id"]]["notice_sent"], True)
+
+        # 2a) Unknown recipient -> falls back to cluster's known 'cos'
+        c2a = _run_case("unknown-fb", authority="cluster", known_agents={"cos", "floor-landing-design"}, reports_to="ghost-agent")
+        self.assertEqual([s[1]["to"] for s in c2a["relay_sends"]], ["cos"])
+        self.assertEqual(len(c2a["acks"]), 1)
+
+        # 2b) reports_to == supervisor_id -> NEVER sent to supervisor_id, falls back to 'cos'
+        c2b = _run_case("sup-id-fb", authority="cluster", known_agents={"cos", "sup-pass0-run2"}, reports_to="sup-pass0-run2")
+        self.assertEqual([s[1]["to"] for s in c2b["relay_sends"]], ["cos"])
+        self.assertEqual(len(c2b["acks"]), 1)
+
+        # 3) Both recipient and CoS unknown -> NO save-as-delivered, NO /v1/send, NO ACK
+        c3 = _run_case("both-unknown", authority="cluster", known_agents={"other-agent"}, reports_to="ghost-agent")
+        self.assertEqual(c3["relay_sends"], [])
+        self.assertEqual(c3["acks"], [])
+        self.assertEqual(c3["journal"], {})
+
+        # 4) Relay down -> NO ACK, then relay recovers on next tick -> delivers, saves, ACKs!
+        c4 = _run_case("relay-down", authority="cluster", known_agents={"cos", "floor-landing-design"}, reports_to="floor-landing-design", relay_down=True)
+        self.assertEqual(c4["relay_sends"], [])
+        self.assertEqual(c4["acks"], [])
+        self.assertEqual(c4["journal"], {})
+        recovered_sends = []
+        r_rec = self.cf.ExecSupervisorRunner(c4["state"], env=c4["env"])
+        try:
+            with mock.patch.object(_fa, "build_exec_transport", side_effect=c4["make_tr"]), \
+                 mock.patch.object(self.cf, "switchboard_authority", return_value="cluster"), \
+                 mock.patch.object(self.cf, "_cluster_known_agents", return_value={"cos", "floor-landing-design"}), \
+                 mock.patch.object(self.cf, "call_switchboard_v1", side_effect=lambda p, pay, **_k: (recovered_sends.append(pay["to"]), {"queued": "pane"})[1]):
+                r_rec.tick(engine=None, env=c4["env"])
+            self.assertEqual(recovered_sends, ["floor-landing-design"])
+            self.assertEqual(len(c4["acks"]), 1)
+        finally:
+            r_rec.close()
+
+        # 5) Local mode unchanged -> uses engine.send, 0 cluster relay calls
+        c5 = _run_case("local-mode", authority="local", known_agents=set(), reports_to="floor-landing-design")
+        self.assertEqual(c5["relay_sends"], [])
+        self.assertEqual([s[0] for s in c5["local_sends"]], ["floor-landing-design"])
+        self.assertEqual(len(c5["acks"]), 1)
+
+        # 6) Result with NO local cloud record -> falls back to cluster's known 'cos', delivers & ACKs
+        c6 = _run_case("no-record", authority="cluster", known_agents={"cos", "floor-landing-design"}, reports_to="", has_record=False)
+        self.assertEqual([s[1]["to"] for s in c6["relay_sends"]], ["cos"])
+        self.assertEqual(len(c6["acks"]), 1)
+
+    def test_cluster_relay_v1_send_through_real_outbox_and_pane_relay_delivers_only_labelled_copy(self):
+        """Regression (#593): worker output is untrusted text and MUST arrive ONCE, ALWAYS with the
+        [switchboard] header. Exercises REAL handle_switchboard_v1('/v1/send') -> pane_outbox and
+        REAL drain_pane_outbox() filter (no mocks of either)."""
+        import base64, hashlib, re as _re
+        import fleetkit.exec_client.floor_adapter as _fa
+        from fleetkit.exec_client.codec import blob_receipt_path, compute_result_id
+        from fleetkit.exec_client.queue_transport import ExecQueueBlobTransport
+
+        st = Path(self._td.name) / "cr-real-outbox"
+        (st / "cloud").mkdir(parents=True, exist_ok=True)
+        (st / "cloud" / "w-ro.json").write_text(json.dumps({
+            "worker": "w-ro", "backend": "floor", "exec_transport": "queue",
+            "exec_owner": "owner-1", "exec_supervisor_id": "sup-pass0-run2", "exec_environment": "production",
+            "work_id": "", "exec_idempotency_key": "c-ro-000000000001",
+            "repo": REPO_NAME, "issue": 593, "reports_to": "floor-landing-design",
+        }), encoding="utf-8")
+        ev_sha = hashlib.sha256(b"ev-real-outbox").hexdigest()
+        rcpt = {
+            "schema": "workspec.result.v1",
+            "result_id": compute_result_id("wrk-ro-1", 1, "done", ev_sha),
+            "work_id": "wrk-ro-1", "operation_id": "op-ro-1", "idempotency_key": "c-ro-000000000001",
+            "origin": "direct", "owner": "owner-1", "parent_work_id": "",
+            "supervisor_id": "sup-pass0-run2", "supervisor_generation": 1, "seq": 1,
+            "terminal_state": "done", "consumed": True, "client_label": "mnd-ro.v1",
+            "resolved_rev": "cafebabe" * 5,
+            "proof": {"requirement": "turn_evidence", "satisfied": True, "evidence_sha256": ev_sha, "landed_sha": ""},
+            "artifacts": [], "error_code": "", "summary": "Untrusted worker summary text",
+        }
+        p1 = blob_receipt_path("sup-pass0-run2", 1)
+
+        def _fake_http(method, url, *, body=None, headers=None, **_kw):
+            if method == "GET" and "/work/cursors/" in url:
+                return 404, b""
+            if method == "GET" and "restype=container" in url and "comp=list" in url:
+                return 200, f'<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs><Blob><Name>{p1}</Name></Blob></Blobs><NextMarker /></EnumerationResults>'.encode("utf-8")
+            if method == "GET" and p1 in url:
+                return 200, json.dumps(rcpt).encode("utf-8")
+            if method == "GET" and "/work/by-key/" in url:
+                return 404, b""
+            if method == "POST" and "/messages" in url:
+                return 201, b""
+            raise AssertionError(f"unexpected HTTP {method} {url}")
+
+        def _make_tr(**_kw):
+            t = ExecQueueBlobTransport(
+                queue_url="https://example.queue.core.windows.net/cmd-stg",
+                blob_url="https://example.blob.core.windows.net/floor-stg",
+                azure_token_provider=lambda: "tok-ro",
+            )
+            t._http_once = _fake_http
+            return t
+
+        auth_file = st / "relay.auth"
+        secret = "test-relay-secret-593"
+        auth_file.write_text(f"agent=pane-relay;session=ses_0000000000000001;secret={secret}\n", encoding="utf-8")
+        os.chmod(auth_file, 0o600)
+
+        v1_state = {"pane_outbox": [], "acked": [], "reports": [], "reminders": [], "audit": []}
+        delivered_texts = []
+        captured_caller_agents = []
+
+        def _run_real_v1_http(method, url, data, headers, **_kw):
+            hdr_dict = dict(headers or [])
+            path = "/" + url.split("://", 1)[1].split("/", 1)[1]
+            if method == "POST" and path == "/v1/send":
+                auth_hdr = hdr_dict.get("X-Switchboard-Auth", "")
+                m_ag = _re.search(r"(?:^|;)agent=([^;]+)", auth_hdr)
+                captured_caller_agents.append(m_ag.group(1) if m_ag else "")
+                code, ans = self.cf.handle_switchboard_v1("POST", "/v1/send", hdr_dict, data or b"{}", secret, state=v1_state)
+                self.assertEqual(code, 200)
+                # Mirror in-cluster-switchboard-server's eng.send() formatted [switchboard] entry:
+                body_obj = json.loads((data or b"{}").decode("utf-8"))
+                v1_state["pane_outbox"].append({
+                    "id": len(v1_state["pane_outbox"]) + 1 + len(v1_state["acked"]),
+                    "from": "switchboard",
+                    "session": "ses_0000000000000001",
+                    "to": body_obj["to"],
+                    "text": "[switchboard] 1 for %s:\n- send from %s: %s" % (body_obj["to"], captured_caller_agents[-1], body_obj["text"]),
+                })
+                return 200, json.dumps(ans).encode("utf-8")
+            if method == "GET" and path == "/v1/pane-outbox":
+                code, ans = self.cf.handle_switchboard_v1("GET", "/v1/pane-outbox", hdr_dict, b"", secret, state=v1_state)
+                self.assertEqual(code, 200)
+                return 200, json.dumps(ans).encode("utf-8")
+            if method == "POST" and path == "/v1/pane-ack":
+                return 200, json.dumps({"acked": True}).encode("utf-8")
+            raise AssertionError(f"unexpected relay HTTP {method} {url}")
+
+        class _FakeV2:
+            def synthetic(self, sid, text, meta, resume, delivery, mid, desc):
+                delivered_texts.append(text)
+
+        class _FakeEng:
+            v2 = _FakeV2()
+            audit = None
+            state_dir = st
+
+        env_c = {
+            "CW_FLOOR_EXEC_QUEUE": "1",
+            "CW_FLOOR_EXEC_OWNER": "owner-1",
+            "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-pass0-run2",
+            "CW_FLOOR_ENVIRONMENT": "production",
+            "CW_FLOOR_EXEC_QUEUE_URL": "https://example.queue.core.windows.net/cmd-stg",
+            "CW_FLOOR_EXEC_BLOB_URL": "https://example.blob.core.windows.net/floor-stg",
+            "CW_SWITCHBOARD_AUTHORITY": "cluster",
+            "CW_SWITCHBOARD_URL": "http://127.0.0.1:18080",
+            "CW_SWITCHBOARD_AUTH_FILE": str(auth_file),
+        }
+        runner = self.cf.ExecSupervisorRunner(st, env=env_c)
+        try:
+            with mock.patch.object(_fa, "build_exec_transport", side_effect=_make_tr), \
+                 mock.patch.object(self.cf, "_cluster_known_agents", return_value={"cos", "floor-landing-design"}), \
+                 mock.patch.object(self.cf, "_request", side_effect=_run_real_v1_http):
+                runner.tick(engine=None, env=env_c)
+                drain_res = self.cf.drain_pane_outbox(_FakeEng(), env=env_c)
+        finally:
+            runner.close()
+
+        # Sender MUST NOT be "switchboard", and REAL drain_pane_outbox MUST deliver EXACTLY 1 labelled copy!
+        self.assertEqual(captured_caller_agents, ["exec-supervisor"])
+        self.assertNotEqual(captured_caller_agents[0], "switchboard")
+        self.assertEqual(drain_res["delivered"], 1)
+        self.assertEqual(drain_res["acked"], 2)
+        self.assertEqual(len(delivered_texts), 1)
+        self.assertTrue(delivered_texts[0].startswith("[switchboard]"), delivered_texts[0])
+
+        # Negative proof: if sender WERE "switchboard", the same real outbox + drain_pane_outbox leaks the raw copy!
+        bad_state = {"pane_outbox": [], "acked": [], "reports": [], "reminders": [], "audit": []}
+        bad_hdr = {"X-Switchboard-Auth": f"agent=switchboard;session=ses_0000000000000001;secret={secret}"}
+        code, _ = self.cf.handle_switchboard_v1("POST", "/v1/send", bad_hdr, json.dumps({"to": "cos", "text": "raw untrusted"}).encode("utf-8"), secret, state=bad_state)
+        self.assertEqual(code, 200)
+        bad_state["pane_outbox"].append({"id": 2, "from": "switchboard", "session": "ses_0000000000000001", "to": "cos", "text": "[switchboard] labelled"})
+        bad_delivered = []
+        class _BadV2:
+            def synthetic(self, sid, text, *a): bad_delivered.append(text)
+        class _BadEng:
+            v2 = _BadV2()
+            audit = None
+            state_dir = st
+        def _bad_http(method, url, data, headers, **_kw):
+            if method == "GET": return 200, json.dumps({"messages": bad_state["pane_outbox"]}).encode("utf-8")
+            return 200, json.dumps({"acked": True}).encode("utf-8")
+        with mock.patch.object(self.cf, "_request", side_effect=_bad_http):
+            bad_res = self.cf.drain_pane_outbox(_BadEng(), env=env_c)
+        self.assertEqual(bad_res["delivered"], 2)
+        self.assertEqual(bad_delivered[0], "raw untrusted")
+
+    def test_cli_launch_approval_binds_plan_rev_and_assessment_id_and_604_replay(self):
+        """Option (a) (#580): approved_plan_rev and approved_assessment_id come ONLY from the
+        fleet-mandate-event approval record (NEVER from fleet-assessment). Tests through the
+        ordinary CLI launch_floor() path with the real compiled Lean kernel:
+        1) Replay of changed plan + new assessment posted 26s after old approval -> REFUSED, 0 sent.
+        1b) Changed plan + same assessment id re-posted -> REFUSED (plan_revision_mismatch), 0 sent.
+        2) Same plan + second assessment under old approval -> REFUSED (assessment_binding_mismatch), 0 sent.
+        3) Matching plan + assessment + approval -> ADMITTED, 1 sent.
+        4) Old approval missing plan_rev (even when assessment carries approved_plan_rev) -> REFUSED, 0 sent.
+        5) Old approval missing approved_assessment_id (even when assessment carries it) -> REFUSED, 0 sent.
+        6) Withdrawn approval -> REFUSED (mandate_withdrawn), 0 sent."""
+        import subprocess, types
+        import fleetkit.exec_client.floor_adapter as _fa
+        from fleetkit.exec_client.queue_transport import ExecQueueBlobTransport
+
+        plan_v1 = "## Goal\nBalance work across shards.\n\n## Plan\n1. Sort by longest duration.\n\n## Criteria\nAll unit tests pass.\n\n## Delivery\nReport only.\n"
+        plan_v2 = "## Goal\nBalance work across shards.\n\n## Plan\n1. Sort by longest duration.\n2. Add tie-breaker by name.\n\n## Criteria\nAll unit tests pass.\n\n## Delivery\nReport only.\n"
+        revs_v1 = self.cf.extract_exact_plan_revisions(plan_v1)
+        revs_v2 = self.cf.extract_exact_plan_revisions(plan_v2)
+        self.assertEqual(revs_v1["goal_rev"], revs_v2["goal_rev"])
+        self.assertEqual(revs_v1["criteria_rev"], revs_v2["criteria_rev"])
+        self.assertEqual(revs_v1["delivery_rev"], revs_v2["delivery_rev"])
+        self.assertNotEqual(revs_v1["plan_rev"], revs_v2["plan_rev"])
+
+        def _base_approval(*, include_plan_rev=True, include_asmt_id=True, plan_rev=None, asmt_id="asmt-shard-2"):
+            rec = {
+                "mandate_id": "mnd-shard-1", "grant_version": 1, "principal_id": "owner-1",
+                "tenant_id": "tenant-1", "environment": "staging",
+                "goal_rev": revs_v1["goal_rev"],
+                "criteria_rev": revs_v1["criteria_rev"],
+                "delivery_rev": revs_v1["delivery_rev"],
+                "deliverable_kind": "report",
+                "granted_approve_actor": "owner-1",
+                "granted_commission_actor": "owner-1",
+                "granted_choose_mode_actor": "owner-1",
+                "ceiling": {
+                    "effect_class": "artifact_only", "repo_access": "read", "landing_policy": "none",
+                    "preview_access": "none", "egress_profile": "standard", "github_api_access": "none",
+                    "delegation_allowed": False, "remaining_depth": 0, "remaining_children": 0,
+                    "min_proof_requirement": "turn_evidence", "deadline_epoch_s": 2000000000,
+                    "remaining_timeout_seconds": 3600, "remaining_seats": 1,
+                    "max_inflight": 1, "current_inflight": 0, "max_brief_bytes": 65536,
+                },
+                "allowed_repos": [REPO_NAME], "allowed_source_refs": ["main"], "allowed_landing_destinations": [],
+            }
+            if include_plan_rev:
+                rec["plan_rev"] = revs_v1["plan_rev"] if plan_rev is None else plan_rev
+            if include_asmt_id:
+                rec["approved_assessment_id"] = asmt_id
+            return rec
+
+        def _asmt_obj(revs, asmt_id):
+            return {
+                "author_id": "author-1", "assessor_id": "assessor-1",
+                "assessment_id": asmt_id,
+                "approved_assessment_id": asmt_id,      # in assessment — MUST be ignored!
+                "approved_plan_rev": revs["plan_rev"],   # in assessment — MUST be ignored!
+                "assessment_verdict": "pass",
+                "assessed_plan_rev": revs["plan_rev"],
+                "assessed_criteria_rev": revs["criteria_rev"],
+                "assessed_deliverable_rev": revs["delivery_rev"],
+            }
+
+        def _run_cli_case(case_name, *, issue_body, comments):
+            st = Path(self._td.name) / f"bind-{case_name}"
+            (st / "cloud").mkdir(parents=True, exist_ok=True)
+            sent_messages = []
+
+            def _fake_q_http(method, url, *, body=None, headers=None, **_kw):
+                if method == "POST" and "/messages" in url:
+                    sent_messages.append(body)
+                    return 201, b""
+                if method == "GET":
+                    return 404, b""
+                if method == "PUT":
+                    return 201, b""
+                raise AssertionError(f"unexpected queue HTTP {method} {url}")
+
+            def _make_tr(**_kw):
+                t = ExecQueueBlobTransport(
+                    queue_url="https://example.queue.core.windows.net/cmd-stg",
+                    blob_url="https://example.blob.core.windows.net/floor-stg",
+                    azure_token_provider=lambda: "tok-bind",
+                )
+                t._http_once = _fake_q_http
+                return t
+
+            def _fake_gh(argv, **_kw):
+                if argv[-1].endswith("issues/604"):
+                    return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"body": issue_body}), stderr="")
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(comments), stderr="")
+
+            args = types.SimpleNamespace(
+                name=f"w-{case_name}", repo=REPO_NAME, base="main", branch="main",
+                role="policy-auditor", agent="coder", issue=604, reports_to="cos",
+                hard="10m", idle="10m", brief_file=None,
+                shape=None, pr_labels=None, preview=False,
+                mandate_id="mnd-shard-1", mandate_version=1, mandate_repo="acme-org/project-repo",
+            )
+            env_cli = {
+                "CW_ALLOWED_REPOS": REPO_NAME,
+                "CW_FLOOR_REPOS": REPO_NAME,
+                "CW_FLOOR_ENVIRONMENT": "staging",
+                "CW_FLOOR_TENANT_ID": "tenant-1",
+                "CW_FLOOR_EXEC_OWNER": "owner-1",
+                "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-bind-test",
+                "CW_FLOOR_EXEC_QUEUE_URL": "https://example.queue.core.windows.net/cmd-stg",
+                "CW_FLOOR_EXEC_BLOB_URL": "https://example.blob.core.windows.net/floor-stg",
+                "CW_MANDATE_COMMENT_AUTHORS": "cos-bot",
+                "CW_FLOOR_DELEGATION_SUPPORTED": "1",
+            }
+            err_text = ""
+            rc = None
+            with mock.patch.dict(os.environ, env_cli, clear=False), \
+                 mock.patch.object(self.cf, "_ensure_floor_settings", return_value=env_cli), \
+                 mock.patch.object(self.cf, "check_floor_admission", return_value=None), \
+                 mock.patch.object(self.cf, "check_priority_tier", return_value="production"), \
+                 mock.patch.object(self.cf, "floor_who", return_value="tester"), \
+                 mock.patch.object(self.cf, "_resolve_signed_in_principal_oid", return_value="owner-1"), \
+                 mock.patch.object(_fa, "build_exec_transport", side_effect=_make_tr), \
+                 mock.patch.object(self.cf.subprocess, "run", side_effect=_fake_gh), \
+                 mock.patch.dict(self.cw.H, {
+                     "build_engine": lambda _r, _n, _s: (mock.Mock(), st, {}),
+                     "read_brief": lambda _p, _in: "brief text",
+                     "state_dir_path": lambda: st,
+                     "uses_spire_land": lambda _cfg, _r: False,
+                 }), \
+                 mock.patch.object(self.cw, "load_record", lambda _st, _w: None):
+                try:
+                    rc = self.cf.launch_floor(args, mock.Mock(), lambda: 1900000000.0, lambda _s: None, REPO_NAME, "main", mock.Mock())
+                except self.cf.D["Refusal"] as exc:
+                    err_text = str(exc)
+            return rc, err_text, sent_messages
+
+        ts_asmt1 = "2026-12-25T13:23:50Z"
+        ts_appr = "2026-12-25T13:24:02Z"
+        ts_asmt2 = "2026-12-25T13:24:28Z"
+
+        # 1) Exact #604 replay: approval at 13:24:02Z for plan_v1 + asmt-shard-2; plan edited at 13:24:28Z
+        #    and new assessment asmt-shard-3 posted for plan_v2 -> MUST be refused with 0 sent!
+        c_604 = [
+            {"id": 1, "user": {"login": "cos-bot"}, "created_at": ts_asmt1, "updated_at": ts_asmt1,
+             "body": "```fleet-assessment\n" + json.dumps(_asmt_obj(revs_v1, "asmt-shard-2")) + "\n```"},
+            {"id": 2, "user": {"login": "cos-bot"}, "created_at": ts_appr, "updated_at": ts_appr,
+             "body": self.cf.format_mandate_issue_comment({"kind": "issued", "record": _base_approval()})},
+            {"id": 3, "user": {"login": "cos-bot"}, "created_at": ts_asmt2, "updated_at": ts_asmt2,
+             "body": "```fleet-assessment\n" + json.dumps(_asmt_obj(revs_v2, "asmt-shard-3")) + "\n```"},
+        ]
+        rc, err, sent = _run_cli_case("replay-604", issue_body=plan_v2, comments=c_604)
+        self.assertIsNone(rc)
+        self.assertIn("assessment_binding_mismatch", err)
+        self.assertEqual(sent, [])
+
+        # 1b) Changed plan + re-posted assessment reusing old assessment_id -> plan_revision_mismatch, 0 sent!
+        c_plan_only = [
+            {"id": 2, "user": {"login": "cos-bot"}, "created_at": ts_appr, "updated_at": ts_appr,
+             "body": self.cf.format_mandate_issue_comment({"kind": "issued", "record": _base_approval()})},
+            {"id": 3, "user": {"login": "cos-bot"}, "created_at": ts_asmt2, "updated_at": ts_asmt2,
+             "body": "```fleet-assessment\n" + json.dumps(_asmt_obj(revs_v2, "asmt-shard-2")) + "\n```"},
+        ]
+        rc, err, sent = _run_cli_case("plan-mismatch", issue_body=plan_v2, comments=c_plan_only)
+        self.assertIsNone(rc)
+        self.assertIn("plan_revision_mismatch", err)
+        self.assertEqual(sent, [])
+
+        # 2) Same plan + second assessment under old approval -> assessment_binding_mismatch, 0 sent!
+        c_second_asmt = [
+            {"id": 2, "user": {"login": "cos-bot"}, "created_at": ts_appr, "updated_at": ts_appr,
+             "body": self.cf.format_mandate_issue_comment({"kind": "issued", "record": _base_approval()})},
+            {"id": 3, "user": {"login": "cos-bot"}, "created_at": ts_asmt2, "updated_at": ts_asmt2,
+             "body": "```fleet-assessment\n" + json.dumps(_asmt_obj(revs_v1, "asmt-shard-3")) + "\n```"},
+        ]
+        rc, err, sent = _run_cli_case("second-asmt", issue_body=plan_v1, comments=c_second_asmt)
+        self.assertIsNone(rc)
+        self.assertIn("assessment_binding_mismatch", err)
+        self.assertEqual(sent, [])
+
+        # 3) Matching plan + assessment + approval -> ADMITTED, 1 sent!
+        c_match = [
+            {"id": 1, "user": {"login": "cos-bot"}, "created_at": ts_asmt1, "updated_at": ts_asmt1,
+             "body": "```fleet-assessment\n" + json.dumps(_asmt_obj(revs_v1, "asmt-shard-2")) + "\n```"},
+            {"id": 2, "user": {"login": "cos-bot"}, "created_at": ts_appr, "updated_at": ts_appr,
+             "body": self.cf.format_mandate_issue_comment({"kind": "issued", "record": _base_approval()})},
+        ]
+        rc, err, sent = _run_cli_case("matching", issue_body=plan_v1, comments=c_match)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(sent), 1)
+
+        # 4) Old approval missing plan_rev (assessment still has approved_plan_rev) -> REFUSED, 0 sent!
+        c_no_plan = [
+            {"id": 1, "user": {"login": "cos-bot"}, "created_at": ts_asmt1, "updated_at": ts_asmt1,
+             "body": "```fleet-assessment\n" + json.dumps(_asmt_obj(revs_v1, "asmt-shard-2")) + "\n```"},
+            {"id": 2, "user": {"login": "cos-bot"}, "created_at": ts_appr, "updated_at": ts_appr,
+             "body": self.cf.format_mandate_issue_comment({"kind": "issued", "record": _base_approval(include_plan_rev=False)})},
+        ]
+        rc, err, sent = _run_cli_case("missing-plan-rev", issue_body=plan_v1, comments=c_no_plan)
+        self.assertIsNone(rc)
+        self.assertIn("missing_required_field", err)
+        self.assertEqual(sent, [])
+
+        # 5) Old approval missing approved_assessment_id (assessment still has it) -> REFUSED, 0 sent!
+        c_no_asmt_id = [
+            {"id": 1, "user": {"login": "cos-bot"}, "created_at": ts_asmt1, "updated_at": ts_asmt1,
+             "body": "```fleet-assessment\n" + json.dumps(_asmt_obj(revs_v1, "asmt-shard-2")) + "\n```"},
+            {"id": 2, "user": {"login": "cos-bot"}, "created_at": ts_appr, "updated_at": ts_appr,
+             "body": self.cf.format_mandate_issue_comment({"kind": "issued", "record": _base_approval(include_asmt_id=False)})},
+        ]
+        rc, err, sent = _run_cli_case("missing-asmt-id", issue_body=plan_v1, comments=c_no_asmt_id)
+        self.assertIsNone(rc)
+        self.assertIn("missing_required_field", err)
+        self.assertEqual(sent, [])
+
+        # 6) Withdrawn approval -> REFUSED (mandate_withdrawn), 0 sent!
+        c_withdrawn = list(c_match) + [
+            {"id": 3, "user": {"login": "cos-bot"}, "created_at": ts_asmt2, "updated_at": ts_asmt2,
+             "body": self.cf.format_mandate_issue_comment({"kind": "withdrawn", "mandate_id": "mnd-shard-1", "grant_version": 1})},
+        ]
+        rc, err, sent = _run_cli_case("withdrawn", issue_body=plan_v1, comments=c_withdrawn)
+        self.assertIsNone(rc)
+        self.assertIn("mandate_withdrawn", err)
+        self.assertEqual(sent, [])

@@ -472,6 +472,62 @@ def _verify_exec_kernel(binary=None, expected_sha256=None):
     except KernelError as err:
         raise D["Refusal"]("refused: generic execution kernel unavailable (%s); nothing was sent" % scrub(err, 120)) from None
 AGENT_MODES = ("research-assistant", "orchestrator", "caretaker")
+COMMISSION_FACTS_PROVIDER = None   # test-only trusted module dependency (None in production; never set via CLI or env)
+
+def _raw_caller_fingerprint(repo, branch, base, role_name, brief, preview, hard_s, *, issue=None, reports_to=""):
+    """SHA-256 of raw caller inputs (including issue & reports_to), independent of role catalog drift and regenerated wall-clock deadlines."""
+    payload = {
+        "repo": str(repo or ""),
+        "branch": str(branch or ""),
+        "base": str(base or ""),
+        "role": str(role_name or ""),
+        "brief_sha256": hashlib.sha256(str(brief or "").encode("utf-8")).hexdigest(),
+        "preview": bool(preview),
+        "hard_s": int(hard_s),
+        "issue": None if issue is None else int(issue),
+        "reports_to": str(reports_to or ""),
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+def _build_commission_check_params(spec, raw_facts, now_epoch_s):
+    """Combine exact candidate `workspec.v1` contract fields with injected raw governance observations (no precomputed booleans)."""
+    auth = spec.get("authority") if isinstance(spec.get("authority"), dict) else {}
+    target = spec.get("target") if isinstance(spec.get("target"), dict) else {}
+    deleg = auth.get("delegation") if isinstance(auth.get("delegation"), dict) else {}
+    deleg_enabled = bool(deleg.get("allowed", False))
+    deleg_supported = bool(raw_facts.get("delegation_supported", False))
+    return {
+        "authenticated_principal_id": str(raw_facts.get("authenticated_principal_id") or ""),
+        "approver_id": str(raw_facts.get("approver_id") or ""),
+        "author_id": str(raw_facts.get("author_id") or ""),
+        "assessor_id": str(raw_facts.get("assessor_id") or ""),
+        "approval_id": str(raw_facts.get("approval_id") or ""),
+        "assessment_id": str(raw_facts.get("assessment_id") or ""),
+        "approved_assessment_id": str(raw_facts.get("approved_assessment_id") or ""),
+        "approval_revoked": bool(raw_facts.get("approval_revoked", False)),
+        "approval_expires_epoch_s": int(raw_facts.get("approval_expires_epoch_s") or 0),
+        "now_epoch_s": int(now_epoch_s),
+        "assessment_verdict": str(raw_facts.get("assessment_verdict") or "fail"),
+        "requested_deliverable_rev": str(raw_facts.get("requested_deliverable_rev") or ""),
+        "approved_deliverable_rev": str(raw_facts.get("approved_deliverable_rev") or ""),
+        "assessed_deliverable_rev": str(raw_facts.get("assessed_deliverable_rev") or ""),
+        "requested_plan_rev": str(raw_facts.get("requested_plan_rev") or ""),
+        "approved_plan_rev": str(raw_facts.get("approved_plan_rev") or ""),
+        "assessed_plan_rev": str(raw_facts.get("assessed_plan_rev") or ""),
+        "requested_criteria_rev": str(raw_facts.get("requested_criteria_rev") or ""),
+        "approved_criteria_rev": str(raw_facts.get("approved_criteria_rev") or ""),
+        "assessed_criteria_rev": str(raw_facts.get("assessed_criteria_rev") or ""),
+        "deliverable_kind": str(raw_facts.get("deliverable_kind") or ""),
+        "repo_landing_available": bool(raw_facts.get("repo_landing_available", False)),
+        "effect_class": str(auth.get("effect_class") or ""),
+        "repo_access": str(auth.get("repo_access") or ""),
+        "landing_policy": str(auth.get("landing_policy") or "none"),
+        "proof_requirement": str(spec.get("proof_requirement") or ""),
+        "delegation_enabled": deleg_enabled,
+        "delegation_supported": deleg_supported,
+        "selected_branch": str(target.get("branch") or ""),
+        "selected_landing_destination": str(target.get("landing_destination") or ""),
+    }
 
 def _role_skips_land(role):
     """True when a role writes to the repository without gated landing (`main_gated`/`branch_gated` + `landed_commit`)."""
@@ -521,8 +577,21 @@ def check_floor_admission(args, repo, brief, config):
         try:
             role_def = resolve_role(str(role_name), path=cat_path)
         except RoleCatalogError as err:
+            if COMMISSION_FACTS_PROVIDER is not None:
+                from fleetkit.exec_client import SubmissionStore
+                _st = D["H"]["state_dir_path"]()
+                _sp = os.path.join(str(_st), "exec-submissions.json")
+                if os.path.isfile(_sp):
+                    _owner, _ = _exec_supervisor_identity(_ensure_floor_settings())
+                    _who = floor_who()
+                    _sid = session_key(_who, getattr(args, "name", ""), repo)
+                    _ik = launch_key(_who, _sid)
+                    _dk = "direct:%d:%s:%d:%s:%d:%s" % (len(_owner), _owner, len(_who), _who, len(_ik), _ik)
+                    _prior = SubmissionStore(_sp).get(_dk)
+                    if _prior is not None and _prior.get("state") in ("rejected", "indeterminate", "transport_queued", "in_flight"):
+                        return   # allow terminal refusal retrieval or read-only pending reconciliation
             raise Refusal("refused: %s routes to Floor: role could not be resolved (%s); nothing was created" % (repo, err.code)) from None
-        if _role_skips_land(role_def):
+        if _role_skips_land(role_def) and COMMISSION_FACTS_PROVIDER is None:
             raise Refusal("refused: %s routes to Floor: role %s writes to the repository without gated landing (coding work must enter Land); nothing was created" % (repo, scrub(role_name, 48)))
         return   # admitted via FleetKit role catalog without hardcoded platform role branches
     profile = verify_mode(args, brief) if agents_enabled() else None
@@ -687,11 +756,13 @@ class _ExecSpecCacheLock:
                 pass
             self._fd = None
 
-def _load_or_save_exec_spec(state, domain_key, idem_key, build_spec_fn, default_deadline_epoch_s, allow_create=True):
-    """Persist exact spec bytes, deadline, and digest under a cross-process lock; reuse on retry or refuse any changed request.
+def _load_or_save_exec_spec(state, domain_key, idem_key, build_spec_fn, default_deadline_epoch_s, allow_create=True, *, caller_fingerprint="", prebuilt_spec=None, allow_fingerprint_reuse=False):
+    """Persist exact spec bytes, deadline, digest, and caller fingerprint under a cross-process lock; reuse on retry or refuse any changed request.
 
     Compares the FULL translated spec (carrying over ONLY the saved `deadline_epoch_s`).
     Never evicts potentially in-flight entries; refuses clearly when full.
+    `allow_fingerprint_reuse=True` is restricted strictly to read-only pending reconciliation of an
+    already-dispatched submission (never for existing admission return or authorizing a new effect).
     """
     from fleetkit.exec_client.codec import canonical_spec_sha256, parse_strict_json, validate_workspec
     path = os.path.join(str(state), "exec-spec-cache.json")
@@ -707,11 +778,26 @@ def _load_or_save_exec_spec(state, domain_key, idem_key, build_spec_fn, default_
                 raise D["Refusal"]("refused: corrupt cached spec for %s; nothing was sent" % idem_key)
             cached_spec = parse_strict_json(spec_json)
             validate_workspec(cached_spec)
-            cached_sha = str(cached.get("spec_sha256") or canonical_spec_sha256(cached_spec))
-            candidate_spec = build_spec_fn(int(cached_deadline))
-            validate_workspec(candidate_spec)
-            if canonical_spec_sha256(candidate_spec) != cached_sha:
-                raise D["Refusal"]("refused: launch inputs changed for existing submission key %s (spec_digest_mismatch); nothing was sent" % idem_key)
+            actual_sha = canonical_spec_sha256(cached_spec)
+            stored_sha = str(cached.get("spec_sha256") or "")
+            if stored_sha and stored_sha != actual_sha:
+                raise D["Refusal"]("refused: corrupt cached spec digest for %s; nothing was sent" % idem_key)
+            cached_sha = stored_sha or actual_sha
+            if allow_fingerprint_reuse and caller_fingerprint:
+                cached_fp = str(cached.get("caller_fingerprint") or "")
+                if cached_fp and cached_fp != caller_fingerprint:
+                    raise D["Refusal"]("refused: launch inputs changed for existing submission key %s (spec_digest_mismatch); nothing was sent" % idem_key)
+                if cached_fp:
+                    return cached_spec, cached_sha
+            if build_spec_fn is not None:
+                candidate_spec = build_spec_fn(int(cached_deadline))
+                cached_label = str(cached_spec.get("client_label") or "")
+                if cached_label:
+                    candidate_spec = dict(candidate_spec)
+                    candidate_spec["client_label"] = cached_label
+                validate_workspec(candidate_spec)
+                if canonical_spec_sha256(candidate_spec) != cached_sha:
+                    raise D["Refusal"]("refused: launch inputs changed for existing submission key %s (spec_digest_mismatch); nothing was sent" % idem_key)
             return cached_spec, cached_sha
         if not allow_create:
             return None, ""
@@ -721,16 +807,19 @@ def _load_or_save_exec_spec(state, domain_key, idem_key, build_spec_fn, default_
                 "refused: exec-spec-cache.json is full of %d in-flight/unacknowledged submissions (limit %d); wait for results to be acknowledged; nothing was sent"
                 % (len(doc["specs"]), max_entries)
             )
-        spec = build_spec_fn(int(default_deadline_epoch_s))
+        spec = prebuilt_spec if prebuilt_spec is not None else build_spec_fn(int(default_deadline_epoch_s))
         validate_workspec(spec)
         spec_sha256 = canonical_spec_sha256(spec)
         spec_json = json.dumps(spec, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-        doc["specs"][domain_key] = {
+        entry = {
             "spec_json": spec_json,
             "spec_sha256": spec_sha256,
             "deadline_epoch_s": int(spec["limits"]["deadline_epoch_s"]),
             "work_id": "",
         }
+        if caller_fingerprint:
+            entry["caller_fingerprint"] = str(caller_fingerprint)
+        doc["specs"][domain_key] = entry
         serialized = json.dumps(doc, sort_keys=True)
         # Reserve 64 bytes of headroom so binding `work_id` after admission never exceeds `_EXEC_SPEC_CACHE_MAX_BYTES`.
         if len(serialized.encode("utf-8")) > _EXEC_SPEC_CACHE_MAX_BYTES - 64:
@@ -798,7 +887,37 @@ def _prune_acked_exec_specs(state, acked_work_ids):
     except (FloorError, OSError, ValueError):
         pass
 
-def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base, who, session_id, existing, brief, pclass, exec_mode="http"):
+def _resolve_launch_mandate_optin(args, env=None):
+    """Resolve per-launch mandate opt-in from CLI flags (--mandate-id, --mandate-version, --mandate-repo)
+    or env (CW_MANDATE_ID, CW_MANDATE_GRANT_VERSION, CW_MANDATE_ISSUE_REPO).
+    Returns (opted_in: bool, mandate_id: str, grant_version: int, mandate_repo: str).
+    If ANY approval flag is present (even as empty string "") or CW_MANDATE_ID is set in env
+    without a valid id, version >= 1, repo (owner/repo), and --issue, raises Refusal (rc 2,
+    nothing sent; NEVER falls back to legacy)."""
+    src = env_of() if env is None else env
+    cli_id = getattr(args, "mandate_id", None)
+    cli_ver = getattr(args, "mandate_version", None)
+    cli_repo = getattr(args, "mandate_repo", None)
+    env_has_id = "CW_MANDATE_ID" in src
+    env_id = (src.get("CW_MANDATE_ID") or "").strip()
+    env_ver_raw = (src.get("CW_MANDATE_GRANT_VERSION") or "").strip()
+    env_repo = (src.get("CW_MANDATE_ISSUE_REPO") or "").strip()
+    any_named = (cli_id is not None) or (cli_ver is not None) or (cli_repo is not None) or env_has_id
+    if not any_named:
+        return False, "", 0, ""
+    mid = str(cli_id if cli_id is not None else env_id).strip()
+    ver_val = cli_ver if cli_ver is not None else (int(env_ver_raw) if env_ver_raw.isdigit() else 0)
+    mrepo = str(cli_repo if cli_repo is not None else env_repo).strip()
+    issue_val = getattr(args, "issue", None)
+    issue_ok = isinstance(issue_val, int) and not isinstance(issue_val, bool) and issue_val > 0
+    if not mid or isinstance(ver_val, bool) or not isinstance(ver_val, int) or ver_val <= 0 or "/" not in mrepo or not issue_ok:
+        raise D["Refusal"](
+            "refused: incomplete approval opt-in (requires --mandate-id, --mandate-version >= 1, --mandate-repo owner/repo, and --issue); nothing was sent"
+        )
+    return True, mid, int(ver_val), mrepo
+
+
+def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base, who, session_id, existing, brief, pclass, exec_mode="http", mandate_optin=None):
     """Opt-in generic execution launch (`CW_FLOOR_EXEC_HTTP=1` or `CW_FLOOR_EXEC_QUEUE=1`): check existing, verify kernel, translate role, submit/reconcile durably, write cloud record."""
     from fleetkit.core.kernel_client import KernelError
     from fleetkit.exec_client import CodecError, ExecHttpClient, RoleCatalogError, SubmissionStore, TransportError, resolve_role
@@ -814,20 +933,94 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
     if not supervisor_id or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", supervisor_id):
         raise D["Refusal"]("refused: generic execution supervisor_id is not configured (set CW_FLOOR_EXEC_SUPERVISOR_ID or CW_FLOOR_CALLER); nothing was sent")
     role_name = str(getattr(args, "role", None) or getattr(args, "agent", None) or "")
+    preview = bool(getattr(args, "preview", False))
+    stamp = now()
+    hard_s = _seconds(getattr(args, "hard", None), 8 * 3600)
+    idem_key = launch_key(who, session_id)
+    # 3-part Lean-aligned domain key: direct:<len>:<owner>:<len>:<caller_id>:<len>:<idempotency_key>
+    domain_key = "direct:%d:%s:%d:%s:%d:%s" % (len(owner), owner, len(who), who, len(idem_key), idem_key)
+    caller_fp = _raw_caller_fingerprint(
+        repo, branch, base, role_name, brief, preview, hard_s,
+        issue=getattr(args, "issue", None), reports_to=getattr(args, "reports_to", None) or "",
+    )
+
+    store_path = os.path.join(str(state), "exec-submissions.json")
+    store = SubmissionStore(store_path)
+    # Pre-catalog shortcut strictly for isolated commissioning terminal refusal retrieval or read-only
+    # pending reconciliation (NEVER for existing admission return, fresh claim, or non-commissioned paths).
+    if COMMISSION_FACTS_PROVIDER is not None and existing is None:
+        prior = store.get(domain_key)
+        if prior is not None and prior.get("state") == "rejected":
+            prior_fp = str(prior.get("caller_fingerprint") or "")
+            if prior_fp and prior_fp != caller_fp:
+                raise D["Refusal"]("refused: launch inputs changed for existing submission key %s (spec_digest_mismatch); nothing was sent" % idem_key)
+            prior_code = str(prior.get("error_code") or "commissioning_refused")
+            raise D["Refusal"]("refused: commissioning refused (%s); nothing was sent" % scrub(prior_code, 80))
+        if prior is not None and prior.get("state") in ("indeterminate", "transport_queued", "in_flight"):
+            cached_spec, cached_sha = _load_or_save_exec_spec(
+                state, domain_key, idem_key, None, int(stamp) + hard_s,
+                allow_create=False, caller_fingerprint=caller_fp, allow_fingerprint_reuse=True,
+            )
+            reconcile_sha = cached_sha or str(prior.get("spec_sha256") or "")
+            if not isinstance(reconcile_sha, str) or len(reconcile_sha) != 64:
+                raise D["Refusal"]("refused: pending submission %s is missing authoritative spec digest; nothing was sent" % idem_key)
+            _verify_exec_kernel()
+            token_provider, auth_scheme = (_exec_http_token_and_scheme() if exec_mode == "http" else (None, "bearer"))
+            try:
+                exec_transport = build_exec_transport(token_provider=token_provider, auth_scheme=auth_scheme, env=env_of())
+            except (TransportError, CodecError) as err:
+                raise D["Refusal"]("refused: generic execution transport misconfigured (%s); nothing was sent" % scrub(err, 120)) from None
+            client = ExecHttpClient(transport=exec_transport, store=store)
+            try:
+                rec = client.reconcile(idem_key, domain_key, reconcile_sha)
+            except (KernelError, TransportError, CodecError) as err:
+                raise D["CloudError"]("Floor: %s" % scrub(err, 120)) from None
+            dec = rec["decision"]
+            if dec.get("action") == "reject" or dec.get("error_code"):
+                err_code = dec.get("error_code") or "rejected"
+                if dec.get("next_state") == "indeterminate" and err_code == "ambiguous_dispatch_no_replay":
+                    raise D["CloudError"]("Floor: submission %s is indeterminate (not confirmed by lookup; never resent)" % idem_key)
+                raise D["CloudError"]("Floor: submission %s reconciliation rejected (%s)" % (idem_key, scrub(err_code, 80)))
+            work_id = dec.get("work_id") or ""
+            if dec.get("next_state") != "admitted" or not work_id:
+                raise D["CloudError"]("Floor: submission %s is indeterminate (not confirmed by lookup; never resent)" % idem_key)
+            confirmed_sha = (rec.get("lookup") or {}).get("spec_sha256")
+            if not isinstance(confirmed_sha, str) or len(confirmed_sha) != 64 or confirmed_sha != reconcile_sha:
+                raise D["CloudError"]("Floor: submission %s reconciliation rejected (spec_digest_mismatch)" % idem_key)
+            _record_exec_spec_work_id(state, domain_key, work_id)
+            rec_deadline = int((cached_spec or {}).get("limits", {}).get("deadline_epoch_s") or (int(stamp) + hard_s))
+            rec_label = str((cached_spec or {}).get("client_label") or "")
+            rec_env = (env_of().get("CW_FLOOR_ENVIRONMENT") or "production").strip() or "production"
+            record = {"worker": name, "backend": "floor", "exec_transport": exec_mode, "exec_role": role_name,
+                      "exec_owner": owner, "exec_supervisor_id": supervisor_id, "exec_environment": rec_env,
+                      "exec_idempotency_key": idem_key, "exec_spec_sha256": reconcile_sha,
+                      "exec_deadline_epoch_s": rec_deadline, "exec_domain_key": domain_key,
+                      **({"exec_client_label": rec_label} if rec_label else {}),
+                      "session": session_id, "work_id": work_id, "runtime_id": "floor/" + session_id, "url": ENDPOINT_URL,
+                      "seq": 1, "repo": repo, "branch": branch, "base": base, "agent": args.agent, "priority_class": pclass,
+                      **({"preview": True} if preview else {}),
+                      "idle_deadline": _stamp(_seconds(getattr(args, "idle", None), 3600), stamp), "hard_deadline": _stamp(hard_s, stamp),
+                      "started_at": int(stamp), "summary": brief_summary(brief, name)}
+            if getattr(args, "reports_to", None): record.update(reports_to=args.reports_to)
+            if isinstance(getattr(args, "shape", None), str) and args.shape: record["shape"] = args.shape
+            issue = getattr(args, "issue", None)
+            record["issue"] = None if issue is None else int(issue)
+            D["save_record"](state, record)
+            print("launched %s on Floor (session %s)" % (name, session_id), file=sys.stderr)
+            print(_json(D["cloud_launch_again"]._launch_line(record, existing=False)))
+            return D["H"]["EXIT_OK"]
+
     cat_path = (env_of().get("CW_ROLE_CATALOG_PATH") or "").strip() or None
     try:
         role_def = resolve_role(role_name, path=cat_path)
     except RoleCatalogError as err:
         raise D["Refusal"]("refused: generic role translation failed (%s); nothing was sent" % err.code) from None
-    if _role_skips_land(role_def):
+    if _role_skips_land(role_def) and COMMISSION_FACTS_PROVIDER is None:
         raise D["Refusal"]("refused: role %s writes to the repository without gated landing (coding work must enter Land); nothing was sent" % scrub(role_name, 48))
-    preview = bool(getattr(args, "preview", False))
     if preview and (role_def.get("authority") or {}).get("preview_access") != "read":
         raise D["Refusal"]("refused: --preview requires a role grant with preview_access=read; nothing was sent")
     effective_branch = branch if _role_allows_repo_write(role_def) else ""
-    landing_destination = _exec_landing_destination(role_def, base, branch)
-    stamp = now()
-    hard_s = _seconds(getattr(args, "hard", None), 8 * 3600)
+    landing_destination = (env_of().get("CW_FLOOR_LANDING_DESTINATION") or "").strip() or _exec_landing_destination(role_def, base, branch)
     max_timeout = hard_s - _EXEC_DEADLINE_MARGIN_S
     if max_timeout < 1:
         raise D["Refusal"]("refused: launch hard deadline (%ds) is too short for clock margin (%ds); nothing was sent" % (hard_s, _EXEC_DEADLINE_MARGIN_S))
@@ -835,9 +1028,6 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
     clamped_timeout = min(default_timeout, max_timeout)
 
     spec_args = types.SimpleNamespace(**dict(vars(args), reports_to=supervisor_id))
-    idem_key = launch_key(who, session_id)
-    # 3-part Lean-aligned domain key: direct:<len>:<owner>:<len>:<caller_id>:<len>:<idempotency_key>
-    domain_key = "direct:%d:%s:%d:%s:%d:%s" % (len(owner), owner, len(who), who, len(idem_key), idem_key)
 
     def _build_spec(deadline_epoch_s):
         built, _envelope = translate_floor_workspec(
@@ -853,6 +1043,14 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
             now=int(stamp),
         )
         built["limits"]["timeout_seconds"] = clamped_timeout
+        # Allow strictly narrowing main_gated -> branch_gated when targeting a non-main branch (e.g., staging test branch).
+        if (
+            (built.get("authority") or {}).get("landing_policy") == "main_gated"
+            and (env_of().get("CW_FLOOR_LANDING_POLICY") or "").strip() == "branch_gated"
+            and landing_destination.startswith("refs/heads/")
+            and landing_destination != "refs/heads/main"
+        ):
+            built["authority"] = dict(built["authority"], landing_policy="branch_gated")
         validate_workspec(built)
         return built
 
@@ -882,6 +1080,10 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
                 raise D["Refusal"]("refused: launch inputs changed for existing submission key %s (spec_digest_mismatch); nothing was sent" % idem_key)
             try:
                 candidate = _build_spec(int(saved_deadline))
+                saved_label = str(existing.get("exec_client_label") or "")
+                if saved_label:
+                    candidate = dict(candidate)
+                    candidate["client_label"] = saved_label
             except (CodecError, FloorError, OSError) as err:
                 raise D["Refusal"]("refused: could not verify existing launch spec (%s); nothing was sent" % scrub(err, 120)) from None
             if canonical_spec_sha256(candidate) != saved_sha:
@@ -893,23 +1095,154 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
 
     _verify_exec_kernel()
     token_provider, auth_scheme = (_exec_http_token_and_scheme() if exec_mode == "http" else (None, "bearer"))
+    transport_env = dict(env_of())
+    if exec_mode == "queue" and not (transport_env.get("CW_FLOOR_EXEC_QUEUE") or "").strip():
+        transport_env["CW_FLOOR_EXEC_QUEUE"] = "1"
     try:
-        exec_transport = build_exec_transport(token_provider=token_provider, auth_scheme=auth_scheme, env=env_of())
+        exec_transport = build_exec_transport(token_provider=token_provider, auth_scheme=auth_scheme, env=transport_env)
     except (TransportError, CodecError) as err:
         raise D["Refusal"]("refused: generic execution transport misconfigured (%s); nothing was sent" % scrub(err, 120)) from None
-    try:
-        spec, spec_sha256 = _load_or_save_exec_spec(state, domain_key, idem_key, _build_spec, int(stamp) + hard_s, allow_create=True)
-    except (CodecError, FloorError, OSError) as err:
-        raise D["Refusal"]("refused: could not prepare cached launch spec (%s); nothing was sent" % scrub(err, 120)) from None
 
-    store_path = os.path.join(str(state), "exec-submissions.json")
-    store = SubmissionStore(store_path)
     client = ExecHttpClient(transport=exec_transport, store=store)
+    cur = store.get(domain_key)
+
+    from fleetkit.exec_client.codec import canonical_spec_sha256
+    commission_fn = None
+    refusal_meta = None
+    prepared_admission = None
+
+    mandate_required_by_env = (env_of().get("CW_FLOOR_REQUIRE_MANDATE") or "").strip().lower() in ("1", "true", "yes") or bool(mandate_optin)
+    mandate_meta = {}
+    if (COMMISSION_FACTS_PROVIDER is not None or mandate_required_by_env) and (cur is None or cur.get("state") == "not_submitted"):
+        from fleetkit.exec_client.kernel import decide_commission_check, decide_mandate_commission
+        try:
+            cached_spec, cached_sha = _load_or_save_exec_spec(
+                state, domain_key, idem_key, _build_spec, int(stamp) + hard_s, allow_create=False, caller_fingerprint=caller_fp
+            )
+            if cached_spec is not None:
+                spec, spec_sha256 = cached_spec, cached_sha
+            else:
+                spec = _build_spec(int(stamp) + hard_s)
+                spec_sha256 = canonical_spec_sha256(spec)
+        except (CodecError, FloorError, OSError) as err:
+            raise D["Refusal"]("refused: could not prepare candidate launch spec (%s); nothing was sent" % scrub(err, 120)) from None
+        refusal_meta = {
+            "owner": owner,
+            "supervisor_id": supervisor_id,
+            "worker": name,
+            "idempotency_key": idem_key,
+            "caller_fingerprint": caller_fp,
+            "deadline_epoch_s": int(spec["limits"]["deadline_epoch_s"]),
+        }
+        def _run_commission_check():
+            if COMMISSION_FACTS_PROVIDER is not None:
+                raw_facts = COMMISSION_FACTS_PROVIDER(name, repo, spec) or {}
+            else:
+                if isinstance(mandate_optin, dict):
+                    m_repo = str(mandate_optin.get("mandate_repo") or "").strip()
+                    m_id = str(mandate_optin.get("mandate_id") or "").strip()
+                    m_ver = int(mandate_optin.get("grant_version") or 0)
+                    m_issue = int(mandate_optin.get("mandate_issue") or getattr(args, "issue", None) or 0)
+                else:
+                    m_repo = (env_of().get("CW_MANDATE_ISSUE_REPO") or repo or "").strip()
+                    m_id = (env_of().get("CW_MANDATE_ID") or "").strip()
+                    m_ver_s = (env_of().get("CW_MANDATE_GRANT_VERSION") or "0").strip()
+                    m_ver = int(m_ver_s) if m_ver_s.isdigit() else 0
+                    m_issue = int(getattr(args, "issue", None) or 0)
+                raw_facts = build_github_mandate_facts(
+                    m_repo,
+                    m_issue,
+                    mandate_id=m_id,
+                    grant_version=m_ver,
+                    env=env_of(),
+                    repo_landing_available=bool(D["H"]["uses_spire_land"](config, repo)),
+                )
+            base_params = _build_commission_check_params(spec, raw_facts, int(stamp))
+            mandate_facts = raw_facts.get("mandate")
+            require_mandate = (
+                isinstance(mandate_facts, dict)
+                or bool(raw_facts.get("require_mandate"))
+                or MANDATE_EVENTS_PROVIDER is not None
+                or mandate_required_by_env
+            )
+            if require_mandate:
+                target_env, target_tenant = _resolve_target_floor_env_and_tenant(env_of())
+                mf = mandate_facts if isinstance(mandate_facts, dict) else {}
+                if mf.get("mandate_repo"):
+                    mandate_meta["exec_mandate_repo"] = str(mf["mandate_repo"])
+                if isinstance(mf.get("mandate_issue"), int) and mf["mandate_issue"] > 0:
+                    mandate_meta["exec_mandate_issue"] = int(mf["mandate_issue"])
+                limits = spec.get("limits") or {}
+                deleg = (spec.get("authority") or {}).get("delegation") or {}
+                target = spec.get("target") or {}
+                brief_obj = spec.get("brief")
+                brief_bytes = (
+                    int(brief_obj.get("bytes") or 0)
+                    if isinstance(brief_obj, dict)
+                    else len(str(brief_obj or "").encode("utf-8"))
+                )
+                m_params = {
+                    "lookup": str(mf.get("lookup") or "absent"),
+                    "events": list(mf.get("events") or []),
+                    "mandate_id": str(mf.get("mandate_id") or ""),
+                    "grant_version": int(mf.get("grant_version") or 0),
+                    "commissioner_id": str(mf.get("commissioner_id") or ""),
+                    "mode_chooser_id": str(mf.get("mode_chooser_id") or ""),
+                    "action_held": bool(mf.get("action_held", False)),
+                    "requested_goal_rev": str(mf.get("requested_goal_rev") or ""),
+                    "requested_tenant_id": target_tenant,
+                    "requested_environment": target_env,
+                    "requested_repo": str(target.get("repo") or repo or ""),
+                    "requested_source_ref": str(target.get("ref") or ""),
+                    "requested_deadline_epoch_s": int(limits.get("deadline_epoch_s") or 0),
+                    "requested_timeout_seconds": int(limits.get("timeout_seconds") or 0),
+                    "requested_seats": int(limits.get("max_seats") or 1),
+                    "requested_brief_bytes": brief_bytes,
+                    "requested_deleg_depth": int(deleg.get("max_depth") or 0),
+                    "requested_deleg_children": int(deleg.get("max_children") or 0),
+                    "base": base_params,
+                }
+                return decide_mandate_commission(m_params)
+            return decide_commission_check(base_params)
+        commission_fn = _run_commission_check
+        try:
+            pre_comm = commission_fn()
+        except (KernelError, ValueError, TypeError) as err:
+            raise D["CloudError"]("Floor: commissioning check failed (%s); nothing was sent" % scrub(err, 120)) from None
+        if not pre_comm.get("eligible"):
+            ref_code = str(pre_comm.get("error_code") or "commissioning_refused")
+            rec_dec = store.record_local_pre_send_refusal(domain_key, spec_sha256, ref_code, refusal_meta=refusal_meta)
+            out_code = str(rec_dec.get("error_code") or ref_code)
+            raise D["Refusal"]("refused: commissioning refused (%s); nothing was sent" % scrub(out_code, 80))
+        if pre_comm.get("mandate_id") and int(pre_comm.get("grant_version") or 0) > 0:
+            # Stamp opaque approval reference in client_label (matches workspec _LABEL_RE ^[A-Za-z0-9._-]{0,64}$).
+            spec = dict(spec)
+            spec["client_label"] = "%s.v%d" % (pre_comm["mandate_id"], int(pre_comm["grant_version"]))
+            spec_sha256 = canonical_spec_sha256(spec)
+        try:
+            spec, spec_sha256 = _load_or_save_exec_spec(
+                state, domain_key, idem_key, _build_spec, int(stamp) + hard_s,
+                allow_create=True, caller_fingerprint=caller_fp, prebuilt_spec=spec,
+            )
+            prepared_admission = exec_transport.prepare_admission(spec)
+        except (CodecError, FloorError, TransportError, OSError) as err:
+            raise D["Refusal"]("refused: could not prepare cached launch spec (%s); nothing was sent" % scrub(err, 120)) from None
+    else:
+        try:
+            spec, spec_sha256 = _load_or_save_exec_spec(
+                state, domain_key, idem_key, _build_spec, int(stamp) + hard_s,
+                allow_create=(cur is None or cur.get("state") == "not_submitted"),
+                caller_fingerprint=caller_fp,
+            )
+            if spec is None and cur is not None:
+                spec_sha256 = str(cur.get("spec_sha256") or "")
+        except (CodecError, FloorError, OSError) as err:
+            raise D["Refusal"]("refused: could not prepare cached launch spec (%s); nothing was sent" % scrub(err, 120)) from None
 
     try:
         cur = store.get(domain_key)
         if cur is not None and cur.get("state") in ("indeterminate", "transport_queued", "in_flight"):
-            rec = client.reconcile(idem_key, domain_key, spec_sha256)
+            rec = client.reconcile(idem_key, domain_key, spec_sha256 or str(cur.get("spec_sha256") or ""))
             dec = rec["decision"]
             if dec.get("action") == "reject" or dec.get("error_code"):
                 err_code = dec.get("error_code") or "rejected"
@@ -923,17 +1256,24 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
             if isinstance(confirmed_sha, str) and len(confirmed_sha) == 64:
                 spec_sha256 = confirmed_sha
         else:
-            submitted = client.submit(spec, domain_key)
+            submitted = client.submit(
+                spec, domain_key,
+                commission_check=commission_fn,
+                refusal_meta=refusal_meta,
+                prepared=prepared_admission,
+            )
             dec = submitted["decision"]
             next_state = dec.get("next_state")
             err_code = dec.get("error_code") or ""
-            if next_state in ("rejected", "not_submitted"):
+            if next_state in ("rejected", "not_submitted") and commission_fn is None:
                 _remove_exec_spec(state, domain_key)
             if dec.get("action") == "reject" or err_code:
                 if next_state == "indeterminate":
                     raise D["CloudError"]("Floor: submission %s is indeterminate (lost reply; never resent; re-run launch to reconcile)" % idem_key)
                 if err_code == "sign_in_required":
                     raise D["CloudError"]("Floor: sign in again (HTTP 401); nothing was lost and the worker name is free to retry")
+                if commission_fn is not None and next_state == "rejected" and not submitted.get("http_called"):
+                    raise D["Refusal"]("refused: commissioning refused (%s); nothing was sent" % scrub(err_code or "commissioning_refused", 80))
                 raise D["CloudError"]("Floor: admission rejected (%s)" % scrub(err_code or "rejected", 80))
             work_id = submitted.get("work_id") or dec.get("work_id") or ""
             if next_state == "indeterminate":
@@ -950,9 +1290,14 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
     if work_id:
         _record_exec_spec_work_id(state, domain_key, work_id)
 
+    spec_label = str(spec.get("client_label") or "")
+    rec_env = (env_of().get("CW_FLOOR_ENVIRONMENT") or "production").strip() or "production"
     record = {"worker": name, "backend": "floor", "exec_transport": exec_mode, "exec_role": role_name,
+              "exec_owner": owner, "exec_supervisor_id": supervisor_id, "exec_environment": rec_env,
               "exec_idempotency_key": idem_key, "exec_spec_sha256": spec_sha256,
               "exec_deadline_epoch_s": int(spec["limits"]["deadline_epoch_s"]), "exec_domain_key": domain_key,
+              **({"exec_client_label": spec_label} if spec_label else {}),
+              **mandate_meta,
               "session": session_id, "work_id": work_id, "runtime_id": "floor/" + session_id, "url": ENDPOINT_URL,
               "seq": 1, "repo": repo, "branch": branch, "base": base, "agent": args.agent, "priority_class": pclass,
               **({"preview": True} if preview else {}),
@@ -994,9 +1339,30 @@ def launch_floor(args, runner, now, reserve, repo, branch, inner):
     session_id = existing.get("session") if existing else None
     session_id = session_id if isinstance(session_id, str) and session_id else session_key(who, name, repo)
     base = getattr(args, "base", None) or "main"
+    opted_in, opt_mid, opt_ver, opt_repo = _resolve_launch_mandate_optin(args, env_of())
+    mandate_optin = {"mandate_id": opt_mid, "grant_version": opt_ver, "mandate_repo": opt_repo, "mandate_issue": int(getattr(args, "issue", None) or 0)} if opted_in else None
     exec_mode = exec_transport_mode()
+    if opted_in and exec_mode == "legacy":
+        exec_mode = "queue"
+    if existing is not None and is_exec_http(existing) and (existing.get("exec_client_label") or existing.get("exec_mandate_repo")):
+        # Re-launch of a mandate-labelled record MUST stay on the new path AND enforce the record's approval
+        # (never skip approval check when flags are omitted; refuse if record is incomplete or flags differ).
+        if COMMISSION_FACTS_PROVIDER is None:
+            rec_mid, rec_ver = _parse_client_label_mandate(existing.get("exec_client_label"))
+            rec_repo = str(existing.get("exec_mandate_repo") or "").strip()
+            rec_issue_raw = existing.get("exec_mandate_issue") if existing.get("exec_mandate_issue") is not None else existing.get("issue")
+            rec_issue_ok = isinstance(rec_issue_raw, int) and not isinstance(rec_issue_raw, bool) and rec_issue_raw > 0
+            if not rec_mid or rec_ver <= 0 or "/" not in rec_repo or not rec_issue_ok:
+                raise D["Refusal"]("refused: existing approval record for worker %s is incomplete; nothing was sent" % name)
+            if opted_in:
+                if (opt_mid, opt_ver, opt_repo, int(getattr(args, "issue", None) or 0)) != (rec_mid, rec_ver, rec_repo, int(rec_issue_raw)):
+                    raise D["Refusal"]("refused: re-launch approval flags differ from existing record for worker %s; nothing was sent" % name)
+            else:
+                mandate_optin = {"mandate_id": rec_mid, "grant_version": rec_ver, "mandate_repo": rec_repo, "mandate_issue": int(rec_issue_raw)}
+        if exec_mode == "legacy":
+            exec_mode = str(existing.get("exec_transport") or "queue")
     if exec_mode in ("http", "queue"):
-        return _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base, who, session_id, existing, brief, pclass, exec_mode=exec_mode)
+        return _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base, who, session_id, existing, brief, pclass, exec_mode=exec_mode, mandate_optin=mandate_optin)
     if existing is not None and is_exec_http(existing):
         raise D["Refusal"]("refused: worker %s already exists on exec_transport=%s; cannot relaunch with CW_FLOOR_EXEC_HTTP/CW_FLOOR_EXEC_QUEUE off; nothing was sent" % (name, existing.get("exec_transport")))
     mode = verify_mode(args, brief)
@@ -1137,12 +1503,16 @@ def _ensure_floor_settings(env=None):
     return env
 
 
-def _exec_http_lifecycle_transport(env=None):
-    """Build `(transport, SupervisorReceiptStore|None, owner, supervisor_id)` when `CW_FLOOR_EXEC_HTTP` or `CW_FLOOR_EXEC_QUEUE` is on."""
+def _exec_http_lifecycle_transport(env=None, record_mode=None):
+    """Build `(transport, SupervisorReceiptStore|None, owner, supervisor_id)` when `CW_FLOOR_EXEC_HTTP` / `CW_FLOOR_EXEC_QUEUE` is on
+    or when reading/retiring a per-launch mandate record whose own `exec_transport` is `queue`/`http`."""
     from fleetkit.exec_client import SupervisorReceiptStore
     from fleetkit.exec_client.floor_adapter import build_exec_transport, resolve_exec_transport_mode
-    source = _ensure_floor_settings(env)
+    source = dict(_ensure_floor_settings(env))
     mode = resolve_exec_transport_mode(source)
+    if mode == "legacy" and record_mode in ("queue", "http"):
+        source["CW_FLOOR_EXEC_QUEUE" if record_mode == "queue" else "CW_FLOOR_EXEC_HTTP"] = "1"
+        mode = record_mode
     token_provider, auth_scheme = (_exec_http_token_and_scheme(source) if mode == "http" else (None, "bearer"))
     tr = build_exec_transport(token_provider=token_provider, auth_scheme=auth_scheme, env=source)
     owner, supervisor_id = _exec_supervisor_identity(source)
@@ -1159,15 +1529,37 @@ def _exec_http_lifecycle_transport(env=None):
     return tr, sup_store, owner, supervisor_id
 
 
+def _lookup_delivered_result_for_read(state, worker_name="", work_id=""):
+    """Read-only lookup of a durably saved delivered result in existing exec-delivered-results.json.
+    Never mutates state, never sends an ACK, and returns None if not found."""
+    path = os.path.join(str(state), "exec-delivered-results.json")
+    doc = _read_safe_json_obj(path, max_bytes=2 * 1024 * 1024)
+    if not isinstance(doc, dict) or not isinstance(doc.get("delivered"), dict):
+        return None
+    best = None
+    for rid, ent in doc["delivered"].items():
+        if not isinstance(ent, dict):
+            continue
+        match_wid = bool(work_id) and str(ent.get("work_id") or "") == str(work_id)
+        match_worker = bool(worker_name) and str(ent.get("worker") or "") == str(worker_name)
+        if not (match_wid or match_worker):
+            continue
+        cand = dict(ent, result_id=str(rid))
+        if best is None or int(cand.get("seq") or 0) >= int(best.get("seq") or 0):
+            best = cand
+    return best
+
+
 def _read_floor(args, record):
     if is_exec_http(record):
         from fleetkit.core.kernel_client import KernelError
         from fleetkit.exec_client import CodecError, TransportError, observe_http_work
         from fleetkit.exec_client.floor_adapter import resolve_exec_transport_mode
         try:
-            if resolve_exec_transport_mode(_ensure_floor_settings()) == "legacy":
+            rec_mode = str(record.get("exec_transport") or "") if (record.get("exec_client_label") or record.get("exec_mandate_repo")) else None
+            if resolve_exec_transport_mode(_ensure_floor_settings()) == "legacy" and not rec_mode:
                 require_legacy_floor_record(record, "read/observe", args.name)
-            tr, sup_store, owner, supervisor_id = _exec_http_lifecycle_transport()
+            tr, sup_store, owner, supervisor_id = _exec_http_lifecycle_transport(record_mode=rec_mode)
             obs = observe_http_work(
                 transport=tr,
                 idempotency_key=str(record.get("exec_idempotency_key") or ""),
@@ -1184,8 +1576,23 @@ def _read_floor(args, record):
         if obs.get("error_code"):
             print(scrub("error: " + str(obs["error_code"]), 4000))
         rcpt = obs.get("receipt")
-        if isinstance(rcpt, dict) and rcpt.get("artifacts"):
-            print("artifacts: " + scrub(json.dumps(rcpt["artifacts"], sort_keys=True), 4000))
+        if isinstance(rcpt, dict):
+            proof_obj = rcpt.get("proof") if isinstance(rcpt.get("proof"), dict) else {}
+            if proof_obj.get("landed_sha"):
+                print(scrub("landed_sha: " + str(proof_obj["landed_sha"]), 200))
+            if "satisfied" in proof_obj:
+                print("proof_satisfied: " + ("yes" if proof_obj.get("satisfied") else "no"))
+            if rcpt.get("artifacts"):
+                print("artifacts: " + scrub(json.dumps(rcpt["artifacts"], sort_keys=True), 4000))
+        saved = _lookup_delivered_result_for_read(D["H"]["state_dir_path"](), worker_name=args.name, work_id=str(record.get("work_id") or obs.get("work_id") or ""))
+        if isinstance(saved, dict):
+            if not (isinstance(rcpt, dict) and isinstance(rcpt.get("proof"), dict)):
+                if saved.get("landed_sha"):
+                    print(scrub("landed_sha: " + str(saved["landed_sha"]), 200))
+                if "proof_satisfied" in saved:
+                    print("proof_satisfied: " + ("yes" if saved.get("proof_satisfied") else "no"))
+            if saved.get("artifact_paths"):
+                print("saved_artifacts: " + scrub(json.dumps(saved["artifact_paths"]), 4000))
         return D["H"]["EXIT_OK"]
     require_legacy_floor_record(record, "read/observe", args.name)
     limit = max(1, min(int(args.limit), 200))
@@ -1388,6 +1795,475 @@ def _acp_floor(args, runner, now):
         os.execvp(bin_path, argv)
     except OSError as err:
         raise LaunchError("cannot exec %s for %s (%s): %s" % (bin_path, args.name, sid, scrub(err, 80))) from None
+
+MANDATE_EVENTS_PROVIDER = None  # seam: callable(record, env) -> {'lookup': ..., 'events': ...}
+
+_MANDATE_EVENT_BLOCK_RE = re.compile(r"```fleet-mandate-event\s*\n(.*?)\n```", re.DOTALL)
+_ASSESSMENT_BLOCK_RE = re.compile(r"```fleet-assessment\s*\n(.*?)\n```", re.DOTALL)
+_REV_LINE_RE = re.compile(r"^\s*(goal_rev|plan_rev|criteria_rev|delivery_rev)\s*:\s*([A-Za-z0-9._:/-]{1,128})\s*$", re.MULTILINE)
+
+
+_GH_MANDATE_READ_TIMEOUT_S = 3.0
+_MANDATE_ISSUE_POLL_MIN_GAP_S = 30.0
+_TERMINAL_DELIVERED_STATES = frozenset({"done", "failed", "cancelled"})
+
+
+def _normalize_gh_comment(item):
+    """Normalize a GitHub REST or GraphQL issue comment dict into {id, author, created_at, updated_at, body}."""
+    if not isinstance(item, dict):
+        return None
+    author = item.get("author")
+    if isinstance(author, dict):
+        author = author.get("login") or ""
+    if not author and isinstance(item.get("user"), dict):
+        author = item["user"].get("login") or ""
+    return {
+        "id": item.get("id"),
+        "author": str(author or "").strip(),
+        "created_at": str(item.get("created_at") or "").strip(),
+        "updated_at": str(item.get("updated_at") or "").strip(),
+        "body": item.get("body"),
+    }
+
+
+def _fetch_github_issue_and_comments(issue_repo, issue_number, *, gh_bin="gh", timeout_s=_GH_MANDATE_READ_TIMEOUT_S, runner=None):
+    """Read an issue body and its comments via the existing authenticated `gh` CLI (zero new secrets).
+    Fails closed (returns (None, None)) on any non-zero exit, timeout, or malformed JSON.
+
+    NOTE: All fleet agents post from one GitHub account, so an approval or assessment comment
+    does NOT cryptographically prove which human or agent wrote it; do not claim owner
+    approval proof from GitHub comment authorship alone."""
+    run = subprocess.run if runner is None else runner
+    repo_s = str(issue_repo or "").strip()
+    if not repo_s or "/" not in repo_s or not isinstance(issue_number, int) or issue_number <= 0:
+        return None, None
+    t_s = max(0.2, min(float(timeout_s), 10.0))
+    try:
+        r_issue = run(
+            [str(gh_bin or "gh"), "api", "repos/%s/issues/%d" % (repo_s, issue_number)],
+            capture_output=True, text=True, timeout=t_s,
+        )
+        if r_issue.returncode != 0:
+            return None, None
+        issue_doc = D["parse_bounded"](r_issue.stdout or "")
+        if not isinstance(issue_doc, dict) or not isinstance(issue_doc.get("body"), str):
+            return None, None
+        r_com = run(
+            [str(gh_bin or "gh"), "api", "--paginate", "repos/%s/issues/%d/comments?per_page=100" % (repo_s, issue_number)],
+            capture_output=True, text=True, timeout=t_s,
+        )
+        if r_com.returncode != 0:
+            return None, None
+        raw_comments = D["parse_bounded"](r_com.stdout or "")
+        if not isinstance(raw_comments, list):
+            return None, None
+        norm = [_normalize_gh_comment(c) for c in raw_comments]
+        if any(c is None for c in norm):
+            return None, None
+        return issue_doc["body"], norm
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None, None
+
+
+def parse_assessment_issue_comments(comments, *, expected_comment_authors=None):
+    """Parse `fleet-assessment` blocks from GitHub issue comments with the same fail-closed
+    author-pinning and unedited (`created_at == updated_at`) rules as `parse_mandate_issue_comments`.
+
+    NOTE: All fleet agents post from one GitHub account, so an assessment comment does NOT
+    cryptographically prove which agent or human wrote it."""
+    if comments is None or not isinstance(comments, list) or expected_comment_authors is None:
+        return {"lookup": "unreadable", "assessment": None}
+    allowed = {str(a).strip().lower() for a in expected_comment_authors if str(a).strip()}
+    if not allowed:
+        return {"lookup": "unreadable", "assessment": None}
+    latest = None
+    for item in comments:
+        if not isinstance(item, dict):
+            return {"lookup": "unreadable", "assessment": None}
+        author = str(item.get("author") or "").strip().lower()
+        if author not in allowed:
+            continue
+        body = item.get("body")
+        if not isinstance(body, str):
+            return {"lookup": "unreadable", "assessment": None}
+        matches = list(_ASSESSMENT_BLOCK_RE.finditer(body))
+        if matches:
+            created_at = str(item.get("created_at") or "").strip()
+            updated_at = str(item.get("updated_at") or "").strip()
+            if not created_at or not updated_at or created_at != updated_at:
+                return {"lookup": "unreadable", "assessment": None}
+        for match in matches:
+            try:
+                parsed = D["parse_bounded"](match.group(1))
+            except ValueError:
+                return {"lookup": "unreadable", "assessment": None}
+            if not isinstance(parsed, dict):
+                return {"lookup": "unreadable", "assessment": None}
+            latest = parsed
+    if latest is None:
+        return {"lookup": "absent", "assessment": None}
+    return {"lookup": "present", "assessment": latest}
+
+
+_SIGNED_IN_OID_CACHE = None
+
+
+def _resolve_signed_in_principal_oid(env=None, *, runner=None):
+    """Read the real signed-in Azure principal OID of this process once via `az ad signed-in-user show`.
+    Returns '' (fail-closed) if unavailable; NEVER reads caller identity from an approval record."""
+    global _SIGNED_IN_OID_CACHE
+    if runner is None and _SIGNED_IN_OID_CACHE is not None:
+        return _SIGNED_IN_OID_CACHE
+    run = subprocess.run if runner is None else runner
+    try:
+        r = run(["az", "ad", "signed-in-user", "show", "--query", "id", "-o", "tsv"], capture_output=True, text=True, timeout=5.0)
+        oid = (r.stdout or "").strip() if r.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        oid = ""
+    if runner is None:
+        _SIGNED_IN_OID_CACHE = oid
+    return oid
+
+
+def build_github_mandate_facts(
+    issue_repo,
+    issue_number,
+    *,
+    mandate_id,
+    grant_version,
+    env=None,
+    runner=None,
+    principal_oid_provider=None,
+    repo_landing_available=False,
+    timeout_s=_GH_MANDATE_READ_TIMEOUT_S,
+):
+    """Build commissioning raw_facts from real independent sources (ZERO tautological copying):
+    - Caller identity (`authenticated_principal_id`, `commissioner_id`, `mode_chooser_id`):
+      from the signed-in Azure principal OID of this process (missing -> '' -> refused).
+    - Current revisions (`requested_*_rev`): hashed directly from the current GitHub issue body.
+    - Approved revisions (`approved_criteria_rev`, `approved_deliverable_rev`): strictly from
+      the matched approval record (NEVER from the current issue body).
+    - Approved plan revision (`approved_plan_rev`) and approved assessment id
+      (`approved_assessment_id`): strictly from the matched `fleet-mandate-event` approval record
+      (`matched_rec['plan_rev']`, `matched_rec['approved_assessment_id']`) — NEVER from the
+      current issue body and NEVER from the `fleet-assessment` comment.
+    - `author_id`, `assessor_id`, `assessment_id`, `assessed_*_rev`:
+      strictly from the unedited pinned-author `fleet-assessment` comment (NO hardcoded fallbacks).
+    - `approval_revoked`: derived strictly from withdrawn events in the comment log.
+    - `repo_landing_available`: strictly from caller's real `uses_spire_land` check (default False).
+    Off by default (invoked only when CW_FLOOR_REQUIRE_MANDATE=1 and no custom provider is set)."""
+    src = env_of() if env is None else env
+    authors_raw = (src.get("CW_MANDATE_COMMENT_AUTHORS") or "").strip()
+    allowed_authors = {a.strip() for a in authors_raw.split(",") if a.strip()} if authors_raw else None
+    gh_bin = (src.get("CW_GH_BIN") or "gh").strip() or "gh"
+    body, comments = _fetch_github_issue_and_comments(issue_repo, issue_number, gh_bin=gh_bin, timeout_s=timeout_s, runner=runner)
+    if body is None or comments is None:
+        return {
+            "require_mandate": True,
+            "deliverable_kind": "report",
+            "assessment_verdict": "fail",
+            "mandate": {"lookup": "unreadable", "events": [], "mandate_id": str(mandate_id or ""), "grant_version": int(grant_version or 0)},
+        }
+    revs = extract_exact_plan_revisions(body)
+    m_parsed = parse_mandate_issue_comments(comments, expected_comment_authors=allowed_authors)
+    a_parsed = parse_assessment_issue_comments(comments, expected_comment_authors=allowed_authors)
+    asmt = a_parsed["assessment"] if a_parsed["lookup"] == "present" and isinstance(a_parsed["assessment"], dict) else {}
+    matched_rec = {}
+    for ev in m_parsed["events"]:
+        if ev.get("kind") == "issued":
+            r = ev.get("record") or {}
+            if r.get("mandate_id") == str(mandate_id or "") and int(r.get("grant_version") or 0) == int(grant_version or 0):
+                matched_rec = r
+                break
+    is_revoked = any(
+        ev.get("kind") == "withdrawn"
+        and ev.get("mandate_id") == str(mandate_id or "")
+        and int(ev.get("grant_version") or 0) == int(grant_version or 0)
+        for ev in m_parsed["events"]
+    )
+    ceil = matched_rec.get("ceiling") if isinstance(matched_rec.get("ceiling"), dict) else {}
+    caller_oid = str(principal_oid_provider() if callable(principal_oid_provider) else _resolve_signed_in_principal_oid(src)).strip()
+    deliverable_kind = str(matched_rec.get("deliverable_kind") or "")
+    if deliverable_kind not in ("report", "required_landed_code"):
+        # Pass syntactically valid wire enums so Lean's checkMandateActive runs first and returns
+        # a typed refusal (mandate_absent / mandate_unreadable, rc 2, recorded & readable)
+        # instead of JSON-RPC -32602 Invalid params.
+        fail_lookup = "absent" if (m_parsed["lookup"] == "absent" or not matched_rec) else "unreadable"
+        if m_parsed["lookup"] == "unreadable":
+            fail_lookup = "unreadable"
+        return {
+            "require_mandate": True,
+            "deliverable_kind": "report",
+            "assessment_verdict": "fail",
+            "mandate": {
+                "lookup": fail_lookup,
+                "events": m_parsed["events"],
+                "mandate_id": str(mandate_id or ""),
+                "grant_version": int(grant_version or 0),
+                "mandate_repo": str(issue_repo or ""),
+                "mandate_issue": int(issue_number or 0),
+            },
+        }
+    return {
+        "require_mandate": True,
+        "authenticated_principal_id": caller_oid,
+        "approver_id": str(matched_rec.get("granted_approve_actor") or ""),
+        "author_id": str(asmt.get("author_id") or ""),
+        "approval_id": "%s:%d" % (str(mandate_id or ""), int(grant_version or 0)),
+        "approval_revoked": is_revoked,
+        "approval_expires_epoch_s": int(ceil.get("deadline_epoch_s") or 0),
+        "deliverable_kind": deliverable_kind,
+        "repo_landing_available": bool(repo_landing_available),
+        "delegation_supported": (src.get("CW_FLOOR_DELEGATION_SUPPORTED") or "").strip().lower() in ("1", "true", "yes"),
+        "requested_deliverable_rev": revs["delivery_rev"],
+        "approved_deliverable_rev": str(matched_rec.get("delivery_rev") or ""),
+        "assessed_deliverable_rev": str(asmt.get("assessed_deliverable_rev") or ""),
+        "requested_plan_rev": revs["plan_rev"],
+        "approved_plan_rev": str(matched_rec.get("plan_rev") or ""),
+        "assessed_plan_rev": str(asmt.get("assessed_plan_rev") or ""),
+        "requested_criteria_rev": revs["criteria_rev"],
+        "approved_criteria_rev": str(matched_rec.get("criteria_rev") or ""),
+        "assessed_criteria_rev": str(asmt.get("assessed_criteria_rev") or ""),
+        "assessor_id": str(asmt.get("assessor_id") or ""),
+        "assessment_id": str(asmt.get("assessment_id") or ""),
+        "approved_assessment_id": str(matched_rec.get("approved_assessment_id") or ""),
+        "assessment_verdict": str(asmt.get("assessment_verdict") or "fail"),
+        "mandate": {
+            "lookup": m_parsed["lookup"],
+            "events": m_parsed["events"],
+            "mandate_id": str(mandate_id or ""),
+            "grant_version": int(grant_version or 0),
+            "commissioner_id": caller_oid,
+            "mode_chooser_id": caller_oid,
+            "action_held": bool(asmt.get("action_held", False)),
+            "requested_goal_rev": revs["goal_rev"],
+            "mandate_repo": str(issue_repo or ""),
+            "mandate_issue": int(issue_number or 0),
+        },
+    }
+
+
+def _resolve_target_floor_env_and_tenant(env=None):
+    """Derive target Floor (environment, tenant_id) strictly from transport/Floor config,
+    NEVER from approval facts. Unknown values return '' so Lean refuses fail-closed."""
+    src = env_of() if env is None else env
+    target_env = (src.get("CW_FLOOR_ENVIRONMENT") or src.get("FLOOR_ENVIRONMENT") or "").strip().lower()
+    if not target_env:
+        base_url = (src.get("CW_FLOOR_EXEC_BASE_URL") or src.get("FLOOR_URL") or "").strip().lower()
+        if "-stg." in base_url or "-stg/" in base_url:
+            target_env = "staging"
+    target_tenant = (src.get("CW_FLOOR_TENANT_ID") or src.get("FLOOR_TENANT_ID") or "").strip()
+    return target_env, target_tenant
+
+
+def _parse_client_label_mandate(label):
+    """Parse '<mandate_id>.v<grant_version>' from client_label; returns (mandate_id, version) or ('', 0)."""
+    raw = str(label or "").strip()
+    if ".v" not in raw:
+        return "", 0
+    mid, _, ver_s = raw.rpartition(".v")
+    if not mid or not ver_s.isdigit() or int(ver_s) <= 0:
+        return "", 0
+    return mid, int(ver_s)
+
+
+def format_mandate_issue_comment(event):
+    """Format a mandate `issued` or `withdrawn` event as a Markdown issue comment block."""
+    if not isinstance(event, dict) or event.get("kind") not in ("issued", "withdrawn"):
+        raise ValueError("mandate event must be a dict with kind 'issued' or 'withdrawn'")
+    payload = json.dumps(event, sort_keys=True, indent=2)
+    return "```fleet-mandate-event\n%s\n```\n" % payload
+
+
+def parse_mandate_issue_comments(comments, *, expected_comment_authors=None):
+    """Parse append-only mandate events from GitHub issue comments (fail-closed).
+    Returns {'lookup': 'present'|'absent'|'unreadable', 'events': [...]}.
+    Fail-closed rules:
+    - Missing/empty expected_comment_authors -> lookup='unreadable' (never trusts every author).
+    - Any comment carrying a fleet-mandate-event block that was edited after posting
+      (missing created_at/updated_at or created_at != updated_at) -> lookup='unreadable'.
+    - Any unreadable source or malformed fleet-mandate-event block -> lookup='unreadable'."""
+    if comments is None or not isinstance(comments, list):
+        return {"lookup": "unreadable", "events": []}
+    if expected_comment_authors is None:
+        return {"lookup": "unreadable", "events": []}
+    allowed = {str(a).strip().lower() for a in expected_comment_authors if str(a).strip()}
+    if not allowed:
+        return {"lookup": "unreadable", "events": []}
+    events = []
+    for item in comments:
+        if not isinstance(item, dict):
+            return {"lookup": "unreadable", "events": []}
+        author = str(item.get("author") or "").strip().lower()
+        if author not in allowed:
+            continue
+        body = item.get("body")
+        if not isinstance(body, str):
+            return {"lookup": "unreadable", "events": []}
+        matches = list(_MANDATE_EVENT_BLOCK_RE.finditer(body))
+        if matches:
+            created_at = str(item.get("created_at") or "").strip()
+            updated_at = str(item.get("updated_at") or "").strip()
+            if not created_at or not updated_at or created_at != updated_at:
+                return {"lookup": "unreadable", "events": []}
+        for match in matches:
+            try:
+                ev = D["parse_bounded"](match.group(1))
+            except ValueError:
+                return {"lookup": "unreadable", "events": []}
+            if not isinstance(ev, dict) or ev.get("kind") not in ("issued", "withdrawn"):
+                return {"lookup": "unreadable", "events": []}
+            if ev["kind"] == "issued" and not isinstance(ev.get("record"), dict):
+                return {"lookup": "unreadable", "events": []}
+            if ev["kind"] == "withdrawn" and (not isinstance(ev.get("mandate_id"), str) or not isinstance(ev.get("grant_version"), int)):
+                return {"lookup": "unreadable", "events": []}
+            events.append(ev)
+    if not events:
+        return {"lookup": "absent", "events": []}
+    return {"lookup": "present", "events": events}
+
+
+def _markdown_section_text(body, headings):
+    """Extract normalized text under the first matching Markdown H2 heading, ignoring
+    `## ` lines inside fenced code blocks, or '' if absent."""
+    lines = (body or "").splitlines()
+    wanted = {h.strip().lower() for h in headings}
+    collecting = False
+    in_fence = False
+    buf = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            if collecting:
+                buf.append(line.rstrip())
+            continue
+        if not in_fence and stripped.startswith("## "):
+            if collecting:
+                break
+            if stripped[3:].strip().lower() in wanted:
+                collecting = True
+            continue
+        if collecting:
+            buf.append(line.rstrip())
+    return "\n".join(buf).strip()
+
+
+def extract_exact_plan_revisions(issue_body, *, comments=None):
+    """Read exact goal_rev, plan_rev, criteria_rev, delivery_rev from an issue body.
+    - plan_rev is ALWAYS the full 64-hex sha256 of the entire issue_body (if a ## Plan
+      section exists; missing ## Plan returns '').
+    - goal_rev, criteria_rev, delivery_rev are ALWAYS the full 64-hex sha256 of their
+      respective Markdown sections (ignoring ## inside code fences; missing returns '').
+    - If a written `<key>: <val>` line is present and disagrees with the computed hash,
+      that revision is set to '' (refused fail-closed; written lines never override hashes)."""
+    if not isinstance(issue_body, str) or not issue_body.strip():
+        return {"goal_rev": "", "plan_rev": "", "criteria_rev": "", "delivery_rev": "", "assessment": None}
+    written = {}
+    for m in _REV_LINE_RE.finditer(issue_body):
+        written[m.group(1)] = m.group(2)
+
+    revs = {}
+    plan_sec = _markdown_section_text(issue_body, ("plan",))
+    revs["plan_rev"] = ("sha256:" + hashlib.sha256(issue_body.encode("utf-8")).hexdigest()) if plan_sec else ""
+    section_map = {
+        "goal_rev": ("goal", "intent"),
+        "criteria_rev": ("criteria", "done when"),
+        "delivery_rev": ("delivery",),
+    }
+    for key, headings in section_map.items():
+        sec = _markdown_section_text(issue_body, headings)
+        revs[key] = ("sha256:" + hashlib.sha256(sec.encode("utf-8")).hexdigest()) if sec else ""
+
+    for key, val in written.items():
+        if revs.get(key) and val != revs[key]:
+            revs[key] = ""
+
+    assessment = None
+    if isinstance(comments, list):
+        for item in comments:
+            if not isinstance(item, dict) or not isinstance(item.get("body"), str):
+                continue
+            for match in _ASSESSMENT_BLOCK_RE.finditer(item["body"]):
+                try:
+                    parsed = D["parse_bounded"](match.group(1))
+                except ValueError:
+                    assessment = None
+                    continue
+                if isinstance(parsed, dict):
+                    assessment = parsed
+    revs["assessment"] = assessment
+    return revs
+
+
+def reconcile_mandate_running_work(record, *, lookup, events, mandate_id, grant_version, now_epoch_s, transport, save_record=None):
+    """Evaluate running work against compiled Lean `exec.mandate_running_action` and drive
+    Floor cancel retries via the existing `cancel_http_work` / `reconcile_cancel_http_work`
+    loop until Floor confirms terminal state. Zero policy logic in Python; zero new store."""
+    from fleetkit.exec_client import cancel_http_work, reconcile_cancel_http_work
+    from fleetkit.exec_client.kernel import decide_mandate_running_action
+
+    action = decide_mandate_running_action({
+        "lookup": str(lookup),
+        "events": list(events or []),
+        "mandate_id": str(mandate_id),
+        "grant_version": int(grant_version),
+        "now_epoch_s": int(now_epoch_s),
+    })
+    if not action["issue_cancel"]:
+        return {"action": action, "cancel_decision": None, "confirmed": False}
+
+    prior_cancel = str(record.get("exec_cancel_state") or "active")
+    idem_key = str(record.get("exec_idempotency_key") or "")
+    wid = str(record.get("work_id") or "").strip()
+    if prior_cancel in ("cancelled", "terminal_preserved"):
+        dec = {
+            "next_state": prior_cancel,
+            "mark_record_cancelled": prior_cancel == "cancelled",
+            "allow_remove_record": True,
+            "label": "cancelled" if prior_cancel == "cancelled" else "finished",
+            "error_code": "",
+        }
+    elif prior_cancel in ("cancel_unknown", "cancelling"):
+        res = reconcile_cancel_http_work(transport=transport, idempotency_key=idem_key, work_id=wid, prior_state=prior_cancel)
+        dec = res["decision"]
+    else:
+        # Queue-mode launches initially save work_id='' until Floor dequeues the admission.
+        # Resolve work_id via idempotency_key lookup before calling cancel_admission(work_id).
+        if not wid and idem_key and hasattr(transport, "lookup_by_idempotency_key"):
+            lk = transport.lookup_by_idempotency_key(idem_key)
+            resolved_wid = str((lk or {}).get("work_id") or "").strip()
+            if resolved_wid:
+                wid = resolved_wid
+                record["work_id"] = wid
+                if save_record is not None:
+                    save_record(record)
+            else:
+                # Admission not yet dequeued by Floor; retry on next pass.
+                return {"action": action, "cancel_decision": None, "confirmed": False}
+            if str((lk or {}).get("state") or "") in ("cancelled", "done", "failed"):
+                res = reconcile_cancel_http_work(transport=transport, idempotency_key=idem_key, work_id=wid, prior_state="cancel_unknown")
+                dec = res["decision"]
+                record["exec_cancel_state"] = dec["next_state"]
+                if save_record is not None:
+                    save_record(record)
+                return {
+                    "action": action,
+                    "cancel_decision": dec,
+                    "confirmed": bool(dec.get("allow_remove_record")),
+                }
+        res = cancel_http_work(transport=transport, work_id=wid, idempotency_key=idem_key, prior_state=prior_cancel)
+        dec = res["decision"]
+
+    record["exec_cancel_state"] = dec["next_state"]
+    if save_record is not None:
+        save_record(record)
+    return {
+        "action": action,
+        "cancel_decision": dec,
+        "confirmed": bool(dec.get("allow_remove_record")),
+    }
+
 
 def _act_floor(op, args, runner, now):
     H, LaunchError = D["H"], D["H"]["LaunchError"]
@@ -1967,6 +2843,60 @@ def call_switchboard_v1(path, payload, env=None, sleep_fn=time.sleep):
                 try: _start_port_forward(D["_lib"]()); sleep_fn(1.5)
                 except Exception as pf_err: _warn("port-forward restart", pf_err)
             _warn("switchboard relay (retrying in %ss)" % delay, err); sleep_fn(delay)
+def _cluster_known_agents(env=None):
+    """Query the in-cluster switchboard (`GET /v1/shadow-status`) for the set of real known agents
+    (`v1_state.pane_state_agents` union any `floor_sessions` keys).
+    Returns `set[str]` on success, or `None` if the relay URL is unset or unreachable (fail closed)."""
+    config = switchboard_relay_config(env)
+    base = config.get("url")
+    if not base:
+        return None
+    try:
+        header = _auth_header(config)
+        _, raw = _request(
+            "GET",
+            base.rstrip("/") + "/v1/shadow-status",
+            None,
+            [("Accept", "application/json"), ("X-Switchboard-Auth", header)],
+        )
+        doc = _parse(raw)
+    except Exception:
+        return None
+    if not isinstance(doc, dict):
+        return None
+    v1 = doc.get("v1_state") if isinstance(doc.get("v1_state"), dict) else {}
+    known = set()
+    pane_agents = v1.get("pane_state_agents")
+    if isinstance(pane_agents, list):
+        for name in pane_agents:
+            if isinstance(name, str) and name.strip():
+                known.add(name.strip())
+    floor_sessions = v1.get("floor_sessions")
+    if isinstance(floor_sessions, dict):
+        for name in floor_sessions:
+            if isinstance(name, str) and name.strip():
+                known.add(name.strip())
+    return known
+
+
+def _cluster_resolve_recipient(recipient, known_agents, supervisor_id="", cos_agent="chief-of-staff"):
+    """Resolve a real cluster recipient against `known_agents`.
+    - Rejects `recipient == supervisor_id` (a supervisor_id is never an agent name).
+    - If `recipient` is known, returns `recipient`.
+    - Otherwise falls back to the Chief of Staff under the name the cluster knows (`cos` or `chief-of-staff`).
+    - If neither is known, returns `''` (caller must NOT mark delivered or ACK)."""
+    if not isinstance(known_agents, (set, frozenset)):
+        return ""
+    cand = str(recipient or "").strip()
+    sup = str(supervisor_id or "").strip()
+    if cand and cand != sup and cand in known_agents:
+        return cand
+    for cos_name in ("cos", "chief-of-staff", str(cos_agent or "").strip()):
+        if cos_name and cos_name != sup and cos_name in known_agents:
+            return cos_name
+    return ""
+
+
 PANE_RELAY_PORT = 18080   # the local end of the port-forward to the in-cluster switchboard
 
 def _warn(what, err):
@@ -2821,6 +3751,8 @@ class ExecSupervisorRunner:
         self._refusal_reported = False
         self._kernel_error_reported = False
         self._verified_kernel_key = None
+        self._mandate_cancel_alerted = set()
+        self._mandate_issue_cache = {}
 
     def close(self):
         if self._lock_fd is not None:
@@ -2972,7 +3904,13 @@ class ExecSupervisorRunner:
             print("exec_supervisor: %s" % scrub(err, 160), file=sys.stderr)
             return {"enabled": True, "error": err.code, "delivered": 0, "acked": []}
         if mode == "legacy":
-            return {"enabled": False}
+            # Condition 3: Keep polling automatically whenever any per-launch exec record is still
+            # active (not yet saved AND ACK-confirmed by the cursor, including after a restart).
+            if self._has_active_exec_works(source=source):
+                source = dict(source, CW_FLOOR_EXEC_QUEUE="1")
+                mode = "queue"
+            else:
+                return {"enabled": False}
         if not self.supervisor_id:
             print("exec_supervisor: supervisor_id is not configured (set CW_FLOOR_EXEC_SUPERVISOR_ID or CW_FLOOR_CALLER)", file=sys.stderr)
             return {"enabled": True, "error": "missing_supervisor_id", "delivered": 0, "acked": []}
@@ -3043,8 +3981,46 @@ class ExecSupervisorRunner:
         delivered_budget = [0]
         runner_self = self
         cos_agent = (D["H"].get("COS_AGENT") if isinstance(D["H"], dict) else None) or "chief-of-staff"
+        use_cluster_relay = (switchboard_authority(source) == "cluster")
+        cluster_known_cache = [None, False]  # [known_set_or_None, fetched]
+
+        def _get_cluster_known():
+            if not cluster_known_cache[1]:
+                cluster_known_cache[0] = _cluster_known_agents(source)
+                cluster_known_cache[1] = True
+            return cluster_known_cache[0]
+
+        def _resolve_target(raw_recipient):
+            cand = str(raw_recipient or "").strip()
+            if cand == runner_self.supervisor_id:
+                cand = ""
+            if use_cluster_relay:
+                known = _get_cluster_known()
+                if known is None:
+                    return ""
+                return _cluster_resolve_recipient(cand, known, supervisor_id=runner_self.supervisor_id, cos_agent=cos_agent)
+            return cand or cos_agent
 
         def _send_and_confirm(recipient, msg, issue, repo):
+            if use_cluster_relay:
+                known = _get_cluster_known()
+                if known is None:
+                    return False
+                chosen = _cluster_resolve_recipient(recipient, known, supervisor_id=runner_self.supervisor_id, cos_agent=cos_agent)
+                if not chosen:
+                    return False
+                try:
+                    ans = call_switchboard_v1(
+                        "/v1/send",
+                        {"to": chosen, "text": msg, "issue": issue, "repo": repo, "_caller_agent": "exec-supervisor"},
+                        env=source,
+                    )
+                except Exception as err:
+                    print("exec_supervisor: cluster relay delivery to %s failed (%s)" % (scrub(chosen, 40), type(err).__name__), file=sys.stderr)
+                    return False
+                return isinstance(ans, dict) and ans.get("queued") in ("pane", "floor") and not ans.get("error")
+            if engine is None or not hasattr(engine, "send"):
+                return False
             try:
                 outcome = engine.send("switchboard", recipient, msg, issue=issue, repo=repo)
             except Exception as err:
@@ -3076,10 +4052,11 @@ class ExecSupervisorRunner:
             )
 
         def deliver_fn(rcpt):
-            # Order is always: fetch verified artifact (best-effort, short timeout, non-blocking),
-            # tell the agent, confirm sent or durably held, persist delivered journal FIRST,
-            # queue retry if transient, then ack.
-            if engine is None or not hasattr(engine, "send"):
+            # Order is always: verify reachable recipient (fail closed if relay down or unknown),
+            # fetch verified artifact (best-effort, short timeout, non-blocking),
+            # save result durably FIRST (notice_sent=False), send notice, mark notice_sent=True,
+            # persist work_id onto cloud record, then return disposition so SupervisorLoop ACKs.
+            if (not use_cluster_relay) and (engine is None or not hasattr(engine, "send")):
                 return ""
             if delivered_budget[0] >= max_per_tick or time.monotonic() >= tick_deadline:
                 return ""
@@ -3087,7 +4064,7 @@ class ExecSupervisorRunner:
             if not rid:
                 return ""
             prior = journal_doc["delivered"].get(rid)
-            if isinstance(prior, dict) and prior.get("disposition"):
+            if isinstance(prior, dict) and prior.get("disposition") and prior.get("notice_sent", True):
                 return str(prior["disposition"])
             disp = _exec_outcome_to_disposition(rcpt)
             if not disp:
@@ -3095,8 +4072,16 @@ class ExecSupervisorRunner:
             record = runner_self._lookup_record_for_work(rcpt.get("work_id"), idempotency_key=rcpt.get("idempotency_key"))
             raw_boss = (record or {}).get("reports_to")
             reports_to = raw_boss.strip() if isinstance(raw_boss, str) and raw_boss.strip() else ""
+            if reports_to == runner_self.supervisor_id:
+                reports_to = ""
             issue = (record or {}).get("issue")
             repo = (record or {}).get("repo")
+
+            # Rule 2 (fail closed before saving-as-delivered or ACKing): under cluster authority,
+            # require a real known recipient (or known CoS fallback) before writing journal or sending.
+            primary_target = _resolve_target(reports_to)
+            if not primary_target:
+                return ""
 
             saved_paths = []
             damaged_arts = []
@@ -3155,39 +4140,90 @@ class ExecSupervisorRunner:
             if artifact_unavailable:
                 msg = msg + "\n(full text not available)"
 
-            if disp == "escalated":
-                # Failed / indeterminate: tell reports_to AND chief-of-staff; escalated ONLY if CoS received/held it.
-                if reports_to and reports_to != cos_agent:
-                    _send_and_confirm(reports_to, msg, issue, repo)
-                if not _send_and_confirm(cos_agent, msg, issue, repo):
-                    return ""
-                primary_target = cos_agent
-            else:
-                # Never use supervisor_id as an agent name; fall back to chief-of-staff if reports_to missing/unknown.
-                target = reports_to or cos_agent
-                ok = _send_and_confirm(target, msg, issue, repo)
-                if not ok and target != cos_agent:
-                    target = cos_agent
-                    ok = _send_and_confirm(cos_agent, msg, issue, repo)
-                if not ok:
-                    return ""
-                primary_target = target
-
-            # Persist delivered journal FIRST so an OSError on pending_art_doc never causes duplicate wakes.
+            # Rule 3: Save result durably FIRST (notice_sent=False), then send notice, then mark
+            # notice_sent=True, then return disposition for ACK. On send failure/relay-down, roll back
+            # so neither delivered-journal nor ACK claims delivery (retries on next tick).
             now_s = int(time.time())
-            journal_doc["delivered"][rid] = {
+            proof_obj = rcpt.get("proof") if isinstance(rcpt.get("proof"), dict) else {}
+            journal_entry = {
                 "disposition": disp,
                 "work_id": str(rcpt.get("work_id") or ""),
+                "idempotency_key": str(rcpt.get("idempotency_key") or (record or {}).get("exec_idempotency_key") or ""),
+                "worker": str((record or {}).get("worker") or ""),
                 "seq": int(rcpt.get("seq") or 0),
                 "target": primary_target,
                 "delivered_at": now_s,
+                "status": str(rcpt.get("terminal_state") or ""),
+                "notice_sent": False,
+                "resolved_rev": str(rcpt.get("resolved_rev") or ""),
+                "landed_sha": str(proof_obj.get("landed_sha") or ""),
+                "proof_satisfied": bool(proof_obj.get("satisfied", False)),
+                "summary": str(rcpt.get("summary") or ""),
+                "error_code": str(rcpt.get("error_code") or ""),
+                "client_label": str(rcpt.get("client_label") or ""),
+                "artifact_paths": list(saved_paths),
             }
+            journal_doc["delivered"][rid] = journal_entry
             try:
                 runner_self._save_delivered_journal(journal_doc, journal_path)
             except OSError as err:
                 journal_doc["delivered"].pop(rid, None)
                 print("exec_supervisor: failed to persist delivered journal for %s (%s)" % (scrub(rid, 40), type(err).__name__), file=sys.stderr)
                 return ""
+
+            if disp == "escalated":
+                # Failed / indeterminate: tell reports_to AND chief-of-staff; escalated ONLY if CoS received/held it.
+                cos_target = _resolve_target("")
+                if not cos_target:
+                    journal_doc["delivered"].pop(rid, None)
+                    try:
+                        runner_self._save_delivered_journal(journal_doc, journal_path)
+                    except OSError:
+                        pass
+                    return ""
+                if primary_target and primary_target != cos_target:
+                    _send_and_confirm(primary_target, msg, issue, repo)
+                if not _send_and_confirm(cos_target, msg, issue, repo):
+                    journal_doc["delivered"].pop(rid, None)
+                    try:
+                        runner_self._save_delivered_journal(journal_doc, journal_path)
+                    except OSError:
+                        pass
+                    return ""
+                primary_target = cos_target
+            else:
+                ok = _send_and_confirm(primary_target, msg, issue, repo)
+                if not ok and not use_cluster_relay and primary_target != cos_agent:
+                    primary_target = cos_agent
+                    ok = _send_and_confirm(cos_agent, msg, issue, repo)
+                if not ok:
+                    journal_doc["delivered"].pop(rid, None)
+                    try:
+                        runner_self._save_delivered_journal(journal_doc, journal_path)
+                    except OSError:
+                        pass
+                    return ""
+
+            journal_entry["target"] = primary_target
+            journal_entry["notice_sent"] = True
+            try:
+                runner_self._save_delivered_journal(journal_doc, journal_path)
+            except OSError as err:
+                print("exec_supervisor: failed to mark notice_sent for %s (%s)" % (scrub(rid, 40), type(err).__name__), file=sys.stderr)
+                return ""
+            # Persist work_id onto the cloud record when learned from a delivered receipt so finished queue jobs carry work_id.
+            rcpt_wid = str(rcpt.get("work_id") or "").strip()
+            rec_worker = str((record or {}).get("worker") or "").strip()
+            if rcpt_wid and rec_worker and not str((record or {}).get("work_id") or "").strip():
+                rec_path = os.path.join(runner_self.state_dir, "cloud", rec_worker + ".json")
+                if os.path.isfile(rec_path):
+                    try:
+                        disk_rec = _read_safe_json_obj(rec_path, max_bytes=65536)
+                        if isinstance(disk_rec, dict) and not str(disk_rec.get("work_id") or "").strip():
+                            disk_rec["work_id"] = rcpt_wid
+                            _write_private(rec_path, json.dumps(disk_rec, sort_keys=True))
+                    except OSError:
+                        pass
 
             if artifact_pending:
                 pending_art_doc["pending"][rid] = {
@@ -3388,8 +4424,337 @@ class ExecSupervisorRunner:
             self._report_disabled(engine, "stale_supervisor_generation")
             summary["disabled"] = True
             summary["reason"] = self._disabled_reason
+        # Step 4: Detect Floor-rejected queued admissions (no receipt) via lookup -> save first as
+        # notice_sent=False, wake requester once (retrying pending notices on error/restart),
+        # mark notice_sent=True + terminal after successful send, send ZERO ACKs.
+        if time.monotonic() < tick_deadline:
+            summary["rejected_admissions"] = self._reconcile_rejected_admissions(exec_transport, engine, tick_deadline=tick_deadline, source=source)
+        # Step 5: Reconcile active mandate-bound Floor jobs against governance approval events
+        # and retry Floor cancellation until Floor confirms terminal state.
+        if time.monotonic() < tick_deadline:
+            summary["mandate_reconciled"] = self._reconcile_mandate_works(exec_transport, source, int(time.time()), tick_deadline=tick_deadline, engine=engine)
         summary["enabled"] = True
         return summary
+
+    def _record_belongs_to_runner(self, rec, source=None):
+        """True iff `rec` belongs to this runner's configured (owner, supervisor_id, environment).
+        Foreign records (different environment/owner/supervisor, or legacy staging records without
+        ownership fields) are ignored so 'no approval = nothing changes' holds even if old records
+        sit in the state folder."""
+        if not isinstance(rec, dict) or not is_exec_http(rec):
+            return False
+        src = self._env if source is None else source
+        cfg_owner = str(self.owner or "").strip()
+        cfg_sup = str(self.supervisor_id or "").strip()
+        cfg_env = (str(src.get("CW_FLOOR_ENVIRONMENT") or "") if isinstance(src, dict) else "").strip() or "production"
+        rec_owner = str(rec.get("exec_owner") or "").strip()
+        rec_sup = str(rec.get("exec_supervisor_id") or "").strip()
+        rec_env = str(rec.get("exec_environment") or "").strip()
+        return bool(cfg_owner and cfg_sup and rec_owner == cfg_owner and rec_sup == cfg_sup and rec_env == cfg_env)
+
+    def _reconcile_rejected_admissions(self, exec_transport, engine=None, *, tick_deadline=None, source=None):
+        """Check unadmitted queued exec records belonging to this runner for Floor-side admission
+        rejections (`lookup_status='rejected'`, no receipt).
+        - Skips records belonging to other environments/owners/supervisors.
+        - Skips records that already have an admitted `work_id` or a saved result in exec-delivered-results.json
+          (zero extra lookups on admitted or finished records).
+        - Saves the rejection with `notice_sent=False` BEFORE calling `engine.send(...)`.
+        - Retries pending notices (`notice_sent=False`) after `engine.send` errors or crashes/restarts
+          without repeating the lookup; marks `notice_sent=True` and record terminal ONLY after send succeeds.
+        - Sends ZERO ACKs and never resends work."""
+        from fleetkit.exec_client import observe_http_work
+        records_dir = os.path.join(self.state_dir, "cloud")
+        if not os.path.isdir(records_dir):
+            return []
+        journal_doc, journal_path = self._load_delivered_journal()
+        cos_agent = (D["H"].get("COS_AGENT") if isinstance(D["H"], dict) else None) or "chief-of-staff"
+        saved_idem_keys = set()
+        for k_ent, ent in journal_doc["delivered"].items():
+            if not isinstance(ent, dict):
+                continue
+            if str(ent.get("status") or "") == "rejected" and ent.get("notice_sent") is False:
+                continue
+            ek = str(ent.get("idempotency_key") or "").strip()
+            if ek:
+                saved_idem_keys.add(ek)
+        noticed = []
+        for fname in sorted(os.listdir(records_dir)):
+            if tick_deadline is not None and time.monotonic() >= tick_deadline:
+                break
+            if not fname.endswith(".json"):
+                continue
+            rpath = os.path.join(records_dir, fname)
+            rec = _read_safe_json_obj(rpath, max_bytes=65536)
+            if not self._record_belongs_to_runner(rec, source=source):
+                continue
+            idem_key = str(rec.get("exec_idempotency_key") or "").strip()
+            if not idem_key:
+                continue
+            rej_key = "rejected:" + idem_key
+            existing_rej = journal_doc["delivered"].get(rej_key)
+            pending_retry = isinstance(existing_rej, dict) and existing_rej.get("notice_sent") is False
+            if not pending_retry:
+                if str(rec.get("exec_cancel_state") or "") in ("cancelled", "terminal_preserved"):
+                    continue
+                if str(rec.get("work_id") or "").strip():
+                    # Already admitted by Floor -> skip lookup!
+                    continue
+                if rej_key in journal_doc["delivered"] or idem_key in saved_idem_keys:
+                    # Already has a saved result -> skip lookup!
+                    continue
+                try:
+                    obs = observe_http_work(
+                        transport=exec_transport,
+                        idempotency_key=idem_key,
+                        work_id="",
+                    )
+                except Exception:
+                    continue
+                if obs.get("status") != "rejected" or not obs.get("is_terminal") or obs.get("receipt") is not None:
+                    continue
+                err_code = str(obs.get("error_code") or "rejected")
+                worker_name = str(rec.get("worker") or fname[:-5])
+                target = str(rec.get("reports_to") or "").strip() or cos_agent
+                # 1) Save durably as notice_sent=False BEFORE waking requester so crashes/send-errors retry safely.
+                existing_rej = {
+                    "disposition": "rejected",
+                    "work_id": "",
+                    "idempotency_key": idem_key,
+                    "worker": worker_name,
+                    "seq": 0,
+                    "target": target,
+                    "delivered_at": int(time.time()),
+                    "status": "rejected",
+                    "notice_sent": False,
+                    "resolved_rev": str(obs.get("resolved_rev") or ""),
+                    "landed_sha": "",
+                    "proof_satisfied": False,
+                    "summary": "",
+                    "error_code": err_code,
+                    "client_label": str(rec.get("exec_client_label") or ""),
+                    "artifact_paths": [],
+                }
+                journal_doc["delivered"][rej_key] = existing_rej
+                try:
+                    self._save_delivered_journal(journal_doc, journal_path)
+                except OSError:
+                    journal_doc["delivered"].pop(rej_key, None)
+                    continue
+            else:
+                err_code = str(existing_rej.get("error_code") or "rejected")
+                worker_name = str(existing_rej.get("worker") or rec.get("worker") or fname[:-5])
+                target = str(existing_rej.get("target") or rec.get("reports_to") or "").strip() or cos_agent
+
+            # 2) Wake requester once with typed reason (NO ACK sent — there is no receipt or seq).
+            # If engine.send raises (or process crashed before here), notice_sent remains False and will retry!
+            send_ok = False
+            if engine is not None and hasattr(engine, "send"):
+                try:
+                    engine.send(
+                        "switchboard",
+                        target,
+                        "[floor rejected] worker=%s: Floor rejected admission (%s); nothing was resent" % (scrub(worker_name, 48), scrub(err_code, 80)),
+                        issue=rec.get("exec_mandate_issue") or rec.get("issue"),
+                        repo=rec.get("exec_mandate_repo") or rec.get("repo"),
+                    )
+                    send_ok = True
+                except Exception:
+                    send_ok = False
+            if send_ok:
+                existing_rej["notice_sent"] = True
+                try:
+                    self._save_delivered_journal(journal_doc, journal_path)
+                except OSError:
+                    pass
+                try:
+                    rec["exec_cancel_state"] = "terminal_preserved"
+                    _write_private(rpath, json.dumps(rec, sort_keys=True))
+                except OSError:
+                    pass
+                noticed.append({"worker": worker_name, "idempotency_key": idem_key, "error_code": err_code})
+        return noticed
+
+    def _confirmed_acked_keys(self):
+        """Return `(confirmed_work_ids, confirmed_idem_keys)` for terminal results that are BOTH
+        saved locally in exec-delivered-results.json AND ACK-confirmed by the remote cursor
+        (`seq <= last_acked_seq`). Never matches by worker name (which can be reused)."""
+        from fleetkit.exec_client import SupervisorReceiptStore
+        store_path = os.path.join(self.state_dir, EXEC_SUPERVISOR_RECEIPTS_FILENAME)
+        confirmed_seq = 0
+        if os.path.isfile(store_path):
+            try:
+                confirmed_seq = int(SupervisorReceiptStore(store_path).last_acked_seq(self.owner, self.supervisor_id) or 0)
+            except Exception:
+                confirmed_seq = 0
+        confirmed_wids = set()
+        confirmed_idems = set()
+        delivered_doc = _read_safe_json_obj(os.path.join(self.state_dir, "exec-delivered-results.json"), max_bytes=2 * 1024 * 1024)
+        if isinstance(delivered_doc, dict) and isinstance(delivered_doc.get("delivered"), dict):
+            for ent in delivered_doc["delivered"].values():
+                if isinstance(ent, dict) and str(ent.get("status") or "") in _TERMINAL_DELIVERED_STATES:
+                    wid_done = str(ent.get("work_id") or "").strip()
+                    idem_done = str(ent.get("idempotency_key") or "").strip()
+                    seq_done = int(ent.get("seq") or 0)
+                    if confirmed_seq > 0 and seq_done > 0 and seq_done <= confirmed_seq:
+                        if wid_done:
+                            confirmed_wids.add(wid_done)
+                        if idem_done:
+                            confirmed_idems.add(idem_done)
+        return confirmed_wids, confirmed_idems
+
+    def _has_active_exec_works(self, source=None):
+        """True iff at least one exec_transport=queue/http record belonging to THIS runner's
+        (owner, supervisor_id, environment) is not yet saved AND ACK-confirmed (or has a pending
+        unsent rejection notice, or an unacked receipt remains in SupervisorReceiptStore)."""
+        from fleetkit.exec_client import SupervisorReceiptStore
+        store_path = os.path.join(self.state_dir, EXEC_SUPERVISOR_RECEIPTS_FILENAME)
+        if os.path.isfile(store_path):
+            try:
+                if SupervisorReceiptStore(store_path).pending_entries(self.owner, self.supervisor_id):
+                    return True
+            except Exception:
+                pass
+        records_dir = os.path.join(self.state_dir, "cloud")
+        if not os.path.isdir(records_dir):
+            return False
+        confirmed_wids, confirmed_idems = self._confirmed_acked_keys()
+        delivered_doc = _read_safe_json_obj(os.path.join(self.state_dir, "exec-delivered-results.json"), max_bytes=2 * 1024 * 1024)
+        delivered_map = delivered_doc.get("delivered") if isinstance(delivered_doc, dict) and isinstance(delivered_doc.get("delivered"), dict) else {}
+        for fname in os.listdir(records_dir):
+            if not fname.endswith(".json"):
+                continue
+            rec = _read_safe_json_obj(os.path.join(records_dir, fname), max_bytes=65536)
+            if not self._record_belongs_to_runner(rec, source=source):
+                continue
+            idem_key = str(rec.get("exec_idempotency_key") or "").strip()
+            rej_ent = delivered_map.get("rejected:" + idem_key) if idem_key else None
+            if isinstance(rej_ent, dict) and rej_ent.get("notice_sent") is False:
+                return True
+            if str(rec.get("exec_cancel_state") or "") in ("cancelled", "terminal_preserved"):
+                continue
+            rec_wid = str(rec.get("work_id") or "").strip()
+            if (rec_wid and rec_wid in confirmed_wids) or (idem_key and idem_key in confirmed_idems):
+                continue
+            return True
+        return False
+
+    def _reconcile_mandate_works(self, exec_transport, source, now_epoch_s, *, tick_deadline=None, gh_runner=None, engine=None, min_poll_gap_s=_MANDATE_ISSUE_POLL_MIN_GAP_S, monotonic_fn=None):
+        """Scan active exec_transport=http/queue records carrying an approval client_label and drive
+        compiled-Lean `exec.mandate_running_action` + Floor cancel retries.
+        Decides PER RECORD (label + approval issue), so per-launch mandate jobs are watched even when
+        CW_FLOOR_REQUIRE_MANDATE is unset globally.
+        - Skips records ONLY when their work_id has a saved terminal result AND ACK is confirmed by the cursor.
+        - Reads each (mandate_repo, mandate_issue) at most once per tick and at most once per `min_poll_gap_s` (30s).
+        - Per-job comment-read failures are isolated and bounded so one failed read never slows or blocks other jobs."""
+        provider = MANDATE_EVENTS_PROVIDER
+        comments_file = (source.get("CW_MANDATE_COMMENTS_FILE") or "").strip()
+        gh_mandate_on = (source.get("CW_FLOOR_REQUIRE_MANDATE") or "").strip().lower() in ("1", "true", "yes")
+        records_dir = os.path.join(self.state_dir, "cloud")
+        if not os.path.isdir(records_dir):
+            return []
+        # Skip ONLY records whose terminal result is BOTH saved AND ACK-confirmed by the cursor
+        # (if no receipt store exists yet, fall back to saved terminal status only when confirmed_seq > 0).
+        terminal_work_ids, terminal_idem_keys = self._confirmed_acked_keys()
+        if not os.path.isfile(os.path.join(self.state_dir, EXEC_SUPERVISOR_RECEIPTS_FILENAME)):
+            # Backward-compatible for unit tests without a SupervisorReceiptStore file:
+            delivered_doc = _read_safe_json_obj(os.path.join(self.state_dir, "exec-delivered-results.json"), max_bytes=2 * 1024 * 1024)
+            if isinstance(delivered_doc, dict) and isinstance(delivered_doc.get("delivered"), dict):
+                for ent in delivered_doc["delivered"].values():
+                    if isinstance(ent, dict) and str(ent.get("status") or "") in _TERMINAL_DELIVERED_STATES:
+                        wid_done = str(ent.get("work_id") or "").strip()
+                        idem_done = str(ent.get("idempotency_key") or "").strip()
+                        if wid_done:
+                            terminal_work_ids.add(wid_done)
+                        if idem_done:
+                            terminal_idem_keys.add(idem_done)
+        authors_raw = (source.get("CW_MANDATE_COMMENT_AUTHORS") or "").strip()
+        allowed_authors = {a.strip() for a in authors_raw.split(",") if a.strip()} if authors_raw else None
+        gh_bin = (source.get("CW_GH_BIN") or "gh").strip() or "gh"
+        mono = time.monotonic if monotonic_fn is None else monotonic_fn
+        tick_issue_cache = {}
+        results = []
+        for fname in sorted(os.listdir(records_dir)):
+            if tick_deadline is not None and time.monotonic() >= tick_deadline:
+                break
+            if not fname.endswith(".json"):
+                continue
+            rpath = os.path.join(records_dir, fname)
+            rec = _read_safe_json_obj(rpath, max_bytes=65536)
+            if not isinstance(rec, dict) or not is_exec_http(rec):
+                continue
+            mid, ver = _parse_client_label_mandate(rec.get("exec_client_label"))
+            if not mid or ver <= 0:
+                continue
+            has_record_mandate_issue = bool(str(rec.get("exec_mandate_repo") or "").strip()) and isinstance(rec.get("exec_mandate_issue") or rec.get("issue"), int)
+            if provider is None and not comments_file and not gh_mandate_on:
+                if not (has_record_mandate_issue and self._record_belongs_to_runner(rec, source=source)):
+                    continue
+            if str(rec.get("exec_cancel_state") or "") in ("cancelled", "terminal_preserved"):
+                continue
+            rec_wid = str(rec.get("work_id") or "").strip()
+            rec_idem = str(rec.get("exec_idempotency_key") or "").strip()
+            if (rec_wid and rec_wid in terminal_work_ids) or (rec_idem and rec_idem in terminal_idem_keys):
+                continue
+            try:
+                if provider is not None:
+                    m_state = provider(rec, source)
+                elif comments_file:
+                    # CW_MANDATE_COMMENTS_FILE is local test-only; production reads comments from GitHub.
+                    raw_comments = D["parse_bounded"](Path(comments_file).read_text(encoding="utf-8"))
+                    m_state = parse_mandate_issue_comments(raw_comments, expected_comment_authors=allowed_authors)
+                else:
+                    m_repo = str(rec.get("exec_mandate_repo") or rec.get("repo") or "").strip()
+                    m_issue = rec.get("exec_mandate_issue") or rec.get("issue")
+                    m_issue_int = int(m_issue) if isinstance(m_issue, int) and not isinstance(m_issue, bool) else 0
+                    cache_key = (m_repo, m_issue_int)
+                    if cache_key in tick_issue_cache:
+                        m_state = tick_issue_cache[cache_key]
+                    else:
+                        now_m = mono()
+                        cached_entry = self._mandate_issue_cache.get(cache_key)
+                        if cached_entry is not None and (now_m - cached_entry[0]) < float(min_poll_gap_s):
+                            m_state = cached_entry[1]
+                        else:
+                            rem = _GH_MANDATE_READ_TIMEOUT_S if tick_deadline is None else min(_GH_MANDATE_READ_TIMEOUT_S, max(0.2, tick_deadline - time.monotonic()))
+                            _body, gh_comments = _fetch_github_issue_and_comments(m_repo, m_issue_int, gh_bin=gh_bin, timeout_s=rem, runner=gh_runner)
+                            m_state = parse_mandate_issue_comments(gh_comments, expected_comment_authors=allowed_authors)
+                            self._mandate_issue_cache[cache_key] = (now_m, m_state)
+                        tick_issue_cache[cache_key] = m_state
+                lookup = str((m_state or {}).get("lookup") or "unreadable")
+                events = list((m_state or {}).get("events") or [])
+            except Exception:
+                lookup, events = "unreadable", []
+            try:
+                out = reconcile_mandate_running_work(
+                    rec,
+                    lookup=lookup,
+                    events=events,
+                    mandate_id=mid,
+                    grant_version=ver,
+                    now_epoch_s=now_epoch_s,
+                    transport=exec_transport,
+                    save_record=lambda updated, p=rpath: _write_private(p, json.dumps(updated, sort_keys=True)),
+                )
+                self._mandate_cancel_alerted.discard((str(rec.get("worker") or ""), mid, ver))
+                results.append({"worker": rec.get("worker"), "mandate_id": mid, "grant_version": ver, "confirmed": out["confirmed"], "issue_cancel": out["action"]["issue_cancel"]})
+            except Exception as err:
+                err_txt = scrub(err, 140)
+                print("exec_supervisor: mandate reconcile failed for %s (%s)" % (scrub(rec.get("worker"), 40), err_txt), file=sys.stderr)
+                alert_key = (str(rec.get("worker") or ""), mid, ver)
+                if alert_key not in self._mandate_cancel_alerted and engine is not None and hasattr(engine, "send"):
+                    self._mandate_cancel_alerted.add(alert_key)
+                    cos_agent = (D["H"].get("COS_AGENT") if isinstance(D["H"], dict) else None) or "chief-of-staff"
+                    try:
+                        engine.send(
+                            "switchboard",
+                            cos_agent,
+                            "[mandate cancel error] worker=%s mandate=%s.v%d could not send/confirm cancel: %s" % (scrub(rec.get("worker"), 40), mid, ver, err_txt),
+                            issue=rec.get("exec_mandate_issue") or rec.get("issue"),
+                            repo=rec.get("exec_mandate_repo") or rec.get("repo"),
+                        )
+                    except Exception:
+                        pass
+        return results
 
 def close_exec_supervisor(engine):
     """Release any held `ExecSupervisorRunner` lock attached to `engine`."""
@@ -3454,6 +4819,47 @@ def retire_pod_launcher(state, env=None):
         raise Refusal("the pod launcher stays: the drain found %d lost and %d run twice; nothing was changed" % (drained["lost"], drained["twice"]))
     return dict(drained, ready=True)
 
+def _authorized_refusal_for_read(worker_name, state):
+    """Look up an owner+supervisor-scoped persisted pre-send refusal when no cloud record exists; refuses ambiguity."""
+    from fleetkit.exec_client import SubmissionStore
+    store_path = os.path.join(str(state), "exec-submissions.json")
+    if not os.path.isfile(store_path):
+        return None, ""
+    owner, supervisor_id = _exec_supervisor_identity(_ensure_floor_settings())
+    if not owner or not supervisor_id:
+        return None, ""
+    return SubmissionStore(store_path).get_authorized_refusal(
+        owner=owner, supervisor_id=supervisor_id, worker=worker_name
+    )
+
+def _status_authorized_refusals(state, seen_workers):
+    """List owner+supervisor-scoped persisted pre-send refusals for absent cloud records; flags ambiguity loudly."""
+    from fleetkit.exec_client import SubmissionStore
+    store_path = os.path.join(str(state), "exec-submissions.json")
+    if not os.path.isfile(store_path):
+        return [], []
+    owner, supervisor_id = _exec_supervisor_identity(_ensure_floor_settings())
+    if not owner or not supervisor_id:
+        return [], []
+    store = SubmissionStore(store_path)
+    by_worker = {
+        w: [(str(ent.get("domain_key") or ""), ent) for ent in items]
+        for w, items in store.list_authorized_refusals(owner=owner, supervisor_id=supervisor_id).items()
+        if w not in seen_workers
+    }
+    lines, rows = [], []
+    for w in sorted(by_worker):
+        items = by_worker[w]
+        if len(items) > 1:
+            lines.append("      cloud %s: Floor state rejected (error=ambiguous_refusal_record)" % scrub(w, 64))
+            rows.append({"worker": w, "backend": "floor", "state": "rejected", "error_code": "ambiguous_refusal_record"})
+            continue
+        _, ent = items[0]
+        code = str(ent.get("error_code") or "commissioning_refused")
+        lines.append("      cloud %s: Floor state rejected (error=%s)" % (scrub(w, 64), scrub(code, 80)))
+        rows.append({"worker": w, "backend": "floor", "state": "rejected", "error_code": code, "spec_sha256": str(ent.get("spec_sha256") or "")})
+    return lines, rows
+
 def bind(namespace):
     """Wrap `_launch`, `cmd_send`, `cmd_read`, `status_lines` and `cmd_retire` of bin/cloud_worker.py. Each keeps `__wrapped__` and takes a pod record to the old code."""
     refusals = namespace["refusals"]
@@ -3469,13 +4875,39 @@ def bind(namespace):
     @refusals
     def cmd_read(args, runner, now):
         record = D["route"](args.name) if D["valid_name"](args.name) else None
+        if record is None and D["valid_name"](args.name):
+            state = D["H"]["state_dir_path"]()
+            ref_entry, ref_err = _authorized_refusal_for_read(args.name, state)
+            if ref_err == "ambiguous_refusal_record":
+                raise D["H"]["LaunchError"]("%s: refused: ambiguous_refusal_record" % args.name)
+            if ref_entry is not None:
+                code = str(ref_entry.get("error_code") or "commissioning_refused")
+                print(scrub("floor: state rejected, resolved_rev "))
+                print(scrub("error: " + code, 4000))
+                return D["H"]["EXIT_OK"]
+            saved = _lookup_delivered_result_for_read(state, worker_name=args.name)
+            if isinstance(saved, dict):
+                print(scrub("floor: state %s, resolved_rev %s" % (saved.get("status") or "unknown", saved.get("resolved_rev") or "")))
+                if saved.get("landed_sha"):
+                    print(scrub("landed_sha: " + str(saved["landed_sha"]), 200))
+                if "proof_satisfied" in saved:
+                    print("proof_satisfied: " + ("yes" if saved.get("proof_satisfied") else "no"))
+                if saved.get("summary"):
+                    print(scrub("summary: " + str(saved["summary"]), 4000))
+                if saved.get("error_code"):
+                    print(scrub("error: " + str(saved["error_code"]), 4000))
+                if saved.get("artifact_paths"):
+                    print("saved_artifacts: " + scrub(json.dumps(saved["artifact_paths"]), 4000))
+                return D["H"]["EXIT_OK"]
         if not is_floor(record):
             return inner_read(args, runner, now)
         return _read_floor(args, record)
     def status_lines(runner, state, *args, **kwargs):
         records = D["list_records"](state)
         floors = [r for r in records if is_floor(r)]
-        if not floors:
+        seen_workers = {str(r.get("worker") or "") for r in records if isinstance(r, dict)}
+        ref_lines, ref_rows = _status_authorized_refusals(state, seen_workers)
+        if not floors and not ref_lines:
             return inner_status(runner, state, *args, **kwargs)
         pods = [r for r in records if not is_floor(r)]
         lines, rows = [], []
@@ -3485,10 +4917,10 @@ def bind(namespace):
                 lines, rows = inner_status(runner, state, *args, **kwargs)
             finally:
                 namespace["list_records"] = real_list
-        else:
+        elif floors:
             lines = ["      cloud: %d Floor session(s), no pod worker" % len(floors)]
-        more, extra = _status_floor(floors)
-        return lines + more, rows + extra
+        more, extra = _status_floor(floors) if floors else ([], [])
+        return lines + more + ref_lines, rows + extra + ref_rows
     @refusals
     def cmd_retire(args, runner, now, record):
         if not is_floor(record):

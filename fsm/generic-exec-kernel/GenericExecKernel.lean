@@ -366,6 +366,7 @@ inductive AdmissionEvent where
   | queueEnqueued
   | durableAdmitted (workId : String)
   | durableRejected (errorCode : String)
+  | localPreSendRejected (errorCode : String)
   | retryableRejected (errorCode : String)
   | replyLost
   | submitRetry (incomingSpecSha256 : String)
@@ -416,6 +417,13 @@ def decideAdmissionStep (inp : AdmissionStepInput) : AdmissionStepDecision :=
       let code := if errCode.isEmpty then "unknown_field" else errCode
       match inp.state with
       | .notSubmitted | .transportQueued =>
+          { nextState := .rejected, action := "reject", errorCode := code, workId := "", allowNewExecution := false }
+      | other =>
+          { nextState := other, action := "reject", errorCode := "invalid_state_transition", workId := inp.storedWorkId, allowNewExecution := false }
+  | .localPreSendRejected errCode =>
+      let code := if errCode.isEmpty then "commissioning_refused" else errCode
+      match inp.state with
+      | .notSubmitted =>
           { nextState := .rejected, action := "reject", errorCode := code, workId := "", allowNewExecution := false }
       | other =>
           { nextState := other, action := "reject", errorCode := "invalid_state_transition", workId := inp.storedWorkId, allowNewExecution := false }
@@ -733,6 +741,8 @@ def decideObserveState (inp : ObserveInput) : ObserveDecision :=
       { statusWord := "cancelled", isTerminal := true }
     else
       { statusWord := "unknown", isTerminal := false }
+  else if inp.lookupStatus == "rejected" then
+    { statusWord := "rejected", isTerminal := true }
   else if inp.lookupStatus != "admitted" then
     { statusWord := "unknown", isTerminal := false }
   else if inp.platformState == "admitted" || inp.platformState == "running" || inp.platformState == "cancelling" then
@@ -745,6 +755,18 @@ def decideObserveState (inp : ObserveInput) : ObserveDecision :=
     { statusWord := "cancelled", isTerminal := true }
   else
     { statusWord := "unknown", isTerminal := false }
+
+/-- A Floor-rejected admission lookup without a receipt is terminal `"rejected"`. -/
+theorem observe_rejected_without_receipt_is_terminal (ps rts : String) (rp : Bool) :
+    decideObserveState { lookupStatus := "rejected", platformState := ps, hasReceipt := false,
+                         receiptTerminalState := rts, receiptProofSatisfied := rp } =
+      { statusWord := "rejected", isTerminal := true } := rfl
+
+/-- When a durable receipt exists, the receipt always wins over `lookupStatus = "rejected"`. -/
+theorem observe_receipt_wins_over_rejected_lookup (ps : String) :
+    decideObserveState { lookupStatus := "rejected", platformState := ps, hasReceipt := true,
+                         receiptTerminalState := "done", receiptProofSatisfied := true } =
+      { statusWord := "finished", isTerminal := true } := rfl
 
 -- ---- 8. Artifact read permission & summary formatting (fullresult Rules 2, 4, 8) ----
 
@@ -1111,12 +1133,14 @@ theorem cancel_only_platform_cancelled_marks_cancelled (inp : CancelStepInput)
           · have hne : (ls != "admitted") = true := by simp [bne, hls]
             simp [decideCancelStep, hst, he, hne] at h
 
-/-- Absent/unknown lookup without a receipt ALWAYS yields statusWord `"unknown"`. -/
+/-- Absent/unavailable/unknown lookup (neither `"admitted"` nor `"rejected"`) without a receipt
+ALWAYS yields statusWord `"unknown"` and `isTerminal = false`. -/
 theorem observe_non_admitted_without_receipt_is_unknown (ls ps rts : String) (rps : Bool)
-    (hNe : ls ≠ "admitted") :
-    (decideObserveState { lookupStatus := ls, platformState := ps, hasReceipt := false, receiptTerminalState := rts, receiptProofSatisfied := rps }).statusWord = "unknown" := by
+    (hNe : ls ≠ "admitted") (hNotRej : ls ≠ "rejected") :
+    decideObserveState { lookupStatus := ls, platformState := ps, hasReceipt := false, receiptTerminalState := rts, receiptProofSatisfied := rps } =
+      { statusWord := "unknown", isTerminal := false } := by
   have hBne : (ls != "admitted") = true := bne_iff_ne.mpr hNe
-  simp [decideObserveState, hBne]
+  simp [decideObserveState, hBne, hNotRej]
 
 /-- A `"done"` receipt with `receiptProofSatisfied = false` NEVER yields `"finished"`. -/
 theorem observe_done_without_proof_is_failed (ls ps : String) :
@@ -1205,5 +1229,276 @@ theorem artifact_read_denied_same_as_unknown (inp : ArtifactReadAuthInput)
 theorem summary_unverified_never_leaks (hasAns : Bool) (raw : String) (mc : Nat) :
     decideSummary { hasAnswer := hasAns, verified := false, rawSummary := raw, maxChars := mc } =
       { summary := "unverified result (no verified answer)", truncated := false } := rfl
+
+inductive DeliverableKind where
+  | report
+  | requiredLandedCode
+  deriving DecidableEq, Repr
+
+inductive AssessmentVerdict where
+  | pass
+  | fail
+  deriving DecidableEq, Repr
+
+structure CommissionCheckInput where
+  authenticatedPrincipalId : String
+  approverId : String
+  authorId : String
+  assessorId : String
+  approvalId : String
+  assessmentId : String
+  approvedAssessmentId : String
+  approvalRevoked : Bool
+  approvalExpiresEpochS : Nat
+  nowEpochS : Nat
+  assessmentVerdict : AssessmentVerdict
+  requestedDeliverableRev : String
+  approvedDeliverableRev : String
+  assessedDeliverableRev : String
+  requestedPlanRev : String
+  approvedPlanRev : String
+  assessedPlanRev : String
+  requestedCriteriaRev : String
+  approvedCriteriaRev : String
+  assessedCriteriaRev : String
+  deliverableKind : DeliverableKind
+  repoLandingAvailable : Bool
+  effectClass : EffectClass
+  repoAccess : RepoAccess
+  landingPolicy : LandingPolicy
+  proofRequirement : ProofRequirement
+  delegationEnabled : Bool
+  delegationSupported : Bool
+  selectedBranch : String
+  selectedLandingDestination : String
+  deriving DecidableEq, Repr
+
+structure CommissionCheckDecision where
+  eligible : Bool
+  errorCode : String
+  deriving DecidableEq, Repr
+
+def commissionIdsNonEmpty (inp : CommissionCheckInput) : Bool :=
+  !inp.authenticatedPrincipalId.isEmpty &&
+  !inp.approverId.isEmpty &&
+  !inp.authorId.isEmpty &&
+  !inp.assessorId.isEmpty &&
+  !inp.approvalId.isEmpty &&
+  !inp.assessmentId.isEmpty &&
+  !inp.approvedAssessmentId.isEmpty &&
+  !inp.requestedDeliverableRev.isEmpty &&
+  !inp.approvedDeliverableRev.isEmpty &&
+  !inp.assessedDeliverableRev.isEmpty &&
+  !inp.requestedPlanRev.isEmpty &&
+  !inp.approvedPlanRev.isEmpty &&
+  !inp.assessedPlanRev.isEmpty &&
+  !inp.requestedCriteriaRev.isEmpty &&
+  !inp.approvedCriteriaRev.isEmpty &&
+  !inp.assessedCriteriaRev.isEmpty
+
+def commissionWritesRepo (inp : CommissionCheckInput) : Bool :=
+  inp.repoAccess == .write || inp.effectClass == .workspaceWrite || inp.effectClass == .landGated
+
+def commissionGatedLanding (inp : CommissionCheckInput) : Bool :=
+  inp.landingPolicy == .mainGated || inp.landingPolicy == .branchGated
+
+def decideCommissionCheck (inp : CommissionCheckInput) : CommissionCheckDecision :=
+  let writesRepo := commissionWritesRepo inp
+  let gatedLanding := commissionGatedLanding inp
+  if !commissionIdsNonEmpty inp then
+    { eligible := false, errorCode := "missing_required_field" }
+  else if inp.approverId != inp.authenticatedPrincipalId then
+    { eligible := false, errorCode := "approver_principal_mismatch" }
+  else if inp.authorId == inp.approverId then
+    { eligible := false, errorCode := "author_approver_conflict" }
+  else if inp.assessorId == inp.authorId || inp.assessorId == inp.approverId then
+    { eligible := false, errorCode := "assessor_not_independent" }
+  else if inp.approvalRevoked then
+    { eligible := false, errorCode := "approval_revoked" }
+  else if inp.approvalExpiresEpochS <= inp.nowEpochS then
+    { eligible := false, errorCode := "approval_stale" }
+  else if inp.assessmentVerdict != .pass then
+    { eligible := false, errorCode := "assessment_not_passed" }
+  else if inp.approvedAssessmentId != inp.assessmentId then
+    { eligible := false, errorCode := "assessment_binding_mismatch" }
+  else if inp.requestedDeliverableRev != inp.approvedDeliverableRev ||
+          inp.requestedDeliverableRev != inp.assessedDeliverableRev then
+    { eligible := false, errorCode := "deliverable_revision_mismatch" }
+  else if inp.requestedPlanRev != inp.approvedPlanRev ||
+          inp.requestedPlanRev != inp.assessedPlanRev then
+    { eligible := false, errorCode := "plan_revision_mismatch" }
+  else if inp.requestedCriteriaRev != inp.approvedCriteriaRev ||
+          inp.requestedCriteriaRev != inp.assessedCriteriaRev then
+    { eligible := false, errorCode := "criteria_revision_mismatch" }
+  else if inp.delegationEnabled && !inp.delegationSupported then
+    { eligible := false, errorCode := "unsupported_delegation" }
+  else if writesRepo && !gatedLanding then
+    { eligible := false, errorCode := "workspace_only_coding_refused" }
+  else if gatedLanding && inp.selectedLandingDestination.isEmpty then
+    { eligible := false, errorCode := "missing_landing_destination" }
+  else if writesRepo && inp.selectedBranch.isEmpty then
+    { eligible := false, errorCode := "missing_branch" }
+  else
+    match inp.deliverableKind with
+    | .report =>
+        let readLike := inp.effectClass == .readOnly || inp.effectClass == .artifactOnly
+        if !readLike || inp.repoAccess != .read || inp.landingPolicy != .none ||
+           !inp.selectedBranch.isEmpty || !inp.selectedLandingDestination.isEmpty ||
+           inp.proofRequirement != .turnEvidence then
+          { eligible := false, errorCode := "contradictory_proof" }
+        else
+          { eligible := true, errorCode := "" }
+    | .requiredLandedCode =>
+        if !inp.repoLandingAvailable then
+          { eligible := false, errorCode := "required_landed_code_unavailable" }
+        else if inp.effectClass != .landGated || inp.repoAccess != .write ||
+                !gatedLanding || inp.selectedBranch.isEmpty ||
+                inp.selectedLandingDestination.isEmpty || inp.proofRequirement != .landedCommit then
+          { eligible := false, errorCode := "contradictory_proof" }
+        else
+          { eligible := true, errorCode := "" }
+
+private theorem ite_commission_refuse {c : Prop} [Decidable c] {e : String} {b : CommissionCheckDecision}
+    (h : (if c then { eligible := false, errorCode := e } else b).eligible = true) :
+    ¬ c ∧ b.eligible = true := by
+  by_cases hc : c
+  · simp [hc] at h
+  · simp [hc] at h; exact ⟨hc, h⟩
+
+/-- `localPreSendRejected` NEVER overwrites any non-`notSubmitted` state and NEVER allows new execution. -/
+theorem local_pre_send_rejected_only_from_not_submitted (inp : AdmissionStepInput) (code : String)
+    (hEv : inp.event = .localPreSendRejected code) (hNe : inp.state ≠ .notSubmitted) :
+    (decideAdmissionStep inp).nextState = inp.state ∧
+    (decideAdmissionStep inp).allowNewExecution = false := by
+  cases inp with
+  | mk st sha wid ev =>
+      simp only at hEv hNe
+      subst hEv
+      cases st <;> simp [decideAdmissionStep] at hNe ⊢
+
+/-- A revoked principal approval is ALWAYS refused by `decideCommissionCheck`. -/
+theorem commission_revoked_always_refused (inp : CommissionCheckInput)
+    (hRev : inp.approvalRevoked = true) :
+    (decideCommissionCheck inp).eligible = false := by
+  cases h : (decideCommissionCheck inp).eligible with
+  | false => rfl
+  | true =>
+      unfold decideCommissionCheck at h
+      simp only [hRev, ite_true] at h
+      repeat (have ⟨_, h⟩ := ite_commission_refuse h)
+      cases h
+
+/-- An expired/stale principal approval is ALWAYS refused by `decideCommissionCheck`. -/
+theorem commission_stale_always_refused (inp : CommissionCheckInput)
+    (hStale : inp.approvalExpiresEpochS <= inp.nowEpochS) :
+    (decideCommissionCheck inp).eligible = false := by
+  cases h : (decideCommissionCheck inp).eligible with
+  | false => rfl
+  | true =>
+      unfold decideCommissionCheck at h
+      simp only [hStale, ite_true] at h
+      repeat (have ⟨_, h⟩ := ite_commission_refuse h)
+      cases h
+
+/-- Workspace-only coding (writing repo without gated landing) is ALWAYS refused. -/
+theorem commission_workspace_only_coding_refused (inp : CommissionCheckInput)
+    (hW : commissionWritesRepo inp = true) (hNoG : commissionGatedLanding inp = false) :
+    (decideCommissionCheck inp).eligible = false := by
+  cases h : (decideCommissionCheck inp).eligible with
+  | false => rfl
+  | true =>
+      unfold decideCommissionCheck at h
+      simp only [hW, hNoG, Bool.not_false, Bool.and_true, ite_true] at h
+      repeat (have ⟨_, h⟩ := ite_commission_refuse h)
+      cases h
+
+/-- Unsupported delegation is ALWAYS refused. -/
+theorem commission_unsupported_delegation_refused (inp : CommissionCheckInput)
+    (hEn : inp.delegationEnabled = true) (hUnsup : inp.delegationSupported = false) :
+    (decideCommissionCheck inp).eligible = false := by
+  cases h : (decideCommissionCheck inp).eligible with
+  | false => rfl
+  | true =>
+      unfold decideCommissionCheck at h
+      simp only [hEn, hUnsup, Bool.not_false, Bool.and_true, ite_true] at h
+      repeat (have ⟨_, h⟩ := ite_commission_refuse h)
+      cases h
+
+/-- Required landed code on a repository without landing is ALWAYS refused. -/
+theorem commission_required_landed_code_unavailable_refused (inp : CommissionCheckInput)
+    (hKind : inp.deliverableKind = .requiredLandedCode) (hNoLand : inp.repoLandingAvailable = false) :
+    (decideCommissionCheck inp).eligible = false := by
+  cases h : (decideCommissionCheck inp).eligible with
+  | false => rfl
+  | true =>
+      unfold decideCommissionCheck at h
+      simp only [hKind, hNoLand, Bool.not_false, ite_true] at h
+      repeat (have ⟨_, h⟩ := ite_commission_refuse h)
+      cases h
+
+/-- Any eligible `.report` deliverable MUST satisfy exact read-like, read-only, landing=none, empty branch/dest, and turnEvidence proof. -/
+theorem commission_report_requires_exact_contract (inp : CommissionCheckInput)
+    (hKind : inp.deliverableKind = .report)
+    (hElig : (decideCommissionCheck inp).eligible = true) :
+    (inp.effectClass = .readOnly ∨ inp.effectClass = .artifactOnly) ∧
+    inp.repoAccess = .read ∧
+    inp.landingPolicy = .none ∧
+    inp.selectedBranch.isEmpty = true ∧
+    inp.selectedLandingDestination.isEmpty = true ∧
+    inp.proofRequirement = .turnEvidence := by
+  unfold decideCommissionCheck at hElig
+  repeat (have ⟨_, hElig⟩ := ite_commission_refuse hElig)
+  simp only [hKind] at hElig
+  have ⟨hNotBad, _⟩ := ite_commission_refuse hElig
+  by_cases h1 : (inp.effectClass == .readOnly || inp.effectClass == .artifactOnly) = true
+  · by_cases h2 : inp.repoAccess = .read
+    · by_cases h3 : inp.landingPolicy = .none
+      · by_cases h4 : inp.selectedBranch.isEmpty = true
+        · by_cases h5 : inp.selectedLandingDestination.isEmpty = true
+          · by_cases h6 : inp.proofRequirement = .turnEvidence
+            · simp only [Bool.or_eq_true, beq_iff_eq] at h1
+              exact ⟨h1, h2, h3, h4, h5, h6⟩
+            · exfalso; apply hNotBad; simp [h1, h2, h3, h4, h5, h6]
+          · exfalso; apply hNotBad; simp [h1, h2, h3, h4, h5]
+        · exfalso; apply hNotBad; simp [h1, h2, h3, h4]
+      · exfalso; apply hNotBad; simp [h1, h2, h3]
+    · exfalso; apply hNotBad; simp [h1, h2]
+  · exfalso; apply hNotBad; simp [h1]
+
+/-- Any eligible `.requiredLandedCode` deliverable MUST satisfy repoLandingAvailable, landGated, write, gatedLanding, non-empty branch/dest, and landedCommit proof. -/
+theorem commission_landed_code_requires_exact_contract (inp : CommissionCheckInput)
+    (hKind : inp.deliverableKind = .requiredLandedCode)
+    (hElig : (decideCommissionCheck inp).eligible = true) :
+    inp.repoLandingAvailable = true ∧
+    inp.effectClass = .landGated ∧
+    inp.repoAccess = .write ∧
+    (inp.landingPolicy = .mainGated ∨ inp.landingPolicy = .branchGated) ∧
+    inp.selectedBranch.isEmpty = false ∧
+    inp.selectedLandingDestination.isEmpty = false ∧
+    inp.proofRequirement = .landedCommit := by
+  unfold decideCommissionCheck at hElig
+  repeat (have ⟨_, hElig⟩ := ite_commission_refuse hElig)
+  simp only [hKind] at hElig
+  have ⟨hLandAvail, hElig⟩ := ite_commission_refuse hElig
+  have ⟨hNotBad, _⟩ := ite_commission_refuse hElig
+  have hAvail : inp.repoLandingAvailable = true := by
+    cases h : inp.repoLandingAvailable with
+    | true => rfl
+    | false => exfalso; apply hLandAvail; simp [h]
+  by_cases h1 : inp.effectClass = .landGated
+  · by_cases h2 : inp.repoAccess = .write
+    · by_cases h3 : commissionGatedLanding inp = true
+      · by_cases h4 : inp.selectedBranch.isEmpty = false
+        · by_cases h5 : inp.selectedLandingDestination.isEmpty = false
+          · by_cases h6 : inp.proofRequirement = .landedCommit
+            · unfold commissionGatedLanding at h3
+              simp only [Bool.or_eq_true, beq_iff_eq] at h3
+              exact ⟨hAvail, h1, h2, h3, h4, h5, h6⟩
+            · exfalso; apply hNotBad; simp [h1, h2, h3, h4, h5, h6]
+          · exfalso; apply hNotBad; simp [h1, h2, h3, h4, h5]
+        · exfalso; apply hNotBad; simp [h1, h2, h3, h4]
+      · exfalso; apply hNotBad; simp [h1, h2, h3]
+    · exfalso; apply hNotBad; simp [h1, h2]
+  · exfalso; apply hNotBad; simp [h1]
 
 end GenericExecKernel

@@ -164,7 +164,7 @@ def decide_supervisor_register(params: dict, binary: str | None = None, expected
 
 
 _CANCEL_STATES = frozenset({"active", "cancelling", "cancel_unknown", "cancelled", "terminal_preserved"})
-_OBSERVE_WORDS = frozenset({"running", "finished", "failed", "cancelled", "unknown"})
+_OBSERVE_WORDS = frozenset({"running", "finished", "failed", "cancelled", "rejected", "unknown"})
 
 
 def decide_cancel_step(params: dict, binary: str | None = None, expected_sha256: str | None = None) -> dict:
@@ -210,4 +210,52 @@ def decide_summary(params: dict, binary: str | None = None, expected_sha256: str
         raise KernelError("unexpected keys in exec.format_summary response")
     if not isinstance(res.get("summary"), str) or not isinstance(res.get("truncated"), bool):
         raise KernelError("invalid exec.format_summary response shape")
+    return dict(res)
+
+
+def decide_commission_check(params: dict, binary: str | None = None, expected_sha256: str | None = None) -> dict:
+    """Call compiled Lean `exec.commission_check` and validate the response shape strictly."""
+    res = _call_serialized("exec.commission_check", params, binary=binary, expected_sha256=expected_sha256)
+    if set(res.keys()) != {"eligible", "error_code"}:
+        raise KernelError("unexpected keys in exec.commission_check response")
+    if not isinstance(res.get("eligible"), bool) or not isinstance(res.get("error_code"), str):
+        raise KernelError("invalid exec.commission_check response shape")
+    if res["eligible"] and res["error_code"]:
+        raise KernelError("eligible exec.commission_check response must not carry error_code")
+    if not res["eligible"] and not res["error_code"]:
+        raise KernelError("refused exec.commission_check response must carry non-empty error_code")
+    return dict(res)
+
+
+def decide_mandate_commission(params: dict, binary: str | None = None, expected_sha256: str | None = None) -> dict:
+    """Call compiled Lean `exec.mandate_commission_check` and validate the response shape strictly."""
+    res = _call_serialized("exec.mandate_commission_check", params, binary=binary, expected_sha256=expected_sha256)
+    if set(res.keys()) != {"eligible", "mandate_id", "grant_version", "error_code"}:
+        raise KernelError("unexpected keys in exec.mandate_commission_check response")
+    if (
+        not isinstance(res.get("eligible"), bool)
+        or not isinstance(res.get("mandate_id"), str)
+        or isinstance(res.get("grant_version"), bool)
+        or not isinstance(res.get("grant_version"), int)
+        or not isinstance(res.get("error_code"), str)
+    ):
+        raise KernelError("invalid exec.mandate_commission_check response shape")
+    if res["eligible"] and (not res["mandate_id"] or res["grant_version"] <= 0 or res["error_code"]):
+        raise KernelError("eligible exec.mandate_commission_check response inconsistent")
+    if not res["eligible"] and not res["error_code"]:
+        raise KernelError("refused exec.mandate_commission_check response must carry non-empty error_code")
+    return dict(res)
+
+
+def decide_mandate_running_action(params: dict, binary: str | None = None, expected_sha256: str | None = None) -> dict:
+    """Call compiled Lean `exec.mandate_running_action` and validate the response shape strictly."""
+    res = _call_serialized("exec.mandate_running_action", params, binary=binary, expected_sha256=expected_sha256)
+    if set(res.keys()) != {"issue_cancel", "allow_new_children", "allow_landing"}:
+        raise KernelError("unexpected keys in exec.mandate_running_action response")
+    if (
+        not isinstance(res.get("issue_cancel"), bool)
+        or not isinstance(res.get("allow_new_children"), bool)
+        or not isinstance(res.get("allow_landing"), bool)
+    ):
+        raise KernelError("invalid exec.mandate_running_action response shape")
     return dict(res)
