@@ -1165,13 +1165,14 @@ class TestExecCommissioningFixture(Base):
 
         # 2) build_github_mandate_facts reads issue + comments + assessment and fails closed on gh error.
         env_on = {"CW_FLOOR_REQUIRE_MANDATE": "1", "CW_MANDATE_COMMENT_AUTHORS": "cos-bot"}
-        failed_facts = self.cf.build_github_mandate_facts("acme-org/project-repo", 10, mandate_id="mnd-gh-a", grant_version=1, env=env_on, runner=_fake_gh_runner)
+        failed_facts = self.cf.build_github_mandate_facts("acme-org/project-repo", 10, mandate_id="mnd-gh-a", grant_version=1, env=env_on, runner=_fake_gh_runner, principal_oid_provider=lambda: "owner-1")
         self.assertEqual(failed_facts["mandate"]["lookup"], "unreadable")
-        ok_facts = self.cf.build_github_mandate_facts("acme-org/project-repo", 99, mandate_id="mnd-gh-b", grant_version=1, env=env_on, runner=_fake_gh_runner)
+        ok_facts = self.cf.build_github_mandate_facts("acme-org/project-repo", 99, mandate_id="mnd-gh-b", grant_version=1, env=env_on, runner=_fake_gh_runner, principal_oid_provider=lambda: "owner-1")
         self.assertEqual(ok_facts["mandate"]["lookup"], "present")
         self.assertEqual(ok_facts["assessor_id"], "assessor-1")
         self.assertEqual(ok_facts["assessment_verdict"], "pass")
         self.assertEqual(ok_facts["assessed_plan_rev"], revs["plan_rev"])
+        self.assertTrue(ok_facts["approval_revoked"])
 
         # 3) Off by default: without CW_FLOOR_REQUIRE_MANDATE, _reconcile_mandate_works does nothing (0 gh calls).
         (self.state / "cloud" / "w-a.json").write_text(json.dumps({
@@ -1238,3 +1239,220 @@ class TestExecCommissioningFixture(Base):
             self.assertEqual(qrec["exec_cancel_state"], "cancelled")
         finally:
             runner.close()
+
+    def test_real_queue_transport_codec_launch_key_cancel_and_loud_alert(self):
+        """Root-cause regression test (#584):
+        Uses REAL ExecQueueBlobTransport, REAL codec, REAL cloud_floor.launch_key (c-<hex>),
+        and ONLY fakes the HTTP layer (_http_once):
+        - work_id='' before Floor dequeues -> retries cleanly without crashing.
+        - Floor dequeues -> resolves work_id, posts real workspec.envelope.v1 op='cancel' XML, confirms cancelled.
+        - Failed cancel emits a loud visible switchboard message via engine.send on the first failed pass."""
+        import base64, re as _re
+        from fleetkit.exec_client.queue_transport import ExecQueueBlobTransport
+
+        sid = self.cf.session_key("requester-1", "stg-job2-real", REPO_NAME)
+        real_key = self.cf.launch_key("requester-1", sid)
+        self.assertTrue(real_key.startswith("c-"))
+
+        posted_envelopes = []
+        floor_state = {"mode": "not_found"}  # not_found -> running -> cancelled
+
+        tr = ExecQueueBlobTransport(
+            queue_url="https://example.queue.core.windows.net/cmd-stg",
+            blob_url="https://example.blob.core.windows.net/floor-stg",
+            azure_token_provider=lambda: "tok-test-123",
+        )
+
+        def _fake_http_once(method, url, *, body=None, headers=None, **_kw):
+            if method == "GET" and "/work/by-key/" in url:
+                if floor_state["mode"] == "not_found":
+                    return 404, b""
+                payload = {
+                    "schema": LOOKUP_SCHEMA,
+                    "lookup_status": "admitted",
+                    "idempotency_key": real_key,
+                    "work_id": "wrk_real_cancel_99",
+                    "state": floor_state["mode"],
+                    "spec_sha256": "a" * 64,
+                    "first_operation_id": "op_1",
+                    "last_operation_id": "op_1",
+                    "resolved_rev": "main",
+                    "result_id": "",
+                    "lookup_seq": 1,
+                }
+                return 200, json.dumps(payload).encode("utf-8")
+            if method == "POST" and "/messages" in url:
+                m = _re.search(rb"<MessageText>([^<]+)</MessageText>", body or b"")
+                assert m is not None, f"missing MessageText in {body!r}"
+                env_obj = json.loads(base64.b64decode(m.group(1)).decode("utf-8"))
+                posted_envelopes.append(env_obj)
+                return 201, b""
+            raise AssertionError(f"unexpected HTTP {method} {url}")
+
+        tr._http_once = _fake_http_once
+
+        rec_v1 = {
+            "mandate_id": "mnd-real-q", "grant_version": 1, "principal_id": "owner-1",
+            "tenant_id": "tenant-1", "environment": "staging",
+            "goal_rev": "g1", "criteria_rev": "c1", "delivery_rev": "d1",
+            "deliverable_kind": "report",
+            "granted_approve_actor": "owner-1", "granted_commission_actor": "owner-1", "granted_choose_mode_actor": "owner-1",
+            "ceiling": {
+                "effect_class": "artifact_only", "repo_access": "read", "landing_policy": "none",
+                "preview_access": "none", "egress_profile": "standard", "github_api_access": "none",
+                "delegation_allowed": False, "remaining_depth": 0, "remaining_children": 0,
+                "min_proof_requirement": "turn_evidence", "deadline_epoch_s": 2000000000,
+                "remaining_timeout_seconds": 900, "remaining_seats": 1, "max_inflight": 1, "current_inflight": 0, "max_brief_bytes": 65536,
+            },
+            "allowed_repos": [REPO_NAME], "allowed_source_refs": ["main"], "allowed_landing_destinations": [],
+        }
+        withdrawn_evs = [{"kind": "issued", "record": rec_v1}, {"kind": "withdrawn", "mandate_id": "mnd-real-q", "grant_version": 1}]
+        qrec = {"worker": "stg-job2-real", "backend": "floor", "exec_transport": "queue", "work_id": "", "exec_idempotency_key": real_key, "exec_client_label": "mnd-real-q.v1"}
+
+        # Pass 1: Floor has not dequeued yet (404 lookup) -> no crash, no cancel posted yet.
+        r1 = self.cf.reconcile_mandate_running_work(qrec, lookup="present", events=withdrawn_evs, mandate_id="mnd-real-q", grant_version=1, now_epoch_s=1900000200, transport=tr)
+        self.assertFalse(r1["confirmed"])
+        self.assertEqual(posted_envelopes, [])
+
+        # Pass 2: Floor dequeued -> resolves work_id, posts REAL workspec.envelope.v1 op='cancel' XML!
+        floor_state["mode"] = "running"
+        r2 = self.cf.reconcile_mandate_running_work(qrec, lookup="present", events=withdrawn_evs, mandate_id="mnd-real-q", grant_version=1, now_epoch_s=1900000205, transport=tr)
+        self.assertEqual(qrec["work_id"], "wrk_real_cancel_99")
+        self.assertEqual(len(posted_envelopes), 1)
+        self.assertEqual(posted_envelopes[0]["op"], "cancel")
+        self.assertEqual(posted_envelopes[0]["work_id"], "wrk_real_cancel_99")
+        self.assertEqual(qrec["exec_cancel_state"], "cancel_unknown")
+        self.assertFalse(r2["confirmed"])
+
+        # Pass 3: Floor confirms cancelled via lookup -> confirmed=True!
+        floor_state["mode"] = "cancelled"
+        r3 = self.cf.reconcile_mandate_running_work(qrec, lookup="present", events=withdrawn_evs, mandate_id="mnd-real-q", grant_version=1, now_epoch_s=1900000210, transport=tr)
+        self.assertTrue(r3["confirmed"])
+        self.assertEqual(qrec["exec_cancel_state"], "cancelled")
+
+        # Loud alert check: when cancel cannot be sent, first failed pass sends visible switchboard alert via engine.send.
+        (self.state / "cloud" / "w-loud.json").write_text(json.dumps({
+            "worker": "w-loud", "backend": "floor", "exec_transport": "queue", "work_id": "wrk_loud_1",
+            "exec_idempotency_key": real_key, "exec_client_label": "mnd-real-q.v1",
+            "repo": REPO_NAME, "issue": 592,
+        }), encoding="utf-8")
+        alerts = []
+
+        class _AlertEngine:
+            def send(self, sender, recipient, text, **kw):
+                alerts.append((sender, recipient, text, kw))
+                return {"sent": True}
+
+        bad_tr = ExecQueueBlobTransport(
+            queue_url="https://example.queue.core.windows.net/cmd-stg",
+            blob_url="https://example.blob.core.windows.net/floor-stg",
+            azure_token_provider=lambda: (_ for _ in ()).throw(TransportError("azure_login_expired", "token expired")),
+        )
+        runner = self.cf.ExecSupervisorRunner(self.state, env={})
+        old_prov = self.cf.MANDATE_EVENTS_PROVIDER
+        try:
+            self.cf.MANDATE_EVENTS_PROVIDER = lambda _r, _e: {"lookup": "present", "events": withdrawn_evs}
+            runner._reconcile_mandate_works(bad_tr, {}, 1900000220, engine=_AlertEngine())
+            self.assertEqual(len(alerts), 1)
+            self.assertIn("[mandate cancel error]", alerts[0][2])
+            self.assertIn("w-loud", alerts[0][2])
+        finally:
+            self.cf.MANDATE_EVENTS_PROVIDER = old_prov
+            runner.close()
+
+    def test_build_github_mandate_facts_no_tautology_five_refusals(self):
+        """Proves build_github_mandate_facts never copies current/approved values onto each other,
+        running all 5 refusal cases against the real compiled Lean kernel:
+        1) launched by another identity, 2) plan changed after approval,
+        3) delivery changed after approval, 4) same person as author & assessor, 5) revoked."""
+        import subprocess
+        from fleetkit.exec_client.kernel import decide_mandate_commission
+
+        orig_body = "## Goal\nShip widget.\n\n## Plan\nStep 1.\n\n## Criteria\nTests pass.\n\n## Delivery\nReport only.\n"
+        orig_revs = self.cf.extract_exact_plan_revisions(orig_body)
+        rec_v1 = {
+            "mandate_id": "mnd-taut-1", "grant_version": 1, "principal_id": "owner-1",
+            "tenant_id": "tenant-1", "environment": "staging",
+            "goal_rev": orig_revs["goal_rev"], "criteria_rev": orig_revs["criteria_rev"], "delivery_rev": orig_revs["delivery_rev"],
+            "deliverable_kind": "report",
+            "granted_approve_actor": "owner-1", "granted_commission_actor": "owner-1", "granted_choose_mode_actor": "owner-1",
+            "ceiling": {
+                "effect_class": "artifact_only", "repo_access": "read", "landing_policy": "none",
+                "preview_access": "none", "egress_profile": "standard", "github_api_access": "none",
+                "delegation_allowed": False, "remaining_depth": 0, "remaining_children": 0,
+                "min_proof_requirement": "turn_evidence", "deadline_epoch_s": 2000000000,
+                "remaining_timeout_seconds": 900, "remaining_seats": 1, "max_inflight": 1, "current_inflight": 0, "max_brief_bytes": 65536,
+            },
+            "allowed_repos": [REPO_NAME], "allowed_source_refs": ["main"], "allowed_landing_destinations": [],
+        }
+        ts = "2026-12-25T05:00:00Z"
+
+        def _eval(issue_body, *, caller_oid="owner-1", author_id="author-1", assessor_id="assessor-1", revoked=False):
+            asmt = {
+                "author_id": author_id, "assessor_id": assessor_id,
+                "assessment_id": "asmt-1", "approved_assessment_id": "asmt-1", "assessment_verdict": "pass",
+                "approved_plan_rev": orig_revs["plan_rev"], "assessed_plan_rev": orig_revs["plan_rev"],
+                "assessed_criteria_rev": orig_revs["criteria_rev"], "assessed_deliverable_rev": orig_revs["delivery_rev"],
+            }
+            comments = [
+                {"id": 1, "user": {"login": "cos-bot"}, "created_at": ts, "updated_at": ts,
+                 "body": self.cf.format_mandate_issue_comment({"kind": "issued", "record": rec_v1})},
+                {"id": 2, "user": {"login": "cos-bot"}, "created_at": ts, "updated_at": ts,
+                 "body": "```fleet-assessment\n" + json.dumps(asmt) + "\n```"},
+            ]
+            if revoked:
+                comments.append({
+                    "id": 3, "user": {"login": "cos-bot"}, "created_at": ts, "updated_at": ts,
+                    "body": self.cf.format_mandate_issue_comment({"kind": "withdrawn", "mandate_id": "mnd-taut-1", "grant_version": 1}),
+                })
+
+            def _gh(argv, **_kw):
+                if argv[-1].endswith("issues/77"):
+                    return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"body": issue_body}), stderr="")
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(comments), stderr="")
+
+            env = {"CW_FLOOR_REQUIRE_MANDATE": "1", "CW_MANDATE_COMMENT_AUTHORS": "cos-bot", "CW_FLOOR_ENVIRONMENT": "staging", "CW_FLOOR_TENANT_ID": "tenant-1"}
+            facts = self.cf.build_github_mandate_facts(
+                "acme-org/project-repo", 77, mandate_id="mnd-taut-1", grant_version=1,
+                env=env, runner=_gh, principal_oid_provider=lambda: caller_oid, repo_landing_available=False,
+            )
+            spec = {
+                "target": {"repo": REPO_NAME, "ref": "main", "branch": "", "landing_destination": ""},
+                "authority": {"effect_class": "artifact_only", "repo_access": "read", "landing_policy": "none", "delegation": {"allowed": False}},
+                "limits": {"deadline_epoch_s": 1900000900, "timeout_seconds": 600, "max_seats": 1},
+                "proof_requirement": "turn_evidence",
+                "brief": {"bytes": 128},
+            }
+            base = self.cf._build_commission_check_params(spec, facts, 1900000000)
+            mf = facts["mandate"]
+            return decide_mandate_commission({
+                "lookup": mf["lookup"], "events": mf["events"], "mandate_id": mf["mandate_id"], "grant_version": mf["grant_version"],
+                "commissioner_id": mf["commissioner_id"], "mode_chooser_id": mf["mode_chooser_id"], "action_held": mf["action_held"],
+                "requested_goal_rev": mf["requested_goal_rev"], "requested_tenant_id": "tenant-1", "requested_environment": "staging",
+                "requested_repo": REPO_NAME, "requested_source_ref": "main",
+                "requested_deadline_epoch_s": 1900000900, "requested_timeout_seconds": 600, "requested_seats": 1,
+                "requested_brief_bytes": 128, "requested_deleg_depth": 0, "requested_deleg_children": 0, "base": base,
+            })
+
+        # Control: untouched issue + real owner + distinct author/assessor -> eligible.
+        self.assertTrue(_eval(orig_body)["eligible"])
+        # 1) Launched by another identity -> refused.
+        d1 = _eval(orig_body, caller_oid="other-user-oid")
+        self.assertFalse(d1["eligible"])
+        self.assertEqual(d1["error_code"], "unauthorized_commissioner")
+        # 2) Plan changed after approval -> refused.
+        d2 = _eval(orig_body.replace("Step 1.", "Step 1 modified."))
+        self.assertFalse(d2["eligible"])
+        self.assertEqual(d2["error_code"], "plan_revision_mismatch")
+        # 3) Delivery changed after approval -> refused.
+        d3 = _eval(orig_body.replace("Report only.", "Write and push."))
+        self.assertFalse(d3["eligible"])
+        self.assertIn(d3["error_code"], ("deliverable_revision_mismatch", "plan_revision_mismatch"))
+        # 4) Same person as author and assessor -> refused.
+        d4 = _eval(orig_body, author_id="same-person", assessor_id="same-person")
+        self.assertFalse(d4["eligible"])
+        self.assertEqual(d4["error_code"], "assessor_not_independent")
+        # 5) Revoked -> refused.
+        d5 = _eval(orig_body, revoked=True)
+        self.assertFalse(d5["eligible"])
+        self.assertEqual(d5["error_code"], "mandate_withdrawn")

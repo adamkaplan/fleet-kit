@@ -1108,7 +1108,14 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
                 m_id = (env_of().get("CW_MANDATE_ID") or "").strip()
                 m_ver_s = (env_of().get("CW_MANDATE_GRANT_VERSION") or "0").strip()
                 m_ver = int(m_ver_s) if m_ver_s.isdigit() else 0
-                raw_facts = build_github_mandate_facts(m_repo, m_issue, mandate_id=m_id, grant_version=m_ver, env=env_of())
+                raw_facts = build_github_mandate_facts(
+                    m_repo,
+                    m_issue,
+                    mandate_id=m_id,
+                    grant_version=m_ver,
+                    env=env_of(),
+                    repo_landing_available=bool(D["H"]["uses_spire_land"](config, repo)),
+                )
             base_params = _build_commission_check_params(spec, raw_facts, int(stamp))
             mandate_facts = raw_facts.get("mandate")
             require_mandate = (
@@ -1791,10 +1798,51 @@ def parse_assessment_issue_comments(comments, *, expected_comment_authors=None):
     return {"lookup": "present", "assessment": latest}
 
 
-def build_github_mandate_facts(issue_repo, issue_number, *, mandate_id, grant_version, env=None, runner=None, timeout_s=_GH_MANDATE_READ_TIMEOUT_S):
-    """Build commissioning raw_facts from GitHub issue body + comments using existing `gh` CLI.
-    Off by default (only invoked when CW_FLOOR_REQUIRE_MANDATE=1 and no custom provider is set).
-    Fails closed (lookup='unreadable') on missing allowed authors, gh failure, or edited comments."""
+_SIGNED_IN_OID_CACHE = None
+
+
+def _resolve_signed_in_principal_oid(env=None, *, runner=None):
+    """Read the real signed-in Azure principal OID of this process once via `az ad signed-in-user show`.
+    Returns '' (fail-closed) if unavailable; NEVER reads caller identity from an approval record."""
+    global _SIGNED_IN_OID_CACHE
+    if runner is None and _SIGNED_IN_OID_CACHE is not None:
+        return _SIGNED_IN_OID_CACHE
+    run = subprocess.run if runner is None else runner
+    try:
+        r = run(["az", "ad", "signed-in-user", "show", "--query", "id", "-o", "tsv"], capture_output=True, text=True, timeout=5.0)
+        oid = (r.stdout or "").strip() if r.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        oid = ""
+    if runner is None:
+        _SIGNED_IN_OID_CACHE = oid
+    return oid
+
+
+def build_github_mandate_facts(
+    issue_repo,
+    issue_number,
+    *,
+    mandate_id,
+    grant_version,
+    env=None,
+    runner=None,
+    principal_oid_provider=None,
+    repo_landing_available=False,
+    timeout_s=_GH_MANDATE_READ_TIMEOUT_S,
+):
+    """Build commissioning raw_facts from real independent sources (ZERO tautological copying):
+    - Caller identity (`authenticated_principal_id`, `commissioner_id`, `mode_chooser_id`):
+      from the signed-in Azure principal OID of this process (missing -> '' -> refused).
+    - Current revisions (`requested_*_rev`): hashed directly from the current GitHub issue body.
+    - Approved revisions (`approved_criteria_rev`, `approved_deliverable_rev`): strictly from
+      the matched approval record (NEVER from the current issue body).
+    - Approved plan revision (`approved_plan_rev`): strictly from the assessment block (NEVER
+      from the current issue body).
+    - `author_id`, `assessor_id`, `assessment_id`, `approved_assessment_id`, `assessed_*_rev`:
+      strictly from the unedited pinned-author `fleet-assessment` comment (NO hardcoded fallbacks).
+    - `approval_revoked`: derived strictly from withdrawn events in the comment log.
+    - `repo_landing_available`: strictly from caller's real `uses_spire_land` check (default False).
+    Off by default (invoked only when CW_FLOOR_REQUIRE_MANDATE=1 and no custom provider is set)."""
     src = env_of() if env is None else env
     authors_raw = (src.get("CW_MANDATE_COMMENT_AUTHORS") or "").strip()
     allowed_authors = {a.strip() for a in authors_raw.split(",") if a.strip()} if authors_raw else None
@@ -1813,40 +1861,49 @@ def build_github_mandate_facts(issue_repo, issue_number, *, mandate_id, grant_ve
             if r.get("mandate_id") == str(mandate_id or "") and int(r.get("grant_version") or 0) == int(grant_version or 0):
                 matched_rec = r
                 break
+    is_revoked = any(
+        ev.get("kind") == "withdrawn"
+        and ev.get("mandate_id") == str(mandate_id or "")
+        and int(ev.get("grant_version") or 0) == int(grant_version or 0)
+        for ev in m_parsed["events"]
+    )
     ceil = matched_rec.get("ceiling") if isinstance(matched_rec.get("ceiling"), dict) else {}
-    principal = str(matched_rec.get("principal_id") or "")
-    approver = str(matched_rec.get("granted_approve_actor") or principal)
+    caller_oid = str(principal_oid_provider() if callable(principal_oid_provider) else _resolve_signed_in_principal_oid(src)).strip()
+    deliverable_kind = str(matched_rec.get("deliverable_kind") or "")
+    if deliverable_kind not in ("report", "required_landed_code"):
+        # Fail closed when approval record omits deliverable_kind instead of inventing a default.
+        return {"require_mandate": True, "mandate": {"lookup": "absent" if not matched_rec else "unreadable", "events": m_parsed["events"], "mandate_id": str(mandate_id or ""), "grant_version": int(grant_version or 0)}}
     return {
         "require_mandate": True,
-        "authenticated_principal_id": principal,
-        "approver_id": approver,
-        "author_id": str(asmt.get("author_id") or src.get("CW_MANDATE_AUTHOR_ID") or "author-1"),
+        "authenticated_principal_id": caller_oid,
+        "approver_id": str(matched_rec.get("granted_approve_actor") or ""),
+        "author_id": str(asmt.get("author_id") or ""),
         "approval_id": "%s:%d" % (str(mandate_id or ""), int(grant_version or 0)),
-        "approval_revoked": False,
+        "approval_revoked": is_revoked,
         "approval_expires_epoch_s": int(ceil.get("deadline_epoch_s") or 0),
-        "deliverable_kind": str(matched_rec.get("deliverable_kind") or "required_landed_code"),
-        "repo_landing_available": True,
+        "deliverable_kind": deliverable_kind,
+        "repo_landing_available": bool(repo_landing_available),
         "requested_deliverable_rev": revs["delivery_rev"],
-        "approved_deliverable_rev": revs["delivery_rev"],
+        "approved_deliverable_rev": str(matched_rec.get("delivery_rev") or ""),
         "assessed_deliverable_rev": str(asmt.get("assessed_deliverable_rev") or ""),
         "requested_plan_rev": revs["plan_rev"],
-        "approved_plan_rev": str(asmt.get("approved_plan_rev") or revs["plan_rev"]),
+        "approved_plan_rev": str(asmt.get("approved_plan_rev") or asmt.get("assessed_plan_rev") or ""),
         "assessed_plan_rev": str(asmt.get("assessed_plan_rev") or ""),
         "requested_criteria_rev": revs["criteria_rev"],
-        "approved_criteria_rev": revs["criteria_rev"],
+        "approved_criteria_rev": str(matched_rec.get("criteria_rev") or ""),
         "assessed_criteria_rev": str(asmt.get("assessed_criteria_rev") or ""),
         "assessor_id": str(asmt.get("assessor_id") or ""),
         "assessment_id": str(asmt.get("assessment_id") or ""),
-        "approved_assessment_id": str(asmt.get("approved_assessment_id") or asmt.get("assessment_id") or ""),
+        "approved_assessment_id": str(asmt.get("approved_assessment_id") or ""),
         "assessment_verdict": str(asmt.get("assessment_verdict") or "fail"),
         "mandate": {
             "lookup": m_parsed["lookup"],
             "events": m_parsed["events"],
             "mandate_id": str(mandate_id or ""),
             "grant_version": int(grant_version or 0),
-            "commissioner_id": str(matched_rec.get("granted_commission_actor") or approver),
-            "mode_chooser_id": str(matched_rec.get("granted_choose_mode_actor") or approver),
-            "action_held": False,
+            "commissioner_id": caller_oid,
+            "mode_chooser_id": caller_oid,
+            "action_held": bool(asmt.get("action_held", False)),
             "requested_goal_rev": revs["goal_rev"],
             "mandate_repo": str(issue_repo or ""),
             "mandate_issue": int(issue_number or 0),
@@ -2052,6 +2109,17 @@ def reconcile_mandate_running_work(record, *, lookup, events, mandate_id, grant_
             else:
                 # Admission not yet dequeued by Floor; retry on next pass.
                 return {"action": action, "cancel_decision": None, "confirmed": False}
+            if str((lk or {}).get("state") or "") in ("cancelled", "done", "failed"):
+                res = reconcile_cancel_http_work(transport=transport, idempotency_key=idem_key, work_id=wid, prior_state="cancel_unknown")
+                dec = res["decision"]
+                record["exec_cancel_state"] = dec["next_state"]
+                if save_record is not None:
+                    save_record(record)
+                return {
+                    "action": action,
+                    "cancel_decision": dec,
+                    "confirmed": bool(dec.get("allow_remove_record")),
+                }
         res = cancel_http_work(transport=transport, work_id=wid, idempotency_key=idem_key, prior_state=prior_cancel)
         dec = res["decision"]
 
@@ -3497,6 +3565,7 @@ class ExecSupervisorRunner:
         self._refusal_reported = False
         self._kernel_error_reported = False
         self._verified_kernel_key = None
+        self._mandate_cancel_alerted = set()
 
     def close(self):
         if self._lock_fd is not None:
@@ -4067,11 +4136,11 @@ class ExecSupervisorRunner:
         # Step 4: Reconcile active mandate-bound Floor jobs against governance approval events
         # and retry Floor cancellation until Floor confirms terminal state.
         if time.monotonic() < tick_deadline:
-            summary["mandate_reconciled"] = self._reconcile_mandate_works(exec_transport, source, int(time.time()), tick_deadline=tick_deadline)
+            summary["mandate_reconciled"] = self._reconcile_mandate_works(exec_transport, source, int(time.time()), tick_deadline=tick_deadline, engine=engine)
         summary["enabled"] = True
         return summary
 
-    def _reconcile_mandate_works(self, exec_transport, source, now_epoch_s, *, tick_deadline=None, gh_runner=None):
+    def _reconcile_mandate_works(self, exec_transport, source, now_epoch_s, *, tick_deadline=None, gh_runner=None, engine=None):
         """Scan active exec_transport=http/queue records carrying an approval client_label and drive
         compiled-Lean `exec.mandate_running_action` + Floor cancel retries.
         Off by default unless MANDATE_EVENTS_PROVIDER, CW_FLOOR_REQUIRE_MANDATE=1, or CW_MANDATE_COMMENTS_FILE is set.
@@ -4131,9 +4200,25 @@ class ExecSupervisorRunner:
                     transport=exec_transport,
                     save_record=lambda updated, p=rpath: _write_private(p, json.dumps(updated, sort_keys=True)),
                 )
+                self._mandate_cancel_alerted.discard((str(rec.get("worker") or ""), mid, ver))
                 results.append({"worker": rec.get("worker"), "mandate_id": mid, "grant_version": ver, "confirmed": out["confirmed"], "issue_cancel": out["action"]["issue_cancel"]})
             except Exception as err:
-                print("exec_supervisor: mandate reconcile failed for %s (%s)" % (scrub(rec.get("worker"), 40), scrub(err, 120)), file=sys.stderr)
+                err_txt = scrub(err, 140)
+                print("exec_supervisor: mandate reconcile failed for %s (%s)" % (scrub(rec.get("worker"), 40), err_txt), file=sys.stderr)
+                alert_key = (str(rec.get("worker") or ""), mid, ver)
+                if alert_key not in self._mandate_cancel_alerted and engine is not None and hasattr(engine, "send"):
+                    self._mandate_cancel_alerted.add(alert_key)
+                    cos_agent = (D["H"].get("COS_AGENT") if isinstance(D["H"], dict) else None) or "chief-of-staff"
+                    try:
+                        engine.send(
+                            "switchboard",
+                            cos_agent,
+                            "[mandate cancel error] worker=%s mandate=%s.v%d could not send/confirm cancel: %s" % (scrub(rec.get("worker"), 40), mid, ver, err_txt),
+                            issue=rec.get("exec_mandate_issue") or rec.get("issue"),
+                            repo=rec.get("exec_mandate_repo") or rec.get("repo"),
+                        )
+                    except Exception:
+                        pass
         return results
 
 def close_exec_supervisor(engine):
