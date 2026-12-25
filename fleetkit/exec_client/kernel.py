@@ -225,3 +225,37 @@ def decide_commission_check(params: dict, binary: str | None = None, expected_sh
     if not res["eligible"] and not res["error_code"]:
         raise KernelError("refused exec.commission_check response must carry non-empty error_code")
     return dict(res)
+
+
+def decide_mandate_commission(params: dict, binary: str | None = None, expected_sha256: str | None = None) -> dict:
+    """Call compiled Lean `exec.mandate_commission_check` and validate the response shape strictly."""
+    res = _call_serialized("exec.mandate_commission_check", params, binary=binary, expected_sha256=expected_sha256)
+    if set(res.keys()) != {"eligible", "mandate_id", "grant_version", "error_code"}:
+        raise KernelError("unexpected keys in exec.mandate_commission_check response")
+    if (
+        not isinstance(res.get("eligible"), bool)
+        or not isinstance(res.get("mandate_id"), str)
+        or isinstance(res.get("grant_version"), bool)
+        or not isinstance(res.get("grant_version"), int)
+        or not isinstance(res.get("error_code"), str)
+    ):
+        raise KernelError("invalid exec.mandate_commission_check response shape")
+    if res["eligible"] and (not res["mandate_id"] or res["grant_version"] <= 0 or res["error_code"]):
+        raise KernelError("eligible exec.mandate_commission_check response inconsistent")
+    if not res["eligible"] and not res["error_code"]:
+        raise KernelError("refused exec.mandate_commission_check response must carry non-empty error_code")
+    return dict(res)
+
+
+def decide_mandate_running_action(params: dict, binary: str | None = None, expected_sha256: str | None = None) -> dict:
+    """Call compiled Lean `exec.mandate_running_action` and validate the response shape strictly."""
+    res = _call_serialized("exec.mandate_running_action", params, binary=binary, expected_sha256=expected_sha256)
+    if set(res.keys()) != {"issue_cancel", "allow_new_children", "allow_landing"}:
+        raise KernelError("unexpected keys in exec.mandate_running_action response")
+    if (
+        not isinstance(res.get("issue_cancel"), bool)
+        or not isinstance(res.get("allow_new_children"), bool)
+        or not isinstance(res.get("allow_landing"), bool)
+    ):
+        raise KernelError("invalid exec.mandate_running_action response shape")
+    return dict(res)

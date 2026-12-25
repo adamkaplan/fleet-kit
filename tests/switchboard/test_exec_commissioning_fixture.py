@@ -568,3 +568,166 @@ class TestExecCommissioningFixture(Base):
             )
         self.assertIn("required_landed_code_unavailable", str(cm_b.exception))
         self.assertEqual(tr_b.queue_posts, [])
+
+    def test_mandate_governance_client_label_cancel_retry_and_r7b_option_a(self):
+        """End-to-end mandate governance via compiled Lean kernel:
+        - Approval record from issue comment -> client_label carries '<mandate_id>:<grant_version>'
+        - Unreadable approval (R7b Option A): refuses new starts, never cancels running work, allow_landing=True
+        - Withdrawal / expiry / supersession: triggers Floor cancel and retries until Floor confirms cancelled."""
+        from fleetkit.exec_client.kernel import decide_mandate_commission, decide_mandate_running_action
+
+        rec_v1 = {
+            "mandate_id": "mnd-issue-580",
+            "grant_version": 1,
+            "principal_id": "owner-1",
+            "tenant_id": "tenant-1",
+            "environment": "staging",
+            "goal_rev": "goal-r1",
+            "criteria_rev": "crit-r1",
+            "delivery_rev": "deliv-r1",
+            "deliverable_kind": "required_landed_code",
+            "granted_approve_actor": "owner-1",
+            "granted_commission_actor": "owner-1",
+            "granted_choose_mode_actor": "owner-1",
+            "ceiling": {
+                "effect_class": "land_gated",
+                "repo_access": "write",
+                "landing_policy": "main_gated",
+                "preview_access": "none",
+                "egress_profile": "standard",
+                "github_api_access": "none",
+                "delegation_allowed": False,
+                "remaining_depth": 0,
+                "remaining_children": 0,
+                "min_proof_requirement": "landed_commit",
+                "deadline_epoch_s": 2000000000,
+                "remaining_timeout_seconds": 900,
+                "remaining_seats": 1,
+                "max_inflight": 1,
+                "current_inflight": 0,
+                "max_brief_bytes": 4096,
+            },
+            "allowed_repos": ["acme-org/widget-service"],
+            "allowed_source_refs": ["refs/heads/main"],
+            "allowed_landing_destinations": ["refs/heads/main"],
+        }
+        base = {
+            "authenticated_principal_id": "owner-1",
+            "approver_id": "owner-1",
+            "author_id": "author-1",
+            "assessor_id": "assessor-1",
+            "approval_id": "mnd-issue-580:1",
+            "assessment_id": "assess-1",
+            "approved_assessment_id": "assess-1",
+            "approval_revoked": False,
+            "approval_expires_epoch_s": 2000000000,
+            "now_epoch_s": 1900000000,
+            "assessment_verdict": "pass",
+            "requested_deliverable_rev": "deliv-r1",
+            "approved_deliverable_rev": "deliv-r1",
+            "assessed_deliverable_rev": "deliv-r1",
+            "requested_plan_rev": "plan-r1",
+            "approved_plan_rev": "plan-r1",
+            "assessed_plan_rev": "plan-r1",
+            "requested_criteria_rev": "crit-r1",
+            "approved_criteria_rev": "crit-r1",
+            "assessed_criteria_rev": "crit-r1",
+            "deliverable_kind": "required_landed_code",
+            "repo_landing_available": True,
+            "effect_class": "land_gated",
+            "repo_access": "write",
+            "landing_policy": "main_gated",
+            "proof_requirement": "landed_commit",
+            "delegation_enabled": False,
+            "delegation_supported": False,
+            "selected_branch": "feat/example",
+            "selected_landing_destination": "refs/heads/main",
+        }
+        m_req = {
+            "lookup": "present",
+            "events": [{"kind": "issued", "record": rec_v1}],
+            "mandate_id": "mnd-issue-580",
+            "grant_version": 1,
+            "commissioner_id": "owner-1",
+            "mode_chooser_id": "owner-1",
+            "action_held": False,
+            "requested_goal_rev": "goal-r1",
+            "requested_tenant_id": "tenant-1",
+            "requested_environment": "staging",
+            "requested_repo": "acme-org/widget-service",
+            "requested_source_ref": "refs/heads/main",
+            "requested_deadline_epoch_s": 1900000900,
+            "requested_timeout_seconds": 600,
+            "requested_seats": 1,
+            "requested_brief_bytes": 256,
+            "requested_deleg_depth": 0,
+            "requested_deleg_children": 0,
+            "base": base,
+        }
+
+        # 1) Eligible direct-owner approval returns (mandate_id, grant_version) for client_label.
+        dec = decide_mandate_commission(m_req)
+        self.assertEqual(dec, {"eligible": True, "mandate_id": "mnd-issue-580", "grant_version": 1, "error_code": ""})
+        client_label = f"{dec['mandate_id']}:{dec['grant_version']}"
+        self.assertEqual(client_label, "mnd-issue-580:1")
+
+        # 2) Staging approval refuses production; unreadable approval refuses new start.
+        prod_dec = decide_mandate_commission({**m_req, "requested_environment": "production"})
+        self.assertFalse(prod_dec["eligible"])
+        self.assertEqual(prod_dec["error_code"], "mandate_ceiling_exceeded")
+        unr_dec = decide_mandate_commission({**m_req, "lookup": "unreadable"})
+        self.assertFalse(unr_dec["eligible"])
+        self.assertEqual(unr_dec["error_code"], "mandate_unreadable")
+
+        # 3) R7b Option A: unreadable running check makes ZERO Floor cancel calls & honestly sets allow_landing=True.
+        class _FakeCancelTransport:
+            def __init__(self):
+                self.cancel_calls = 0
+                self.lookup_calls = 0
+                self.work_state = "cancelling"
+
+            def cancel_admission(self, work_id, operation_id=None, idempotency_key=""):
+                self.cancel_calls += 1
+                return {"outcome": "confirmed", "work_id": work_id, "state": self.work_state, "terminal_preserved": False}
+
+            def lookup_by_idempotency_key(self, idem_key):
+                self.lookup_calls += 1
+                return {"lookup_status": "admitted", "idempotency_key": idem_key, "work_id": "wrk-1", "state": self.work_state, "lookup_seq": self.lookup_calls}
+
+        tr = _FakeCancelTransport()
+        record = {"work_id": "wrk-1", "exec_idempotency_key": "idem-1", "exec_cancel_state": "active", "client_label": client_label}
+        r7b = self.cf.reconcile_mandate_running_work(
+            record, lookup="unreadable", events=[], mandate_id="mnd-issue-580", grant_version=1, now_epoch_s=1900000100, transport=tr
+        )
+        self.assertEqual(r7b["action"], {"issue_cancel": False, "allow_new_children": False, "allow_landing": True})
+        self.assertEqual(tr.cancel_calls, 0)
+        self.assertEqual(record["exec_cancel_state"], "active")
+
+        # 4) Withdrawal triggers Floor cancel and retries until Floor confirms cancelled.
+        withdrawn_events = [{"kind": "issued", "record": rec_v1}, {"kind": "withdrawn", "mandate_id": "mnd-issue-580", "grant_version": 1}]
+        pass1 = self.cf.reconcile_mandate_running_work(
+            record, lookup="present", events=withdrawn_events, mandate_id="mnd-issue-580", grant_version=1, now_epoch_s=1900000200, transport=tr
+        )
+        self.assertTrue(pass1["action"]["issue_cancel"])
+        self.assertFalse(pass1["confirmed"])
+        self.assertEqual(record["exec_cancel_state"], "cancelling")
+        self.assertEqual(tr.cancel_calls, 1)
+
+        # Floor confirms cancelled on retry via reconcile_cancel_http_work.
+        tr.work_state = "cancelled"
+        pass2 = self.cf.reconcile_mandate_running_work(
+            record, lookup="present", events=withdrawn_events, mandate_id="mnd-issue-580", grant_version=1, now_epoch_s=1900000205, transport=tr
+        )
+        self.assertTrue(pass2["confirmed"])
+        self.assertEqual(record["exec_cancel_state"], "cancelled")
+        self.assertEqual(tr.lookup_calls, 1)
+
+        # 5) Expiry also returns issue_cancel=True.
+        exp = decide_mandate_running_action({
+            "lookup": "present",
+            "events": [{"kind": "issued", "record": rec_v1}],
+            "mandate_id": "mnd-issue-580",
+            "grant_version": 1,
+            "now_epoch_s": 2000000000,
+        })
+        self.assertEqual(exp, {"issue_cancel": True, "allow_new_children": False, "allow_landing": False})

@@ -1059,7 +1059,7 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
     prepared_admission = None
 
     if COMMISSION_FACTS_PROVIDER is not None and (cur is None or cur.get("state") == "not_submitted"):
-        from fleetkit.exec_client.kernel import decide_commission_check
+        from fleetkit.exec_client.kernel import decide_commission_check, decide_mandate_commission
         try:
             cached_spec, cached_sha = _load_or_save_exec_spec(
                 state, domain_key, idem_key, _build_spec, int(stamp) + hard_s, allow_create=False, caller_fingerprint=caller_fp
@@ -1080,9 +1080,36 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
             "deadline_epoch_s": int(spec["limits"]["deadline_epoch_s"]),
         }
         def _run_commission_check():
-            raw_facts = COMMISSION_FACTS_PROVIDER(name, repo, spec)
-            params = _build_commission_check_params(spec, raw_facts or {}, int(stamp))
-            return decide_commission_check(params)
+            raw_facts = COMMISSION_FACTS_PROVIDER(name, repo, spec) or {}
+            base_params = _build_commission_check_params(spec, raw_facts, int(stamp))
+            mandate_facts = raw_facts.get("mandate")
+            if isinstance(mandate_facts, dict):
+                limits = spec.get("limits") or {}
+                deleg = spec.get("delegation") or {}
+                target = spec.get("target") or {}
+                m_params = {
+                    "lookup": str(mandate_facts.get("lookup") or "absent"),
+                    "events": list(mandate_facts.get("events") or []),
+                    "mandate_id": str(mandate_facts.get("mandate_id") or ""),
+                    "grant_version": int(mandate_facts.get("grant_version") or 0),
+                    "commissioner_id": str(mandate_facts.get("commissioner_id") or ""),
+                    "mode_chooser_id": str(mandate_facts.get("mode_chooser_id") or ""),
+                    "action_held": bool(mandate_facts.get("action_held", False)),
+                    "requested_goal_rev": str(mandate_facts.get("requested_goal_rev") or ""),
+                    "requested_tenant_id": str(mandate_facts.get("requested_tenant_id") or ""),
+                    "requested_environment": str(mandate_facts.get("requested_environment") or ""),
+                    "requested_repo": str(target.get("repo") or repo or ""),
+                    "requested_source_ref": str(target.get("ref") or ""),
+                    "requested_deadline_epoch_s": int(limits.get("deadline_epoch_s") or 0),
+                    "requested_timeout_seconds": int(limits.get("timeout_seconds") or 0),
+                    "requested_seats": int(limits.get("max_seats") or 1),
+                    "requested_brief_bytes": int(len((spec.get("brief") or "").encode("utf-8"))),
+                    "requested_deleg_depth": int(deleg.get("max_depth") or 0),
+                    "requested_deleg_children": int(deleg.get("max_children") or 0),
+                    "base": base_params,
+                }
+                return decide_mandate_commission(m_params)
+            return decide_commission_check(base_params)
         commission_fn = _run_commission_check
         try:
             pre_comm = commission_fn()
@@ -1093,6 +1120,11 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
             rec_dec = store.record_local_pre_send_refusal(domain_key, spec_sha256, ref_code, refusal_meta=refusal_meta)
             out_code = str(rec_dec.get("error_code") or ref_code)
             raise D["Refusal"]("refused: commissioning refused (%s); nothing was sent" % scrub(out_code, 80))
+        if pre_comm.get("mandate_id") and int(pre_comm.get("grant_version") or 0) > 0:
+            # Stamp opaque approval reference in client_label (stored & returned by Floor, never interpreted).
+            spec = dict(spec)
+            spec["client_label"] = "%s:%d" % (pre_comm["mandate_id"], int(pre_comm["grant_version"]))
+            spec_sha256 = canonical_spec_sha256(spec)
         try:
             spec, spec_sha256 = _load_or_save_exec_spec(
                 state, domain_key, idem_key, _build_spec, int(stamp) + hard_s,
@@ -1602,6 +1634,51 @@ def _acp_floor(args, runner, now):
         os.execvp(bin_path, argv)
     except OSError as err:
         raise LaunchError("cannot exec %s for %s (%s): %s" % (bin_path, args.name, sid, scrub(err, 80))) from None
+
+def reconcile_mandate_running_work(record, *, lookup, events, mandate_id, grant_version, now_epoch_s, transport, save_record=None):
+    """Evaluate running work against compiled Lean `exec.mandate_running_action` and drive
+    Floor cancel retries via the existing `cancel_http_work` / `reconcile_cancel_http_work`
+    loop until Floor confirms terminal state. Zero policy logic in Python; zero new store."""
+    from fleetkit.exec_client import cancel_http_work, reconcile_cancel_http_work
+    from fleetkit.exec_client.kernel import decide_mandate_running_action
+
+    action = decide_mandate_running_action({
+        "lookup": str(lookup),
+        "events": list(events or []),
+        "mandate_id": str(mandate_id),
+        "grant_version": int(grant_version),
+        "now_epoch_s": int(now_epoch_s),
+    })
+    if not action["issue_cancel"]:
+        return {"action": action, "cancel_decision": None, "confirmed": False}
+
+    prior_cancel = str(record.get("exec_cancel_state") or "active")
+    idem_key = str(record.get("exec_idempotency_key") or "")
+    wid = str(record.get("work_id") or "")
+    if prior_cancel in ("cancelled", "terminal_preserved"):
+        dec = {
+            "next_state": prior_cancel,
+            "mark_record_cancelled": prior_cancel == "cancelled",
+            "allow_remove_record": True,
+            "label": "cancelled" if prior_cancel == "cancelled" else "finished",
+            "error_code": "",
+        }
+    elif prior_cancel in ("cancel_unknown", "cancelling"):
+        res = reconcile_cancel_http_work(transport=transport, idempotency_key=idem_key, work_id=wid, prior_state=prior_cancel)
+        dec = res["decision"]
+    else:
+        res = cancel_http_work(transport=transport, work_id=wid, idempotency_key=idem_key, prior_state=prior_cancel)
+        dec = res["decision"]
+
+    record["exec_cancel_state"] = dec["next_state"]
+    if save_record is not None:
+        save_record(record)
+    return {
+        "action": action,
+        "cancel_decision": dec,
+        "confirmed": bool(dec.get("allow_remove_record")),
+    }
+
 
 def _act_floor(op, args, runner, now):
     H, LaunchError = D["H"], D["H"]["LaunchError"]

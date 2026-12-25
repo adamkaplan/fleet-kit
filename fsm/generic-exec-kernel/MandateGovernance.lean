@@ -213,12 +213,14 @@ structure RunningActionDecision where
 /-- Choice A for running work:
     - Absent, withdrawn, expired, or superseded mandate => issue Floor cancel (`issueCancel = true`)
       and block new children / landing (preserves old R7a absent-cancels behaviour).
-    - Unreadable approval store => NOT a withdrawal (`issueCancel = false`, blocks new children/landing
-      at the governance layer; note: Floor has no separate non-cancel "do not land" signal). -/
+    - Unreadable approval store (R7b Option A) => NOT a withdrawal: nothing new starts or spawns
+      (`allowNewChildren = false`), no Floor cancel is issued (`issueCancel = false`), and an
+      already-running job may finish and land (`allowLanding = true`, honestly reflecting that
+      Floor has no separate non-cancel do-not-land signal). -/
 def decideRunningAction (lookup : MandateLookupState) (events : List MandateEvent)
     (mid : String) (ver : Nat) (nowEpochS : Nat) : RunningActionDecision :=
   match lookup with
-  | .unreadable => { issueCancel := false, allowNewChildren := false, allowLanding := false }
+  | .unreadable => { issueCancel := false, allowNewChildren := false, allowLanding := true }
   | .absent => { issueCancel := true, allowNewChildren := false, allowLanding := false }
   | .present =>
       match foldMandate events mid ver with
@@ -657,11 +659,11 @@ theorem running_expired_issues_cancel (events : List MandateEvent) (mid : String
       { issueCancel := true, allowNewChildren := false, allowLanding := false } := by
   unfold decideRunningAction; simp [hAct, hExp]
 
-/-- Rule 7b (governance-layer only; Floor has no non-cancel do-not-land signal):
-    Unreadable approval state blocks new children/landing at the governance layer without issuing Floor cancel. -/
+/-- Rule 7b (Option A): Unreadable approval state blocks new starts and new children without
+    issuing a Floor cancel, and honestly allows an already-running job to finish and land. -/
 theorem running_unreadable_blocks_without_cancel (events : List MandateEvent) (mid : String) (ver nowEpochS : Nat) :
     decideRunningAction .unreadable events mid ver nowEpochS =
-      { issueCancel := false, allowNewChildren := false, allowLanding := false } := rfl
+      { issueCancel := false, allowNewChildren := false, allowLanding := true } := rfl
 
 /-! ### Non-Vacuity Witness & Counterexample Tests (Items 1 to 6) -/
 
