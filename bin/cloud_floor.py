@@ -4010,7 +4010,7 @@ class ExecSupervisorRunner:
                 try:
                     ans = call_switchboard_v1(
                         "/v1/send",
-                        {"to": chosen, "text": msg, "issue": issue, "repo": repo, "_caller_agent": "switchboard"},
+                        {"to": chosen, "text": msg, "issue": issue, "repo": repo, "_caller_agent": "exec-supervisor"},
                         env=source,
                     )
                 except Exception as err:

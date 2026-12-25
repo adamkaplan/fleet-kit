@@ -2576,3 +2576,151 @@ class TestExecCommissioningFixture(Base):
         c6 = _run_case("no-record", authority="cluster", known_agents={"cos", "floor-landing-design"}, reports_to="", has_record=False)
         self.assertEqual([s[1]["to"] for s in c6["relay_sends"]], ["cos"])
         self.assertEqual(len(c6["acks"]), 1)
+
+    def test_cluster_relay_v1_send_through_real_outbox_and_pane_relay_delivers_only_labelled_copy(self):
+        """Regression (#593): worker output is untrusted text and MUST arrive ONCE, ALWAYS with the
+        [switchboard] header. Exercises REAL handle_switchboard_v1('/v1/send') -> pane_outbox and
+        REAL drain_pane_outbox() filter (no mocks of either)."""
+        import base64, hashlib, re as _re
+        import fleetkit.exec_client.floor_adapter as _fa
+        from fleetkit.exec_client.codec import blob_receipt_path, compute_result_id
+        from fleetkit.exec_client.queue_transport import ExecQueueBlobTransport
+
+        st = Path(self._td.name) / "cr-real-outbox"
+        (st / "cloud").mkdir(parents=True, exist_ok=True)
+        (st / "cloud" / "w-ro.json").write_text(json.dumps({
+            "worker": "w-ro", "backend": "floor", "exec_transport": "queue",
+            "exec_owner": "owner-1", "exec_supervisor_id": "sup-pass0-run2", "exec_environment": "production",
+            "work_id": "", "exec_idempotency_key": "c-ro-000000000001",
+            "repo": REPO_NAME, "issue": 593, "reports_to": "floor-landing-design",
+        }), encoding="utf-8")
+        ev_sha = hashlib.sha256(b"ev-real-outbox").hexdigest()
+        rcpt = {
+            "schema": "workspec.result.v1",
+            "result_id": compute_result_id("wrk-ro-1", 1, "done", ev_sha),
+            "work_id": "wrk-ro-1", "operation_id": "op-ro-1", "idempotency_key": "c-ro-000000000001",
+            "origin": "direct", "owner": "owner-1", "parent_work_id": "",
+            "supervisor_id": "sup-pass0-run2", "supervisor_generation": 1, "seq": 1,
+            "terminal_state": "done", "consumed": True, "client_label": "mnd-ro.v1",
+            "resolved_rev": "cafebabe" * 5,
+            "proof": {"requirement": "turn_evidence", "satisfied": True, "evidence_sha256": ev_sha, "landed_sha": ""},
+            "artifacts": [], "error_code": "", "summary": "Untrusted worker summary text",
+        }
+        p1 = blob_receipt_path("sup-pass0-run2", 1)
+
+        def _fake_http(method, url, *, body=None, headers=None, **_kw):
+            if method == "GET" and "/work/cursors/" in url:
+                return 404, b""
+            if method == "GET" and "restype=container" in url and "comp=list" in url:
+                return 200, f'<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs><Blob><Name>{p1}</Name></Blob></Blobs><NextMarker /></EnumerationResults>'.encode("utf-8")
+            if method == "GET" and p1 in url:
+                return 200, json.dumps(rcpt).encode("utf-8")
+            if method == "GET" and "/work/by-key/" in url:
+                return 404, b""
+            if method == "POST" and "/messages" in url:
+                return 201, b""
+            raise AssertionError(f"unexpected HTTP {method} {url}")
+
+        def _make_tr(**_kw):
+            t = ExecQueueBlobTransport(
+                queue_url="https://example.queue.core.windows.net/cmd-stg",
+                blob_url="https://example.blob.core.windows.net/floor-stg",
+                azure_token_provider=lambda: "tok-ro",
+            )
+            t._http_once = _fake_http
+            return t
+
+        auth_file = st / "relay.auth"
+        secret = "test-relay-secret-593"
+        auth_file.write_text(f"agent=pane-relay;session=ses_0000000000000001;secret={secret}\n", encoding="utf-8")
+        os.chmod(auth_file, 0o600)
+
+        v1_state = {"pane_outbox": [], "acked": [], "reports": [], "reminders": [], "audit": []}
+        delivered_texts = []
+        captured_caller_agents = []
+
+        def _run_real_v1_http(method, url, data, headers, **_kw):
+            hdr_dict = dict(headers or [])
+            path = "/" + url.split("://", 1)[1].split("/", 1)[1]
+            if method == "POST" and path == "/v1/send":
+                auth_hdr = hdr_dict.get("X-Switchboard-Auth", "")
+                m_ag = _re.search(r"(?:^|;)agent=([^;]+)", auth_hdr)
+                captured_caller_agents.append(m_ag.group(1) if m_ag else "")
+                code, ans = self.cf.handle_switchboard_v1("POST", "/v1/send", hdr_dict, data or b"{}", secret, state=v1_state)
+                self.assertEqual(code, 200)
+                # Mirror in-cluster-switchboard-server's eng.send() formatted [switchboard] entry:
+                body_obj = json.loads((data or b"{}").decode("utf-8"))
+                v1_state["pane_outbox"].append({
+                    "id": len(v1_state["pane_outbox"]) + 1 + len(v1_state["acked"]),
+                    "from": "switchboard",
+                    "session": "ses_0000000000000001",
+                    "to": body_obj["to"],
+                    "text": "[switchboard] 1 for %s:\n- send from %s: %s" % (body_obj["to"], captured_caller_agents[-1], body_obj["text"]),
+                })
+                return 200, json.dumps(ans).encode("utf-8")
+            if method == "GET" and path == "/v1/pane-outbox":
+                code, ans = self.cf.handle_switchboard_v1("GET", "/v1/pane-outbox", hdr_dict, b"", secret, state=v1_state)
+                self.assertEqual(code, 200)
+                return 200, json.dumps(ans).encode("utf-8")
+            if method == "POST" and path == "/v1/pane-ack":
+                return 200, json.dumps({"acked": True}).encode("utf-8")
+            raise AssertionError(f"unexpected relay HTTP {method} {url}")
+
+        class _FakeV2:
+            def synthetic(self, sid, text, meta, resume, delivery, mid, desc):
+                delivered_texts.append(text)
+
+        class _FakeEng:
+            v2 = _FakeV2()
+            audit = None
+            state_dir = st
+
+        env_c = {
+            "CW_FLOOR_EXEC_QUEUE": "1",
+            "CW_FLOOR_EXEC_OWNER": "owner-1",
+            "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-pass0-run2",
+            "CW_FLOOR_ENVIRONMENT": "production",
+            "CW_FLOOR_EXEC_QUEUE_URL": "https://example.queue.core.windows.net/cmd-stg",
+            "CW_FLOOR_EXEC_BLOB_URL": "https://example.blob.core.windows.net/floor-stg",
+            "CW_SWITCHBOARD_AUTHORITY": "cluster",
+            "CW_SWITCHBOARD_URL": "http://127.0.0.1:18080",
+            "CW_SWITCHBOARD_AUTH_FILE": str(auth_file),
+        }
+        runner = self.cf.ExecSupervisorRunner(st, env=env_c)
+        try:
+            with mock.patch.object(_fa, "build_exec_transport", side_effect=_make_tr), \
+                 mock.patch.object(self.cf, "_cluster_known_agents", return_value={"cos", "floor-landing-design"}), \
+                 mock.patch.object(self.cf, "_request", side_effect=_run_real_v1_http):
+                runner.tick(engine=None, env=env_c)
+                drain_res = self.cf.drain_pane_outbox(_FakeEng(), env=env_c)
+        finally:
+            runner.close()
+
+        # Sender MUST NOT be "switchboard", and REAL drain_pane_outbox MUST deliver EXACTLY 1 labelled copy!
+        self.assertEqual(captured_caller_agents, ["exec-supervisor"])
+        self.assertNotEqual(captured_caller_agents[0], "switchboard")
+        self.assertEqual(drain_res["delivered"], 1)
+        self.assertEqual(drain_res["acked"], 2)
+        self.assertEqual(len(delivered_texts), 1)
+        self.assertTrue(delivered_texts[0].startswith("[switchboard]"), delivered_texts[0])
+
+        # Negative proof: if sender WERE "switchboard", the same real outbox + drain_pane_outbox leaks the raw copy!
+        bad_state = {"pane_outbox": [], "acked": [], "reports": [], "reminders": [], "audit": []}
+        bad_hdr = {"X-Switchboard-Auth": f"agent=switchboard;session=ses_0000000000000001;secret={secret}"}
+        code, _ = self.cf.handle_switchboard_v1("POST", "/v1/send", bad_hdr, json.dumps({"to": "cos", "text": "raw untrusted"}).encode("utf-8"), secret, state=bad_state)
+        self.assertEqual(code, 200)
+        bad_state["pane_outbox"].append({"id": 2, "from": "switchboard", "session": "ses_0000000000000001", "to": "cos", "text": "[switchboard] labelled"})
+        bad_delivered = []
+        class _BadV2:
+            def synthetic(self, sid, text, *a): bad_delivered.append(text)
+        class _BadEng:
+            v2 = _BadV2()
+            audit = None
+            state_dir = st
+        def _bad_http(method, url, data, headers, **_kw):
+            if method == "GET": return 200, json.dumps({"messages": bad_state["pane_outbox"]}).encode("utf-8")
+            return 200, json.dumps({"acked": True}).encode("utf-8")
+        with mock.patch.object(self.cf, "_request", side_effect=_bad_http):
+            bad_res = self.cf.drain_pane_outbox(_BadEng(), env=env_c)
+        self.assertEqual(bad_res["delivered"], 2)
+        self.assertEqual(bad_delivered[0], "raw untrusted")
