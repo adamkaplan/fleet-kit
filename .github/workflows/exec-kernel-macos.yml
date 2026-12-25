@@ -1,0 +1,64 @@
+name: Build generic-exec-kernel (macOS arm64)
+
+on:
+  push:
+    branches:
+      - feat/580-mandate-governance-lean
+    paths:
+      - "fsm/generic-exec-kernel/**"
+      - ".github/workflows/exec-kernel-macos.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-macos-arm64:
+    runs-on: macos-14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+
+      - name: Install pinned Lean toolchain via elan
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOOLCHAIN="$(tr -d '[:space:]' < fsm/generic-exec-kernel/lean-toolchain)"
+          echo "Using pinned toolchain: ${TOOLCHAIN}"
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            | sh -s -- -y --default-toolchain "${TOOLCHAIN}"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Build, verify proofs, and replay golden vectors
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd fsm/generic-exec-kernel
+          lean --version
+          lake build
+          lake env lean -DwarningAsError=true MandateGovernance.lean
+          lake env lean -DwarningAsError=true Main.lean
+          ! grep -nE '\b(sorry|admit|axiom)\b' MandateGovernance.lean
+          BIN=".lake/build/bin/fleet-generic-exec-kernel"
+          file "$BIN"
+          "$BIN" --version
+          "$BIN" --replay vectors.json
+
+      - name: Package binary with SHA-256 and source commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp fsm/generic-exec-kernel/.lake/build/bin/fleet-generic-exec-kernel dist/fleet-generic-exec-kernel
+          chmod 0755 dist/fleet-generic-exec-kernel
+          git rev-parse HEAD > dist/SOURCE_COMMIT
+          (cd dist && shasum -a 256 fleet-generic-exec-kernel > SHA256SUMS)
+          cat dist/SOURCE_COMMIT
+          cat dist/SHA256SUMS
+
+      - name: Upload macOS arm64 artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: fleet-generic-exec-kernel-macos-arm64
+          path: dist/
+          retention-days: 14
