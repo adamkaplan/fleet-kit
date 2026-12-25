@@ -1703,23 +1703,35 @@ def format_mandate_issue_comment(event):
 def parse_mandate_issue_comments(comments, *, expected_comment_authors=None):
     """Parse append-only mandate events from GitHub issue comments (fail-closed).
     Returns {'lookup': 'present'|'absent'|'unreadable', 'events': [...]}.
-    Any unreadable source or malformed fleet-mandate-event block returns lookup='unreadable'."""
+    Fail-closed rules:
+    - Missing/empty expected_comment_authors -> lookup='unreadable' (never trusts every author).
+    - Any comment carrying a fleet-mandate-event block that was edited after posting
+      (missing created_at/updated_at or created_at != updated_at) -> lookup='unreadable'.
+    - Any unreadable source or malformed fleet-mandate-event block -> lookup='unreadable'."""
     if comments is None or not isinstance(comments, list):
         return {"lookup": "unreadable", "events": []}
-    allowed = None
-    if expected_comment_authors is not None:
-        allowed = {str(a).strip().lower() for a in expected_comment_authors if str(a).strip()}
+    if expected_comment_authors is None:
+        return {"lookup": "unreadable", "events": []}
+    allowed = {str(a).strip().lower() for a in expected_comment_authors if str(a).strip()}
+    if not allowed:
+        return {"lookup": "unreadable", "events": []}
     events = []
     for item in comments:
         if not isinstance(item, dict):
             return {"lookup": "unreadable", "events": []}
         author = str(item.get("author") or "").strip().lower()
-        if allowed is not None and author not in allowed:
+        if author not in allowed:
             continue
         body = item.get("body")
         if not isinstance(body, str):
             return {"lookup": "unreadable", "events": []}
-        for match in _MANDATE_EVENT_BLOCK_RE.finditer(body):
+        matches = list(_MANDATE_EVENT_BLOCK_RE.finditer(body))
+        if matches:
+            created_at = str(item.get("created_at") or "").strip()
+            updated_at = str(item.get("updated_at") or "").strip()
+            if not created_at or not updated_at or created_at != updated_at:
+                return {"lookup": "unreadable", "events": []}
+        for match in matches:
             try:
                 ev = json.loads(match.group(1))
             except ValueError:
@@ -1737,14 +1749,21 @@ def parse_mandate_issue_comments(comments, *, expected_comment_authors=None):
 
 
 def _markdown_section_text(body, headings):
-    """Extract normalized text under the first matching Markdown H2 heading, or '' if absent."""
+    """Extract normalized text under the first matching Markdown H2 heading, ignoring
+    `## ` lines inside fenced code blocks, or '' if absent."""
     lines = (body or "").splitlines()
     wanted = {h.strip().lower() for h in headings}
     collecting = False
+    in_fence = False
     buf = []
     for line in lines:
         stripped = line.strip()
-        if stripped.startswith("## "):
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            if collecting:
+                buf.append(line.rstrip())
+            continue
+        if not in_fence and stripped.startswith("## "):
             if collecting:
                 break
             if stripped[3:].strip().lower() in wanted:
@@ -1757,24 +1776,34 @@ def _markdown_section_text(body, headings):
 
 def extract_exact_plan_revisions(issue_body, *, comments=None):
     """Read exact goal_rev, plan_rev, criteria_rev, delivery_rev from an issue body.
-    Uses explicit `<key>: <rev>` lines when present; otherwise hashes the exact Markdown
-    section (`## Goal`, `## Plan`, `## Criteria`/`## Done when`, `## Delivery`) with sha256
-    so any change to the plan text produces a new revision. Missing sections return ''."""
-    if not isinstance(issue_body, str):
+    - plan_rev is ALWAYS the full 64-hex sha256 of the entire issue_body (if a ## Plan
+      section exists; missing ## Plan returns '').
+    - goal_rev, criteria_rev, delivery_rev are ALWAYS the full 64-hex sha256 of their
+      respective Markdown sections (ignoring ## inside code fences; missing returns '').
+    - If a written `<key>: <val>` line is present and disagrees with the computed hash,
+      that revision is set to '' (refused fail-closed; written lines never override hashes)."""
+    if not isinstance(issue_body, str) or not issue_body.strip():
         return {"goal_rev": "", "plan_rev": "", "criteria_rev": "", "delivery_rev": "", "assessment": None}
-    revs = {}
+    written = {}
     for m in _REV_LINE_RE.finditer(issue_body):
-        revs[m.group(1)] = m.group(2)
+        written[m.group(1)] = m.group(2)
+
+    revs = {}
+    plan_sec = _markdown_section_text(issue_body, ("plan",))
+    revs["plan_rev"] = ("sha256:" + hashlib.sha256(issue_body.encode("utf-8")).hexdigest()) if plan_sec else ""
     section_map = {
         "goal_rev": ("goal", "intent"),
-        "plan_rev": ("plan",),
         "criteria_rev": ("criteria", "done when"),
         "delivery_rev": ("delivery",),
     }
     for key, headings in section_map.items():
-        if key not in revs:
-            sec = _markdown_section_text(issue_body, headings)
-            revs[key] = ("sha256:" + hashlib.sha256(sec.encode("utf-8")).hexdigest()[:16]) if sec else ""
+        sec = _markdown_section_text(issue_body, headings)
+        revs[key] = ("sha256:" + hashlib.sha256(sec.encode("utf-8")).hexdigest()) if sec else ""
+
+    for key, val in written.items():
+        if revs.get(key) and val != revs[key]:
+            revs[key] = ""
+
     assessment = None
     if isinstance(comments, list):
         for item in comments:
@@ -3870,8 +3899,11 @@ class ExecSupervisorRunner:
                 if provider is not None:
                     m_state = provider(rec, source)
                 else:
+                    # CW_MANDATE_COMMENTS_FILE is local test-only; production reads comments from GitHub.
                     raw_comments = json.loads(Path(comments_file).read_text(encoding="utf-8"))
-                    m_state = parse_mandate_issue_comments(raw_comments)
+                    authors_raw = (source.get("CW_MANDATE_COMMENT_AUTHORS") or "").strip()
+                    allowed_authors = {a.strip() for a in authors_raw.split(",") if a.strip()} if authors_raw else None
+                    m_state = parse_mandate_issue_comments(raw_comments, expected_comment_authors=allowed_authors)
                 lookup = str((m_state or {}).get("lookup") or "unreadable")
                 events = list((m_state or {}).get("events") or [])
             except Exception:

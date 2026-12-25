@@ -743,6 +743,10 @@ class TestExecCommissioningFixture(Base):
             "## Delivery\nLand on refs/heads/main via gated checks.\n"
         )
         revs = self.cf.extract_exact_plan_revisions(issue_body)
+        self.assertEqual(len(revs["goal_rev"]), 7 + 64)
+        self.assertEqual(len(revs["plan_rev"]), 7 + 64)
+        self.assertEqual(len(revs["criteria_rev"]), 7 + 64)
+        self.assertEqual(len(revs["delivery_rev"]), 7 + 64)
         self.assertTrue(revs["goal_rev"].startswith("sha256:"))
         self.assertTrue(revs["plan_rev"].startswith("sha256:"))
         self.assertTrue(revs["criteria_rev"].startswith("sha256:"))
@@ -784,13 +788,25 @@ class TestExecCommissioningFixture(Base):
             "allowed_landing_destinations": ["refs/heads/main"],
         }
         comments = [
-            {"id": 1, "author": "cos-bot", "body": self.cf.format_mandate_issue_comment({"kind": "issued", "record": rec_v1})},
+            {"id": 1, "author": "cos-bot", "created_at": "2026-12-25T03:00:00Z", "updated_at": "2026-12-25T03:00:00Z",
+             "body": self.cf.format_mandate_issue_comment({"kind": "issued", "record": rec_v1})},
             # Spoofed withdrawal by an untrusted author must be ignored when expected_comment_authors is pinned.
-            {"id": 2, "author": "untrusted-user", "body": self.cf.format_mandate_issue_comment({"kind": "withdrawn", "mandate_id": "mnd-issue-581", "grant_version": 1})},
+            {"id": 2, "author": "untrusted-user", "created_at": "2026-12-25T03:01:00Z", "updated_at": "2026-12-25T03:01:00Z",
+             "body": self.cf.format_mandate_issue_comment({"kind": "withdrawn", "mandate_id": "mnd-issue-581", "grant_version": 1})},
         ]
+        # Bypass 1: missing or empty expected_comment_authors MUST fail closed as unreadable.
+        self.assertEqual(self.cf.parse_mandate_issue_comments(comments, expected_comment_authors=None)["lookup"], "unreadable")
+        self.assertEqual(self.cf.parse_mandate_issue_comments(comments, expected_comment_authors=set())["lookup"], "unreadable")
         parsed = self.cf.parse_mandate_issue_comments(comments, expected_comment_authors={"cos-bot"})
         self.assertEqual(parsed["lookup"], "present")
         self.assertEqual(len(parsed["events"]), 1)
+
+        # Bypass 3: edited comment (updated_at != created_at) MUST fail closed as unreadable.
+        edited_comments = [
+            {"id": 1, "author": "cos-bot", "created_at": "2026-12-25T03:00:00Z", "updated_at": "2026-12-25T03:05:00Z",
+             "body": self.cf.format_mandate_issue_comment({"kind": "issued", "record": rec_v1})},
+        ]
+        self.assertEqual(self.cf.parse_mandate_issue_comments(edited_comments, expected_comment_authors={"cos-bot"})["lookup"], "unreadable")
 
         base = {
             "authenticated_principal_id": "owner-1",
@@ -855,8 +871,29 @@ class TestExecCommissioningFixture(Base):
         self.assertFalse(stale["eligible"])
         self.assertEqual(stale["error_code"], "plan_revision_mismatch")
 
+        # Bypass 2a: a written `plan_rev: fake` line cannot override the real hash -> refused by Lean.
+        spoofed_revs = self.cf.extract_exact_plan_revisions("plan_rev: fake-rev\n\n" + issue_body)
+        self.assertEqual(spoofed_revs["plan_rev"], "")
+        spoofed_dec = decide_mandate_commission({**req, "base": {**base, "requested_plan_rev": spoofed_revs["plan_rev"]}})
+        self.assertFalse(spoofed_dec["eligible"])
+        self.assertEqual(spoofed_dec["error_code"], "missing_required_field")
+
+        # Bypass 2b: a missing section (`## Done when` removed) -> empty criteria_rev -> refused by Lean.
+        missing_sec_revs = self.cf.extract_exact_plan_revisions("## Goal\nG\n\n## Plan\nP\n\n## Delivery\nD\n")
+        self.assertEqual(missing_sec_revs["criteria_rev"], "")
+        missing_dec = decide_mandate_commission({**req, "base": {**base, "requested_criteria_rev": missing_sec_revs["criteria_rev"]}})
+        self.assertFalse(missing_dec["eligible"])
+        self.assertEqual(missing_dec["error_code"], "missing_required_field")
+
+        # Bypass 2c: `## ` inside a code fence does not end the section early.
+        fenced_body = "## Goal\nLine 1\n```md\n## Not a heading\n```\nLine 2\n\n## Plan\nP\n\n## Done when\nC\n\n## Delivery\nD\n"
+        fenced_revs_1 = self.cf.extract_exact_plan_revisions(fenced_body)
+        fenced_revs_2 = self.cf.extract_exact_plan_revisions(fenced_body.replace("Line 2", "Line 2 changed"))
+        self.assertNotEqual(fenced_revs_1["goal_rev"], fenced_revs_2["goal_rev"])
+        self.assertNotEqual(fenced_revs_1["plan_rev"], fenced_revs_2["plan_rev"])
+
         # Malformed comment block fails closed as lookup='unreadable'.
-        corrupt = self.cf.parse_mandate_issue_comments([{"id": 3, "author": "cos-bot", "body": "```fleet-mandate-event\n{bad json\n```"}], expected_comment_authors={"cos-bot"})
+        corrupt = self.cf.parse_mandate_issue_comments([{"id": 3, "author": "cos-bot", "created_at": "2026-12-25T03:00:00Z", "updated_at": "2026-12-25T03:00:00Z", "body": "```fleet-mandate-event\n{bad json\n```"}], expected_comment_authors={"cos-bot"})
         self.assertEqual(corrupt["lookup"], "unreadable")
         unr = decide_mandate_commission({**req, "lookup": corrupt["lookup"], "events": corrupt["events"]})
         self.assertFalse(unr["eligible"])
