@@ -2848,16 +2848,15 @@ class TestExecCommissioningFixture(Base):
                  mock.patch.object(self.cf, "_ensure_floor_settings", return_value=env_cli), \
                  mock.patch.object(self.cf, "check_floor_admission", return_value=None), \
                  mock.patch.object(self.cf, "check_priority_tier", return_value="production"), \
-                 mock.patch.object(self.cf, "uses_spire_land", return_value=False), \
                  mock.patch.object(self.cf, "floor_who", return_value="tester"), \
                  mock.patch.object(self.cf, "_resolve_signed_in_principal_oid", return_value="owner-1"), \
-                 mock.patch.object(self.cf, "build_exec_transport", side_effect=_make_tr), \
                  mock.patch.object(_fa, "build_exec_transport", side_effect=_make_tr), \
                  mock.patch.object(self.cf.subprocess, "run", side_effect=_fake_gh), \
                  mock.patch.dict(self.cw.H, {
                      "build_engine": lambda _r, _n, _s: (mock.Mock(), st, {}),
                      "read_brief": lambda _p, _in: "brief text",
                      "state_dir_path": lambda: st,
+                     "uses_spire_land": lambda _cfg, _r: False,
                  }), \
                  mock.patch.object(self.cw, "load_record", lambda _st, _w: None):
                 try:
