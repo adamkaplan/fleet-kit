@@ -122,24 +122,7 @@ class TestExecLifecycleReview(Base):
                 corrupt_copies = list(state_dir.glob("exec-pending-artifacts.json.corrupt.*"))
                 self.assertEqual(len(corrupt_copies), 1)
 
-                # 2. Permanent 404 drops immediately with one "full text not available" notice
-                sp2, _ = ec.prepare_direct_launch(
-                    role_name="policy-auditor", operation_id="op_d1_2", idempotency_key="idem_d1_2",
-                    repo="acme-org/widget-service", ref="main", brief_text="Test D1 perm.",
-                    deadline_epoch_s=1797876000, supervisor_delivery_target="supervisor-alpha",
-                )
-                w2 = client.submit(sp2, "direct:10:acme-owner:12:caller-alpha:9:idem_d1_2")["work_id"]
-                plat.complete_work(w2, terminal_state="done", proof_satisfied=True, summary="Perm fail.", artifact_path="gone.md", artifact_bytes=b"gone")
-                # Remove blob so GET returns 404 not_found (permanent error!)
-                plat.artifact_blobs.pop((w2, "gone.md"), None)
-                wakes.clear()
-                res2 = runner.tick(engine=_Eng(), env=env)
-                self.assertEqual(res2["acked"], [2])
-                # Permanent error should NOT remain queued for endless retries
-                pending_after = json.loads((state_dir / "exec-pending-artifacts.json").read_text(encoding="utf-8")) if (state_dir / "exec-pending-artifacts.json").exists() else {"pending": {}}
-                self.assertEqual(pending_after["pending"], {})
-
-                # 3. New wakes ALWAYS come BEFORE pending artifact retries, and at most 1 retry per tick
+                # 2. New wakes ALWAYS come BEFORE legacy pending artifact retries, and at most 1 retry per tick
                 rcpt1 = plat.receipts[("supervisor-alpha", 1)]
                 now_ts = int(time.time())
                 (state_dir / "exec-pending-artifacts.json").write_text(json.dumps({
@@ -148,7 +131,7 @@ class TestExecLifecycleReview(Base):
                         "res_retry_b": {"rcpt": rcpt1, "record": {"worker": "w-retry-b"}, "target": "chief-of-staff", "issue": None, "repo": None, "queued_at": now_ts - 60, "attempts": 1, "next_retry_at": now_ts - 1},
                     }
                 }), encoding="utf-8")
-                # Complete a brand-new work w4 (contiguous seq=3) so a new wake AND 2 pending retries are ready on the same tick
+                # Complete a brand-new work w4 (contiguous seq=2) so a new wake AND 2 pending retries are ready on the same tick
                 sp4, _ = ec.prepare_direct_launch(
                     role_name="policy-auditor", operation_id="op_d1_4", idempotency_key="idem_d1_4",
                     repo="acme-org/widget-service", ref="main", brief_text="Test D1 new wake.",
@@ -164,6 +147,26 @@ class TestExecLifecycleReview(Base):
                 # At most ONE retry executed on this tick (so 1 remains pending)
                 rem_pending = json.loads((state_dir / "exec-pending-artifacts.json").read_text(encoding="utf-8"))["pending"]
                 self.assertEqual(len(rem_pending), 1)
+
+                # 3. Permanent 404 holds ACK (#587) with ONE clear alarm, no automatic skip!
+                sp2, _ = ec.prepare_direct_launch(
+                    role_name="policy-auditor", operation_id="op_d1_2", idempotency_key="idem_d1_2",
+                    repo="acme-org/widget-service", ref="main", brief_text="Test D1 perm.",
+                    deadline_epoch_s=1797876000, supervisor_delivery_target="supervisor-alpha",
+                )
+                w2 = client.submit(sp2, "direct:10:acme-owner:12:caller-alpha:9:idem_d1_2")["work_id"]
+                plat.complete_work(w2, terminal_state="done", proof_satisfied=True, summary="Perm fail.", artifact_path="gone.md", artifact_bytes=b"gone")
+                # Remove blob so GET returns 404 not_found (permanent error!)
+                plat.artifact_blobs.pop((w2, "gone.md"), None)
+                wakes.clear()
+                res2 = runner.tick(engine=_Eng(), env=env)
+                self.assertEqual(res2["acked"], [])
+                self.assertEqual(len([w for w in wakes if "floor artifact alarm" in w]), 1)
+                # Second tick: still held, 0 duplicate alarms!
+                wakes.clear()
+                res2b = runner.tick(engine=_Eng(), env=env)
+                self.assertEqual(res2b["acked"], [])
+                self.assertEqual(len([w for w in wakes if "floor artifact alarm" in w]), 0)
 
     def test_d2_cancel_work_id_mismatch_missing_key_and_terminal_preservation(self):
         plat, base_url = self._start_platform()

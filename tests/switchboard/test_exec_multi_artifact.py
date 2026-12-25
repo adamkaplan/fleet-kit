@@ -345,25 +345,29 @@ class TestExecMultiArtifact(Base):
         runner = cf.ExecSupervisorRunner(str(state_dir), env=env)
         with mock.patch("fleetkit.exec_client.floor_adapter.default_azure_storage_token_provider", return_value=lambda: "SYNTH_TOKEN"):
             t1 = runner.tick(engine=FakeEng(), env=env)
-        self.assertEqual(t1["delivered"], 1)
-        self.assertEqual(sent[0][0], "req-lane")
-        self.assertIn("report.md", sent[0][1])
-        self.assertIn(f"commit={cb['artifact']['head_sha']}", sent[0][1])
-        self.assertIn(f"base={cb['artifact']['base_sha']}", sent[0][1])
+        # #587: candidate.bundle failed transiently (503) -> ACK held, 0 notices sent yet, report.md already saved locally!
+        self.assertEqual(t1["delivered"], 0)
+        self.assertEqual(len(sent), 0)
         # Pending artifacts file should contain ONLY candidate.bundle (not already-fetched report.md).
         pdoc = json.loads((state_dir / "exec-pending-artifacts.json").read_text(encoding="utf-8"))
         pent = pdoc["pending"][rcpt["result_id"]]
+        self.assertTrue(pent.get("ack_held"))
         self.assertEqual([a["path"] for a in pent["pending_artifacts"]], ["candidate.bundle"])
+        self.assertEqual(len(pent["saved_paths"]), 1)
 
-        # Tick 2: transient 503 clears -> Step 2 retries ONLY candidate.bundle and delivers follow-up!
+        # Tick 2: transient 503 clears -> retries ONLY candidate.bundle, saves it, sends 1 single notice with BOTH files & queues ACK!
         self.srv.fail_path_transient.clear()
         pent["next_retry_at"] = 0
         (state_dir / "exec-pending-artifacts.json").write_text(json.dumps(pdoc), encoding="utf-8")
         with mock.patch("fleetkit.exec_client.floor_adapter.default_azure_storage_token_provider", return_value=lambda: "SYNTH_TOKEN"):
-            runner.tick(engine=FakeEng(), env=env)
-        self.assertEqual(len(sent), 2)
-        self.assertEqual(sent[1][0], "req-lane")
-        self.assertIn("candidate.bundle", sent[1][1])
+            t2 = runner.tick(engine=FakeEng(), env=env)
+        self.assertEqual(t2["delivered"], 1)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0][0], "req-lane")
+        self.assertIn("report.md", sent[0][1])
+        self.assertIn("candidate.bundle", sent[0][1])
+        self.assertIn(f"commit={cb['artifact']['head_sha']}", sent[0][1])
+        self.assertIn(f"base={cb['artifact']['base_sha']}", sent[0][1])
 
 
 if __name__ == "__main__":

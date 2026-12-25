@@ -3094,6 +3094,17 @@ class TestExecCommissioningFixture(Base):
                 azure_token_provider=lambda: "tok",
             )
         self.assertEqual(cm_p.exception.code, "artifacts_environment_mismatch")
+        with self.assertRaises(TransportError) as cm_p2:
+            _fa.build_exec_queue_transport(
+                env={
+                    "CW_FLOOR_EXEC_QUEUE": "1",
+                    "CW_FLOOR_EXEC_QUEUE_URL": "https://example.queue.core.windows.net/cmd-f1-fleet",
+                    "CW_FLOOR_EXEC_BLOB_URL": "https://example.blob.core.windows.net/floor-f1-fleet",
+                    "CW_FLOOR_EXEC_ARTIFACTS_BLOB_URL": "https://example.blob.core.windows.net/floor-artifacts-stg",
+                },
+                azure_token_provider=lambda: "tok",
+            )
+        self.assertEqual(cm_p2.exception.code, "artifacts_environment_mismatch")
 
         # 2-4) Pending artifact retry + foreign-runner isolation + first error logged + saved before ACK
         st = Path(self._td.name) / "art-retry-587"
@@ -3208,26 +3219,40 @@ class TestExecCommissioningFixture(Base):
                  mock.patch.object(self.cf, "_cluster_known_agents", return_value={"cos"}), \
                  mock.patch.object(self.cf, "call_switchboard_v1", side_effect=lambda p, pay, **_k: (sends.append(pay), {"queued": "pane"})[1]), \
                  mock.patch.object(self.cf.sys, "stderr", stderr_buf):
-                # Tick 1: seq 1 first fetch fails (503 -> logged with transport_http_error, queued pending), seq 1 ACK queued
+                # Tick 1: seq 1 first fetch fails (503 -> logged with transport_http_error, ACK HELD, 0 notices, cursor stays 0!)
                 r1 = runner.tick(engine=None, env=env_s)
-                self.assertEqual(r1["delivered"], 1)
+                self.assertEqual(r1["delivered"], 0)
+                self.assertEqual(cur_doc["last_acked_seq"], 0)
+                self.assertEqual(len(sends), 0)
                 self.assertIn("transport_http_error", stderr_buf.getvalue())
-                # Tick 2: seq 1 ACK confirmed, seq 2 fetched immediately & saved BEFORE ACK!
-                r2 = runner.tick(engine=None, env=env_s)
-                self.assertEqual(r2["delivered"], 1)
-                self.assertEqual(seq2_saved_before_ack, [True])
-                # Tick 3: seq 2 ACK confirmed; ALL records are now ACK-confirmed, yet pending artifact for seq 1 MUST keep runner polling!
-                r3 = runner.tick(engine=None, env=env_s)
-                self.assertEqual(r3["enabled"], True)
-                self.assertTrue(runner._has_active_exec_works(source=env_s))
-                # Make seq 1 pending artifact due now and tick -> retries under cluster authority, succeeds, clears pending!
+                # Simulate daemon restart BEFORE backoff elapses: still 0 fetches, 0 ACKs, 0 notices!
+                runner.close()
+                runner = self.cf.ExecSupervisorRunner(st, env=env_s)
+                r1b = runner.tick(engine=None, env=env_s)
+                self.assertEqual(r1b["delivered"], 0)
+                self.assertEqual(art1_attempts[0], 1)
+                self.assertEqual(cur_doc["last_acked_seq"], 0)
+                self.assertEqual(len(sends), 0)
+                # Advance backoff -> Tick 2: seq 1 retries, saves report1 BEFORE ACK, sends 1 notice, queues seq 1 ACK!
                 pa_path = st / "exec-pending-artifacts.json"
                 pa_doc = json.loads(pa_path.read_text(encoding="utf-8"))
                 pa_doc["pending"][rcpt1["result_id"]]["next_retry_at"] = 0
                 pa_path.write_text(json.dumps(pa_doc), encoding="utf-8")
+                r2 = runner.tick(engine=None, env=env_s)
+                self.assertEqual(r2["delivered"], 1)
+                self.assertEqual(art1_attempts[0], 2)
+                self.assertEqual(len(sends), 1)
+                self.assertEqual(cur_doc["last_acked_seq"], 1)
+                # Tick 3: seq 1 ACK confirmed, seq 2 fetched immediately & saved BEFORE ACK, sends 1 notice, queues seq 2 ACK!
+                r3 = runner.tick(engine=None, env=env_s)
+                self.assertEqual(r3["delivered"], 1)
+                self.assertEqual(seq2_saved_before_ack, [True])
+                self.assertEqual(len(sends), 2)
+                self.assertEqual(cur_doc["last_acked_seq"], 2)
+                # Tick 4: seq 2 ACK confirmed!
                 r4 = runner.tick(engine=None, env=env_s)
                 self.assertEqual(r4["enabled"], True)
-                # Next tick: seq 1 pending cleared (only foreign entry remains) -> stops polling!
+                # Tick 5: all own receipts & artifacts done (only foreign entry remains) -> stops polling!
                 r5 = runner.tick(engine=None, env=env_s)
                 self.assertEqual(r5, {"enabled": False})
                 # Verify BOTH reports saved with exact bytes and recorded in exec-delivered-results.json
@@ -3238,3 +3263,49 @@ class TestExecCommissioningFixture(Base):
                 self.assertEqual(Path(jdoc[rcpt2["result_id"]]["artifact_paths"][0]).read_bytes(), rep2)
         finally:
             runner.close()
+
+    def test_read_saved_artifacts_shows_own_exec_results_path_and_scrubs_tokens(self):
+        """#588: fleet-switchboard read shows FleetKit's own saved exec-results report path unredacted,
+        while keeping scrub() strict for worker text, token-like artifact names, and external paths."""
+        import io
+        st = Path(self._td.name) / "read-scrub-588"
+        res_dir = st / "exec-results"
+        res_dir.mkdir(parents=True, exist_ok=True)
+        good_file = res_dir / "res_197c730af435b3438955d2b0_report.md"
+        good_file.write_text("# Clean report\n", encoding="utf-8")
+        tok = "ghp_1234567890abcdef1234567890abcdef1234"
+        tok_file = res_dir / f"res_197c730af435b3438955d2b0_{tok}.md"
+        tok_file.write_text("secret name\n", encoding="utf-8")
+        ext_file = st / f"{tok}.md"
+        ext_file.write_text("outside exec-results\n", encoding="utf-8")
+
+        formatted = json.loads(self.cf._format_saved_artifacts_for_read(
+            str(st), [str(good_file), str(tok_file), str(ext_file)],
+        ))
+        self.assertEqual(formatted[0], str(good_file))
+        self.assertNotIn(tok, formatted[1])
+        self.assertNotIn(tok, formatted[2])
+        # Worker text with a token-like string stays hidden via scrub()
+        scrubbed_summary = self.cf.scrub(f"summary: leaked {tok} here", 4000)
+        self.assertNotIn(tok, scrubbed_summary)
+        # End-to-end through the delivered-result readback path
+        (st / "exec-delivered-results.json").write_text(json.dumps({
+            "delivered": {
+                "res_197c730af435b3438955d2b0": {
+                    "worker": "w-read-588",
+                    "status": "done",
+                    "resolved_rev": "1" * 40,
+                    "summary": f"worker output {tok}",
+                    "artifact_paths": [str(good_file), str(tok_file)],
+                }
+            }
+        }), encoding="utf-8")
+        saved = self.cf._lookup_delivered_result_for_read(str(st), worker_name="w-read-588")
+        self.assertIsNotNone(saved)
+        out = io.StringIO()
+        with mock.patch.object(self.cf.sys, "stdout", out):
+            print(self.cf.scrub("summary: " + str(saved["summary"]), 4000))
+            print("saved_artifacts: " + self.cf._format_saved_artifacts_for_read(str(st), saved["artifact_paths"]))
+        text = out.getvalue()
+        self.assertIn(str(good_file), text)
+        self.assertNotIn(tok, text)

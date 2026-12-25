@@ -80,7 +80,7 @@ def build_exec_queue_transport(*, env=None, azure_token_provider=None, **kwargs)
     env_name = (source.get("CW_FLOOR_ENVIRONMENT") or source.get("FLOOR_ENVIRONMENT") or "").strip().lower()
     blob_is_stg = blob_url.rstrip("/").endswith("-stg")
     is_stg = (env_name == "staging") or blob_is_stg
-    is_prod = (env_name == "production") and not blob_is_stg
+    is_prod = (not blob_is_stg) and env_name in ("", "production")
     if artifacts_url:
         art_is_stg = artifacts_url.rstrip("/").endswith("-stg")
         if is_stg and not art_is_stg:
