@@ -1133,12 +1133,14 @@ theorem cancel_only_platform_cancelled_marks_cancelled (inp : CancelStepInput)
           · have hne : (ls != "admitted") = true := by simp [bne, hls]
             simp [decideCancelStep, hst, he, hne] at h
 
-/-- Absent/unknown lookup without a receipt ALWAYS yields statusWord `"unknown"`. -/
+/-- Absent/unavailable/unknown lookup (neither `"admitted"` nor `"rejected"`) without a receipt
+ALWAYS yields statusWord `"unknown"` and `isTerminal = false`. -/
 theorem observe_non_admitted_without_receipt_is_unknown (ls ps rts : String) (rps : Bool)
-    (hNe : ls ≠ "admitted") :
-    (decideObserveState { lookupStatus := ls, platformState := ps, hasReceipt := false, receiptTerminalState := rts, receiptProofSatisfied := rps }).statusWord = "unknown" := by
+    (hNe : ls ≠ "admitted") (hNotRej : ls ≠ "rejected") :
+    decideObserveState { lookupStatus := ls, platformState := ps, hasReceipt := false, receiptTerminalState := rts, receiptProofSatisfied := rps } =
+      { statusWord := "unknown", isTerminal := false } := by
   have hBne : (ls != "admitted") = true := bne_iff_ne.mpr hNe
-  simp [decideObserveState, hBne]
+  simp [decideObserveState, hBne, hNotRej]
 
 /-- A `"done"` receipt with `receiptProofSatisfied = false` NEVER yields `"finished"`. -/
 theorem observe_done_without_proof_is_failed (ls ps : String) :
