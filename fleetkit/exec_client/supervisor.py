@@ -615,6 +615,7 @@ class SupervisorLoop:
 
         # Step 0 (async cursor-backed transports only; no-op for HTTP):
         # Verify remote cursor supervisor + generation fencing, archive confirmed acks, and sync cursor.
+        remote_last_acked = None
         if hasattr(self.transport, "read_ack_cursor"):
             try:
                 cursor = self.transport.read_ack_cursor(self.supervisor_id)
@@ -643,10 +644,30 @@ class SupervisorLoop:
                         acked_seqs.append(seq)
                 self.store.sync_remote_cursor(self.owner, self.supervisor_id, remote_last_acked)
 
+        # Step 1a: For incremental Queue/Blob transports, never re-fetch receipts already saved in
+        # SupervisorReceiptStore, and fetch at most 1 new receipt per tick (strictly in seq order) so
+        # any backlog size makes steady progress within the tick budget.
+        known_seqs = {
+            int(e["receipt"]["seq"])
+            for e in self.store.pending_entries(self.owner, self.supervisor_id)
+            if isinstance(e.get("receipt"), dict) and "seq" in e["receipt"]
+        }
+        next_needed_seq = self.store.last_acked_seq(self.owner, self.supervisor_id) + 1
         try:
-            fetched, fetch_quarantined = self.transport.fetch_pending_receipts_with_quarantine(
-                supervisor_id=self.supervisor_id,
-            )
+            if getattr(self.transport, "_supports_incremental_fetch", False):
+                if next_needed_seq in known_seqs:
+                    fetched, fetch_quarantined = [], []
+                else:
+                    fetched, fetch_quarantined = self.transport.fetch_pending_receipts_with_quarantine(
+                        supervisor_id=self.supervisor_id,
+                        after_seq=remote_last_acked,
+                        skip_seqs=known_seqs,
+                        max_fetch=1,
+                    )
+            else:
+                fetched, fetch_quarantined = self.transport.fetch_pending_receipts_with_quarantine(
+                    supervisor_id=self.supervisor_id,
+                )
         except (TransportError, CodecError) as err:
             errors.append(getattr(err, "code", "transport_io_error"))
             return self._summary(0, 0, acked_seqs, errors, current_gen, queued_acks=queued_acks)

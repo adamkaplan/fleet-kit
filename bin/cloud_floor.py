@@ -3787,6 +3787,34 @@ class ExecSupervisorRunner:
         self._verified_kernel_key = None
         self._mandate_cancel_alerted = set()
         self._mandate_issue_cache = {}
+        self._cached_az_token_key = None
+        self._cached_az_token_provider = None
+        self._last_no_progress_log = None
+
+    def _get_cached_az_token_provider(self, source):
+        """Return an in-memory cached Azure storage token provider reused across ticks until near expiry."""
+        from fleetkit.exec_client import floor_adapter as _fa
+        az_cfg = (str(source.get("CW_AZURE_CONFIG_DIR") or "").strip() if isinstance(source, dict) else "") or None
+        fn = getattr(_fa, "default_azure_storage_token_provider", None)
+        key = (az_cfg, id(fn))
+        if self._cached_az_token_provider is None or self._cached_az_token_key != key:
+            self._cached_az_token_provider = fn(azure_config_dir=az_cfg) if callable(fn) else None
+            self._cached_az_token_key = key
+        return self._cached_az_token_provider
+
+    def _log_no_progress_rate_limited(self, next_seq, reason):
+        """Emit one clear stderr line when a tick made no progress despite waiting results (at most once per 60s per key)."""
+        now_m = time.monotonic()
+        key = (int(next_seq), str(reason or "unknown"))
+        prev = self._last_no_progress_log
+        if prev is not None and prev[0] == key and (now_m - prev[1]) < 60.0:
+            return
+        self._last_no_progress_log = (key, now_m)
+        print(
+            "exec_supervisor: tick made no progress with waiting results (next_seq=%d, reason=%s)"
+            % (int(next_seq), scrub(str(reason or "unknown"), 60)),
+            file=sys.stderr,
+        )
 
     def close(self):
         if self._lock_fd is not None:
@@ -3992,12 +4020,18 @@ class ExecSupervisorRunner:
             return {"enabled": True, "error": "tick_budget_exhausted", "delivered": 0, "acked": []}
         try:
             token_provider, auth_scheme = (_exec_http_token_and_scheme(source) if mode == "http" else (None, "bearer"))
+            tr_kwargs = {}
+            if mode == "queue":
+                az_tp = self._get_cached_az_token_provider(source)
+                if callable(az_tp):
+                    tr_kwargs["azure_token_provider"] = az_tp
             exec_transport = build_exec_transport(
                 token_provider=token_provider,
                 env=source,
                 auth_scheme=auth_scheme,
                 timeout_s=max(0.2, min(rem_s, tick_timeout_s)),
                 max_retries=0,
+                **tr_kwargs,
             )
             if not self._register_if_needed(exec_transport, engine):
                 return {"enabled": True, "disabled": True, "reason": self._disabled_reason, "delivered": 0, "acked": []}
@@ -4017,6 +4051,7 @@ class ExecSupervisorRunner:
             return {"enabled": True, "error": "tick_budget_exhausted", "delivered": 0, "acked": []}
 
         delivered_budget = [0]
+        no_progress_reason = [""]
         runner_self = self
         cos_agent = (D["H"].get("COS_AGENT") if isinstance(D["H"], dict) else None) or "chief-of-staff"
         use_cluster_relay = (switchboard_authority(source) == "cluster")
@@ -4076,8 +4111,12 @@ class ExecSupervisorRunner:
         pending_art_doc, pending_art_path = self._load_pending_artifacts()
         runner_env_name = (str(source.get("CW_FLOOR_ENVIRONMENT") or "").strip() or "production")
 
-        def _short_artifact_transport(deadline):
-            rem_fetch = min(_EXEC_ARTIFACT_FETCH_TIMEOUT_S, deadline - time.monotonic(), tick_deadline - time.monotonic())
+        def _short_artifact_transport(deadline, *, allow_first=False):
+            rem_tick = (tick_deadline - time.monotonic())
+            if allow_first and rem_tick < _EXEC_ARTIFACT_FETCH_TIMEOUT_S:
+                rem_fetch = min(_EXEC_ARTIFACT_FETCH_TIMEOUT_S, max(0.0, deadline - time.monotonic()))
+            else:
+                rem_fetch = min(_EXEC_ARTIFACT_FETCH_TIMEOUT_S, deadline - time.monotonic(), rem_tick)
             if rem_fetch <= 0.05:
                 return None
             # Reuse the already-constructed exec_transport's token provider (avoids re-running `az` inline).
@@ -4094,12 +4133,16 @@ class ExecSupervisorRunner:
 
         def deliver_fn(rcpt):
             # Order is always: verify reachable recipient (fail closed if relay down or unknown),
-            # fetch verified artifact (best-effort, short timeout, non-blocking),
+            # fetch verified artifact (hold ACK until all non-omitted files verify),
             # save result durably FIRST (notice_sent=False), send notice, mark notice_sent=True,
             # persist work_id onto cloud record, then return disposition so SupervisorLoop ACKs.
             if (not use_cluster_relay) and (engine is None or not hasattr(engine, "send")):
+                no_progress_reason[0] = "no_engine"
                 return ""
-            if delivered_budget[0] >= max_per_tick or time.monotonic() >= tick_deadline:
+            # Always allow at least 1 contiguous result to be delivered per tick once fetched;
+            # subsequent results in the same tick stop when tick_deadline or max_per_tick is reached.
+            if delivered_budget[0] >= max_per_tick or (delivered_budget[0] > 0 and time.monotonic() >= tick_deadline):
+                no_progress_reason[0] = "tick_budget_exhausted"
                 return ""
             rid = str(rcpt.get("result_id") or "")
             if not rid:
@@ -4122,6 +4165,7 @@ class ExecSupervisorRunner:
             # require a real known recipient (or known CoS fallback) before writing journal or sending.
             primary_target = _resolve_target(reports_to)
             if not primary_target:
+                no_progress_reason[0] = "recipient_unresolved"
                 return ""
 
             saved_paths = []
@@ -4184,10 +4228,12 @@ class ExecSupervisorRunner:
                             hold_entry["alarm_sent"] = True
                             pending_art_doc["pending"][rid] = hold_entry
                             runner_self._save_pending_artifacts(pending_art_doc, pending_art_path)
+                    no_progress_reason[0] = "artifact_ack_held_exhausted"
                     return ""
 
                 # Backoff window not yet elapsed (survives daemon restarts via exec-pending-artifacts.json).
                 if hold_entry is not None and now_s < int(hold_entry.get("next_retry_at") or 0):
+                    no_progress_reason[0] = "artifact_ack_held_backoff"
                     return ""
 
                 prev_saved = [
@@ -4206,8 +4252,13 @@ class ExecSupervisorRunner:
                     arts_to_fetch = list(arts)
 
                 fetch_errors = []
-                inline_fetch_deadline = time.monotonic() + min(_EXEC_ARTIFACT_FETCH_TIMEOUT_S, max(0.0, tick_deadline - time.monotonic()))
-                art_tr = _short_artifact_transport(inline_fetch_deadline) if time.monotonic() < inline_fetch_deadline else None
+                allow_first_fetch = (delivered_budget[0] == 0)
+                inline_fetch_deadline = time.monotonic() + (
+                    _EXEC_ARTIFACT_FETCH_TIMEOUT_S
+                    if allow_first_fetch
+                    else min(_EXEC_ARTIFACT_FETCH_TIMEOUT_S, max(0.0, tick_deadline - time.monotonic()))
+                )
+                art_tr = _short_artifact_transport(inline_fetch_deadline, allow_first=allow_first_fetch) if time.monotonic() < inline_fetch_deadline else None
                 if art_tr is not None:
                     multi_res = fetch_and_save_all_receipt_artifacts(
                         transport=art_tr,
@@ -4276,6 +4327,7 @@ class ExecSupervisorRunner:
                         "alarm_sent": alarm_sent,
                     }
                     runner_self._save_pending_artifacts(pending_art_doc, pending_art_path)
+                    no_progress_reason[0] = "artifact_ack_held:" + first_err
                     return ""
 
                 # All non-omitted files are now saved & verified: clear any prior hold entry.
@@ -4322,6 +4374,7 @@ class ExecSupervisorRunner:
             except OSError as err:
                 journal_doc["delivered"].pop(rid, None)
                 print("exec_supervisor: failed to persist delivered journal for %s (%s)" % (scrub(rid, 40), type(err).__name__), file=sys.stderr)
+                no_progress_reason[0] = "journal_write_failed"
                 return ""
 
             if disp == "escalated":
@@ -4424,6 +4477,21 @@ class ExecSupervisorRunner:
                         pass
                 return {"enabled": True, "disabled": True, "error": "invalid_delivery_disposition", "delivered": 0, "acked": []}
             return {"enabled": True, "error": err_code, "delivered": 0, "acked": []}
+
+        # Rate-limited diagnostic whenever a tick ends with 0 progress despite waiting results.
+        if (
+            int(summary.get("delivered") or 0) == 0
+            and not (summary.get("acked") or [])
+            and not (summary.get("queued_acks") or [])
+            and not (summary.get("errors") or [])
+        ):
+            try:
+                waiting = receipt_store.pending_entries(self.owner, self.supervisor_id)
+            except Exception:
+                waiting = []
+            if waiting or int(summary.get("fetched") or 0) > 0:
+                next_seq_wait = receipt_store.last_acked_seq(self.owner, self.supervisor_id) + 1
+                self._log_no_progress_rate_limited(next_seq_wait, no_progress_reason[0] or "no_contiguous_next_seq")
 
         # Step 2: Pending artifact retries come AFTER new wakes, at most ONE per tick,
         # guarded per entry so damaged fields or kernel/network/disk errors never raise out of tick().

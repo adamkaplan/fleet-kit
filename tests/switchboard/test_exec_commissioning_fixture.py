@@ -3309,3 +3309,132 @@ class TestExecCommissioningFixture(Base):
         text = out.getvalue()
         self.assertIn(str(good_file), text)
         self.assertNotIn(tok, text)
+
+    def test_backlog_incremental_fetch_token_cache_and_rate_limited_no_progress_log(self):
+        """#580 backlog/tick-progress fix:
+        1) default_azure_storage_token_provider caches token in memory until refresh_margin_s before expiry & invalidates on demand.
+        2) Already-saved receipts in SupervisorReceiptStore are NEVER re-fetched from Azure Blob.
+        3) With backlog > 1 and tick_deadline already elapsed after fetching, at least 1 result still delivers & ACKs per tick in order.
+        4) Ticks ending with 0 progress despite waiting results log one clear rate-limited line with reason."""
+        import base64, io, re as _re, types
+        import fleetkit.exec_client.floor_adapter as _fa
+        from fleetkit.exec_client.codec import blob_receipt_path, compute_result_id
+        from fleetkit.exec_client.queue_transport import ExecQueueBlobTransport, default_azure_storage_token_provider
+
+        # 1) Token provider memory cache + expiry refresh + invalidate
+        fake_now = [1000.0]
+        az_calls = [0]
+        def _fake_az(argv, **_kw):
+            az_calls[0] += 1
+            return types.SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps({"accessToken": f"tok-{az_calls[0]}", "expires_on": int(fake_now[0] + 3600)}),
+            )
+        tp = default_azure_storage_token_provider(runner=_fake_az, refresh_margin_s=300.0, clock=lambda: fake_now[0])
+        self.assertEqual(tp(), "tok-1")
+        fake_now[0] += 1800.0  # 30 min later -> still cached!
+        self.assertEqual(tp(), "tok-1")
+        self.assertEqual(az_calls[0], 1)
+        fake_now[0] += 1600.0  # within 300s of expiry -> refreshes!
+        self.assertEqual(tp(), "tok-2")
+        self.assertEqual(az_calls[0], 2)
+        tp.invalidate()
+        self.assertEqual(tp(), "tok-3")
+        self.assertEqual(az_calls[0], 3)
+
+        # 2-4) Incremental fetch + skip already-saved + progress even after tick_deadline + rate-limited no-progress log
+        st = Path(self._td.name) / "backlog-580"
+        (st / "cloud").mkdir(parents=True, exist_ok=True)
+        env_b = {
+            "CW_FLOOR_EXEC_OWNER": "owner-b",
+            "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-backlog",
+            "CW_FLOOR_ENVIRONMENT": "production",
+            "CW_FLOOR_EXEC_QUEUE_URL": "https://example.queue.core.windows.net/cmd-f1-fleet",
+            "CW_FLOOR_EXEC_BLOB_URL": "https://example.blob.core.windows.net/floor-f1-fleet",
+            "CW_FLOOR_EXEC_TICK_TIMEOUT_S": "0.5",
+        }
+        rcpts = {}
+        for seq in (1, 2, 3):
+            wid = f"wrk_b_{seq}"
+            sha = f"{seq:02x}" * 32
+            r = {
+                "schema": "workspec.result.v1",
+                "result_id": compute_result_id(wid, seq, "done", sha),
+                "work_id": wid, "operation_id": f"op-{seq}", "idempotency_key": f"c-b-{seq:04d}",
+                "origin": "direct", "owner": "owner-b", "parent_work_id": "",
+                "supervisor_id": "sup-backlog", "supervisor_generation": 1, "seq": seq,
+                "terminal_state": "done", "consumed": True, "client_label": "mnd-b.v1", "resolved_rev": f"{seq}" * 40,
+                "proof": {"requirement": "turn_evidence", "satisfied": True, "evidence_sha256": sha, "landed_sha": ""},
+                "artifacts": [], "error_code": "", "summary": f"Result {seq}",
+            }
+            rcpts[blob_receipt_path("sup-backlog", seq)] = r
+            (st / "cloud" / f"w-b-{seq}.json").write_text(json.dumps({
+                "worker": f"w-b-{seq}", "backend": "floor", "exec_transport": "queue",
+                "exec_owner": "owner-b", "exec_supervisor_id": "sup-backlog", "exec_environment": "production",
+                "work_id": "", "exec_idempotency_key": f"c-b-{seq:04d}", "repo": REPO_NAME, "issue": 580, "reports_to": "cos",
+            }), encoding="utf-8")
+
+        cur_doc = {"schema": "workspec.cursor.v1", "supervisor_id": "sup-backlog", "active_generation": 1, "last_acked_seq": 0, "updated_at": "", "updated_epoch_s": 0}
+        blob_fetches = []
+        sends = []
+        known_agents = [set()]  # Start empty to trigger no-progress log!
+
+        def _fake_http(method, url, *, body=None, headers=None, **_kw):
+            if method == "GET" and "/work/cursors/" in url:
+                return 200, json.dumps(cur_doc).encode("utf-8")
+            if method == "GET" and "restype=container" in url and "comp=list" in url:
+                blobs = "".join(f"<Blob><Name>{p}</Name></Blob>" for p in sorted(rcpts))
+                return 200, f'<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs>{blobs}</Blobs><NextMarker /></EnumerationResults>'.encode("utf-8")
+            for p, r in rcpts.items():
+                if method == "GET" and p in url:
+                    blob_fetches.append(r["seq"])
+                    return 200, json.dumps(r).encode("utf-8")
+            if method == "POST" and "/messages" in url:
+                m = _re.search(rb"<MessageText>([^<]+)</MessageText>", body or b"")
+                msg = json.loads(base64.b64decode(m.group(1)).decode("utf-8"))
+                if "seq" in msg:
+                    cur_doc["last_acked_seq"] = max(cur_doc["last_acked_seq"], int(msg["seq"]))
+                return 201, b""
+            raise AssertionError(f"unexpected HTTP {method} {url}")
+
+        def _make_tr(**kw):
+            t = ExecQueueBlobTransport(
+                queue_url="https://example.queue.core.windows.net/cmd-f1-fleet",
+                blob_url="https://example.blob.core.windows.net/floor-f1-fleet",
+                azure_token_provider=lambda: "tok-test",
+                timeout_s=float(kw.get("timeout_s") or 5.0),
+                max_retries=0,
+            )
+            t._http_once = _fake_http
+            return t
+
+        stderr_buf = io.StringIO()
+        runner = self.cf.ExecSupervisorRunner(st, env=env_b)
+        try:
+            with mock.patch.object(_fa, "build_exec_transport", side_effect=_make_tr), \
+                 mock.patch.object(self.cf, "switchboard_authority", return_value="cluster"), \
+                 mock.patch.object(self.cf, "_cluster_known_agents", side_effect=lambda *_a, **_k: known_agents[0]), \
+                 mock.patch.object(self.cf, "call_switchboard_v1", side_effect=lambda p, pay, **_k: (sends.append(pay), {"queued": "pane"})[1]), \
+                 mock.patch.object(self.cf.sys, "stderr", stderr_buf):
+                # Tick 1: fetches ONLY seq 1 (max_fetch=1), recipient unresolved -> 0 delivered, logs 1 clear line!
+                r1 = runner.tick(engine=None, env=env_b)
+                self.assertEqual(r1["delivered"], 0)
+                self.assertEqual(blob_fetches, [1])
+                self.assertEqual(stderr_buf.getvalue().count("tick made no progress with waiting results"), 1)
+                self.assertIn("recipient_unresolved", stderr_buf.getvalue())
+                # Tick 2: seq 1 ALREADY saved -> 0 blob fetches, AND no-progress log is rate-limited (still count=1)!
+                r2 = runner.tick(engine=None, env=env_b)
+                self.assertEqual(r2["delivered"], 0)
+                self.assertEqual(blob_fetches, [1])
+                self.assertEqual(stderr_buf.getvalue().count("tick made no progress with waiting results"), 1)
+                # Now recipient is known -> drain all 3 strictly in order, fetching each blob AT MOST ONCE!
+                known_agents[0] = {"cos"}
+                for _ in range(8):
+                    res = runner.tick(engine=None, env=env_b)
+                    if res == {"enabled": False}:
+                        break
+                self.assertEqual(cur_doc["last_acked_seq"], 3)
+                self.assertEqual(len(sends), 3)
+                self.assertEqual(blob_fetches, [1, 2, 3])  # each blob fetched EXACTLY ONCE!
+        finally:
+            runner.close()
