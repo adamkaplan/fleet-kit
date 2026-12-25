@@ -4060,6 +4060,7 @@ class ExecSupervisorRunner:
             journal_doc["delivered"][rid] = {
                 "disposition": disp,
                 "work_id": str(rcpt.get("work_id") or ""),
+                "idempotency_key": str(rcpt.get("idempotency_key") or (record or {}).get("exec_idempotency_key") or ""),
                 "worker": str((record or {}).get("worker") or ""),
                 "seq": int(rcpt.get("seq") or 0),
                 "target": primary_target,
@@ -4079,15 +4080,17 @@ class ExecSupervisorRunner:
                 journal_doc["delivered"].pop(rid, None)
                 print("exec_supervisor: failed to persist delivered journal for %s (%s)" % (scrub(rid, 40), type(err).__name__), file=sys.stderr)
                 return ""
-            # Persist work_id onto the cloud record when learned from a delivered receipt so finished queue jobs are skipped by work_id.
+            # Persist work_id onto the cloud record when learned from a delivered receipt so finished queue jobs carry work_id.
             rcpt_wid = str(rcpt.get("work_id") or "").strip()
             rec_worker = str((record or {}).get("worker") or "").strip()
             if rcpt_wid and rec_worker and not str((record or {}).get("work_id") or "").strip():
                 rec_path = os.path.join(runner_self.state_dir, "cloud", rec_worker + ".json")
                 if os.path.isfile(rec_path):
                     try:
-                        updated_rec = dict(record, work_id=rcpt_wid)
-                        _write_private(rec_path, json.dumps(updated_rec, sort_keys=True))
+                        disk_rec = _read_safe_json_obj(rec_path, max_bytes=65536)
+                        if isinstance(disk_rec, dict) and not str(disk_rec.get("work_id") or "").strip():
+                            disk_rec["work_id"] = rcpt_wid
+                            _write_private(rec_path, json.dumps(disk_rec, sort_keys=True))
                     except OSError:
                         pass
 
@@ -4440,9 +4443,10 @@ class ExecSupervisorRunner:
                 noticed.append({"worker": worker_name, "idempotency_key": idem_key, "error_code": err_code})
         return noticed
 
-    def _confirmed_acked_work_ids(self):
-        """Return the set of work_ids whose terminal result is BOTH saved locally in
-        exec-delivered-results.json AND ACK-confirmed by the remote cursor (seq <= last_acked_seq)."""
+    def _confirmed_acked_keys(self):
+        """Return `(confirmed_work_ids, confirmed_idem_keys)` for terminal results that are BOTH
+        saved locally in exec-delivered-results.json AND ACK-confirmed by the remote cursor
+        (`seq <= last_acked_seq`). Never matches by worker name (which can be reused)."""
         from fleetkit.exec_client import SupervisorReceiptStore
         store_path = os.path.join(self.state_dir, EXEC_SUPERVISOR_RECEIPTS_FILENAME)
         confirmed_seq = 0
@@ -4452,16 +4456,20 @@ class ExecSupervisorRunner:
             except Exception:
                 confirmed_seq = 0
         confirmed_wids = set()
+        confirmed_idems = set()
         delivered_doc = _read_safe_json_obj(os.path.join(self.state_dir, "exec-delivered-results.json"), max_bytes=2 * 1024 * 1024)
         if isinstance(delivered_doc, dict) and isinstance(delivered_doc.get("delivered"), dict):
             for ent in delivered_doc["delivered"].values():
                 if isinstance(ent, dict) and str(ent.get("status") or "") in _TERMINAL_DELIVERED_STATES:
                     wid_done = str(ent.get("work_id") or "").strip()
+                    idem_done = str(ent.get("idempotency_key") or "").strip()
                     seq_done = int(ent.get("seq") or 0)
-                    if wid_done and seq_done > 0 and (confirmed_seq == 0 or seq_done <= confirmed_seq):
-                        if confirmed_seq > 0:
+                    if confirmed_seq > 0 and seq_done > 0 and seq_done <= confirmed_seq:
+                        if wid_done:
                             confirmed_wids.add(wid_done)
-        return confirmed_wids
+                        if idem_done:
+                            confirmed_idems.add(idem_done)
+        return confirmed_wids, confirmed_idems
 
     def _has_active_exec_works(self, source=None):
         """True iff at least one exec_transport=queue/http record belonging to THIS runner's
@@ -4478,7 +4486,7 @@ class ExecSupervisorRunner:
         records_dir = os.path.join(self.state_dir, "cloud")
         if not os.path.isdir(records_dir):
             return False
-        confirmed_wids = self._confirmed_acked_work_ids()
+        confirmed_wids, confirmed_idems = self._confirmed_acked_keys()
         delivered_doc = _read_safe_json_obj(os.path.join(self.state_dir, "exec-delivered-results.json"), max_bytes=2 * 1024 * 1024)
         delivered_map = delivered_doc.get("delivered") if isinstance(delivered_doc, dict) and isinstance(delivered_doc.get("delivered"), dict) else {}
         for fname in os.listdir(records_dir):
@@ -4494,7 +4502,7 @@ class ExecSupervisorRunner:
             if str(rec.get("exec_cancel_state") or "") in ("cancelled", "terminal_preserved"):
                 continue
             rec_wid = str(rec.get("work_id") or "").strip()
-            if rec_wid and rec_wid in confirmed_wids:
+            if (rec_wid and rec_wid in confirmed_wids) or (idem_key and idem_key in confirmed_idems):
                 continue
             return True
         return False
@@ -4515,7 +4523,7 @@ class ExecSupervisorRunner:
             return []
         # Skip ONLY records whose terminal result is BOTH saved AND ACK-confirmed by the cursor
         # (if no receipt store exists yet, fall back to saved terminal status only when confirmed_seq > 0).
-        terminal_work_ids = self._confirmed_acked_work_ids()
+        terminal_work_ids, terminal_idem_keys = self._confirmed_acked_keys()
         if not os.path.isfile(os.path.join(self.state_dir, EXEC_SUPERVISOR_RECEIPTS_FILENAME)):
             # Backward-compatible for unit tests without a SupervisorReceiptStore file:
             delivered_doc = _read_safe_json_obj(os.path.join(self.state_dir, "exec-delivered-results.json"), max_bytes=2 * 1024 * 1024)
@@ -4523,8 +4531,11 @@ class ExecSupervisorRunner:
                 for ent in delivered_doc["delivered"].values():
                     if isinstance(ent, dict) and str(ent.get("status") or "") in _TERMINAL_DELIVERED_STATES:
                         wid_done = str(ent.get("work_id") or "").strip()
+                        idem_done = str(ent.get("idempotency_key") or "").strip()
                         if wid_done:
                             terminal_work_ids.add(wid_done)
+                        if idem_done:
+                            terminal_idem_keys.add(idem_done)
         authors_raw = (source.get("CW_MANDATE_COMMENT_AUTHORS") or "").strip()
         allowed_authors = {a.strip() for a in authors_raw.split(",") if a.strip()} if authors_raw else None
         gh_bin = (source.get("CW_GH_BIN") or "gh").strip() or "gh"
@@ -4550,7 +4561,8 @@ class ExecSupervisorRunner:
             if str(rec.get("exec_cancel_state") or "") in ("cancelled", "terminal_preserved"):
                 continue
             rec_wid = str(rec.get("work_id") or "").strip()
-            if rec_wid and rec_wid in terminal_work_ids:
+            rec_idem = str(rec.get("exec_idempotency_key") or "").strip()
+            if (rec_wid and rec_wid in terminal_work_ids) or (rec_idem and rec_idem in terminal_idem_keys):
                 continue
             try:
                 if provider is not None:

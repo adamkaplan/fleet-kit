@@ -8898,12 +8898,17 @@ def cloud_watch_tick(engine, discovery):
 
 
 def exec_supervisor_tick(engine, discovery):
-    """Opt-in generic execution supervisor tick (`CW_FLOOR_EXEC_HTTP=1`): bounded, exclusively locked, never blocks other delivery."""
-    if (os.environ.get("CW_FLOOR_EXEC_HTTP") or "").strip().lower() not in ("1", "true", "yes"):
+    """Opt-in generic execution supervisor tick (`CW_FLOOR_EXEC_HTTP=1`, `CW_FLOOR_EXEC_QUEUE=1`,
+    or per-launch mandate records in `state_dir/cloud/`): bounded, exclusively locked, never blocks other delivery."""
+    http_on = (os.environ.get("CW_FLOOR_EXEC_HTTP") or "").strip().lower() in ("1", "true", "yes")
+    queue_on = (os.environ.get("CW_FLOOR_EXEC_QUEUE") or "").strip().lower() in ("1", "true", "yes")
+    sd = state_dir_path()
+    has_cloud_dir = os.path.isdir(os.path.join(str(sd), "cloud"))
+    if not (http_on or queue_on or has_cloud_dir):
         return {"enabled": False}
     cloud = load_module("cloud_worker").bind(globals())
     if hasattr(cloud, "cloud_floor"):
-        return cloud.cloud_floor.exec_supervisor_tick(state_dir_path(), engine)
+        return cloud.cloud_floor.exec_supervisor_tick(sd, engine)
     return {"enabled": False}
 
 
@@ -23554,7 +23559,7 @@ USE_ENSURE_PATIENCE = 2.0  # seconds a command waits for a daemon it started; th
 # ------------------------------------------------------------ the daemon on use
 
 def ensure_on_use(spawn=subprocess.Popen, patience=None, sleep=time.sleep, state_dir=None):
-    if not ENSURE_ON_USE or fault("no-ensure-on-use"):
+    if not ENSURE_ON_USE or fault("no-ensure-on-use") or (os.environ.get("FLEET_SWITCHBOARD_NO_DAEMON") or "").strip().lower() in ("1", "true", "yes"):
         return None
     try:
         load_config()

@@ -2338,3 +2338,89 @@ class TestExecCommissioningFixture(Base):
             self.assertEqual(store2.last_acked_seq("owner-1", "sup-laptop-main"), 4)
             self.assertEqual(deliveries, [4])
             self.assertEqual(len(ack_posts), 1)
+
+        # Item (c): Real end-to-end queue flow: record launched by queue with work_id="" ->
+        # ExecSupervisorRunner.tick() delivers receipt (persists work_id onto cloud/<worker>.json AND
+        # idempotency_key into exec-delivered-results.json) -> cursor confirmed -> next tick() returns
+        # {"enabled": False} WITHOUT removing the cloud record (and 0 extra HTTP/gh calls)!
+        e2e_state = Path(self._td.name) / "e2e-empty-wid-stop-state"
+        (e2e_state / "cloud").mkdir(parents=True, exist_ok=True)
+        e2e_rec_path = e2e_state / "cloud" / "w-q-done.json"
+        e2e_rec_path.write_text(json.dumps({
+            "worker": "w-q-done", "backend": "floor", "exec_transport": "queue",
+            "exec_owner": "owner-1", "exec_supervisor_id": "sup-laptop-main", "exec_environment": "production",
+            "work_id": "", "exec_idempotency_key": "c-0000000000000004",
+            "exec_client_label": "mnd-c3.v4", "exec_mandate_repo": "acme-org/proj", "exec_mandate_issue": 42,
+            "issue": 42, "repo": REPO_NAME, "reports_to": "floor-landing-design",
+        }), encoding="utf-8")
+        e2e_env = {
+            "CW_FLOOR_EXEC_OWNER": "owner-1",
+            "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-laptop-main",
+            "CW_FLOOR_ENVIRONMENT": "production",
+            "CW_FLOOR_EXEC_QUEUE_URL": "https://example.queue.core.windows.net/cmd-prod",
+            "CW_FLOOR_EXEC_BLOB_URL": "https://example.blob.core.windows.net/floor-prod",
+        }
+        e2e_remote_cursor = {"last_acked_seq": 3, "active_generation": 1}
+        e2e_http_calls = []
+
+        def _fake_http_e2e(method, url, *, body=None, headers=None, **_kw):
+            e2e_http_calls.append((method, url))
+            if method == "GET" and "/work/cursors/" in url:
+                return 200, json.dumps({
+                    "schema": "workspec.cursor.v1", "supervisor_id": "sup-laptop-main",
+                    "active_generation": 1, "last_acked_seq": e2e_remote_cursor["last_acked_seq"],
+                    "updated_at": "2026-12-25T07:00:00Z", "updated_epoch_s": 1900000400,
+                }).encode("utf-8")
+            if method == "GET" and "restype=container" in url and "comp=list" in url:
+                p4 = blob_receipt_path("sup-laptop-main", 4)
+                return 200, f'<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs><Blob><Name>{p4}</Name></Blob></Blobs><NextMarker /></EnumerationResults>'.encode("utf-8")
+            if method == "GET" and blob_receipt_path("sup-laptop-main", 4) in url:
+                return 200, json.dumps(_make_rcpt(4)).encode("utf-8")
+            if method == "GET" and "/work/by-key/" in url:
+                return 404, b""
+            if method == "POST" and "/messages" in url:
+                return 201, b""
+            raise AssertionError(f"unexpected HTTP {method} {url}")
+
+        class _OkEngine:
+            def send(self, sender, target, text, **kw):
+                return {"sent": True}
+
+        import fleetkit.exec_client.floor_adapter as _fa
+        orig_bet = _fa.build_exec_transport
+        orig_rrb = self.cf.D["read_records_bounded"]
+
+        def _make_e2e_tr(**_kw):
+            t = ExecQueueBlobTransport(
+                queue_url="https://example.queue.core.windows.net/cmd-prod",
+                blob_url="https://example.blob.core.windows.net/floor-prod",
+                azure_token_provider=lambda: "tok-e2e",
+            )
+            t._http_once = _fake_http_e2e
+            return t
+
+        _fa.build_exec_transport = _make_e2e_tr
+        self.cf.D["read_records_bounded"] = lambda sd: {
+            "records": [json.loads(p.read_text(encoding="utf-8")) for p in sorted((Path(sd) / "cloud").glob("*.json"))]
+        }
+        r_e2e = self.cf.ExecSupervisorRunner(e2e_state, env=e2e_env)
+        try:
+            # Tick 1: delivers seq=4, persists work_id='wrk-4' onto cloud/w-q-done.json, sends ACK (cursor still 3 -> still active)
+            s_t1 = r_e2e.tick(engine=_OkEngine(), env=e2e_env)
+            self.assertTrue(s_t1["enabled"])
+            updated_disk = json.loads(e2e_rec_path.read_text(encoding="utf-8"))
+            self.assertEqual(updated_disk["work_id"], "wrk-4")
+            self.assertTrue(r_e2e._has_active_exec_works(source=e2e_env))  # cursor still 3 -> still active!
+            # Tick 2: remote cursor advances to 4 -> ACK confirmed!
+            e2e_remote_cursor["last_acked_seq"] = 4
+            s_t2 = r_e2e.tick(engine=_OkEngine(), env=e2e_env)
+            self.assertTrue(s_t2["enabled"])
+            # Tick 3 (WITHOUT removing cloud/w-q-done.json!): polling stops -> enabled=False, 0 HTTP calls!
+            e2e_http_calls.clear()
+            s_t3 = r_e2e.tick(engine=_OkEngine(), env=e2e_env)
+            self.assertEqual(s_t3, {"enabled": False})
+            self.assertEqual(e2e_http_calls, [])
+        finally:
+            r_e2e.close()
+            _fa.build_exec_transport = orig_bet
+            self.cf.D["read_records_bounded"] = orig_rrb
