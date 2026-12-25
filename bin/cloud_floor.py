@@ -448,11 +448,15 @@ def _exec_http_token_and_scheme(env=None):
         return (lambda p=auth_path: _extract_switchboard_secret(_read_private_token_file(p, "CW_SWITCHBOARD_AUTH_FILE"))), (explicit_scheme or "switchboard")
     raise D["Refusal"]("CW_FLOOR_TOKEN_FILE is not set in the private settings; nothing was sent")
 
-def _verify_exec_kernel(binary=None, expected_sha256=None):
+def _verify_exec_kernel(binary=None, expected_sha256=None, require_pin=None):
     """Verify the compiled Lean `fleet-generic-exec-kernel` exists, matches any pin, and answers RPC before sending anything."""
     from fleetkit.core.kernel_client import KernelError
     from fleetkit.exec_client.kernel import decide_admission_step, resolve_exec_kernel_bin
     try:
+        if require_pin is not None and str(require_pin).strip().lower() in ("1", "true", "yes"):
+            eff_sha = (expected_sha256 or os.environ.get("FLEET_EXEC_KERNEL_SHA256") or "").strip()
+            if not eff_sha:
+                raise KernelError("FLEET_EXEC_KERNEL_REQUIRE_PIN=1 requires FLEET_EXEC_KERNEL_SHA256 to be set")
         resolved = resolve_exec_kernel_bin(binary=binary, expected_sha256=expected_sha256)
         probe_sha = "0" * 64
         dec = decide_admission_step(
@@ -3937,7 +3941,11 @@ class ExecSupervisorRunner:
         )
         if self._verified_kernel_key != kernel_key:
             try:
-                _verify_exec_kernel()
+                _verify_exec_kernel(
+                    binary=kernel_key[0] or None,
+                    expected_sha256=kernel_key[1] or None,
+                    require_pin=kernel_key[2] or None,
+                )
                 self._verified_kernel_key = kernel_key
                 self._kernel_error_reported = False
             except Exception as err:
@@ -4256,7 +4264,11 @@ class ExecSupervisorRunner:
             return disp
 
         # Step 1: New wakes ALWAYS go first!
-        receipt_store = SupervisorReceiptStore(os.path.join(self.state_dir, EXEC_SUPERVISOR_RECEIPTS_FILENAME))
+        receipt_store = SupervisorReceiptStore(
+            os.path.join(self.state_dir, EXEC_SUPERVISOR_RECEIPTS_FILENAME),
+            binary=kernel_key[0] or None,
+            expected_sha256=kernel_key[1] or None,
+        )
         try:
             with SupervisorLoop(
                 transport=exec_transport,

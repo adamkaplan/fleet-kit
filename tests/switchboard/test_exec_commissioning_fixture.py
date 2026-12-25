@@ -3011,6 +3011,25 @@ class TestExecCommissioningFixture(Base):
                 fake_lib.mode = "missing"
                 res_missing = self.cf.exec_supervisor_tick(st, engine=None, env=None)
                 self.assertIsInstance(res_missing, dict)
+
+            # 4) Wrong FLEET_EXEC_KERNEL_SHA256 in source (cloud.env copy, os.environ clean) MUST fail closed!
+            os.environ.pop("FLEET_EXEC_KERNEL_SHA256", None)
+            os.environ.pop("FLEET_EXEC_KERNEL_REQUIRE_PIN", None)
+            bad_pin_env = {
+                "CW_FLOOR_EXEC_OWNER": "owner-1",
+                "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-dt",
+                "CW_FLOOR_ENVIRONMENT": "production",
+                "FLEET_EXEC_KERNEL_SHA256": "0" * 64,
+                "FLEET_EXEC_KERNEL_REQUIRE_PIN": "1",
+            }
+            r_bad = self.cf.ExecSupervisorRunner(st, env=bad_pin_env)
+            try:
+                res_bad = r_bad.tick(engine=None, env=bad_pin_env)
+                self.assertEqual(res_bad.get("error"), "kernel_unavailable")
+                self.assertEqual(res_bad.get("delivered"), 0)
+                self.assertEqual(res_bad.get("acked"), [])
+            finally:
+                r_bad.close()
         finally:
             self.cf.D = orig_d
             os.environ.clear()
