@@ -1943,9 +1943,11 @@ def build_github_mandate_facts(
     - Current revisions (`requested_*_rev`): hashed directly from the current GitHub issue body.
     - Approved revisions (`approved_criteria_rev`, `approved_deliverable_rev`): strictly from
       the matched approval record (NEVER from the current issue body).
-    - Approved plan revision (`approved_plan_rev`): strictly from the assessment block (NEVER
-      from the current issue body).
-    - `author_id`, `assessor_id`, `assessment_id`, `approved_assessment_id`, `assessed_*_rev`:
+    - Approved plan revision (`approved_plan_rev`) and approved assessment id
+      (`approved_assessment_id`): strictly from the matched `fleet-mandate-event` approval record
+      (`matched_rec['plan_rev']`, `matched_rec['approved_assessment_id']`) — NEVER from the
+      current issue body and NEVER from the `fleet-assessment` comment.
+    - `author_id`, `assessor_id`, `assessment_id`, `assessed_*_rev`:
       strictly from the unedited pinned-author `fleet-assessment` comment (NO hardcoded fallbacks).
     - `approval_revoked`: derived strictly from withdrawn events in the comment log.
     - `repo_landing_available`: strictly from caller's real `uses_spire_land` check (default False).
@@ -2017,14 +2019,14 @@ def build_github_mandate_facts(
         "approved_deliverable_rev": str(matched_rec.get("delivery_rev") or ""),
         "assessed_deliverable_rev": str(asmt.get("assessed_deliverable_rev") or ""),
         "requested_plan_rev": revs["plan_rev"],
-        "approved_plan_rev": str(asmt.get("approved_plan_rev") or ""),
+        "approved_plan_rev": str(matched_rec.get("plan_rev") or ""),
         "assessed_plan_rev": str(asmt.get("assessed_plan_rev") or ""),
         "requested_criteria_rev": revs["criteria_rev"],
         "approved_criteria_rev": str(matched_rec.get("criteria_rev") or ""),
         "assessed_criteria_rev": str(asmt.get("assessed_criteria_rev") or ""),
         "assessor_id": str(asmt.get("assessor_id") or ""),
         "assessment_id": str(asmt.get("assessment_id") or ""),
-        "approved_assessment_id": str(asmt.get("approved_assessment_id") or ""),
+        "approved_assessment_id": str(matched_rec.get("approved_assessment_id") or ""),
         "assessment_verdict": str(asmt.get("assessment_verdict") or "fail"),
         "mandate": {
             "lookup": m_parsed["lookup"],

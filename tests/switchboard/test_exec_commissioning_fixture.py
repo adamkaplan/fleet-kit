@@ -1099,6 +1099,8 @@ class TestExecCommissioningFixture(Base):
             "tenant_id": "tenant-1",
             "environment": "staging",
             "goal_rev": revs["goal_rev"],
+            "plan_rev": revs["plan_rev"],
+            "approved_assessment_id": "asmt-gh-1",
             "criteria_rev": revs["criteria_rev"],
             "delivery_rev": revs["delivery_rev"],
             "deliverable_kind": "report",
@@ -1387,7 +1389,8 @@ class TestExecCommissioningFixture(Base):
         rec_v1 = {
             "mandate_id": "mnd-taut-1", "grant_version": 1, "principal_id": "owner-1",
             "tenant_id": "tenant-1", "environment": "staging",
-            "goal_rev": orig_revs["goal_rev"], "criteria_rev": orig_revs["criteria_rev"], "delivery_rev": orig_revs["delivery_rev"],
+            "goal_rev": orig_revs["goal_rev"], "plan_rev": orig_revs["plan_rev"], "approved_assessment_id": "asmt-1",
+            "criteria_rev": orig_revs["criteria_rev"], "delivery_rev": orig_revs["delivery_rev"],
             "deliverable_kind": "report",
             "granted_approve_actor": "owner-1", "granted_commission_actor": "owner-1", "granted_choose_mode_actor": "owner-1",
             "ceiling": {
@@ -1713,7 +1716,8 @@ class TestExecCommissioningFixture(Base):
         rec_deleg = {
             "mandate_id": "mnd-deleg-1", "grant_version": 1, "principal_id": "owner-1",
             "tenant_id": "tenant-1", "environment": "staging",
-            "goal_rev": revs_p["goal_rev"], "criteria_rev": revs_p["criteria_rev"], "delivery_rev": revs_p["delivery_rev"],
+            "goal_rev": revs_p["goal_rev"], "plan_rev": revs_p["plan_rev"], "approved_assessment_id": "asmt-p-1",
+            "criteria_rev": revs_p["criteria_rev"], "delivery_rev": revs_p["delivery_rev"],
             "deliverable_kind": "report",
             "granted_approve_actor": "owner-1", "granted_commission_actor": "owner-1", "granted_choose_mode_actor": "owner-1",
             "ceiling": {
@@ -1898,15 +1902,17 @@ class TestExecCommissioningFixture(Base):
         finally:
             runner.close()
 
-        # 3) Missing approved_plan_rev in fleet-assessment MUST NOT fall back to assessed_plan_rev -> Lean refuses!
+        # 3) Missing plan_rev in fleet-mandate-event MUST NOT fall back to fleet-assessment -> Lean refuses!
         issue_body = "## Goal\nG\n\n## Plan\nP\n\n## Criteria\nC\n\n## Delivery\nD\n"
         revs = self.cf.extract_exact_plan_revisions(issue_body)
         rec_p = json.loads(json.dumps(rec_deleg))
         rec_p["goal_rev"], rec_p["criteria_rev"], rec_p["delivery_rev"] = revs["goal_rev"], revs["criteria_rev"], revs["delivery_rev"]
+        rec_p.pop("plan_rev", None)
+        rec_p["approved_assessment_id"] = "asmt-1"
         asmt_no_app = {
             "author_id": "author-1", "assessor_id": "assessor-1",
             "assessment_id": "asmt-1", "approved_assessment_id": "asmt-1", "assessment_verdict": "pass",
-            # approved_plan_rev deliberately omitted!
+            "approved_plan_rev": revs["plan_rev"],  # in assessment ONLY — MUST be ignored!
             "assessed_plan_rev": revs["plan_rev"], "assessed_criteria_rev": revs["criteria_rev"], "assessed_deliverable_rev": revs["delivery_rev"],
         }
 
@@ -2724,3 +2730,222 @@ class TestExecCommissioningFixture(Base):
             bad_res = self.cf.drain_pane_outbox(_BadEng(), env=env_c)
         self.assertEqual(bad_res["delivered"], 2)
         self.assertEqual(bad_delivered[0], "raw untrusted")
+
+    def test_cli_launch_approval_binds_plan_rev_and_assessment_id_and_604_replay(self):
+        """Option (a) (#580): approved_plan_rev and approved_assessment_id come ONLY from the
+        fleet-mandate-event approval record (NEVER from fleet-assessment). Tests through the
+        ordinary CLI launch_floor() path with the real compiled Lean kernel:
+        1) Replay of changed plan + new assessment posted 26s after old approval -> REFUSED, 0 sent.
+        1b) Changed plan + same assessment id re-posted -> REFUSED (plan_revision_mismatch), 0 sent.
+        2) Same plan + second assessment under old approval -> REFUSED (assessment_binding_mismatch), 0 sent.
+        3) Matching plan + assessment + approval -> ADMITTED, 1 sent.
+        4) Old approval missing plan_rev (even when assessment carries approved_plan_rev) -> REFUSED, 0 sent.
+        5) Old approval missing approved_assessment_id (even when assessment carries it) -> REFUSED, 0 sent.
+        6) Withdrawn approval -> REFUSED (mandate_withdrawn), 0 sent."""
+        import types
+        import fleetkit.exec_client.floor_adapter as _fa
+        from fleetkit.exec_client.queue_transport import ExecQueueBlobTransport
+
+        plan_v1 = "## Goal\nBalance work across shards.\n\n## Plan\n1. Sort by longest duration.\n\n## Criteria\nAll unit tests pass.\n\n## Delivery\nReport only.\n"
+        plan_v2 = "## Goal\nBalance work across shards.\n\n## Plan\n1. Sort by longest duration.\n2. Add tie-breaker by name.\n\n## Criteria\nAll unit tests pass.\n\n## Delivery\nReport only.\n"
+        revs_v1 = self.cf.extract_exact_plan_revisions(plan_v1)
+        revs_v2 = self.cf.extract_exact_plan_revisions(plan_v2)
+        self.assertEqual(revs_v1["goal_rev"], revs_v2["goal_rev"])
+        self.assertEqual(revs_v1["criteria_rev"], revs_v2["criteria_rev"])
+        self.assertEqual(revs_v1["delivery_rev"], revs_v2["delivery_rev"])
+        self.assertNotEqual(revs_v1["plan_rev"], revs_v2["plan_rev"])
+
+        def _base_approval(*, include_plan_rev=True, include_asmt_id=True, plan_rev=None, asmt_id="asmt-shard-2"):
+            rec = {
+                "mandate_id": "mnd-shard-1", "grant_version": 1, "principal_id": "owner-1",
+                "tenant_id": "tenant-1", "environment": "staging",
+                "goal_rev": revs_v1["goal_rev"],
+                "criteria_rev": revs_v1["criteria_rev"],
+                "delivery_rev": revs_v1["delivery_rev"],
+                "deliverable_kind": "report",
+                "granted_approve_actor": "owner-1",
+                "granted_commission_actor": "owner-1",
+                "granted_choose_mode_actor": "owner-1",
+                "ceiling": {
+                    "effect_class": "artifact_only", "repo_access": "read", "landing_policy": "none",
+                    "preview_access": "none", "egress_profile": "standard", "github_api_access": "none",
+                    "delegation_allowed": False, "remaining_depth": 0, "remaining_children": 0,
+                    "min_proof_requirement": "turn_evidence", "deadline_epoch_s": 2000000000,
+                    "remaining_timeout_seconds": 3600, "remaining_seats": 1,
+                    "max_inflight": 1, "current_inflight": 0, "max_brief_bytes": 65536,
+                },
+                "allowed_repos": [REPO_NAME], "allowed_source_refs": ["main"], "allowed_landing_destinations": [],
+            }
+            if include_plan_rev:
+                rec["plan_rev"] = revs_v1["plan_rev"] if plan_rev is None else plan_rev
+            if include_asmt_id:
+                rec["approved_assessment_id"] = asmt_id
+            return rec
+
+        def _asmt_obj(revs, asmt_id):
+            return {
+                "author_id": "author-1", "assessor_id": "assessor-1",
+                "assessment_id": asmt_id,
+                "approved_assessment_id": asmt_id,      # in assessment — MUST be ignored!
+                "approved_plan_rev": revs["plan_rev"],   # in assessment — MUST be ignored!
+                "assessment_verdict": "pass",
+                "assessed_plan_rev": revs["plan_rev"],
+                "assessed_criteria_rev": revs["criteria_rev"],
+                "assessed_deliverable_rev": revs["delivery_rev"],
+            }
+
+        def _run_cli_case(case_name, *, issue_body, comments):
+            st = Path(self._td.name) / f"bind-{case_name}"
+            (st / "cloud").mkdir(parents=True, exist_ok=True)
+            sent_messages = []
+
+            def _fake_q_http(method, url, *, body=None, headers=None, **_kw):
+                if method == "POST" and "/messages" in url:
+                    sent_messages.append(body)
+                    return 201, b""
+                if method == "GET":
+                    return 404, b""
+                if method == "PUT":
+                    return 201, b""
+                raise AssertionError(f"unexpected queue HTTP {method} {url}")
+
+            def _make_tr(**_kw):
+                t = ExecQueueBlobTransport(
+                    queue_url="https://example.queue.core.windows.net/cmd-stg",
+                    blob_url="https://example.blob.core.windows.net/floor-stg",
+                    azure_token_provider=lambda: "tok-bind",
+                )
+                t._http_once = _fake_q_http
+                return t
+
+            def _fake_gh(argv, **_kw):
+                if argv[-1].endswith("issues/604"):
+                    return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"body": issue_body}), stderr="")
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(comments), stderr="")
+
+            args = types.SimpleNamespace(
+                name=f"w-{case_name}", repo=REPO_NAME, base="main", branch="main",
+                role="tester", agent="coder", issue=604, reports_to="cos",
+                hard="10m", idle="10m", brief_file=None,
+                mandate_id="mnd-shard-1", mandate_version=1, mandate_repo="acme-org/project-repo",
+            )
+            env_cli = {
+                "CW_ALLOWED_REPOS": REPO_NAME,
+                "CW_FLOOR_REPOS": REPO_NAME,
+                "CW_FLOOR_ENVIRONMENT": "staging",
+                "CW_FLOOR_TENANT_ID": "tenant-1",
+                "CW_FLOOR_EXEC_OWNER": "owner-1",
+                "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-bind-test",
+                "CW_FLOOR_EXEC_QUEUE_URL": "https://example.queue.core.windows.net/cmd-stg",
+                "CW_FLOOR_EXEC_BLOB_URL": "https://example.blob.core.windows.net/floor-stg",
+                "CW_MANDATE_COMMENT_AUTHORS": "cos-bot",
+                "CW_FLOOR_DELEGATION_SUPPORTED": "1",
+            }
+            err_text = ""
+            rc = None
+            with mock.patch.dict(os.environ, env_cli, clear=False), \
+                 mock.patch.object(self.cf, "_ensure_floor_settings", return_value=env_cli), \
+                 mock.patch.object(self.cf, "check_floor_admission", return_value=None), \
+                 mock.patch.object(self.cf, "floor_who", return_value="tester"), \
+                 mock.patch.object(self.cf, "_resolve_signed_in_principal_oid", return_value="owner-1"), \
+                 mock.patch.object(_fa, "build_exec_transport", side_effect=_make_tr), \
+                 mock.patch.object(self.cf.subprocess, "run", side_effect=_fake_gh), \
+                 mock.patch.dict(self.cw.H, {
+                     "build_engine": lambda _r, _n, _s: (mock.Mock(), st, {}),
+                     "read_brief": lambda _p, _in: "brief text",
+                     "state_dir_path": lambda: st,
+                 }), \
+                 mock.patch.object(self.cw, "load_record", lambda _st, _w: None):
+                try:
+                    rc = self.cf.launch_floor(args, mock.Mock(), lambda: 1900000000.0, lambda _s: None, REPO_NAME, "main", mock.Mock())
+                except self.cf.D["Refusal"] as exc:
+                    err_text = str(exc)
+            return rc, err_text, sent_messages
+
+        ts_asmt1 = "2026-12-25T13:23:50Z"
+        ts_appr = "2026-12-25T13:24:02Z"
+        ts_asmt2 = "2026-12-25T13:24:28Z"
+
+        # 1) Exact #604 replay: approval at 13:24:02Z for plan_v1 + asmt-shard-2; plan edited at 13:24:28Z
+        #    and new assessment asmt-shard-3 posted for plan_v2 -> MUST be refused with 0 sent!
+        c_604 = [
+            {"id": 1, "user": {"login": "cos-bot"}, "created_at": ts_asmt1, "updated_at": ts_asmt1,
+             "body": "```fleet-assessment\n" + json.dumps(_asmt_obj(revs_v1, "asmt-shard-2")) + "\n```"},
+            {"id": 2, "user": {"login": "cos-bot"}, "created_at": ts_appr, "updated_at": ts_appr,
+             "body": self.cf.format_mandate_issue_comment({"kind": "issued", "record": _base_approval()})},
+            {"id": 3, "user": {"login": "cos-bot"}, "created_at": ts_asmt2, "updated_at": ts_asmt2,
+             "body": "```fleet-assessment\n" + json.dumps(_asmt_obj(revs_v2, "asmt-shard-3")) + "\n```"},
+        ]
+        rc, err, sent = _run_cli_case("replay-604", issue_body=plan_v2, comments=c_604)
+        self.assertIsNone(rc)
+        self.assertIn("assessment_binding_mismatch", err)
+        self.assertEqual(sent, [])
+
+        # 1b) Changed plan + re-posted assessment reusing old assessment_id -> plan_revision_mismatch, 0 sent!
+        c_plan_only = [
+            {"id": 2, "user": {"login": "cos-bot"}, "created_at": ts_appr, "updated_at": ts_appr,
+             "body": self.cf.format_mandate_issue_comment({"kind": "issued", "record": _base_approval()})},
+            {"id": 3, "user": {"login": "cos-bot"}, "created_at": ts_asmt2, "updated_at": ts_asmt2,
+             "body": "```fleet-assessment\n" + json.dumps(_asmt_obj(revs_v2, "asmt-shard-2")) + "\n```"},
+        ]
+        rc, err, sent = _run_cli_case("plan-mismatch", issue_body=plan_v2, comments=c_plan_only)
+        self.assertIsNone(rc)
+        self.assertIn("plan_revision_mismatch", err)
+        self.assertEqual(sent, [])
+
+        # 2) Same plan + second assessment under old approval -> assessment_binding_mismatch, 0 sent!
+        c_second_asmt = [
+            {"id": 2, "user": {"login": "cos-bot"}, "created_at": ts_appr, "updated_at": ts_appr,
+             "body": self.cf.format_mandate_issue_comment({"kind": "issued", "record": _base_approval()})},
+            {"id": 3, "user": {"login": "cos-bot"}, "created_at": ts_asmt2, "updated_at": ts_asmt2,
+             "body": "```fleet-assessment\n" + json.dumps(_asmt_obj(revs_v1, "asmt-shard-3")) + "\n```"},
+        ]
+        rc, err, sent = _run_cli_case("second-asmt", issue_body=plan_v1, comments=c_second_asmt)
+        self.assertIsNone(rc)
+        self.assertIn("assessment_binding_mismatch", err)
+        self.assertEqual(sent, [])
+
+        # 3) Matching plan + assessment + approval -> ADMITTED, 1 sent!
+        c_match = [
+            {"id": 1, "user": {"login": "cos-bot"}, "created_at": ts_asmt1, "updated_at": ts_asmt1,
+             "body": "```fleet-assessment\n" + json.dumps(_asmt_obj(revs_v1, "asmt-shard-2")) + "\n```"},
+            {"id": 2, "user": {"login": "cos-bot"}, "created_at": ts_appr, "updated_at": ts_appr,
+             "body": self.cf.format_mandate_issue_comment({"kind": "issued", "record": _base_approval()})},
+        ]
+        rc, err, sent = _run_cli_case("matching", issue_body=plan_v1, comments=c_match)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(len(sent), 1)
+
+        # 4) Old approval missing plan_rev (assessment still has approved_plan_rev) -> REFUSED, 0 sent!
+        c_no_plan = [
+            {"id": 1, "user": {"login": "cos-bot"}, "created_at": ts_asmt1, "updated_at": ts_asmt1,
+             "body": "```fleet-assessment\n" + json.dumps(_asmt_obj(revs_v1, "asmt-shard-2")) + "\n```"},
+            {"id": 2, "user": {"login": "cos-bot"}, "created_at": ts_appr, "updated_at": ts_appr,
+             "body": self.cf.format_mandate_issue_comment({"kind": "issued", "record": _base_approval(include_plan_rev=False)})},
+        ]
+        rc, err, sent = _run_cli_case("missing-plan-rev", issue_body=plan_v1, comments=c_no_plan)
+        self.assertIsNone(rc)
+        self.assertIn("missing_required_field", err)
+        self.assertEqual(sent, [])
+
+        # 5) Old approval missing approved_assessment_id (assessment still has it) -> REFUSED, 0 sent!
+        c_no_asmt_id = [
+            {"id": 1, "user": {"login": "cos-bot"}, "created_at": ts_asmt1, "updated_at": ts_asmt1,
+             "body": "```fleet-assessment\n" + json.dumps(_asmt_obj(revs_v1, "asmt-shard-2")) + "\n```"},
+            {"id": 2, "user": {"login": "cos-bot"}, "created_at": ts_appr, "updated_at": ts_appr,
+             "body": self.cf.format_mandate_issue_comment({"kind": "issued", "record": _base_approval(include_asmt_id=False)})},
+        ]
+        rc, err, sent = _run_cli_case("missing-asmt-id", issue_body=plan_v1, comments=c_no_asmt_id)
+        self.assertIsNone(rc)
+        self.assertIn("missing_required_field", err)
+        self.assertEqual(sent, [])
+
+        # 6) Withdrawn approval -> REFUSED (mandate_withdrawn), 0 sent!
+        c_withdrawn = list(c_match) + [
+            {"id": 3, "user": {"login": "cos-bot"}, "created_at": ts_asmt2, "updated_at": ts_asmt2,
+             "body": self.cf.format_mandate_issue_comment({"kind": "withdrawn", "mandate_id": "mnd-shard-1", "grant_version": 1})},
+        ]
+        rc, err, sent = _run_cli_case("withdrawn", issue_body=plan_v1, comments=c_withdrawn)
+        self.assertIsNone(rc)
+        self.assertIn("mandate_withdrawn", err)
+        self.assertEqual(sent, [])
