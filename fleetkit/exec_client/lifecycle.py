@@ -633,9 +633,11 @@ def fetch_and_save_all_receipt_artifacts(
     damaged: list[dict] = []
     pending: list[dict] = []
     omitted: list[dict] = []
+    errors: list[dict] = []
     for art in items:
         if not isinstance(art, dict):
             damaged.append({"artifact_path": "<invalid>", "error": "unknown_field"})
+            errors.append({"artifact_path": "<invalid>", "error": "unknown_field"})
             continue
         art_path = str(art.get("path") or "")
         if art.get("omitted") is True:
@@ -665,11 +667,12 @@ def fetch_and_save_all_receipt_artifacts(
             })
         else:
             err_code = str(res.get("error") or "fetch_failed")
+            errors.append({"artifact_path": art_path, "error": err_code})
             if err_code in perm:
                 damaged.append({"artifact_path": art_path, "error": err_code})
             else:
                 pending.append(dict(art))
-    return {"fetched": fetched, "damaged": damaged, "pending": pending, "omitted": omitted}
+    return {"fetched": fetched, "damaged": damaged, "pending": pending, "omitted": omitted, "errors": errors}
 
 
 def format_exec_result_wake(

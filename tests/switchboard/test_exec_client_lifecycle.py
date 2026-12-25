@@ -1002,22 +1002,21 @@ class TestExecClientLifecycle(Base):
                 )
                 plat.fail_next_artifact_fetch = True
                 res2 = runner.tick(engine=_FakeEngine(), env=env)
-                self.assertEqual(res2["acked"], [2])
-                self.assertEqual(len(sent_wakes), 2)
-                wake2 = sent_wakes[1][1]
-                self.assertIn("full text not here yet", wake2)
-                self.assertIn("SECTION-START", wake2)
+                # #587: 503 holds ACK (0 ACKs, 0 notices until verified file is saved locally)
+                self.assertEqual(res2["acked"], [])
+                self.assertEqual(len(sent_wakes), 1)
 
-                # Tick 3: backoff elapses & outage clears -> pending retry fetches & saves all 5,000 chars!
+                # Tick 3: backoff elapses & outage clears -> retries, saves all 5,000 chars BEFORE ACK, sends 1 notice, ACKs [2]!
                 p_file = state_dir / "exec-pending-artifacts.json"
                 p_doc = json.loads(p_file.read_text(encoding="utf-8"))
                 for ent in p_doc["pending"].values():
                     ent["next_retry_at"] = 0
                 p_file.write_text(json.dumps(p_doc), encoding="utf-8")
-                runner.tick(engine=_FakeEngine(), env=env)
-                self.assertEqual(len(sent_wakes), 3)
-                wake3 = sent_wakes[2][1]
-                m_path3 = re.search(r"full_answer=([^\n;]+)", wake3)
+                res3 = runner.tick(engine=_FakeEngine(), env=env)
+                self.assertEqual(res3["acked"], [2])
+                self.assertEqual(len(sent_wakes), 2)
+                wake2 = sent_wakes[1][1]
+                m_path3 = re.search(r"full_answer=([^\n;]+)", wake2)
                 self.assertIsNotNone(m_path3)
                 saved_file2 = Path(m_path3.group(1).strip())
                 self.assertEqual(saved_file2.read_text(encoding="utf-8"), full_answer_text)

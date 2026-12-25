@@ -49,6 +49,19 @@ OPTIONAL_SAMPLES["CW_FLOOR_CALLER"] = "acme"
 OPTIONAL_SAMPLES["CW_FLOOR_TOKEN_FILE"] = "/home/user/floor.tok"
 OPTIONAL_SAMPLES["CW_FLOOR_VERIFY_ENABLED"] = "1"
 OPTIONAL_SAMPLES["CW_POD_ROLLBACK_WINDOW"] = "open"
+OPTIONAL_SAMPLES["FLEET_EXEC_KERNEL_SHA256"] = "0123456789abcdef" * 4
+OPTIONAL_SAMPLES["FLEET_EXEC_KERNEL_REQUIRE_PIN"] = "1"
+OPTIONAL_SAMPLES["FLEET_EXEC_KERNEL_BIN"] = "/home/user/.local/share/fleet-switchboard/bin/fleet-generic-exec-kernel"
+OPTIONAL_SAMPLES["CW_FLOOR_EXEC_OWNER"] = "acme-exec-owner"
+OPTIONAL_SAMPLES["CW_FLOOR_EXEC_SUPERVISOR_ID"] = "sup-laptop-main"
+OPTIONAL_SAMPLES["CW_FLOOR_ENVIRONMENT"] = "production"
+OPTIONAL_SAMPLES["CW_FLOOR_TENANT_ID"] = "00000000-0000-0000-0000-000000000001"
+OPTIONAL_SAMPLES["CW_MANDATE_COMMENT_AUTHORS"] = "acme_owner,acme-bot[bot]"
+OPTIONAL_SAMPLES["CW_FLOOR_DELEGATION_SUPPORTED"] = "1"
+OPTIONAL_SAMPLES["CW_FLOOR_EXEC_QUEUE_URL"] = "https://queue.example.internal/cmd-f1-acme"
+OPTIONAL_SAMPLES["CW_FLOOR_EXEC_BLOB_URL"] = "https://blob.example.internal/floor-f1-acme"
+OPTIONAL_SAMPLES["CW_FLOOR_EXEC_ARTIFACTS_BLOB_URL"] = "https://blob.example.internal/floor-artifacts"
+OPTIONAL_SAMPLES["CW_FLOOR_ARTIFACTS_BLOB_URL"] = "https://blob.example.internal/floor-artifacts"
 SAMPLES = {   # one value per secret shape (built here, never a real secret)
     "a JWT": "eyJhbGciOiJIUzI1" + "." + "eyJzdWIiOiJ4eHh4",
     "a PEM header": "-----BEGIN " + "PRIVATE KEY-----",
@@ -130,6 +143,19 @@ HOSTILE["CW_FLOOR_CALLER"] = ["UPPER", "-bad", "a b", "a" * 33]
 HOSTILE["CW_FLOOR_TOKEN_FILE"] = ["relative", "/a/../b", "-x"]
 HOSTILE["CW_FLOOR_VERIFY_ENABLED"] = ["maybe", "2", "a b"]
 HOSTILE["CW_POD_ROLLBACK_WINDOW"] = ["half", "OPEN", "a b"]
+HOSTILE["FLEET_EXEC_KERNEL_SHA256"] = ["abc", "0123456789ABCDEF" * 4, "g" * 64, "0" * 63, "0" * 65, "$(x)"]
+HOSTILE["FLEET_EXEC_KERNEL_REQUIRE_PIN"] = ["maybe", "2", "a b", "$(x)"]
+HOSTILE["FLEET_EXEC_KERNEL_BIN"] = ["relative/bin", "/a/../b", "-x", "a b"]
+HOSTILE["CW_FLOOR_EXEC_OWNER"] = ["-bad", "a b", "a/b", "a;b", "a" * 65, "$(x)"]
+HOSTILE["CW_FLOOR_EXEC_SUPERVISOR_ID"] = ["-bad", "a b", "a/b", "a;b", "a" * 65, "$(x)"]
+HOSTILE["CW_FLOOR_ENVIRONMENT"] = ["dev", "PRODUCTION", "staging;prod", "a b"]
+HOSTILE["CW_FLOOR_TENANT_ID"] = ["not-a-guid", "00000000-0000-0000-0000-00000000000g", "$(x)", "a;b"]
+HOSTILE["CW_MANDATE_COMMENT_AUTHORS"] = ["-bad", "a b", "a;b", "a,,b", "a,", ",a", "*", "$(x)", ",".join("u%d" % i for i in range(17))]
+HOSTILE["CW_FLOOR_DELEGATION_SUPPORTED"] = ["maybe", "2", "a b", "$(x)"]
+HOSTILE["CW_FLOOR_EXEC_QUEUE_URL"] = ["http://queue.example.internal/q", "https://queue.example.internal", "https://queue.example.internal/a/b", "https://queue.example.internal/q?sig=1"]
+HOSTILE["CW_FLOOR_EXEC_BLOB_URL"] = ["http://blob.example.internal/b", "https://blob.example.internal", "https://blob.example.internal/a/b", "https://blob.example.internal/b?sig=1"]
+HOSTILE["CW_FLOOR_EXEC_ARTIFACTS_BLOB_URL"] = ["http://blob.example.internal/b", "https://blob.example.internal", "https://blob.example.internal/a/b", "https://blob.example.internal/b?sig=1"]
+HOSTILE["CW_FLOOR_ARTIFACTS_BLOB_URL"] = ["http://blob.example.internal/b", "https://blob.example.internal", "https://blob.example.internal/a/b", "https://blob.example.internal/b?sig=1"]
 CONTROL = ["\t", "\x00", "\r", "\x0b", "\x0c", "\x1c", "\x1b", "\x7f", "\x01"]
 
 
@@ -717,7 +743,7 @@ class OptionShaped(Dir):
 # ---------------------------------------------------------------- S16/S18: the class: every CW_* and switchboard-prefix name the code reads is a row or on the one list
 # THE list of names the launcher and the launch wiring mention that are deliberately NOT settings, each with its reason.
 SWITCHBOARD_PREFIX = "FL" + "EET_CLOUD_"   # written in two parts: test_cw_names bans the retired prefix as text anywhere under cloud/ (this one is the switchboard's own, in bin/)
-PREFIXES = ("CW_", SWITCHBOARD_PREFIX)   # every environment prefix the launch wiring and the launcher read
+PREFIXES = ("CW_", SWITCHBOARD_PREFIX, "FLEET_EXEC_KERNEL_")   # every environment prefix the launch wiring, launcher, and exec kernel read
 NOT_SETTINGS = {
     "CW_FLOOR_PROJECT_ID": "Floor project id override read from the environment when different from CW_FLOOR_CALLER",
     # set by the code itself for the pod or a child: never read from the operator
@@ -766,7 +792,7 @@ NOT_SETTINGS = {
     # the switchboard's own variable (S18)
     SWITCHBOARD_PREFIX + "WORKER_BIN": "the launcher program, found by a lookup order (the variable when set, else the launcher of the switchboard's own checkout, else `cloud-worker` on the PATH), not a settings key: a path in the file would be one more thing to keep in step with the checkout, and an environment override that wins is what tests and a second install need",
 }
-SOURCES = ["bin/cloud_worker.py", "bin/cloud_cluster.py", "bin/cloud_floor.py"]
+SOURCES = ["bin/cloud_worker.py", "bin/cloud_cluster.py", "bin/cloud_floor.py", "fleetkit/exec_client/floor_adapter.py", "fleetkit/exec_client/kernel.py"]
 NAME = re.compile(r"(?:%s)[A-Z0-9_]+" % "|".join(PREFIXES))
 
 

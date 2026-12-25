@@ -77,6 +77,25 @@ def build_exec_queue_transport(*, env=None, azure_token_provider=None, **kwargs)
             "missing_storage_url",
             "CW_FLOOR_QUEUE_URL and CW_FLOOR_BLOB_URL (or CW_FLOOR_EXEC_QUEUE_URL / CW_FLOOR_EXEC_BLOB_URL) are required for CW_FLOOR_EXEC_QUEUE=1",
         )
+    env_name = (source.get("CW_FLOOR_ENVIRONMENT") or source.get("FLOOR_ENVIRONMENT") or "").strip().lower()
+    blob_is_stg = blob_url.rstrip("/").endswith("-stg")
+    is_stg = (env_name == "staging") or blob_is_stg
+    is_prod = (not blob_is_stg) and env_name in ("", "production")
+    if artifacts_url:
+        art_is_stg = artifacts_url.rstrip("/").endswith("-stg")
+        if is_stg and not art_is_stg:
+            raise TransportError(
+                "artifacts_environment_mismatch",
+                "staging job cannot use non-staging artifacts container",
+            )
+        if is_prod and art_is_stg:
+            raise TransportError(
+                "artifacts_environment_mismatch",
+                "production job cannot use staging artifacts container",
+            )
+    elif is_stg:
+        from .queue_transport import derive_artifacts_blob_url
+        artifacts_url = derive_artifacts_blob_url(blob_url, container_name="floor-artifacts-stg")
     az_cfg = (source.get("CW_AZURE_CONFIG_DIR") or "").strip() or None
     provider = azure_token_provider if azure_token_provider is not None else default_azure_storage_token_provider(azure_config_dir=az_cfg)
     return ExecQueueBlobTransport(

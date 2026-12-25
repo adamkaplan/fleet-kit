@@ -448,11 +448,15 @@ def _exec_http_token_and_scheme(env=None):
         return (lambda p=auth_path: _extract_switchboard_secret(_read_private_token_file(p, "CW_SWITCHBOARD_AUTH_FILE"))), (explicit_scheme or "switchboard")
     raise D["Refusal"]("CW_FLOOR_TOKEN_FILE is not set in the private settings; nothing was sent")
 
-def _verify_exec_kernel(binary=None, expected_sha256=None):
+def _verify_exec_kernel(binary=None, expected_sha256=None, require_pin=None):
     """Verify the compiled Lean `fleet-generic-exec-kernel` exists, matches any pin, and answers RPC before sending anything."""
     from fleetkit.core.kernel_client import KernelError
     from fleetkit.exec_client.kernel import decide_admission_step, resolve_exec_kernel_bin
     try:
+        if require_pin is not None and str(require_pin).strip().lower() in ("1", "true", "yes"):
+            eff_sha = (expected_sha256 or os.environ.get("FLEET_EXEC_KERNEL_SHA256") or "").strip()
+            if not eff_sha:
+                raise KernelError("FLEET_EXEC_KERNEL_REQUIRE_PIN=1 requires FLEET_EXEC_KERNEL_SHA256 to be set")
         resolved = resolve_exec_kernel_bin(binary=binary, expected_sha256=expected_sha256)
         probe_sha = "0" * 64
         dec = decide_admission_step(
@@ -1496,7 +1500,10 @@ _EXEC_ARTIFACT_FETCH_TIMEOUT_S = 1.5
 def _ensure_floor_settings(env=None):
     """ONE shared settings loader for every Floor CLI/lifecycle command: applies cloud.env when `env` is None."""
     if env is None:
-        use_settings = D.get("use_settings") if isinstance(D, dict) else None
+        try:
+            use_settings = D["use_settings"] if D is not None else None
+        except (KeyError, TypeError):
+            use_settings = None
         if callable(use_settings):
             use_settings()
         return env_of()
@@ -1527,6 +1534,33 @@ def _exec_http_lifecycle_transport(env=None, record_mode=None):
     except Exception:
         sup_store = None
     return tr, sup_store, owner, supervisor_id
+
+
+def _format_saved_artifacts_for_read(state_dir, paths):
+    """Format `saved_artifacts` for `fleet-switchboard read`.
+    Never loosens `scrub()`: shows a path unredacted ONLY when it is a regular non-symlink file
+    that FleetKit itself saved inside `<state_dir>/exec-results/` with a `res_<hex>_<name>` filename
+    whose `<name>` suffix contains no token-like string (`scrub(name) == name`). Everything else is scrubbed."""
+    if not isinstance(paths, list):
+        return scrub(json.dumps(paths), 4000)
+    results_root = os.path.realpath(os.path.join(str(state_dir), "exec-results"))
+    out = []
+    for p in paths:
+        if (
+            isinstance(p, str)
+            and p
+            and not any(ord(ch) < 32 for ch in p)
+            and os.path.isfile(p)
+            and not os.path.islink(p)
+            and os.path.dirname(os.path.realpath(p)) == results_root
+        ):
+            fname = os.path.basename(os.path.realpath(p))
+            m = re.fullmatch(r"res_[0-9a-f]{16,64}_(.+)", fname)
+            if m and scrub(m.group(1), 200) == m.group(1):
+                out.append(p)
+                continue
+        out.append(scrub(str(p), 4000))
+    return json.dumps(out)
 
 
 def _lookup_delivered_result_for_read(state, worker_name="", work_id=""):
@@ -1592,7 +1626,7 @@ def _read_floor(args, record):
                 if "proof_satisfied" in saved:
                     print("proof_satisfied: " + ("yes" if saved.get("proof_satisfied") else "no"))
             if saved.get("artifact_paths"):
-                print("saved_artifacts: " + scrub(json.dumps(saved["artifact_paths"]), 4000))
+                print("saved_artifacts: " + _format_saved_artifacts_for_read(D["H"]["state_dir_path"](), saved["artifact_paths"]))
         return D["H"]["EXIT_OK"]
     require_legacy_floor_record(record, "read/observe", args.name)
     limit = max(1, min(int(args.limit), 200))
@@ -3934,7 +3968,11 @@ class ExecSupervisorRunner:
         )
         if self._verified_kernel_key != kernel_key:
             try:
-                _verify_exec_kernel()
+                _verify_exec_kernel(
+                    binary=kernel_key[0] or None,
+                    expected_sha256=kernel_key[1] or None,
+                    require_pin=kernel_key[2] or None,
+                )
                 self._verified_kernel_key = kernel_key
                 self._kernel_error_reported = False
             except Exception as err:
@@ -4036,19 +4074,22 @@ class ExecSupervisorRunner:
         )
         results_dir = os.path.join(self.state_dir, "exec-results")
         pending_art_doc, pending_art_path = self._load_pending_artifacts()
-        # Cap total time spent on inline artifact fetches in one batch so fetches never starve the next wake.
-        batch_fetch_deadline = time.monotonic() + min(_EXEC_ARTIFACT_FETCH_TIMEOUT_S, max(0.0, (tick_deadline - time.monotonic()) * 0.4))
+        runner_env_name = (str(source.get("CW_FLOOR_ENVIRONMENT") or "").strip() or "production")
 
         def _short_artifact_transport(deadline):
             rem_fetch = min(_EXEC_ARTIFACT_FETCH_TIMEOUT_S, deadline - time.monotonic(), tick_deadline - time.monotonic())
             if rem_fetch <= 0.05:
                 return None
+            # Reuse the already-constructed exec_transport's token provider (avoids re-running `az` inline).
+            az_tp = getattr(exec_transport, "_azure_token_provider", None)
+            extra = {"azure_token_provider": az_tp} if callable(az_tp) else {}
             return build_exec_transport(
                 token_provider=token_provider,
                 env=source,
                 auth_scheme=auth_scheme,
                 timeout_s=rem_fetch,
                 max_retries=0,
+                **extra,
             )
 
         def deliver_fn(rcpt):
@@ -4086,8 +4127,17 @@ class ExecSupervisorRunner:
             saved_paths = []
             damaged_arts = []
             pending_arts = []
-            omitted_arts = []
             arts = rcpt.get("artifacts") if isinstance(rcpt.get("artifacts"), list) else []
+            omitted_arts = [
+                {
+                    "artifact_path": str(a.get("path") or ""),
+                    "reason": str(a.get("omitted_reason") or "omitted"),
+                    "bytes": int(a.get("bytes") or 0) if isinstance(a.get("bytes"), int) else 0,
+                    "max_bytes": int(a.get("max_bytes") or 0) if isinstance(a.get("max_bytes"), int) else 0,
+                }
+                for a in arts if isinstance(a, dict) and a.get("omitted") is True
+            ]
+            has_fetchable_arts = any(not (isinstance(a, dict) and a.get("omitted") is True) for a in arts)
             commit_sha = ""
             base_sha = ""
             for a in arts:
@@ -4098,52 +4148,155 @@ class ExecSupervisorRunner:
                         base_sha = str(a.get("base_sha") or "")
             if not commit_sha:
                 commit_sha = str(rcpt.get("resolved_rev") or "")
-            if arts and time.monotonic() < batch_fetch_deadline:
-                art_tr = _short_artifact_transport(batch_fetch_deadline)
+
+            now_s = int(time.time())
+            if has_fetchable_arts:
+                raw_hold = pending_art_doc["pending"].get(rid)
+                hold_entry = raw_hold if isinstance(raw_hold, dict) and raw_hold.get("ack_held") is True else None
+
+                def _send_artifact_hold_alarm(err_code, failed_items):
+                    worker_lbl = str((record or {}).get("worker") or rcpt.get("work_id") or "worker")
+                    failed_paths = ", ".join(
+                        scrub(str(x.get("artifact_path") or x.get("path") or "?"), 64)
+                        for x in (failed_items or []) if isinstance(x, dict)
+                    )
+                    alarm_msg = (
+                        "[floor artifact alarm] Floor worker %s (seq=%s, result_id=%s): "
+                        "artifact custody failed (%s; paths=%s); ACK is HELD and later results on %s wait until resolved"
+                        % (
+                            scrub(worker_lbl, 64),
+                            int(rcpt.get("seq") or 0),
+                            scrub(rid, 64),
+                            scrub(err_code or "fetch_failed", 40),
+                            failed_paths or "unknown",
+                            scrub(runner_self.supervisor_id, 48),
+                        )
+                    )
+                    return _send_and_confirm(primary_target, alarm_msg, issue, repo)
+
+                # Already permanently failed or retries exhausted: keep ACK held, send alarm at most once, never skip.
+                if hold_entry is not None and hold_entry.get("exhausted") is True:
+                    if hold_entry.get("alarm_sent") is not True:
+                        if _send_artifact_hold_alarm(
+                            str(hold_entry.get("last_error") or "fetch_failed"),
+                            hold_entry.get("damaged_artifacts") or hold_entry.get("pending_artifacts") or [],
+                        ):
+                            hold_entry["alarm_sent"] = True
+                            pending_art_doc["pending"][rid] = hold_entry
+                            runner_self._save_pending_artifacts(pending_art_doc, pending_art_path)
+                    return ""
+
+                # Backoff window not yet elapsed (survives daemon restarts via exec-pending-artifacts.json).
+                if hold_entry is not None and now_s < int(hold_entry.get("next_retry_at") or 0):
+                    return ""
+
+                prev_saved = [
+                    p for p in (hold_entry.get("saved_paths") or [])
+                    if isinstance(p, str) and p and os.path.isfile(p)
+                ] if hold_entry is not None else []
+                if (
+                    hold_entry is not None
+                    and isinstance(hold_entry.get("pending_artifacts"), list)
+                    and hold_entry.get("pending_artifacts")
+                    and len(prev_saved) == len(hold_entry.get("saved_paths") or [])
+                ):
+                    arts_to_fetch = list(hold_entry["pending_artifacts"])
+                else:
+                    prev_saved = []
+                    arts_to_fetch = list(arts)
+
+                fetch_errors = []
+                inline_fetch_deadline = time.monotonic() + min(_EXEC_ARTIFACT_FETCH_TIMEOUT_S, max(0.0, tick_deadline - time.monotonic()))
+                art_tr = _short_artifact_transport(inline_fetch_deadline) if time.monotonic() < inline_fetch_deadline else None
                 if art_tr is not None:
                     multi_res = fetch_and_save_all_receipt_artifacts(
                         transport=art_tr,
                         rcpt=rcpt,
                         dest_dir=results_dir,
+                        artifacts=arts_to_fetch,
                         permanent_errors=_PERMANENT_ARTIFACT_ERRORS,
                     )
-                    saved_paths = [x["saved_path"] for x in multi_res["fetched"]]
+                    saved_paths = list(prev_saved)
+                    for x in multi_res["fetched"]:
+                        if x["saved_path"] not in saved_paths:
+                            saved_paths.append(x["saved_path"])
                     damaged_arts = list(multi_res["damaged"])
                     pending_arts = list(multi_res["pending"])
-                    omitted_arts = list(multi_res["omitted"])
+                    fetch_errors = list(multi_res.get("errors") or [])
+                    for err_item in fetch_errors:
+                        print(
+                            "exec_supervisor: artifact fetch failed for %s path=%s (%s); ACK held"
+                            % (scrub(rid, 40), scrub(err_item.get("artifact_path") or "", 64), scrub(err_item.get("error") or "fetch_failed", 40)),
+                            file=sys.stderr,
+                        )
                 else:
-                    pending_arts = [a for a in arts if isinstance(a, dict) and a.get("omitted") is not True]
-                    omitted_arts = [
-                        {"artifact_path": str(a.get("path") or ""), "reason": str(a.get("omitted_reason") or "omitted")}
-                        for a in arts if isinstance(a, dict) and a.get("omitted") is True
+                    print("exec_supervisor: artifact fetch deferred for %s (tick_budget_exhausted); ACK held" % scrub(rid, 40), file=sys.stderr)
+                    saved_paths = list(prev_saved)
+                    pending_arts = [a for a in arts_to_fetch if not (isinstance(a, dict) and a.get("omitted") is True)]
+                    fetch_errors = [
+                        {"artifact_path": str(a.get("path") or "") if isinstance(a, dict) else "<invalid>", "error": "tick_budget_exhausted"}
+                        for a in pending_arts
                     ]
-            elif arts:
-                pending_arts = [a for a in arts if isinstance(a, dict) and a.get("omitted") is not True]
-                omitted_arts = [
-                    {"artifact_path": str(a.get("path") or ""), "reason": str(a.get("omitted_reason") or "omitted")}
-                    for a in arts if isinstance(a, dict) and a.get("omitted") is True
-                ]
 
-            artifact_pending = bool(pending_arts)
-            artifact_unavailable = bool(damaged_arts and not saved_paths and not artifact_pending)
+                # #587 custody rule: NO ACK and NO completion notice until EVERY non-omitted file is saved and verified.
+                if damaged_arts or pending_arts:
+                    prev_attempts = int(hold_entry.get("attempts") or 0) if hold_entry is not None else 0
+                    attempts = prev_attempts + 1
+                    queued_at = int(hold_entry.get("queued_at") or now_s) if hold_entry is not None else now_s
+                    first_err = (
+                        str(damaged_arts[0].get("error") or "damaged")
+                        if damaged_arts
+                        else (str(fetch_errors[0].get("error") or "fetch_failed") if fetch_errors else "fetch_failed")
+                    )
+                    is_permanent = bool(damaged_arts) or (first_err in _PERMANENT_ARTIFACT_ERRORS)
+                    expired = (now_s - queued_at) >= _EXEC_ARTIFACT_MAX_AGE_S
+                    exhausted = is_permanent or (attempts >= _EXEC_ARTIFACT_MAX_ATTEMPTS) or expired
+                    delay = min(3600, 30 * (2 ** (attempts - 1)))
+                    alarm_sent = bool(hold_entry.get("alarm_sent")) if hold_entry is not None else False
+                    if exhausted and not alarm_sent:
+                        alarm_sent = _send_artifact_hold_alarm(first_err, damaged_arts or pending_arts)
+                    pending_art_doc["pending"][rid] = {
+                        "ack_held": True,
+                        "rcpt": rcpt,
+                        "saved_paths": saved_paths,
+                        "pending_artifacts": pending_arts,
+                        "damaged_artifacts": damaged_arts,
+                        "record": {"worker": (record or {}).get("worker") or rcpt.get("work_id") or "worker"},
+                        "owner": runner_self.owner,
+                        "supervisor_id": runner_self.supervisor_id,
+                        "environment": runner_env_name,
+                        "target": primary_target,
+                        "issue": issue,
+                        "repo": repo,
+                        "queued_at": queued_at,
+                        "attempts": attempts,
+                        "next_retry_at": now_s + delay,
+                        "last_error": first_err,
+                        "exhausted": exhausted,
+                        "alarm_sent": alarm_sent,
+                    }
+                    runner_self._save_pending_artifacts(pending_art_doc, pending_art_path)
+                    return ""
+
+                # All non-omitted files are now saved & verified: clear any prior hold entry.
+                if hold_entry is not None:
+                    pending_art_doc["pending"].pop(rid, None)
+                    runner_self._save_pending_artifacts(pending_art_doc, pending_art_path)
 
             msg = _format_exec_result_wake(
                 rcpt,
                 record,
                 artifact_paths=saved_paths,
-                artifact_pending=artifact_pending,
-                damaged_artifacts=damaged_arts,
+                artifact_pending=False,
+                damaged_artifacts=[],
                 omitted_artifacts=omitted_arts,
                 commit_sha=commit_sha,
                 base_sha=base_sha,
             )
-            if artifact_unavailable:
-                msg = msg + "\n(full text not available)"
 
             # Rule 3: Save result durably FIRST (notice_sent=False), then send notice, then mark
             # notice_sent=True, then return disposition for ACK. On send failure/relay-down, roll back
             # so neither delivered-journal nor ACK claims delivery (retries on next tick).
-            now_s = int(time.time())
             proof_obj = rcpt.get("proof") if isinstance(rcpt.get("proof"), dict) else {}
             journal_entry = {
                 "disposition": disp,
@@ -4225,20 +4378,6 @@ class ExecSupervisorRunner:
                     except OSError:
                         pass
 
-            if artifact_pending:
-                pending_art_doc["pending"][rid] = {
-                    "rcpt": rcpt,
-                    "pending_artifacts": pending_arts,
-                    "record": {"worker": (record or {}).get("worker") or rcpt.get("work_id") or "worker"},
-                    "target": primary_target,
-                    "issue": issue,
-                    "repo": repo,
-                    "queued_at": now_s,
-                    "attempts": 1,
-                    "next_retry_at": now_s + 30,
-                }
-                runner_self._save_pending_artifacts(pending_art_doc, pending_art_path)
-
             delivered_budget[0] += 1
             if getattr(engine, "audit", None) is not None:
                 try:
@@ -4253,7 +4392,11 @@ class ExecSupervisorRunner:
             return disp
 
         # Step 1: New wakes ALWAYS go first!
-        receipt_store = SupervisorReceiptStore(os.path.join(self.state_dir, EXEC_SUPERVISOR_RECEIPTS_FILENAME))
+        receipt_store = SupervisorReceiptStore(
+            os.path.join(self.state_dir, EXEC_SUPERVISOR_RECEIPTS_FILENAME),
+            binary=kernel_key[0] or None,
+            expected_sha256=kernel_key[1] or None,
+        )
         try:
             with SupervisorLoop(
                 transport=exec_transport,
@@ -4284,7 +4427,7 @@ class ExecSupervisorRunner:
 
         # Step 2: Pending artifact retries come AFTER new wakes, at most ONE per tick,
         # guarded per entry so damaged fields or kernel/network/disk errors never raise out of tick().
-        if pending_art_doc["pending"] and engine is not None and hasattr(engine, "send") and time.monotonic() < tick_deadline:
+        if pending_art_doc["pending"] and (use_cluster_relay or (engine is not None and hasattr(engine, "send"))) and time.monotonic() < tick_deadline:
             now_s = int(time.time())
             due_items = []
             damaged_rids = []
@@ -4295,6 +4438,10 @@ class ExecSupervisorRunner:
                     rec_obj = ent.get("record")
                     if rec_obj is not None and not isinstance(rec_obj, dict):
                         raise ValueError("non-dict record")
+                    if ent.get("ack_held") is True:
+                        continue
+                    if not self._pending_artifact_belongs_to_runner(ent, source=source):
+                        continue
                     nra = ent.get("next_retry_at", 0)
                     qat = ent.get("queued_at", now_s)
                     att = ent.get("attempts", 1)
@@ -4356,6 +4503,25 @@ class ExecSupervisorRunner:
                         dmg_p = list(multi_res["damaged"])
                         rem_p = list(multi_res["pending"])
                         om_p = list(multi_res["omitted"])
+                        errs_p = list(multi_res.get("errors") or [])
+                        for err_item in errs_p:
+                            print(
+                                "exec_supervisor: pending artifact retry error for %s path=%s (%s)"
+                                % (scrub(p_rid, 40), scrub(err_item.get("artifact_path") or "", 64), scrub(err_item.get("error") or "fetch_failed", 40)),
+                                file=sys.stderr,
+                            )
+                        if saved_p:
+                            j_ent = journal_doc["delivered"].get(p_rid)
+                            if isinstance(j_ent, dict):
+                                cur_paths = list(j_ent.get("artifact_paths") or [])
+                                for sp in saved_p:
+                                    if sp not in cur_paths:
+                                        cur_paths.append(sp)
+                                j_ent["artifact_paths"] = cur_paths
+                                try:
+                                    self._save_delivered_journal(journal_doc, journal_path)
+                                except OSError:
+                                    pass
                         if saved_p or dmg_p or om_p:
                             c_sha = ""
                             b_sha = ""
@@ -4379,14 +4545,14 @@ class ExecSupervisorRunner:
                             if sent_ok:
                                 if rem_p:
                                     p_entry["pending_artifacts"] = rem_p
-                                    _advance_or_end_pending("partial_artifacts_pending")
+                                    _advance_or_end_pending(errs_p[0]["error"] if errs_p else "partial_artifacts_pending")
                                 else:
                                     pending_art_doc["pending"].pop(p_rid, None)
                                     self._save_pending_artifacts(pending_art_doc, pending_art_path)
                             else:
                                 _advance_or_end_pending("delivery_failed")
                         else:
-                            _advance_or_end_pending("fetch_failed")
+                            _advance_or_end_pending(errs_p[0]["error"] if errs_p else "fetch_failed")
                 except (KernelError, TransportError, CodecError, FloorError, OSError, Exception) as err:
                     if isinstance(err, KernelError):
                         self._verified_kernel_key = None
@@ -4602,10 +4768,31 @@ class ExecSupervisorRunner:
                             confirmed_idems.add(idem_done)
         return confirmed_wids, confirmed_idems
 
+    def _pending_artifact_belongs_to_runner(self, ent, source=None):
+        """True iff a pending artifact entry in exec-pending-artifacts.json belongs to THIS
+        runner's configured (owner, supervisor_id, environment). Foreign runner entries never
+        keep this runner polling and are never retried by this runner."""
+        if not isinstance(ent, dict) or not isinstance(ent.get("rcpt"), dict):
+            return False
+        src = self._env if source is None else source
+        cfg_owner = str(self.owner or "").strip()
+        cfg_sup = str(self.supervisor_id or "").strip()
+        cfg_env = (str(src.get("CW_FLOOR_ENVIRONMENT") or "") if isinstance(src, dict) else "").strip() or "production"
+        rcpt = ent["rcpt"]
+        ent_owner = str(ent.get("owner") or rcpt.get("owner") or "").strip()
+        ent_sup = str(ent.get("supervisor_id") or rcpt.get("supervisor_id") or "").strip()
+        rec_obj = ent.get("record") if isinstance(ent.get("record"), dict) else {}
+        ent_env = str(ent.get("environment") or rec_obj.get("exec_environment") or "").strip()
+        if not (cfg_owner and cfg_sup and ent_owner == cfg_owner and ent_sup == cfg_sup):
+            return False
+        if ent_env and ent_env != cfg_env:
+            return False
+        return True
+
     def _has_active_exec_works(self, source=None):
         """True iff at least one exec_transport=queue/http record belonging to THIS runner's
-        (owner, supervisor_id, environment) is not yet saved AND ACK-confirmed (or has a pending
-        unsent rejection notice, or an unacked receipt remains in SupervisorReceiptStore)."""
+        (owner, supervisor_id, environment) is not yet saved AND ACK-confirmed, OR an unacked
+        receipt remains in SupervisorReceiptStore, OR a pending artifact of THIS runner awaits retry."""
         from fleetkit.exec_client import SupervisorReceiptStore
         store_path = os.path.join(self.state_dir, EXEC_SUPERVISOR_RECEIPTS_FILENAME)
         if os.path.isfile(store_path):
@@ -4614,6 +4801,11 @@ class ExecSupervisorRunner:
                     return True
             except Exception:
                 pass
+        pending_doc = _read_safe_json_obj(os.path.join(self.state_dir, "exec-pending-artifacts.json"), max_bytes=2 * 1024 * 1024)
+        pending_map = pending_doc.get("pending") if isinstance(pending_doc, dict) and isinstance(pending_doc.get("pending"), dict) else {}
+        for ent in pending_map.values():
+            if self._pending_artifact_belongs_to_runner(ent, source=source):
+                return True
         records_dir = os.path.join(self.state_dir, "cloud")
         if not os.path.isdir(records_dir):
             return False
@@ -4764,13 +4956,30 @@ def close_exec_supervisor(engine):
         engine._exec_supervisor_runner = None
         engine._exec_supervisor_key = None
 
+def _read_floor_settings_copy():
+    """Read cloud.env into a fresh dict copy of os.environ WITHOUT mutating os.environ.
+    Used by the daemon's exec_supervisor_tick so cloud.env settings never leak into other
+    daemon passes (cloud_watch_tick, cloud_end_tick, land_report, child processes) and a
+    missing or broken cloud.env never stops other deliveries."""
+    copy = dict(os.environ)
+    try:
+        lib_fn = D["_lib"] if D is not None else None
+    except (KeyError, TypeError):
+        lib_fn = None
+    if callable(lib_fn):
+        try:
+            lib_fn().apply_settings(env=copy)
+        except Exception as err:
+            print("exec_supervisor: settings file unreadable (%s); using process environment" % scrub(type(err).__name__, 40), file=sys.stderr)
+    return copy
+
+
 def exec_supervisor_tick(state_dir, engine=None, env=None):
-    """One bounded switchboard-daemon supervisor tick (`CW_FLOOR_EXEC_HTTP=1`). Off by default; never blocks other delivery."""
-    source = env_of() if env is None else env
-    if not exec_http_enabled(source):
-        return {"enabled": False}
+    """One bounded switchboard-daemon supervisor tick (`CW_FLOOR_EXEC_HTTP=1`, `CW_FLOOR_EXEC_QUEUE=1`,
+    or per-launch opt-in records in `state_dir/cloud/`). Off by default; never blocks other delivery."""
+    source = _read_floor_settings_copy() if env is None else env
     owner, sup_id = _exec_supervisor_identity(source)
-    key = (str(state_dir), (source.get("CW_FLOOR_EXEC_BASE_URL") or "").strip(), owner, sup_id)
+    key = (str(state_dir), (source.get("CW_FLOOR_EXEC_BASE_URL") or "").strip(), owner, sup_id, (source.get("CW_FLOOR_ENVIRONMENT") or "").strip())
     if engine is None:
         runner = ExecSupervisorRunner(state_dir, env=source)
         try:
@@ -4897,7 +5106,7 @@ def bind(namespace):
                 if saved.get("error_code"):
                     print(scrub("error: " + str(saved["error_code"]), 4000))
                 if saved.get("artifact_paths"):
-                    print("saved_artifacts: " + scrub(json.dumps(saved["artifact_paths"]), 4000))
+                    print("saved_artifacts: " + _format_saved_artifacts_for_read(state, saved["artifact_paths"]))
                 return D["H"]["EXIT_OK"]
         if not is_floor(record):
             return inner_read(args, runner, now)

@@ -2952,3 +2952,360 @@ class TestExecCommissioningFixture(Base):
         self.assertIsNone(rc)
         self.assertIn("mandate_withdrawn", err)
         self.assertEqual(sent, [])
+
+    def test_daemon_exec_supervisor_tick_uses_settings_copy_without_mutating_environ_and_survives_broken_or_missing_cloud_env(self):
+        """Regression (#2627):
+        1) exec_supervisor_tick() reads cloud.env into its OWN copy (never mutates os.environ).
+        2) Works when CW_FLOOR_EXEC_QUEUE is unset globally (per-launch records in cloud/).
+        3) Broken/corrupt cloud.env or missing cloud.env NEVER raises and NEVER stops other daemon deliveries."""
+        st = Path(self._td.name) / "daemon-tick-copy"
+        (st / "cloud").mkdir(parents=True, exist_ok=True)
+        (st / "cloud" / "w-dt.json").write_text(json.dumps({
+            "worker": "w-dt", "backend": "floor", "exec_transport": "queue",
+            "exec_owner": "owner-1", "exec_supervisor_id": "sup-dt", "exec_environment": "production",
+            "work_id": "", "exec_idempotency_key": "c-dt-0001", "repo": REPO_NAME, "issue": 1,
+        }), encoding="utf-8")
+        tick_envs = []
+
+        class _FakeLib:
+            mode = "ok"
+            def apply_settings(self, env=None, path=None):
+                if self.mode == "broken":
+                    raise RuntimeError("corrupt cloud.env")
+                if self.mode == "missing":
+                    return "environment"
+                env["CW_FLOOR_EXEC_OWNER"] = "owner-1"
+                env["CW_FLOOR_EXEC_SUPERVISOR_ID"] = "sup-dt"
+                env["CW_FLOOR_ENVIRONMENT"] = "production"
+                env["CW_ALLOWED_REPOS"] = REPO_NAME
+                return "/fake/cloud.env"
+
+        fake_lib = _FakeLib()
+        class _FakeStayed:
+            def __getitem__(self, name):
+                if name == "_lib":
+                    return lambda: fake_lib
+                raise KeyError(name)
+
+        orig_d = self.cf.D
+        orig_env = dict(os.environ)
+        try:
+            for k in ("CW_FLOOR_EXEC_QUEUE", "CW_FLOOR_EXEC_HTTP", "CW_FLOOR_EXEC_OWNER", "CW_FLOOR_EXEC_SUPERVISOR_ID", "CW_FLOOR_ENVIRONMENT", "CW_ALLOWED_REPOS"):
+                os.environ.pop(k, None)
+            self.cf.D = _FakeStayed()
+            with mock.patch.object(self.cf.ExecSupervisorRunner, "tick", side_effect=lambda engine=None, env=None: (tick_envs.append(dict(env or {})), {"enabled": True, "delivered": 0, "acked": []})[1]):
+                # 1) Valid cloud.env -> supervisor receives settings, os.environ stays 100% untouched!
+                res_ok = self.cf.exec_supervisor_tick(st, engine=None, env=None)
+                self.assertEqual(res_ok.get("enabled"), True)
+                self.assertEqual(tick_envs[-1].get("CW_FLOOR_EXEC_SUPERVISOR_ID"), "sup-dt")
+                self.assertNotIn("CW_FLOOR_EXEC_SUPERVISOR_ID", os.environ)
+                self.assertNotIn("CW_ALLOWED_REPOS", os.environ)
+
+                # 2) Broken/corrupt cloud.env -> never raises, falls back to os.environ!
+                fake_lib.mode = "broken"
+                res_broken = self.cf.exec_supervisor_tick(st, engine=None, env=None)
+                self.assertIsInstance(res_broken, dict)
+                self.assertNotIn("CW_FLOOR_EXEC_SUPERVISOR_ID", os.environ)
+
+                # 3) Missing cloud.env -> never raises, falls back to os.environ!
+                fake_lib.mode = "missing"
+                res_missing = self.cf.exec_supervisor_tick(st, engine=None, env=None)
+                self.assertIsInstance(res_missing, dict)
+
+            # 4) Wrong FLEET_EXEC_KERNEL_SHA256 in source (cloud.env copy, os.environ clean) MUST fail closed!
+            self.cf.D = orig_d
+            os.environ.pop("FLEET_EXEC_KERNEL_SHA256", None)
+            os.environ.pop("FLEET_EXEC_KERNEL_REQUIRE_PIN", None)
+            bad_pin_env = {
+                "CW_FLOOR_EXEC_OWNER": "owner-1",
+                "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-dt",
+                "CW_FLOOR_ENVIRONMENT": "production",
+                "FLEET_EXEC_KERNEL_SHA256": "0" * 64,
+                "FLEET_EXEC_KERNEL_REQUIRE_PIN": "1",
+            }
+            r_bad = self.cf.ExecSupervisorRunner(st, env=bad_pin_env)
+            try:
+                res_bad = r_bad.tick(engine=None, env=bad_pin_env)
+                self.assertEqual(res_bad.get("error"), "kernel_unavailable")
+                self.assertEqual(res_bad.get("delivered"), 0)
+                self.assertEqual(res_bad.get("acked"), [])
+            finally:
+                r_bad.close()
+        finally:
+            self.cf.D = orig_d
+            os.environ.clear()
+            os.environ.update(orig_env)
+
+    def test_pending_artifacts_keep_runner_polling_log_first_error_and_prevent_cross_env_container_fallback(self):
+        """#587 / PR #2627:
+        1) Staging never silently falls back to production floor-artifacts (nor prod to -stg); explicit cross-env refused.
+        2) First artifact fetch error is logged to stderr with its error code (not swallowed).
+        3) _has_active_exec_works() stays True while THIS runner has a pending artifact, ignores foreign runners' pending artifacts,
+           and stops once fetched or given up.
+        4) Good artifact is saved locally BEFORE first ACK send; failed-then-succeeded artifact retries under cluster authority."""
+        import base64, hashlib, io, re as _re
+        import fleetkit.exec_client.floor_adapter as _fa
+        from fleetkit.exec_client.codec import blob_receipt_path, compute_result_id, work_artifact_blob_path
+        from fleetkit.exec_client.http_transport import TransportError
+        from fleetkit.exec_client.queue_transport import ExecQueueBlobTransport
+
+        # 1) Artifacts container environment isolation (staging vs production)
+        tr_stg = _fa.build_exec_queue_transport(
+            env={
+                "CW_FLOOR_EXEC_QUEUE": "1",
+                "CW_FLOOR_ENVIRONMENT": "staging",
+                "CW_FLOOR_EXEC_QUEUE_URL": "https://example.queue.core.windows.net/cmd-f1-fleet-stg",
+                "CW_FLOOR_EXEC_BLOB_URL": "https://example.blob.core.windows.net/floor-f1-fleet-stg",
+            },
+            azure_token_provider=lambda: "tok",
+        )
+        self.assertTrue(tr_stg._artifacts_blob_url.endswith("/floor-artifacts-stg"), tr_stg._artifacts_blob_url)
+        tr_prod = _fa.build_exec_queue_transport(
+            env={
+                "CW_FLOOR_EXEC_QUEUE": "1",
+                "CW_FLOOR_ENVIRONMENT": "production",
+                "CW_FLOOR_EXEC_QUEUE_URL": "https://example.queue.core.windows.net/cmd-f1-fleet",
+                "CW_FLOOR_EXEC_BLOB_URL": "https://example.blob.core.windows.net/floor-f1-fleet",
+            },
+            azure_token_provider=lambda: "tok",
+        )
+        self.assertTrue(tr_prod._artifacts_blob_url.endswith("/floor-artifacts"), tr_prod._artifacts_blob_url)
+        with self.assertRaises(TransportError) as cm_s:
+            _fa.build_exec_queue_transport(
+                env={
+                    "CW_FLOOR_EXEC_QUEUE": "1",
+                    "CW_FLOOR_ENVIRONMENT": "staging",
+                    "CW_FLOOR_EXEC_QUEUE_URL": "https://example.queue.core.windows.net/cmd-f1-fleet-stg",
+                    "CW_FLOOR_EXEC_BLOB_URL": "https://example.blob.core.windows.net/floor-f1-fleet-stg",
+                    "CW_FLOOR_EXEC_ARTIFACTS_BLOB_URL": "https://example.blob.core.windows.net/floor-artifacts",
+                },
+                azure_token_provider=lambda: "tok",
+            )
+        self.assertEqual(cm_s.exception.code, "artifacts_environment_mismatch")
+        with self.assertRaises(TransportError) as cm_p:
+            _fa.build_exec_queue_transport(
+                env={
+                    "CW_FLOOR_EXEC_QUEUE": "1",
+                    "CW_FLOOR_ENVIRONMENT": "production",
+                    "CW_FLOOR_EXEC_QUEUE_URL": "https://example.queue.core.windows.net/cmd-f1-fleet",
+                    "CW_FLOOR_EXEC_BLOB_URL": "https://example.blob.core.windows.net/floor-f1-fleet",
+                    "CW_FLOOR_EXEC_ARTIFACTS_BLOB_URL": "https://example.blob.core.windows.net/floor-artifacts-stg",
+                },
+                azure_token_provider=lambda: "tok",
+            )
+        self.assertEqual(cm_p.exception.code, "artifacts_environment_mismatch")
+        with self.assertRaises(TransportError) as cm_p2:
+            _fa.build_exec_queue_transport(
+                env={
+                    "CW_FLOOR_EXEC_QUEUE": "1",
+                    "CW_FLOOR_EXEC_QUEUE_URL": "https://example.queue.core.windows.net/cmd-f1-fleet",
+                    "CW_FLOOR_EXEC_BLOB_URL": "https://example.blob.core.windows.net/floor-f1-fleet",
+                    "CW_FLOOR_EXEC_ARTIFACTS_BLOB_URL": "https://example.blob.core.windows.net/floor-artifacts-stg",
+                },
+                azure_token_provider=lambda: "tok",
+            )
+        self.assertEqual(cm_p2.exception.code, "artifacts_environment_mismatch")
+
+        # 2-4) Pending artifact retry + foreign-runner isolation + first error logged + saved before ACK
+        st = Path(self._td.name) / "art-retry-587"
+        (st / "cloud").mkdir(parents=True, exist_ok=True)
+        # Foreign runner's pending artifact MUST NOT keep our runner polling!
+        (st / "exec-pending-artifacts.json").write_text(json.dumps({"pending": {
+            "res_foreign": {
+                "rcpt": {"result_id": "res_foreign", "work_id": "wrk_f", "owner": "other-owner", "supervisor_id": "other-sup"},
+                "owner": "other-owner", "supervisor_id": "other-sup", "environment": "production",
+                "pending_artifacts": [{"path": "report.md"}], "queued_at": 1, "attempts": 1, "next_retry_at": 0,
+            },
+        }}), encoding="utf-8")
+        env_s = {
+            "CW_FLOOR_EXEC_OWNER": "owner-stg",
+            "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-stg-art",
+            "CW_FLOOR_ENVIRONMENT": "staging",
+            "CW_FLOOR_EXEC_QUEUE_URL": "https://example.queue.core.windows.net/cmd-f1-fleet-stg",
+            "CW_FLOOR_EXEC_BLOB_URL": "https://example.blob.core.windows.net/floor-f1-fleet-stg",
+            "CW_FLOOR_EXEC_ARTIFACTS_BLOB_URL": "https://example.blob.core.windows.net/floor-artifacts-stg",
+        }
+        r_idle = self.cf.ExecSupervisorRunner(st, env=env_s)
+        try:
+            self.assertEqual(r_idle.tick(engine=None, env=env_s), {"enabled": False})
+        finally:
+            r_idle.close()
+
+        # Now add 2 receipts: seq 1 (first artifact fetch 503, second 200), seq 2 (good on first fetch, saved BEFORE ACK!)
+        rep1 = b"# Report 1\nRetry succeeded.\n"
+        rep2 = b"# Report 2\nImmediate custody.\n"
+        sha1, sha2 = hashlib.sha256(rep1).hexdigest(), hashlib.sha256(rep2).hexdigest()
+        art1_rel = work_artifact_blob_path("wrk-a1", "report.md", sha1)
+        art2_rel = work_artifact_blob_path("wrk-a2", "report.md", sha2)
+        rcpt1 = {
+            "schema": "workspec.result.v1", "result_id": compute_result_id("wrk-a1", 1, "done", sha1),
+            "work_id": "wrk-a1", "operation_id": "op-a1", "idempotency_key": "c-a1-0001",
+            "origin": "direct", "owner": "owner-stg", "parent_work_id": "",
+            "supervisor_id": "sup-stg-art", "supervisor_generation": 1, "seq": 1,
+            "terminal_state": "done", "consumed": True, "client_label": "mnd-a.v1", "resolved_rev": "1" * 40,
+            "proof": {"requirement": "turn_evidence", "satisfied": True, "evidence_sha256": sha1, "landed_sha": ""},
+            "artifacts": [{"path": "report.md", "sha256": sha1, "bytes": len(rep1), "kind": "report"}],
+            "error_code": "", "summary": "Report 1",
+        }
+        rcpt2 = {
+            "schema": "workspec.result.v1", "result_id": compute_result_id("wrk-a2", 2, "done", sha2),
+            "work_id": "wrk-a2", "operation_id": "op-a2", "idempotency_key": "c-a2-0002",
+            "origin": "direct", "owner": "owner-stg", "parent_work_id": "",
+            "supervisor_id": "sup-stg-art", "supervisor_generation": 1, "seq": 2,
+            "terminal_state": "done", "consumed": True, "client_label": "mnd-a.v1", "resolved_rev": "2" * 40,
+            "proof": {"requirement": "turn_evidence", "satisfied": True, "evidence_sha256": sha2, "landed_sha": ""},
+            "artifacts": [{"path": "report.md", "sha256": sha2, "bytes": len(rep2), "kind": "report"}],
+            "error_code": "", "summary": "Report 2",
+        }
+        for n, wid, idem in ((1, "", "c-a1-0001"), (2, "", "c-a2-0002")):
+            (st / "cloud" / f"w-a{n}.json").write_text(json.dumps({
+                "worker": f"w-a{n}", "backend": "floor", "exec_transport": "queue",
+                "exec_owner": "owner-stg", "exec_supervisor_id": "sup-stg-art", "exec_environment": "staging",
+                "work_id": wid, "exec_idempotency_key": idem, "repo": REPO_NAME, "issue": 587, "reports_to": "cos",
+            }), encoding="utf-8")
+
+        p1 = blob_receipt_path("sup-stg-art", 1)
+        p2 = blob_receipt_path("sup-stg-art", 2)
+        cur_doc = {"schema": "workspec.cursor.v1", "supervisor_id": "sup-stg-art", "active_generation": 1, "last_acked_seq": 0, "updated_at": "", "updated_epoch_s": 0}
+        art1_attempts = [0]
+        seq2_saved_before_ack = []
+        sends = []
+
+        def _fake_http(method, url, *, body=None, headers=None, **_kw):
+            if method == "GET" and "/work/cursors/" in url:
+                return 200, json.dumps(cur_doc).encode("utf-8")
+            if method == "GET" and "restype=container" in url and "comp=list" in url:
+                return 200, f'<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs><Blob><Name>{p1}</Name></Blob><Blob><Name>{p2}</Name></Blob></Blobs><NextMarker /></EnumerationResults>'.encode("utf-8")
+            if method == "GET" and p1 in url:
+                return 200, json.dumps(rcpt1).encode("utf-8")
+            if method == "GET" and p2 in url:
+                return 200, json.dumps(rcpt2).encode("utf-8")
+            if method == "GET" and "/floor-artifacts-stg/" in url and art1_rel in url:
+                art1_attempts[0] += 1
+                if art1_attempts[0] == 1:
+                    return 503, b"transient failure"
+                return 200, rep1
+            if method == "GET" and "/floor-artifacts-stg/" in url and art2_rel in url:
+                return 200, rep2
+            if method == "POST" and "/messages" in url:
+                m = _re.search(rb"<MessageText>([^<]+)</MessageText>", body or b"")
+                msg = json.loads(base64.b64decode(m.group(1)).decode("utf-8"))
+                if int(msg.get("seq") or 0) == 2:
+                    # Verify seq 2 report file ALREADY exists on disk with exact bytes BEFORE ACK is sent!
+                    saved_files = list((st / "exec-results").glob(f"{rcpt2['result_id']}*report.md"))
+                    seq2_saved_before_ack.append(bool(saved_files) and saved_files[0].read_bytes() == rep2)
+                if "seq" in msg:
+                    cur_doc["last_acked_seq"] = max(cur_doc["last_acked_seq"], int(msg["seq"]))
+                return 201, b""
+            raise AssertionError(f"unexpected HTTP {method} {url}")
+
+        def _make_tr(**kw):
+            t = ExecQueueBlobTransport(
+                queue_url="https://example.queue.core.windows.net/cmd-f1-fleet-stg",
+                blob_url="https://example.blob.core.windows.net/floor-f1-fleet-stg",
+                artifacts_blob_url="https://example.blob.core.windows.net/floor-artifacts-stg",
+                azure_token_provider=lambda: "tok-a",
+                timeout_s=float(kw.get("timeout_s") or 5.0),
+                max_retries=0,
+            )
+            t._http_once = _fake_http
+            return t
+
+        stderr_buf = io.StringIO()
+        runner = self.cf.ExecSupervisorRunner(st, env=env_s)
+        try:
+            with mock.patch.object(_fa, "build_exec_transport", side_effect=_make_tr), \
+                 mock.patch.object(self.cf, "switchboard_authority", return_value="cluster"), \
+                 mock.patch.object(self.cf, "_cluster_known_agents", return_value={"cos"}), \
+                 mock.patch.object(self.cf, "call_switchboard_v1", side_effect=lambda p, pay, **_k: (sends.append(pay), {"queued": "pane"})[1]), \
+                 mock.patch.object(self.cf.sys, "stderr", stderr_buf):
+                # Tick 1: seq 1 first fetch fails (503 -> logged with transport_http_error, ACK HELD, 0 notices, cursor stays 0!)
+                r1 = runner.tick(engine=None, env=env_s)
+                self.assertEqual(r1["delivered"], 0)
+                self.assertEqual(cur_doc["last_acked_seq"], 0)
+                self.assertEqual(len(sends), 0)
+                self.assertIn("transport_http_error", stderr_buf.getvalue())
+                # Simulate daemon restart BEFORE backoff elapses: still 0 fetches, 0 ACKs, 0 notices!
+                runner.close()
+                runner = self.cf.ExecSupervisorRunner(st, env=env_s)
+                r1b = runner.tick(engine=None, env=env_s)
+                self.assertEqual(r1b["delivered"], 0)
+                self.assertEqual(art1_attempts[0], 1)
+                self.assertEqual(cur_doc["last_acked_seq"], 0)
+                self.assertEqual(len(sends), 0)
+                # Advance backoff -> Tick 2: seq 1 retries, saves report1 BEFORE ACK, sends 1 notice, queues seq 1 ACK!
+                pa_path = st / "exec-pending-artifacts.json"
+                pa_doc = json.loads(pa_path.read_text(encoding="utf-8"))
+                pa_doc["pending"][rcpt1["result_id"]]["next_retry_at"] = 0
+                pa_path.write_text(json.dumps(pa_doc), encoding="utf-8")
+                r2 = runner.tick(engine=None, env=env_s)
+                self.assertEqual(r2["delivered"], 1)
+                self.assertEqual(art1_attempts[0], 2)
+                self.assertEqual(len(sends), 1)
+                self.assertEqual(cur_doc["last_acked_seq"], 1)
+                # Tick 3: seq 1 ACK confirmed, seq 2 fetched immediately & saved BEFORE ACK, sends 1 notice, queues seq 2 ACK!
+                r3 = runner.tick(engine=None, env=env_s)
+                self.assertEqual(r3["delivered"], 1)
+                self.assertEqual(seq2_saved_before_ack, [True])
+                self.assertEqual(len(sends), 2)
+                self.assertEqual(cur_doc["last_acked_seq"], 2)
+                # Tick 4: seq 2 ACK confirmed!
+                r4 = runner.tick(engine=None, env=env_s)
+                self.assertEqual(r4["enabled"], True)
+                # Tick 5: all own receipts & artifacts done (only foreign entry remains) -> stops polling!
+                r5 = runner.tick(engine=None, env=env_s)
+                self.assertEqual(r5, {"enabled": False})
+                # Verify BOTH reports saved with exact bytes and recorded in exec-delivered-results.json
+                jdoc = json.loads((st / "exec-delivered-results.json").read_text(encoding="utf-8"))["delivered"]
+                self.assertEqual(len(jdoc[rcpt1["result_id"]]["artifact_paths"]), 1)
+                self.assertEqual(Path(jdoc[rcpt1["result_id"]]["artifact_paths"][0]).read_bytes(), rep1)
+                self.assertEqual(len(jdoc[rcpt2["result_id"]]["artifact_paths"]), 1)
+                self.assertEqual(Path(jdoc[rcpt2["result_id"]]["artifact_paths"][0]).read_bytes(), rep2)
+        finally:
+            runner.close()
+
+    def test_read_saved_artifacts_shows_own_exec_results_path_and_scrubs_tokens(self):
+        """#588: fleet-switchboard read shows FleetKit's own saved exec-results report path unredacted,
+        while keeping scrub() strict for worker text, token-like artifact names, and external paths."""
+        import io
+        st = Path(self._td.name) / "read-scrub-588"
+        res_dir = st / "exec-results"
+        res_dir.mkdir(parents=True, exist_ok=True)
+        good_file = res_dir / "res_197c730af435b3438955d2b0_report.md"
+        good_file.write_text("# Clean report\n", encoding="utf-8")
+        tok = "ghp_1234567890abcdef1234567890abcdef1234"
+        tok_file = res_dir / f"res_197c730af435b3438955d2b0_{tok}.md"
+        tok_file.write_text("secret name\n", encoding="utf-8")
+        ext_file = st / f"{tok}.md"
+        ext_file.write_text("outside exec-results\n", encoding="utf-8")
+
+        formatted = json.loads(self.cf._format_saved_artifacts_for_read(
+            str(st), [str(good_file), str(tok_file), str(ext_file)],
+        ))
+        self.assertEqual(formatted[0], str(good_file))
+        self.assertNotIn(tok, formatted[1])
+        self.assertNotIn(tok, formatted[2])
+        # Worker text with a token-like string stays hidden via scrub()
+        scrubbed_summary = self.cf.scrub(f"summary: leaked {tok} here", 4000)
+        self.assertNotIn(tok, scrubbed_summary)
+        # End-to-end through the delivered-result readback path
+        (st / "exec-delivered-results.json").write_text(json.dumps({
+            "delivered": {
+                "res_197c730af435b3438955d2b0": {
+                    "worker": "w-read-588",
+                    "status": "done",
+                    "resolved_rev": "1" * 40,
+                    "summary": f"worker output {tok}",
+                    "artifact_paths": [str(good_file), str(tok_file)],
+                }
+            }
+        }), encoding="utf-8")
+        saved = self.cf._lookup_delivered_result_for_read(str(st), worker_name="w-read-588")
+        self.assertIsNotNone(saved)
+        out = io.StringIO()
+        with mock.patch.object(self.cf.sys, "stdout", out):
+            print(self.cf.scrub("summary: " + str(saved["summary"]), 4000))
+            print("saved_artifacts: " + self.cf._format_saved_artifacts_for_read(str(st), saved["artifact_paths"]))
+        text = out.getvalue()
+        self.assertIn(str(good_file), text)
+        self.assertNotIn(tok, text)

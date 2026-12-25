@@ -112,11 +112,17 @@ def _validate_storage_url(raw_url: str, *, kind: str) -> tuple[str, str]:
     return clean, account
 
 
-def derive_artifacts_blob_url(blob_url: str, container_name: str = "floor-artifacts") -> str:
-    """Derive `https://<account>.blob.core.windows.net/<container_name>` from a validated `blob_url`."""
+def derive_artifacts_blob_url(blob_url: str, container_name: str | None = None) -> str:
+    """Derive `https://<account>.blob.core.windows.net/<container_name>` from a validated `blob_url`.
+    When `container_name` is omitted, derives `floor-artifacts-stg` for `-stg` blob containers
+    and `floor-artifacts` for production containers (never cross-environment fallback)."""
     clean, _ = _validate_storage_url(blob_url, kind="blob")
     parts = urllib.parse.urlsplit(clean)
-    cname = str(container_name or "").strip().strip("/")
+    if container_name is None:
+        base_container = parts.path.strip("/")
+        cname = "floor-artifacts-stg" if base_container.endswith("-stg") else "floor-artifacts"
+    else:
+        cname = str(container_name or "").strip().strip("/")
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,62}", cname):
         raise TransportError("invalid_base_url", "invalid artifacts container name")
     return f"{parts.scheme}://{parts.netloc}/{cname}"
