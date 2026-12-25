@@ -3438,3 +3438,65 @@ class TestExecCommissioningFixture(Base):
                 self.assertEqual(blob_fetches, [1, 2, 3])  # each blob fetched EXACTLY ONCE!
         finally:
             runner.close()
+
+    def test_v1_send_dedup_key_namespace_conflict_durability_and_restart(self):
+        """#613 Clause 2: POST /v1/send deterministic dedup_key:
+        1) Scoped strictly to authenticated sender ('send:<sender>:<key>'): another sender cannot suppress.
+        2) No dedup_key behaves identically to today (2 sends -> 2 outbox items).
+        3) Same key with different recipient OR different text returns 409 dedup_key_conflict (never silent).
+        4) Same key + recipient + text deduplicates across relay restarts via send-dedup.json.
+        5) If storage/action raises before completion, key is NOT recorded (no lost notice)."""
+        sdir = Path(self._td.name) / "v1-send-dedup"
+        sdir.mkdir(parents=True, exist_ok=True)
+        secret = "test-v1-secret-613"
+        h_exec = {"X-Switchboard-Auth": f"agent=exec-supervisor;session=ses_0000000000000001;secret={secret}"}
+        h_other = {"X-Switchboard-Auth": f"agent=other-agent;session=ses_0000000000000002;secret={secret}"}
+
+        def _mk_state(on_action=None):
+            st = {"mode": "active", "pane_outbox": [], "acked": [], "state_dir": str(sdir)}
+            if on_action is not None:
+                st["on_action"] = on_action
+            return st
+
+        st = _mk_state()
+        # 2) No dedup_key -> 2 sends produce 2 outbox items (today's behaviour)
+        c1, _ = self.cf.handle_switchboard_v1("POST", "/v1/send", h_exec, json.dumps({"to": "cos", "text": "plain"}).encode(), secret, state=st)
+        c2, _ = self.cf.handle_switchboard_v1("POST", "/v1/send", h_exec, json.dumps({"to": "cos", "text": "plain"}).encode(), secret, state=st)
+        self.assertEqual((c1, c2), (200, 200))
+        self.assertEqual(len(st["pane_outbox"]), 2)
+
+        # 5) Failure before durable store -> key NOT recorded, retry succeeds!
+        def _boom(*_a, **_k):
+            raise RuntimeError("simulated crash before store")
+        st_fail = _mk_state(on_action=_boom)
+        with self.assertRaises(RuntimeError):
+            self.cf.handle_switchboard_v1("POST", "/v1/send", h_exec, json.dumps({"to": "cos", "text": "hello-1", "dedup_key": "res_crash1"}).encode(), secret, state=st_fail)
+        self.assertFalse((sdir / "send-dedup.json").exists())
+
+        # 4) First durable send stores message & records send-dedup.json; retry after relay restart deduplicates!
+        st1 = _mk_state()
+        c_ok, a_ok = self.cf.handle_switchboard_v1("POST", "/v1/send", h_exec, json.dumps({"to": "cos", "text": "hello-1", "dedup_key": "res_crash1"}).encode(), secret, state=st1)
+        self.assertEqual(c_ok, 200)
+        self.assertFalse(a_ok.get("dedup", False))
+        self.assertEqual(len(st1["pane_outbox"]), 1)
+
+        # Simulated relay restart (brand-new in-memory state dict, same state_dir on disk)
+        st2 = _mk_state()
+        c_dup, a_dup = self.cf.handle_switchboard_v1("POST", "/v1/send", h_exec, json.dumps({"to": "cos", "text": "hello-1", "dedup_key": "res_crash1"}).encode(), secret, state=st2)
+        self.assertEqual(c_dup, 200)
+        self.assertTrue(a_dup.get("dedup"))
+        self.assertEqual(len(st2["pane_outbox"]), 0)
+
+        # 3) Same key with different recipient OR different text -> 409 dedup_key_conflict!
+        c_r, a_r = self.cf.handle_switchboard_v1("POST", "/v1/send", h_exec, json.dumps({"to": "other-lane", "text": "hello-1", "dedup_key": "res_crash1"}).encode(), secret, state=st2)
+        self.assertEqual(c_r, 409)
+        self.assertEqual(a_r.get("error"), "dedup_key_conflict")
+        c_t, a_t = self.cf.handle_switchboard_v1("POST", "/v1/send", h_exec, json.dumps({"to": "cos", "text": "DIFFERENT", "dedup_key": "res_crash1"}).encode(), secret, state=st2)
+        self.assertEqual(c_t, 409)
+        self.assertEqual(a_t.get("error"), "dedup_key_conflict")
+
+        # 1) Different authenticated sender with same dedup_key -> NOT suppressed!
+        c_o, a_o = self.cf.handle_switchboard_v1("POST", "/v1/send", h_other, json.dumps({"to": "cos", "text": "hello-1", "dedup_key": "res_crash1"}).encode(), secret, state=st2)
+        self.assertEqual(c_o, 200)
+        self.assertFalse(a_o.get("dedup", False))
+        self.assertEqual(len(st2["pane_outbox"]), 1)

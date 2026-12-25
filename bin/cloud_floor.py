@@ -2584,6 +2584,41 @@ def _header_ci(headers, name):
     return None
 
 
+def _v1_load_send_dedup(state):
+    """Load durable `send-dedup.json` (when `state_dir` is bound) merged with in-memory `state['send_dedup']`."""
+    mem = state.get("send_dedup") if isinstance(state.get("send_dedup"), dict) else {}
+    sdir = state.get("state_dir")
+    if sdir:
+        disk = _read_safe_json_obj(os.path.join(str(sdir), "send-dedup.json"), max_bytes=2 * 1024 * 1024)
+        if isinstance(disk, dict):
+            merged = dict(disk)
+            merged.update(mem)
+            return merged
+    return dict(mem)
+
+
+def _v1_record_send_dedup(state, full_key, to, text_sha):
+    """Persist `full_key -> {to, text_sha256, at}` AFTER message storage succeeds (24h TTL, 4096 cap)."""
+    now_s = int(time.time())
+    cutoff = now_s - 86400
+    cur = _v1_load_send_dedup(state)
+    cleaned = {
+        k: v for k, v in cur.items()
+        if isinstance(k, str) and isinstance(v, dict) and isinstance(v.get("at"), (int, float)) and v["at"] >= cutoff
+    }
+    cleaned[full_key] = {"to": to, "text_sha256": text_sha, "at": now_s}
+    if len(cleaned) > 4096:
+        for old in sorted(cleaned, key=lambda k: cleaned[k]["at"])[:len(cleaned) - 4096]:
+            cleaned.pop(old, None)
+    state["send_dedup"] = cleaned
+    sdir = state.get("state_dir")
+    if sdir:
+        try:
+            _write_private(os.path.join(str(sdir), "send-dedup.json"), json.dumps(cleaned, sort_keys=True))
+        except OSError:
+            pass
+
+
 def handle_switchboard_v1(method, path, headers, body_bytes, expected_secret, state=None, artifact_put=None):
     """One request to the in-cluster switchboard: returns (status, body). The sender is the proxy-injected header's agent, never a body field."""
     try: auth = verify_switchboard_auth(_header_ci(headers, "X-Switchboard-Auth"), expected_secret)
@@ -2675,20 +2710,42 @@ def handle_switchboard_v1(method, path, headers, body_bytes, expected_secret, st
     if route == ("POST", "/v1/send"):
         to = body.get("to")
         if not isinstance(to, str) or not CALLER_RE.fullmatch(to) or not text: return 400, {"error": "to and text are required"}
+        raw_dk = body.get("dedup_key")
+        dedup_full_key = None
+        text_sha = ""
+        if raw_dk is not None and raw_dk != "":
+            if not isinstance(raw_dk, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,96}", raw_dk.strip()):
+                return 400, {"error": "invalid dedup_key"}
+            dedup_full_key = "send:%s:%s" % (sender, raw_dk.strip())
+            text_sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            now_d = int(time.time())
+            dedup_map = _v1_load_send_dedup(state)
+            prior = dedup_map.get(dedup_full_key)
+            if isinstance(prior, dict) and isinstance(prior.get("at"), (int, float)) and (now_d - prior["at"]) <= 86400:
+                if prior.get("to") == to and prior.get("text_sha256") == text_sha:
+                    return 200, {"queued": "pane", "dedup": True}
+                print("switchboard_v1: dedup_key_conflict for %s (sender=%s)" % (scrub(dedup_full_key, 80), scrub(sender, 40)), file=sys.stderr)
+                return 409, {"error": "dedup_key_conflict", "message": "dedup_key reused with different recipient or text"}
         _emit_action()
         message = {"from": sender, "session": auth["session"], "to": to, "text": text, "issue": body.get("issue"), "repo": body.get("repo")}
         if isinstance(body.get("oversize_files"), dict):
             message["oversize_files"] = {k: str(v) for k, v in body["oversize_files"].items() if isinstance(k, str) and re.fullmatch(r"send-[A-Za-z0-9_.-]+\.txt", k)}
         if is_canary(dict(message, canary=body.get("canary"))):
             state["pane_outbox"].append(dict(message, id=len(state["pane_outbox"]) + 1 + len(state.get("acked", []))))
+            if dedup_full_key is not None:
+                _v1_record_send_dedup(state, dedup_full_key, to, text_sha)
             return 200, {"queued": "pane"}
         target = (state.get("floor_sessions") or {}).get(to)
         if target:
             seq = int(target.get("seq", 1)) + 1
             _call(transport().message, floor_who(), target["work_id"], send_key(target.get("session", to), seq, text), seq, text)
             target["seq"] = seq
+            if dedup_full_key is not None:
+                _v1_record_send_dedup(state, dedup_full_key, to, text_sha)
             return 200, {"queued": "floor"}
         state["pane_outbox"].append(dict(message, id=len(state["pane_outbox"]) + 1 + len(state.get("acked", []))))
+        if dedup_full_key is not None:
+            _v1_record_send_dedup(state, dedup_full_key, to, text_sha)
         return 200, {"queued": "pane"}
     if route == ("POST", "/v1/report"):
         if callable(state.get("on_v1_report")): return state["on_v1_report"](auth, body, headers or {}, state)
@@ -4074,7 +4131,7 @@ class ExecSupervisorRunner:
                 return _cluster_resolve_recipient(cand, known, supervisor_id=runner_self.supervisor_id, cos_agent=cos_agent)
             return cand or cos_agent
 
-        def _send_and_confirm(recipient, msg, issue, repo):
+        def _send_and_confirm(recipient, msg, issue, repo, dedup_key=None):
             if use_cluster_relay:
                 known = _get_cluster_known()
                 if known is None:
@@ -4082,10 +4139,13 @@ class ExecSupervisorRunner:
                 chosen = _cluster_resolve_recipient(recipient, known, supervisor_id=runner_self.supervisor_id, cos_agent=cos_agent)
                 if not chosen:
                     return False
+                payload = {"to": chosen, "text": msg, "issue": issue, "repo": repo, "_caller_agent": "exec-supervisor"}
+                if isinstance(dedup_key, str) and dedup_key.strip():
+                    payload["dedup_key"] = dedup_key.strip()
                 try:
                     ans = call_switchboard_v1(
                         "/v1/send",
-                        {"to": chosen, "text": msg, "issue": issue, "repo": repo, "_caller_agent": "exec-supervisor"},
+                        payload,
                         env=source,
                     )
                 except Exception as err:
@@ -4095,7 +4155,13 @@ class ExecSupervisorRunner:
             if engine is None or not hasattr(engine, "send"):
                 return False
             try:
-                outcome = engine.send("switchboard", recipient, msg, issue=issue, repo=repo)
+                if isinstance(dedup_key, str) and dedup_key.strip():
+                    try:
+                        outcome = engine.send("switchboard", recipient, msg, issue=issue, repo=repo, dedup_key=dedup_key.strip())
+                    except TypeError:
+                        outcome = engine.send("switchboard", recipient, msg, issue=issue, repo=repo)
+                else:
+                    outcome = engine.send("switchboard", recipient, msg, issue=issue, repo=repo)
             except Exception as err:
                 print("exec_supervisor: local delivery to %s failed (%s)" % (scrub(recipient, 40), type(err).__name__), file=sys.stderr)
                 return False
@@ -4216,7 +4282,7 @@ class ExecSupervisorRunner:
                             scrub(runner_self.supervisor_id, 48),
                         )
                     )
-                    return _send_and_confirm(primary_target, alarm_msg, issue, repo)
+                    return _send_and_confirm(primary_target, alarm_msg, issue, repo, dedup_key="alarm:" + rid)
 
                 # Already permanently failed or retries exhausted: keep ACK held, send alarm at most once, never skip.
                 if hold_entry is not None and hold_entry.get("exhausted") is True:
@@ -4388,8 +4454,8 @@ class ExecSupervisorRunner:
                         pass
                     return ""
                 if primary_target and primary_target != cos_target:
-                    _send_and_confirm(primary_target, msg, issue, repo)
-                if not _send_and_confirm(cos_target, msg, issue, repo):
+                    _send_and_confirm(primary_target, msg, issue, repo, dedup_key=rid + ":req")
+                if not _send_and_confirm(cos_target, msg, issue, repo, dedup_key=rid):
                     journal_doc["delivered"].pop(rid, None)
                     try:
                         runner_self._save_delivered_journal(journal_doc, journal_path)
@@ -4398,10 +4464,10 @@ class ExecSupervisorRunner:
                     return ""
                 primary_target = cos_target
             else:
-                ok = _send_and_confirm(primary_target, msg, issue, repo)
+                ok = _send_and_confirm(primary_target, msg, issue, repo, dedup_key=rid)
                 if not ok and not use_cluster_relay and primary_target != cos_agent:
                     primary_target = cos_agent
-                    ok = _send_and_confirm(cos_agent, msg, issue, repo)
+                    ok = _send_and_confirm(cos_agent, msg, issue, repo, dedup_key=rid + ":cos")
                 if not ok:
                     journal_doc["delivered"].pop(rid, None)
                     try:
