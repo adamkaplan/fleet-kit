@@ -3,19 +3,22 @@ import GenericExecKernel
 /-!
 # MandateGovernance — FleetKit Governance-Layer Mandate Policy
 
-This module sits alongside `GenericExecKernel` and reuses its types directly
+Sits alongside `GenericExecKernel` and reuses its types directly
 (`EffectClass`, `RepoAccess`, `LandingPolicy`, `ProofRequirement`,
 `DeliverableKind`, `AssessmentVerdict`, `GrantCeiling`, `CommissionCheckInput`,
 `CommissionCheckDecision`, `decideCommissionCheck`).
 
 Architectural boundary:
-- The governance app (FleetKit) owns mandate/approval storage, event folding,
-  version supersession, separation of rights, hold checks, and translating
-  withdrawal / expiry / supersession into a Floor cancel request.
-- Floor never reads approvals or mandate stores; Floor owns caller auth,
-  job bounds, child <= parent bounds, idempotent replay, opaque `client_label`
-  carry-through, and hard cancellation of queued / starting / running / child
-  / pre-land work.
+- The governance app (FleetKit) owns mandate/approval storage, order-independent
+  event folding (`latestIssuedVersion`), full ceiling validation (including job
+  deadline <= approval expiry so Floor stops by itself on expiry), separation of
+  rights, hold checks, and translating withdrawal / expiry / supersession /
+  absent approval into a Floor cancel request (retried by FleetKit's cancel loop
+  until Floor confirms).
+- Floor never reads approvals or mandate stores; Floor (`workspec.v1`) owns
+  caller auth, job bounds, child <= parent bounds, idempotent replay, opaque
+  `client_label` carry-through, hard cancel + child cascade, and pre-push Lander
+  re-check.
 -/
 
 namespace MandateGovernance
@@ -42,6 +45,7 @@ structure MandateRecord where
   grantedChooseModeActor : String
   ceiling : GrantCeiling
   allowedRepos : List String
+  allowedSourceRefs : List String
   allowedLandingDestinations : List String
   deriving DecidableEq, Repr
 
@@ -57,30 +61,44 @@ inductive FoldedMandate where
   | superseded
   deriving DecidableEq, Repr
 
-def foldMandateStep (mid : String) (ver : Nat) (acc : FoldedMandate) (ev : MandateEvent) : FoldedMandate :=
-  match acc with
-  | .withdrawn => .withdrawn
-  | .superseded =>
-      match ev with
-      | .withdrawn m v => if m == mid && v == ver then .withdrawn else .superseded
-      | .issued _ => .superseded
-  | .absent =>
-      match ev with
-      | .issued rec =>
-          if rec.mandateId == mid && rec.grantVersion == ver then .active rec
-          else .absent
-      | .withdrawn m v =>
-          if m == mid && v == ver then .withdrawn else .absent
-  | .active rec =>
-      match ev with
-      | .withdrawn m v =>
-          if m == mid && v == ver then .withdrawn else .active rec
-      | .issued nextRec =>
-          if nextRec.mandateId == mid && nextRec.grantVersion > ver then .superseded
-          else .active rec
+/-- Order-independent maximum issued `grantVersion` for `mid` across the entire event list. -/
+def latestIssuedVersion (events : List MandateEvent) (mid : String) : Nat :=
+  events.foldl (fun acc ev =>
+    match ev with
+    | .issued rec => if rec.mandateId == mid then max acc rec.grantVersion else acc
+    | .withdrawn _ _ => acc) 0
 
+def hasWithdrawnEvent (events : List MandateEvent) (mid : String) (ver : Nat) : Bool :=
+  events.any (fun ev =>
+    match ev with
+    | .withdrawn m v => m == mid && v == ver
+    | .issued _ => false)
+
+def findIssuedRecord (events : List MandateEvent) (mid : String) (ver : Nat) : Option MandateRecord :=
+  match events with
+  | [] => none
+  | .issued rec :: tl =>
+      if rec.mandateId == mid && rec.grantVersion == ver then some rec
+      else findIssuedRecord tl mid ver
+  | .withdrawn _ _ :: tl =>
+      findIssuedRecord tl mid ver
+
+/-- Order-independent fold:
+    - Any `withdrawn(mid, ver)` makes `(mid, ver)` permanently `.withdrawn`.
+    - Any `issued` for `mid` with `grantVersion > ver` (regardless of list order)
+      makes `(mid, ver)` `.superseded`.
+    - Otherwise `.active rec` if issued, else `.absent`. -/
 def foldMandate (events : List MandateEvent) (mid : String) (ver : Nat) : FoldedMandate :=
-  events.foldl (foldMandateStep mid ver) .absent
+  if hasWithdrawnEvent events mid ver then
+    .withdrawn
+  else
+    match findIssuedRecord events mid ver with
+    | none => .absent
+    | some rec =>
+        if latestIssuedVersion events mid > ver then
+          .superseded
+        else
+          .active rec
 
 def checkMandateActive (lookup : MandateLookupState) (events : List MandateEvent)
     (mid : String) (ver : Nat) (nowEpochS : Nat) : Except String MandateRecord :=
@@ -104,37 +122,83 @@ structure MandateCommissionInput where
   commissionerId : String
   modeChooserId : String
   actionHeld : Bool
+  requestedGoalRev : String
+  requestedRepo : String
+  requestedSourceRef : String
+  requestedDeadlineEpochS : Nat
+  requestedTimeoutSeconds : Nat
+  requestedSeats : Nat
+  requestedBriefBytes : Nat
+  requestedDelegDepth : Nat
+  requestedDelegChildren : Nat
   base : CommissionCheckInput
   deriving DecidableEq, Repr
 
-def ceilingPermitsRequest (rec : MandateRecord) (base : CommissionCheckInput) : Bool :=
-  base.effectClass.rank <= rec.ceiling.effectClass.rank &&
-  base.repoAccess.rank <= rec.ceiling.repoAccess.rank &&
-  base.landingPolicy.rank <= rec.ceiling.landingPolicy.rank &&
-  rec.ceiling.minProofRequirement.rank <= base.proofRequirement.rank
+structure MandateCommissionDecision where
+  eligible : Bool
+  mandateId : String
+  grantVersion : Nat
+  errorCode : String
+  deriving DecidableEq, Repr
 
-def decideMandateCommission (inp : MandateCommissionInput) : CommissionCheckDecision :=
+def expectedApprovalId (mid : String) (ver : Nat) : String :=
+  s!"{mid}:{ver}"
+
+def ceilingPermitsRequest (rec : MandateRecord) (inp : MandateCommissionInput) : Bool :=
+  inp.base.effectClass.rank <= rec.ceiling.effectClass.rank &&
+  inp.base.repoAccess.rank <= rec.ceiling.repoAccess.rank &&
+  inp.base.landingPolicy.rank <= rec.ceiling.landingPolicy.rank &&
+  rec.ceiling.minProofRequirement.rank <= inp.base.proofRequirement.rank &&
+  rec.allowedRepos.contains inp.requestedRepo &&
+  rec.allowedSourceRefs.contains inp.requestedSourceRef &&
+  (inp.base.landingPolicy == .none || rec.allowedLandingDestinations.contains inp.base.selectedLandingDestination) &&
+  inp.requestedDeadlineEpochS <= rec.ceiling.deadlineEpochS &&
+  inp.requestedTimeoutSeconds <= rec.ceiling.remainingTimeoutSeconds &&
+  inp.requestedSeats <= rec.ceiling.remainingSeats &&
+  inp.requestedBriefBytes <= rec.ceiling.maxBriefBytes &&
+  (!inp.base.delegationEnabled ||
+    (rec.ceiling.delegationAllowed &&
+     inp.requestedDelegDepth <= rec.ceiling.remainingDepth &&
+     inp.requestedDelegChildren <= rec.ceiling.remainingChildren))
+
+def refuseMandate (code : String) : MandateCommissionDecision :=
+  { eligible := false, mandateId := "", grantVersion := 0, errorCode := code }
+
+def decideMandateCommission (inp : MandateCommissionInput) : MandateCommissionDecision :=
   match checkMandateActive inp.lookup inp.events inp.mandateId inp.grantVersion inp.base.nowEpochS with
-  | .error code => { eligible := false, errorCode := code }
+  | .error code => refuseMandate code
   | .ok rec =>
       if inp.actionHeld then
-        { eligible := false, errorCode := "action_held" }
+        refuseMandate "action_held"
+      else if inp.base.approverId.isEmpty || inp.commissionerId.isEmpty || inp.modeChooserId.isEmpty then
+        refuseMandate "missing_actor_id"
       else if inp.base.approverId != rec.grantedApproveActor then
-        { eligible := false, errorCode := "unauthorized_approver" }
+        refuseMandate "unauthorized_approver"
       else if inp.commissionerId != rec.grantedCommissionActor then
-        { eligible := false, errorCode := "unauthorized_commissioner" }
+        refuseMandate "unauthorized_commissioner"
       else if inp.modeChooserId != rec.grantedChooseModeActor then
-        { eligible := false, errorCode := "unauthorized_mode_chooser" }
+        refuseMandate "unauthorized_mode_chooser"
+      else if inp.base.approvalId != expectedApprovalId rec.mandateId rec.grantVersion then
+        refuseMandate "approval_id_mismatch"
+      else if inp.requestedGoalRev.isEmpty || inp.requestedGoalRev != rec.goalRev then
+        refuseMandate "goal_revision_mismatch"
       else if inp.base.deliverableKind != rec.deliverableKind then
-        { eligible := false, errorCode := "deliverable_kind_mismatch" }
+        refuseMandate "deliverable_kind_mismatch"
       else if inp.base.approvedPlanRev != rec.planRev ||
               inp.base.approvedCriteriaRev != rec.criteriaRev ||
               inp.base.approvedDeliverableRev != rec.deliveryRev then
-        { eligible := false, errorCode := "mandate_revision_mismatch" }
-      else if !ceilingPermitsRequest rec inp.base then
-        { eligible := false, errorCode := "mandate_ceiling_exceeded" }
+        refuseMandate "mandate_revision_mismatch"
+      else if inp.base.deliverableKind == .requiredLandedCode &&
+              inp.base.landingPolicy != rec.ceiling.landingPolicy then
+        refuseMandate "landing_policy_mismatch"
+      else if !ceilingPermitsRequest rec inp then
+        refuseMandate "mandate_ceiling_exceeded"
       else
-        decideCommissionCheck inp.base
+        let baseDec := decideCommissionCheck inp.base
+        if baseDec.eligible then
+          { eligible := true, mandateId := rec.mandateId, grantVersion := rec.grantVersion, errorCode := "" }
+        else
+          refuseMandate baseDec.errorCode
 
 structure RunningActionDecision where
   issueCancel : Bool
@@ -142,14 +206,16 @@ structure RunningActionDecision where
   allowLanding : Bool
   deriving DecidableEq, Repr
 
-/-- Choice A for the governance app:
-    - Withdrawn, expired, or superseded mandate => issue Floor cancel and block new children/landing.
-    - Unreadable approval store => NOT a withdrawal; block new children/landing without cancelling running work. -/
+/-- Choice A for running work:
+    - Absent, withdrawn, expired, or superseded mandate => issue Floor cancel (`issueCancel = true`)
+      and block new children / landing (preserves old R7a absent-cancels behaviour).
+    - Unreadable approval store => NOT a withdrawal (`issueCancel = false`, blocks new children/landing
+      at the governance layer; note: Floor has no separate non-cancel "do not land" signal). -/
 def decideRunningAction (lookup : MandateLookupState) (events : List MandateEvent)
     (mid : String) (ver : Nat) (nowEpochS : Nat) : RunningActionDecision :=
   match lookup with
   | .unreadable => { issueCancel := false, allowNewChildren := false, allowLanding := false }
-  | .absent => { issueCancel := false, allowNewChildren := false, allowLanding := false }
+  | .absent => { issueCancel := true, allowNewChildren := false, allowLanding := false }
   | .present =>
       match foldMandate events mid ver with
       | .active rec =>
@@ -159,22 +225,108 @@ def decideRunningAction (lookup : MandateLookupState) (events : List MandateEven
             { issueCancel := false, allowNewChildren := true, allowLanding := true }
       | .withdrawn => { issueCancel := true, allowNewChildren := false, allowLanding := false }
       | .superseded => { issueCancel := true, allowNewChildren := false, allowLanding := false }
-      | .absent => { issueCancel := false, allowNewChildren := false, allowLanding := false }
+      | .absent => { issueCancel := true, allowNewChildren := false, allowLanding := false }
 
-/-! ### Theorems -/
+/-! ### Helper Lemmas -/
 
-private theorem foldl_withdrawn_sticky (xs : List MandateEvent) (mid : String) (ver : Nat) :
-    xs.foldl (foldMandateStep mid ver) .withdrawn = .withdrawn := by
-  induction xs with
-  | nil => rfl
-  | cons _ tl ih => exact ih
+private theorem ite_refuse_true {c : Prop} [Decidable c] {e : String} {b : MandateCommissionDecision}
+    (h : (if c then refuseMandate e else b).eligible = true) :
+    ¬ c ∧ b.eligible = true := by
+  by_cases hc : c
+  · simp [hc, refuseMandate] at h
+  · simp [hc] at h; exact ⟨hc, h⟩
 
-private theorem ite_decision_true {c : Prop} [Decidable c] {e : String} {b : CommissionCheckDecision}
+private theorem ite_base_true {c : Prop} [Decidable c] {e : String} {b : CommissionCheckDecision}
     (h : (if c then { eligible := false, errorCode := e } else b).eligible = true) :
     ¬ c ∧ b.eligible = true := by
   by_cases hc : c
   · simp [hc] at h
   · simp [hc] at h; exact ⟨hc, h⟩
+
+private theorem foldl_max_ge_init (events : List MandateEvent) (mid : String) (init : Nat) :
+    init <= events.foldl (fun acc ev =>
+      match ev with
+      | .issued rec => if rec.mandateId == mid then max acc rec.grantVersion else acc
+      | .withdrawn _ _ => acc) init := by
+  induction events generalizing init with
+  | nil => exact Nat.le_refl init
+  | cons ev tl ih =>
+      cases ev with
+      | withdrawn _ _ => exact ih init
+      | issued rec =>
+          simp only [List.foldl_cons]
+          by_cases h : (rec.mandateId == mid) = true
+          · simp only [h, ite_true]
+            exact Nat.le_trans (Nat.le_max_left init rec.grantVersion) (ih (max init rec.grantVersion))
+          · simp only [h, Bool.false_eq_true, ite_false]
+            exact ih init
+
+private theorem latestIssuedVersion_ge_of_mem (events : List MandateEvent) (mid : String)
+    (rec : MandateRecord) (hMem : MandateEvent.issued rec ∈ events) (hId : rec.mandateId = mid) :
+    rec.grantVersion <= latestIssuedVersion events mid := by
+  unfold latestIssuedVersion
+  suffices ∀ init, rec.grantVersion <= events.foldl (fun acc ev =>
+      match ev with
+      | .issued r => if r.mandateId == mid then max acc r.grantVersion else acc
+      | .withdrawn _ _ => acc) init from this 0
+  induction events with
+  | nil => cases hMem
+  | cons ev tl ih =>
+      intro init
+      simp only [List.foldl_cons]
+      cases hMem with
+      | head =>
+          simp only [hId, beq_self_eq_true, ite_true]
+          exact Nat.le_trans (Nat.le_max_right init rec.grantVersion) (foldl_max_ge_init tl mid (max init rec.grantVersion))
+      | tail _ hTl =>
+          exact ih hTl _
+
+private theorem findIssuedRecord_matches_id_ver (events : List MandateEvent) (mid : String)
+    (ver : Nat) (rec : MandateRecord)
+    (hFind : findIssuedRecord events mid ver = some rec) :
+    rec.mandateId = mid ∧ rec.grantVersion = ver := by
+  induction events with
+  | nil => cases hFind
+  | cons ev tl ih =>
+      cases ev with
+      | withdrawn _ _ => exact ih hFind
+      | issued r0 =>
+          unfold findIssuedRecord at hFind
+          by_cases hc : (r0.mandateId == mid && r0.grantVersion == ver) = true
+          · simp only [hc, ite_true, Option.some.injEq] at hFind
+            subst hFind
+            simp only [Bool.and_eq_true, beq_iff_eq] at hc
+            exact hc
+          · simp only [hc, Bool.false_eq_true, ite_false] at hFind
+            exact ih hFind
+
+private theorem checkMandateActive_ok_matches_id_ver (lookup : MandateLookupState)
+    (events : List MandateEvent) (mid : String) (ver nowEpochS : Nat) (rec : MandateRecord)
+    (hOk : checkMandateActive lookup events mid ver nowEpochS = .ok rec) :
+    rec.mandateId = mid ∧ rec.grantVersion = ver := by
+  unfold checkMandateActive at hOk
+  cases lookup with
+  | unreadable => cases hOk
+  | absent => cases hOk
+  | present =>
+      unfold foldMandate at hOk
+      by_cases hW : hasWithdrawnEvent events mid ver = true
+      · simp [hW] at hOk
+      · simp only [hW, Bool.false_eq_true, ite_false] at hOk
+        cases hF : findIssuedRecord events mid ver with
+        | none => simp [hF] at hOk
+        | some r =>
+            simp only [hF] at hOk
+            by_cases hSup : latestIssuedVersion events mid > ver
+            · simp [hSup] at hOk
+            · simp only [hSup, ite_false] at hOk
+              by_cases hExp : r.ceiling.deadlineEpochS <= nowEpochS
+              · simp [hExp] at hOk
+              · simp only [hExp, ite_false, Except.ok.injEq] at hOk
+                subst hOk
+                exact findIssuedRecord_matches_id_ver events mid ver r hF
+
+/-! ### Core Theorems -/
 
 /-- Rule 1 / 4a / 6: Any unusable mandate (absent, unreadable, withdrawn, superseded, or expired)
     never passes governance commission eligibility. -/
@@ -182,34 +334,141 @@ theorem mandate_unusable_never_commissions (inp : MandateCommissionInput) (err :
     (hErr : checkMandateActive inp.lookup inp.events inp.mandateId inp.grantVersion inp.base.nowEpochS = .error err) :
     (decideMandateCommission inp).eligible = false := by
   unfold decideMandateCommission
-  simp [hErr]
+  simp [hErr, refuseMandate]
 
-/-- Rule 4a: Withdrawal is permanent and sticky for a given `(mandateId, grantVersion)`. -/
-theorem mandate_withdrawal_sticky_for_version (prefixEvs suffixEvs : List MandateEvent)
+/-- Rule 4a: Withdrawal is permanently sticky for `(mandateId, grantVersion)` in any order. -/
+theorem mandate_withdrawal_sticky_for_version (events : List MandateEvent)
     (mid : String) (ver : Nat)
-    (hWithdrawn : foldMandate prefixEvs mid ver = .withdrawn) :
-    foldMandate (prefixEvs ++ suffixEvs) mid ver = .withdrawn := by
-  unfold foldMandate at hWithdrawn ⊢
-  rw [List.foldl_append, hWithdrawn]
-  exact foldl_withdrawn_sticky suffixEvs mid ver
+    (hW : MandateEvent.withdrawn mid ver ∈ events) :
+    foldMandate events mid ver = .withdrawn := by
+  unfold foldMandate hasWithdrawnEvent
+  have hAny : events.any (fun ev => match ev with | .withdrawn m v => m == mid && v == ver | .issued _ => false) = true := by
+    rw [List.any_eq_true]
+    exact ⟨.withdrawn mid ver, hW, by simp⟩
+  simp [hAny]
 
-/-- Rule 6: A superseded grant version never passes governance commission eligibility. -/
+/-- Rule 6 (order-independent): If any issued event for `mid` has `grantVersion > ver`,
+    then `ver` is never active in ANY event order (returns `.superseded` unless `.withdrawn`). -/
+theorem mandate_superseded_any_order (events : List MandateEvent)
+    (mid : String) (ver : Nat) (newer : MandateRecord)
+    (hMem : MandateEvent.issued newer ∈ events)
+    (hId : newer.mandateId = mid)
+    (hGt : newer.grantVersion > ver)
+    (hNotW : hasWithdrawnEvent events mid ver = false)
+    (hFound : (findIssuedRecord events mid ver).isSome = true) :
+    foldMandate events mid ver = .superseded := by
+  unfold foldMandate
+  simp only [hNotW, Bool.false_eq_true, ite_false]
+  cases hF : findIssuedRecord events mid ver with
+  | none => simp [hF] at hFound
+  | some _ =>
+      have hGe : newer.grantVersion <= latestIssuedVersion events mid :=
+        latestIssuedVersion_ge_of_mem events mid newer hMem hId
+      have hLatestGt : latestIssuedVersion events mid > ver := Nat.lt_of_lt_of_le hGt hGe
+      simp [hLatestGt]
+
 theorem mandate_superseded_version_never_commissions (inp : MandateCommissionInput)
-    (hPres : inp.lookup = .present)
-    (hSup : foldMandate inp.events inp.mandateId inp.grantVersion = .superseded) :
+    (newer : MandateRecord)
+    (hMem : MandateEvent.issued newer ∈ inp.events)
+    (hId : newer.mandateId = inp.mandateId)
+    (hGt : newer.grantVersion > inp.grantVersion) :
     (decideMandateCommission inp).eligible = false := by
-  apply mandate_unusable_never_commissions inp "mandate_superseded"
-  unfold checkMandateActive
-  simp [hPres, hSup]
+  unfold decideMandateCommission checkMandateActive
+  cases inp.lookup with
+  | unreadable => rfl
+  | absent => rfl
+  | present =>
+      unfold foldMandate
+      by_cases hW : hasWithdrawnEvent inp.events inp.mandateId inp.grantVersion = true
+      · simp [hW, refuseMandate]
+      · simp only [hW, Bool.false_eq_true, ite_false]
+        cases hF : findIssuedRecord inp.events inp.mandateId inp.grantVersion with
+        | none => simp [refuseMandate]
+        | some _ =>
+            have hGe : newer.grantVersion <= latestIssuedVersion inp.events inp.mandateId :=
+              latestIssuedVersion_ge_of_mem inp.events inp.mandateId newer hMem hId
+            have hLatestGt : latestIssuedVersion inp.events inp.mandateId > inp.grantVersion :=
+              Nat.lt_of_lt_of_le hGt hGe
+            simp [hLatestGt, refuseMandate]
 
-/-- Held actions are always refused by governance commissioning. -/
+/-- Held actions are always refused. -/
 theorem mandate_action_held_never_commissions (inp : MandateCommissionInput)
     (hHeld : inp.actionHeld = true) :
     (decideMandateCommission inp).eligible = false := by
   unfold decideMandateCommission
   cases h : checkMandateActive inp.lookup inp.events inp.mandateId inp.grantVersion inp.base.nowEpochS with
   | error _ => rfl
-  | ok _ => simp [hHeld]
+  | ok _ => simp [hHeld, refuseMandate]
+
+/-- Empty approver, commissioner, or mode chooser is always refused. -/
+theorem mandate_empty_actors_refused (inp : MandateCommissionInput)
+    (hEmpty : inp.base.approverId.isEmpty = true ∨ inp.commissionerId.isEmpty = true ∨ inp.modeChooserId.isEmpty = true) :
+    (decideMandateCommission inp).eligible = false := by
+  unfold decideMandateCommission
+  cases h : checkMandateActive inp.lookup inp.events inp.mandateId inp.grantVersion inp.base.nowEpochS with
+  | error _ => rfl
+  | ok _ =>
+      by_cases hHeld : inp.actionHeld = true
+      · simp [hHeld, refuseMandate]
+      · rcases hEmpty with hE | hE | hE <;> simp [hHeld, hE, refuseMandate]
+
+/-- Rule 2 (old `floor_2`): Eligible commissioning implies the job request fits completely
+    within the active mandate's `GrantCeiling`, including repo, source ref, landing destination,
+    job deadline <= approval expiry, timeout, seats, brief size, and delegation bounds. -/
+theorem mandate_eligible_implies_within_ceiling (inp : MandateCommissionInput) (rec : MandateRecord)
+    (hOk : checkMandateActive inp.lookup inp.events inp.mandateId inp.grantVersion inp.base.nowEpochS = .ok rec)
+    (hElig : (decideMandateCommission inp).eligible = true) :
+    ceilingPermitsRequest rec inp = true := by
+  unfold decideMandateCommission at hElig
+  rw [hOk] at hElig
+  have ⟨_, h1⟩ := ite_refuse_true hElig
+  have ⟨_, h2⟩ := ite_refuse_true h1
+  have ⟨_, h3⟩ := ite_refuse_true h2
+  have ⟨_, h4⟩ := ite_refuse_true h3
+  have ⟨_, h5⟩ := ite_refuse_true h4
+  have ⟨_, h6⟩ := ite_refuse_true h5
+  have ⟨_, h7⟩ := ite_refuse_true h6
+  have ⟨_, h8⟩ := ite_refuse_true h7
+  have ⟨_, h9⟩ := ite_refuse_true h8
+  have ⟨_, h10⟩ := ite_refuse_true h9
+  have ⟨hCeil, _⟩ := ite_refuse_true h10
+  simp only [Bool.not_eq_true'] at hCeil
+  cases hc : ceilingPermitsRequest rec inp with
+  | true => rfl
+  | false => simp [hc] at hCeil
+
+/-- Old `fleetkit_eligible_binds_same_mandate`: Eligible decision returns the exact active
+    `mandateId` and `grantVersion`, binds `base.approvalId` to `s!"{mandateId}:{grantVersion}"`,
+    and binds `requestedGoalRev` to `rec.goalRev`. -/
+theorem mandate_eligible_binds_same_mandate (inp : MandateCommissionInput) (rec : MandateRecord)
+    (hOk : checkMandateActive inp.lookup inp.events inp.mandateId inp.grantVersion inp.base.nowEpochS = .ok rec)
+    (hElig : (decideMandateCommission inp).eligible = true) :
+    (decideMandateCommission inp).mandateId = inp.mandateId ∧
+    (decideMandateCommission inp).grantVersion = inp.grantVersion ∧
+    inp.base.approvalId = expectedApprovalId inp.mandateId inp.grantVersion ∧
+    inp.requestedGoalRev = rec.goalRev := by
+  have ⟨hRecId, hRecVer⟩ := checkMandateActive_ok_matches_id_ver _ _ _ _ _ _ hOk
+  unfold decideMandateCommission at hElig ⊢
+  rw [hOk] at hElig ⊢
+  have ⟨hHeld, h1⟩ := ite_refuse_true hElig
+  have ⟨hEmpty, h2⟩ := ite_refuse_true h1
+  have ⟨hApp, h3⟩ := ite_refuse_true h2
+  have ⟨hCom, h4⟩ := ite_refuse_true h3
+  have ⟨hMode, h5⟩ := ite_refuse_true h4
+  have ⟨hAppId, h6⟩ := ite_refuse_true h5
+  have ⟨hGoal, h7⟩ := ite_refuse_true h6
+  have ⟨hKind, h8⟩ := ite_refuse_true h7
+  have ⟨hRevs, h9⟩ := ite_refuse_true h8
+  have ⟨hLand, h10⟩ := ite_refuse_true h9
+  have ⟨hCeil, hBase⟩ := ite_refuse_true h10
+  simp only [hHeld, hEmpty, hApp, hCom, hMode, hAppId, hGoal, hKind, hRevs, hLand, hCeil]
+  cases hbd : (decideCommissionCheck inp.base).eligible with
+  | false => simp [hbd, refuseMandate] at hBase
+  | true =>
+      simp only [ite_true]
+      simp only [bne_iff_ne, ne_eq, Decidable.not_not, Bool.or_eq_true, not_or] at hAppId hGoal
+      refine ⟨hRecId, hRecVer, ?_, hGoal.2⟩
+      rw [hAppId, hRecId, hRecVer]
 
 /-- Separated rights (approve, commission, choose mode) are each enforced against the active mandate. -/
 theorem mandate_separated_rights_enforced (inp : MandateCommissionInput) (rec : MandateRecord)
@@ -221,10 +480,11 @@ theorem mandate_separated_rights_enforced (inp : MandateCommissionInput) (rec : 
     inp.actionHeld = false := by
   unfold decideMandateCommission at hElig
   rw [hOk] at hElig
-  have ⟨hHeld, h1⟩ := ite_decision_true hElig
-  have ⟨hApp, h2⟩ := ite_decision_true h1
-  have ⟨hCom, h3⟩ := ite_decision_true h2
-  have ⟨hMode, _⟩ := ite_decision_true h3
+  have ⟨hHeld, h1⟩ := ite_refuse_true hElig
+  have ⟨_, h2⟩ := ite_refuse_true h1
+  have ⟨hApp, h3⟩ := ite_refuse_true h2
+  have ⟨hCom, h4⟩ := ite_refuse_true h3
+  have ⟨hMode, _⟩ := ite_refuse_true h4
   simp only [bne_iff_ne, ne_eq, Decidable.not_not, Bool.not_eq_true] at hHeld hApp hCom hMode
   exact ⟨hApp, hCom, hMode, hHeld⟩
 
@@ -236,65 +496,82 @@ theorem mandate_author_and_assessor_separate_from_approver (inp : MandateCommiss
     inp.base.assessorId ≠ inp.base.approverId := by
   unfold decideMandateCommission at hElig
   cases hAct : checkMandateActive inp.lookup inp.events inp.mandateId inp.grantVersion inp.base.nowEpochS with
-  | error _ => simp [hAct] at hElig
+  | error _ => simp [hAct, refuseMandate] at hElig
   | ok rec =>
       rw [hAct] at hElig
-      have ⟨_, h1⟩ := ite_decision_true hElig
-      have ⟨_, h2⟩ := ite_decision_true h1
-      have ⟨_, h3⟩ := ite_decision_true h2
-      have ⟨_, h4⟩ := ite_decision_true h3
-      have ⟨_, h5⟩ := ite_decision_true h4
-      have ⟨_, h6⟩ := ite_decision_true h5
-      have ⟨_, hBase⟩ := ite_decision_true h6
+      have ⟨_, h1⟩ := ite_refuse_true hElig
+      have ⟨_, h2⟩ := ite_refuse_true h1
+      have ⟨_, h3⟩ := ite_refuse_true h2
+      have ⟨_, h4⟩ := ite_refuse_true h3
+      have ⟨_, h5⟩ := ite_refuse_true h4
+      have ⟨_, h6⟩ := ite_refuse_true h5
+      have ⟨_, h7⟩ := ite_refuse_true h6
+      have ⟨_, h8⟩ := ite_refuse_true h7
+      have ⟨_, h9⟩ := ite_refuse_true h8
+      have ⟨_, h10⟩ := ite_refuse_true h9
+      have ⟨_, h11⟩ := ite_refuse_true h10
+      have hBase : (decideCommissionCheck inp.base).eligible = true := by
+        cases hbd : (decideCommissionCheck inp.base).eligible with
+        | true => rfl
+        | false => simp [hbd, refuseMandate] at h11
       unfold decideCommissionCheck at hBase
-      have ⟨_, hb1⟩ := ite_decision_true hBase
-      have ⟨_, hb2⟩ := ite_decision_true hb1
-      have ⟨hAuAp, hb3⟩ := ite_decision_true hb2
-      have ⟨hAs, _⟩ := ite_decision_true hb3
+      have ⟨_, hb1⟩ := ite_base_true hBase
+      have ⟨_, hb2⟩ := ite_base_true hb1
+      have ⟨hAuAp, hb3⟩ := ite_base_true hb2
+      have ⟨hAs, _⟩ := ite_base_true hb3
       simp only [beq_iff_eq, Bool.or_eq_true, not_or] at hAuAp hAs
       exact ⟨hAuAp, hAs.1, hAs.2⟩
 
-/-- Coding anti-downgrade: a `.requiredLandedCode` mandate only admits `.landGated` + `.write` + `.landedCommit`. -/
-theorem mandate_coding_anti_downgrade (inp : MandateCommissionInput)
+/-- Coding anti-downgrade: a `.requiredLandedCode` mandate requires `.landGated`, `.write`,
+    exact equality with the approved `landingPolicy`, and `.landedCommit`. -/
+theorem mandate_coding_anti_downgrade (inp : MandateCommissionInput) (rec : MandateRecord)
+    (hOk : checkMandateActive inp.lookup inp.events inp.mandateId inp.grantVersion inp.base.nowEpochS = .ok rec)
     (hKind : inp.base.deliverableKind = .requiredLandedCode)
     (hElig : (decideMandateCommission inp).eligible = true) :
     inp.base.effectClass = .landGated ∧
     inp.base.repoAccess = .write ∧
+    inp.base.landingPolicy = rec.ceiling.landingPolicy ∧
     inp.base.proofRequirement = .landedCommit := by
   unfold decideMandateCommission at hElig
-  cases hAct : checkMandateActive inp.lookup inp.events inp.mandateId inp.grantVersion inp.base.nowEpochS with
-  | error _ => simp [hAct] at hElig
-  | ok rec =>
-      rw [hAct] at hElig
-      have ⟨_, h1⟩ := ite_decision_true hElig
-      have ⟨_, h2⟩ := ite_decision_true h1
-      have ⟨_, h3⟩ := ite_decision_true h2
-      have ⟨_, h4⟩ := ite_decision_true h3
-      have ⟨_, h5⟩ := ite_decision_true h4
-      have ⟨_, h6⟩ := ite_decision_true h5
-      have ⟨_, hBase⟩ := ite_decision_true h6
-      unfold decideCommissionCheck at hBase
-      have ⟨_, hb1⟩ := ite_decision_true hBase
-      have ⟨_, hb2⟩ := ite_decision_true hb1
-      have ⟨_, hb3⟩ := ite_decision_true hb2
-      have ⟨_, hb4⟩ := ite_decision_true hb3
-      have ⟨_, hb5⟩ := ite_decision_true hb4
-      have ⟨_, hb6⟩ := ite_decision_true hb5
-      have ⟨_, hb7⟩ := ite_decision_true hb6
-      have ⟨_, hb8⟩ := ite_decision_true hb7
-      have ⟨_, hb9⟩ := ite_decision_true hb8
-      have ⟨_, hb10⟩ := ite_decision_true hb9
-      have ⟨_, hb11⟩ := ite_decision_true hb10
-      have ⟨_, hb12⟩ := ite_decision_true hb11
-      have ⟨_, hb13⟩ := ite_decision_true hb12
-      have ⟨_, hb14⟩ := ite_decision_true hb13
-      have ⟨_, hb15⟩ := ite_decision_true hb14
-      rw [hKind] at hb15
-      simp only at hb15
-      have ⟨_, hc1⟩ := ite_decision_true hb15
-      have ⟨hc2, _⟩ := ite_decision_true hc1
-      simp only [Bool.or_eq_true, bne_iff_ne, ne_eq, not_or, Decidable.not_not] at hc2
-      exact ⟨hc2.1.1.1.1.1, hc2.1.1.1.1.2, hc2.2⟩
+  rw [hOk] at hElig
+  have ⟨_, h1⟩ := ite_refuse_true hElig
+  have ⟨_, h2⟩ := ite_refuse_true h1
+  have ⟨_, h3⟩ := ite_refuse_true h2
+  have ⟨_, h4⟩ := ite_refuse_true h3
+  have ⟨_, h5⟩ := ite_refuse_true h4
+  have ⟨_, h6⟩ := ite_refuse_true h5
+  have ⟨_, h7⟩ := ite_refuse_true h6
+  have ⟨_, h8⟩ := ite_refuse_true h7
+  have ⟨_, h9⟩ := ite_refuse_true h8
+  have ⟨hLand, h10⟩ := ite_refuse_true h9
+  have ⟨_, h11⟩ := ite_refuse_true h10
+  simp only [hKind, beq_self_eq_true, Bool.true_and, bne_iff_ne, ne_eq, Decidable.not_not] at hLand
+  have hBase : (decideCommissionCheck inp.base).eligible = true := by
+    cases hbd : (decideCommissionCheck inp.base).eligible with
+    | true => rfl
+    | false => simp [hbd, refuseMandate] at h11
+  unfold decideCommissionCheck at hBase
+  have ⟨_, hb1⟩ := ite_base_true hBase
+  have ⟨_, hb2⟩ := ite_base_true hb1
+  have ⟨_, hb3⟩ := ite_base_true hb2
+  have ⟨_, hb4⟩ := ite_base_true hb3
+  have ⟨_, hb5⟩ := ite_base_true hb4
+  have ⟨_, hb6⟩ := ite_base_true hb5
+  have ⟨_, hb7⟩ := ite_base_true hb6
+  have ⟨_, hb8⟩ := ite_base_true hb7
+  have ⟨_, hb9⟩ := ite_base_true hb8
+  have ⟨_, hb10⟩ := ite_base_true hb9
+  have ⟨_, hb11⟩ := ite_base_true hb10
+  have ⟨_, hb12⟩ := ite_base_true hb11
+  have ⟨_, hb13⟩ := ite_base_true hb12
+  have ⟨_, hb14⟩ := ite_base_true hb13
+  have ⟨_, hb15⟩ := ite_base_true hb14
+  rw [hKind] at hb15
+  simp only at hb15
+  have ⟨_, hc1⟩ := ite_base_true hb15
+  have ⟨hc2, _⟩ := ite_base_true hc1
+  simp only [Bool.or_eq_true, bne_iff_ne, ne_eq, not_or, Decidable.not_not] at hc2
+  exact ⟨hc2.1.1.1.1.1, hc2.1.1.1.1.2, hLand, hc2.2⟩
 
 /-- Report mandates refuse repository writes and require `.read`, `.none`, and `.turnEvidence`. -/
 theorem mandate_report_refuses_write (inp : MandateCommissionInput)
@@ -305,154 +582,209 @@ theorem mandate_report_refuses_write (inp : MandateCommissionInput)
     inp.base.proofRequirement = .turnEvidence := by
   unfold decideMandateCommission at hElig
   cases hAct : checkMandateActive inp.lookup inp.events inp.mandateId inp.grantVersion inp.base.nowEpochS with
-  | error _ => simp [hAct] at hElig
+  | error _ => simp [hAct, refuseMandate] at hElig
   | ok rec =>
       rw [hAct] at hElig
-      have ⟨_, h1⟩ := ite_decision_true hElig
-      have ⟨_, h2⟩ := ite_decision_true h1
-      have ⟨_, h3⟩ := ite_decision_true h2
-      have ⟨_, h4⟩ := ite_decision_true h3
-      have ⟨_, h5⟩ := ite_decision_true h4
-      have ⟨_, h6⟩ := ite_decision_true h5
-      have ⟨_, hBase⟩ := ite_decision_true h6
+      have ⟨_, h1⟩ := ite_refuse_true hElig
+      have ⟨_, h2⟩ := ite_refuse_true h1
+      have ⟨_, h3⟩ := ite_refuse_true h2
+      have ⟨_, h4⟩ := ite_refuse_true h3
+      have ⟨_, h5⟩ := ite_refuse_true h4
+      have ⟨_, h6⟩ := ite_refuse_true h5
+      have ⟨_, h7⟩ := ite_refuse_true h6
+      have ⟨_, h8⟩ := ite_refuse_true h7
+      have ⟨_, h9⟩ := ite_refuse_true h8
+      have ⟨_, h10⟩ := ite_refuse_true h9
+      have ⟨_, h11⟩ := ite_refuse_true h10
+      have hBase : (decideCommissionCheck inp.base).eligible = true := by
+        cases hbd : (decideCommissionCheck inp.base).eligible with
+        | true => rfl
+        | false => simp [hbd, refuseMandate] at h11
       unfold decideCommissionCheck at hBase
-      have ⟨_, hb1⟩ := ite_decision_true hBase
-      have ⟨_, hb2⟩ := ite_decision_true hb1
-      have ⟨_, hb3⟩ := ite_decision_true hb2
-      have ⟨_, hb4⟩ := ite_decision_true hb3
-      have ⟨_, hb5⟩ := ite_decision_true hb4
-      have ⟨_, hb6⟩ := ite_decision_true hb5
-      have ⟨_, hb7⟩ := ite_decision_true hb6
-      have ⟨_, hb8⟩ := ite_decision_true hb7
-      have ⟨_, hb9⟩ := ite_decision_true hb8
-      have ⟨_, hb10⟩ := ite_decision_true hb9
-      have ⟨_, hb11⟩ := ite_decision_true hb10
-      have ⟨_, hb12⟩ := ite_decision_true hb11
-      have ⟨_, hb13⟩ := ite_decision_true hb12
-      have ⟨_, hb14⟩ := ite_decision_true hb13
-      have ⟨_, hb15⟩ := ite_decision_true hb14
+      have ⟨_, hb1⟩ := ite_base_true hBase
+      have ⟨_, hb2⟩ := ite_base_true hb1
+      have ⟨_, hb3⟩ := ite_base_true hb2
+      have ⟨_, hb4⟩ := ite_base_true hb3
+      have ⟨_, hb5⟩ := ite_base_true hb4
+      have ⟨_, hb6⟩ := ite_base_true hb5
+      have ⟨_, hb7⟩ := ite_base_true hb6
+      have ⟨_, hb8⟩ := ite_base_true hb7
+      have ⟨_, hb9⟩ := ite_base_true hb8
+      have ⟨_, hb10⟩ := ite_base_true hb9
+      have ⟨_, hb11⟩ := ite_base_true hb10
+      have ⟨_, hb12⟩ := ite_base_true hb11
+      have ⟨_, hb13⟩ := ite_base_true hb12
+      have ⟨_, hb14⟩ := ite_base_true hb13
+      have ⟨_, hb15⟩ := ite_base_true hb14
       rw [hKind] at hb15
       simp only at hb15
-      have ⟨hc, _⟩ := ite_decision_true hb15
+      have ⟨hc, _⟩ := ite_base_true hb15
       simp only [Bool.or_eq_true, bne_iff_ne, ne_eq, not_or, Decidable.not_not] at hc
       exact ⟨hc.1.1.1.1.2, hc.1.1.1.2, hc.2⟩
 
-/-- Rule 7a (Choice A): Withdrawn, expired, or superseded mandates trigger Floor cancellation
-    and block new children and landing. -/
-theorem running_withdrawn_issues_cancel (events : List MandateEvent)
-    (mid : String) (ver nowEpochS : Nat)
+/-- Rule 7a (Choice A): Absent, withdrawn, expired, or superseded mandates trigger Floor cancel. -/
+theorem running_absent_lookup_issues_cancel (events : List MandateEvent) (mid : String) (ver nowEpochS : Nat) :
+    decideRunningAction .absent events mid ver nowEpochS =
+      { issueCancel := true, allowNewChildren := false, allowLanding := false } := rfl
+
+theorem running_absent_fold_issues_cancel (events : List MandateEvent) (mid : String) (ver nowEpochS : Nat)
+    (hA : foldMandate events mid ver = .absent) :
+    decideRunningAction .present events mid ver nowEpochS =
+      { issueCancel := true, allowNewChildren := false, allowLanding := false } := by
+  unfold decideRunningAction; simp [hA]
+
+theorem running_withdrawn_issues_cancel (events : List MandateEvent) (mid : String) (ver nowEpochS : Nat)
     (hW : foldMandate events mid ver = .withdrawn) :
     decideRunningAction .present events mid ver nowEpochS =
       { issueCancel := true, allowNewChildren := false, allowLanding := false } := by
-  unfold decideRunningAction
-  simp [hW]
+  unfold decideRunningAction; simp [hW]
 
-theorem running_superseded_issues_cancel (events : List MandateEvent)
-    (mid : String) (ver nowEpochS : Nat)
+theorem running_superseded_issues_cancel (events : List MandateEvent) (mid : String) (ver nowEpochS : Nat)
     (hS : foldMandate events mid ver = .superseded) :
     decideRunningAction .present events mid ver nowEpochS =
       { issueCancel := true, allowNewChildren := false, allowLanding := false } := by
-  unfold decideRunningAction
-  simp [hS]
+  unfold decideRunningAction; simp [hS]
 
-theorem running_expired_issues_cancel (events : List MandateEvent)
-    (mid : String) (ver nowEpochS : Nat) (rec : MandateRecord)
+theorem running_expired_issues_cancel (events : List MandateEvent) (mid : String) (ver nowEpochS : Nat)
+    (rec : MandateRecord)
     (hAct : foldMandate events mid ver = .active rec)
     (hExp : rec.ceiling.deadlineEpochS <= nowEpochS) :
     decideRunningAction .present events mid ver nowEpochS =
       { issueCancel := true, allowNewChildren := false, allowLanding := false } := by
-  unfold decideRunningAction
-  simp [hAct, hExp]
+  unfold decideRunningAction; simp [hAct, hExp]
 
-/-- Rule 7b: Unreadable approval state is NOT a withdrawal: it blocks new children and landing
-    without issuing a Floor cancel for running work. -/
-theorem running_unreadable_blocks_without_cancel (events : List MandateEvent)
-    (mid : String) (ver nowEpochS : Nat) :
+/-- Rule 7b (governance-layer only; Floor has no non-cancel do-not-land signal):
+    Unreadable approval state blocks new children/landing at the governance layer without issuing Floor cancel. -/
+theorem running_unreadable_blocks_without_cancel (events : List MandateEvent) (mid : String) (ver nowEpochS : Nat) :
     decideRunningAction .unreadable events mid ver nowEpochS =
       { issueCancel := false, allowNewChildren := false, allowLanding := false } := rfl
 
-/-- Non-vacuity witness: direct owner approval (`owner-1` is principal, approver, commissioner,
-    and mode-chooser while `author-1` and `assessor-1` are distinct) is eligible. -/
+/-! ### Non-Vacuity Witness & Counterexample Tests (Items 1 to 6) -/
+
+private def sampleCeiling : GrantCeiling := {
+  effectClass := .landGated
+  repoAccess := .write
+  landingPolicy := .mainGated
+  previewAccess := .none
+  egressProfile := .standard
+  githubApiAccess := .none
+  delegationAllowed := false
+  remainingDepth := 0
+  remainingChildren := 0
+  minProofRequirement := .landedCommit
+  deadlineEpochS := 2000
+  remainingTimeoutSeconds := 900
+  remainingSeats := 1
+  maxInflight := 1
+  currentInflight := 0
+  maxBriefBytes := 4096
+}
+
+private def sampleRecord (ver : Nat) : MandateRecord := {
+  mandateId := "mnd-example-1"
+  grantVersion := ver
+  principalId := "owner-1"
+  goalRev := "goal-r1"
+  planRev := "plan-r1"
+  criteriaRev := "crit-r1"
+  deliveryRev := "deliv-r1"
+  deliverableKind := .requiredLandedCode
+  grantedApproveActor := "owner-1"
+  grantedCommissionActor := "owner-1"
+  grantedChooseModeActor := "owner-1"
+  ceiling := sampleCeiling
+  allowedRepos := ["acme-org/widget-service"]
+  allowedSourceRefs := ["refs/heads/main"]
+  allowedLandingDestinations := ["refs/heads/main"]
+}
+
+private def sampleBase : CommissionCheckInput := {
+  authenticatedPrincipalId := "owner-1"
+  approverId := "owner-1"
+  authorId := "author-1"
+  assessorId := "assessor-1"
+  approvalId := "mnd-example-1:1"
+  assessmentId := "assess-1"
+  approvedAssessmentId := "assess-1"
+  approvalRevoked := false
+  approvalExpiresEpochS := 2000
+  nowEpochS := 1000
+  assessmentVerdict := .pass
+  requestedDeliverableRev := "deliv-r1"
+  approvedDeliverableRev := "deliv-r1"
+  assessedDeliverableRev := "deliv-r1"
+  requestedPlanRev := "plan-r1"
+  approvedPlanRev := "plan-r1"
+  assessedPlanRev := "plan-r1"
+  requestedCriteriaRev := "crit-r1"
+  approvedCriteriaRev := "crit-r1"
+  assessedCriteriaRev := "crit-r1"
+  deliverableKind := .requiredLandedCode
+  repoLandingAvailable := true
+  effectClass := .landGated
+  repoAccess := .write
+  landingPolicy := .mainGated
+  proofRequirement := .landedCommit
+  delegationEnabled := false
+  delegationSupported := false
+  selectedBranch := "feat/example"
+  selectedLandingDestination := "refs/heads/main"
+}
+
+private def sampleInput : MandateCommissionInput := {
+  lookup := .present
+  events := [.issued (sampleRecord 1)]
+  mandateId := "mnd-example-1"
+  grantVersion := 1
+  commissionerId := "owner-1"
+  modeChooserId := "owner-1"
+  actionHeld := false
+  requestedGoalRev := "goal-r1"
+  requestedRepo := "acme-org/widget-service"
+  requestedSourceRef := "refs/heads/main"
+  requestedDeadlineEpochS := 1900
+  requestedTimeoutSeconds := 600
+  requestedSeats := 1
+  requestedBriefBytes := 512
+  requestedDelegDepth := 0
+  requestedDelegChildren := 0
+  base := sampleBase
+}
+
+/-- Non-vacuity witness: direct owner approval is eligible and returns `("mnd-example-1", 1)`. -/
 theorem mandate_direct_owner_approval_permitted :
-    ∃ inp : MandateCommissionInput,
-      inp.base.approverId = inp.commissionerId ∧
-      inp.commissionerId = inp.modeChooserId ∧
-      (decideMandateCommission inp).eligible = true := by
-  let ceil : GrantCeiling := {
-    effectClass := .landGated
-    repoAccess := .write
-    landingPolicy := .branchGated
-    previewAccess := .none
-    egressProfile := .standard
-    githubApiAccess := .none
-    delegationAllowed := false
-    remainingDepth := 0
-    remainingChildren := 0
-    minProofRequirement := .landedCommit
-    deadlineEpochS := 2000
-    remainingTimeoutSeconds := 900
-    remainingSeats := 1
-    maxInflight := 1
-    currentInflight := 0
-    maxBriefBytes := 4096
-  }
-  let mrec : MandateRecord := {
-    mandateId := "mnd-example-1"
-    grantVersion := 1
-    principalId := "owner-1"
-    goalRev := "goal-r1"
-    planRev := "plan-r1"
-    criteriaRev := "crit-r1"
-    deliveryRev := "deliv-r1"
-    deliverableKind := .requiredLandedCode
-    grantedApproveActor := "owner-1"
-    grantedCommissionActor := "owner-1"
-    grantedChooseModeActor := "owner-1"
-    ceiling := ceil
-    allowedRepos := ["acme-org/widget-service"]
-    allowedLandingDestinations := ["refs/heads/candidate/example"]
-  }
-  let base : CommissionCheckInput := {
-    authenticatedPrincipalId := "owner-1"
-    approverId := "owner-1"
-    authorId := "author-1"
-    assessorId := "assessor-1"
-    approvalId := "mnd-example-1:1"
-    assessmentId := "assess-1"
-    approvedAssessmentId := "assess-1"
-    approvalRevoked := false
-    approvalExpiresEpochS := 2000
-    nowEpochS := 1000
-    assessmentVerdict := .pass
-    requestedDeliverableRev := "deliv-r1"
-    approvedDeliverableRev := "deliv-r1"
-    assessedDeliverableRev := "deliv-r1"
-    requestedPlanRev := "plan-r1"
-    approvedPlanRev := "plan-r1"
-    assessedPlanRev := "plan-r1"
-    requestedCriteriaRev := "crit-r1"
-    approvedCriteriaRev := "crit-r1"
-    assessedCriteriaRev := "crit-r1"
-    deliverableKind := .requiredLandedCode
-    repoLandingAvailable := true
-    effectClass := .landGated
-    repoAccess := .write
-    landingPolicy := .branchGated
-    proofRequirement := .landedCommit
-    delegationEnabled := false
-    delegationSupported := false
-    selectedBranch := "feat/example"
-    selectedLandingDestination := "refs/heads/candidate/example"
-  }
-  exact ⟨{
-    lookup := .present
-    events := [.issued mrec]
-    mandateId := "mnd-example-1"
-    grantVersion := 1
-    commissionerId := "owner-1"
-    modeChooserId := "owner-1"
-    actionHeld := false
-    base := base
-  }, rfl, rfl, rfl⟩
+    decideMandateCommission sampleInput =
+      { eligible := true, mandateId := "mnd-example-1", grantVersion := 1, errorCode := "" } := rfl
+
+/-- Counterexample 1: Out-of-order `[issued v2, issued v1]` refuses `v1` as `mandate_superseded`. -/
+theorem counterexample_1_out_of_order_superseded :
+    decideMandateCommission { sampleInput with events := [.issued (sampleRecord 2), .issued (sampleRecord 1)] } =
+      refuseMandate "mandate_superseded" := rfl
+
+/-- Counterexample 2: Job deadline exceeding approval expiry (2001 > 2000) is refused. -/
+theorem counterexample_2_ceiling_deadline_exceeded :
+    decideMandateCommission { sampleInput with requestedDeadlineEpochS := 2001 } =
+      refuseMandate "mandate_ceiling_exceeded" := rfl
+
+/-- Counterexample 3: Mismatched `goalRev` is refused. -/
+theorem counterexample_3_goal_rev_mismatch :
+    decideMandateCommission { sampleInput with requestedGoalRev := "goal-r2" } =
+      refuseMandate "goal_revision_mismatch" := rfl
+
+/-- Counterexample 4: `approvalId` not bound to `mandateId:grantVersion` is refused. -/
+theorem counterexample_4_approval_id_unbound :
+    decideMandateCommission { sampleInput with base := { sampleBase with approvalId := "other-mandate:1" } } =
+      refuseMandate "approval_id_mismatch" := rfl
+
+/-- Counterexample 5: Coding landing policy mismatch (`branchGated` vs approved `mainGated`) is refused. -/
+theorem counterexample_5_coding_landing_policy_mismatch :
+    decideMandateCommission { sampleInput with base := { sampleBase with landingPolicy := .branchGated } } =
+      refuseMandate "landing_policy_mismatch" := rfl
+
+/-- Counterexample 6: Empty commissioner is refused even if the mandate record has an empty granted actor. -/
+theorem counterexample_6_empty_actor_refused :
+    let badRec := { sampleRecord 1 with grantedCommissionActor := "" }
+    decideMandateCommission { sampleInput with events := [.issued badRec], commissionerId := "" } =
+      refuseMandate "missing_actor_id" := rfl
 
 end MandateGovernance
