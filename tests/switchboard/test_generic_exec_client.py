@@ -115,6 +115,7 @@ class TestGenericExecClient(Base):
     def test_checked_in_golden_vectors_zero_diff_over_json_rpc(self):
         vectors = json.loads(VECTORS_PATH.read_text(encoding="utf-8"))["vectors"]
         self.assertTrue(vectors)
+        from fleetkit.exec_client import kernel as ec_kernel
         dispatch = {
             "exec.admit": ec.decide_admit,
             "exec.admission_step": ec.decide_admission_step,
@@ -125,9 +126,9 @@ class TestGenericExecClient(Base):
             "exec.observe_state": ec.decide_observe_state,
             "exec.artifact_read_auth": ec.decide_artifact_read_auth,
             "exec.format_summary": ec.decide_summary,
-            "exec.commission_check": ec.decide_commission_check,
-            "exec.mandate_commission_check": ec.decide_mandate_commission,
-            "exec.mandate_running_action": ec.decide_mandate_running_action,
+            "exec.commission_check": ec_kernel.decide_commission_check,
+            "exec.mandate_commission_check": ec_kernel.decide_mandate_commission,
+            "exec.mandate_running_action": ec_kernel.decide_mandate_running_action,
         }
         for vec in vectors:
             with self.subTest(vector=vec["id"]):

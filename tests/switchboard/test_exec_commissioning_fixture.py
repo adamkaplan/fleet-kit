@@ -1983,13 +1983,21 @@ class TestExecCommissioningFixture(Base):
             "repo": REPO_NAME, "branch": "feat/x", "base": "main", "agent": "coder", "session": "ses_rel",
         }
         (relaunch_state / "cloud" / "w-rel.json").write_text(json.dumps(existing_rec), encoding="utf-8")
+        brief_f = relaunch_state / "brief.md"
+        brief_f.write_text("brief\n", encoding="utf-8")
+        def _rel_args(**over):
+            d = dict(name="w-rel", base="main", agent="coder", role="coder", issue=42, brief_file=str(brief_f),
+                     hard=None, idle=None, reports_to=None, shape=None, pr_labels=None,
+                     mandate_id=None, mandate_version=None, mandate_repo=None)
+            d.update(over)
+            return types.SimpleNamespace(**d)
         captured_optins = []
         orig_lfe = self.cf._launch_floor_exec_http
         self.cf._launch_floor_exec_http = lambda *a, **kw: (captured_optins.append(kw.get("mandate_optin")), 0)[1]
         try:
             # (1a) Re-launch with NO approval flags -> inherits record's approval (mandate_optin is populated, never None!)
             self.cf.launch_floor(
-                types.SimpleNamespace(name="w-rel", base="main", agent="coder", issue=42, mandate_id=None, mandate_version=None, mandate_repo=None),
+                _rel_args(),
                 types.SimpleNamespace(engine=None, state=relaunch_state, config={}),
                 1900000000.0, {}, REPO_NAME, "feat/x", "brief",
             )
@@ -1997,7 +2005,7 @@ class TestExecCommissioningFixture(Base):
             # (1b) Re-launch with DIFFERING approval flags -> Refusal!
             with self.assertRaises(self.cf.D["Refusal"]):
                 self.cf.launch_floor(
-                    types.SimpleNamespace(name="w-rel", base="main", agent="coder", issue=42, mandate_id="mnd-other", mandate_version=1, mandate_repo="acme-org/proj"),
+                    _rel_args(mandate_id="mnd-other", mandate_version=1, mandate_repo="acme-org/proj"),
                     types.SimpleNamespace(engine=None, state=relaunch_state, config={}),
                     1900000000.0, {}, REPO_NAME, "feat/x", "brief",
                 )
@@ -2005,7 +2013,7 @@ class TestExecCommissioningFixture(Base):
             (relaunch_state / "cloud" / "w-rel.json").write_text(json.dumps(dict(existing_rec, exec_mandate_repo="")), encoding="utf-8")
             with self.assertRaises(self.cf.D["Refusal"]):
                 self.cf.launch_floor(
-                    types.SimpleNamespace(name="w-rel", base="main", agent="coder", issue=42, mandate_id=None, mandate_version=None, mandate_repo=None),
+                    _rel_args(),
                     types.SimpleNamespace(engine=None, state=relaunch_state, config={}),
                     1900000000.0, {}, REPO_NAME, "feat/x", "brief",
                 )
