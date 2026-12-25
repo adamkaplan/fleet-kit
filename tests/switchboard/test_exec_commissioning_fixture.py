@@ -3013,6 +3013,7 @@ class TestExecCommissioningFixture(Base):
                 self.assertIsInstance(res_missing, dict)
 
             # 4) Wrong FLEET_EXEC_KERNEL_SHA256 in source (cloud.env copy, os.environ clean) MUST fail closed!
+            self.cf.D = orig_d
             os.environ.pop("FLEET_EXEC_KERNEL_SHA256", None)
             os.environ.pop("FLEET_EXEC_KERNEL_REQUIRE_PIN", None)
             bad_pin_env = {
