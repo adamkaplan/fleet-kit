@@ -1068,7 +1068,9 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
     refusal_meta = None
     prepared_admission = None
 
-    if COMMISSION_FACTS_PROVIDER is not None and (cur is None or cur.get("state") == "not_submitted"):
+    mandate_required_by_env = (env_of().get("CW_FLOOR_REQUIRE_MANDATE") or "").strip().lower() in ("1", "true", "yes")
+    mandate_meta = {}
+    if (COMMISSION_FACTS_PROVIDER is not None or mandate_required_by_env) and (cur is None or cur.get("state") == "not_submitted"):
         from fleetkit.exec_client.kernel import decide_commission_check, decide_mandate_commission
         try:
             cached_spec, cached_sha = _load_or_save_exec_spec(
@@ -1090,18 +1092,30 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
             "deadline_epoch_s": int(spec["limits"]["deadline_epoch_s"]),
         }
         def _run_commission_check():
-            raw_facts = COMMISSION_FACTS_PROVIDER(name, repo, spec) or {}
+            if COMMISSION_FACTS_PROVIDER is not None:
+                raw_facts = COMMISSION_FACTS_PROVIDER(name, repo, spec) or {}
+            else:
+                m_repo = (env_of().get("CW_MANDATE_ISSUE_REPO") or repo or "").strip()
+                m_issue = int(getattr(args, "issue", None) or 0)
+                m_id = (env_of().get("CW_MANDATE_ID") or "").strip()
+                m_ver_s = (env_of().get("CW_MANDATE_GRANT_VERSION") or "0").strip()
+                m_ver = int(m_ver_s) if m_ver_s.isdigit() else 0
+                raw_facts = build_github_mandate_facts(m_repo, m_issue, mandate_id=m_id, grant_version=m_ver, env=env_of())
             base_params = _build_commission_check_params(spec, raw_facts, int(stamp))
             mandate_facts = raw_facts.get("mandate")
             require_mandate = (
                 isinstance(mandate_facts, dict)
                 or bool(raw_facts.get("require_mandate"))
                 or MANDATE_EVENTS_PROVIDER is not None
-                or (env_of().get("CW_FLOOR_REQUIRE_MANDATE") or "").strip().lower() in ("1", "true", "yes")
+                or mandate_required_by_env
             )
             if require_mandate:
                 target_env, target_tenant = _resolve_target_floor_env_and_tenant(env_of())
                 mf = mandate_facts if isinstance(mandate_facts, dict) else {}
+                if mf.get("mandate_repo"):
+                    mandate_meta["exec_mandate_repo"] = str(mf["mandate_repo"])
+                if isinstance(mf.get("mandate_issue"), int) and mf["mandate_issue"] > 0:
+                    mandate_meta["exec_mandate_issue"] = int(mf["mandate_issue"])
                 limits = spec.get("limits") or {}
                 deleg = spec.get("delegation") or {}
                 target = spec.get("target") or {}
@@ -1225,6 +1239,7 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
               "exec_idempotency_key": idem_key, "exec_spec_sha256": spec_sha256,
               "exec_deadline_epoch_s": int(spec["limits"]["deadline_epoch_s"]), "exec_domain_key": domain_key,
               **({"exec_client_label": spec_label} if spec_label else {}),
+              **mandate_meta,
               "session": session_id, "work_id": work_id, "runtime_id": "floor/" + session_id, "url": ENDPOINT_URL,
               "seq": 1, "repo": repo, "branch": branch, "base": base, "agent": args.agent, "priority_class": pclass,
               **({"preview": True} if preview else {}),
@@ -1666,6 +1681,148 @@ MANDATE_EVENTS_PROVIDER = None  # seam: callable(record, env) -> {'lookup': ...,
 _MANDATE_EVENT_BLOCK_RE = re.compile(r"```fleet-mandate-event\s*\n(.*?)\n```", re.DOTALL)
 _ASSESSMENT_BLOCK_RE = re.compile(r"```fleet-assessment\s*\n(.*?)\n```", re.DOTALL)
 _REV_LINE_RE = re.compile(r"^\s*(goal_rev|plan_rev|criteria_rev|delivery_rev)\s*:\s*([A-Za-z0-9._:/-]{1,128})\s*$", re.MULTILINE)
+
+
+_GH_MANDATE_READ_TIMEOUT_S = 3.0
+
+
+def _normalize_gh_comment(item):
+    """Normalize a GitHub REST or GraphQL issue comment dict into {id, author, created_at, updated_at, body}."""
+    if not isinstance(item, dict):
+        return None
+    author = item.get("author")
+    if isinstance(author, dict):
+        author = author.get("login") or ""
+    if not author and isinstance(item.get("user"), dict):
+        author = item["user"].get("login") or ""
+    return {
+        "id": item.get("id"),
+        "author": str(author or "").strip(),
+        "created_at": str(item.get("created_at") or "").strip(),
+        "updated_at": str(item.get("updated_at") or "").strip(),
+        "body": item.get("body"),
+    }
+
+
+def _fetch_github_issue_and_comments(issue_repo, issue_number, *, gh_bin="gh", timeout_s=_GH_MANDATE_READ_TIMEOUT_S, runner=None):
+    """Read an issue body and its comments via the existing authenticated `gh` CLI (zero new secrets).
+    Fails closed (returns (None, None)) on any non-zero exit, timeout, or malformed JSON.
+
+    NOTE: All fleet agents post from one GitHub account, so an approval or assessment comment
+    does NOT cryptographically prove which human or agent wrote it; do not claim owner
+    approval proof from GitHub comment authorship alone."""
+    run = subprocess.run if runner is None else runner
+    repo_s = str(issue_repo or "").strip()
+    if not repo_s or "/" not in repo_s or not isinstance(issue_number, int) or issue_number <= 0:
+        return None, None
+    t_s = max(0.2, min(float(timeout_s), 10.0))
+    try:
+        r_issue = run(
+            [str(gh_bin or "gh"), "api", "repos/%s/issues/%d" % (repo_s, issue_number)],
+            capture_output=True, text=True, timeout=t_s,
+        )
+        if r_issue.returncode != 0:
+            return None, None
+        issue_doc = json.loads(r_issue.stdout or "")
+        if not isinstance(issue_doc, dict) or not isinstance(issue_doc.get("body"), str):
+            return None, None
+        r_com = run(
+            [str(gh_bin or "gh"), "api", "--paginate", "repos/%s/issues/%d/comments?per_page=100" % (repo_s, issue_number)],
+            capture_output=True, text=True, timeout=t_s,
+        )
+        if r_com.returncode != 0:
+            return None, None
+        raw_comments = json.loads(r_com.stdout or "")
+        if not isinstance(raw_comments, list):
+            return None, None
+        norm = [_normalize_gh_comment(c) for c in raw_comments]
+        if any(c is None for c in norm):
+            return None, None
+        return issue_doc["body"], norm
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None, None
+
+
+def parse_assessment_issue_comments(comments, *, expected_comment_authors=None):
+    """Parse `fleet-assessment` blocks from GitHub issue comments with the same fail-closed
+    author-pinning and unedited (`created_at == updated_at`) rules as `parse_mandate_issue_comments`.
+
+    NOTE: All fleet agents post from one GitHub account, so an assessment comment does NOT
+    cryptographically prove which agent or human wrote it."""
+    if comments is None or not isinstance(comments, list) or expected_comment_authors is None:
+        return {"lookup": "unreadable", "assessment": None}
+    allowed = {str(a).strip().lower() for a in expected_comment_authors if str(a).strip()}
+    if not allowed:
+        return {"lookup": "unreadable", "assessment": None}
+    latest = None
+    for item in comments:
+        if not isinstance(item, dict):
+            return {"lookup": "unreadable", "assessment": None}
+        author = str(item.get("author") or "").strip().lower()
+        if author not in allowed:
+            continue
+        body = item.get("body")
+        if not isinstance(body, str):
+            return {"lookup": "unreadable", "assessment": None}
+        matches = list(_ASSESSMENT_BLOCK_RE.finditer(body))
+        if matches:
+            created_at = str(item.get("created_at") or "").strip()
+            updated_at = str(item.get("updated_at") or "").strip()
+            if not created_at or not updated_at or created_at != updated_at:
+                return {"lookup": "unreadable", "assessment": None}
+        for match in matches:
+            try:
+                parsed = json.loads(match.group(1))
+            except ValueError:
+                return {"lookup": "unreadable", "assessment": None}
+            if not isinstance(parsed, dict):
+                return {"lookup": "unreadable", "assessment": None}
+            latest = parsed
+    if latest is None:
+        return {"lookup": "absent", "assessment": None}
+    return {"lookup": "present", "assessment": latest}
+
+
+def build_github_mandate_facts(issue_repo, issue_number, *, mandate_id, grant_version, env=None, runner=None, timeout_s=_GH_MANDATE_READ_TIMEOUT_S):
+    """Build commissioning raw_facts from GitHub issue body + comments using existing `gh` CLI.
+    Off by default (only invoked when CW_FLOOR_REQUIRE_MANDATE=1 and no custom provider is set).
+    Fails closed (lookup='unreadable') on missing allowed authors, gh failure, or edited comments."""
+    src = env_of() if env is None else env
+    authors_raw = (src.get("CW_MANDATE_COMMENT_AUTHORS") or "").strip()
+    allowed_authors = {a.strip() for a in authors_raw.split(",") if a.strip()} if authors_raw else None
+    gh_bin = (src.get("CW_GH_BIN") or "gh").strip() or "gh"
+    body, comments = _fetch_github_issue_and_comments(issue_repo, issue_number, gh_bin=gh_bin, timeout_s=timeout_s, runner=runner)
+    if body is None or comments is None:
+        return {"require_mandate": True, "mandate": {"lookup": "unreadable", "events": [], "mandate_id": mandate_id, "grant_version": grant_version}}
+    revs = extract_exact_plan_revisions(body)
+    m_parsed = parse_mandate_issue_comments(comments, expected_comment_authors=allowed_authors)
+    a_parsed = parse_assessment_issue_comments(comments, expected_comment_authors=allowed_authors)
+    asmt = a_parsed["assessment"] if a_parsed["lookup"] == "present" and isinstance(a_parsed["assessment"], dict) else {}
+    return {
+        "require_mandate": True,
+        "requested_deliverable_rev": revs["delivery_rev"],
+        "approved_deliverable_rev": revs["delivery_rev"],
+        "assessed_deliverable_rev": str(asmt.get("assessed_deliverable_rev") or ""),
+        "requested_plan_rev": revs["plan_rev"],
+        "approved_plan_rev": str(asmt.get("approved_plan_rev") or revs["plan_rev"]),
+        "assessed_plan_rev": str(asmt.get("assessed_plan_rev") or ""),
+        "requested_criteria_rev": revs["criteria_rev"],
+        "approved_criteria_rev": revs["criteria_rev"],
+        "assessed_criteria_rev": str(asmt.get("assessed_criteria_rev") or ""),
+        "assessor_id": str(asmt.get("assessor_id") or ""),
+        "assessment_id": str(asmt.get("assessment_id") or ""),
+        "approved_assessment_id": str(asmt.get("approved_assessment_id") or asmt.get("assessment_id") or ""),
+        "assessment_verdict": str(asmt.get("assessment_verdict") or "fail"),
+        "mandate": {
+            "lookup": m_parsed["lookup"],
+            "events": m_parsed["events"],
+            "mandate_id": str(mandate_id or ""),
+            "grant_version": int(grant_version or 0),
+            "requested_goal_rev": revs["goal_rev"],
+            "mandate_repo": str(issue_repo or ""),
+            "mandate_issue": int(issue_number or 0),
+        },
+    }
 
 
 def _resolve_target_floor_env_and_tenant(env=None):
@@ -3868,22 +4025,30 @@ class ExecSupervisorRunner:
         # Step 4: Reconcile active mandate-bound Floor jobs against governance approval events
         # and retry Floor cancellation until Floor confirms terminal state.
         if time.monotonic() < tick_deadline:
-            summary["mandate_reconciled"] = self._reconcile_mandate_works(exec_transport, source, int(time.time()))
+            summary["mandate_reconciled"] = self._reconcile_mandate_works(exec_transport, source, int(time.time()), tick_deadline=tick_deadline)
         summary["enabled"] = True
         return summary
 
-    def _reconcile_mandate_works(self, exec_transport, source, now_epoch_s):
-        """Scan active exec_transport=http records carrying an approval client_label and drive
-        compiled-Lean `exec.mandate_running_action` + Floor cancel retries."""
+    def _reconcile_mandate_works(self, exec_transport, source, now_epoch_s, *, tick_deadline=None, gh_runner=None):
+        """Scan active exec_transport=http/queue records carrying an approval client_label and drive
+        compiled-Lean `exec.mandate_running_action` + Floor cancel retries.
+        Off by default unless MANDATE_EVENTS_PROVIDER, CW_FLOOR_REQUIRE_MANDATE=1, or CW_MANDATE_COMMENTS_FILE is set.
+        Per-job comment-read failures are isolated and bounded so one failed read never slows or blocks other jobs."""
         provider = MANDATE_EVENTS_PROVIDER
         comments_file = (source.get("CW_MANDATE_COMMENTS_FILE") or "").strip()
-        if provider is None and not comments_file:
+        gh_mandate_on = (source.get("CW_FLOOR_REQUIRE_MANDATE") or "").strip().lower() in ("1", "true", "yes")
+        if provider is None and not comments_file and not gh_mandate_on:
             return []
         records_dir = os.path.join(self.state_dir, "cloud")
         if not os.path.isdir(records_dir):
             return []
+        authors_raw = (source.get("CW_MANDATE_COMMENT_AUTHORS") or "").strip()
+        allowed_authors = {a.strip() for a in authors_raw.split(",") if a.strip()} if authors_raw else None
+        gh_bin = (source.get("CW_GH_BIN") or "gh").strip() or "gh"
         results = []
         for fname in sorted(os.listdir(records_dir)):
+            if tick_deadline is not None and time.monotonic() >= tick_deadline:
+                break
             if not fname.endswith(".json"):
                 continue
             rpath = os.path.join(records_dir, fname)
@@ -3898,12 +4063,17 @@ class ExecSupervisorRunner:
             try:
                 if provider is not None:
                     m_state = provider(rec, source)
-                else:
+                elif comments_file:
                     # CW_MANDATE_COMMENTS_FILE is local test-only; production reads comments from GitHub.
                     raw_comments = json.loads(Path(comments_file).read_text(encoding="utf-8"))
-                    authors_raw = (source.get("CW_MANDATE_COMMENT_AUTHORS") or "").strip()
-                    allowed_authors = {a.strip() for a in authors_raw.split(",") if a.strip()} if authors_raw else None
                     m_state = parse_mandate_issue_comments(raw_comments, expected_comment_authors=allowed_authors)
+                else:
+                    m_repo = str(rec.get("exec_mandate_repo") or rec.get("repo") or "").strip()
+                    m_issue = rec.get("exec_mandate_issue") or rec.get("issue")
+                    m_issue_int = int(m_issue) if isinstance(m_issue, int) and not isinstance(m_issue, bool) else 0
+                    rem = _GH_MANDATE_READ_TIMEOUT_S if tick_deadline is None else min(_GH_MANDATE_READ_TIMEOUT_S, max(0.2, tick_deadline - time.monotonic()))
+                    _body, gh_comments = _fetch_github_issue_and_comments(m_repo, m_issue_int, gh_bin=gh_bin, timeout_s=rem, runner=gh_runner)
+                    m_state = parse_mandate_issue_comments(gh_comments, expected_comment_authors=allowed_authors)
                 lookup = str((m_state or {}).get("lookup") or "unreadable")
                 events = list((m_state or {}).get("events") or [])
             except Exception:

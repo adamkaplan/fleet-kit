@@ -1081,3 +1081,132 @@ class TestExecCommissioningFixture(Base):
         finally:
             os.environ.clear()
             os.environ.update(orig_env)
+
+    def test_github_mandate_assessment_reader_off_by_default_and_per_job_isolation(self):
+        """Items (a), (b), (c):
+        - Off by default when CW_FLOOR_REQUIRE_MANDATE is unset.
+        - build_github_mandate_facts + parse_assessment_issue_comments enforce author pinning and unedited timestamps.
+        - Failed comment read on Job A never slows or blocks withdrawal cancellation of Job B (using exec_mandate_repo/issue)."""
+        import subprocess
+        from fleetkit.exec_client.kernel import decide_mandate_commission
+
+        issue_body = "## Goal\nShip it.\n\n## Plan\nStep 1.\n\n## Criteria\nTests pass.\n\n## Delivery\nReport only.\n"
+        revs = self.cf.extract_exact_plan_revisions(issue_body)
+        rec_b = {
+            "mandate_id": "mnd-gh-b",
+            "grant_version": 1,
+            "principal_id": "owner-1",
+            "tenant_id": "tenant-1",
+            "environment": "staging",
+            "goal_rev": revs["goal_rev"],
+            "criteria_rev": revs["criteria_rev"],
+            "delivery_rev": revs["delivery_rev"],
+            "deliverable_kind": "report",
+            "granted_approve_actor": "owner-1",
+            "granted_commission_actor": "owner-1",
+            "granted_choose_mode_actor": "owner-1",
+            "ceiling": {
+                "effect_class": "artifact_only",
+                "repo_access": "read",
+                "landing_policy": "none",
+                "preview_access": "none",
+                "egress_profile": "standard",
+                "github_api_access": "none",
+                "delegation_allowed": False,
+                "remaining_depth": 0,
+                "remaining_children": 0,
+                "min_proof_requirement": "turn_evidence",
+                "deadline_epoch_s": 2000000000,
+                "remaining_timeout_seconds": 900,
+                "remaining_seats": 1,
+                "max_inflight": 1,
+                "current_inflight": 0,
+                "max_brief_bytes": 65536,
+            },
+            "allowed_repos": ["acme-org/widget-service"],
+            "allowed_source_refs": ["main"],
+            "allowed_landing_destinations": [],
+        }
+        ts = "2026-12-25T04:00:00Z"
+        asmt_comment = "```fleet-assessment\n" + json.dumps({
+            "assessor_id": "assessor-1",
+            "assessment_id": "asmt-gh-1",
+            "approved_assessment_id": "asmt-gh-1",
+            "assessment_verdict": "pass",
+            "assessed_plan_rev": revs["plan_rev"],
+            "assessed_criteria_rev": revs["criteria_rev"],
+            "assessed_deliverable_rev": revs["delivery_rev"],
+        }) + "\n```"
+
+        gh_calls = []
+
+        def _fake_gh_runner(argv, **_kwargs):
+            gh_calls.append(argv)
+            path = argv[-1]
+            if "issues/10" in path:
+                # Job A: simulate GitHub failure/timeout
+                return subprocess.CompletedProcess(argv, 1, stdout="", stderr="502 Bad Gateway")
+            if path.endswith("issues/99"):
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"body": issue_body}), stderr="")
+            if "issues/99/comments" in path:
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps([
+                    {"id": 1, "user": {"login": "cos-bot"}, "created_at": ts, "updated_at": ts,
+                     "body": self.cf.format_mandate_issue_comment({"kind": "issued", "record": rec_b})},
+                    {"id": 2, "user": {"login": "cos-bot"}, "created_at": ts, "updated_at": ts, "body": asmt_comment},
+                    {"id": 3, "user": {"login": "cos-bot"}, "created_at": ts, "updated_at": ts,
+                     "body": self.cf.format_mandate_issue_comment({"kind": "withdrawn", "mandate_id": "mnd-gh-b", "grant_version": 1})},
+                ]), stderr="")
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="not found")
+
+        # 1) Edited assessment comment fails closed as unreadable.
+        edited_asmt = [{"id": 2, "author": "cos-bot", "created_at": ts, "updated_at": "2026-12-25T04:05:00Z", "body": asmt_comment}]
+        self.assertEqual(self.cf.parse_assessment_issue_comments(edited_asmt, expected_comment_authors={"cos-bot"})["lookup"], "unreadable")
+        self.assertEqual(self.cf.parse_assessment_issue_comments(edited_asmt, expected_comment_authors=None)["lookup"], "unreadable")
+
+        # 2) build_github_mandate_facts reads issue + comments + assessment and fails closed on gh error.
+        env_on = {"CW_FLOOR_REQUIRE_MANDATE": "1", "CW_MANDATE_COMMENT_AUTHORS": "cos-bot"}
+        failed_facts = self.cf.build_github_mandate_facts("acme-org/project-repo", 10, mandate_id="mnd-gh-a", grant_version=1, env=env_on, runner=_fake_gh_runner)
+        self.assertEqual(failed_facts["mandate"]["lookup"], "unreadable")
+        ok_facts = self.cf.build_github_mandate_facts("acme-org/project-repo", 99, mandate_id="mnd-gh-b", grant_version=1, env=env_on, runner=_fake_gh_runner)
+        self.assertEqual(ok_facts["mandate"]["lookup"], "present")
+        self.assertEqual(ok_facts["assessor_id"], "assessor-1")
+        self.assertEqual(ok_facts["assessment_verdict"], "pass")
+        self.assertEqual(ok_facts["assessed_plan_rev"], revs["plan_rev"])
+
+        # 3) Off by default: without CW_FLOOR_REQUIRE_MANDATE, _reconcile_mandate_works does nothing (0 gh calls).
+        (self.state / "cloud" / "w-a.json").write_text(json.dumps({
+            "worker": "w-a", "backend": "floor", "exec_transport": "queue", "work_id": "wrk-a",
+            "exec_idempotency_key": "idem-a", "exec_client_label": "mnd-gh-a.v1",
+            "repo": "acme-org/widget-service", "exec_mandate_repo": "acme-org/project-repo", "exec_mandate_issue": 10,
+        }), encoding="utf-8")
+        (self.state / "cloud" / "w-b.json").write_text(json.dumps({
+            "worker": "w-b", "backend": "floor", "exec_transport": "queue", "work_id": "wrk-b",
+            "exec_idempotency_key": "idem-b", "exec_client_label": "mnd-gh-b.v1",
+            "repo": "acme-org/widget-service", "exec_mandate_repo": "acme-org/project-repo", "exec_mandate_issue": 99,
+        }), encoding="utf-8")
+
+        class _MultiCancelTransport:
+            def __init__(self):
+                self.cancelled = []
+
+            def cancel_admission(self, work_id, operation_id=None, idempotency_key=""):
+                self.cancelled.append(work_id)
+                return {"outcome": "confirmed", "work_id": work_id, "state": "cancelled", "terminal_preserved": False}
+
+        tr = _MultiCancelTransport()
+        runner = self.cf.ExecSupervisorRunner(self.state, env={})
+        try:
+            gh_calls.clear()
+            self.assertEqual(runner._reconcile_mandate_works(tr, {}, 1900000200, gh_runner=_fake_gh_runner), [])
+            self.assertEqual(gh_calls, [])
+            self.assertEqual(tr.cancelled, [])
+
+            # 4) Enabled: Job A's gh failure is isolated (unreadable -> R7b Option A no cancel) AND Job B still cancels!
+            res = runner._reconcile_mandate_works(tr, env_on, 1900000200, gh_runner=_fake_gh_runner)
+            by_worker = {r["worker"]: r for r in res}
+            self.assertFalse(by_worker["w-a"]["issue_cancel"])
+            self.assertTrue(by_worker["w-b"]["issue_cancel"])
+            self.assertTrue(by_worker["w-b"]["confirmed"])
+            self.assertEqual(tr.cancelled, ["wrk-b"])
+        finally:
+            runner.close()
