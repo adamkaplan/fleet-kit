@@ -49,6 +49,17 @@ OPTIONAL_SAMPLES["CW_FLOOR_CALLER"] = "acme"
 OPTIONAL_SAMPLES["CW_FLOOR_TOKEN_FILE"] = "/home/user/floor.tok"
 OPTIONAL_SAMPLES["CW_FLOOR_VERIFY_ENABLED"] = "1"
 OPTIONAL_SAMPLES["CW_POD_ROLLBACK_WINDOW"] = "open"
+OPTIONAL_SAMPLES["FLEET_EXEC_KERNEL_SHA256"] = "0123456789abcdef" * 4
+OPTIONAL_SAMPLES["FLEET_EXEC_KERNEL_REQUIRE_PIN"] = "1"
+OPTIONAL_SAMPLES["FLEET_EXEC_KERNEL_BIN"] = "/home/user/.local/share/fleet-switchboard/bin/fleet-generic-exec-kernel"
+OPTIONAL_SAMPLES["CW_FLOOR_EXEC_OWNER"] = "acme-exec-owner"
+OPTIONAL_SAMPLES["CW_FLOOR_EXEC_SUPERVISOR_ID"] = "sup-laptop-main"
+OPTIONAL_SAMPLES["CW_FLOOR_ENVIRONMENT"] = "production"
+OPTIONAL_SAMPLES["CW_FLOOR_TENANT_ID"] = "00000000-0000-0000-0000-000000000001"
+OPTIONAL_SAMPLES["CW_MANDATE_COMMENT_AUTHORS"] = "acme_owner,acme-bot[bot]"
+OPTIONAL_SAMPLES["CW_FLOOR_DELEGATION_SUPPORTED"] = "1"
+OPTIONAL_SAMPLES["CW_FLOOR_EXEC_QUEUE_URL"] = "https://queue.example.internal/cmd-f1-acme"
+OPTIONAL_SAMPLES["CW_FLOOR_EXEC_BLOB_URL"] = "https://blob.example.internal/floor-f1-acme"
 SAMPLES = {   # one value per secret shape (built here, never a real secret)
     "a JWT": "eyJhbGciOiJIUzI1" + "." + "eyJzdWIiOiJ4eHh4",
     "a PEM header": "-----BEGIN " + "PRIVATE KEY-----",
@@ -130,6 +141,17 @@ HOSTILE["CW_FLOOR_CALLER"] = ["UPPER", "-bad", "a b", "a" * 33]
 HOSTILE["CW_FLOOR_TOKEN_FILE"] = ["relative", "/a/../b", "-x"]
 HOSTILE["CW_FLOOR_VERIFY_ENABLED"] = ["maybe", "2", "a b"]
 HOSTILE["CW_POD_ROLLBACK_WINDOW"] = ["half", "OPEN", "a b"]
+HOSTILE["FLEET_EXEC_KERNEL_SHA256"] = ["abc", "0123456789ABCDEF" * 4, "g" * 64, "0" * 63, "0" * 65, "$(x)"]
+HOSTILE["FLEET_EXEC_KERNEL_REQUIRE_PIN"] = ["maybe", "2", "a b", "$(x)"]
+HOSTILE["FLEET_EXEC_KERNEL_BIN"] = ["relative/bin", "/a/../b", "-x", "a b"]
+HOSTILE["CW_FLOOR_EXEC_OWNER"] = ["-bad", "a b", "a/b", "a;b", "a" * 65, "$(x)"]
+HOSTILE["CW_FLOOR_EXEC_SUPERVISOR_ID"] = ["-bad", "a b", "a/b", "a;b", "a" * 65, "$(x)"]
+HOSTILE["CW_FLOOR_ENVIRONMENT"] = ["dev", "PRODUCTION", "staging;prod", "a b"]
+HOSTILE["CW_FLOOR_TENANT_ID"] = ["not-a-guid", "00000000-0000-0000-0000-00000000000g", "$(x)", "a;b"]
+HOSTILE["CW_MANDATE_COMMENT_AUTHORS"] = ["-bad", "a b", "a;b", "a,,b", "a,", ",a", "*", "$(x)", ",".join("u%d" % i for i in range(17))]
+HOSTILE["CW_FLOOR_DELEGATION_SUPPORTED"] = ["maybe", "2", "a b", "$(x)"]
+HOSTILE["CW_FLOOR_EXEC_QUEUE_URL"] = ["http://queue.example.internal/q", "https://queue.example.internal", "https://queue.example.internal/a/b", "https://queue.example.internal/q?sig=1"]
+HOSTILE["CW_FLOOR_EXEC_BLOB_URL"] = ["http://blob.example.internal/b", "https://blob.example.internal", "https://blob.example.internal/a/b", "https://blob.example.internal/b?sig=1"]
 CONTROL = ["\t", "\x00", "\r", "\x0b", "\x0c", "\x1c", "\x1b", "\x7f", "\x01"]
 
 
