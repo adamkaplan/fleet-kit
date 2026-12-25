@@ -2827,6 +2827,7 @@ class TestExecCommissioningFixture(Base):
                 name=f"w-{case_name}", repo=REPO_NAME, base="main", branch="main",
                 role="tester", agent="coder", issue=604, reports_to="cos",
                 hard="10m", idle="10m", brief_file=None,
+                shape=None, pr_labels=None, preview=False,
                 mandate_id="mnd-shard-1", mandate_version=1, mandate_repo="acme-org/project-repo",
             )
             env_cli = {
@@ -2846,8 +2847,11 @@ class TestExecCommissioningFixture(Base):
             with mock.patch.dict(os.environ, env_cli, clear=False), \
                  mock.patch.object(self.cf, "_ensure_floor_settings", return_value=env_cli), \
                  mock.patch.object(self.cf, "check_floor_admission", return_value=None), \
+                 mock.patch.object(self.cf, "check_priority_tier", return_value="production"), \
+                 mock.patch.object(self.cf, "uses_spire_land", return_value=False), \
                  mock.patch.object(self.cf, "floor_who", return_value="tester"), \
                  mock.patch.object(self.cf, "_resolve_signed_in_principal_oid", return_value="owner-1"), \
+                 mock.patch.object(self.cf, "build_exec_transport", side_effect=_make_tr), \
                  mock.patch.object(_fa, "build_exec_transport", side_effect=_make_tr), \
                  mock.patch.object(self.cf.subprocess, "run", side_effect=_fake_gh), \
                  mock.patch.dict(self.cw.H, {
