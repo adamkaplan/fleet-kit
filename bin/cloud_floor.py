@@ -2026,7 +2026,7 @@ def reconcile_mandate_running_work(record, *, lookup, events, mandate_id, grant_
 
     prior_cancel = str(record.get("exec_cancel_state") or "active")
     idem_key = str(record.get("exec_idempotency_key") or "")
-    wid = str(record.get("work_id") or "")
+    wid = str(record.get("work_id") or "").strip()
     if prior_cancel in ("cancelled", "terminal_preserved"):
         dec = {
             "next_state": prior_cancel,
@@ -2039,6 +2039,19 @@ def reconcile_mandate_running_work(record, *, lookup, events, mandate_id, grant_
         res = reconcile_cancel_http_work(transport=transport, idempotency_key=idem_key, work_id=wid, prior_state=prior_cancel)
         dec = res["decision"]
     else:
+        # Queue-mode launches initially save work_id='' until Floor dequeues the admission.
+        # Resolve work_id via idempotency_key lookup before calling cancel_admission(work_id).
+        if not wid and idem_key and hasattr(transport, "lookup_by_idempotency_key"):
+            lk = transport.lookup_by_idempotency_key(idem_key)
+            resolved_wid = str((lk or {}).get("work_id") or "").strip()
+            if resolved_wid:
+                wid = resolved_wid
+                record["work_id"] = wid
+                if save_record is not None:
+                    save_record(record)
+            else:
+                # Admission not yet dequeued by Floor; retry on next pass.
+                return {"action": action, "cancel_decision": None, "confirmed": False}
         res = cancel_http_work(transport=transport, work_id=wid, idempotency_key=idem_key, prior_state=prior_cancel)
         dec = res["decision"]
 

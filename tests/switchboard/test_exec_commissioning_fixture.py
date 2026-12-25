@@ -1208,5 +1208,33 @@ class TestExecCommissioningFixture(Base):
             self.assertTrue(by_worker["w-b"]["issue_cancel"])
             self.assertTrue(by_worker["w-b"]["confirmed"])
             self.assertEqual(tr.cancelled, ["wrk-b"])
+
+            # 5) Queue-mode async launch with work_id='' resolves work_id via lookup before cancel_admission!
+            class _AsyncQueueCancelTransport:
+                def __init__(self):
+                    self.cancelled = []
+                    self.state = "running"
+
+                def lookup_by_idempotency_key(self, idem_key):
+                    return {"lookup_status": "admitted", "idempotency_key": idem_key, "work_id": "wrk-resolved-99", "state": self.state, "lookup_seq": 1}
+
+                def cancel_admission(self, work_id, operation_id=None, idempotency_key=""):
+                    assert work_id == "wrk-resolved-99"
+                    self.cancelled.append(work_id)
+                    return {"outcome": "unknown", "work_id": work_id, "state": "", "terminal_preserved": False}
+
+            qtr = _AsyncQueueCancelTransport()
+            qrec = {"worker": "w-q", "backend": "floor", "exec_transport": "queue", "work_id": "", "exec_idempotency_key": "c-async-99", "exec_client_label": "mnd-gh-b.v1"}
+            withdrawn_evs = [{"kind": "issued", "record": rec_b}, {"kind": "withdrawn", "mandate_id": "mnd-gh-b", "grant_version": 1}]
+            p1 = self.cf.reconcile_mandate_running_work(qrec, lookup="present", events=withdrawn_evs, mandate_id="mnd-gh-b", grant_version=1, now_epoch_s=1900000200, transport=qtr)
+            self.assertEqual(qrec["work_id"], "wrk-resolved-99")
+            self.assertEqual(qtr.cancelled, ["wrk-resolved-99"])
+            self.assertEqual(qrec["exec_cancel_state"], "cancel_unknown")
+            self.assertFalse(p1["confirmed"])
+
+            qtr.state = "cancelled"
+            p2 = self.cf.reconcile_mandate_running_work(qrec, lookup="present", events=withdrawn_evs, mandate_id="mnd-gh-b", grant_version=1, now_epoch_s=1900000205, transport=qtr)
+            self.assertTrue(p2["confirmed"])
+            self.assertEqual(qrec["exec_cancel_state"], "cancelled")
         finally:
             runner.close()
