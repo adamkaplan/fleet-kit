@@ -3455,7 +3455,7 @@ class TestExecCommissioningFixture(Base):
         def _mk_state(on_action=None):
             st = {"mode": "active", "pane_outbox": [], "acked": [], "state_dir": str(sdir)}
             if on_action is not None:
-                st["on_action"] = on_action
+                st["on_v1_action"] = on_action
             return st
 
         st = _mk_state()
