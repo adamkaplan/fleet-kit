@@ -1675,3 +1675,203 @@ class TestExecCommissioningFixture(Base):
         self.assertIn("floor: state unknown", out_unk.getvalue())
         self.assertIn("proof_satisfied: no", out_unk.getvalue())
         self.assertNotIn("floor: state done", out_unk.getvalue())
+
+    def test_merge_review_delegation_limits_gh_poll_bounds_and_missing_approved_plan_rev(self):
+        """Merge-review fixes (#584):
+        1) authority.delegation from a REAL built workspec.v1: depth=2/children=2 refused against ceiling=1, depth=1/children=1 eligible.
+        2) _reconcile_mandate_works: skips confirmed terminal records, reads each issue once per tick across multiple jobs, and at most once per 30s.
+        3) build_github_mandate_facts: omitted approved_plan_rev never falls back to assessed_plan_rev -> Lean refuses."""
+        import subprocess
+        from fleetkit.exec_client.kernel import decide_mandate_commission
+
+        base_cat = json.loads((REPO_ROOT / "agents" / "role-catalog.json").read_text(encoding="utf-8"))
+        deleg_cat = json.loads(json.dumps(base_cat))
+        for rname, depth, children in (("deleg-two", 2, 2), ("deleg-one", 1, 1)):
+            r = json.loads(json.dumps(base_cat["roles"]["policy-auditor"]))
+            r["client_label"] = rname
+            r["authority"]["delegation"] = {"allowed": True, "max_depth": depth, "max_children": children, "delegatable_roles": ["policy-auditor"]}
+            deleg_cat["roles"][rname] = r
+        cat_path = self.state / "deleg-role-catalog.json"
+        cat_path.write_text(json.dumps(deleg_cat), encoding="utf-8")
+
+        issue_body_p = "## Goal\nDelegate one child.\n\n## Plan\nSpawn child.\n\n## Criteria\nChild completes.\n\n## Delivery\nReport only.\n"
+        revs_p = self.cf.extract_exact_plan_revisions(issue_body_p)
+        rec_deleg = {
+            "mandate_id": "mnd-deleg-1", "grant_version": 1, "principal_id": "owner-1",
+            "tenant_id": "tenant-1", "environment": "staging",
+            "goal_rev": revs_p["goal_rev"], "criteria_rev": revs_p["criteria_rev"], "delivery_rev": revs_p["delivery_rev"],
+            "deliverable_kind": "report",
+            "granted_approve_actor": "owner-1", "granted_commission_actor": "owner-1", "granted_choose_mode_actor": "owner-1",
+            "ceiling": {
+                "effect_class": "artifact_only", "repo_access": "read", "landing_policy": "none",
+                "preview_access": "none", "egress_profile": "standard", "github_api_access": "none",
+                "delegation_allowed": True, "remaining_depth": 1, "remaining_children": 1,
+                "min_proof_requirement": "turn_evidence", "deadline_epoch_s": 2000000000,
+                "remaining_timeout_seconds": 3600, "remaining_seats": 1, "max_inflight": 1, "current_inflight": 0, "max_brief_bytes": 65536,
+            },
+            "allowed_repos": [REPO_NAME], "allowed_source_refs": ["main"], "allowed_landing_destinations": [],
+        }
+        ts_p = "2026-12-25T06:30:00Z"
+        asmt_p = {
+            "author_id": "author-1", "assessor_id": "assessor-1",
+            "assessment_id": "asmt-p-1", "approved_assessment_id": "asmt-p-1", "assessment_verdict": "pass",
+            "approved_plan_rev": revs_p["plan_rev"], "assessed_plan_rev": revs_p["plan_rev"],
+            "assessed_criteria_rev": revs_p["criteria_rev"], "assessed_deliverable_rev": revs_p["delivery_rev"],
+        }
+
+        def _gh_p(argv, **_kw):
+            if argv[-1].endswith("issues/584"):
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"body": issue_body_p}), stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps([
+                {"id": 1, "user": {"login": "cos-bot"}, "created_at": ts_p, "updated_at": ts_p,
+                 "body": self.cf.format_mandate_issue_comment({"kind": "issued", "record": rec_deleg})},
+                {"id": 2, "user": {"login": "cos-bot"}, "created_at": ts_p, "updated_at": ts_p,
+                 "body": "```fleet-assessment\n" + json.dumps(asmt_p) + "\n```"},
+            ]), stderr="")
+
+        orig_env = dict(os.environ)
+        try:
+            os.environ["CW_ROLE_CATALOG_PATH"] = str(cat_path)
+            os.environ["CW_FLOOR_ENVIRONMENT"] = "staging"
+            os.environ["CW_FLOOR_TENANT_ID"] = "tenant-1"
+            os.environ["CW_FLOOR_REQUIRE_MANDATE"] = "1"
+            os.environ["CW_MANDATE_COMMENT_AUTHORS"] = "cos-bot"
+            os.environ["CW_MANDATE_ISSUE_REPO"] = "acme-org/project-repo"
+            os.environ["CW_MANDATE_ID"] = "mnd-deleg-1"
+            os.environ["CW_MANDATE_GRANT_VERSION"] = "1"
+            os.environ.pop("CW_FLOOR_DELEGATION_SUPPORTED", None)
+
+            with mock.patch.object(subprocess, "run", side_effect=_gh_p), \
+                 mock.patch.object(self.cf, "_resolve_signed_in_principal_oid", return_value="owner-1"):
+                # 1a) CW_FLOOR_DELEGATION_SUPPORTED unset (default off) via REAL provider -> Refusal unsupported_delegation, 0 posts!
+                tr_off = _SyntheticQueueBlobTransport()
+                with self.assertRaises(self.cf.D["Refusal"]) as cm_off:
+                    self._launch_outer(
+                        self._args(name="w-deleg-off", role="deleg-one", issue=584, reports_to="lead-ops"),
+                        facts_provider=None,
+                        transport=tr_off,
+                    )
+                self.assertIn("unsupported_delegation", str(cm_off.exception))
+                self.assertEqual(tr_off.queue_posts, [])
+
+                # 1b) CW_FLOOR_DELEGATION_SUPPORTED=1, REAL built spec asking depth=2/children=2 vs ceiling=1 -> Refusal, 0 posts!
+                os.environ["CW_FLOOR_DELEGATION_SUPPORTED"] = "1"
+                tr_over = _SyntheticQueueBlobTransport()
+                with self.assertRaises(self.cf.D["Refusal"]) as cm_over:
+                    self._launch_outer(
+                        self._args(name="w-deleg-over", role="deleg-two", issue=584, reports_to="lead-ops"),
+                        facts_provider=None,
+                        transport=tr_over,
+                    )
+                self.assertIn("mandate_ceiling_exceeded", str(cm_over.exception))
+                self.assertEqual(tr_over.queue_posts, [])
+
+                # 1c) CW_FLOOR_DELEGATION_SUPPORTED=1, REAL built spec asking depth=1/children=1 vs ceiling=1 -> eligible, message sent!
+                tr_ok = _SyntheticQueueBlobTransport()
+                rc_ok = self._launch_outer(
+                    self._args(name="w-deleg-ok", role="deleg-one", issue=584, reports_to="lead-ops"),
+                    facts_provider=None,
+                    transport=tr_ok,
+                )
+                self.assertEqual(rc_ok, self.cf.D["H"]["EXIT_OK"])
+                self.assertEqual(len(tr_ok.queue_posts), 1)
+        finally:
+            os.environ.clear()
+            os.environ.update(orig_env)
+
+        # 2) _reconcile_mandate_works: skip terminal, 1 read per issue per tick, at most 1 read per 30s.
+        (self.state / "cloud" / "w-deleg-ok.json").unlink(missing_ok=True)
+        ts = "2026-12-25T06:30:00Z"
+        gh_calls = []
+
+        def _fake_gh(argv, **_kw):
+            gh_calls.append(argv[-1])
+            if argv[-1].endswith("issues/500"):
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"body": "## Goal\nG\n\n## Plan\nP\n\n## Criteria\nC\n\n## Delivery\nD\n"}), stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps([
+                {"id": 1, "user": {"login": "cos-bot"}, "created_at": ts, "updated_at": ts,
+                 "body": self.cf.format_mandate_issue_comment({"kind": "issued", "record": rec_deleg})},
+            ]), stderr="")
+
+        (self.state / "exec-delivered-results.json").write_text(json.dumps({
+            "delivered": {"res_done_1": {"worker": "w-done", "work_id": "wrk-done", "status": "done", "seq": 1}}
+        }), encoding="utf-8")
+        for wname, wid in (("w-done", "wrk-done"), ("w-act-1", "wrk-act-1"), ("w-act-2", "wrk-act-2")):
+            (self.state / "cloud" / f"{wname}.json").write_text(json.dumps({
+                "worker": wname, "backend": "floor", "exec_transport": "queue", "work_id": wid,
+                "exec_idempotency_key": f"c-{wname}", "exec_client_label": "mnd-deleg-1.v1",
+                "repo": REPO_NAME, "exec_mandate_repo": "acme-org/project-repo", "exec_mandate_issue": 500,
+            }), encoding="utf-8")
+
+        class _NoopTr:
+            def cancel_admission(self, *a, **k):
+                raise AssertionError("active mandate must not cancel")
+
+        mono_now = [1000.0]
+        env_poll = {"CW_FLOOR_REQUIRE_MANDATE": "1", "CW_MANDATE_COMMENT_AUTHORS": "cos-bot"}
+        runner = self.cf.ExecSupervisorRunner(self.state, env=env_poll)
+        try:
+            # Tick 1: w-done skipped; w-act-1 & w-act-2 share issue 500 -> exactly 1 issue read + 1 comments read (2 gh calls).
+            r1 = runner._reconcile_mandate_works(_NoopTr(), env_poll, 1900000200, gh_runner=_fake_gh, monotonic_fn=lambda: mono_now[0])
+            self.assertEqual([x["worker"] for x in r1], ["w-act-1", "w-act-2"])
+            self.assertEqual(len(gh_calls), 2)
+
+            # Tick 2 (+5s < 30s): cached -> 0 new gh calls!
+            mono_now[0] += 5.0
+            r2 = runner._reconcile_mandate_works(_NoopTr(), env_poll, 1900000205, gh_runner=_fake_gh, monotonic_fn=lambda: mono_now[0])
+            self.assertEqual(len(r2), 2)
+            self.assertEqual(len(gh_calls), 2)
+
+            # Tick 3 (+31s >= 30s): cache expired -> 2 new gh calls (still 1 per issue, w-done still skipped).
+            mono_now[0] += 31.0
+            r3 = runner._reconcile_mandate_works(_NoopTr(), env_poll, 1900000236, gh_runner=_fake_gh, monotonic_fn=lambda: mono_now[0])
+            self.assertEqual(len(r3), 2)
+            self.assertEqual(len(gh_calls), 4)
+        finally:
+            runner.close()
+
+        # 3) Missing approved_plan_rev in fleet-assessment MUST NOT fall back to assessed_plan_rev -> Lean refuses!
+        issue_body = "## Goal\nG\n\n## Plan\nP\n\n## Criteria\nC\n\n## Delivery\nD\n"
+        revs = self.cf.extract_exact_plan_revisions(issue_body)
+        rec_p = json.loads(json.dumps(rec_deleg))
+        rec_p["goal_rev"], rec_p["criteria_rev"], rec_p["delivery_rev"] = revs["goal_rev"], revs["criteria_rev"], revs["delivery_rev"]
+        asmt_no_app = {
+            "author_id": "author-1", "assessor_id": "assessor-1",
+            "assessment_id": "asmt-1", "approved_assessment_id": "asmt-1", "assessment_verdict": "pass",
+            # approved_plan_rev deliberately omitted!
+            "assessed_plan_rev": revs["plan_rev"], "assessed_criteria_rev": revs["criteria_rev"], "assessed_deliverable_rev": revs["delivery_rev"],
+        }
+
+        def _gh_no_app_plan(argv, **_kw):
+            if argv[-1].endswith("issues/501"):
+                return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"body": issue_body}), stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps([
+                {"id": 1, "user": {"login": "cos-bot"}, "created_at": ts, "updated_at": ts,
+                 "body": self.cf.format_mandate_issue_comment({"kind": "issued", "record": rec_p})},
+                {"id": 2, "user": {"login": "cos-bot"}, "created_at": ts, "updated_at": ts,
+                 "body": "```fleet-assessment\n" + json.dumps(asmt_no_app) + "\n```"},
+            ]), stderr="")
+
+        facts_no_app = self.cf.build_github_mandate_facts(
+            "acme-org/project-repo", 501, mandate_id="mnd-deleg-1", grant_version=1,
+            env=env_poll, runner=_gh_no_app_plan, principal_oid_provider=lambda: "owner-1",
+        )
+        self.assertEqual(facts_no_app["approved_plan_rev"], "")
+        spec_min = {
+            "target": {"repo": REPO_NAME, "ref": "main", "branch": "", "landing_destination": ""},
+            "authority": {"effect_class": "artifact_only", "repo_access": "read", "landing_policy": "none", "delegation": {"allowed": False}},
+            "limits": {"deadline_epoch_s": 1900000900, "timeout_seconds": 600, "max_seats": 1},
+            "proof_requirement": "turn_evidence", "brief": {"bytes": 64},
+        }
+        base_no_app = self.cf._build_commission_check_params(spec_min, facts_no_app, 1900000000)
+        mf = facts_no_app["mandate"]
+        dec_no_app = decide_mandate_commission({
+            "lookup": mf["lookup"], "events": mf["events"], "mandate_id": mf["mandate_id"], "grant_version": mf["grant_version"],
+            "commissioner_id": mf["commissioner_id"], "mode_chooser_id": mf["mode_chooser_id"], "action_held": mf["action_held"],
+            "requested_goal_rev": mf["requested_goal_rev"], "requested_tenant_id": "tenant-1", "requested_environment": "staging",
+            "requested_repo": REPO_NAME, "requested_source_ref": "main",
+            "requested_deadline_epoch_s": 1900000900, "requested_timeout_seconds": 600, "requested_seats": 1,
+            "requested_brief_bytes": 64, "requested_deleg_depth": 0, "requested_deleg_children": 0, "base": base_no_app,
+        })
+        self.assertFalse(dec_no_app["eligible"])
+        self.assertEqual(dec_no_app["error_code"], "missing_required_field")

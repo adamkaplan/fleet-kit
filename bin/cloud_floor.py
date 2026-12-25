@@ -1132,7 +1132,7 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
                 if isinstance(mf.get("mandate_issue"), int) and mf["mandate_issue"] > 0:
                     mandate_meta["exec_mandate_issue"] = int(mf["mandate_issue"])
                 limits = spec.get("limits") or {}
-                deleg = spec.get("delegation") or {}
+                deleg = (spec.get("authority") or {}).get("delegation") or {}
                 target = spec.get("target") or {}
                 brief_obj = spec.get("brief")
                 brief_bytes = (
@@ -1735,6 +1735,8 @@ _REV_LINE_RE = re.compile(r"^\s*(goal_rev|plan_rev|criteria_rev|delivery_rev)\s*
 
 
 _GH_MANDATE_READ_TIMEOUT_S = 3.0
+_MANDATE_ISSUE_POLL_MIN_GAP_S = 30.0
+_TERMINAL_DELIVERED_STATES = frozenset({"done", "failed", "cancelled", "indeterminate"})
 
 
 def _normalize_gh_comment(item):
@@ -1941,11 +1943,12 @@ def build_github_mandate_facts(
         "approval_expires_epoch_s": int(ceil.get("deadline_epoch_s") or 0),
         "deliverable_kind": deliverable_kind,
         "repo_landing_available": bool(repo_landing_available),
+        "delegation_supported": (src.get("CW_FLOOR_DELEGATION_SUPPORTED") or "").strip().lower() in ("1", "true", "yes"),
         "requested_deliverable_rev": revs["delivery_rev"],
         "approved_deliverable_rev": str(matched_rec.get("delivery_rev") or ""),
         "assessed_deliverable_rev": str(asmt.get("assessed_deliverable_rev") or ""),
         "requested_plan_rev": revs["plan_rev"],
-        "approved_plan_rev": str(asmt.get("approved_plan_rev") or asmt.get("assessed_plan_rev") or ""),
+        "approved_plan_rev": str(asmt.get("approved_plan_rev") or ""),
         "assessed_plan_rev": str(asmt.get("assessed_plan_rev") or ""),
         "requested_criteria_rev": revs["criteria_rev"],
         "approved_criteria_rev": str(matched_rec.get("criteria_rev") or ""),
@@ -3624,6 +3627,7 @@ class ExecSupervisorRunner:
         self._kernel_error_reported = False
         self._verified_kernel_key = None
         self._mandate_cancel_alerted = set()
+        self._mandate_issue_cache = {}
 
     def close(self):
         if self._lock_fd is not None:
@@ -4208,11 +4212,13 @@ class ExecSupervisorRunner:
         summary["enabled"] = True
         return summary
 
-    def _reconcile_mandate_works(self, exec_transport, source, now_epoch_s, *, tick_deadline=None, gh_runner=None, engine=None):
+    def _reconcile_mandate_works(self, exec_transport, source, now_epoch_s, *, tick_deadline=None, gh_runner=None, engine=None, min_poll_gap_s=_MANDATE_ISSUE_POLL_MIN_GAP_S, monotonic_fn=None):
         """Scan active exec_transport=http/queue records carrying an approval client_label and drive
         compiled-Lean `exec.mandate_running_action` + Floor cancel retries.
         Off by default unless MANDATE_EVENTS_PROVIDER, CW_FLOOR_REQUIRE_MANDATE=1, or CW_MANDATE_COMMENTS_FILE is set.
-        Per-job comment-read failures are isolated and bounded so one failed read never slows or blocks other jobs."""
+        - Skips records that already have a confirmed terminal result in exec-delivered-results.json.
+        - Reads each (mandate_repo, mandate_issue) at most once per tick and at most once per `min_poll_gap_s` (30s).
+        - Per-job comment-read failures are isolated and bounded so one failed read never slows or blocks other jobs."""
         provider = MANDATE_EVENTS_PROVIDER
         comments_file = (source.get("CW_MANDATE_COMMENTS_FILE") or "").strip()
         gh_mandate_on = (source.get("CW_FLOOR_REQUIRE_MANDATE") or "").strip().lower() in ("1", "true", "yes")
@@ -4221,9 +4227,22 @@ class ExecSupervisorRunner:
         records_dir = os.path.join(self.state_dir, "cloud")
         if not os.path.isdir(records_dir):
             return []
+        # Collect already-confirmed terminal work_ids and worker names so finished jobs are never polled again.
+        terminal_work_ids = set()
+        terminal_workers = set()
+        delivered_doc = _read_safe_json_obj(os.path.join(self.state_dir, "exec-delivered-results.json"), max_bytes=2 * 1024 * 1024)
+        if isinstance(delivered_doc, dict) and isinstance(delivered_doc.get("delivered"), dict):
+            for ent in delivered_doc["delivered"].values():
+                if isinstance(ent, dict) and str(ent.get("status") or "") in _TERMINAL_DELIVERED_STATES:
+                    if ent.get("work_id"):
+                        terminal_work_ids.add(str(ent["work_id"]))
+                    if ent.get("worker"):
+                        terminal_workers.add(str(ent["worker"]))
         authors_raw = (source.get("CW_MANDATE_COMMENT_AUTHORS") or "").strip()
         allowed_authors = {a.strip() for a in authors_raw.split(",") if a.strip()} if authors_raw else None
         gh_bin = (source.get("CW_GH_BIN") or "gh").strip() or "gh"
+        mono = time.monotonic if monotonic_fn is None else monotonic_fn
+        tick_issue_cache = {}
         results = []
         for fname in sorted(os.listdir(records_dir)):
             if tick_deadline is not None and time.monotonic() >= tick_deadline:
@@ -4239,6 +4258,8 @@ class ExecSupervisorRunner:
                 continue
             if str(rec.get("exec_cancel_state") or "") in ("cancelled", "terminal_preserved"):
                 continue
+            if (rec.get("work_id") and str(rec["work_id"]) in terminal_work_ids) or (rec.get("worker") and str(rec["worker"]) in terminal_workers):
+                continue
             try:
                 if provider is not None:
                     m_state = provider(rec, source)
@@ -4250,9 +4271,20 @@ class ExecSupervisorRunner:
                     m_repo = str(rec.get("exec_mandate_repo") or rec.get("repo") or "").strip()
                     m_issue = rec.get("exec_mandate_issue") or rec.get("issue")
                     m_issue_int = int(m_issue) if isinstance(m_issue, int) and not isinstance(m_issue, bool) else 0
-                    rem = _GH_MANDATE_READ_TIMEOUT_S if tick_deadline is None else min(_GH_MANDATE_READ_TIMEOUT_S, max(0.2, tick_deadline - time.monotonic()))
-                    _body, gh_comments = _fetch_github_issue_and_comments(m_repo, m_issue_int, gh_bin=gh_bin, timeout_s=rem, runner=gh_runner)
-                    m_state = parse_mandate_issue_comments(gh_comments, expected_comment_authors=allowed_authors)
+                    cache_key = (m_repo, m_issue_int)
+                    if cache_key in tick_issue_cache:
+                        m_state = tick_issue_cache[cache_key]
+                    else:
+                        now_m = mono()
+                        cached_entry = self._mandate_issue_cache.get(cache_key)
+                        if cached_entry is not None and (now_m - cached_entry[0]) < float(min_poll_gap_s):
+                            m_state = cached_entry[1]
+                        else:
+                            rem = _GH_MANDATE_READ_TIMEOUT_S if tick_deadline is None else min(_GH_MANDATE_READ_TIMEOUT_S, max(0.2, tick_deadline - time.monotonic()))
+                            _body, gh_comments = _fetch_github_issue_and_comments(m_repo, m_issue_int, gh_bin=gh_bin, timeout_s=rem, runner=gh_runner)
+                            m_state = parse_mandate_issue_comments(gh_comments, expected_comment_authors=allowed_authors)
+                            self._mandate_issue_cache[cache_key] = (now_m, m_state)
+                        tick_issue_cache[cache_key] = m_state
                 lookup = str((m_state or {}).get("lookup") or "unreadable")
                 events = list((m_state or {}).get("events") or [])
             except Exception:
