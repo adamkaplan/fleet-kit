@@ -3193,7 +3193,7 @@ class Switchboard:
 
     # -- the CLI's entry points
 
-    def send(self, sender, recipient, text, issue=None, repo=None, interrupt=False, dedup_key=None):
+    def send(self, sender, recipient, text, issue=None, repo=None, interrupt=False, dedup_key=None, record_dedup=True):
         """Deliver `text` to `recipient` now, by the rule, without batching; a send to a blocked recipient is held. `interrupt`: only a
         boss to its own worker; raises InterruptRefused otherwise."""
         now = self.now()
@@ -3232,7 +3232,7 @@ class Switchboard:
                     repo=repo or issue_repo(issue))
         fact.supersedes = self.waiting_earlier(discovery, recipient, sender, fact.repo, fact.issue, now)
         outcome = self.send_fact(fact, discovery, now, interrupt=interrupt)
-        if raw_dk is not None and (outcome.get("sent") is True or outcome.get("held") is True):
+        if raw_dk is not None and record_dedup and (outcome.get("sent") is True or outcome.get("held") is True):
             _send_dedup_record(self.state_dir, full_key, recipient, text_sha, now)
         if outcome.get("sent") and sender != recipient and sender in discovery.agents and self.state_dir is not None:
             # Beside `report`'s record: both count as being in touch with that boss. #352: only a send that woke the boss is one a report folds

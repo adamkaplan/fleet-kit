@@ -3473,19 +3473,49 @@ class TestExecCommissioningFixture(Base):
             self.cf.handle_switchboard_v1("POST", "/v1/send", h_exec, json.dumps({"to": "cos", "text": "hello-1", "dedup_key": "res_crash1"}).encode(), secret, state=st_fail)
         self.assertFalse((sdir / "send-dedup.json").exists())
 
-        # 4) First durable send stores message & records send-dedup.json; retry after relay restart deduplicates!
+        # 4a) First send queues into in-memory pane_outbox ONLY (send-dedup.json NOT written before /v1/pane-ack!)
         st1 = _mk_state()
         c_ok, a_ok = self.cf.handle_switchboard_v1("POST", "/v1/send", h_exec, json.dumps({"to": "cos", "text": "hello-1", "dedup_key": "res_crash1"}).encode(), secret, state=st1)
         self.assertEqual(c_ok, 200)
         self.assertFalse(a_ok.get("dedup", False))
         self.assertEqual(len(st1["pane_outbox"]), 1)
+        self.assertFalse((sdir / "send-dedup.json").exists())
+        # Same-process retry while still unacked in pane_outbox deduplicates in memory
+        c_same, a_same = self.cf.handle_switchboard_v1("POST", "/v1/send", h_exec, json.dumps({"to": "cos", "text": "hello-1", "dedup_key": "res_crash1"}).encode(), secret, state=st1)
+        self.assertEqual(c_same, 200)
+        self.assertTrue(a_same.get("dedup"))
+        self.assertEqual(len(st1["pane_outbox"]), 1)
 
-        # Simulated relay restart (brand-new in-memory state dict, same state_dir on disk)
+        # 4b) Relay restarts BEFORE /v1/pane-ack -> message was lost from memory, so retry MUST deliver (never lost!)
+        st_pre_ack = _mk_state()
+        c_re, a_re = self.cf.handle_switchboard_v1("POST", "/v1/send", h_exec, json.dumps({"to": "cos", "text": "hello-1", "dedup_key": "res_crash1"}).encode(), secret, state=st_pre_ack)
+        self.assertEqual(c_re, 200)
+        self.assertFalse(a_re.get("dedup", False))
+        self.assertEqual(len(st_pre_ack["pane_outbox"]), 1)
+
+        # 4c) Confirmed delivery via /v1/pane-ack -> NOW send-dedup.json is written durably; retry after relay restart deduplicates!
+        msg_id = st_pre_ack["pane_outbox"][0]["id"]
+        h_relay = {"X-Switchboard-Auth": f"agent=pane-relay;session=ses_0000000000000009;secret={secret}"}
+        c_ack, _ = self.cf.handle_switchboard_v1("POST", "/v1/pane-ack", h_relay, json.dumps({"ids": [msg_id]}).encode(), secret, state=st_pre_ack)
+        self.assertEqual(c_ack, 200)
+        self.assertTrue((sdir / "send-dedup.json").exists())
+
         st2 = _mk_state()
         c_dup, a_dup = self.cf.handle_switchboard_v1("POST", "/v1/send", h_exec, json.dumps({"to": "cos", "text": "hello-1", "dedup_key": "res_crash1"}).encode(), secret, state=st2)
         self.assertEqual(c_dup, 200)
         self.assertTrue(a_dup.get("dedup"))
         self.assertEqual(len(st2["pane_outbox"]), 0)
+
+        # 6) If on_v1_action signals eng.send failure (_v1_action_failed), returns 502, nothing queued or recorded, retry succeeds!
+        def _send_failed(_route, _auth, _body, st_arg):
+            st_arg["_v1_action_failed"] = True
+        st_efail = _mk_state(on_action=_send_failed)
+        c_ef, _ = self.cf.handle_switchboard_v1("POST", "/v1/send", h_exec, json.dumps({"to": "cos", "text": "retry-me", "dedup_key": "res_engfail"}).encode(), secret, state=st_efail)
+        self.assertEqual(c_ef, 502)
+        self.assertEqual(len(st_efail["pane_outbox"]), 0)
+        c_ef2, a_ef2 = self.cf.handle_switchboard_v1("POST", "/v1/send", h_exec, json.dumps({"to": "cos", "text": "retry-me", "dedup_key": "res_engfail"}).encode(), secret, state=_mk_state())
+        self.assertEqual(c_ef2, 200)
+        self.assertFalse(a_ef2.get("dedup", False))
 
         # 3) Same key with different recipient OR different text -> 409 dedup_key_conflict!
         c_r, a_r = self.cf.handle_switchboard_v1("POST", "/v1/send", h_exec, json.dumps({"to": "other-lane", "text": "hello-1", "dedup_key": "res_crash1"}).encode(), secret, state=st2)

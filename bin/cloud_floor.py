@@ -192,6 +192,7 @@ def _request(method, url, data=None, headers=(), missing_ok=False):
         raw = err.read(RESPONSE_MAX + 1) if err.fp else b""
         found = re.search(r"\bart-[A-Za-z0-9]{1,40}\b", raw[:RESPONSE_MAX].decode("utf-8", "replace"))
         if err.code == 503 and found: raise UnavailableArtifactError(found.group(0)) from None
+        if err.code == 409 and b"dedup_key_conflict" in raw[:512]: raise FloorError("dedup_key_conflict", 409) from None
         raise FloorError("Floor answered HTTP %d" % err.code, err.code) from None
     except (urllib.error.URLError, OSError, ValueError) as err:
         raise FloorError("Floor could not be reached (%s)" % scrub(type(err).__name__, 60)) from None
@@ -2726,14 +2727,25 @@ def handle_switchboard_v1(method, path, headers, body_bytes, expected_secret, st
                     return 200, {"queued": "pane", "dedup": True}
                 print("switchboard_v1: dedup_key_conflict for %s (sender=%s)" % (scrub(dedup_full_key, 80), scrub(sender, 40)), file=sys.stderr)
                 return 409, {"error": "dedup_key_conflict", "message": "dedup_key reused with different recipient or text"}
+            # Same-process in-memory check while still unacked in pane_outbox (never persisted until /v1/pane-ack).
+            for om in state["pane_outbox"]:
+                if isinstance(om, dict) and om.get("_dedup_key") == dedup_full_key:
+                    if om.get("to") == to and om.get("_dedup_sha") == text_sha:
+                        return 200, {"queued": "pane", "dedup": True}
+                    print("switchboard_v1: dedup_key_conflict for %s (sender=%s)" % (scrub(dedup_full_key, 80), scrub(sender, 40)), file=sys.stderr)
+                    return 409, {"error": "dedup_key_conflict", "message": "dedup_key reused with different recipient or text"}
+        state.pop("_v1_action_failed", None)
         _emit_action()
+        if state.pop("_v1_action_failed", False):
+            return 502, {"error": "send_failed"}
         message = {"from": sender, "session": auth["session"], "to": to, "text": text, "issue": body.get("issue"), "repo": body.get("repo")}
+        if dedup_full_key is not None:
+            message["_dedup_key"] = dedup_full_key
+            message["_dedup_sha"] = text_sha
         if isinstance(body.get("oversize_files"), dict):
             message["oversize_files"] = {k: str(v) for k, v in body["oversize_files"].items() if isinstance(k, str) and re.fullmatch(r"send-[A-Za-z0-9_.-]+\.txt", k)}
         if is_canary(dict(message, canary=body.get("canary"))):
             state["pane_outbox"].append(dict(message, id=len(state["pane_outbox"]) + 1 + len(state.get("acked", []))))
-            if dedup_full_key is not None:
-                _v1_record_send_dedup(state, dedup_full_key, to, text_sha)
             return 200, {"queued": "pane"}
         target = (state.get("floor_sessions") or {}).get(to)
         if target:
@@ -2744,8 +2756,6 @@ def handle_switchboard_v1(method, path, headers, body_bytes, expected_secret, st
                 _v1_record_send_dedup(state, dedup_full_key, to, text_sha)
             return 200, {"queued": "floor"}
         state["pane_outbox"].append(dict(message, id=len(state["pane_outbox"]) + 1 + len(state.get("acked", []))))
-        if dedup_full_key is not None:
-            _v1_record_send_dedup(state, dedup_full_key, to, text_sha)
         return 200, {"queued": "pane"}
     if route == ("POST", "/v1/report"):
         if callable(state.get("on_v1_report")): return state["on_v1_report"](auth, body, headers or {}, state)
@@ -2853,6 +2863,9 @@ def handle_switchboard_v1(method, path, headers, body_bytes, expected_secret, st
         mine = lambda m: m.get("id") in ids and (m.get("to") == auth["agent"] or auth["agent"] == "pane-relay")   # an agent acks only its own messages
         acked_now = [m for m in state["pane_outbox"] if mine(m)]
         state.setdefault("acked", []).extend(acked_now); state["pane_outbox"][:] = [m for m in state["pane_outbox"] if not mine(m)]
+        for am in acked_now:
+            if isinstance(am, dict) and am.get("_dedup_key"):
+                _v1_record_send_dedup(state, am["_dedup_key"], str(am.get("to") or ""), str(am.get("_dedup_sha") or ""))
         if acked_now and callable(state.get("on_pane_ack")): state["on_pane_ack"](acked_now)
         return 200, {"acked": len(state["acked"])}
     return 404, {"error": "no such route"}
@@ -4148,6 +4161,12 @@ class ExecSupervisorRunner:
                         payload,
                         env=source,
                     )
+                except FloorError as err:
+                    if getattr(err, "status", None) == 409 and str(err) == "dedup_key_conflict":
+                        print("exec_supervisor: dedup_key_conflict for %s (already accepted); counting as sent" % scrub(str(dedup_key or chosen), 64), file=sys.stderr)
+                        return True
+                    print("exec_supervisor: cluster relay delivery to %s failed (%s)" % (scrub(chosen, 40), type(err).__name__), file=sys.stderr)
+                    return False
                 except Exception as err:
                     print("exec_supervisor: cluster relay delivery to %s failed (%s)" % (scrub(chosen, 40), type(err).__name__), file=sys.stderr)
                     return False
@@ -4165,6 +4184,9 @@ class ExecSupervisorRunner:
             except Exception as err:
                 print("exec_supervisor: local delivery to %s failed (%s)" % (scrub(recipient, 40), type(err).__name__), file=sys.stderr)
                 return False
+            if isinstance(outcome, dict) and outcome.get("action") == "dedup_conflict":
+                print("exec_supervisor: dedup_key_conflict for %s (already accepted); counting as sent" % scrub(str(dedup_key or recipient), 64), file=sys.stderr)
+                return True
             return isinstance(outcome, dict) and (outcome.get("sent") is True or outcome.get("held") is True)
 
         from fleetkit.exec_client.lifecycle import (
