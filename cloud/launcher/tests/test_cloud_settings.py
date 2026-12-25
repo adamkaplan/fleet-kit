@@ -60,6 +60,8 @@ OPTIONAL_SAMPLES["CW_MANDATE_COMMENT_AUTHORS"] = "acme_owner,acme-bot[bot]"
 OPTIONAL_SAMPLES["CW_FLOOR_DELEGATION_SUPPORTED"] = "1"
 OPTIONAL_SAMPLES["CW_FLOOR_EXEC_QUEUE_URL"] = "https://queue.example.internal/cmd-f1-acme"
 OPTIONAL_SAMPLES["CW_FLOOR_EXEC_BLOB_URL"] = "https://blob.example.internal/floor-f1-acme"
+OPTIONAL_SAMPLES["CW_FLOOR_EXEC_ARTIFACTS_BLOB_URL"] = "https://blob.example.internal/floor-artifacts"
+OPTIONAL_SAMPLES["CW_FLOOR_ARTIFACTS_BLOB_URL"] = "https://blob.example.internal/floor-artifacts"
 SAMPLES = {   # one value per secret shape (built here, never a real secret)
     "a JWT": "eyJhbGciOiJIUzI1" + "." + "eyJzdWIiOiJ4eHh4",
     "a PEM header": "-----BEGIN " + "PRIVATE KEY-----",
@@ -152,6 +154,8 @@ HOSTILE["CW_MANDATE_COMMENT_AUTHORS"] = ["-bad", "a b", "a;b", "a,,b", "a,", ",a
 HOSTILE["CW_FLOOR_DELEGATION_SUPPORTED"] = ["maybe", "2", "a b", "$(x)"]
 HOSTILE["CW_FLOOR_EXEC_QUEUE_URL"] = ["http://queue.example.internal/q", "https://queue.example.internal", "https://queue.example.internal/a/b", "https://queue.example.internal/q?sig=1"]
 HOSTILE["CW_FLOOR_EXEC_BLOB_URL"] = ["http://blob.example.internal/b", "https://blob.example.internal", "https://blob.example.internal/a/b", "https://blob.example.internal/b?sig=1"]
+HOSTILE["CW_FLOOR_EXEC_ARTIFACTS_BLOB_URL"] = ["http://blob.example.internal/b", "https://blob.example.internal", "https://blob.example.internal/a/b", "https://blob.example.internal/b?sig=1"]
+HOSTILE["CW_FLOOR_ARTIFACTS_BLOB_URL"] = ["http://blob.example.internal/b", "https://blob.example.internal", "https://blob.example.internal/a/b", "https://blob.example.internal/b?sig=1"]
 CONTROL = ["\t", "\x00", "\r", "\x0b", "\x0c", "\x1c", "\x1b", "\x7f", "\x01"]
 
 
@@ -788,7 +792,7 @@ NOT_SETTINGS = {
     # the switchboard's own variable (S18)
     SWITCHBOARD_PREFIX + "WORKER_BIN": "the launcher program, found by a lookup order (the variable when set, else the launcher of the switchboard's own checkout, else `cloud-worker` on the PATH), not a settings key: a path in the file would be one more thing to keep in step with the checkout, and an environment override that wins is what tests and a second install need",
 }
-SOURCES = ["bin/cloud_worker.py", "bin/cloud_cluster.py", "bin/cloud_floor.py", "fleetkit/exec_client/kernel.py"]
+SOURCES = ["bin/cloud_worker.py", "bin/cloud_cluster.py", "bin/cloud_floor.py", "fleetkit/exec_client/floor_adapter.py", "fleetkit/exec_client/kernel.py"]
 NAME = re.compile(r"(?:%s)[A-Z0-9_]+" % "|".join(PREFIXES))
 
 

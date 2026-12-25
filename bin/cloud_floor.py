@@ -4047,19 +4047,22 @@ class ExecSupervisorRunner:
         )
         results_dir = os.path.join(self.state_dir, "exec-results")
         pending_art_doc, pending_art_path = self._load_pending_artifacts()
-        # Cap total time spent on inline artifact fetches in one batch so fetches never starve the next wake.
-        batch_fetch_deadline = time.monotonic() + min(_EXEC_ARTIFACT_FETCH_TIMEOUT_S, max(0.0, (tick_deadline - time.monotonic()) * 0.4))
+        runner_env_name = (str(source.get("CW_FLOOR_ENVIRONMENT") or "").strip() or "production")
 
         def _short_artifact_transport(deadline):
             rem_fetch = min(_EXEC_ARTIFACT_FETCH_TIMEOUT_S, deadline - time.monotonic(), tick_deadline - time.monotonic())
             if rem_fetch <= 0.05:
                 return None
+            # Reuse the already-constructed exec_transport's token provider (avoids re-running `az` inline).
+            az_tp = getattr(exec_transport, "_azure_token_provider", None)
+            extra = {"azure_token_provider": az_tp} if callable(az_tp) else {}
             return build_exec_transport(
                 token_provider=token_provider,
                 env=source,
                 auth_scheme=auth_scheme,
                 timeout_s=rem_fetch,
                 max_retries=0,
+                **extra,
             )
 
         def deliver_fn(rcpt):
@@ -4109,8 +4112,9 @@ class ExecSupervisorRunner:
                         base_sha = str(a.get("base_sha") or "")
             if not commit_sha:
                 commit_sha = str(rcpt.get("resolved_rev") or "")
-            if arts and time.monotonic() < batch_fetch_deadline:
-                art_tr = _short_artifact_transport(batch_fetch_deadline)
+            inline_fetch_deadline = time.monotonic() + min(_EXEC_ARTIFACT_FETCH_TIMEOUT_S, max(0.0, tick_deadline - time.monotonic()))
+            if arts and time.monotonic() < inline_fetch_deadline:
+                art_tr = _short_artifact_transport(inline_fetch_deadline)
                 if art_tr is not None:
                     multi_res = fetch_and_save_all_receipt_artifacts(
                         transport=art_tr,
@@ -4122,13 +4126,21 @@ class ExecSupervisorRunner:
                     damaged_arts = list(multi_res["damaged"])
                     pending_arts = list(multi_res["pending"])
                     omitted_arts = list(multi_res["omitted"])
+                    for err_item in (multi_res.get("errors") or []):
+                        print(
+                            "exec_supervisor: artifact fetch failed for %s path=%s (%s)"
+                            % (scrub(rid, 40), scrub(err_item.get("artifact_path") or "", 64), scrub(err_item.get("error") or "fetch_failed", 40)),
+                            file=sys.stderr,
+                        )
                 else:
+                    print("exec_supervisor: artifact fetch deferred for %s (tick_budget_exhausted)" % scrub(rid, 40), file=sys.stderr)
                     pending_arts = [a for a in arts if isinstance(a, dict) and a.get("omitted") is not True]
                     omitted_arts = [
                         {"artifact_path": str(a.get("path") or ""), "reason": str(a.get("omitted_reason") or "omitted")}
                         for a in arts if isinstance(a, dict) and a.get("omitted") is True
                     ]
             elif arts:
+                print("exec_supervisor: artifact fetch deferred for %s (tick_budget_exhausted)" % scrub(rid, 40), file=sys.stderr)
                 pending_arts = [a for a in arts if isinstance(a, dict) and a.get("omitted") is not True]
                 omitted_arts = [
                     {"artifact_path": str(a.get("path") or ""), "reason": str(a.get("omitted_reason") or "omitted")}
@@ -4241,6 +4253,9 @@ class ExecSupervisorRunner:
                     "rcpt": rcpt,
                     "pending_artifacts": pending_arts,
                     "record": {"worker": (record or {}).get("worker") or rcpt.get("work_id") or "worker"},
+                    "owner": runner_self.owner,
+                    "supervisor_id": runner_self.supervisor_id,
+                    "environment": runner_env_name,
                     "target": primary_target,
                     "issue": issue,
                     "repo": repo,
@@ -4299,7 +4314,7 @@ class ExecSupervisorRunner:
 
         # Step 2: Pending artifact retries come AFTER new wakes, at most ONE per tick,
         # guarded per entry so damaged fields or kernel/network/disk errors never raise out of tick().
-        if pending_art_doc["pending"] and engine is not None and hasattr(engine, "send") and time.monotonic() < tick_deadline:
+        if pending_art_doc["pending"] and (use_cluster_relay or (engine is not None and hasattr(engine, "send"))) and time.monotonic() < tick_deadline:
             now_s = int(time.time())
             due_items = []
             damaged_rids = []
@@ -4307,6 +4322,8 @@ class ExecSupervisorRunner:
                 try:
                     if not isinstance(ent, dict) or not isinstance(ent.get("rcpt"), dict):
                         raise ValueError("missing or non-dict entry/rcpt")
+                    if not self._pending_artifact_belongs_to_runner(ent, source=source):
+                        continue
                     rec_obj = ent.get("record")
                     if rec_obj is not None and not isinstance(rec_obj, dict):
                         raise ValueError("non-dict record")
@@ -4371,6 +4388,25 @@ class ExecSupervisorRunner:
                         dmg_p = list(multi_res["damaged"])
                         rem_p = list(multi_res["pending"])
                         om_p = list(multi_res["omitted"])
+                        errs_p = list(multi_res.get("errors") or [])
+                        for err_item in errs_p:
+                            print(
+                                "exec_supervisor: pending artifact retry error for %s path=%s (%s)"
+                                % (scrub(p_rid, 40), scrub(err_item.get("artifact_path") or "", 64), scrub(err_item.get("error") or "fetch_failed", 40)),
+                                file=sys.stderr,
+                            )
+                        if saved_p:
+                            j_ent = journal_doc["delivered"].get(p_rid)
+                            if isinstance(j_ent, dict):
+                                cur_paths = list(j_ent.get("artifact_paths") or [])
+                                for sp in saved_p:
+                                    if sp not in cur_paths:
+                                        cur_paths.append(sp)
+                                j_ent["artifact_paths"] = cur_paths
+                                try:
+                                    self._save_delivered_journal(journal_doc, journal_path)
+                                except OSError:
+                                    pass
                         if saved_p or dmg_p or om_p:
                             c_sha = ""
                             b_sha = ""
@@ -4394,14 +4430,14 @@ class ExecSupervisorRunner:
                             if sent_ok:
                                 if rem_p:
                                     p_entry["pending_artifacts"] = rem_p
-                                    _advance_or_end_pending("partial_artifacts_pending")
+                                    _advance_or_end_pending(errs_p[0]["error"] if errs_p else "partial_artifacts_pending")
                                 else:
                                     pending_art_doc["pending"].pop(p_rid, None)
                                     self._save_pending_artifacts(pending_art_doc, pending_art_path)
                             else:
                                 _advance_or_end_pending("delivery_failed")
                         else:
-                            _advance_or_end_pending("fetch_failed")
+                            _advance_or_end_pending(errs_p[0]["error"] if errs_p else "fetch_failed")
                 except (KernelError, TransportError, CodecError, FloorError, OSError, Exception) as err:
                     if isinstance(err, KernelError):
                         self._verified_kernel_key = None
@@ -4617,10 +4653,30 @@ class ExecSupervisorRunner:
                             confirmed_idems.add(idem_done)
         return confirmed_wids, confirmed_idems
 
+    def _pending_artifact_belongs_to_runner(self, ent, source=None):
+        """True iff a pending artifact entry in exec-pending-artifacts.json belongs to THIS
+        runner's configured (owner, supervisor_id, environment). Foreign runner entries never
+        keep this runner polling and are never retried by this runner."""
+        if not isinstance(ent, dict) or not isinstance(ent.get("rcpt"), dict):
+            return False
+        src = self._env if source is None else source
+        cfg_owner = str(self.owner or "").strip()
+        cfg_sup = str(self.supervisor_id or "").strip()
+        cfg_env = (str(src.get("CW_FLOOR_ENVIRONMENT") or "") if isinstance(src, dict) else "").strip() or "production"
+        rcpt = ent["rcpt"]
+        ent_owner = str(ent.get("owner") or rcpt.get("owner") or "").strip()
+        ent_sup = str(ent.get("supervisor_id") or rcpt.get("supervisor_id") or "").strip()
+        ent_env = str(ent.get("environment") or (ent.get("record") or {}).get("exec_environment") or "").strip()
+        if not (cfg_owner and cfg_sup and ent_owner == cfg_owner and ent_sup == cfg_sup):
+            return False
+        if ent_env and ent_env != cfg_env:
+            return False
+        return True
+
     def _has_active_exec_works(self, source=None):
         """True iff at least one exec_transport=queue/http record belonging to THIS runner's
-        (owner, supervisor_id, environment) is not yet saved AND ACK-confirmed (or has a pending
-        unsent rejection notice, or an unacked receipt remains in SupervisorReceiptStore)."""
+        (owner, supervisor_id, environment) is not yet saved AND ACK-confirmed, OR an unacked
+        receipt remains in SupervisorReceiptStore, OR a pending artifact of THIS runner awaits retry."""
         from fleetkit.exec_client import SupervisorReceiptStore
         store_path = os.path.join(self.state_dir, EXEC_SUPERVISOR_RECEIPTS_FILENAME)
         if os.path.isfile(store_path):
@@ -4629,6 +4685,11 @@ class ExecSupervisorRunner:
                     return True
             except Exception:
                 pass
+        pending_doc = _read_safe_json_obj(os.path.join(self.state_dir, "exec-pending-artifacts.json"), max_bytes=2 * 1024 * 1024)
+        pending_map = pending_doc.get("pending") if isinstance(pending_doc, dict) and isinstance(pending_doc.get("pending"), dict) else {}
+        for ent in pending_map.values():
+            if self._pending_artifact_belongs_to_runner(ent, source=source):
+                return True
         records_dir = os.path.join(self.state_dir, "cloud")
         if not os.path.isdir(records_dir):
             return False

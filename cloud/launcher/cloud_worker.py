@@ -5300,7 +5300,7 @@ SETTINGS = (
 )
 SETTINGS = SETTINGS + tuple((n, False, k) for n, k in (("CW_LAND_REPORT_ISSUE", "name"), ("CW_LAND_REPORT_SMALL_LINES", "number"), ("CW_LAND_REPORT_GIT_DIR", "path"), ("CW_LAND_REPORT_BRANCH", "name"), ("CW_LAND_REPORT_FIRST_REPO", "name"), ("CW_LAND_REPORT_OWN_AUTHORS", "name")))   # ask #2448: see cloud/README.md
 SETTINGS = SETTINGS + tuple((n, False, k) for n, k in (("CW_REMOTE_BACKEND", "name"), ("CW_FLOOR_REPOS", "name"), ("CW_FLOOR_TRANSPORT", "name"), ("CW_FLOOR_QUEUE_URL", "name"), ("CW_FLOOR_QUEUE_SAS_FILE", "path"), ("CW_FLOOR_BLOB_URL", "name"), ("CW_FLOOR_BLOB_SAS_FILE", "path"), ("CW_FLOOR_URL", "name"), ("CW_FLOOR_CALLER", "name"), ("CW_FLOOR_TOKEN_FILE", "path"), ("CW_FLOOR_VERIFY_ENABLED", "name"), ("CW_POD_ROLLBACK_WINDOW", "name")))   # ask #2564
-SETTINGS = SETTINGS + tuple((n, False, k) for n, k in (("FLEET_EXEC_KERNEL_SHA256", "name"), ("FLEET_EXEC_KERNEL_REQUIRE_PIN", "name"), ("FLEET_EXEC_KERNEL_BIN", "path"), ("CW_FLOOR_EXEC_OWNER", "name"), ("CW_FLOOR_EXEC_SUPERVISOR_ID", "name"), ("CW_FLOOR_ENVIRONMENT", "name"), ("CW_FLOOR_TENANT_ID", "name"), ("CW_MANDATE_COMMENT_AUTHORS", "name"), ("CW_FLOOR_DELEGATION_SUPPORTED", "name"), ("CW_FLOOR_EXEC_QUEUE_URL", "name"), ("CW_FLOOR_EXEC_BLOB_URL", "name")))   # generic-exec-kernel & per-launch mandate opt-in
+SETTINGS = SETTINGS + tuple((n, False, k) for n, k in (("FLEET_EXEC_KERNEL_SHA256", "name"), ("FLEET_EXEC_KERNEL_REQUIRE_PIN", "name"), ("FLEET_EXEC_KERNEL_BIN", "path"), ("CW_FLOOR_EXEC_OWNER", "name"), ("CW_FLOOR_EXEC_SUPERVISOR_ID", "name"), ("CW_FLOOR_ENVIRONMENT", "name"), ("CW_FLOOR_TENANT_ID", "name"), ("CW_MANDATE_COMMENT_AUTHORS", "name"), ("CW_FLOOR_DELEGATION_SUPPORTED", "name"), ("CW_FLOOR_EXEC_QUEUE_URL", "name"), ("CW_FLOOR_EXEC_BLOB_URL", "name"), ("CW_FLOOR_EXEC_ARTIFACTS_BLOB_URL", "name"), ("CW_FLOOR_ARTIFACTS_BLOB_URL", "name")))   # generic-exec-kernel & per-launch mandate opt-in
 SETTING_KINDS = {name: kind for name, _, kind in SETTINGS}
 SETTING_REQUIRED = tuple(name for name, required, _ in SETTINGS if required)
 # The secret shapes a value is refused for: (shape name, pattern, kinds it applies to; None = every kind). One row per shape.
@@ -5485,6 +5485,8 @@ VALIDATORS.update({
     "CW_FLOOR_DELEGATION_SUPPORTED": ("1, true, yes, 0, false or no", lambda v: v.lower() in ("1", "true", "yes", "0", "false", "no")),
     "CW_FLOOR_EXEC_QUEUE_URL": ("an https URL with a one-segment path and no user, query or fragment", lambda v: bool(re.fullmatch(r"https://[A-Za-z0-9](?:[A-Za-z0-9.-]*\.[A-Za-z0-9.-]*[A-Za-z0-9])(?::[0-9]{1,5})?/[A-Za-z0-9][A-Za-z0-9._-]{0,63}", v))),
     "CW_FLOOR_EXEC_BLOB_URL": ("an https URL with a one-segment path and no user, query or fragment", lambda v: bool(re.fullmatch(r"https://[A-Za-z0-9](?:[A-Za-z0-9.-]*\.[A-Za-z0-9.-]*[A-Za-z0-9])(?::[0-9]{1,5})?/[A-Za-z0-9][A-Za-z0-9._-]{0,63}", v))),
+    "CW_FLOOR_EXEC_ARTIFACTS_BLOB_URL": ("an https URL with a one-segment path and no user, query or fragment", lambda v: bool(re.fullmatch(r"https://[A-Za-z0-9](?:[A-Za-z0-9.-]*\.[A-Za-z0-9.-]*[A-Za-z0-9])(?::[0-9]{1,5})?/[A-Za-z0-9][A-Za-z0-9._-]{0,63}", v))),
+    "CW_FLOOR_ARTIFACTS_BLOB_URL": ("an https URL with a one-segment path and no user, query or fragment", lambda v: bool(re.fullmatch(r"https://[A-Za-z0-9](?:[A-Za-z0-9.-]*\.[A-Za-z0-9.-]*[A-Za-z0-9])(?::[0-9]{1,5})?/[A-Za-z0-9][A-Za-z0-9._-]{0,63}", v))),
 })
 _SETTING_LINE = re.compile(r"([A-Z][A-Z0-9_]*)=(.*)")
 
