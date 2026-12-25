@@ -2073,7 +2073,7 @@ class TestExecCommissioningFixture(Base):
         # Verified through BOTH ordinary `_read_floor` AND `ExecSupervisorRunner.tick()` + restart!
         import contextlib, io as _io
         from fleetkit.exec_client import observe_http_work
-        from fleetkit.exec_client.codec import blob_lookup_by_key_path
+        from fleetkit.exec_client.codec import blob_lookup_path_for_key
 
         rej_idem = "c-0f7fd5de3ea44357"
         real_rejected_blob = {
@@ -2092,7 +2092,7 @@ class TestExecCommissioningFixture(Base):
             "updated_epoch_s": 1798183007,
             "work_id": "",
         }
-        rej_blob_path = blob_lookup_by_key_path(rej_idem)
+        rej_blob_path = blob_lookup_path_for_key(rej_idem)
         rej_queue_posts = []
         rej_http_calls = []
 
