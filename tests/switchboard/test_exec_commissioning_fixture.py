@@ -1201,11 +1201,13 @@ class TestExecCommissioningFixture(Base):
 
         (self.state / "cloud" / "w-a.json").write_text(json.dumps({
             "worker": "w-a", "backend": "floor", "exec_transport": "queue", "work_id": "wrk-a",
+            "exec_owner": "fleet", "exec_supervisor_id": "fleet", "exec_environment": "production",
             "exec_idempotency_key": "idem-a", "exec_client_label": "mnd-gh-a.v1",
             "repo": "acme-org/widget-service", "exec_mandate_repo": "acme-org/project-repo", "exec_mandate_issue": 10,
         }), encoding="utf-8")
         (self.state / "cloud" / "w-b.json").write_text(json.dumps({
             "worker": "w-b", "backend": "floor", "exec_transport": "queue", "work_id": "wrk-b",
+            "exec_owner": "fleet", "exec_supervisor_id": "fleet", "exec_environment": "production",
             "exec_idempotency_key": "idem-b", "exec_client_label": "mnd-gh-b.v1",
             "repo": "acme-org/widget-service", "exec_mandate_repo": "acme-org/project-repo", "exec_mandate_issue": 99,
         }), encoding="utf-8")
@@ -1955,14 +1957,64 @@ class TestExecCommissioningFixture(Base):
         from fleetkit.exec_client.codec import blob_receipt_path, compute_result_id
         from fleetkit.exec_client.queue_transport import ExecQueueBlobTransport
 
-        # Condition 1a: Incomplete CLI opt-in (missing version, missing repo, or missing issue) -> Refusal, never legacy!
-        for bad_args in (
-            types.SimpleNamespace(mandate_id="mnd-1", mandate_version=None, mandate_repo="acme-org/proj", issue=10),
-            types.SimpleNamespace(mandate_id="mnd-1", mandate_version=1, mandate_repo=None, issue=10),
-            types.SimpleNamespace(mandate_id="mnd-1", mandate_version=1, mandate_repo="acme-org/proj", issue=None),
+        # Condition 1a & Item 2: Incomplete OR empty CLI/env opt-in (including --mandate-id "" or CW_MANDATE_ID="")
+        # -> Refusal, NEVER falls back to legacy!
+        for bad_args, bad_env in (
+            (types.SimpleNamespace(mandate_id="mnd-1", mandate_version=None, mandate_repo="acme-org/proj", issue=10), {}),
+            (types.SimpleNamespace(mandate_id="mnd-1", mandate_version=1, mandate_repo=None, issue=10), {}),
+            (types.SimpleNamespace(mandate_id="mnd-1", mandate_version=1, mandate_repo="acme-org/proj", issue=None), {}),
+            (types.SimpleNamespace(mandate_id="", mandate_version=None, mandate_repo=None, issue=10), {}),
+            (types.SimpleNamespace(mandate_id=None, mandate_version=None, mandate_repo="", issue=10), {}),
+            (types.SimpleNamespace(mandate_id=None, mandate_version=None, mandate_repo=None, issue=10), {"CW_MANDATE_ID": ""}),
         ):
             with self.assertRaises(self.cf.D["Refusal"]):
-                self.cf._resolve_launch_mandate_optin(bad_args, env={})
+                self.cf._resolve_launch_mandate_optin(bad_args, env=bad_env)
+
+        # Item 1 (HOLE): Re-launch of a mandate-labelled record WITHOUT flags MUST enforce the record's approval
+        # (never skip approval when submission is absent/not_submitted); differing flags or incomplete record -> Refusal!
+        relaunch_state = Path(self._td.name) / "relaunch-mandate-state"
+        (relaunch_state / "cloud").mkdir(parents=True, exist_ok=True)
+        existing_rec = {
+            "worker": "w-rel", "backend": "floor", "exec_transport": "queue", "work_id": "",
+            "exec_owner": "owner-1", "exec_supervisor_id": "sup-1", "exec_environment": "production",
+            "exec_idempotency_key": "c-rel-1", "exec_client_label": "mnd-rel.v1",
+            "exec_mandate_repo": "acme-org/proj", "exec_mandate_issue": 42, "issue": 42,
+            "exec_deadline_epoch_s": 1900003600, "exec_spec_sha256": "a" * 64, "exec_domain_key": "dk-rel",
+            "repo": REPO_NAME, "branch": "feat/x", "base": "main", "agent": "coder", "session": "ses_rel",
+        }
+        (relaunch_state / "cloud" / "w-rel.json").write_text(json.dumps(existing_rec), encoding="utf-8")
+        captured_optins = []
+        orig_lfe = self.cf._launch_floor_exec_http
+        orig_lr = self.cf.D["load_record"]
+        self.cf.D["load_record"] = lambda _st, nm: dict(existing_rec) if nm == "w-rel" else None
+        self.cf._launch_floor_exec_http = lambda *a, **kw: (captured_optins.append(kw.get("mandate_optin")), 0)[1]
+        try:
+            # (1a) Re-launch with NO approval flags -> inherits record's approval (mandate_optin is populated, never None!)
+            self.cf.launch_floor(
+                types.SimpleNamespace(name="w-rel", base="main", agent="coder", issue=42, mandate_id=None, mandate_version=None, mandate_repo=None),
+                types.SimpleNamespace(engine=None, state=relaunch_state, config={}),
+                1900000000.0, {}, REPO_NAME, "feat/x", "brief",
+            )
+            self.assertEqual(captured_optins, [{"mandate_id": "mnd-rel", "grant_version": 1, "mandate_repo": "acme-org/proj", "mandate_issue": 42}])
+            # (1b) Re-launch with DIFFERING approval flags -> Refusal!
+            with self.assertRaises(self.cf.D["Refusal"]):
+                self.cf.launch_floor(
+                    types.SimpleNamespace(name="w-rel", base="main", agent="coder", issue=42, mandate_id="mnd-other", mandate_version=1, mandate_repo="acme-org/proj"),
+                    types.SimpleNamespace(engine=None, state=relaunch_state, config={}),
+                    1900000000.0, {}, REPO_NAME, "feat/x", "brief",
+                )
+            # (1c) Re-launch of an INCOMPLETE labelled record (missing exec_mandate_repo) -> Refusal!
+            bad_rec = dict(existing_rec, exec_mandate_repo="")
+            self.cf.D["load_record"] = lambda _st, nm: bad_rec if nm == "w-rel" else None
+            with self.assertRaises(self.cf.D["Refusal"]):
+                self.cf.launch_floor(
+                    types.SimpleNamespace(name="w-rel", base="main", agent="coder", issue=42, mandate_id=None, mandate_version=None, mandate_repo=None),
+                    types.SimpleNamespace(engine=None, state=relaunch_state, config={}),
+                    1900000000.0, {}, REPO_NAME, "feat/x", "brief",
+                )
+        finally:
+            self.cf._launch_floor_exec_http = orig_lfe
+            self.cf.D["load_record"] = orig_lr
 
         # Condition 1b: Complete CLI opt-in resolves cleanly even with empty env.
         ok_args = types.SimpleNamespace(mandate_id="mnd-cli-1", mandate_version=2, mandate_repo="acme-org/proj", issue=42)
@@ -1971,15 +2023,30 @@ class TestExecCommissioningFixture(Base):
             (True, "mnd-cli-1", 2, "acme-org/proj"),
         )
 
-        # Condition 4: No approval named with global flags unset => _resolve_launch_mandate_optin returns False
-        # and ExecSupervisorRunner.tick() returns enabled=False with 0 kernel/gh/queue/blob calls.
+        # Condition 4 & Item 4: No approval named + foreign/legacy staging records in cloud/ ->
+        # ExecSupervisorRunner.tick() returns enabled=False with 0 kernel/gh/queue/blob calls!
         plain_args = types.SimpleNamespace(mandate_id=None, mandate_version=None, mandate_repo=None, issue=42)
         self.assertEqual(self.cf._resolve_launch_mandate_optin(plain_args, env={}), (False, "", 0, ""))
-        empty_state = Path(self._td.name) / "plain-legacy-state"
-        empty_state.mkdir(parents=True, exist_ok=True)
-        r_plain = self.cf.ExecSupervisorRunner(empty_state, env={})
+        foreign_state = Path(self._td.name) / "foreign-records-state"
+        (foreign_state / "cloud").mkdir(parents=True, exist_ok=True)
+        # Old staging record without exec_owner/exec_supervisor_id/exec_environment (like stg-584-job2):
+        (foreign_state / "cloud" / "stg-old-1.json").write_text(json.dumps({
+            "worker": "stg-old-1", "backend": "floor", "exec_transport": "queue", "work_id": "",
+            "exec_idempotency_key": "c-stg-old", "exec_client_label": "mnd-stg.v1",
+            "exec_mandate_repo": "acme-org/proj", "exec_mandate_issue": 10, "repo": REPO_NAME,
+        }), encoding="utf-8")
+        # Foreign-environment / foreign-owner record:
+        (foreign_state / "cloud" / "stg-other-env.json").write_text(json.dumps({
+            "worker": "stg-other-env", "backend": "floor", "exec_transport": "queue", "work_id": "",
+            "exec_owner": "owner-1", "exec_supervisor_id": "sup-1", "exec_environment": "staging",
+            "exec_idempotency_key": "c-stg-env", "exec_client_label": "mnd-stg.v2",
+            "exec_mandate_repo": "acme-org/proj", "exec_mandate_issue": 11, "repo": REPO_NAME,
+        }), encoding="utf-8")
+        prod_env = {"CW_FLOOR_EXEC_OWNER": "owner-1", "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-1", "CW_FLOOR_ENVIRONMENT": "production"}
+        r_plain = self.cf.ExecSupervisorRunner(foreign_state, env=prod_env)
         try:
-            self.assertEqual(r_plain.tick(env={}), {"enabled": False})
+            self.assertFalse(r_plain._has_active_exec_works(source=prod_env))
+            self.assertEqual(r_plain.tick(env=prod_env), {"enabled": False})
         finally:
             r_plain.close()
 
@@ -1988,6 +2055,7 @@ class TestExecCommissioningFixture(Base):
         (ack_state / "cloud").mkdir(parents=True, exist_ok=True)
         (ack_state / "cloud" / "w-act.json").write_text(json.dumps({
             "worker": "w-act", "backend": "floor", "exec_transport": "queue", "work_id": "wrk-act-1",
+            "exec_owner": "owner-1", "exec_supervisor_id": "sup-1", "exec_environment": "production",
             "exec_idempotency_key": "c-act-1", "exec_client_label": "mnd-act.v1",
             "repo": REPO_NAME, "exec_mandate_repo": "acme-org/proj", "exec_mandate_issue": 42,
         }), encoding="utf-8")
@@ -1996,11 +2064,11 @@ class TestExecCommissioningFixture(Base):
         }), encoding="utf-8")
         st_act = SupervisorReceiptStore(ack_state / self.cf.EXEC_SUPERVISOR_RECEIPTS_FILENAME)
         st_act.sync_remote_cursor("owner-1", "sup-1", 0)
-        r_act = self.cf.ExecSupervisorRunner(ack_state, env={"CW_FLOOR_EXEC_OWNER": "owner-1", "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-1"})
+        r_act = self.cf.ExecSupervisorRunner(ack_state, env=prod_env)
         try:
-            self.assertTrue(r_act._has_active_exec_works())  # saved, but cursor still at 0 -> still active!
+            self.assertTrue(r_act._has_active_exec_works(source=prod_env))  # saved, but cursor still at 0 -> still active!
             st_act.sync_remote_cursor("owner-1", "sup-1", 1)
-            self.assertFalse(r_act._has_active_exec_works())  # saved AND cursor confirmed >= 1 -> no longer active!
+            self.assertFalse(r_act._has_active_exec_works(source=prod_env))  # saved AND cursor confirmed >= 1 -> no longer active!
         finally:
             r_act.close()
 
@@ -2064,6 +2132,9 @@ class TestExecCommissioningFixture(Base):
             "worker": "pre-stg-p-085",
             "backend": "floor",
             "exec_transport": "queue",
+            "exec_owner": "owner-1",
+            "exec_supervisor_id": "sup-1",
+            "exec_environment": "production",
             "work_id": "",
             "exec_idempotency_key": rej_idem,
             "exec_client_label": "mnd-rej.v1",
@@ -2074,6 +2145,21 @@ class TestExecCommissioningFixture(Base):
             "reports_to": "floor-landing-design",
         }
         (rej_state / "cloud" / "pre-stg-p-085.json").write_text(json.dumps(rej_rec), encoding="utf-8")
+        # Item 5: Add an already-admitted record (has work_id) and a saved-result record; neither should cause a lookup!
+        (rej_state / "cloud" / "w-admitted.json").write_text(json.dumps({
+            "worker": "w-admitted", "backend": "floor", "exec_transport": "queue",
+            "exec_owner": "owner-1", "exec_supervisor_id": "sup-1", "exec_environment": "production",
+            "work_id": "wrk-already-admitted", "exec_idempotency_key": "c-admitted-skip",
+            "repo": REPO_NAME,
+        }), encoding="utf-8")
+        (rej_state / "cloud" / "w-saved-done.json").write_text(json.dumps({
+            "worker": "w-saved-done", "backend": "floor", "exec_transport": "queue",
+            "exec_owner": "owner-1", "exec_supervisor_id": "sup-1", "exec_environment": "production",
+            "work_id": "", "exec_idempotency_key": "c-saved-skip", "repo": REPO_NAME,
+        }), encoding="utf-8")
+        (rej_state / "exec-delivered-results.json").write_text(json.dumps({
+            "delivered": {"res-saved": {"worker": "w-saved-done", "idempotency_key": "c-saved-skip", "work_id": "wrk-s", "status": "done", "seq": 1}}
+        }), encoding="utf-8")
 
         orig_lt = self.cf._exec_http_lifecycle_transport
         orig_sdp = self.cf.D["H"]["state_dir_path"]
@@ -2092,42 +2178,63 @@ class TestExecCommissioningFixture(Base):
             self.cf._exec_http_lifecycle_transport = orig_lt
             self.cf.D["H"]["state_dir_path"] = orig_sdp
 
-        # (b) Supervisor path: saves before waking requester, wakes ONCE with typed reason, sends ZERO ACKs/resends,
-        # stops polling (_has_active_exec_works() -> False), and survives restart with ZERO second notice!
+        # (b) Supervisor path + Item 3 (send error / crash retry) + Item 5 (skip admitted/saved records):
+        # First send raises -> saved as notice_sent=False, stays active!
+        # Restart -> retries send with ZERO extra HTTP lookups, marks notice_sent=True + terminal, stops polling!
         sent_notices = []
+        fail_first_send = [True]
         journal_file = rej_state / "exec-delivered-results.json"
 
-        class _FakeEngine:
+        class _FlakyThenOkEngine:
             def send(self, sender, target, text, **kw):
-                # Prove rejection was saved durably BEFORE waking the requester!
                 saved_doc = json.loads(journal_file.read_text(encoding="utf-8"))
-                assert ("rejected:" + rej_idem) in saved_doc.get("delivered", {})
+                ent = saved_doc.get("delivered", {}).get("rejected:" + rej_idem)
+                assert isinstance(ent, dict) and ent.get("notice_sent") is False
+                if fail_first_send[0]:
+                    fail_first_send[0] = False
+                    raise RuntimeError("simulated switchboard send failure")
                 sent_notices.append((target, text, kw))
 
         rej_http_calls.clear()
-        r_rej1 = self.cf.ExecSupervisorRunner(rej_state, env={"CW_FLOOR_EXEC_OWNER": "owner-1", "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-1"})
+        r_rej1 = self.cf.ExecSupervisorRunner(rej_state, env=prod_env)
         try:
-            self.assertTrue(r_rej1._has_active_exec_works())
-            noticed1 = r_rej1._reconcile_rejected_admissions(tr_rej, engine=_FakeEngine())
-            self.assertEqual(len(noticed1), 1)
-            self.assertEqual(noticed1[0]["error_code"], "delegation_forbidden")
-            self.assertEqual(len(sent_notices), 1)
-            self.assertEqual(sent_notices[0][0], "floor-landing-design")
-            self.assertIn("delegation_forbidden", sent_notices[0][1])
-            self.assertEqual(rej_queue_posts, [])              # ZERO ACKs and ZERO resends!
-            self.assertFalse(r_rej1._has_active_exec_works())  # Polling stopped!
+            self.assertTrue(r_rej1._has_active_exec_works(source=prod_env))
+            noticed1 = r_rej1._reconcile_rejected_admissions(tr_rej, engine=_FlakyThenOkEngine(), source=prod_env)
+            # Send failed -> saved as notice_sent=False, NOT marked sent yet, ONLY 1 lookup (admitted & saved skipped)!
+            self.assertEqual(noticed1, [])
+            self.assertEqual(len(sent_notices), 0)
+            self.assertEqual(len(rej_http_calls), 1)
+            self.assertIn(rej_blob_path, rej_http_calls[0][1])
+            saved_after_fail = json.loads(journal_file.read_text(encoding="utf-8"))
+            self.assertIs(saved_after_fail["delivered"]["rejected:" + rej_idem]["notice_sent"], False)
+            self.assertTrue(r_rej1._has_active_exec_works(source=prod_env))  # Still active until notice is sent!
         finally:
             r_rej1.close()
 
-        # Restart with a fresh ExecSupervisorRunner on the same state dir: ZERO second notice, polling stays stopped!
+        # Remove the two helper admitted/saved records so we can test polling-stop cleanly after retry:
+        (rej_state / "cloud" / "w-admitted.json").unlink()
+        (rej_state / "cloud" / "w-saved-done.json").unlink()
+
+        # Restart with a fresh ExecSupervisorRunner: retries pending notice with ZERO extra lookups, marks notice_sent=True, stops polling!
         rej_http_calls.clear()
-        r_rej2 = self.cf.ExecSupervisorRunner(rej_state, env={"CW_FLOOR_EXEC_OWNER": "owner-1", "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-1"})
+        r_rej2 = self.cf.ExecSupervisorRunner(rej_state, env=prod_env)
         try:
-            self.assertFalse(r_rej2._has_active_exec_works())
-            self.assertEqual(r_rej2.tick(engine=_FakeEngine(), env={"CW_FLOOR_EXEC_OWNER": "owner-1", "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-1"}), {"enabled": False})
+            self.assertTrue(r_rej2._has_active_exec_works(source=prod_env))
+            noticed2 = r_rej2._reconcile_rejected_admissions(tr_rej, engine=_FlakyThenOkEngine(), source=prod_env)
+            self.assertEqual(len(noticed2), 1)
+            self.assertEqual(noticed2[0]["error_code"], "delegation_forbidden")
+            self.assertEqual(len(sent_notices), 1)
+            self.assertEqual(sent_notices[0][0], "floor-landing-design")
+            self.assertIn("delegation_forbidden", sent_notices[0][1])
+            self.assertEqual(rej_http_calls, [])               # ZERO repeat lookup!
+            self.assertEqual(rej_queue_posts, [])              # ZERO ACKs and ZERO resends!
+            saved_after_ok = json.loads(journal_file.read_text(encoding="utf-8"))
+            self.assertIs(saved_after_ok["delivered"]["rejected:" + rej_idem]["notice_sent"], True)
+            self.assertFalse(r_rej2._has_active_exec_works(source=prod_env))  # Polling stopped!
+            # Subsequent tick after restart: ZERO second notice, ZERO HTTP calls!
+            self.assertEqual(r_rej2.tick(engine=_FlakyThenOkEngine(), env=prod_env), {"enabled": False})
             self.assertEqual(len(sent_notices), 1)
             self.assertEqual(rej_http_calls, [])
-            self.assertEqual(rej_queue_posts, [])
         finally:
             r_rej2.close()
 

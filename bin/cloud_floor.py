@@ -891,16 +891,18 @@ def _resolve_launch_mandate_optin(args, env=None):
     """Resolve per-launch mandate opt-in from CLI flags (--mandate-id, --mandate-version, --mandate-repo)
     or env (CW_MANDATE_ID, CW_MANDATE_GRANT_VERSION, CW_MANDATE_ISSUE_REPO).
     Returns (opted_in: bool, mandate_id: str, grant_version: int, mandate_repo: str).
-    If ANY approval flag/id is named without a valid version, repo (owner/repo), or --issue,
-    raises Refusal (rc 2, nothing sent; NEVER falls back to legacy)."""
+    If ANY approval flag is present (even as empty string "") or CW_MANDATE_ID is set in env
+    without a valid id, version >= 1, repo (owner/repo), and --issue, raises Refusal (rc 2,
+    nothing sent; NEVER falls back to legacy)."""
     src = env_of() if env is None else env
     cli_id = getattr(args, "mandate_id", None)
     cli_ver = getattr(args, "mandate_version", None)
     cli_repo = getattr(args, "mandate_repo", None)
+    env_has_id = "CW_MANDATE_ID" in src
     env_id = (src.get("CW_MANDATE_ID") or "").strip()
     env_ver_raw = (src.get("CW_MANDATE_GRANT_VERSION") or "").strip()
     env_repo = (src.get("CW_MANDATE_ISSUE_REPO") or "").strip()
-    any_named = any(x is not None and str(x).strip() != "" for x in (cli_id, cli_ver, cli_repo)) or bool(env_id)
+    any_named = (cli_id is not None) or (cli_ver is not None) or (cli_repo is not None) or env_has_id
     if not any_named:
         return False, "", 0, ""
     mid = str(cli_id if cli_id is not None else env_id).strip()
@@ -988,7 +990,9 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
             _record_exec_spec_work_id(state, domain_key, work_id)
             rec_deadline = int((cached_spec or {}).get("limits", {}).get("deadline_epoch_s") or (int(stamp) + hard_s))
             rec_label = str((cached_spec or {}).get("client_label") or "")
+            rec_env = (env_of().get("CW_FLOOR_ENVIRONMENT") or "production").strip() or "production"
             record = {"worker": name, "backend": "floor", "exec_transport": exec_mode, "exec_role": role_name,
+                      "exec_owner": owner, "exec_supervisor_id": supervisor_id, "exec_environment": rec_env,
                       "exec_idempotency_key": idem_key, "exec_spec_sha256": reconcile_sha,
                       "exec_deadline_epoch_s": rec_deadline, "exec_domain_key": domain_key,
                       **({"exec_client_label": rec_label} if rec_label else {}),
@@ -1138,12 +1142,13 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
                     m_repo = str(mandate_optin.get("mandate_repo") or "").strip()
                     m_id = str(mandate_optin.get("mandate_id") or "").strip()
                     m_ver = int(mandate_optin.get("grant_version") or 0)
+                    m_issue = int(mandate_optin.get("mandate_issue") or getattr(args, "issue", None) or 0)
                 else:
                     m_repo = (env_of().get("CW_MANDATE_ISSUE_REPO") or repo or "").strip()
                     m_id = (env_of().get("CW_MANDATE_ID") or "").strip()
                     m_ver_s = (env_of().get("CW_MANDATE_GRANT_VERSION") or "0").strip()
                     m_ver = int(m_ver_s) if m_ver_s.isdigit() else 0
-                m_issue = int(getattr(args, "issue", None) or 0)
+                    m_issue = int(getattr(args, "issue", None) or 0)
                 raw_facts = build_github_mandate_facts(
                     m_repo,
                     m_issue,
@@ -1286,7 +1291,9 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
         _record_exec_spec_work_id(state, domain_key, work_id)
 
     spec_label = str(spec.get("client_label") or "")
+    rec_env = (env_of().get("CW_FLOOR_ENVIRONMENT") or "production").strip() or "production"
     record = {"worker": name, "backend": "floor", "exec_transport": exec_mode, "exec_role": role_name,
+              "exec_owner": owner, "exec_supervisor_id": supervisor_id, "exec_environment": rec_env,
               "exec_idempotency_key": idem_key, "exec_spec_sha256": spec_sha256,
               "exec_deadline_epoch_s": int(spec["limits"]["deadline_epoch_s"]), "exec_domain_key": domain_key,
               **({"exec_client_label": spec_label} if spec_label else {}),
@@ -1333,13 +1340,25 @@ def launch_floor(args, runner, now, reserve, repo, branch, inner):
     session_id = session_id if isinstance(session_id, str) and session_id else session_key(who, name, repo)
     base = getattr(args, "base", None) or "main"
     opted_in, opt_mid, opt_ver, opt_repo = _resolve_launch_mandate_optin(args, env_of())
-    mandate_optin = {"mandate_id": opt_mid, "grant_version": opt_ver, "mandate_repo": opt_repo} if opted_in else None
+    mandate_optin = {"mandate_id": opt_mid, "grant_version": opt_ver, "mandate_repo": opt_repo, "mandate_issue": int(getattr(args, "issue", None) or 0)} if opted_in else None
     exec_mode = exec_transport_mode()
     if opted_in and exec_mode == "legacy":
         exec_mode = "queue"
-    if existing is not None and is_exec_http(existing) and exec_mode == "legacy":
-        # A re-launch of a mandate-opted-in job stays on the new path (never falls back to legacy).
-        if existing.get("exec_client_label") or existing.get("exec_mandate_repo"):
+    if existing is not None and is_exec_http(existing) and (existing.get("exec_client_label") or existing.get("exec_mandate_repo")):
+        # Re-launch of a mandate-labelled record MUST stay on the new path AND enforce the record's approval
+        # (never skip approval check when flags are omitted; refuse if record is incomplete or flags differ).
+        rec_mid, rec_ver = _parse_client_label_mandate(existing.get("exec_client_label"))
+        rec_repo = str(existing.get("exec_mandate_repo") or "").strip()
+        rec_issue_raw = existing.get("exec_mandate_issue") if existing.get("exec_mandate_issue") is not None else existing.get("issue")
+        rec_issue_ok = isinstance(rec_issue_raw, int) and not isinstance(rec_issue_raw, bool) and rec_issue_raw > 0
+        if not rec_mid or rec_ver <= 0 or "/" not in rec_repo or not rec_issue_ok:
+            raise D["Refusal"]("refused: existing approval record for worker %s is incomplete; nothing was sent" % name)
+        if opted_in:
+            if (opt_mid, opt_ver, opt_repo, int(getattr(args, "issue", None) or 0)) != (rec_mid, rec_ver, rec_repo, int(rec_issue_raw)):
+                raise D["Refusal"]("refused: re-launch approval flags differ from existing record for worker %s; nothing was sent" % name)
+        else:
+            mandate_optin = {"mandate_id": rec_mid, "grant_version": rec_ver, "mandate_repo": rec_repo, "mandate_issue": int(rec_issue_raw)}
+        if exec_mode == "legacy":
             exec_mode = str(existing.get("exec_transport") or "queue")
     if exec_mode in ("http", "queue"):
         return _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base, who, session_id, existing, brief, pclass, exec_mode=exec_mode, mandate_optin=mandate_optin)
@@ -3830,7 +3849,7 @@ class ExecSupervisorRunner:
         if mode == "legacy":
             # Condition 3: Keep polling automatically whenever any per-launch exec record is still
             # active (not yet saved AND ACK-confirmed by the cursor, including after a restart).
-            if self._has_active_exec_works():
+            if self._has_active_exec_works(source=source):
                 source = dict(source, CW_FLOOR_EXEC_QUEUE="1")
                 mode = "queue"
             else:
@@ -4271,10 +4290,11 @@ class ExecSupervisorRunner:
             self._report_disabled(engine, "stale_supervisor_generation")
             summary["disabled"] = True
             summary["reason"] = self._disabled_reason
-        # Step 4: Detect Floor-rejected queued admissions (no receipt) via lookup -> save first,
-        # wake requester once, stop polling, send ZERO ACKs.
+        # Step 4: Detect Floor-rejected queued admissions (no receipt) via lookup -> save first as
+        # notice_sent=False, wake requester once (retrying pending notices on error/restart),
+        # mark notice_sent=True + terminal after successful send, send ZERO ACKs.
         if time.monotonic() < tick_deadline:
-            summary["rejected_admissions"] = self._reconcile_rejected_admissions(exec_transport, engine, tick_deadline=tick_deadline)
+            summary["rejected_admissions"] = self._reconcile_rejected_admissions(exec_transport, engine, tick_deadline=tick_deadline, source=source)
         # Step 5: Reconcile active mandate-bound Floor jobs against governance approval events
         # and retry Floor cancellation until Floor confirms terminal state.
         if time.monotonic() < tick_deadline:
@@ -4282,17 +4302,47 @@ class ExecSupervisorRunner:
         summary["enabled"] = True
         return summary
 
-    def _reconcile_rejected_admissions(self, exec_transport, engine=None, *, tick_deadline=None):
-        """Check queued exec records for Floor-side admission rejections (`lookup_status='rejected'`,
-        no receipt). Saves the rejection in exec-delivered-results.json BEFORE waking the requester
-        once with the typed reason, marks the record terminal so polling stops, sends ZERO ACKs,
-        and never resends or sends a second notice after a restart."""
+    def _record_belongs_to_runner(self, rec, source=None):
+        """True iff `rec` belongs to this runner's configured (owner, supervisor_id, environment).
+        Foreign records (different environment/owner/supervisor, or legacy staging records without
+        ownership fields) are ignored so 'no approval = nothing changes' holds even if old records
+        sit in the state folder."""
+        if not isinstance(rec, dict) or not is_exec_http(rec):
+            return False
+        src = self._env if source is None else source
+        cfg_owner = str(self.owner or "").strip()
+        cfg_sup = str(self.supervisor_id or "").strip()
+        cfg_env = (str(src.get("CW_FLOOR_ENVIRONMENT") or "") if isinstance(src, dict) else "").strip() or "production"
+        rec_owner = str(rec.get("exec_owner") or "").strip()
+        rec_sup = str(rec.get("exec_supervisor_id") or "").strip()
+        rec_env = str(rec.get("exec_environment") or "").strip()
+        return bool(cfg_owner and cfg_sup and rec_owner == cfg_owner and rec_sup == cfg_sup and rec_env == cfg_env)
+
+    def _reconcile_rejected_admissions(self, exec_transport, engine=None, *, tick_deadline=None, source=None):
+        """Check unadmitted queued exec records belonging to this runner for Floor-side admission
+        rejections (`lookup_status='rejected'`, no receipt).
+        - Skips records belonging to other environments/owners/supervisors.
+        - Skips records that already have an admitted `work_id` or a saved result in exec-delivered-results.json
+          (zero extra lookups on admitted or finished records).
+        - Saves the rejection with `notice_sent=False` BEFORE calling `engine.send(...)`.
+        - Retries pending notices (`notice_sent=False`) after `engine.send` errors or crashes/restarts
+          without repeating the lookup; marks `notice_sent=True` and record terminal ONLY after send succeeds.
+        - Sends ZERO ACKs and never resends work."""
         from fleetkit.exec_client import observe_http_work
         records_dir = os.path.join(self.state_dir, "cloud")
         if not os.path.isdir(records_dir):
             return []
         journal_doc, journal_path = self._load_delivered_journal()
         cos_agent = (D["H"].get("COS_AGENT") if isinstance(D["H"], dict) else None) or "chief-of-staff"
+        saved_idem_keys = set()
+        for k_ent, ent in journal_doc["delivered"].items():
+            if not isinstance(ent, dict):
+                continue
+            if str(ent.get("status") or "") == "rejected" and ent.get("notice_sent") is False:
+                continue
+            ek = str(ent.get("idempotency_key") or "").strip()
+            if ek:
+                saved_idem_keys.add(ek)
         noticed = []
         for fname in sorted(os.listdir(records_dir)):
             if tick_deadline is not None and time.monotonic() >= tick_deadline:
@@ -4301,59 +4351,69 @@ class ExecSupervisorRunner:
                 continue
             rpath = os.path.join(records_dir, fname)
             rec = _read_safe_json_obj(rpath, max_bytes=65536)
-            if not isinstance(rec, dict) or not is_exec_http(rec):
-                continue
-            if str(rec.get("exec_cancel_state") or "") in ("cancelled", "terminal_preserved"):
+            if not self._record_belongs_to_runner(rec, source=source):
                 continue
             idem_key = str(rec.get("exec_idempotency_key") or "").strip()
             if not idem_key:
                 continue
             rej_key = "rejected:" + idem_key
-            if rej_key in journal_doc["delivered"]:
-                continue
-            try:
-                obs = observe_http_work(
-                    transport=exec_transport,
-                    idempotency_key=idem_key,
-                    work_id=str(rec.get("work_id") or ""),
-                )
-            except Exception:
-                continue
-            if obs.get("status") != "rejected" or not obs.get("is_terminal") or obs.get("receipt") is not None:
-                continue
-            err_code = str(obs.get("error_code") or "rejected")
-            worker_name = str(rec.get("worker") or fname[:-5])
-            target = str(rec.get("reports_to") or "").strip() or cos_agent
-            # 1) Save durably BEFORE waking requester so a crash/restart never sends a second notice.
-            journal_doc["delivered"][rej_key] = {
-                "disposition": "rejected",
-                "work_id": "",
-                "idempotency_key": idem_key,
-                "worker": worker_name,
-                "seq": 0,
-                "target": target,
-                "delivered_at": int(time.time()),
-                "status": "rejected",
-                "resolved_rev": str(obs.get("resolved_rev") or ""),
-                "landed_sha": "",
-                "proof_satisfied": False,
-                "summary": "",
-                "error_code": err_code,
-                "client_label": str(rec.get("exec_client_label") or ""),
-                "artifact_paths": [],
-            }
-            try:
-                self._save_delivered_journal(journal_doc, journal_path)
-            except OSError:
-                journal_doc["delivered"].pop(rej_key, None)
-                continue
-            # 2) Mark record terminal so polling stops immediately (also across restarts).
-            try:
-                rec["exec_cancel_state"] = "terminal_preserved"
-                _write_private(rpath, json.dumps(rec, sort_keys=True))
-            except OSError:
-                pass
-            # 3) Wake requester once with typed reason (NO ACK sent — there is no receipt or seq).
+            existing_rej = journal_doc["delivered"].get(rej_key)
+            pending_retry = isinstance(existing_rej, dict) and existing_rej.get("notice_sent") is False
+            if not pending_retry:
+                if str(rec.get("exec_cancel_state") or "") in ("cancelled", "terminal_preserved"):
+                    continue
+                if str(rec.get("work_id") or "").strip():
+                    # Already admitted by Floor -> skip lookup!
+                    continue
+                if rej_key in journal_doc["delivered"] or idem_key in saved_idem_keys:
+                    # Already has a saved result -> skip lookup!
+                    continue
+                try:
+                    obs = observe_http_work(
+                        transport=exec_transport,
+                        idempotency_key=idem_key,
+                        work_id="",
+                    )
+                except Exception:
+                    continue
+                if obs.get("status") != "rejected" or not obs.get("is_terminal") or obs.get("receipt") is not None:
+                    continue
+                err_code = str(obs.get("error_code") or "rejected")
+                worker_name = str(rec.get("worker") or fname[:-5])
+                target = str(rec.get("reports_to") or "").strip() or cos_agent
+                # 1) Save durably as notice_sent=False BEFORE waking requester so crashes/send-errors retry safely.
+                existing_rej = {
+                    "disposition": "rejected",
+                    "work_id": "",
+                    "idempotency_key": idem_key,
+                    "worker": worker_name,
+                    "seq": 0,
+                    "target": target,
+                    "delivered_at": int(time.time()),
+                    "status": "rejected",
+                    "notice_sent": False,
+                    "resolved_rev": str(obs.get("resolved_rev") or ""),
+                    "landed_sha": "",
+                    "proof_satisfied": False,
+                    "summary": "",
+                    "error_code": err_code,
+                    "client_label": str(rec.get("exec_client_label") or ""),
+                    "artifact_paths": [],
+                }
+                journal_doc["delivered"][rej_key] = existing_rej
+                try:
+                    self._save_delivered_journal(journal_doc, journal_path)
+                except OSError:
+                    journal_doc["delivered"].pop(rej_key, None)
+                    continue
+            else:
+                err_code = str(existing_rej.get("error_code") or "rejected")
+                worker_name = str(existing_rej.get("worker") or rec.get("worker") or fname[:-5])
+                target = str(existing_rej.get("target") or rec.get("reports_to") or "").strip() or cos_agent
+
+            # 2) Wake requester once with typed reason (NO ACK sent — there is no receipt or seq).
+            # If engine.send raises (or process crashed before here), notice_sent remains False and will retry!
+            send_ok = False
             if engine is not None and hasattr(engine, "send"):
                 try:
                     engine.send(
@@ -4363,9 +4423,21 @@ class ExecSupervisorRunner:
                         issue=rec.get("exec_mandate_issue") or rec.get("issue"),
                         repo=rec.get("exec_mandate_repo") or rec.get("repo"),
                     )
+                    send_ok = True
                 except Exception:
+                    send_ok = False
+            if send_ok:
+                existing_rej["notice_sent"] = True
+                try:
+                    self._save_delivered_journal(journal_doc, journal_path)
+                except OSError:
                     pass
-            noticed.append({"worker": worker_name, "idempotency_key": idem_key, "error_code": err_code})
+                try:
+                    rec["exec_cancel_state"] = "terminal_preserved"
+                    _write_private(rpath, json.dumps(rec, sort_keys=True))
+                except OSError:
+                    pass
+                noticed.append({"worker": worker_name, "idempotency_key": idem_key, "error_code": err_code})
         return noticed
 
     def _confirmed_acked_work_ids(self):
@@ -4391,9 +4463,10 @@ class ExecSupervisorRunner:
                             confirmed_wids.add(wid_done)
         return confirmed_wids
 
-    def _has_active_exec_works(self):
-        """True iff at least one exec_transport=queue/http record is not yet saved AND ACK-confirmed
-        (or an unacked receipt remains in SupervisorReceiptStore), including after a restart."""
+    def _has_active_exec_works(self, source=None):
+        """True iff at least one exec_transport=queue/http record belonging to THIS runner's
+        (owner, supervisor_id, environment) is not yet saved AND ACK-confirmed (or has a pending
+        unsent rejection notice, or an unacked receipt remains in SupervisorReceiptStore)."""
         from fleetkit.exec_client import SupervisorReceiptStore
         store_path = os.path.join(self.state_dir, EXEC_SUPERVISOR_RECEIPTS_FILENAME)
         if os.path.isfile(store_path):
@@ -4406,12 +4479,18 @@ class ExecSupervisorRunner:
         if not os.path.isdir(records_dir):
             return False
         confirmed_wids = self._confirmed_acked_work_ids()
+        delivered_doc = _read_safe_json_obj(os.path.join(self.state_dir, "exec-delivered-results.json"), max_bytes=2 * 1024 * 1024)
+        delivered_map = delivered_doc.get("delivered") if isinstance(delivered_doc, dict) and isinstance(delivered_doc.get("delivered"), dict) else {}
         for fname in os.listdir(records_dir):
             if not fname.endswith(".json"):
                 continue
             rec = _read_safe_json_obj(os.path.join(records_dir, fname), max_bytes=65536)
-            if not isinstance(rec, dict) or not is_exec_http(rec):
+            if not self._record_belongs_to_runner(rec, source=source):
                 continue
+            idem_key = str(rec.get("exec_idempotency_key") or "").strip()
+            rej_ent = delivered_map.get("rejected:" + idem_key) if idem_key else None
+            if isinstance(rej_ent, dict) and rej_ent.get("notice_sent") is False:
+                return True
             if str(rec.get("exec_cancel_state") or "") in ("cancelled", "terminal_preserved"):
                 continue
             rec_wid = str(rec.get("work_id") or "").strip()
@@ -4465,8 +4544,9 @@ class ExecSupervisorRunner:
             if not mid or ver <= 0:
                 continue
             has_record_mandate_issue = bool(str(rec.get("exec_mandate_repo") or "").strip()) and isinstance(rec.get("exec_mandate_issue") or rec.get("issue"), int)
-            if provider is None and not comments_file and not gh_mandate_on and not has_record_mandate_issue:
-                continue
+            if provider is None and not comments_file and not gh_mandate_on:
+                if not (has_record_mandate_issue and self._record_belongs_to_runner(rec, source=source)):
+                    continue
             if str(rec.get("exec_cancel_state") or "") in ("cancelled", "terminal_preserved"):
                 continue
             rec_wid = str(rec.get("work_id") or "").strip()
