@@ -134,9 +134,9 @@ def scenarios(mod):
 
     r = Rig(mod)   # #2626: a Floor generic-exec worker with a saved final result in exec-delivered-results.json is finished (no pod_no_stop); one without still alerts
     r.created("fw-done")
-    r.records["fw-done"] = {"worker": "fw-done", "backend": "floor", "exec_transport": "queue", "work_id": "wrk_done_1", "reports_to": "lane-a"}
+    r.engine.cloud_watch["records"][-1].update(backend="floor", exec_transport="queue", work_id="wrk_done_1")
     r.created("fw-missing")
-    r.records["fw-missing"] = {"worker": "fw-missing", "backend": "floor", "exec_transport": "queue", "work_id": "wrk_miss_1", "reports_to": "lane-a"}
+    r.engine.cloud_watch["records"][-1].update(backend="floor", exec_transport="queue", work_id="wrk_miss_1")
     with open(os.path.join(r.dir, "exec-delivered-results.json"), "w", encoding="utf-8") as fh:
         json.dump({"delivered": {"res_done_1": {"worker": "fw-done", "work_id": "wrk_done_1", "status": "done", "notice_sent": True}}}, fh)
     got_fw = r.passes()
