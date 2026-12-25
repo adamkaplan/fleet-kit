@@ -4435,13 +4435,13 @@ class ExecSupervisorRunner:
                 try:
                     if not isinstance(ent, dict) or not isinstance(ent.get("rcpt"), dict):
                         raise ValueError("missing or non-dict entry/rcpt")
+                    rec_obj = ent.get("record")
+                    if rec_obj is not None and not isinstance(rec_obj, dict):
+                        raise ValueError("non-dict record")
                     if ent.get("ack_held") is True:
                         continue
                     if not self._pending_artifact_belongs_to_runner(ent, source=source):
                         continue
-                    rec_obj = ent.get("record")
-                    if rec_obj is not None and not isinstance(rec_obj, dict):
-                        raise ValueError("non-dict record")
                     nra = ent.get("next_retry_at", 0)
                     qat = ent.get("queued_at", now_s)
                     att = ent.get("attempts", 1)
@@ -4781,7 +4781,8 @@ class ExecSupervisorRunner:
         rcpt = ent["rcpt"]
         ent_owner = str(ent.get("owner") or rcpt.get("owner") or "").strip()
         ent_sup = str(ent.get("supervisor_id") or rcpt.get("supervisor_id") or "").strip()
-        ent_env = str(ent.get("environment") or (ent.get("record") or {}).get("exec_environment") or "").strip()
+        rec_obj = ent.get("record") if isinstance(ent.get("record"), dict) else {}
+        ent_env = str(ent.get("environment") or rec_obj.get("exec_environment") or "").strip()
         if not (cfg_owner and cfg_sup and ent_owner == cfg_owner and ent_sup == cfg_sup):
             return False
         if ent_env and ent_env != cfg_env:
