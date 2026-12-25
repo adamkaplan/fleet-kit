@@ -125,6 +125,9 @@ class TestGenericExecClient(Base):
             "exec.observe_state": ec.decide_observe_state,
             "exec.artifact_read_auth": ec.decide_artifact_read_auth,
             "exec.format_summary": ec.decide_summary,
+            "exec.commission_check": ec.decide_commission_check,
+            "exec.mandate_commission_check": ec.decide_mandate_commission,
+            "exec.mandate_running_action": ec.decide_mandate_running_action,
         }
         for vec in vectors:
             with self.subTest(vector=vec["id"]):

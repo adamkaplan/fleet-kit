@@ -1347,17 +1347,18 @@ def launch_floor(args, runner, now, reserve, repo, branch, inner):
     if existing is not None and is_exec_http(existing) and (existing.get("exec_client_label") or existing.get("exec_mandate_repo")):
         # Re-launch of a mandate-labelled record MUST stay on the new path AND enforce the record's approval
         # (never skip approval check when flags are omitted; refuse if record is incomplete or flags differ).
-        rec_mid, rec_ver = _parse_client_label_mandate(existing.get("exec_client_label"))
-        rec_repo = str(existing.get("exec_mandate_repo") or "").strip()
-        rec_issue_raw = existing.get("exec_mandate_issue") if existing.get("exec_mandate_issue") is not None else existing.get("issue")
-        rec_issue_ok = isinstance(rec_issue_raw, int) and not isinstance(rec_issue_raw, bool) and rec_issue_raw > 0
-        if not rec_mid or rec_ver <= 0 or "/" not in rec_repo or not rec_issue_ok:
-            raise D["Refusal"]("refused: existing approval record for worker %s is incomplete; nothing was sent" % name)
-        if opted_in:
-            if (opt_mid, opt_ver, opt_repo, int(getattr(args, "issue", None) or 0)) != (rec_mid, rec_ver, rec_repo, int(rec_issue_raw)):
-                raise D["Refusal"]("refused: re-launch approval flags differ from existing record for worker %s; nothing was sent" % name)
-        else:
-            mandate_optin = {"mandate_id": rec_mid, "grant_version": rec_ver, "mandate_repo": rec_repo, "mandate_issue": int(rec_issue_raw)}
+        if COMMISSION_FACTS_PROVIDER is None:
+            rec_mid, rec_ver = _parse_client_label_mandate(existing.get("exec_client_label"))
+            rec_repo = str(existing.get("exec_mandate_repo") or "").strip()
+            rec_issue_raw = existing.get("exec_mandate_issue") if existing.get("exec_mandate_issue") is not None else existing.get("issue")
+            rec_issue_ok = isinstance(rec_issue_raw, int) and not isinstance(rec_issue_raw, bool) and rec_issue_raw > 0
+            if not rec_mid or rec_ver <= 0 or "/" not in rec_repo or not rec_issue_ok:
+                raise D["Refusal"]("refused: existing approval record for worker %s is incomplete; nothing was sent" % name)
+            if opted_in:
+                if (opt_mid, opt_ver, opt_repo, int(getattr(args, "issue", None) or 0)) != (rec_mid, rec_ver, rec_repo, int(rec_issue_raw)):
+                    raise D["Refusal"]("refused: re-launch approval flags differ from existing record for worker %s; nothing was sent" % name)
+            else:
+                mandate_optin = {"mandate_id": rec_mid, "grant_version": rec_ver, "mandate_repo": rec_repo, "mandate_issue": int(rec_issue_raw)}
         if exec_mode == "legacy":
             exec_mode = str(existing.get("exec_transport") or "queue")
     if exec_mode in ("http", "queue"):

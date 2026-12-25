@@ -1213,7 +1213,7 @@ class TestExecCommissioningFixture(Base):
         }), encoding="utf-8")
 
         tr = _MultiCancelTransport()
-        runner = self.cf.ExecSupervisorRunner(self.state, env={})
+        runner = self.cf.ExecSupervisorRunner(self.state, env={"CW_FLOOR_EXEC_OWNER": "fleet", "CW_FLOOR_EXEC_SUPERVISOR_ID": "fleet"})
         try:
             # 4) Per-record watching: even with CW_FLOOR_REQUIRE_MANDATE unset, records with exec_client_label + exec_mandate_repo
             # are reconciled; Job A's gh failure is isolated (unreadable -> R7b Option A no cancel) AND Job B still cancels!
@@ -1985,8 +1985,6 @@ class TestExecCommissioningFixture(Base):
         (relaunch_state / "cloud" / "w-rel.json").write_text(json.dumps(existing_rec), encoding="utf-8")
         captured_optins = []
         orig_lfe = self.cf._launch_floor_exec_http
-        orig_lr = self.cf.D["load_record"]
-        self.cf.D["load_record"] = lambda _st, nm: dict(existing_rec) if nm == "w-rel" else None
         self.cf._launch_floor_exec_http = lambda *a, **kw: (captured_optins.append(kw.get("mandate_optin")), 0)[1]
         try:
             # (1a) Re-launch with NO approval flags -> inherits record's approval (mandate_optin is populated, never None!)
@@ -2004,8 +2002,7 @@ class TestExecCommissioningFixture(Base):
                     1900000000.0, {}, REPO_NAME, "feat/x", "brief",
                 )
             # (1c) Re-launch of an INCOMPLETE labelled record (missing exec_mandate_repo) -> Refusal!
-            bad_rec = dict(existing_rec, exec_mandate_repo="")
-            self.cf.D["load_record"] = lambda _st, nm: bad_rec if nm == "w-rel" else None
+            (relaunch_state / "cloud" / "w-rel.json").write_text(json.dumps(dict(existing_rec, exec_mandate_repo="")), encoding="utf-8")
             with self.assertRaises(self.cf.D["Refusal"]):
                 self.cf.launch_floor(
                     types.SimpleNamespace(name="w-rel", base="main", agent="coder", issue=42, mandate_id=None, mandate_version=None, mandate_repo=None),
@@ -2014,7 +2011,6 @@ class TestExecCommissioningFixture(Base):
                 )
         finally:
             self.cf._launch_floor_exec_http = orig_lfe
-            self.cf.D["load_record"] = orig_lr
 
         # Condition 1b: Complete CLI opt-in resolves cleanly even with empty env.
         ok_args = types.SimpleNamespace(mandate_id="mnd-cli-1", mandate_version=2, mandate_repo="acme-org/proj", issue=42)
@@ -2388,7 +2384,6 @@ class TestExecCommissioningFixture(Base):
 
         import fleetkit.exec_client.floor_adapter as _fa
         orig_bet = _fa.build_exec_transport
-        orig_rrb = self.cf.D["read_records_bounded"]
 
         def _make_e2e_tr(**_kw):
             t = ExecQueueBlobTransport(
@@ -2400,9 +2395,6 @@ class TestExecCommissioningFixture(Base):
             return t
 
         _fa.build_exec_transport = _make_e2e_tr
-        self.cf.D["read_records_bounded"] = lambda sd: {
-            "records": [json.loads(p.read_text(encoding="utf-8")) for p in sorted((Path(sd) / "cloud").glob("*.json"))]
-        }
         r_e2e = self.cf.ExecSupervisorRunner(e2e_state, env=e2e_env)
         try:
             # Tick 1: delivers seq=4, persists work_id='wrk-4' onto cloud/w-q-done.json, sends ACK (cursor still 3 -> still active)
@@ -2423,4 +2415,3 @@ class TestExecCommissioningFixture(Base):
         finally:
             r_e2e.close()
             _fa.build_exec_transport = orig_bet
-            self.cf.D["read_records_bounded"] = orig_rrb
