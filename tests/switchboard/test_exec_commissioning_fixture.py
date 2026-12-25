@@ -2953,44 +2953,64 @@ class TestExecCommissioningFixture(Base):
         self.assertIn("mandate_withdrawn", err)
         self.assertEqual(sent, [])
 
-    def test_daemon_exec_supervisor_tick_loads_cloud_env_via_stayed_proxy_without_global_queue_flag(self):
-        """Regression (#2627): _ensure_floor_settings() must call D['use_settings']() even when D is
-        cloud_worker._Stayed (not a plain dict), and exec_supervisor_tick() must NOT short-circuit
-        when CW_FLOOR_EXEC_QUEUE is unset globally so the daemon drains per-launch records on its own timer."""
-        st = Path(self._td.name) / "daemon-tick-stayed"
+    def test_daemon_exec_supervisor_tick_uses_settings_copy_without_mutating_environ_and_survives_broken_or_missing_cloud_env(self):
+        """Regression (#2627):
+        1) exec_supervisor_tick() reads cloud.env into its OWN copy (never mutates os.environ).
+        2) Works when CW_FLOOR_EXEC_QUEUE is unset globally (per-launch records in cloud/).
+        3) Broken/corrupt cloud.env or missing cloud.env NEVER raises and NEVER stops other daemon deliveries."""
+        st = Path(self._td.name) / "daemon-tick-copy"
         (st / "cloud").mkdir(parents=True, exist_ok=True)
         (st / "cloud" / "w-dt.json").write_text(json.dumps({
             "worker": "w-dt", "backend": "floor", "exec_transport": "queue",
             "exec_owner": "owner-1", "exec_supervisor_id": "sup-dt", "exec_environment": "production",
             "work_id": "", "exec_idempotency_key": "c-dt-0001", "repo": REPO_NAME, "issue": 1,
         }), encoding="utf-8")
-        use_calls = []
         tick_envs = []
 
-        def _fake_use_settings():
-            use_calls.append(True)
-            os.environ["CW_FLOOR_EXEC_OWNER"] = "owner-1"
-            os.environ["CW_FLOOR_EXEC_SUPERVISOR_ID"] = "sup-dt"
-            os.environ["CW_FLOOR_ENVIRONMENT"] = "production"
+        class _FakeLib:
+            mode = "ok"
+            def apply_settings(self, env=None, path=None):
+                if self.mode == "broken":
+                    raise RuntimeError("corrupt cloud.env")
+                if self.mode == "missing":
+                    return "environment"
+                env["CW_FLOOR_EXEC_OWNER"] = "owner-1"
+                env["CW_FLOOR_EXEC_SUPERVISOR_ID"] = "sup-dt"
+                env["CW_FLOOR_ENVIRONMENT"] = "production"
+                env["CW_ALLOWED_REPOS"] = REPO_NAME
+                return "/fake/cloud.env"
 
+        fake_lib = _FakeLib()
         class _FakeStayed:
             def __getitem__(self, name):
-                if name == "use_settings":
-                    return _fake_use_settings
+                if name == "_lib":
+                    return lambda: fake_lib
                 raise KeyError(name)
 
         orig_d = self.cf.D
         orig_env = dict(os.environ)
         try:
-            for k in ("CW_FLOOR_EXEC_QUEUE", "CW_FLOOR_EXEC_HTTP", "CW_FLOOR_EXEC_OWNER", "CW_FLOOR_EXEC_SUPERVISOR_ID", "CW_FLOOR_ENVIRONMENT"):
+            for k in ("CW_FLOOR_EXEC_QUEUE", "CW_FLOOR_EXEC_HTTP", "CW_FLOOR_EXEC_OWNER", "CW_FLOOR_EXEC_SUPERVISOR_ID", "CW_FLOOR_ENVIRONMENT", "CW_ALLOWED_REPOS"):
                 os.environ.pop(k, None)
             self.cf.D = _FakeStayed()
             with mock.patch.object(self.cf.ExecSupervisorRunner, "tick", side_effect=lambda engine=None, env=None: (tick_envs.append(dict(env or {})), {"enabled": True, "delivered": 0, "acked": []})[1]):
-                res = self.cf.exec_supervisor_tick(st, engine=None, env=None)
-            self.assertEqual(use_calls, [True])
-            self.assertEqual(res.get("enabled"), True)
-            self.assertEqual(len(tick_envs), 1)
-            self.assertEqual(tick_envs[0].get("CW_FLOOR_EXEC_SUPERVISOR_ID"), "sup-dt")
+                # 1) Valid cloud.env -> supervisor receives settings, os.environ stays 100% untouched!
+                res_ok = self.cf.exec_supervisor_tick(st, engine=None, env=None)
+                self.assertEqual(res_ok.get("enabled"), True)
+                self.assertEqual(tick_envs[-1].get("CW_FLOOR_EXEC_SUPERVISOR_ID"), "sup-dt")
+                self.assertNotIn("CW_FLOOR_EXEC_SUPERVISOR_ID", os.environ)
+                self.assertNotIn("CW_ALLOWED_REPOS", os.environ)
+
+                # 2) Broken/corrupt cloud.env -> never raises, falls back to os.environ!
+                fake_lib.mode = "broken"
+                res_broken = self.cf.exec_supervisor_tick(st, engine=None, env=None)
+                self.assertIsInstance(res_broken, dict)
+                self.assertNotIn("CW_FLOOR_EXEC_SUPERVISOR_ID", os.environ)
+
+                # 3) Missing cloud.env -> never raises, falls back to os.environ!
+                fake_lib.mode = "missing"
+                res_missing = self.cf.exec_supervisor_tick(st, engine=None, env=None)
+                self.assertIsInstance(res_missing, dict)
         finally:
             self.cf.D = orig_d
             os.environ.clear()

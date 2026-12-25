@@ -4767,16 +4767,28 @@ def close_exec_supervisor(engine):
         engine._exec_supervisor_runner = None
         engine._exec_supervisor_key = None
 
+def _read_floor_settings_copy():
+    """Read cloud.env into a fresh dict copy of os.environ WITHOUT mutating os.environ.
+    Used by the daemon's exec_supervisor_tick so cloud.env settings never leak into other
+    daemon passes (cloud_watch_tick, cloud_end_tick, land_report, child processes) and a
+    missing or broken cloud.env never stops other deliveries."""
+    copy = dict(os.environ)
+    try:
+        lib_fn = D["_lib"] if D is not None else None
+    except (KeyError, TypeError):
+        lib_fn = None
+    if callable(lib_fn):
+        try:
+            lib_fn().apply_settings(env=copy)
+        except Exception as err:
+            print("exec_supervisor: settings file unreadable (%s); using process environment" % scrub(type(err).__name__, 40), file=sys.stderr)
+    return copy
+
+
 def exec_supervisor_tick(state_dir, engine=None, env=None):
     """One bounded switchboard-daemon supervisor tick (`CW_FLOOR_EXEC_HTTP=1`, `CW_FLOOR_EXEC_QUEUE=1`,
     or per-launch opt-in records in `state_dir/cloud/`). Off by default; never blocks other delivery."""
-    if env is None:
-        try:
-            source = _ensure_floor_settings()
-        except Exception:
-            source = env_of()
-    else:
-        source = env
+    source = _read_floor_settings_copy() if env is None else env
     owner, sup_id = _exec_supervisor_identity(source)
     key = (str(state_dir), (source.get("CW_FLOOR_EXEC_BASE_URL") or "").strip(), owner, sup_id, (source.get("CW_FLOOR_ENVIRONMENT") or "").strip())
     if engine is None:
