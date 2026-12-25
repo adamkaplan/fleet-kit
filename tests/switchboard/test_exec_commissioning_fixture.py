@@ -2416,3 +2416,163 @@ class TestExecCommissioningFixture(Base):
         finally:
             r_e2e.close()
             _fa.build_exec_transport = orig_bet
+
+    def test_cluster_relay_result_delivery_known_fallback_unknown_relay_down_local_and_no_record(self):
+        """Rule 1-4 (#593):
+        1) Cluster authority + known recipient -> /v1/send to recipient, saved durably BEFORE send, then ACKed.
+        2) Cluster authority + unknown recipient / supervisor_id -> falls back to cluster's known CoS ('cos').
+        3) Cluster authority + BOTH recipient and CoS unknown -> NO save-as-delivered, NO /v1/send, NO ACK.
+        4) Cluster authority + relay down -> NO ACK, retries and succeeds when relay recovers.
+        5) Local mode -> unchanged (calls engine.send, 0 cluster relay calls).
+        6) Result with NO local cloud/<worker>.json record -> falls back to cluster's known CoS ('cos'), delivers & ACKs."""
+        import base64, hashlib, re as _re
+        import fleetkit.exec_client.floor_adapter as _fa
+        from fleetkit.exec_client.codec import blob_receipt_path, compute_result_id
+        from fleetkit.exec_client.queue_transport import ExecQueueBlobTransport
+
+        def _rcpt(seq, idem, wid):
+            ev_sha = hashlib.sha256(f"ev-cr-{seq}".encode()).hexdigest()
+            return {
+                "schema": "workspec.result.v1",
+                "result_id": compute_result_id(wid, seq, "done", ev_sha),
+                "work_id": wid, "operation_id": f"op-cr-{seq}", "idempotency_key": idem,
+                "origin": "direct", "owner": "owner-1", "parent_work_id": "",
+                "supervisor_id": "sup-pass0-run2", "supervisor_generation": 1, "seq": seq,
+                "terminal_state": "done", "consumed": True, "client_label": f"mnd-cr.v{seq}",
+                "resolved_rev": "deadbeef" * 5,
+                "proof": {"requirement": "turn_evidence", "satisfied": True, "evidence_sha256": ev_sha, "landed_sha": ""},
+                "artifacts": [], "error_code": "", "summary": f"Cluster relay result {seq}",
+            }
+
+        def _run_case(case_name, *, authority, known_agents, reports_to, has_record=True, relay_down=False):
+            st = Path(self._td.name) / f"cr-{case_name}"
+            (st / "cloud").mkdir(parents=True, exist_ok=True)
+            if has_record:
+                (st / "cloud" / "w-cr.json").write_text(json.dumps({
+                    "worker": "w-cr", "backend": "floor", "exec_transport": "queue",
+                    "exec_owner": "owner-1", "exec_supervisor_id": "sup-pass0-run2", "exec_environment": "production",
+                    "work_id": "", "exec_idempotency_key": "c-cr-000000000001",
+                    "repo": REPO_NAME, "issue": 593, "reports_to": reports_to,
+                }), encoding="utf-8")
+            rcpt = _rcpt(1, "c-cr-000000000001", "wrk-cr-1")
+            p1 = blob_receipt_path("sup-pass0-run2", 1)
+            acks = []
+            relay_sends = []
+            local_sends = []
+            saved_before_send = []
+            jpath = st / "exec-delivered-results.json"
+
+            def _fake_http(method, url, *, body=None, headers=None, **_kw):
+                if method == "GET" and "/work/cursors/" in url:
+                    return 404, b""
+                if method == "GET" and "restype=container" in url and "comp=list" in url:
+                    return 200, f'<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs><Blob><Name>{p1}</Name></Blob></Blobs><NextMarker /></EnumerationResults>'.encode("utf-8")
+                if method == "GET" and p1 in url:
+                    return 200, json.dumps(rcpt).encode("utf-8")
+                if method == "GET" and "/work/by-key/" in url:
+                    return 404, b""
+                if method == "POST" and "/messages" in url:
+                    m = _re.search(rb"<MessageText>([^<]+)</MessageText>", body or b"")
+                    acks.append(json.loads(base64.b64decode(m.group(1)).decode("utf-8")))
+                    return 201, b""
+                raise AssertionError(f"unexpected HTTP {method} {url}")
+
+            def _make_tr(**_kw):
+                t = ExecQueueBlobTransport(
+                    queue_url="https://example.queue.core.windows.net/cmd-stg",
+                    blob_url="https://example.blob.core.windows.net/floor-stg",
+                    azure_token_provider=lambda: "tok-cr",
+                )
+                t._http_once = _fake_http
+                return t
+
+            def _fake_v1_send(path, payload, env=None, **_kw):
+                if relay_down:
+                    raise self.cf.FloorError(503, "relay down")
+                # Rule 3: Verify result was ALREADY saved durably on disk BEFORE /v1/send!
+                jdoc = json.loads(jpath.read_text(encoding="utf-8"))
+                ent = jdoc.get("delivered", {}).get(rcpt["result_id"])
+                saved_before_send.append(isinstance(ent, dict) and ent.get("notice_sent") is False)
+                relay_sends.append((path, dict(payload)))
+                return {"queued": "pane"}
+
+            class _LocalEng:
+                def send(self, sender, target, text, **kw):
+                    jdoc = json.loads(jpath.read_text(encoding="utf-8"))
+                    ent = jdoc.get("delivered", {}).get(rcpt["result_id"])
+                    saved_before_send.append(isinstance(ent, dict) and ent.get("notice_sent") is False)
+                    local_sends.append((target, text))
+                    return {"sent": True}
+
+            env_c = {
+                "CW_FLOOR_EXEC_QUEUE": "1",
+                "CW_FLOOR_EXEC_OWNER": "owner-1",
+                "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-pass0-run2",
+                "CW_FLOOR_ENVIRONMENT": "production",
+                "CW_FLOOR_EXEC_QUEUE_URL": "https://example.queue.core.windows.net/cmd-stg",
+                "CW_FLOOR_EXEC_BLOB_URL": "https://example.blob.core.windows.net/floor-stg",
+            }
+            runner = self.cf.ExecSupervisorRunner(st, env=env_c)
+            try:
+                with mock.patch.object(_fa, "build_exec_transport", side_effect=_make_tr), \
+                     mock.patch.object(self.cf, "switchboard_authority", return_value=authority), \
+                     mock.patch.object(self.cf, "_cluster_known_agents", return_value=(None if relay_down else known_agents)), \
+                     mock.patch.object(self.cf, "call_switchboard_v1", side_effect=_fake_v1_send):
+                    runner.tick(engine=_LocalEng(), env=env_c)
+                jfinal = json.loads(jpath.read_text(encoding="utf-8")) if jpath.is_file() else {"delivered": {}}
+                return {"acks": acks, "relay_sends": relay_sends, "local_sends": local_sends, "saved_before_send": saved_before_send, "journal": jfinal["delivered"], "state": st, "env": env_c, "make_tr": _make_tr, "rcpt": rcpt}
+            finally:
+                runner.close()
+
+        # 1) Known recipient under cluster authority
+        c1 = _run_case("known", authority="cluster", known_agents={"cos", "floor-landing-design"}, reports_to="floor-landing-design")
+        self.assertEqual([s[1]["to"] for s in c1["relay_sends"]], ["floor-landing-design"])
+        self.assertEqual(c1["local_sends"], [])
+        self.assertEqual(c1["saved_before_send"], [True])
+        self.assertEqual(len(c1["acks"]), 1)
+        self.assertIs(c1["journal"][c1["rcpt"]["result_id"]]["notice_sent"], True)
+
+        # 2a) Unknown recipient -> falls back to cluster's known 'cos'
+        c2a = _run_case("unknown-fb", authority="cluster", known_agents={"cos", "floor-landing-design"}, reports_to="ghost-agent")
+        self.assertEqual([s[1]["to"] for s in c2a["relay_sends"]], ["cos"])
+        self.assertEqual(len(c2a["acks"]), 1)
+
+        # 2b) reports_to == supervisor_id -> NEVER sent to supervisor_id, falls back to 'cos'
+        c2b = _run_case("sup-id-fb", authority="cluster", known_agents={"cos", "sup-pass0-run2"}, reports_to="sup-pass0-run2")
+        self.assertEqual([s[1]["to"] for s in c2b["relay_sends"]], ["cos"])
+        self.assertEqual(len(c2b["acks"]), 1)
+
+        # 3) Both recipient and CoS unknown -> NO save-as-delivered, NO /v1/send, NO ACK
+        c3 = _run_case("both-unknown", authority="cluster", known_agents={"other-agent"}, reports_to="ghost-agent")
+        self.assertEqual(c3["relay_sends"], [])
+        self.assertEqual(c3["acks"], [])
+        self.assertEqual(c3["journal"], {})
+
+        # 4) Relay down -> NO ACK, then relay recovers on next tick -> delivers, saves, ACKs!
+        c4 = _run_case("relay-down", authority="cluster", known_agents={"cos", "floor-landing-design"}, reports_to="floor-landing-design", relay_down=True)
+        self.assertEqual(c4["relay_sends"], [])
+        self.assertEqual(c4["acks"], [])
+        self.assertEqual(c4["journal"], {})
+        recovered_sends = []
+        r_rec = self.cf.ExecSupervisorRunner(c4["state"], env=c4["env"])
+        try:
+            with mock.patch.object(_fa, "build_exec_transport", side_effect=c4["make_tr"]), \
+                 mock.patch.object(self.cf, "switchboard_authority", return_value="cluster"), \
+                 mock.patch.object(self.cf, "_cluster_known_agents", return_value={"cos", "floor-landing-design"}), \
+                 mock.patch.object(self.cf, "call_switchboard_v1", side_effect=lambda p, pay, **_k: (recovered_sends.append(pay["to"]), {"queued": "pane"})[1]):
+                r_rec.tick(engine=None, env=c4["env"])
+            self.assertEqual(recovered_sends, ["floor-landing-design"])
+            self.assertEqual(len(c4["acks"]), 1)
+        finally:
+            r_rec.close()
+
+        # 5) Local mode unchanged -> uses engine.send, 0 cluster relay calls
+        c5 = _run_case("local-mode", authority="local", known_agents=set(), reports_to="floor-landing-design")
+        self.assertEqual(c5["relay_sends"], [])
+        self.assertEqual([s[0] for s in c5["local_sends"]], ["floor-landing-design"])
+        self.assertEqual(len(c5["acks"]), 1)
+
+        # 6) Result with NO local cloud record -> falls back to cluster's known 'cos', delivers & ACKs
+        c6 = _run_case("no-record", authority="cluster", known_agents={"cos", "floor-landing-design"}, reports_to="", has_record=False)
+        self.assertEqual([s[1]["to"] for s in c6["relay_sends"]], ["cos"])
+        self.assertEqual(len(c6["acks"]), 1)

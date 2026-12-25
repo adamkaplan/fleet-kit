@@ -2841,6 +2841,60 @@ def call_switchboard_v1(path, payload, env=None, sleep_fn=time.sleep):
                 try: _start_port_forward(D["_lib"]()); sleep_fn(1.5)
                 except Exception as pf_err: _warn("port-forward restart", pf_err)
             _warn("switchboard relay (retrying in %ss)" % delay, err); sleep_fn(delay)
+def _cluster_known_agents(env=None):
+    """Query the in-cluster switchboard (`GET /v1/shadow-status`) for the set of real known agents
+    (`v1_state.pane_state_agents` union any `floor_sessions` keys).
+    Returns `set[str]` on success, or `None` if the relay URL is unset or unreachable (fail closed)."""
+    config = switchboard_relay_config(env)
+    base = config.get("url")
+    if not base:
+        return None
+    try:
+        header = _auth_header(config)
+        _, raw = _request(
+            "GET",
+            base.rstrip("/") + "/v1/shadow-status",
+            None,
+            [("Accept", "application/json"), ("X-Switchboard-Auth", header)],
+        )
+        doc = _parse(raw)
+    except Exception:
+        return None
+    if not isinstance(doc, dict):
+        return None
+    v1 = doc.get("v1_state") if isinstance(doc.get("v1_state"), dict) else {}
+    known = set()
+    pane_agents = v1.get("pane_state_agents")
+    if isinstance(pane_agents, list):
+        for name in pane_agents:
+            if isinstance(name, str) and name.strip():
+                known.add(name.strip())
+    floor_sessions = v1.get("floor_sessions")
+    if isinstance(floor_sessions, dict):
+        for name in floor_sessions:
+            if isinstance(name, str) and name.strip():
+                known.add(name.strip())
+    return known
+
+
+def _cluster_resolve_recipient(recipient, known_agents, supervisor_id="", cos_agent="chief-of-staff"):
+    """Resolve a real cluster recipient against `known_agents`.
+    - Rejects `recipient == supervisor_id` (a supervisor_id is never an agent name).
+    - If `recipient` is known, returns `recipient`.
+    - Otherwise falls back to the Chief of Staff under the name the cluster knows (`cos` or `chief-of-staff`).
+    - If neither is known, returns `''` (caller must NOT mark delivered or ACK)."""
+    if not isinstance(known_agents, (set, frozenset)):
+        return ""
+    cand = str(recipient or "").strip()
+    sup = str(supervisor_id or "").strip()
+    if cand and cand != sup and cand in known_agents:
+        return cand
+    for cos_name in ("cos", "chief-of-staff", str(cos_agent or "").strip()):
+        if cos_name and cos_name != sup and cos_name in known_agents:
+            return cos_name
+    return ""
+
+
 PANE_RELAY_PORT = 18080   # the local end of the port-forward to the in-cluster switchboard
 
 def _warn(what, err):
@@ -3925,8 +3979,46 @@ class ExecSupervisorRunner:
         delivered_budget = [0]
         runner_self = self
         cos_agent = (D["H"].get("COS_AGENT") if isinstance(D["H"], dict) else None) or "chief-of-staff"
+        use_cluster_relay = (switchboard_authority(source) == "cluster")
+        cluster_known_cache = [None, False]  # [known_set_or_None, fetched]
+
+        def _get_cluster_known():
+            if not cluster_known_cache[1]:
+                cluster_known_cache[0] = _cluster_known_agents(source)
+                cluster_known_cache[1] = True
+            return cluster_known_cache[0]
+
+        def _resolve_target(raw_recipient):
+            cand = str(raw_recipient or "").strip()
+            if cand == runner_self.supervisor_id:
+                cand = ""
+            if use_cluster_relay:
+                known = _get_cluster_known()
+                if known is None:
+                    return ""
+                return _cluster_resolve_recipient(cand, known, supervisor_id=runner_self.supervisor_id, cos_agent=cos_agent)
+            return cand or cos_agent
 
         def _send_and_confirm(recipient, msg, issue, repo):
+            if use_cluster_relay:
+                known = _get_cluster_known()
+                if known is None:
+                    return False
+                chosen = _cluster_resolve_recipient(recipient, known, supervisor_id=runner_self.supervisor_id, cos_agent=cos_agent)
+                if not chosen:
+                    return False
+                try:
+                    ans = call_switchboard_v1(
+                        "/v1/send",
+                        {"to": chosen, "text": msg, "issue": issue, "repo": repo, "_caller_agent": "switchboard"},
+                        env=source,
+                    )
+                except Exception as err:
+                    print("exec_supervisor: cluster relay delivery to %s failed (%s)" % (scrub(chosen, 40), type(err).__name__), file=sys.stderr)
+                    return False
+                return isinstance(ans, dict) and ans.get("queued") in ("pane", "floor") and not ans.get("error")
+            if engine is None or not hasattr(engine, "send"):
+                return False
             try:
                 outcome = engine.send("switchboard", recipient, msg, issue=issue, repo=repo)
             except Exception as err:
@@ -3958,10 +4050,11 @@ class ExecSupervisorRunner:
             )
 
         def deliver_fn(rcpt):
-            # Order is always: fetch verified artifact (best-effort, short timeout, non-blocking),
-            # tell the agent, confirm sent or durably held, persist delivered journal FIRST,
-            # queue retry if transient, then ack.
-            if engine is None or not hasattr(engine, "send"):
+            # Order is always: verify reachable recipient (fail closed if relay down or unknown),
+            # fetch verified artifact (best-effort, short timeout, non-blocking),
+            # save result durably FIRST (notice_sent=False), send notice, mark notice_sent=True,
+            # persist work_id onto cloud record, then return disposition so SupervisorLoop ACKs.
+            if (not use_cluster_relay) and (engine is None or not hasattr(engine, "send")):
                 return ""
             if delivered_budget[0] >= max_per_tick or time.monotonic() >= tick_deadline:
                 return ""
@@ -3969,7 +4062,7 @@ class ExecSupervisorRunner:
             if not rid:
                 return ""
             prior = journal_doc["delivered"].get(rid)
-            if isinstance(prior, dict) and prior.get("disposition"):
+            if isinstance(prior, dict) and prior.get("disposition") and prior.get("notice_sent", True):
                 return str(prior["disposition"])
             disp = _exec_outcome_to_disposition(rcpt)
             if not disp:
@@ -3977,8 +4070,16 @@ class ExecSupervisorRunner:
             record = runner_self._lookup_record_for_work(rcpt.get("work_id"), idempotency_key=rcpt.get("idempotency_key"))
             raw_boss = (record or {}).get("reports_to")
             reports_to = raw_boss.strip() if isinstance(raw_boss, str) and raw_boss.strip() else ""
+            if reports_to == runner_self.supervisor_id:
+                reports_to = ""
             issue = (record or {}).get("issue")
             repo = (record or {}).get("repo")
+
+            # Rule 2 (fail closed before saving-as-delivered or ACKing): under cluster authority,
+            # require a real known recipient (or known CoS fallback) before writing journal or sending.
+            primary_target = _resolve_target(reports_to)
+            if not primary_target:
+                return ""
 
             saved_paths = []
             damaged_arts = []
@@ -4037,28 +4138,12 @@ class ExecSupervisorRunner:
             if artifact_unavailable:
                 msg = msg + "\n(full text not available)"
 
-            if disp == "escalated":
-                # Failed / indeterminate: tell reports_to AND chief-of-staff; escalated ONLY if CoS received/held it.
-                if reports_to and reports_to != cos_agent:
-                    _send_and_confirm(reports_to, msg, issue, repo)
-                if not _send_and_confirm(cos_agent, msg, issue, repo):
-                    return ""
-                primary_target = cos_agent
-            else:
-                # Never use supervisor_id as an agent name; fall back to chief-of-staff if reports_to missing/unknown.
-                target = reports_to or cos_agent
-                ok = _send_and_confirm(target, msg, issue, repo)
-                if not ok and target != cos_agent:
-                    target = cos_agent
-                    ok = _send_and_confirm(cos_agent, msg, issue, repo)
-                if not ok:
-                    return ""
-                primary_target = target
-
-            # Persist delivered journal FIRST so an OSError on pending_art_doc never causes duplicate wakes.
+            # Rule 3: Save result durably FIRST (notice_sent=False), then send notice, then mark
+            # notice_sent=True, then return disposition for ACK. On send failure/relay-down, roll back
+            # so neither delivered-journal nor ACK claims delivery (retries on next tick).
             now_s = int(time.time())
             proof_obj = rcpt.get("proof") if isinstance(rcpt.get("proof"), dict) else {}
-            journal_doc["delivered"][rid] = {
+            journal_entry = {
                 "disposition": disp,
                 "work_id": str(rcpt.get("work_id") or ""),
                 "idempotency_key": str(rcpt.get("idempotency_key") or (record or {}).get("exec_idempotency_key") or ""),
@@ -4067,6 +4152,7 @@ class ExecSupervisorRunner:
                 "target": primary_target,
                 "delivered_at": now_s,
                 "status": str(rcpt.get("terminal_state") or ""),
+                "notice_sent": False,
                 "resolved_rev": str(rcpt.get("resolved_rev") or ""),
                 "landed_sha": str(proof_obj.get("landed_sha") or ""),
                 "proof_satisfied": bool(proof_obj.get("satisfied", False)),
@@ -4075,11 +4161,53 @@ class ExecSupervisorRunner:
                 "client_label": str(rcpt.get("client_label") or ""),
                 "artifact_paths": list(saved_paths),
             }
+            journal_doc["delivered"][rid] = journal_entry
             try:
                 runner_self._save_delivered_journal(journal_doc, journal_path)
             except OSError as err:
                 journal_doc["delivered"].pop(rid, None)
                 print("exec_supervisor: failed to persist delivered journal for %s (%s)" % (scrub(rid, 40), type(err).__name__), file=sys.stderr)
+                return ""
+
+            if disp == "escalated":
+                # Failed / indeterminate: tell reports_to AND chief-of-staff; escalated ONLY if CoS received/held it.
+                cos_target = _resolve_target("")
+                if not cos_target:
+                    journal_doc["delivered"].pop(rid, None)
+                    try:
+                        runner_self._save_delivered_journal(journal_doc, journal_path)
+                    except OSError:
+                        pass
+                    return ""
+                if primary_target and primary_target != cos_target:
+                    _send_and_confirm(primary_target, msg, issue, repo)
+                if not _send_and_confirm(cos_target, msg, issue, repo):
+                    journal_doc["delivered"].pop(rid, None)
+                    try:
+                        runner_self._save_delivered_journal(journal_doc, journal_path)
+                    except OSError:
+                        pass
+                    return ""
+                primary_target = cos_target
+            else:
+                ok = _send_and_confirm(primary_target, msg, issue, repo)
+                if not ok and not use_cluster_relay and primary_target != cos_agent:
+                    primary_target = cos_agent
+                    ok = _send_and_confirm(cos_agent, msg, issue, repo)
+                if not ok:
+                    journal_doc["delivered"].pop(rid, None)
+                    try:
+                        runner_self._save_delivered_journal(journal_doc, journal_path)
+                    except OSError:
+                        pass
+                    return ""
+
+            journal_entry["target"] = primary_target
+            journal_entry["notice_sent"] = True
+            try:
+                runner_self._save_delivered_journal(journal_doc, journal_path)
+            except OSError as err:
+                print("exec_supervisor: failed to mark notice_sent for %s (%s)" % (scrub(rid, 40), type(err).__name__), file=sys.stderr)
                 return ""
             # Persist work_id onto the cloud record when learned from a delivered receipt so finished queue jobs carry work_id.
             rcpt_wid = str(rcpt.get("work_id") or "").strip()
