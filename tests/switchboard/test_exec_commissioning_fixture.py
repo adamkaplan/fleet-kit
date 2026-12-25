@@ -2742,7 +2742,7 @@ class TestExecCommissioningFixture(Base):
         4) Old approval missing plan_rev (even when assessment carries approved_plan_rev) -> REFUSED, 0 sent.
         5) Old approval missing approved_assessment_id (even when assessment carries it) -> REFUSED, 0 sent.
         6) Withdrawn approval -> REFUSED (mandate_withdrawn), 0 sent."""
-        import types
+        import subprocess, types
         import fleetkit.exec_client.floor_adapter as _fa
         from fleetkit.exec_client.queue_transport import ExecQueueBlobTransport
 
