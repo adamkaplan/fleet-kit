@@ -1461,6 +1461,27 @@ def _exec_http_lifecycle_transport(env=None):
     return tr, sup_store, owner, supervisor_id
 
 
+def _lookup_delivered_result_for_read(state, worker_name="", work_id=""):
+    """Read-only lookup of a durably saved delivered result in existing exec-delivered-results.json.
+    Never mutates state, never sends an ACK, and returns None if not found."""
+    path = os.path.join(str(state), "exec-delivered-results.json")
+    doc = _read_safe_json_obj(path, max_bytes=2 * 1024 * 1024)
+    if not isinstance(doc, dict) or not isinstance(doc.get("delivered"), dict):
+        return None
+    best = None
+    for rid, ent in doc["delivered"].items():
+        if not isinstance(ent, dict):
+            continue
+        match_wid = bool(work_id) and str(ent.get("work_id") or "") == str(work_id)
+        match_worker = bool(worker_name) and str(ent.get("worker") or "") == str(worker_name)
+        if not (match_wid or match_worker):
+            continue
+        cand = dict(ent, result_id=str(rid))
+        if best is None or int(cand.get("seq") or 0) >= int(best.get("seq") or 0):
+            best = cand
+    return best
+
+
 def _read_floor(args, record):
     if is_exec_http(record):
         from fleetkit.core.kernel_client import KernelError
@@ -1488,6 +1509,9 @@ def _read_floor(args, record):
         rcpt = obs.get("receipt")
         if isinstance(rcpt, dict) and rcpt.get("artifacts"):
             print("artifacts: " + scrub(json.dumps(rcpt["artifacts"], sort_keys=True), 4000))
+        saved = _lookup_delivered_result_for_read(D["H"]["state_dir_path"](), worker_name=args.name, work_id=str(record.get("work_id") or obs.get("work_id") or ""))
+        if isinstance(saved, dict) and saved.get("artifact_paths"):
+            print("saved_artifacts: " + scrub(json.dumps(saved["artifact_paths"]), 4000))
         return D["H"]["EXIT_OK"]
     require_legacy_floor_record(record, "read/observe", args.name)
     limit = max(1, min(int(args.limit), 200))
@@ -3923,9 +3947,16 @@ class ExecSupervisorRunner:
             journal_doc["delivered"][rid] = {
                 "disposition": disp,
                 "work_id": str(rcpt.get("work_id") or ""),
+                "worker": str((record or {}).get("worker") or ""),
                 "seq": int(rcpt.get("seq") or 0),
                 "target": primary_target,
                 "delivered_at": now_s,
+                "status": str(rcpt.get("terminal_state") or ""),
+                "resolved_rev": str(rcpt.get("resolved_rev") or ""),
+                "summary": str(rcpt.get("summary") or ""),
+                "error_code": str(rcpt.get("error_code") or ""),
+                "client_label": str(rcpt.get("client_label") or ""),
+                "artifact_paths": list(saved_paths),
             }
             try:
                 runner_self._save_delivered_journal(journal_doc, journal_path)
@@ -4349,6 +4380,16 @@ def bind(namespace):
                 code = str(ref_entry.get("error_code") or "commissioning_refused")
                 print(scrub("floor: state rejected, resolved_rev "))
                 print(scrub("error: " + code, 4000))
+                return D["H"]["EXIT_OK"]
+            saved = _lookup_delivered_result_for_read(state, worker_name=args.name)
+            if isinstance(saved, dict):
+                print(scrub("floor: state %s, resolved_rev %s" % (saved.get("status") or "done", saved.get("resolved_rev") or "")))
+                if saved.get("summary"):
+                    print(scrub("summary: " + str(saved["summary"]), 4000))
+                if saved.get("error_code"):
+                    print(scrub("error: " + str(saved["error_code"]), 4000))
+                if saved.get("artifact_paths"):
+                    print("saved_artifacts: " + scrub(json.dumps(saved["artifact_paths"]), 4000))
                 return D["H"]["EXIT_OK"]
         if not is_floor(record):
             return inner_read(args, runner, now)

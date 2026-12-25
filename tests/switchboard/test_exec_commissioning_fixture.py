@@ -1456,3 +1456,149 @@ class TestExecCommissioningFixture(Base):
         d5 = _eval(orig_body, revoked=True)
         self.assertFalse(d5["eligible"])
         self.assertEqual(d5["error_code"], "mandate_withdrawn")
+
+    def test_requester_return_save_before_ack_confirmed_cursor_and_readonly_refetch(self):
+        """#586/#587 requester return end-to-end with REAL ExecQueueBlobTransport, REAL SupervisorReceiptStore,
+        REAL SupervisorLoop, and REAL compiled Lean kernel (only _http_once faked):
+        1) Result + verified artifact saved on disk STRICTLY BEFORE the first ack_receipt POST.
+        2) Confirmed remote cursor (read_ack_cursor advances last_acked_seq) prevents duplicate wakes/ACKs.
+        3) Second read-only fetch (observe_http_work & _lookup_delivered_result_for_read) returns identical result with 0 ACKs."""
+        import base64, hashlib, re as _re
+        from fleetkit.exec_client import SupervisorLoop, SupervisorReceiptStore, observe_http_work
+        from fleetkit.exec_client.codec import blob_receipt_path, compute_result_id
+        from fleetkit.exec_client.lifecycle import fetch_and_save_receipt_artifact
+        from fleetkit.exec_client.queue_transport import ExecQueueBlobTransport
+        rcpt_blob_name = blob_receipt_path("sup-1", 1)
+
+        artifact_bytes = b"report: all checks passed\n"
+        artifact_sha = hashlib.sha256(artifact_bytes).hexdigest()
+        rid = compute_result_id("wrk_req_return_1", 1, "done", artifact_sha)
+        receipt = {
+            "schema": "workspec.result.v1",
+            "result_id": rid,
+            "work_id": "wrk_req_return_1",
+            "operation_id": "op_req_return_1",
+            "idempotency_key": "c-0123456789abcdef",
+            "origin": "direct",
+            "owner": "owner-1",
+            "parent_work_id": "",
+            "supervisor_id": "sup-1",
+            "supervisor_generation": 1,
+            "seq": 1,
+            "terminal_state": "done",
+            "consumed": True,
+            "client_label": "mnd-ret-1.v1",
+            "resolved_rev": "deadbeef" * 5,
+            "proof": {"requirement": "turn_evidence", "satisfied": True, "evidence_sha256": artifact_sha, "landed_sha": ""},
+            "artifacts": [{"name": "report.txt", "kind": "text", "sha256": artifact_sha, "bytes": len(artifact_bytes), "path": "wrk_req_return_1/report.txt"}],
+            "error_code": "",
+            "summary": "Report finished cleanly.",
+        }
+
+        remote_cursor = {"last_acked_seq": 0, "active_generation": 1}
+        ack_posts = []
+        saved_before_first_ack = []
+        results_dir = self.state / "exec-results"
+        journal_path = self.state / "exec-delivered-results.json"
+
+        tr = ExecQueueBlobTransport(
+            queue_url="https://example.queue.core.windows.net/cmd-stg",
+            blob_url="https://example.blob.core.windows.net/floor-stg",
+            artifacts_blob_url="https://example.blob.core.windows.net/floor-artifacts-stg",
+            azure_token_provider=lambda: "tok-test-ret",
+        )
+
+        def _fake_http_once(method, url, *, body=None, headers=None, **_kw):
+            if method == "GET" and "/work/cursors/" in url:
+                return 200, json.dumps({
+                    "schema": "workspec.cursor.v1",
+                    "supervisor_id": "sup-1",
+                    "active_generation": remote_cursor["active_generation"],
+                    "last_acked_seq": remote_cursor["last_acked_seq"],
+                    "updated_at": "2026-12-25T05:30:00Z",
+                    "updated_epoch_s": 1900000300,
+                }).encode("utf-8")
+            if method == "GET" and "restype=container" in url and "comp=list" in url:
+                xml = (
+                    f'<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs>'
+                    f'<Blob><Name>{rcpt_blob_name}</Name></Blob>'
+                    f'</Blobs><NextMarker /></EnumerationResults>'
+                ).encode("utf-8")
+                return 200, xml
+            if method == "GET" and rcpt_blob_name in url:
+                return 200, json.dumps(receipt).encode("utf-8")
+            if method == "GET" and "floor-artifacts-stg" in url:
+                return 200, artifact_bytes
+            if method == "GET" and "/work/by-key/" in url:
+                return 200, json.dumps({
+                    "schema": LOOKUP_SCHEMA,
+                    "lookup_status": "admitted",
+                    "idempotency_key": "c-0123456789abcdef",
+                    "work_id": "wrk_req_return_1",
+                    "state": "done",
+                    "spec_sha256": "b" * 64,
+                    "first_operation_id": "op_req_return_1",
+                    "last_operation_id": "op_req_return_1",
+                    "resolved_rev": "deadbeef" * 5,
+                    "result_id": rid,
+                    "lookup_seq": 1,
+                }).encode("utf-8")
+            if method == "POST" and "/messages" in url:
+                # Assert result + verified artifact + delivered journal are ALL on disk BEFORE first ACK!
+                m = _re.search(rb"<MessageText>([^<]+)</MessageText>", body or b"")
+                env_obj = json.loads(base64.b64decode(m.group(1)).decode("utf-8"))
+                ack_posts.append(env_obj)
+                art_files = list(results_dir.glob("*report.txt")) if results_dir.is_dir() else []
+                saved_before_first_ack.append({
+                    "receipt_store_exists": (self.state / "exec-receipts.json").is_file(),
+                    "journal_exists": journal_path.is_file(),
+                    "artifact_exists": bool(art_files) and art_files[0].read_bytes() == artifact_bytes,
+                })
+                return 201, b""
+            raise AssertionError(f"unexpected HTTP {method} {url}")
+
+        tr._http_once = _fake_http_once
+        store = SupervisorReceiptStore(self.state / "exec-receipts.json")
+        deliveries = []
+
+        def _deliver(rcpt):
+            deliveries.append(rcpt["result_id"])
+            saved_info = fetch_and_save_receipt_artifact(transport=tr, rcpt=rcpt, dest_dir=results_dir)
+            saved_path = (saved_info.get("saved_path") or saved_info.get("path") or "") if isinstance(saved_info, dict) else str(saved_info)
+            journal_doc = {"delivered": {rcpt["result_id"]: {
+                "disposition": "accepted", "work_id": rcpt["work_id"], "worker": "w-ret-1",
+                "seq": rcpt["seq"], "target": "lead-ops", "delivered_at": 1900000300,
+                "status": rcpt["terminal_state"], "resolved_rev": rcpt["resolved_rev"],
+                "summary": rcpt["summary"], "error_code": rcpt["error_code"],
+                "client_label": rcpt["client_label"], "artifact_paths": [str(saved_path)],
+            }}}
+            journal_path.write_text(json.dumps(journal_doc, sort_keys=True), encoding="utf-8")
+            return "accepted"
+
+        with SupervisorLoop(transport=tr, store=store, owner="owner-1", supervisor_id="sup-1", generation_provider=1, deliver_fn=_deliver) as loop:
+            # Pass 1: fetches receipt, saves artifact + journal on laptop BEFORE first ACK POST.
+            s1 = loop.poll_once()
+            self.assertEqual(s1["delivered"], 1, f"s1={s1}")
+            self.assertEqual(len(ack_posts), 1)
+            self.assertEqual(ack_posts[0]["op"], "ack")
+            self.assertEqual(saved_before_first_ack, [{"receipt_store_exists": True, "journal_exists": True, "artifact_exists": True}])
+
+            # Pass 2: remote cursor confirms last_acked_seq=1 -> commits ack, 0 duplicate deliveries, 0 extra ACK POSTs.
+            remote_cursor["last_acked_seq"] = 1
+            s2 = loop.poll_once()
+            self.assertEqual(s2["acked"], [1])
+            self.assertEqual(store.last_acked_seq("owner-1", "sup-1"), 1)
+            self.assertEqual(len(deliveries), 1)
+            self.assertEqual(len(ack_posts), 1)
+
+        # Read-only fetches (1st and 2nd) find the exact same saved result & artifact with 0 new ACKs.
+        obs1 = observe_http_work(transport=tr, idempotency_key="c-0123456789abcdef", receipt_store=store, owner="owner-1", supervisor_id="sup-1", work_id="wrk_req_return_1")
+        obs2 = observe_http_work(transport=tr, idempotency_key="c-0123456789abcdef", receipt_store=store, owner="owner-1", supervisor_id="sup-1", work_id="wrk_req_return_1")
+        self.assertEqual(obs1["status"], "finished")
+        self.assertEqual(obs1, obs2)
+        saved1 = self.cf._lookup_delivered_result_for_read(self.state, worker_name="w-ret-1")
+        saved2 = self.cf._lookup_delivered_result_for_read(self.state, work_id="wrk_req_return_1")
+        self.assertEqual(saved1, saved2)
+        self.assertEqual(saved1["result_id"], rid)
+        self.assertEqual(Path(saved1["artifact_paths"][0]).read_bytes(), artifact_bytes)
+        self.assertEqual(len(ack_posts), 1)
