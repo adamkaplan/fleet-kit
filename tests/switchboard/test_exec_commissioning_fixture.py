@@ -1992,33 +1992,24 @@ class TestExecCommissioningFixture(Base):
             d.update(over)
             return types.SimpleNamespace(**d)
         captured_optins = []
-        orig_lfe = self.cf._launch_floor_exec_http
-        self.cf._launch_floor_exec_http = lambda *a, **kw: (captured_optins.append(kw.get("mandate_optin")), 0)[1]
-        try:
+        def _rel_load(st, wname):
+            p = Path(st) / "cloud" / f"{wname}.json"
+            return json.loads(p.read_text(encoding="utf-8")) if p.is_file() else None
+        with mock.patch.object(self.cf, "_launch_floor_exec_http", side_effect=lambda *a, **kw: (captured_optins.append(kw.get("mandate_optin")), 0)[1]), \
+             mock.patch.object(self.cf, "check_floor_admission", return_value=None), \
+             mock.patch.object(self.cf, "floor_who", return_value="tester"), \
+             mock.patch.dict(self.cw.H, {"build_engine": lambda _r, _n, _s: (mock.Mock(), relaunch_state, {}), "read_brief": lambda _p, _in: "brief"}), \
+             mock.patch.object(self.cw, "load_record", _rel_load):
             # (1a) Re-launch with NO approval flags -> inherits record's approval (mandate_optin is populated, never None!)
-            self.cf.launch_floor(
-                _rel_args(),
-                types.SimpleNamespace(engine=None, state=relaunch_state, config={}),
-                1900000000.0, {}, REPO_NAME, "feat/x", "brief",
-            )
+            self.cf.launch_floor(_rel_args(), mock.Mock(), lambda: 1900000000.0, lambda _s: None, REPO_NAME, "feat/x", mock.Mock())
             self.assertEqual(captured_optins, [{"mandate_id": "mnd-rel", "grant_version": 1, "mandate_repo": "acme-org/proj", "mandate_issue": 42}])
             # (1b) Re-launch with DIFFERING approval flags -> Refusal!
             with self.assertRaises(self.cf.D["Refusal"]):
-                self.cf.launch_floor(
-                    _rel_args(mandate_id="mnd-other", mandate_version=1, mandate_repo="acme-org/proj"),
-                    types.SimpleNamespace(engine=None, state=relaunch_state, config={}),
-                    1900000000.0, {}, REPO_NAME, "feat/x", "brief",
-                )
+                self.cf.launch_floor(_rel_args(mandate_id="mnd-other", mandate_version=1, mandate_repo="acme-org/proj"), mock.Mock(), lambda: 1900000000.0, lambda _s: None, REPO_NAME, "feat/x", mock.Mock())
             # (1c) Re-launch of an INCOMPLETE labelled record (missing exec_mandate_repo) -> Refusal!
             (relaunch_state / "cloud" / "w-rel.json").write_text(json.dumps(dict(existing_rec, exec_mandate_repo="")), encoding="utf-8")
             with self.assertRaises(self.cf.D["Refusal"]):
-                self.cf.launch_floor(
-                    _rel_args(),
-                    types.SimpleNamespace(engine=None, state=relaunch_state, config={}),
-                    1900000000.0, {}, REPO_NAME, "feat/x", "brief",
-                )
-        finally:
-            self.cf._launch_floor_exec_http = orig_lfe
+                self.cf.launch_floor(_rel_args(), mock.Mock(), lambda: 1900000000.0, lambda _s: None, REPO_NAME, "feat/x", mock.Mock())
 
         # Condition 1b: Complete CLI opt-in resolves cleanly even with empty env.
         ok_args = types.SimpleNamespace(mandate_id="mnd-cli-1", mandate_version=2, mandate_repo="acme-org/proj", issue=42)
