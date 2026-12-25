@@ -388,11 +388,12 @@ def _exec_result_saved(sb, state_dir, name, record):
     for ent in delivered.values():
         if not isinstance(ent, dict) or not str(ent.get("status") or "").strip():
             continue
-        if str(ent.get("worker") or "").strip() == name:
-            return True
-        if rec_wid and str(ent.get("work_id") or "").strip() == rec_wid:
-            return True
-        if rec_idem and str(ent.get("idempotency_key") or "").strip() == rec_idem:
+        if rec_wid or rec_idem:
+            if rec_wid and str(ent.get("work_id") or "").strip() == rec_wid:
+                return True
+            if rec_idem and str(ent.get("idempotency_key") or "").strip() == rec_idem:
+                return True
+        elif str(ent.get("worker") or "").strip() == name:
             return True
     return False
 
