@@ -1569,6 +1569,8 @@ class TestExecCommissioningFixture(Base):
                 "disposition": "accepted", "work_id": rcpt["work_id"], "worker": "w-ret-1",
                 "seq": rcpt["seq"], "target": "lead-ops", "delivered_at": 1900000300,
                 "status": rcpt["terminal_state"], "resolved_rev": rcpt["resolved_rev"],
+                "landed_sha": "1234567890abcdef" * 2 + "12345678",
+                "proof_satisfied": bool((rcpt.get("proof") or {}).get("satisfied", False)),
                 "summary": rcpt["summary"], "error_code": rcpt["error_code"],
                 "client_label": rcpt["client_label"], "artifact_paths": [str(saved_path)],
             }}}
@@ -1602,3 +1604,29 @@ class TestExecCommissioningFixture(Base):
         self.assertEqual(saved1["result_id"], rid)
         self.assertEqual(Path(saved1["artifact_paths"][0]).read_bytes(), artifact_bytes)
         self.assertEqual(len(ack_posts), 1)
+
+        # Verify post-retire cmd_read shows landed_sha + proof_satisfied, and missing status prints "unknown" (never "done").
+        out_ok = io.StringIO()
+        with mock.patch.dict(self.cw.H, {"state_dir_path": lambda: self.state}), \
+             mock.patch.object(self.cw, "route", lambda _w: None), \
+             redirect_stdout(out_ok):
+            rc_read = self.cw.cmd_read(types.SimpleNamespace(name="w-ret-1", limit=20), mock.Mock(), lambda: self.clock[0])
+        self.assertEqual(rc_read, self.cf.D["H"]["EXIT_OK"])
+        text_ok = out_ok.getvalue()
+        self.assertIn("floor: state done", text_ok)
+        self.assertIn("landed_sha: " + ("1234567890abcdef" * 2 + "12345678"), text_ok)
+        self.assertIn("proof_satisfied: yes", text_ok)
+        self.assertIn("saved_artifacts:", text_ok)
+
+        # Incomplete saved entry (empty status) must print "unknown", NEVER "done".
+        jdoc = json.loads(journal_path.read_text(encoding="utf-8"))
+        jdoc["delivered"]["res_incomplete"] = {"worker": "w-old-incomplete", "seq": 2, "status": "", "proof_satisfied": False}
+        journal_path.write_text(json.dumps(jdoc, sort_keys=True), encoding="utf-8")
+        out_unk = io.StringIO()
+        with mock.patch.dict(self.cw.H, {"state_dir_path": lambda: self.state}), \
+             mock.patch.object(self.cw, "route", lambda _w: None), \
+             redirect_stdout(out_unk):
+            self.cw.cmd_read(types.SimpleNamespace(name="w-old-incomplete", limit=20), mock.Mock(), lambda: self.clock[0])
+        self.assertIn("floor: state unknown", out_unk.getvalue())
+        self.assertIn("proof_satisfied: no", out_unk.getvalue())
+        self.assertNotIn("floor: state done", out_unk.getvalue())

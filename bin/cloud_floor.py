@@ -1507,11 +1507,23 @@ def _read_floor(args, record):
         if obs.get("error_code"):
             print(scrub("error: " + str(obs["error_code"]), 4000))
         rcpt = obs.get("receipt")
-        if isinstance(rcpt, dict) and rcpt.get("artifacts"):
-            print("artifacts: " + scrub(json.dumps(rcpt["artifacts"], sort_keys=True), 4000))
+        if isinstance(rcpt, dict):
+            proof_obj = rcpt.get("proof") if isinstance(rcpt.get("proof"), dict) else {}
+            if proof_obj.get("landed_sha"):
+                print(scrub("landed_sha: " + str(proof_obj["landed_sha"]), 200))
+            if "satisfied" in proof_obj:
+                print("proof_satisfied: " + ("yes" if proof_obj.get("satisfied") else "no"))
+            if rcpt.get("artifacts"):
+                print("artifacts: " + scrub(json.dumps(rcpt["artifacts"], sort_keys=True), 4000))
         saved = _lookup_delivered_result_for_read(D["H"]["state_dir_path"](), worker_name=args.name, work_id=str(record.get("work_id") or obs.get("work_id") or ""))
-        if isinstance(saved, dict) and saved.get("artifact_paths"):
-            print("saved_artifacts: " + scrub(json.dumps(saved["artifact_paths"]), 4000))
+        if isinstance(saved, dict):
+            if not (isinstance(rcpt, dict) and isinstance(rcpt.get("proof"), dict)):
+                if saved.get("landed_sha"):
+                    print(scrub("landed_sha: " + str(saved["landed_sha"]), 200))
+                if "proof_satisfied" in saved:
+                    print("proof_satisfied: " + ("yes" if saved.get("proof_satisfied") else "no"))
+            if saved.get("artifact_paths"):
+                print("saved_artifacts: " + scrub(json.dumps(saved["artifact_paths"]), 4000))
         return D["H"]["EXIT_OK"]
     require_legacy_floor_record(record, "read/observe", args.name)
     limit = max(1, min(int(args.limit), 200))
@@ -3944,6 +3956,7 @@ class ExecSupervisorRunner:
 
             # Persist delivered journal FIRST so an OSError on pending_art_doc never causes duplicate wakes.
             now_s = int(time.time())
+            proof_obj = rcpt.get("proof") if isinstance(rcpt.get("proof"), dict) else {}
             journal_doc["delivered"][rid] = {
                 "disposition": disp,
                 "work_id": str(rcpt.get("work_id") or ""),
@@ -3953,6 +3966,8 @@ class ExecSupervisorRunner:
                 "delivered_at": now_s,
                 "status": str(rcpt.get("terminal_state") or ""),
                 "resolved_rev": str(rcpt.get("resolved_rev") or ""),
+                "landed_sha": str(proof_obj.get("landed_sha") or ""),
+                "proof_satisfied": bool(proof_obj.get("satisfied", False)),
                 "summary": str(rcpt.get("summary") or ""),
                 "error_code": str(rcpt.get("error_code") or ""),
                 "client_label": str(rcpt.get("client_label") or ""),
@@ -4383,7 +4398,11 @@ def bind(namespace):
                 return D["H"]["EXIT_OK"]
             saved = _lookup_delivered_result_for_read(state, worker_name=args.name)
             if isinstance(saved, dict):
-                print(scrub("floor: state %s, resolved_rev %s" % (saved.get("status") or "done", saved.get("resolved_rev") or "")))
+                print(scrub("floor: state %s, resolved_rev %s" % (saved.get("status") or "unknown", saved.get("resolved_rev") or "")))
+                if saved.get("landed_sha"):
+                    print(scrub("landed_sha: " + str(saved["landed_sha"]), 200))
+                if "proof_satisfied" in saved:
+                    print("proof_satisfied: " + ("yes" if saved.get("proof_satisfied") else "no"))
                 if saved.get("summary"):
                     print(scrub("summary: " + str(saved["summary"]), 4000))
                 if saved.get("error_code"):
