@@ -3401,7 +3401,7 @@ class TestExecCommissioningFixture(Base):
             t = ExecQueueBlobTransport(
                 queue_url="https://example.queue.core.windows.net/cmd-f1-fleet",
                 blob_url="https://example.blob.core.windows.net/floor-f1-fleet",
-                azure_token_provider=kw.get("azure_token_provider") or (lambda: "tok"),
+                azure_token_provider=lambda: "tok-test",
                 timeout_s=float(kw.get("timeout_s") or 5.0),
                 max_retries=0,
             )
