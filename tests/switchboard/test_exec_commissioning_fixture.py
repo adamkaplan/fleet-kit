@@ -1996,6 +1996,7 @@ class TestExecCommissioningFixture(Base):
             p = Path(st) / "cloud" / f"{wname}.json"
             return json.loads(p.read_text(encoding="utf-8")) if p.is_file() else None
         with mock.patch.dict(os.environ, {"CW_ALLOWED_REPOS": REPO_NAME}, clear=False), \
+             mock.patch.object(self.cf, "_ensure_floor_settings", return_value={"CW_ALLOWED_REPOS": REPO_NAME}), \
              mock.patch.object(self.cf, "_launch_floor_exec_http", side_effect=lambda *a, **kw: (captured_optins.append(kw.get("mandate_optin")), 0)[1]), \
              mock.patch.object(self.cf, "check_floor_admission", return_value=None), \
              mock.patch.object(self.cf, "floor_who", return_value="tester"), \
