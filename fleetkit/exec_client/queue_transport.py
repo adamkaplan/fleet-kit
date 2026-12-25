@@ -30,6 +30,7 @@ import re
 import socket
 import ssl
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -133,13 +134,28 @@ def default_azure_storage_token_provider(
     azure_config_dir: str | None = None,
     timeout_s: float = 15.0,
     runner: Callable = subprocess.run,
+    refresh_margin_s: float = 300.0,
+    clock: Callable[[], float] = time.time,
 ) -> Callable[[], str]:
-    """Return a callable fetching a fresh Azure AD storage bearer token via `az account get-access-token`.
+    """Return a callable fetching an Azure AD storage bearer token via `az account get-access-token`,
+    reusing it strictly in memory until `refresh_margin_s` seconds before expiry.
 
     Never invokes `az login`, never caches tokens on disk, and fails closed with
     `TransportError("azure_login_expired", ...)` when the owner's sign-in is missing or expired.
     """
+    lock = threading.Lock()
+    cache: list = [None, 0.0]  # [token, expires_at_epoch]
+
+    def _invalidate() -> None:
+        with lock:
+            cache[0] = None
+            cache[1] = 0.0
+
     def _fetch() -> str:
+        now = float(clock())
+        with lock:
+            if cache[0] and now < (cache[1] - float(refresh_margin_s)):
+                return cache[0]
         env = dict(os.environ)
         cfg = (azure_config_dir or env.get("CW_AZURE_CONFIG_DIR") or "").strip()
         if cfg:
@@ -150,10 +166,8 @@ def default_azure_storage_token_provider(
             "get-access-token",
             "--resource",
             AZURE_STORAGE_RESOURCE,
-            "--query",
-            "accessToken",
-            "-o",
-            "tsv",
+            "--output",
+            "json",
         ]
         try:
             done = runner(argv, env=env, capture_output=True, text=True, timeout=timeout_s)
@@ -167,14 +181,34 @@ def default_azure_storage_token_provider(
                 "azure_login_expired",
                 "Azure sign-in expired or unavailable; run az login to fetch the full artifact",
             )
-        tok = (done.stdout or "").strip()
+        raw_out = (done.stdout or "").strip()
+        tok = ""
+        expires_at = float(clock()) + 600.0  # conservative fallback if expires_on absent
+        if raw_out.startswith("{"):
+            try:
+                parsed = json.loads(raw_out)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict):
+                tok = str(parsed.get("accessToken") or "").strip()
+                exp_val = parsed.get("expires_on")
+                if isinstance(exp_val, (int, float)) and not isinstance(exp_val, bool) and exp_val > 0:
+                    expires_at = float(exp_val)
+                elif isinstance(exp_val, str) and exp_val.strip().isdigit():
+                    expires_at = float(int(exp_val.strip()))
+        else:
+            tok = raw_out
         if not tok or any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in tok):
             raise TransportError(
                 "azure_login_expired",
                 "Azure sign-in returned an empty or invalid token; run az login to fetch the full artifact",
             )
+        with lock:
+            cache[0] = tok
+            cache[1] = expires_at
         return tok
 
+    _fetch.invalidate = _invalidate  # type: ignore[attr-defined]
     return _fetch
 
 
@@ -239,6 +273,8 @@ def _bucket_prefixes_after(after_seq: int) -> list[str]:
 
 class ExecQueueBlobTransport:
     """Thin Azure Queue + Blob transport implementing the `SupervisorLoop` & `ExecHttpClient` interface."""
+
+    _supports_incremental_fetch = True
 
     def __init__(
         self,
@@ -605,6 +641,7 @@ class ExecQueueBlobTransport:
                 "updated_epoch_s": 0,
             }
         if status in (401, 403) and used_bearer:
+            self._invalidate_azure_token()
             raise TransportError("azure_login_expired", "Azure sign-in expired or unauthorized for ack cursor; run az login", status_code=status)
         if status != 200:
             raise TransportError("transport_http_error", f"ack cursor fetch failed with HTTP {status}", status_code=status)
@@ -634,6 +671,7 @@ class ExecQueueBlobTransport:
                 status, raw = self._http_idempotent("GET", url, headers=hdrs)
                 pages_used += 1
                 if status in (401, 403) and used_bearer:
+                    self._invalidate_azure_token()
                     raise TransportError("azure_login_expired", "Azure sign-in expired or unauthorized for blob list; run az login", status_code=status)
                 if status != 200:
                     raise TransportError("transport_http_error", f"blob list failed with HTTP {status}", status_code=status)
@@ -656,19 +694,42 @@ class ExecQueueBlobTransport:
         hdrs["Accept"] = "application/json"
         status, raw = self._http_idempotent("GET", url, headers=hdrs)
         if status in (401, 403) and used_bearer:
+            self._invalidate_azure_token()
             raise TransportError("azure_login_expired", "Azure sign-in expired or unauthorized for receipt blob; run az login", status_code=status)
         if status != 200:
             raise TransportError("not_found" if status == 404 else "transport_http_error", f"receipt blob fetch failed with HTTP {status}", status_code=status)
         return raw
 
-    def fetch_pending_receipts_with_quarantine(self, *, supervisor_id: str | None = None) -> tuple[list[dict], list[dict]]:
-        """Read cursor, list receipts AFTER `last_acked_seq`, propagate `TransportError`, quarantine only `CodecError`."""
+    def _invalidate_azure_token(self) -> None:
+        inv = getattr(self._azure_token_provider, "invalidate", None)
+        if callable(inv):
+            inv()
+
+    def fetch_pending_receipts_with_quarantine(
+        self,
+        *,
+        supervisor_id: str | None = None,
+        after_seq: int | None = None,
+        skip_seqs: set[int] | frozenset[int] | None = None,
+        max_fetch: int | None = None,
+    ) -> tuple[list[dict], list[dict]]:
+        """Read cursor (unless `after_seq` is already known), list receipts AFTER `last_acked_seq`,
+        skip any `seq` already persisted locally in `skip_seqs`, fetch up to `max_fetch` new receipts
+        in ascending `seq` order, propagate `TransportError`, quarantine only `CodecError`."""
         sup = validate_supervisor_id(supervisor_id)
-        cursor = self.read_ack_cursor(sup)
-        seqs = self.list_receipt_seqs_after(sup, after_seq=int(cursor["last_acked_seq"]))
+        if after_seq is None:
+            cursor = self.read_ack_cursor(sup)
+            eff_after_seq = int(cursor["last_acked_seq"])
+        else:
+            eff_after_seq = int(after_seq)
+        seqs = self.list_receipt_seqs_after(sup, after_seq=eff_after_seq)
+        skip = skip_seqs or ()
+        to_fetch = [s for s in seqs if s not in skip]
+        if max_fetch is not None and max_fetch >= 0:
+            to_fetch = to_fetch[:int(max_fetch)]
         valid: list[dict] = []
         quarantined: list[dict] = []
-        for idx, seq in enumerate(seqs):
+        for idx, seq in enumerate(to_fetch):
             # Sign-in or network errors propagate to stop the pass with one clear message.
             raw = self._fetch_receipt_blob_raw(sup, seq)
             try:
@@ -757,6 +818,7 @@ class ExecQueueBlobTransport:
         }
         status, raw = self._http_idempotent("GET", url, headers=hdrs, max_response_bytes=limit)
         if status in (401, 403):
+            self._invalidate_azure_token()
             raise TransportError(
                 "azure_login_expired",
                 "Azure sign-in expired or unauthorized for artifact blob; run az login to fetch the full artifact",
