@@ -371,6 +371,32 @@ def _load_unseen_record(sb, state_dir, name, engine=None):
         return {}
 
 
+def _exec_result_saved(sb, state_dir, name, record):
+    """True when `<state_dir>/exec-delivered-results.json` holds a saved final result for `name` (or its `work_id`/`exec_idempotency_key`)."""
+    if not state_dir:
+        return False
+    try:
+        with open(os.path.join(state_dir, "exec-delivered-results.json"), "r", encoding="utf-8") as handle:
+            doc = sb.parse_bounded(handle.read(2 * 1024 * 1024))
+    except Exception:
+        return False
+    delivered = doc.get("delivered") if isinstance(doc, dict) else None
+    if not isinstance(delivered, dict):
+        return False
+    rec_wid = str((record or {}).get("work_id") or "").strip()
+    rec_idem = str((record or {}).get("exec_idempotency_key") or "").strip()
+    for ent in delivered.values():
+        if not isinstance(ent, dict) or not str(ent.get("status") or "").strip():
+            continue
+        if str(ent.get("worker") or "").strip() == name:
+            return True
+        if rec_wid and str(ent.get("work_id") or "").strip() == rec_wid:
+            return True
+        if rec_idem and str(ent.get("idempotency_key") or "").strip() == rec_idem:
+            return True
+    return False
+
+
 def _losses(state, sb, engine, alive, now, records, state_dir=None):
     _sanitize(state)
     out = []
@@ -391,7 +417,11 @@ def _losses(state, sb, engine, alive, now, records, state_dir=None):
             state.setdefault("stop", {})[name] = now
             continue
         record = records.get(name) or _load_unseen_record(sb, state_dir, name, engine)
-        if record.get("backend") == "floor" and (record.get("stopped_audited") or getattr(sb, "floor_session_finished", lambda *a: False)(name, record)):
+        if record.get("backend") == "floor" and (
+            record.get("stopped_audited")
+            or getattr(sb, "floor_session_finished", lambda *a: False)(name, record)
+            or _exec_result_saved(sb, state_dir, name, record)
+        ):
             state.setdefault("stop", {})[name] = now   # Floor says the session ended: it is no lost pod
             continue
         loss = {"key": "pod_no_stop:%s:%s" % (name, c["at"]), "kind": "pod_no_stop", "name": name, "ask": _ask_of(name, record),

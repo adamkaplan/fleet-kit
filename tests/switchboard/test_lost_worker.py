@@ -132,6 +132,16 @@ def scenarios(mod):
     line(r.launcher, ts=stamp(NOW - 40), worker="w2", runtime_id="pod/w2", action="report", ok=True, reason="")
     check("S5 clean", r.passes() == [] and r.engine.sent == [])
 
+    r = Rig(mod)   # #2626: a Floor generic-exec worker with a saved final result in exec-delivered-results.json is finished (no pod_no_stop); one without still alerts
+    r.created("fw-done")
+    r.records["fw-done"] = {"worker": "fw-done", "backend": "floor", "exec_transport": "queue", "work_id": "wrk_done_1", "reports_to": "lane-a"}
+    r.created("fw-missing")
+    r.records["fw-missing"] = {"worker": "fw-missing", "backend": "floor", "exec_transport": "queue", "work_id": "wrk_miss_1", "reports_to": "lane-a"}
+    with open(os.path.join(r.dir, "exec-delivered-results.json"), "w", encoding="utf-8") as fh:
+        json.dump({"delivered": {"res_done_1": {"worker": "fw-done", "work_id": "wrk_done_1", "status": "done", "notice_sent": True}}}, fh)
+    got_fw = r.passes()
+    check("S5d saved exec result suppresses pod_no_stop", [x["name"] for x in got_fw] == ["fw-missing"])
+
     r = Rig(mod)   # S5b: work already done (final text says so), pod ends at the hard limit with pushed false: a clean end, not a loss
     r.created("w3")
     line(r.launcher, ts=stamp(NOW - 40), worker="w3", runtime_id="pod/w3", action="report", ok=True, reason="work done: PRs already open, nothing new to push")
