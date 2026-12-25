@@ -448,7 +448,7 @@ def observe_http_work(
         "result_id": result_id,
         "receipt": receipt,
         "lookup": lookup,
-        "error_code": lookup_error or (str(receipt.get("error_code") or "") if receipt else ""),
+        "error_code": lookup_error or (str(receipt.get("error_code") or "") if receipt else "") or (str(lookup.get("error_code") or "") if isinstance(lookup, dict) else ""),
         "summary": str(receipt.get("summary") or "") if receipt else "",
     }
 

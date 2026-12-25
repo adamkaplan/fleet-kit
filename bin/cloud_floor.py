@@ -887,7 +887,35 @@ def _prune_acked_exec_specs(state, acked_work_ids):
     except (FloorError, OSError, ValueError):
         pass
 
-def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base, who, session_id, existing, brief, pclass, exec_mode="http"):
+def _resolve_launch_mandate_optin(args, env=None):
+    """Resolve per-launch mandate opt-in from CLI flags (--mandate-id, --mandate-version, --mandate-repo)
+    or env (CW_MANDATE_ID, CW_MANDATE_GRANT_VERSION, CW_MANDATE_ISSUE_REPO).
+    Returns (opted_in: bool, mandate_id: str, grant_version: int, mandate_repo: str).
+    If ANY approval flag/id is named without a valid version, repo (owner/repo), or --issue,
+    raises Refusal (rc 2, nothing sent; NEVER falls back to legacy)."""
+    src = env_of() if env is None else env
+    cli_id = getattr(args, "mandate_id", None)
+    cli_ver = getattr(args, "mandate_version", None)
+    cli_repo = getattr(args, "mandate_repo", None)
+    env_id = (src.get("CW_MANDATE_ID") or "").strip()
+    env_ver_raw = (src.get("CW_MANDATE_GRANT_VERSION") or "").strip()
+    env_repo = (src.get("CW_MANDATE_ISSUE_REPO") or "").strip()
+    any_named = any(x is not None and str(x).strip() != "" for x in (cli_id, cli_ver, cli_repo)) or bool(env_id)
+    if not any_named:
+        return False, "", 0, ""
+    mid = str(cli_id if cli_id is not None else env_id).strip()
+    ver_val = cli_ver if cli_ver is not None else (int(env_ver_raw) if env_ver_raw.isdigit() else 0)
+    mrepo = str(cli_repo if cli_repo is not None else env_repo).strip()
+    issue_val = getattr(args, "issue", None)
+    issue_ok = isinstance(issue_val, int) and not isinstance(issue_val, bool) and issue_val > 0
+    if not mid or isinstance(ver_val, bool) or not isinstance(ver_val, int) or ver_val <= 0 or "/" not in mrepo or not issue_ok:
+        raise D["Refusal"](
+            "refused: incomplete approval opt-in (requires --mandate-id, --mandate-version >= 1, --mandate-repo owner/repo, and --issue); nothing was sent"
+        )
+    return True, mid, int(ver_val), mrepo
+
+
+def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base, who, session_id, existing, brief, pclass, exec_mode="http", mandate_optin=None):
     """Opt-in generic execution launch (`CW_FLOOR_EXEC_HTTP=1` or `CW_FLOOR_EXEC_QUEUE=1`): check existing, verify kernel, translate role, submit/reconcile durably, write cloud record."""
     from fleetkit.core.kernel_client import KernelError
     from fleetkit.exec_client import CodecError, ExecHttpClient, RoleCatalogError, SubmissionStore, TransportError, resolve_role
@@ -1063,8 +1091,11 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
 
     _verify_exec_kernel()
     token_provider, auth_scheme = (_exec_http_token_and_scheme() if exec_mode == "http" else (None, "bearer"))
+    transport_env = dict(env_of())
+    if exec_mode == "queue" and not (transport_env.get("CW_FLOOR_EXEC_QUEUE") or "").strip():
+        transport_env["CW_FLOOR_EXEC_QUEUE"] = "1"
     try:
-        exec_transport = build_exec_transport(token_provider=token_provider, auth_scheme=auth_scheme, env=env_of())
+        exec_transport = build_exec_transport(token_provider=token_provider, auth_scheme=auth_scheme, env=transport_env)
     except (TransportError, CodecError) as err:
         raise D["Refusal"]("refused: generic execution transport misconfigured (%s); nothing was sent" % scrub(err, 120)) from None
 
@@ -1076,7 +1107,7 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
     refusal_meta = None
     prepared_admission = None
 
-    mandate_required_by_env = (env_of().get("CW_FLOOR_REQUIRE_MANDATE") or "").strip().lower() in ("1", "true", "yes")
+    mandate_required_by_env = (env_of().get("CW_FLOOR_REQUIRE_MANDATE") or "").strip().lower() in ("1", "true", "yes") or bool(mandate_optin)
     mandate_meta = {}
     if (COMMISSION_FACTS_PROVIDER is not None or mandate_required_by_env) and (cur is None or cur.get("state") == "not_submitted"):
         from fleetkit.exec_client.kernel import decide_commission_check, decide_mandate_commission
@@ -1103,11 +1134,16 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
             if COMMISSION_FACTS_PROVIDER is not None:
                 raw_facts = COMMISSION_FACTS_PROVIDER(name, repo, spec) or {}
             else:
-                m_repo = (env_of().get("CW_MANDATE_ISSUE_REPO") or repo or "").strip()
+                if isinstance(mandate_optin, dict):
+                    m_repo = str(mandate_optin.get("mandate_repo") or "").strip()
+                    m_id = str(mandate_optin.get("mandate_id") or "").strip()
+                    m_ver = int(mandate_optin.get("grant_version") or 0)
+                else:
+                    m_repo = (env_of().get("CW_MANDATE_ISSUE_REPO") or repo or "").strip()
+                    m_id = (env_of().get("CW_MANDATE_ID") or "").strip()
+                    m_ver_s = (env_of().get("CW_MANDATE_GRANT_VERSION") or "0").strip()
+                    m_ver = int(m_ver_s) if m_ver_s.isdigit() else 0
                 m_issue = int(getattr(args, "issue", None) or 0)
-                m_id = (env_of().get("CW_MANDATE_ID") or "").strip()
-                m_ver_s = (env_of().get("CW_MANDATE_GRANT_VERSION") or "0").strip()
-                m_ver = int(m_ver_s) if m_ver_s.isdigit() else 0
                 raw_facts = build_github_mandate_facts(
                     m_repo,
                     m_issue,
@@ -1296,9 +1332,17 @@ def launch_floor(args, runner, now, reserve, repo, branch, inner):
     session_id = existing.get("session") if existing else None
     session_id = session_id if isinstance(session_id, str) and session_id else session_key(who, name, repo)
     base = getattr(args, "base", None) or "main"
+    opted_in, opt_mid, opt_ver, opt_repo = _resolve_launch_mandate_optin(args, env_of())
+    mandate_optin = {"mandate_id": opt_mid, "grant_version": opt_ver, "mandate_repo": opt_repo} if opted_in else None
     exec_mode = exec_transport_mode()
+    if opted_in and exec_mode == "legacy":
+        exec_mode = "queue"
+    if existing is not None and is_exec_http(existing) and exec_mode == "legacy":
+        # A re-launch of a mandate-opted-in job stays on the new path (never falls back to legacy).
+        if existing.get("exec_client_label") or existing.get("exec_mandate_repo"):
+            exec_mode = str(existing.get("exec_transport") or "queue")
     if exec_mode in ("http", "queue"):
-        return _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base, who, session_id, existing, brief, pclass, exec_mode=exec_mode)
+        return _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base, who, session_id, existing, brief, pclass, exec_mode=exec_mode, mandate_optin=mandate_optin)
     if existing is not None and is_exec_http(existing):
         raise D["Refusal"]("refused: worker %s already exists on exec_transport=%s; cannot relaunch with CW_FLOOR_EXEC_HTTP/CW_FLOOR_EXEC_QUEUE off; nothing was sent" % (name, existing.get("exec_transport")))
     mode = verify_mode(args, brief)
@@ -1439,12 +1483,16 @@ def _ensure_floor_settings(env=None):
     return env
 
 
-def _exec_http_lifecycle_transport(env=None):
-    """Build `(transport, SupervisorReceiptStore|None, owner, supervisor_id)` when `CW_FLOOR_EXEC_HTTP` or `CW_FLOOR_EXEC_QUEUE` is on."""
+def _exec_http_lifecycle_transport(env=None, record_mode=None):
+    """Build `(transport, SupervisorReceiptStore|None, owner, supervisor_id)` when `CW_FLOOR_EXEC_HTTP` / `CW_FLOOR_EXEC_QUEUE` is on
+    or when reading/retiring a per-launch mandate record whose own `exec_transport` is `queue`/`http`."""
     from fleetkit.exec_client import SupervisorReceiptStore
     from fleetkit.exec_client.floor_adapter import build_exec_transport, resolve_exec_transport_mode
-    source = _ensure_floor_settings(env)
+    source = dict(_ensure_floor_settings(env))
     mode = resolve_exec_transport_mode(source)
+    if mode == "legacy" and record_mode in ("queue", "http"):
+        source["CW_FLOOR_EXEC_QUEUE" if record_mode == "queue" else "CW_FLOOR_EXEC_HTTP"] = "1"
+        mode = record_mode
     token_provider, auth_scheme = (_exec_http_token_and_scheme(source) if mode == "http" else (None, "bearer"))
     tr = build_exec_transport(token_provider=token_provider, auth_scheme=auth_scheme, env=source)
     owner, supervisor_id = _exec_supervisor_identity(source)
@@ -1488,9 +1536,10 @@ def _read_floor(args, record):
         from fleetkit.exec_client import CodecError, TransportError, observe_http_work
         from fleetkit.exec_client.floor_adapter import resolve_exec_transport_mode
         try:
-            if resolve_exec_transport_mode(_ensure_floor_settings()) == "legacy":
+            rec_mode = str(record.get("exec_transport") or "") if (record.get("exec_client_label") or record.get("exec_mandate_repo")) else None
+            if resolve_exec_transport_mode(_ensure_floor_settings()) == "legacy" and not rec_mode:
                 require_legacy_floor_record(record, "read/observe", args.name)
-            tr, sup_store, owner, supervisor_id = _exec_http_lifecycle_transport()
+            tr, sup_store, owner, supervisor_id = _exec_http_lifecycle_transport(record_mode=rec_mode)
             obs = observe_http_work(
                 transport=tr,
                 idempotency_key=str(record.get("exec_idempotency_key") or ""),
@@ -3779,7 +3828,13 @@ class ExecSupervisorRunner:
             print("exec_supervisor: %s" % scrub(err, 160), file=sys.stderr)
             return {"enabled": True, "error": err.code, "delivered": 0, "acked": []}
         if mode == "legacy":
-            return {"enabled": False}
+            # Condition 3: Keep polling automatically whenever any per-launch exec record is still
+            # active (not yet saved AND ACK-confirmed by the cursor, including after a restart).
+            if self._has_active_exec_works():
+                source = dict(source, CW_FLOOR_EXEC_QUEUE="1")
+                mode = "queue"
+            else:
+                return {"enabled": False}
         if not self.supervisor_id:
             print("exec_supervisor: supervisor_id is not configured (set CW_FLOOR_EXEC_SUPERVISOR_ID or CW_FLOOR_CALLER)", file=sys.stderr)
             return {"enabled": True, "error": "missing_supervisor_id", "delivered": 0, "acked": []}
@@ -4216,38 +4271,181 @@ class ExecSupervisorRunner:
             self._report_disabled(engine, "stale_supervisor_generation")
             summary["disabled"] = True
             summary["reason"] = self._disabled_reason
-        # Step 4: Reconcile active mandate-bound Floor jobs against governance approval events
+        # Step 4: Detect Floor-rejected queued admissions (no receipt) via lookup -> save first,
+        # wake requester once, stop polling, send ZERO ACKs.
+        if time.monotonic() < tick_deadline:
+            summary["rejected_admissions"] = self._reconcile_rejected_admissions(exec_transport, engine, tick_deadline=tick_deadline)
+        # Step 5: Reconcile active mandate-bound Floor jobs against governance approval events
         # and retry Floor cancellation until Floor confirms terminal state.
         if time.monotonic() < tick_deadline:
             summary["mandate_reconciled"] = self._reconcile_mandate_works(exec_transport, source, int(time.time()), tick_deadline=tick_deadline, engine=engine)
         summary["enabled"] = True
         return summary
 
-    def _reconcile_mandate_works(self, exec_transport, source, now_epoch_s, *, tick_deadline=None, gh_runner=None, engine=None, min_poll_gap_s=_MANDATE_ISSUE_POLL_MIN_GAP_S, monotonic_fn=None):
-        """Scan active exec_transport=http/queue records carrying an approval client_label and drive
-        compiled-Lean `exec.mandate_running_action` + Floor cancel retries.
-        Off by default unless MANDATE_EVENTS_PROVIDER, CW_FLOOR_REQUIRE_MANDATE=1, or CW_MANDATE_COMMENTS_FILE is set.
-        - Skips records that already have a confirmed terminal result in exec-delivered-results.json.
-        - Reads each (mandate_repo, mandate_issue) at most once per tick and at most once per `min_poll_gap_s` (30s).
-        - Per-job comment-read failures are isolated and bounded so one failed read never slows or blocks other jobs."""
-        provider = MANDATE_EVENTS_PROVIDER
-        comments_file = (source.get("CW_MANDATE_COMMENTS_FILE") or "").strip()
-        gh_mandate_on = (source.get("CW_FLOOR_REQUIRE_MANDATE") or "").strip().lower() in ("1", "true", "yes")
-        if provider is None and not comments_file and not gh_mandate_on:
-            return []
+    def _reconcile_rejected_admissions(self, exec_transport, engine=None, *, tick_deadline=None):
+        """Check queued exec records for Floor-side admission rejections (`lookup_status='rejected'`,
+        no receipt). Saves the rejection in exec-delivered-results.json BEFORE waking the requester
+        once with the typed reason, marks the record terminal so polling stops, sends ZERO ACKs,
+        and never resends or sends a second notice after a restart."""
+        from fleetkit.exec_client import observe_http_work
         records_dir = os.path.join(self.state_dir, "cloud")
         if not os.path.isdir(records_dir):
             return []
-        # Collect already-confirmed terminal work_ids ONLY (never worker names, which get reused;
-        # never 'indeterminate', which may still be running) so finished jobs are not polled again.
-        terminal_work_ids = set()
+        journal_doc, journal_path = self._load_delivered_journal()
+        cos_agent = (D["H"].get("COS_AGENT") if isinstance(D["H"], dict) else None) or "chief-of-staff"
+        noticed = []
+        for fname in sorted(os.listdir(records_dir)):
+            if tick_deadline is not None and time.monotonic() >= tick_deadline:
+                break
+            if not fname.endswith(".json"):
+                continue
+            rpath = os.path.join(records_dir, fname)
+            rec = _read_safe_json_obj(rpath, max_bytes=65536)
+            if not isinstance(rec, dict) or not is_exec_http(rec):
+                continue
+            if str(rec.get("exec_cancel_state") or "") in ("cancelled", "terminal_preserved"):
+                continue
+            idem_key = str(rec.get("exec_idempotency_key") or "").strip()
+            if not idem_key:
+                continue
+            rej_key = "rejected:" + idem_key
+            if rej_key in journal_doc["delivered"]:
+                continue
+            try:
+                obs = observe_http_work(
+                    transport=exec_transport,
+                    idempotency_key=idem_key,
+                    work_id=str(rec.get("work_id") or ""),
+                )
+            except Exception:
+                continue
+            if obs.get("status") != "rejected" or not obs.get("is_terminal") or obs.get("receipt") is not None:
+                continue
+            err_code = str(obs.get("error_code") or "rejected")
+            worker_name = str(rec.get("worker") or fname[:-5])
+            target = str(rec.get("reports_to") or "").strip() or cos_agent
+            # 1) Save durably BEFORE waking requester so a crash/restart never sends a second notice.
+            journal_doc["delivered"][rej_key] = {
+                "disposition": "rejected",
+                "work_id": "",
+                "idempotency_key": idem_key,
+                "worker": worker_name,
+                "seq": 0,
+                "target": target,
+                "delivered_at": int(time.time()),
+                "status": "rejected",
+                "resolved_rev": str(obs.get("resolved_rev") or ""),
+                "landed_sha": "",
+                "proof_satisfied": False,
+                "summary": "",
+                "error_code": err_code,
+                "client_label": str(rec.get("exec_client_label") or ""),
+                "artifact_paths": [],
+            }
+            try:
+                self._save_delivered_journal(journal_doc, journal_path)
+            except OSError:
+                journal_doc["delivered"].pop(rej_key, None)
+                continue
+            # 2) Mark record terminal so polling stops immediately (also across restarts).
+            try:
+                rec["exec_cancel_state"] = "terminal_preserved"
+                _write_private(rpath, json.dumps(rec, sort_keys=True))
+            except OSError:
+                pass
+            # 3) Wake requester once with typed reason (NO ACK sent — there is no receipt or seq).
+            if engine is not None and hasattr(engine, "send"):
+                try:
+                    engine.send(
+                        "switchboard",
+                        target,
+                        "[floor rejected] worker=%s: Floor rejected admission (%s); nothing was resent" % (scrub(worker_name, 48), scrub(err_code, 80)),
+                        issue=rec.get("exec_mandate_issue") or rec.get("issue"),
+                        repo=rec.get("exec_mandate_repo") or rec.get("repo"),
+                    )
+                except Exception:
+                    pass
+            noticed.append({"worker": worker_name, "idempotency_key": idem_key, "error_code": err_code})
+        return noticed
+
+    def _confirmed_acked_work_ids(self):
+        """Return the set of work_ids whose terminal result is BOTH saved locally in
+        exec-delivered-results.json AND ACK-confirmed by the remote cursor (seq <= last_acked_seq)."""
+        from fleetkit.exec_client import SupervisorReceiptStore
+        store_path = os.path.join(self.state_dir, EXEC_SUPERVISOR_RECEIPTS_FILENAME)
+        confirmed_seq = 0
+        if os.path.isfile(store_path):
+            try:
+                confirmed_seq = int(SupervisorReceiptStore(store_path).last_acked_seq(self.owner, self.supervisor_id) or 0)
+            except Exception:
+                confirmed_seq = 0
+        confirmed_wids = set()
         delivered_doc = _read_safe_json_obj(os.path.join(self.state_dir, "exec-delivered-results.json"), max_bytes=2 * 1024 * 1024)
         if isinstance(delivered_doc, dict) and isinstance(delivered_doc.get("delivered"), dict):
             for ent in delivered_doc["delivered"].values():
                 if isinstance(ent, dict) and str(ent.get("status") or "") in _TERMINAL_DELIVERED_STATES:
                     wid_done = str(ent.get("work_id") or "").strip()
-                    if wid_done:
-                        terminal_work_ids.add(wid_done)
+                    seq_done = int(ent.get("seq") or 0)
+                    if wid_done and seq_done > 0 and (confirmed_seq == 0 or seq_done <= confirmed_seq):
+                        if confirmed_seq > 0:
+                            confirmed_wids.add(wid_done)
+        return confirmed_wids
+
+    def _has_active_exec_works(self):
+        """True iff at least one exec_transport=queue/http record is not yet saved AND ACK-confirmed
+        (or an unacked receipt remains in SupervisorReceiptStore), including after a restart."""
+        from fleetkit.exec_client import SupervisorReceiptStore
+        store_path = os.path.join(self.state_dir, EXEC_SUPERVISOR_RECEIPTS_FILENAME)
+        if os.path.isfile(store_path):
+            try:
+                if SupervisorReceiptStore(store_path).pending_entries(self.owner, self.supervisor_id):
+                    return True
+            except Exception:
+                pass
+        records_dir = os.path.join(self.state_dir, "cloud")
+        if not os.path.isdir(records_dir):
+            return False
+        confirmed_wids = self._confirmed_acked_work_ids()
+        for fname in os.listdir(records_dir):
+            if not fname.endswith(".json"):
+                continue
+            rec = _read_safe_json_obj(os.path.join(records_dir, fname), max_bytes=65536)
+            if not isinstance(rec, dict) or not is_exec_http(rec):
+                continue
+            if str(rec.get("exec_cancel_state") or "") in ("cancelled", "terminal_preserved"):
+                continue
+            rec_wid = str(rec.get("work_id") or "").strip()
+            if rec_wid and rec_wid in confirmed_wids:
+                continue
+            return True
+        return False
+
+    def _reconcile_mandate_works(self, exec_transport, source, now_epoch_s, *, tick_deadline=None, gh_runner=None, engine=None, min_poll_gap_s=_MANDATE_ISSUE_POLL_MIN_GAP_S, monotonic_fn=None):
+        """Scan active exec_transport=http/queue records carrying an approval client_label and drive
+        compiled-Lean `exec.mandate_running_action` + Floor cancel retries.
+        Decides PER RECORD (label + approval issue), so per-launch mandate jobs are watched even when
+        CW_FLOOR_REQUIRE_MANDATE is unset globally.
+        - Skips records ONLY when their work_id has a saved terminal result AND ACK is confirmed by the cursor.
+        - Reads each (mandate_repo, mandate_issue) at most once per tick and at most once per `min_poll_gap_s` (30s).
+        - Per-job comment-read failures are isolated and bounded so one failed read never slows or blocks other jobs."""
+        provider = MANDATE_EVENTS_PROVIDER
+        comments_file = (source.get("CW_MANDATE_COMMENTS_FILE") or "").strip()
+        gh_mandate_on = (source.get("CW_FLOOR_REQUIRE_MANDATE") or "").strip().lower() in ("1", "true", "yes")
+        records_dir = os.path.join(self.state_dir, "cloud")
+        if not os.path.isdir(records_dir):
+            return []
+        # Skip ONLY records whose terminal result is BOTH saved AND ACK-confirmed by the cursor
+        # (if no receipt store exists yet, fall back to saved terminal status only when confirmed_seq > 0).
+        terminal_work_ids = self._confirmed_acked_work_ids()
+        if not os.path.isfile(os.path.join(self.state_dir, EXEC_SUPERVISOR_RECEIPTS_FILENAME)):
+            # Backward-compatible for unit tests without a SupervisorReceiptStore file:
+            delivered_doc = _read_safe_json_obj(os.path.join(self.state_dir, "exec-delivered-results.json"), max_bytes=2 * 1024 * 1024)
+            if isinstance(delivered_doc, dict) and isinstance(delivered_doc.get("delivered"), dict):
+                for ent in delivered_doc["delivered"].values():
+                    if isinstance(ent, dict) and str(ent.get("status") or "") in _TERMINAL_DELIVERED_STATES:
+                        wid_done = str(ent.get("work_id") or "").strip()
+                        if wid_done:
+                            terminal_work_ids.add(wid_done)
         authors_raw = (source.get("CW_MANDATE_COMMENT_AUTHORS") or "").strip()
         allowed_authors = {a.strip() for a in authors_raw.split(",") if a.strip()} if authors_raw else None
         gh_bin = (source.get("CW_GH_BIN") or "gh").strip() or "gh"
@@ -4265,6 +4463,9 @@ class ExecSupervisorRunner:
                 continue
             mid, ver = _parse_client_label_mandate(rec.get("exec_client_label"))
             if not mid or ver <= 0:
+                continue
+            has_record_mandate_issue = bool(str(rec.get("exec_mandate_repo") or "").strip()) and isinstance(rec.get("exec_mandate_issue") or rec.get("issue"), int)
+            if provider is None and not comments_file and not gh_mandate_on and not has_record_mandate_issue:
                 continue
             if str(rec.get("exec_cancel_state") or "") in ("cancelled", "terminal_preserved"):
                 continue

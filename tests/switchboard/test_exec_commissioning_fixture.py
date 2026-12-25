@@ -1174,7 +1174,31 @@ class TestExecCommissioningFixture(Base):
         self.assertEqual(ok_facts["assessed_plan_rev"], revs["plan_rev"])
         self.assertTrue(ok_facts["approval_revoked"])
 
-        # 3) Off by default: without CW_FLOOR_REQUIRE_MANDATE, _reconcile_mandate_works does nothing (0 gh calls).
+        class _MultiCancelTransport:
+            def __init__(self):
+                self.cancelled = []
+
+            def cancel_admission(self, work_id, operation_id=None, idempotency_key=""):
+                self.cancelled.append(work_id)
+                return {"outcome": "confirmed", "work_id": work_id, "state": "cancelled", "terminal_preserved": False}
+
+        # 3) Off by default for plain records without exec_mandate_repo when CW_FLOOR_REQUIRE_MANDATE is unset (0 gh calls).
+        (self.state / "cloud" / "w-plain.json").write_text(json.dumps({
+            "worker": "w-plain", "backend": "floor", "exec_transport": "queue", "work_id": "wrk-plain",
+            "exec_idempotency_key": "idem-plain", "exec_client_label": "plain-worker",
+            "repo": "acme-org/widget-service",
+        }), encoding="utf-8")
+        tr_plain = _MultiCancelTransport()
+        runner_plain = self.cf.ExecSupervisorRunner(self.state, env={})
+        try:
+            gh_calls.clear()
+            self.assertEqual(runner_plain._reconcile_mandate_works(tr_plain, {}, 1900000200, gh_runner=_fake_gh_runner), [])
+            self.assertEqual(gh_calls, [])
+            self.assertEqual(tr_plain.cancelled, [])
+        finally:
+            runner_plain.close()
+        (self.state / "cloud" / "w-plain.json").unlink(missing_ok=True)
+
         (self.state / "cloud" / "w-a.json").write_text(json.dumps({
             "worker": "w-a", "backend": "floor", "exec_transport": "queue", "work_id": "wrk-a",
             "exec_idempotency_key": "idem-a", "exec_client_label": "mnd-gh-a.v1",
@@ -1186,24 +1210,12 @@ class TestExecCommissioningFixture(Base):
             "repo": "acme-org/widget-service", "exec_mandate_repo": "acme-org/project-repo", "exec_mandate_issue": 99,
         }), encoding="utf-8")
 
-        class _MultiCancelTransport:
-            def __init__(self):
-                self.cancelled = []
-
-            def cancel_admission(self, work_id, operation_id=None, idempotency_key=""):
-                self.cancelled.append(work_id)
-                return {"outcome": "confirmed", "work_id": work_id, "state": "cancelled", "terminal_preserved": False}
-
         tr = _MultiCancelTransport()
         runner = self.cf.ExecSupervisorRunner(self.state, env={})
         try:
-            gh_calls.clear()
-            self.assertEqual(runner._reconcile_mandate_works(tr, {}, 1900000200, gh_runner=_fake_gh_runner), [])
-            self.assertEqual(gh_calls, [])
-            self.assertEqual(tr.cancelled, [])
-
-            # 4) Enabled: Job A's gh failure is isolated (unreadable -> R7b Option A no cancel) AND Job B still cancels!
-            res = runner._reconcile_mandate_works(tr, env_on, 1900000200, gh_runner=_fake_gh_runner)
+            # 4) Per-record watching: even with CW_FLOOR_REQUIRE_MANDATE unset, records with exec_client_label + exec_mandate_repo
+            # are reconciled; Job A's gh failure is isolated (unreadable -> R7b Option A no cancel) AND Job B still cancels!
+            res = runner._reconcile_mandate_works(tr, {"CW_MANDATE_COMMENT_AUTHORS": "cos-bot"}, 1900000200, gh_runner=_fake_gh_runner)
             by_worker = {r["worker"]: r for r in res}
             self.assertFalse(by_worker["w-a"]["issue_cancel"])
             self.assertTrue(by_worker["w-b"]["issue_cancel"])
@@ -1929,3 +1941,293 @@ class TestExecCommissioningFixture(Base):
         })
         self.assertFalse(dec_no_app["eligible"])
         self.assertEqual(dec_no_app["error_code"], "missing_required_field")
+
+    def test_per_launch_cli_optin_legacy_untouched_and_empty_store_cursor3_crash_restart(self):
+        """Conditions 1-5 (#593):
+        1) CLI opt-in (--mandate-id/--mandate-version/--mandate-repo): incomplete flags refused (never legacy);
+           complete flags launch on workspec.v1 even when CW_FLOOR_EXEC_QUEUE & CW_FLOOR_REQUIRE_MANDATE are unset.
+        2/3) Active polling continues until result is saved AND ACK confirmed by cursor (not merely terminal).
+        4) No approval named with global flags unset => 0 kernel, 0 gh, 0 queue/blob calls (byte-identical legacy path).
+        5) Empty receipt store with remote cursor=3 + receipts 1..4: skips 1..3, delivers & saves seq=4, crashes before ACK,
+           restarts => 0 second delivery, sends ACK for seq=4, confirms cursor=4."""
+        import base64, hashlib, re as _re, subprocess
+        from fleetkit.exec_client import SupervisorLoop, SupervisorReceiptStore
+        from fleetkit.exec_client.codec import blob_receipt_path, compute_result_id
+        from fleetkit.exec_client.queue_transport import ExecQueueBlobTransport
+
+        # Condition 1a: Incomplete CLI opt-in (missing version, missing repo, or missing issue) -> Refusal, never legacy!
+        for bad_args in (
+            types.SimpleNamespace(mandate_id="mnd-1", mandate_version=None, mandate_repo="acme-org/proj", issue=10),
+            types.SimpleNamespace(mandate_id="mnd-1", mandate_version=1, mandate_repo=None, issue=10),
+            types.SimpleNamespace(mandate_id="mnd-1", mandate_version=1, mandate_repo="acme-org/proj", issue=None),
+        ):
+            with self.assertRaises(self.cf.D["Refusal"]):
+                self.cf._resolve_launch_mandate_optin(bad_args, env={})
+
+        # Condition 1b: Complete CLI opt-in resolves cleanly even with empty env.
+        ok_args = types.SimpleNamespace(mandate_id="mnd-cli-1", mandate_version=2, mandate_repo="acme-org/proj", issue=42)
+        self.assertEqual(
+            self.cf._resolve_launch_mandate_optin(ok_args, env={}),
+            (True, "mnd-cli-1", 2, "acme-org/proj"),
+        )
+
+        # Condition 4: No approval named with global flags unset => _resolve_launch_mandate_optin returns False
+        # and ExecSupervisorRunner.tick() returns enabled=False with 0 kernel/gh/queue/blob calls.
+        plain_args = types.SimpleNamespace(mandate_id=None, mandate_version=None, mandate_repo=None, issue=42)
+        self.assertEqual(self.cf._resolve_launch_mandate_optin(plain_args, env={}), (False, "", 0, ""))
+        empty_state = Path(self._td.name) / "plain-legacy-state"
+        empty_state.mkdir(parents=True, exist_ok=True)
+        r_plain = self.cf.ExecSupervisorRunner(empty_state, env={})
+        try:
+            self.assertEqual(r_plain.tick(env={}), {"enabled": False})
+        finally:
+            r_plain.close()
+
+        # Condition 3: _has_active_exec_works stays True when saved but NOT yet ACK-confirmed by cursor, False once confirmed.
+        ack_state = Path(self._td.name) / "ack-active-state"
+        (ack_state / "cloud").mkdir(parents=True, exist_ok=True)
+        (ack_state / "cloud" / "w-act.json").write_text(json.dumps({
+            "worker": "w-act", "backend": "floor", "exec_transport": "queue", "work_id": "wrk-act-1",
+            "exec_idempotency_key": "c-act-1", "exec_client_label": "mnd-act.v1",
+            "repo": REPO_NAME, "exec_mandate_repo": "acme-org/proj", "exec_mandate_issue": 42,
+        }), encoding="utf-8")
+        (ack_state / "exec-delivered-results.json").write_text(json.dumps({
+            "delivered": {"res-1": {"worker": "w-act", "work_id": "wrk-act-1", "status": "done", "seq": 1}}
+        }), encoding="utf-8")
+        st_act = SupervisorReceiptStore(ack_state / self.cf.EXEC_SUPERVISOR_RECEIPTS_FILENAME)
+        st_act.sync_remote_cursor("owner-1", "sup-1", 0)
+        r_act = self.cf.ExecSupervisorRunner(ack_state, env={"CW_FLOOR_EXEC_OWNER": "owner-1", "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-1"})
+        try:
+            self.assertTrue(r_act._has_active_exec_works())  # saved, but cursor still at 0 -> still active!
+            st_act.sync_remote_cursor("owner-1", "sup-1", 1)
+            self.assertFalse(r_act._has_active_exec_works())  # saved AND cursor confirmed >= 1 -> no longer active!
+        finally:
+            r_act.close()
+
+        # Real Floor-rejected by-key lookup blob shape (synthetic neutral IDs, exact workspec.lookup.v1 fields):
+        # Verified through BOTH ordinary `_read_floor` AND `ExecSupervisorRunner.tick()` + restart!
+        import contextlib, io as _io
+        from fleetkit.exec_client import observe_http_work
+        from fleetkit.exec_client.codec import blob_lookup_by_key_path
+
+        rej_idem = "c-0f7fd5de3ea44357"
+        real_rejected_blob = {
+            "error_code": "delegation_forbidden",
+            "first_operation_id": "op_d10a09f7a1817e77",
+            "idempotency_key": rej_idem,
+            "last_operation_id": "op_d10a09f7a1817e77",
+            "lookup_seq": 1,
+            "lookup_status": "rejected",
+            "resolved_rev": "",
+            "result_id": "",
+            "schema": "workspec.lookup.v1",
+            "spec_sha256": "7f88a637d6bf0c3cf4ba3cb9f8065afe46d66ae7d5ee1f333b403b96994e7b7b",
+            "state": "rejected",
+            "updated_at": "2026-12-25T07:16:47Z",
+            "updated_epoch_s": 1798183007,
+            "work_id": "",
+        }
+        rej_blob_path = blob_lookup_by_key_path(rej_idem)
+        rej_queue_posts = []
+        rej_http_calls = []
+
+        tr_rej = ExecQueueBlobTransport(
+            queue_url="https://example.queue.core.windows.net/cmd-stg",
+            blob_url="https://example.blob.core.windows.net/floor-stg",
+            azure_token_provider=lambda: "tok-rej",
+        )
+
+        def _fake_http_rej(method, url, *, body=None, headers=None, **_kw):
+            rej_http_calls.append((method, url))
+            if method == "GET" and rej_blob_path in url:
+                return 200, json.dumps(real_rejected_blob).encode("utf-8")
+            if method == "GET" and "/work/cursors/" in url:
+                return 404, b""
+            if method == "GET" and "restype=container" in url and "comp=list" in url:
+                return 200, b'<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs /><NextMarker /></EnumerationResults>'
+            if method == "POST" and "/messages" in url:
+                rej_queue_posts.append(body)
+                return 201, b""
+            raise AssertionError(f"unexpected HTTP {method} {url}")
+
+        tr_rej._http_once = _fake_http_rej
+
+        # (a) Direct observe_http_work + ordinary `_read_floor`: prints 'floor: state rejected' + 'error: delegation_forbidden' (never 'unknown')!
+        obs_rej = observe_http_work(transport=tr_rej, idempotency_key=rej_idem)
+        self.assertEqual(obs_rej["status"], "rejected")
+        self.assertTrue(obs_rej["is_terminal"])
+        self.assertEqual(obs_rej["error_code"], "delegation_forbidden")
+
+        rej_state = Path(self._td.name) / "rej-state"
+        (rej_state / "cloud").mkdir(parents=True, exist_ok=True)
+        rej_rec = {
+            "worker": "pre-stg-p-085",
+            "backend": "floor",
+            "exec_transport": "queue",
+            "work_id": "",
+            "exec_idempotency_key": rej_idem,
+            "exec_client_label": "mnd-rej.v1",
+            "repo": REPO_NAME,
+            "exec_mandate_repo": "acme-org/proj",
+            "exec_mandate_issue": 42,
+            "issue": 42,
+            "reports_to": "floor-landing-design",
+        }
+        (rej_state / "cloud" / "pre-stg-p-085.json").write_text(json.dumps(rej_rec), encoding="utf-8")
+
+        orig_lt = self.cf._exec_http_lifecycle_transport
+        orig_sdp = self.cf.D["H"]["state_dir_path"]
+        self.cf._exec_http_lifecycle_transport = lambda env=None, record_mode=None: (tr_rej, None, "owner-1", "sup-1")
+        self.cf.D["H"]["state_dir_path"] = lambda: rej_state
+        try:
+            buf = _io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc_read = self.cf._read_floor(types.SimpleNamespace(name="pre-stg-p-085", limit=20), rej_rec)
+            self.assertEqual(rc_read, 0)
+            read_out = buf.getvalue()
+            self.assertIn("floor: state rejected, resolved_rev", read_out)
+            self.assertIn("error: delegation_forbidden", read_out)
+            self.assertNotIn("state unknown", read_out)
+        finally:
+            self.cf._exec_http_lifecycle_transport = orig_lt
+            self.cf.D["H"]["state_dir_path"] = orig_sdp
+
+        # (b) Supervisor path: saves before waking requester, wakes ONCE with typed reason, sends ZERO ACKs/resends,
+        # stops polling (_has_active_exec_works() -> False), and survives restart with ZERO second notice!
+        sent_notices = []
+        journal_file = rej_state / "exec-delivered-results.json"
+
+        class _FakeEngine:
+            def send(self, sender, target, text, **kw):
+                # Prove rejection was saved durably BEFORE waking the requester!
+                saved_doc = json.loads(journal_file.read_text(encoding="utf-8"))
+                assert ("rejected:" + rej_idem) in saved_doc.get("delivered", {})
+                sent_notices.append((target, text, kw))
+
+        rej_http_calls.clear()
+        r_rej1 = self.cf.ExecSupervisorRunner(rej_state, env={"CW_FLOOR_EXEC_OWNER": "owner-1", "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-1"})
+        try:
+            self.assertTrue(r_rej1._has_active_exec_works())
+            noticed1 = r_rej1._reconcile_rejected_admissions(tr_rej, engine=_FakeEngine())
+            self.assertEqual(len(noticed1), 1)
+            self.assertEqual(noticed1[0]["error_code"], "delegation_forbidden")
+            self.assertEqual(len(sent_notices), 1)
+            self.assertEqual(sent_notices[0][0], "floor-landing-design")
+            self.assertIn("delegation_forbidden", sent_notices[0][1])
+            self.assertEqual(rej_queue_posts, [])              # ZERO ACKs and ZERO resends!
+            self.assertFalse(r_rej1._has_active_exec_works())  # Polling stopped!
+        finally:
+            r_rej1.close()
+
+        # Restart with a fresh ExecSupervisorRunner on the same state dir: ZERO second notice, polling stays stopped!
+        rej_http_calls.clear()
+        r_rej2 = self.cf.ExecSupervisorRunner(rej_state, env={"CW_FLOOR_EXEC_OWNER": "owner-1", "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-1"})
+        try:
+            self.assertFalse(r_rej2._has_active_exec_works())
+            self.assertEqual(r_rej2.tick(engine=_FakeEngine(), env={"CW_FLOOR_EXEC_OWNER": "owner-1", "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-1"}), {"enabled": False})
+            self.assertEqual(len(sent_notices), 1)
+            self.assertEqual(rej_http_calls, [])
+            self.assertEqual(rej_queue_posts, [])
+        finally:
+            r_rej2.close()
+
+        # Condition 5: Empty receipt store + remote cursor at seq=3 + receipts 1..4 + crash after save before ACK -> restart.
+        cur3_state = Path(self._td.name) / "cur3-state"
+        cur3_state.mkdir(parents=True, exist_ok=True)
+        journal_path = cur3_state / "exec-delivered-results.json"
+        remote_cursor = {"last_acked_seq": 3, "active_generation": 1}
+        fail_first_ack = [True]
+        ack_posts = []
+        deliveries = []
+
+        def _make_rcpt(seq):
+            ev_sha = hashlib.sha256(f"ev-{seq}".encode()).hexdigest()
+            return {
+                "schema": "workspec.result.v1",
+                "result_id": compute_result_id(f"wrk-{seq}", seq, "done", ev_sha),
+                "work_id": f"wrk-{seq}",
+                "operation_id": f"op-{seq}",
+                "idempotency_key": f"c-000000000000000{seq}",
+                "origin": "direct",
+                "owner": "owner-1",
+                "parent_work_id": "",
+                "supervisor_id": "sup-laptop-main",
+                "supervisor_generation": 1,
+                "seq": seq,
+                "terminal_state": "done",
+                "consumed": True,
+                "client_label": f"mnd-c3.v{seq}",
+                "resolved_rev": "deadbeef" * 5,
+                "proof": {"requirement": "turn_evidence", "satisfied": True, "evidence_sha256": ev_sha, "landed_sha": ""},
+                "artifacts": [],
+                "error_code": "",
+                "summary": f"Result {seq}",
+            }
+
+        rcpts_by_path = {blob_receipt_path("sup-laptop-main", s): _make_rcpt(s) for s in (1, 2, 3, 4)}
+
+        tr = ExecQueueBlobTransport(
+            queue_url="https://example.queue.core.windows.net/cmd-prod",
+            blob_url="https://example.blob.core.windows.net/floor-prod",
+            azure_token_provider=lambda: "tok-c3",
+        )
+
+        def _fake_http_c3(method, url, *, body=None, headers=None, **_kw):
+            if method == "GET" and "/work/cursors/" in url:
+                return 200, json.dumps({
+                    "schema": "workspec.cursor.v1", "supervisor_id": "sup-laptop-main",
+                    "active_generation": remote_cursor["active_generation"],
+                    "last_acked_seq": remote_cursor["last_acked_seq"],
+                    "updated_at": "2026-12-25T07:00:00Z", "updated_epoch_s": 1900000400,
+                }).encode("utf-8")
+            if method == "GET" and "restype=container" in url and "comp=list" in url:
+                blobs = "".join(f"<Blob><Name>{p}</Name></Blob>" for p in rcpts_by_path)
+                return 200, f'<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs>{blobs}</Blobs><NextMarker /></EnumerationResults>'.encode("utf-8")
+            if method == "GET":
+                for p, obj in rcpts_by_path.items():
+                    if p in url:
+                        return 200, json.dumps(obj).encode("utf-8")
+            if method == "POST" and "/messages" in url:
+                if fail_first_ack[0]:
+                    fail_first_ack[0] = False
+                    raise TransportError("transport_io_error", "simulated crash before ACK POST")
+                m = _re.search(rb"<MessageText>([^<]+)</MessageText>", body or b"")
+                ack_posts.append(json.loads(base64.b64decode(m.group(1)).decode("utf-8")))
+                return 201, b""
+            raise AssertionError(f"unexpected HTTP {method} {url}")
+
+        tr._http_once = _fake_http_c3
+
+        def _deliver_idempotent(rcpt):
+            jdoc = json.loads(journal_path.read_text(encoding="utf-8")) if journal_path.is_file() else {"delivered": {}}
+            if rcpt["result_id"] in jdoc["delivered"]:
+                return str(jdoc["delivered"][rcpt["result_id"]]["disposition"])
+            deliveries.append(rcpt["seq"])
+            jdoc["delivered"][rcpt["result_id"]] = {"disposition": "accepted", "work_id": rcpt["work_id"], "seq": rcpt["seq"], "status": rcpt["terminal_state"]}
+            journal_path.write_text(json.dumps(jdoc, sort_keys=True), encoding="utf-8")
+            return "accepted"
+
+        # Pass 1 (brand-new empty store): syncs cursor to 3, skips 1..3, delivers & saves seq=4, crashes before ACK!
+        store1 = SupervisorReceiptStore(cur3_state / "exec-receipts.json")
+        with SupervisorLoop(transport=tr, store=store1, owner="owner-1", supervisor_id="sup-laptop-main", generation_provider=1, deliver_fn=_deliver_idempotent) as loop1:
+            s1 = loop1.poll_once()
+            self.assertEqual(deliveries, [4])  # 1..3 NEVER repeated; only 4 delivered!
+            self.assertEqual(ack_posts, [])    # crashed before ACK POST!
+            self.assertEqual(store1.last_acked_seq("owner-1", "sup-laptop-main"), 3)
+
+        # Pass 2 (restart with fresh SupervisorLoop on same state dir): 0 second delivery, sends ACK for seq=4!
+        store2 = SupervisorReceiptStore(cur3_state / "exec-receipts.json")
+        with SupervisorLoop(transport=tr, store=store2, owner="owner-1", supervisor_id="sup-laptop-main", generation_provider=1, deliver_fn=_deliver_idempotent) as loop2:
+            s2 = loop2.poll_once()
+            self.assertEqual(deliveries, [4])  # STILL only 1 delivery ever!
+            self.assertEqual(len(ack_posts), 1)
+            self.assertEqual(ack_posts[0]["op"], "ack")
+            self.assertEqual(ack_posts[0]["seq"], 4)
+
+            # Pass 3 (remote cursor advances to 4): confirms cursor=4, 0 extra deliveries, 0 extra ACKs!
+            remote_cursor["last_acked_seq"] = 4
+            s3 = loop2.poll_once()
+            self.assertEqual(s3["acked"], [4])
+            self.assertEqual(store2.last_acked_seq("owner-1", "sup-laptop-main"), 4)
+            self.assertEqual(deliveries, [4])
+            self.assertEqual(len(ack_posts), 1)

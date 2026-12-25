@@ -741,6 +741,8 @@ def decideObserveState (inp : ObserveInput) : ObserveDecision :=
       { statusWord := "cancelled", isTerminal := true }
     else
       { statusWord := "unknown", isTerminal := false }
+  else if inp.lookupStatus == "rejected" then
+    { statusWord := "rejected", isTerminal := true }
   else if inp.lookupStatus != "admitted" then
     { statusWord := "unknown", isTerminal := false }
   else if inp.platformState == "admitted" || inp.platformState == "running" || inp.platformState == "cancelling" then
@@ -753,6 +755,18 @@ def decideObserveState (inp : ObserveInput) : ObserveDecision :=
     { statusWord := "cancelled", isTerminal := true }
   else
     { statusWord := "unknown", isTerminal := false }
+
+/-- A Floor-rejected admission lookup without a receipt is terminal `"rejected"`. -/
+theorem observe_rejected_without_receipt_is_terminal (ps rts : String) (rp : Bool) :
+    decideObserveState { lookupStatus := "rejected", platformState := ps, hasReceipt := false,
+                         receiptTerminalState := rts, receiptProofSatisfied := rp } =
+      { statusWord := "rejected", isTerminal := true } := rfl
+
+/-- When a durable receipt exists, the receipt always wins over `lookupStatus = "rejected"`. -/
+theorem observe_receipt_wins_over_rejected_lookup (ps : String) :
+    decideObserveState { lookupStatus := "rejected", platformState := ps, hasReceipt := true,
+                         receiptTerminalState := "done", receiptProofSatisfied := true } =
+      { statusWord := "finished", isTerminal := true } := rfl
 
 -- ---- 8. Artifact read permission & summary formatting (fullresult Rules 2, 4, 8) ----
 

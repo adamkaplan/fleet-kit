@@ -164,7 +164,7 @@ def decide_supervisor_register(params: dict, binary: str | None = None, expected
 
 
 _CANCEL_STATES = frozenset({"active", "cancelling", "cancel_unknown", "cancelled", "terminal_preserved"})
-_OBSERVE_WORDS = frozenset({"running", "finished", "failed", "cancelled", "unknown"})
+_OBSERVE_WORDS = frozenset({"running", "finished", "failed", "cancelled", "rejected", "unknown"})
 
 
 def decide_cancel_step(params: dict, binary: str | None = None, expected_sha256: str | None = None) -> dict:

@@ -1394,6 +1394,47 @@
       }
     },
     {
+      "id": "observe-unavailable-lookup-is-unknown",
+      "method": "exec.observe_state",
+      "params": {
+        "lookup_status": "unavailable",
+        "platform_state": "",
+        "has_receipt": false
+      },
+      "expected": {
+        "status_word": "unknown",
+        "is_terminal": false
+      }
+    },
+    {
+      "id": "observe-rejected-lookup-is-terminal",
+      "method": "exec.observe_state",
+      "params": {
+        "lookup_status": "rejected",
+        "platform_state": "rejected",
+        "has_receipt": false
+      },
+      "expected": {
+        "status_word": "rejected",
+        "is_terminal": true
+      }
+    },
+    {
+      "id": "observe-receipt-wins-over-rejected-lookup",
+      "method": "exec.observe_state",
+      "params": {
+        "lookup_status": "rejected",
+        "platform_state": "rejected",
+        "has_receipt": true,
+        "receipt_terminal_state": "done",
+        "receipt_proof_satisfied": true
+      },
+      "expected": {
+        "status_word": "finished",
+        "is_terminal": true
+      }
+    },
+    {
       "id": "artifact-read-allowed-bound-supervisor",
       "method": "exec.artifact_read_auth",
       "params": {
