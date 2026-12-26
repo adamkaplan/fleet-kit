@@ -2483,6 +2483,54 @@ class TestFloorAuthority(FloorCase):
         self.assertIn(sb._print_when(1700000900.0, 1700000000.0), err.getvalue())
         self.assertIn("relayed to cluster", err.getvalue())
 
+    def test_relayed_remind_every_without_when_and_list_from_disk(self):
+        # 1) POST /v1/remind accepts --every without a positional when (defaults when to every).
+        state = {"state_dir": str(self.home)}
+        status, got = self.call("/v1/remind", {"to": "cos", "every": "1h", "key": "plan-reread", "text": "check drift"}, state=state)
+        self.assertEqual(status, 200)
+        self.assertTrue(got["recorded"])
+        self.assertEqual(state["reminders"][0]["when"], "1h")
+        self.assertEqual(state["reminders"][0]["every"], "1h")
+
+        # 2) POST /v1/remind action=list reads live reminders.json from state_dir when configured.
+        rfile = self.home / "reminders.json"
+        rfile.write_text(json.dumps({"reminders": [
+            {"id": "rem_live1", "to": "cos", "from": "cos", "at": 1700003600.0, "every": 3600, "key": "plan-reread", "issue": 613, "text": "check drift"},
+            {"id": "rem_other", "to": "other-agent", "from": "other-agent", "at": 1700003600.0, "text": "not mine"},
+        ]}))
+        st_list, ans_list = self.call("/v1/remind", {"action": "list"}, agent="cos", state=state)
+        self.assertEqual(st_list, 200)
+        self.assertEqual([r["id"] for r in ans_list["reminders"]], ["rem_live1"])
+
+        # 3) CLI cmd_remind with --every and omitted <when> (both when=None and when=<text>) sends when=every & text.
+        seen_payloads = []
+        def _done_add(command, payload):
+            seen_payloads.append(dict(payload))
+            payload["_relay_ans"] = {"id": "rem_every1", "at": 1700003600.0}
+            return True
+        args_none = argparse.Namespace(name="cos", when=None, text=["check", "drift"], text_file=None, issue=613, key="plan-reread", ttl=None, every="1h",
+                                       until_closed=None, until_merged=None, keep_if_closed=False, list_mine=False, cancel=None, cancel_key=None, sender=None)
+        args_text_in_when = argparse.Namespace(name="cos", when="check drift", text=[], text_file=None, issue=613, key="plan-reread", ttl=None, every="1h",
+                                               until_closed=None, until_merged=None, keep_if_closed=False, list_mine=False, cancel=None, cancel_key=None, sender=None)
+        for a in (args_none, args_text_in_when):
+            with mock.patch.object(sb, "relay_cli_done", _done_add), contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(sb.cmd_remind(a, None, lambda: 1700000000.0), 0)
+        self.assertEqual([(p["when"], p["every"], p["text"]) for p in seen_payloads], [("1h", "1h", "check drift"), ("1h", "1h", "check drift")])
+
+        # 4) CLI cmd_remind --list prints the real relayed reminder rows (never just "relayed to cluster").
+        def _done_list(command, payload):
+            payload["_relay_ans"] = ans_list
+            return True
+        args_list = argparse.Namespace(name=None, when=None, text=[], text_file=None, issue=None, key=None, ttl=None, every=None,
+                                       until_closed=None, until_merged=None, keep_if_closed=False, list_mine=True, cancel=None, cancel_key=None, sender=None)
+        with mock.patch.object(sb, "relay_cli_done", _done_list), contextlib.redirect_stderr(io.StringIO()) as err, contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(sb.cmd_remind(args_list, None, lambda: 1700000000.0), 0)
+        self.assertIn("rem_live1", out.getvalue())
+        self.assertIn("key=plan-reread", out.getvalue())
+        self.assertIn("every=1h", out.getvalue())
+        self.assertIn("check drift", out.getvalue())
+        self.assertNotIn("relayed to cluster", err.getvalue())
+
     def test_drain_pane_outbox_audits_synthetic_and_lateness_sees_the_pair(self):
         import tempfile
         from datetime import datetime, timezone

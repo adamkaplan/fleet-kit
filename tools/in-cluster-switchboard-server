@@ -803,7 +803,7 @@ def handle_on_v1_action(route_path, auth, body, state):
                 log_line("v1_remind_cancel_key", sender=sender, key=body["cancel_key"])
             elif action != "list":
                 to = body.get("to") or body.get("name") or sender
-                when = body.get("when")
+                when = body.get("when") or body.get("every")
                 text = body.get("text") or (" ".join(str(x) for x in (body.get("args") or [])).strip())
                 if to and when and text:
                     moment = time.time()

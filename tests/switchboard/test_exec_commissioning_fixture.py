@@ -4198,3 +4198,61 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
             )
         self.assertEqual(facts_bad["mandate"]["lookup"], "unreadable")
         self.assertEqual(facts_bad["assessment_verdict"], "fail")
+
+    def test_mandate_alerts_route_to_reports_to_with_cos_fallback(self):
+        """Both `[mandate approval unreadable]` and `[mandate cancel error]` route to
+        the job's requester (`reports_to`), falling back to `chief-of-staff` only when
+        there is no valid recipient (missing, invalid, or equal to supervisor_id)."""
+        from fleetkit.exec_client import ExecQueueBlobTransport, TransportError
+
+        st = Path(self._td.name) / "mandate-alert-route"
+        (st / "cloud").mkdir(parents=True, exist_ok=True)
+        # Helper unit checks
+        self.assertEqual(self.cf._mandate_alert_recipient({"reports_to": "widget-lead"}, "sup-1"), "widget-lead")
+        self.assertEqual(self.cf._mandate_alert_recipient({"reports_to": ""}, "sup-1"), "chief-of-staff")
+        self.assertEqual(self.cf._mandate_alert_recipient({"reports_to": "sup-1"}, "sup-1"), "chief-of-staff")
+        self.assertEqual(self.cf._mandate_alert_recipient({"reports_to": "bad recipient!"}, "sup-1"), "chief-of-staff")
+
+        # 1) Unreadable approval notice (3 consecutive fresh unreadable reads):
+        #    worker with reports_to='widget-lead' -> goes to widget-lead; worker without reports_to -> falls back to chief-of-staff.
+        (st / "cloud" / "w-req-unr.json").write_text(json.dumps({
+            "worker": "w-req-unr", "backend": "floor", "exec_transport": "queue", "work_id": "wrk_u1",
+            "exec_idempotency_key": "c-u1", "exec_client_label": "mnd-u.v1",
+            "repo": REPO_NAME, "issue": 618, "reports_to": "widget-lead",
+        }), encoding="utf-8")
+        (st / "cloud" / "w-cos-unr.json").write_text(json.dumps({
+            "worker": "w-cos-unr", "backend": "floor", "exec_transport": "queue", "work_id": "wrk_u2",
+            "exec_idempotency_key": "c-u2", "exec_client_label": "mnd-u.v1",
+            "repo": REPO_NAME, "issue": 618,
+        }), encoding="utf-8")
+
+        sent = []
+        class _Eng:
+            def send(self, sender, recipient, text, **kw):
+                sent.append((sender, recipient, text))
+                return {"sent": True}
+
+        dummy_tr = ExecQueueBlobTransport(
+            queue_url="https://example.queue.core.windows.net/cmd-stg",
+            blob_url="https://example.blob.core.windows.net/floor-stg",
+            azure_token_provider=lambda: (_ for _ in ()).throw(TransportError("azure_login_expired", "tok")),
+        )
+        runner = self.cf.ExecSupervisorRunner(st, env={})
+        old_prov = self.cf.MANDATE_EVENTS_PROVIDER
+        try:
+            self.cf.MANDATE_EVENTS_PROVIDER = lambda _r, _e: {"lookup": "unreadable", "events": []}
+            for i in range(3):
+                runner._reconcile_mandate_works(dummy_tr, {}, 1900000100 + i * 40, engine=_Eng(), min_poll_gap_s=0.0)
+            unr_by_worker = {("w-req-unr" if "w-req-unr" in t else "w-cos-unr"): rcpt for _s, rcpt, t in sent if "[mandate approval unreadable]" in t}
+            self.assertEqual(unr_by_worker, {"w-req-unr": "widget-lead", "w-cos-unr": "chief-of-staff"})
+
+            # 2) Cancel error notice: same routing rule (reports_to -> requester; missing -> chief-of-staff).
+            sent.clear()
+            withdrawn_evs = [{"kind": "withdraw", "mandate_id": "mnd-u", "grant_version": 1, "event_id": "w1", "reason": "stop", "ts_epoch_s": 1900000200}]
+            self.cf.MANDATE_EVENTS_PROVIDER = lambda _r, _e: {"lookup": "present", "events": withdrawn_evs}
+            runner._reconcile_mandate_works(dummy_tr, {}, 1900000300, engine=_Eng(), min_poll_gap_s=0.0)
+            err_by_worker = {("w-req-unr" if "w-req-unr" in t else "w-cos-unr"): rcpt for _s, rcpt, t in sent if "[mandate cancel error]" in t}
+            self.assertEqual(err_by_worker, {"w-req-unr": "widget-lead", "w-cos-unr": "chief-of-staff"})
+        finally:
+            self.cf.MANDATE_EVENTS_PROVIDER = old_prov
+            runner.close()
