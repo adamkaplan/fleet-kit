@@ -4837,7 +4837,7 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
         host_engine = _HostEngine(reader)
 
         import fleetkit.exec_client.floor_adapter as _fa
-        from fleetkit.exec_client.transport import ExecQueueBlobTransport
+        from fleetkit.exec_client import ExecQueueBlobTransport
         cur_doc = {"schema": "workspec.cursor.v1", "supervisor_id": "sup-host", "active_generation": 1, "last_acked_seq": 0}
         def _fake_http(method, url, *, headers=None, body=None, timeout_s=10.0):
             if "/cursors/" in url:
@@ -4953,7 +4953,7 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
         host_engine = _HostEngine(reader)
 
         import fleetkit.exec_client.floor_adapter as _fa
-        from fleetkit.exec_client.transport import ExecQueueBlobTransport
+        from fleetkit.exec_client import ExecQueueBlobTransport
         cur_doc = {"schema": "workspec.cursor.v1", "supervisor_id": "sup-f3", "active_generation": 1, "last_acked_seq": 0}
         def _fake_http(method, url, *, headers=None, body=None, timeout_s=10.0):
             if "/cursors/" in url:
