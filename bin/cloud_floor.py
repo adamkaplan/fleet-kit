@@ -1603,11 +1603,11 @@ def _print_saved_result_history(entries):
         st = str(ent.get("status") or "unknown")
         parts = [f"seq={seq}", f"result_id={rid}", f"state={st}"]
         if ent.get("resolves_result_id"):
-            parts.append(f"follow_up_to={ent['resolves_result_id']}")
+            parts.append(f"follow-up to {ent['resolves_result_id']}")
         if ent.get("resolution_kind"):
-            parts.append(f"resolution={ent['resolution_kind']}")
+            parts.append(f"resolution {ent['resolution_kind']}")
         if ent.get("landed_sha"):
-            parts.append(f"landed_sha={ent['landed_sha']}")
+            parts.append(f"landed {ent['landed_sha']}")
         line = "result: " + ", ".join(parts)
         if ent.get("summary"):
             line += " — " + str(ent["summary"])
