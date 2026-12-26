@@ -1200,14 +1200,18 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
     if (COMMISSION_FACTS_PROVIDER is not None or mandate_required_by_env) and (cur is None or cur.get("state") == "not_submitted"):
         from fleetkit.exec_client.kernel import decide_commission_check, decide_mandate_commission
         try:
-            cached_spec, cached_sha = _load_or_save_exec_spec(
-                state, domain_key, idem_key, _build_spec, int(stamp) + hard_s, allow_create=False, caller_fingerprint=caller_fp
-            )
-            if cached_spec is not None:
-                spec, spec_sha256 = cached_spec, cached_sha
-            else:
+            if check_only:
                 spec = _build_spec(int(stamp) + hard_s)
                 spec_sha256 = canonical_spec_sha256(spec)
+            else:
+                cached_spec, cached_sha = _load_or_save_exec_spec(
+                    state, domain_key, idem_key, _build_spec, int(stamp) + hard_s, allow_create=False, caller_fingerprint=caller_fp
+                )
+                if cached_spec is not None:
+                    spec, spec_sha256 = cached_spec, cached_sha
+                else:
+                    spec = _build_spec(int(stamp) + hard_s)
+                    spec_sha256 = canonical_spec_sha256(spec)
         except (CodecError, FloorError, OSError) as err:
             raise D["Refusal"]("refused: could not prepare candidate launch spec (%s); nothing was sent" % scrub(err, 120)) from None
         refusal_meta = {
