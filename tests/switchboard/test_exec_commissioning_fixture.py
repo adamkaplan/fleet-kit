@@ -3595,10 +3595,12 @@ class TestExecCommissioningFixture(Base):
             runner.close()
 
         self.assertEqual(cur_doc["last_acked_seq"], 2)
-        self.assertEqual(len(sent_notices), 2)
+        # seq=1 (done) -> 1 notice to cos; seq=2 (failed -> escalated) -> 1 notice to cos + 1 to chief-of-staff
+        self.assertEqual(len(sent_notices), 3)
         self.assertIn("landed, objective not checked", sent_notices[0][1])
         self.assertIn("commit=" + landed_sha, sent_notices[0][1])
         self.assertIn("objective check failed; issue stays open", sent_notices[1][1])
+        self.assertIn("objective check failed; issue stays open", sent_notices[2][1])
 
         # Exactly ONE comment posted (for seq=2 only), strictly POST .../issues/614/comments, NEVER close/PATCH!
         self.assertEqual(len(gh_calls), 1)
