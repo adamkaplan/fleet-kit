@@ -688,6 +688,22 @@ def is_failed_objective_check(rcpt: dict) -> bool:
     return state in ("failed", "indeterminate", "done")
 
 
+_NEGATIVE_OBJECTIVE_VERDICT_CODES = frozenset({
+    "objective_failed",
+    "verify_failed",
+    "verification_failed",
+    "verdict_fail",
+    "checks_failed",
+})
+
+
+def _is_negative_objective_verdict(rcpt: dict) -> bool:
+    """True only when typed fields prove an objective check ran and returned a negative verdict."""
+    state = str(rcpt.get("terminal_state") or "").strip()
+    err = str(rcpt.get("error_code") or "").strip().lower()
+    return state == "failed" and err in _NEGATIVE_OBJECTIVE_VERDICT_CODES
+
+
 def objective_check_failure_phrase(rcpt: dict) -> str:
     """Return the exact status phrase for a non-passing `verify_verdict` receipt, or '' otherwise."""
     if not is_failed_objective_check(rcpt):
@@ -695,7 +711,9 @@ def objective_check_failure_phrase(rcpt: dict) -> str:
     state = str(rcpt.get("terminal_state") or "").strip()
     if state == "indeterminate":
         return "objective check unclear; issue stays open"
-    return "objective check did not pass; issue stays open"
+    if _is_negative_objective_verdict(rcpt):
+        return "objective check did not pass; issue stays open"
+    return "objective check could not run; issue stays open"
 
 
 def format_failed_objective_issue_comment(
@@ -736,8 +754,10 @@ def format_failed_objective_issue_comment(
         meta.append(f"error=`{err}`")
     if state == "indeterminate":
         headline = f"Objective check unclear ({state}); issue stays open."
-    else:
+    elif _is_negative_objective_verdict(rcpt):
         headline = f"Objective check did not pass ({state}); issue stays open."
+    else:
+        headline = f"Objective check could not run ({state}); issue stays open."
     return (
         headline
         + "\n\n"

@@ -4724,3 +4724,46 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
             r3.close()
         self.assertEqual(cur3["last_acked_seq"], 3)
         self.assertEqual(len(recovered), 3)
+
+    def test_objective_check_separates_negative_verdict_from_could_not_run_and_unclear(self):
+        """Using typed fields only (never prose):
+        - Real negative verdict (`failed` + `objective_failed`) -> 'objective check did not pass; issue stays open'
+        - Infrastructure/runner failure (`failed` + `execution_failed` or `gate_runner_unavailable`, even if prose says 'did not pass') -> 'objective check could not run; issue stays open'
+        - Unclear (`indeterminate`) -> 'objective check unclear; issue stays open'."""
+        from fleetkit.exec_client.lifecycle import (
+            format_exec_result_wake, format_failed_objective_issue_comment, objective_check_failure_phrase,
+        )
+
+        def _mk(state, error_code, summary):
+            return {
+                "schema": "workspec.result.v1",
+                "result_id": "res_0123456789abcdef01234567",
+                "work_id": "wrk_0123456789abcdef01234567",
+                "terminal_state": state,
+                "error_code": error_code,
+                "resolved_rev": "a" * 40,
+                "proof": {"requirement": "verify_verdict", "satisfied": False, "evidence_sha256": "b" * 64, "landed_sha": ""},
+                "summary": summary,
+            }
+
+        # 1) Real negative verdict
+        r_neg = _mk("failed", "objective_failed", "1 test failed")
+        self.assertEqual(objective_check_failure_phrase(r_neg), "objective check did not pass; issue stays open")
+        self.assertIn("objective check did not pass; issue stays open", format_exec_result_wake(r_neg, {"worker": "w-chk"}))
+        self.assertIn("Objective check did not pass (failed); issue stays open.", format_failed_objective_issue_comment(r_neg, {"worker": "w-chk"}))
+
+        # 2) Could not run (infrastructure/runner error — even if prose mentions 'objective_failed')
+        for code in ("execution_failed", "gate_runner_unavailable", ""):
+            r_norun = _mk("failed", code, "runner unavailable (prose mentions objective_failed)")
+            self.assertEqual(objective_check_failure_phrase(r_norun), "objective check could not run; issue stays open")
+            w_norun = format_exec_result_wake(r_norun, {"worker": "w-chk"})
+            self.assertIn("objective check could not run; issue stays open", w_norun)
+            self.assertNotIn("objective check did not pass", w_norun)
+            c_norun = format_failed_objective_issue_comment(r_norun, {"worker": "w-chk"})
+            self.assertIn("Objective check could not run (failed); issue stays open.", c_norun)
+
+        # 3) Unclear (indeterminate)
+        r_unc = _mk("indeterminate", "worker_timeout", "timed out")
+        self.assertEqual(objective_check_failure_phrase(r_unc), "objective check unclear; issue stays open")
+        self.assertIn("objective check unclear; issue stays open", format_exec_result_wake(r_unc, {"worker": "w-chk"}))
+        self.assertIn("Objective check unclear (indeterminate); issue stays open.", format_failed_objective_issue_comment(r_unc, {"worker": "w-chk"}))
