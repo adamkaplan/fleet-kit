@@ -330,6 +330,74 @@ class TestArtifactResultReceive(unittest.TestCase):
             validate_result_receipt(bad_proof)
         self.assertEqual(ctx2.exception.code, "proof_missing_or_invalid")
 
+    def test_delivered_with_empty_artifacts_or_mismatched_candidate_sha256_refused(self) -> None:
+        from fleetkit.exec_client.codec import CodecError, validate_result_receipt
+
+        # 1) delivered with empty artifacts list -> refused
+        empty_arts = _make_artifact_receipt(include_artifacts=False)
+        with self.assertRaises(CodecError) as ctx1:
+            validate_result_receipt(empty_arts)
+        self.assertEqual(ctx1.exception.code, "proof_missing_or_invalid")
+
+        # 2) delivered with single artifact whose sha256 != proof.candidate_sha256 -> refused
+        wrong_sha = _make_artifact_receipt()
+        wrong_sha["proof"] = dict(wrong_sha["proof"], candidate_sha256="b" * 64)
+        with self.assertRaises(CodecError) as ctx2:
+            validate_result_receipt(wrong_sha)
+        self.assertEqual(ctx2.exception.code, "proof_missing_or_invalid")
+
+        # 3) delivered with multiple artifacts bound to canonical sorted "name:sha256\n" digest -> passes, wrong digest -> refused
+        b1 = b"report body\n"
+        b2 = b'{"ok":true}\n'
+        s1, s2 = _sha(b1), _sha(b2)
+        manifest_digest = _sha(f"manifest.json:{s2}\nreport.md:{s1}\n".encode("utf-8"))
+        multi = _make_artifact_receipt()
+        multi["artifacts"] = [
+            {"name": "report.md", "sha256": s1, "bytes": len(b1), "blob_ref": f"{multi['work_id']}/artifacts/report.md"},
+            {"name": "manifest.json", "sha256": s2, "bytes": len(b2), "blob_ref": f"{multi['work_id']}/artifacts/manifest.json"},
+        ]
+        multi["proof"] = dict(multi["proof"], candidate_sha256=manifest_digest)
+        self.assertEqual(validate_result_receipt(multi)["terminal_state"], "delivered")
+
+        multi_bad = dict(multi, proof=dict(multi["proof"], candidate_sha256="c" * 64))
+        with self.assertRaises(CodecError) as ctx3:
+            validate_result_receipt(multi_bad)
+        self.assertEqual(ctx3.exception.code, "proof_missing_or_invalid")
+
+    def test_blob_ref_from_another_work_id_refused_in_codec_and_transport(self) -> None:
+        from fleetkit.exec_client.codec import CodecError, validate_result_receipt
+        from fleetkit.exec_client.queue_transport import ExecQueueBlobTransport
+
+        foreign = _make_artifact_receipt(work_id="wrk_art_job_a")
+        foreign["artifacts"][0]["blob_ref"] = "wrk_art_job_b/artifacts/report.md"
+        with self.assertRaises(CodecError) as ctx1:
+            validate_result_receipt(foreign)
+        self.assertEqual(ctx1.exception.code, "unauthorized_origin")
+
+        tr = ExecQueueBlobTransport(
+            queue_url="http://127.0.0.1:18080/q",
+            blob_url="http://127.0.0.1:18080/b",
+            azure_token_provider=lambda: "tok",
+        )
+        with self.assertRaises(CodecError) as ctx2:
+            tr.fetch_work_artifact(
+                work_id="wrk_art_job_a",
+                artifact_path="report.md",
+                expected_sha256="a" * 64,
+                expected_bytes=10,
+                blob_ref="wrk_art_job_b/artifacts/report.md",
+            )
+        self.assertEqual(ctx2.exception.code, "unauthorized_origin")
+
+    def test_non_delivered_with_proof_satisfied_true_refused(self) -> None:
+        from fleetkit.exec_client.codec import CodecError, validate_result_receipt
+
+        for state in ("failed", "cancelled", "indeterminate"):
+            bad = _make_artifact_receipt(terminal_state=state, satisfied=True, include_artifacts=False, error_code="required_check_failed")
+            with self.assertRaises(CodecError) as ctx:
+                validate_result_receipt(bad)
+            self.assertEqual(ctx.exception.code, "proof_missing_or_invalid")
+
 
 if __name__ == "__main__":
     unittest.main()

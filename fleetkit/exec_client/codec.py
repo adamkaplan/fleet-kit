@@ -826,10 +826,13 @@ def validate_artifact_result_receipt(obj: object) -> dict:
     if tstate == "delivered":
         if not proof["satisfied"] or not cand_sha or not src_sha or proof["round_num"] < 1:
             raise CodecError("proof_missing_or_invalid", "delivered receipt requires satisfied proof and valid digests")
+    elif proof["satisfied"]:
+        raise CodecError("proof_missing_or_invalid", "non-delivered artifact receipt cannot carry proof.satisfied=true")
 
     artifacts = obj["artifacts"]
     if not isinstance(artifacts, list):
         raise CodecError("missing_required_field", "artifacts must be a list in artifact result receipt")
+    seen_art_names: set[str] = set()
     for art in artifacts:
         if not isinstance(art, dict) or set(art.keys()) != _ARTIFACT_ENTRY_KEYS:
             raise CodecError("missing_required_field", "invalid artifact entry in artifact result receipt")
@@ -840,6 +843,31 @@ def validate_artifact_result_receipt(obj: object) -> dict:
             or not (isinstance(art["blob_ref"], str) and art["blob_ref"].strip())
         ):
             raise CodecError("invalid_brief_digest", "invalid artifact entry values in artifact result receipt")
+        if art["name"] in seen_art_names:
+            raise CodecError("proof_missing_or_invalid", "duplicate artifact name in artifact result receipt")
+        seen_art_names.add(art["name"])
+        bref = art["blob_ref"].strip()
+        bsegs = [s for s in bref.split("/") if s]
+        if (
+            bref.startswith("/")
+            or "://" in bref
+            or "?" in bref
+            or "#" in bref
+            or len(bsegs) < 2
+            or any(s in (".", "..") for s in bsegs)
+            or bsegs[0] != obj["work_id"]
+        ):
+            raise CodecError("unauthorized_origin", "artifact blob_ref must be a relative path under receipt work_id")
+    if tstate == "delivered":
+        if not artifacts:
+            raise CodecError("proof_missing_or_invalid", "delivered artifact receipt requires at least one artifact")
+        if len(artifacts) == 1:
+            expected_cand_sha = artifacts[0]["sha256"]
+        else:
+            manifest_lines = "".join(f"{a['name']}:{a['sha256']}\n" for a in sorted(artifacts, key=lambda x: x["name"]))
+            expected_cand_sha = hashlib.sha256(manifest_lines.encode("utf-8")).hexdigest()
+        if cand_sha != expected_cand_sha:
+            raise CodecError("proof_missing_or_invalid", "proof.candidate_sha256 does not match delivered artifacts")
 
     opt_outcomes = obj["optional_outcomes"]
     if not isinstance(opt_outcomes, list):

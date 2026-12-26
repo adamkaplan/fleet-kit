@@ -814,10 +814,12 @@ class ExecQueueBlobTransport:
                 or "://" in ref_s
                 or "?" in ref_s
                 or "#" in ref_s
-                or not segs
+                or len(segs) < 2
                 or any(s in (".", "..") or not re.fullmatch(r"[A-Za-z0-9._:-]{1,256}", s) for s in segs)
             ):
                 raise CodecError("unknown_field", "invalid artifact blob_ref")
+            if segs[0] != str(work_id):
+                raise CodecError("unauthorized_origin", "artifact blob_ref must be scoped to work_id")
             rel_path = "/".join(segs)
         else:
             rel_path = work_artifact_blob_path(work_id, artifact_path, expected_sha256)
