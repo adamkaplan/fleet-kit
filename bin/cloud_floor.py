@@ -1135,6 +1135,16 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
 
     # Compare the full translated request against the cached spec (or saved record digest+deadline when pruned) BEFORE returning existing.
     if existing is not None:
+        if check_only:
+            print(_json({
+                "check_only": True,
+                "approval_checked": False,
+                "eligible": False,
+                "worker_exists": True,
+                "error_code": "worker_already_exists",
+                "note": "worker name already exists; a real launch would return the existing worker and start nothing new",
+            }))
+            return D["H"]["EXIT_OK"]
         from fleetkit.exec_client.codec import canonical_spec_sha256
         try:
             cached_spec, _cached_sha = _load_or_save_exec_spec(state, domain_key, idem_key, _build_spec, int(stamp) + hard_s, allow_create=False)
@@ -1167,16 +1177,6 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
                 raise D["Refusal"]("refused: could not verify existing launch spec (%s); nothing was sent" % scrub(err, 120)) from None
             if canonical_spec_sha256(candidate) != saved_sha:
                 raise D["Refusal"]("refused: launch inputs changed for existing submission key %s (spec_digest_mismatch); nothing was sent" % idem_key)
-        if check_only:
-            print(_json({
-                "check_only": True,
-                "approval_checked": False,
-                "eligible": False,
-                "worker_exists": True,
-                "error_code": "worker_already_exists",
-                "note": "worker name already exists; a real launch would return the existing worker and start nothing new",
-            }))
-            return D["H"]["EXIT_OK"]
         D["cloud_launch_again"].RETURNED.add(name)
         print("exists: returned worker %s (Floor session %s)" % (name, session_id), file=sys.stderr)
         print(_json(D["cloud_launch_again"]._launch_line(existing, existing=True)))

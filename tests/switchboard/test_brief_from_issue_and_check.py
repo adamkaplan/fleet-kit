@@ -593,6 +593,12 @@ class TestBriefFromIssueAndLaunchCheck(unittest.TestCase):
                     child_delegatable_roles=None,
                     dir=None,
                 )
+                class _FakeTransport:
+                    def prepare_admission(self, spec):
+                        return (b"{}", None)
+                    def submit_admission(self, spec, *, prepared=None):
+                        raise AssertionError("MUST NOT SEND")
+
                 fake_engine = types.SimpleNamespace(intents=None, config={}, audit=None, actor="cli")
                 with (
                     mock.patch.object(self.cf, "env_of", return_value=env_map),
@@ -601,7 +607,7 @@ class TestBriefFromIssueAndLaunchCheck(unittest.TestCase):
                     mock.patch.dict(self.cf.D["H"], {"build_engine": lambda r, n, m: (fake_engine, state, {}), "uses_spire_land": lambda c, r: True}),
                     mock.patch.object(self.cw, "check_allowed", lambda r: None),
                     mock.patch.object(self.cw, "load_record", lambda s, n: None),
-                    mock.patch("fleetkit.exec_client.ExecQueueBlobTransport.submit_admission", side_effect=AssertionError("MUST NOT SEND")),
+                    mock.patch("fleetkit.exec_client.floor_adapter.build_exec_transport", return_value=_FakeTransport()),
                 ):
                     with self.assertRaises(self.cw.Refusal) as ctx:
                         self.cf.launch_floor(args, None, lambda: float(now_s), lambda _s: None, "acme-org/widget-service", "main", None)
