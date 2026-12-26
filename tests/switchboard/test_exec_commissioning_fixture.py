@@ -3911,3 +3911,141 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
         self.assertEqual(j_max3["delivered"][rcpt_verify_fail["result_id"]]["objective_issue_comment_attempts"], 3)
         self.assertFalse(j_max3["delivered"][rcpt_verify_fail["result_id"]]["objective_issue_comment_pending"])
         self.assertFalse(j_max3["delivered"][rcpt_verify_fail["result_id"]]["objective_issue_comment_posted"])
+
+    def test_s6b_mandate_reconcile_uses_engine_intents_env_for_repo_with_queue_unset(self):
+        """Regression (S6b / #614):
+        1) With CW_FLOOR_EXEC_QUEUE and CW_FLOOR_REQUIRE_MANDATE UNSET (Mac production settings),
+           ExecSupervisorRunner.tick() auto-enables queue mode for an active mandate-bound record.
+        2) _reconcile_mandate_works() MUST use engine.intents.gh + engine.intents.env_for(m_repo)
+           so multi-account GitHub auth reads the withdrawal comment on private/org repos (plain gh
+           without per-repo env returns 404 -> lookup='unreadable' -> issue_cancel=False).
+        3) Resolves work_id via lookup and posts Floor cancel when withdrawn."""
+        import subprocess
+        import fleetkit.exec_client.floor_adapter as _fa
+        from fleetkit.exec_client.codec import blob_lookup_path_for_key
+        from fleetkit.exec_client.queue_transport import ExecQueueBlobTransport
+
+        st = Path(self._td.name) / "s6b-intents-env"
+        (st / "cloud").mkdir(parents=True, exist_ok=True)
+        idem = "c-s6b-000000000001"
+        wid = "wrk_s6b_0000000000000001"
+        (st / "cloud" / "w-s6b.json").write_text(json.dumps({
+            "worker": "w-s6b", "backend": "floor", "exec_transport": "queue",
+            "exec_owner": "owner-1", "exec_supervisor_id": "sup-s6b", "exec_environment": "production",
+            "work_id": "", "exec_idempotency_key": idem,
+            "exec_client_label": "mnd-s6b-618.v1",
+            "exec_mandate_repo": "acme-org/proj", "exec_mandate_issue": 618,
+            "issue": 618, "repo": REPO_NAME, "reports_to": "cos",
+        }), encoding="utf-8")
+
+        ts = "2026-12-26T01:59:19Z"
+        issued_ev = {
+            "kind": "issued",
+            "record": {
+                "mandate_id": "mnd-s6b-618", "grant_version": 1, "environment": "production",
+                "tenant_id": "t-1", "principal_id": "p-1",
+                "granted_commission_actor": "p-1", "granted_choose_mode_actor": "p-1", "granted_approve_actor": "p-1",
+                "deliverable_kind": "required_landed_code", "allowed_repos": [REPO_NAME],
+                "allowed_source_refs": ["main"], "allowed_landing_destinations": ["refs/heads/main"],
+                "goal_rev": "sha256:" + "1" * 64, "plan_rev": "sha256:" + "2" * 64,
+                "criteria_rev": "sha256:" + "3" * 64, "delivery_rev": "sha256:" + "4" * 64,
+                "approved_assessment_id": "asmt-1",
+                "ceiling": {
+                    "effect_class": "land_gated", "repo_access": "write", "landing_policy": "main_gated",
+                    "preview_access": "none", "egress_profile": "standard", "github_api_access": "none",
+                    "delegation_allowed": False, "remaining_depth": 0, "remaining_children": 0,
+                    "min_proof_requirement": "landed_commit", "deadline_epoch_s": 1999999999,
+                    "remaining_timeout_seconds": 1800, "remaining_seats": 1, "max_brief_bytes": 65536,
+                    "max_inflight": 1, "current_inflight": 0,
+                },
+            },
+        }
+        withdrawn_ev = {
+            "kind": "withdrawn", "mandate_id": "mnd-s6b-618", "grant_version": 1,
+            "actor_id": "p-1", "reason": "withdrawn-while-running",
+        }
+        gh_comments = [
+            {"id": 1, "user": {"login": "org-user"}, "created_at": ts, "updated_at": ts,
+             "body": self.cf.format_mandate_issue_comment(issued_ev)},
+            {"id": 2, "user": {"login": "org-user"}, "created_at": ts, "updated_at": ts,
+             "body": self.cf.format_mandate_issue_comment(withdrawn_ev)},
+        ]
+
+        seen_gh_envs = []
+        def _multi_acct_gh(cmd, **kw):
+            env_passed = kw.get("env") or {}
+            seen_gh_envs.append((list(cmd), env_passed.get("GH_TOKEN")))
+            if env_passed.get("GH_TOKEN") != "org-scoped-token":
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="gh: Not Found (HTTP 404)")
+            if "/comments" in " ".join(cmd):
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(gh_comments), stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"body": "## Goal\nTest\n"}), stderr="")
+
+        class _Intents:
+            gh = "/usr/bin/gh-org"
+            repo = "acme-org/proj"
+            def env_for(self, repo):
+                return {"GH_TOKEN": "org-scoped-token"} if repo == "acme-org/proj" else {}
+            def runner(self, cmd, **kw):
+                return _multi_acct_gh(cmd, **kw)
+
+        class _EngWithIntents:
+            intents = _Intents()
+            def send(self, sender, target, text, **kw):
+                return {"sent": True}
+
+        lk_path = blob_lookup_path_for_key(idem)
+        queue_posts = []
+        def _fake_http(method, url, *, body=None, headers=None, **_kw):
+            if method == "GET" and "/work/cursors/" in url:
+                return 200, json.dumps({
+                    "schema": "workspec.cursor.v1", "supervisor_id": "sup-s6b",
+                    "active_generation": 1, "last_acked_seq": 0,
+                    "updated_at": "2026-12-26T01:58:00Z", "updated_epoch_s": 1900000000,
+                }).encode("utf-8")
+            if method == "GET" and "comp=list" in url:
+                return 200, b'<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs /><NextMarker /></EnumerationResults>'
+            if method == "GET" and lk_path in url:
+                return 200, json.dumps({
+                    "schema": "workspec.lookup.v1", "idempotency_key": idem, "work_id": wid,
+                    "lookup_status": "admitted", "state": "running", "lookup_seq": 1,
+                    "spec_sha256": "a" * 64, "resolved_rev": "b" * 40, "result_id": "",
+                    "error_code": "", "first_operation_id": "op-1", "last_operation_id": "op-1",
+                    "updated_at": "2026-12-26T01:58:15Z", "updated_epoch_s": 1900000015,
+                }).encode("utf-8")
+            if method == "POST" and "/messages" in url:
+                queue_posts.append(body)
+                return 201, b""
+            raise AssertionError(f"unexpected HTTP {method} {url}")
+
+        def _make_tr(**_kw):
+            t = ExecQueueBlobTransport(
+                queue_url="https://example.queue.core.windows.net/cmd-prod",
+                blob_url="https://example.blob.core.windows.net/floor-prod",
+                azure_token_provider=lambda: "tok-s6b",
+            )
+            t._http_once = _fake_http
+            return t
+
+        # CW_FLOOR_EXEC_QUEUE and CW_FLOOR_REQUIRE_MANDATE are intentionally UNSET!
+        env_mac = {
+            "CW_FLOOR_EXEC_OWNER": "owner-1",
+            "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-s6b",
+            "CW_FLOOR_ENVIRONMENT": "production",
+            "CW_MANDATE_COMMENT_AUTHORS": "org-user",
+            "CW_FLOOR_EXEC_QUEUE_URL": "https://example.queue.core.windows.net/cmd-prod",
+            "CW_FLOOR_EXEC_BLOB_URL": "https://example.blob.core.windows.net/floor-prod",
+        }
+        runner = self.cf.ExecSupervisorRunner(st, env=env_mac)
+        try:
+            with mock.patch.object(_fa, "build_exec_transport", side_effect=_make_tr), \
+                 mock.patch.object(self.cf.subprocess, "run", side_effect=_multi_acct_gh):
+                res = runner.tick(engine=_EngWithIntents(), env=env_mac)
+        finally:
+            runner.close()
+
+        self.assertTrue(res["enabled"])
+        self.assertEqual(len(res["mandate_reconciled"]), 1)
+        self.assertTrue(res["mandate_reconciled"][0]["issue_cancel"])
+        self.assertEqual(len(queue_posts), 1)
+        self.assertTrue(any(tok == "org-scoped-token" and cmd[0] == "/usr/bin/gh-org" for cmd, tok in seen_gh_envs), seen_gh_envs)

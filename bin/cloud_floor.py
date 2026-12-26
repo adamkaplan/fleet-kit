@@ -1861,7 +1861,7 @@ def _normalize_gh_comment(item):
     }
 
 
-def _fetch_github_issue_and_comments(issue_repo, issue_number, *, gh_bin="gh", timeout_s=_GH_MANDATE_READ_TIMEOUT_S, runner=None):
+def _fetch_github_issue_and_comments(issue_repo, issue_number, *, gh_bin="gh", timeout_s=_GH_MANDATE_READ_TIMEOUT_S, runner=None, gh_env=None):
     """Read an issue body and its comments via the existing authenticated `gh` CLI (zero new secrets).
     Fails closed (returns (None, None)) on any non-zero exit, timeout, or malformed JSON.
 
@@ -1873,10 +1873,13 @@ def _fetch_github_issue_and_comments(issue_repo, issue_number, *, gh_bin="gh", t
     if not repo_s or "/" not in repo_s or not isinstance(issue_number, int) or issue_number <= 0:
         return None, None
     t_s = max(0.2, min(float(timeout_s), 10.0))
+    run_kw = {"capture_output": True, "text": True, "timeout": t_s}
+    if gh_env is not None:
+        run_kw["env"] = gh_env
     try:
         r_issue = run(
             [str(gh_bin or "gh"), "api", "repos/%s/issues/%d" % (repo_s, issue_number)],
-            capture_output=True, text=True, timeout=t_s,
+            **run_kw,
         )
         if r_issue.returncode != 0:
             return None, None
@@ -1885,7 +1888,7 @@ def _fetch_github_issue_and_comments(issue_repo, issue_number, *, gh_bin="gh", t
             return None, None
         r_com = run(
             [str(gh_bin or "gh"), "api", "--paginate", "repos/%s/issues/%d/comments?per_page=100" % (repo_s, issue_number)],
-            capture_output=True, text=True, timeout=t_s,
+            **run_kw,
         )
         if r_com.returncode != 0:
             return None, None
@@ -4990,9 +4993,10 @@ class ExecSupervisorRunner:
         if time.monotonic() < tick_deadline:
             summary["rejected_admissions"] = self._reconcile_rejected_admissions(exec_transport, engine, tick_deadline=tick_deadline, source=source)
         # Step 5: Reconcile active mandate-bound Floor jobs against governance approval events
-        # and retry Floor cancellation until Floor confirms terminal state.
-        if time.monotonic() < tick_deadline:
-            summary["mandate_reconciled"] = self._reconcile_mandate_works(exec_transport, source, int(time.time()), tick_deadline=tick_deadline, engine=engine)
+        # and retry Floor cancellation until Floor confirms terminal state. Always grant a small
+        # bounded window even if Step 1 consumed tick_deadline so a receipt stall cannot starve a withdrawal cancel.
+        mandate_deadline = max(tick_deadline, time.monotonic() + 2.5)
+        summary["mandate_reconciled"] = self._reconcile_mandate_works(exec_transport, source, int(time.time()), tick_deadline=mandate_deadline, engine=engine)
         summary["enabled"] = True
         return summary
 
@@ -5309,7 +5313,11 @@ class ExecSupervisorRunner:
                             m_state = cached_entry[1]
                         else:
                             rem = _GH_MANDATE_READ_TIMEOUT_S if tick_deadline is None else min(_GH_MANDATE_READ_TIMEOUT_S, max(0.2, tick_deadline - time.monotonic()))
-                            _body, gh_comments = _fetch_github_issue_and_comments(m_repo, m_issue_int, gh_bin=gh_bin, timeout_s=rem, runner=gh_runner)
+                            intents = getattr(engine, "intents", None) if engine is not None else None
+                            eff_gh = (getattr(intents, "gh", None) if intents is not None else None) or gh_bin
+                            eff_env = intents.env_for(m_repo) if (intents is not None and callable(getattr(intents, "env_for", None))) else None
+                            eff_runner = gh_runner if gh_runner is not None else (getattr(intents, "runner", None) if (intents is not None and callable(getattr(intents, "runner", None))) else None)
+                            _body, gh_comments = _fetch_github_issue_and_comments(m_repo, m_issue_int, gh_bin=eff_gh, timeout_s=rem, runner=eff_runner, gh_env=eff_env)
                             m_state = parse_mandate_issue_comments(gh_comments, expected_comment_authors=allowed_authors)
                             self._mandate_issue_cache[cache_key] = (now_m, m_state)
                         tick_issue_cache[cache_key] = m_state
