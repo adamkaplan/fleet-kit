@@ -203,11 +203,10 @@ def decodeOpenCounts (j : Json) : Except String (List (String × Nat)) :=
   match optField j "open_in_initiative" with
   | none => .ok []
   | some (Json.obj kvs) =>
-    kvs.fold (fun acc k v => do
-      let l ← acc
+    kvs.toList.mapM fun (k, v) => do
       match v.getNat? with
-      | .ok n => return l ++ [(k, n)]
-      | .error _ => throw s!"open_in_initiative {k} is not a natural number") (.ok [])
+      | .ok n => return (k, n)
+      | .error _ => throw s!"open_in_initiative {k} is not a natural number"
   | some _ => .error "open_in_initiative must be an object"
 
 def scheduleNext (params : Json) : Except String Json := do

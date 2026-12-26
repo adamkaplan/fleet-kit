@@ -228,7 +228,7 @@ theorem vectors_hold : vectors.all checkVector = true := by decide
 /-- Sending the same dispatch twice leaves the state as after the first send. -/
 theorem dispatch_idempotent_by_client_id (s : State) (c p : Nat) (t : Target) :
     (step (step s (.dispatch c p t)).1 (.dispatch c p t)).1 = (step s (.dispatch c p t)).1 := by
-  by_cases h : s.seen.contains c = true <;> simp [step, h]
+  by_cases h : c ∈ s.seen <;> simp [step, h]
 
 /-- Every action answers with at least one effect: nothing is dropped silently. -/
 theorem no_silent_drop (s : State) (a : Action) : Not ((step s a).2 = []) := by

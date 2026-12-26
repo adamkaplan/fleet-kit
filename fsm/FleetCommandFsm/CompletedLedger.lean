@@ -245,20 +245,20 @@ theorem vectors_hold : vectors.all checkVector = true := by decide
 theorem stepLand_ledger (s : State) (e : Entry) :
     Exists (fun t => (stepLand s e).state.ledger = s.ledger ++ t) := by
   by_cases h : s.ledger.any (fun x => x.id == e.id) = true
-  . exact Exists.intro [] (by unfold stepLand; rw [if_pos h]; try simp)
-  . exact Exists.intro [e] (by unfold stepLand; rw [if_neg h]; try rfl)
+  . exact Exists.intro [] (by unfold stepLand; rw [ite_eq_left h]; try simp)
+  . exact Exists.intro [e] (by unfold stepLand; rw [ite_eq_right h]; try rfl)
 
 theorem stepStart_ledger (s : State) (i : Nat) :
     (stepStart s i).state.ledger = s.ledger := by
   by_cases h : (s.live.contains i || s.ledger.any (fun x => x.id == i)) = true
-  . unfold stepStart; rw [if_pos h]; try rfl
-  . unfold stepStart; rw [if_neg h]; try rfl
+  . unfold stepStart; rw [ite_eq_left h]; try rfl
+  . unfold stepStart; rw [ite_eq_right h]; try rfl
 
 theorem stepCancel_ledger (s : State) (i : Nat) :
     (stepCancel s i).state.ledger = s.ledger := by
   by_cases h : s.live.contains i = true
-  . unfold stepCancel; rw [if_pos h]; try rfl
-  . unfold stepCancel; rw [if_neg h]; try rfl
+  . unfold stepCancel; rw [ite_eq_left h]; try rfl
+  . unfold stepCancel; rw [ite_eq_right h]; try rfl
 
 /-- Append only: after any action the old ledger is a prefix of the new ledger. -/
 theorem completed_ledger_monotonic (s : State) (a : Action) :
