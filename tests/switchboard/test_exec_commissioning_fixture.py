@@ -4836,28 +4836,46 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
         reader = sb.IntentReader(str(fake_gh), ask_repo, _sp.run, lambda: 1700000000, 10)
         host_engine = _HostEngine(reader)
 
-        class _FakeTr:
-            def __init__(self):
-                self.cur = {"schema": "workspec.cursor.v1", "supervisor_id": "sup-host", "active_generation": 1, "last_acked_seq": 0}
-            def read_ack_cursor(self, _s): return dict(self.cur)
-            def list_receipt_seqs_after(self, _s, *, after_seq=0): return [1] if after_seq < 1 else []
-            def fetch_receipt(self, _s, seq): return dict(rcpt) if seq == 1 else None
-            def submit_ack(self, ack):
-                self.cur["last_acked_seq"] = int(ack["acked_seq"])
-                return {"accepted": True}
+        import fleetkit.exec_client.floor_adapter as _fa
+        from fleetkit.exec_client.transport import ExecQueueBlobTransport
+        cur_doc = {"schema": "workspec.cursor.v1", "supervisor_id": "sup-host", "active_generation": 1, "last_acked_seq": 0}
+        def _fake_http(method, url, *, headers=None, body=None, timeout_s=10.0):
+            if "/cursors/" in url:
+                return 200, json.dumps(cur_doc).encode("utf-8")
+            if "restype=container" in url and "comp=list" in url:
+                xml = "<EnumerationResults><Blobs><Blob><Name>results/sup-host/000000000001.json</Name></Blob></Blobs></EnumerationResults>"
+                return 200, xml.encode("utf-8")
+            if "/results/sup-host/000000000001.json" in url:
+                return 200, json.dumps(rcpt).encode("utf-8")
+            if "/messages" in url and method == "POST":
+                cur_doc["last_acked_seq"] = 1
+                return 201, b""
+            return 404, b""
+        def _make_tr(**_kw):
+            t = ExecQueueBlobTransport(
+                queue_url="https://example.queue.core.windows.net/cmd-prod",
+                blob_url="https://example.blob.core.windows.net/floor-prod",
+                azure_token_provider=lambda: "tok",
+            )
+            t._http_once = _fake_http
+            return t
 
         env_h = {
             "CW_FLOOR_EXEC_QUEUE": "1",
+            "CW_FLOOR_EXEC_OWNER": "owner-1",
             "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-host",
-            "CW_FLOOR_EXEC_QUEUE_URL": "https://storage.example.internal/q",
-            "CW_FLOOR_EXEC_BLOB_URL": "https://storage.example.internal/b",
+            "CW_FLOOR_ENVIRONMENT": "production",
+            "CW_FLOOR_EXEC_QUEUE_URL": "https://example.queue.core.windows.net/cmd-prod",
+            "CW_FLOOR_EXEC_BLOB_URL": "https://example.blob.core.windows.net/floor-prod",
         }
-        tr = _FakeTr()
-        runner = self.cf.ExecSupervisorRunner(str(st), env=env_h)
-        with mock.patch("fleetkit.exec_client.ExecQueueBlobTransport", return_value=tr), \
-             mock.patch("fleetkit.exec_client.floor_adapter.default_azure_storage_token_provider", return_value=lambda: "tok"), \
-             mock.patch.object(self.cf, "switchboard_authority", return_value="local"):
-            runner.tick(engine=host_engine, env=env_h)
+        runner = self.cf.ExecSupervisorRunner(st, env=env_h)
+        try:
+            with mock.patch.object(_fa, "build_exec_transport", side_effect=_make_tr), \
+                 mock.patch.object(self.cf, "switchboard_authority", return_value="local"):
+                for _ in range(3):
+                    runner.tick(engine=host_engine, env=env_h)
+        finally:
+            runner.close()
 
         calls = [json.loads(ln) for ln in gh_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
         post_calls = [c for c in calls if "POST" in c["argv"]]
@@ -4934,29 +4952,46 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
         reader = sb.IntentReader(str(fake_gh), ask_repo, _sp.run, lambda: 1700000000, 10)
         host_engine = _HostEngine(reader)
 
-        class _FakeTr:
-            def __init__(self):
-                self.cur = {"schema": "workspec.cursor.v1", "supervisor_id": "sup-f3", "active_generation": 1, "last_acked_seq": 0}
-            def read_ack_cursor(self, _s): return dict(self.cur)
-            def list_receipt_seqs_after(self, _s, *, after_seq=0): return [1] if after_seq < 1 else []
-            def fetch_receipt(self, _s, seq): return dict(rcpt) if seq == 1 else None
-            def submit_ack(self, ack):
-                self.cur["last_acked_seq"] = int(ack["acked_seq"])
-                return {"accepted": True}
+        import fleetkit.exec_client.floor_adapter as _fa
+        from fleetkit.exec_client.transport import ExecQueueBlobTransport
+        cur_doc = {"schema": "workspec.cursor.v1", "supervisor_id": "sup-f3", "active_generation": 1, "last_acked_seq": 0}
+        def _fake_http(method, url, *, headers=None, body=None, timeout_s=10.0):
+            if "/cursors/" in url:
+                return 200, json.dumps(cur_doc).encode("utf-8")
+            if "restype=container" in url and "comp=list" in url:
+                xml = "<EnumerationResults><Blobs><Blob><Name>results/sup-f3/000000000001.json</Name></Blob></Blobs></EnumerationResults>"
+                return 200, xml.encode("utf-8")
+            if "/results/sup-f3/000000000001.json" in url:
+                return 200, json.dumps(rcpt).encode("utf-8")
+            if "/messages" in url and method == "POST":
+                cur_doc["last_acked_seq"] = 1
+                return 201, b""
+            return 404, b""
+        def _make_tr(**_kw):
+            t = ExecQueueBlobTransport(
+                queue_url="https://example.queue.core.windows.net/cmd-prod",
+                blob_url="https://example.blob.core.windows.net/floor-prod",
+                azure_token_provider=lambda: "tok",
+            )
+            t._http_once = _fake_http
+            return t
 
         env_f3 = {
             "CW_FLOOR_EXEC_QUEUE": "1",
+            "CW_FLOOR_EXEC_OWNER": "owner-1",
             "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-f3",
-            "CW_FLOOR_EXEC_QUEUE_URL": "https://storage.example.internal/q",
-            "CW_FLOOR_EXEC_BLOB_URL": "https://storage.example.internal/b",
+            "CW_FLOOR_ENVIRONMENT": "production",
+            "CW_FLOOR_EXEC_QUEUE_URL": "https://example.queue.core.windows.net/cmd-prod",
+            "CW_FLOOR_EXEC_BLOB_URL": "https://example.blob.core.windows.net/floor-prod",
         }
-        tr = _FakeTr()
-        runner = self.cf.ExecSupervisorRunner(str(st), env=env_f3)
-        with mock.patch("fleetkit.exec_client.ExecQueueBlobTransport", return_value=tr), \
-             mock.patch("fleetkit.exec_client.floor_adapter.default_azure_storage_token_provider", return_value=lambda: "tok"), \
-             mock.patch.object(self.cf, "switchboard_authority", return_value="local"):
-            for _ in range(4):
-                runner.tick(engine=host_engine, env=env_f3)
+        runner = self.cf.ExecSupervisorRunner(st, env=env_f3)
+        try:
+            with mock.patch.object(_fa, "build_exec_transport", side_effect=_make_tr), \
+                 mock.patch.object(self.cf, "switchboard_authority", return_value="local"):
+                for _ in range(5):
+                    runner.tick(engine=host_engine, env=env_f3)
+        finally:
+            runner.close()
 
         j = json.loads((st / "exec-delivered-results.json").read_text(encoding="utf-8"))
         ent = j["delivered"]["res_0000000000000000000000f3"]
