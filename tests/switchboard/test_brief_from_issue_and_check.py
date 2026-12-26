@@ -177,8 +177,8 @@ class TestBriefFromIssueAndLaunchCheck(unittest.TestCase):
             env_map = {
                 "CW_FLOOR_URL": "https://floor.example.internal",
                 "CW_FLOOR_EXEC_QUEUE": "1",
-                "CW_FLOOR_EXEC_QUEUE_URL": "https://st.queue.core.windows.net/q",
-                "CW_FLOOR_EXEC_BLOB_URL": "https://st.blob.core.windows.net/b",
+                "CW_FLOOR_EXEC_QUEUE_URL": "http://127.0.0.1:18080/q",
+                "CW_FLOOR_EXEC_BLOB_URL": "http://127.0.0.1:18080/b",
                 "CW_FLOOR_REQUIRE_MANDATE": "1",
                 "CW_FLOOR_ENVIRONMENT": "staging",
                 "CW_FLOOR_TENANT_ID": "tenant-acme",
@@ -275,6 +275,183 @@ class TestBriefFromIssueAndLaunchCheck(unittest.TestCase):
                     self.cf.launch_floor(args, None, lambda: float(now_s), fake_reserve, "acme-org/widget-service", "main", None)
             self.assertIn("plan_revision_mismatch", str(ctx.exception))
             self.assertEqual(list(state.iterdir()), [])
+
+    def test_uncached_read_bypasses_gh_shim_cache_and_refuses_fresh_edit_and_quota_failure(self) -> None:
+        """Cached old text matches approval, fresh text is edited -> FLEET_SHIM_CACHE=off MUST be passed
+        so fresh text is read and commissioning refuses; quota exhaustion (non-zero exit) also refuses."""
+        old_body = _sample_issue_body()
+        fresh_body = _sample_issue_body(extra_plan_note=" EDITED_AFTER_APPROVAL")
+        revs = self.cf.extract_exact_plan_revisions(old_body)
+        now_s = int(time.time())
+        deadline = now_s + 7200
+        asmt_comment = {
+            "id": 2001,
+            "user": {"login": "acme-bot"},
+            "created_at": "2026-12-26T10:00:00Z",
+            "updated_at": "2026-12-26T10:00:00Z",
+            "body": (
+                "```fleet-assessment\n"
+                + json.dumps({
+                    "assessment_id": "asmt-43-1",
+                    "author_id": "author-agent",
+                    "assessor_id": "assessor-agent",
+                    "assessment_verdict": "pass",
+                    "assessed_plan_rev": revs["plan_rev"],
+                    "assessed_criteria_rev": revs["criteria_rev"],
+                    "assessed_deliverable_rev": revs["delivery_rev"],
+                })
+                + "\n```"
+            ),
+        }
+        mandate_rec = {
+            "mandate_id": "mnd-43-1",
+            "grant_version": 1,
+            "principal_id": "principal-oid-1",
+            "tenant_id": "tenant-acme",
+            "environment": "staging",
+            "goal_rev": revs["goal_rev"],
+            "plan_rev": revs["plan_rev"],
+            "criteria_rev": revs["criteria_rev"],
+            "delivery_rev": revs["delivery_rev"],
+            "approved_assessment_id": "asmt-43-1",
+            "deliverable_kind": "required_landed_code",
+            "granted_approve_actor": "principal-oid-1",
+            "granted_commission_actor": "principal-oid-1",
+            "granted_choose_mode_actor": "principal-oid-1",
+            "ceiling": {
+                "effect_class": "land_gated",
+                "repo_access": "write",
+                "landing_policy": "main_gated",
+                "preview_access": "none",
+                "egress_profile": "standard",
+                "github_api_access": "none",
+                "deadline_epoch_s": deadline,
+                "remaining_timeout_seconds": 1800,
+                "remaining_seats": 1,
+                "max_inflight": 1,
+                "current_inflight": 0,
+                "max_brief_bytes": 65536,
+                "delegation_allowed": False,
+                "remaining_depth": 0,
+                "remaining_children": 0,
+                "min_proof_requirement": "landed_commit",
+            },
+            "allowed_repos": ["acme-org/widget-service"],
+            "allowed_source_refs": ["main"],
+            "allowed_landing_destinations": ["refs/heads/main"],
+        }
+        appr_comment = {
+            "id": 2002,
+            "user": {"login": "acme-bot"},
+            "created_at": "2026-12-26T10:01:00Z",
+            "updated_at": "2026-12-26T10:01:00Z",
+            "body": "```fleet-mandate-event\n" + json.dumps({"kind": "issued", "record": mandate_rec}) + "\n```",
+        }
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            state = td_p / "state"
+            state.mkdir(mode=0o700)
+            fixtures = td_p / "fixtures.json"
+            fixtures.write_text(json.dumps({
+                "old_body": old_body,
+                "fresh_body": fresh_body,
+                "comments": [asmt_comment, appr_comment],
+                "quota_fail": False,
+            }), encoding="utf-8")
+            fake_gh = td_p / "fake-gh"
+            fake_gh.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, sys\n"
+                f"data = json.load(open({str(fixtures)!r}))\n"
+                "uncached = os.environ.get('FLEET_SHIM_CACHE') == 'off'\n"
+                "if data.get('quota_fail') and uncached:\n"
+                "    sys.stderr.write('HTTP 403 API rate limit exceeded\\n')\n"
+                "    sys.exit(1)\n"
+                "arg = sys.argv[-1]\n"
+                "if '/comments' in arg:\n"
+                "    print(json.dumps(data['comments']))\n"
+                "else:\n"
+                "    print(json.dumps({'body': data['fresh_body'] if uncached else data['old_body']}))\n",
+                encoding="utf-8",
+            )
+            fake_gh.chmod(0o755)
+
+            env_map = {
+                "CW_GH_BIN": str(fake_gh),
+                "CW_FLOOR_URL": "https://floor.example.internal",
+                "CW_FLOOR_EXEC_QUEUE": "1",
+                "CW_FLOOR_EXEC_QUEUE_URL": "http://127.0.0.1:18080/q",
+                "CW_FLOOR_EXEC_BLOB_URL": "http://127.0.0.1:18080/b",
+                "CW_FLOOR_REQUIRE_MANDATE": "1",
+                "CW_FLOOR_ENVIRONMENT": "staging",
+                "CW_FLOOR_TENANT_ID": "tenant-acme",
+                "CW_FLOOR_LANDING_POLICY": "main_gated",
+                "CW_FLOOR_LANDING_DESTINATION": "refs/heads/main",
+                "CW_MANDATE_ID": "mnd-43-1",
+                "CW_MANDATE_GRANT_VERSION": "1",
+                "CW_MANDATE_ISSUE_REPO": "acme-org/widget-service",
+                "CW_MANDATE_COMMENT_AUTHORS": "acme-bot",
+                "CW_FLOOR_CALLER": "acme-caller",
+            }
+            args = types.SimpleNamespace(
+                name="ws-43-uncached",
+                agent="coder",
+                role="coder",
+                repo="acme-org/widget-service",
+                issue=43,
+                branch="main",
+                base="main",
+                hard="30m",
+                idle=None,
+                reports_to="acme-lead",
+                brief_file=None,
+                brief_from_issue=True,
+                check=True,
+                shape=None,
+                stack=False,
+                preview=False,
+                priority_class="production",
+                no_commit=False,
+                charter=None,
+                pr_label=None,
+                mandate_id=None,
+                mandate_version=None,
+                mandate_repo=None,
+                child_landing_destinations=None,
+                child_delegatable_roles=None,
+                dir=None,
+            )
+            fake_engine = types.SimpleNamespace(intents=None, config={}, audit=None, actor="cli")
+
+            # 1) Cached old text would have passed, but FLEET_SHIM_CACHE=off reads fresh edited text -> refused!
+            with (
+                mock.patch.object(self.cf, "env_of", return_value=env_map),
+                mock.patch.object(self.cf, "_resolve_signed_in_principal_oid", return_value="principal-oid-1"),
+                mock.patch.dict(self.cf.D["H"], {"build_engine": lambda r, n, m: (fake_engine, state, {}), "uses_spire_land": lambda c, r: True}),
+                mock.patch.object(self.cw, "check_allowed", lambda r: None),
+                mock.patch.object(self.cw, "load_record", lambda s, n: None),
+                mock.patch("fleetkit.exec_client.ExecQueueBlobTransport.submit_admission", side_effect=AssertionError("MUST NOT SEND")),
+            ):
+                with self.assertRaises(self.cw.Refusal) as ctx:
+                    self.cf.launch_floor(args, None, lambda: float(now_s), lambda _s: None, "acme-org/widget-service", "main", None)
+            self.assertIn("plan_revision_mismatch", str(ctx.exception))
+
+            # 2) Fresh read fails (e.g. GitHub quota exhausted) -> refused fail-closed, never falls back to cache!
+            fx = json.loads(fixtures.read_text(encoding="utf-8"))
+            fx["quota_fail"] = True
+            fixtures.write_text(json.dumps(fx), encoding="utf-8")
+            with (
+                mock.patch.object(self.cf, "env_of", return_value=env_map),
+                mock.patch.object(self.cf, "_resolve_signed_in_principal_oid", return_value="principal-oid-1"),
+                mock.patch.dict(self.cf.D["H"], {"build_engine": lambda r, n, m: (fake_engine, state, {}), "uses_spire_land": lambda c, r: True}),
+                mock.patch.object(self.cw, "check_allowed", lambda r: None),
+                mock.patch.object(self.cw, "load_record", lambda s, n: None),
+                mock.patch("fleetkit.exec_client.ExecQueueBlobTransport.submit_admission", side_effect=AssertionError("MUST NOT SEND")),
+            ):
+                with self.assertRaises(self.cw.Refusal) as ctx2:
+                    self.cf.launch_floor(args, None, lambda: float(now_s), lambda _s: None, "acme-org/widget-service", "main", None)
+            self.assertIn("nothing was sent", str(ctx2.exception))
 
 
 if __name__ == "__main__":

@@ -1173,17 +1173,22 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
         return D["H"]["EXIT_OK"]
 
     _verify_exec_kernel()
-    token_provider, auth_scheme = (_exec_http_token_and_scheme() if exec_mode == "http" else (None, "bearer"))
-    transport_env = dict(env_of())
-    if exec_mode == "queue" and not (transport_env.get("CW_FLOOR_EXEC_QUEUE") or "").strip():
-        transport_env["CW_FLOOR_EXEC_QUEUE"] = "1"
-    try:
-        exec_transport = build_exec_transport(token_provider=token_provider, auth_scheme=auth_scheme, env=transport_env)
-    except (TransportError, CodecError) as err:
-        raise D["Refusal"]("refused: generic execution transport misconfigured (%s); nothing was sent" % scrub(err, 120)) from None
+    if check_only:
+        exec_transport = None
+        client = None
+        cur = None
+    else:
+        token_provider, auth_scheme = (_exec_http_token_and_scheme() if exec_mode == "http" else (None, "bearer"))
+        transport_env = dict(env_of())
+        if exec_mode == "queue" and not (transport_env.get("CW_FLOOR_EXEC_QUEUE") or "").strip():
+            transport_env["CW_FLOOR_EXEC_QUEUE"] = "1"
+        try:
+            exec_transport = build_exec_transport(token_provider=token_provider, auth_scheme=auth_scheme, env=transport_env)
+        except (TransportError, CodecError) as err:
+            raise D["Refusal"]("refused: generic execution transport misconfigured (%s); nothing was sent" % scrub(err, 120)) from None
 
-    client = ExecHttpClient(transport=exec_transport, store=store)
-    cur = store.get(domain_key)
+        client = ExecHttpClient(transport=exec_transport, store=store)
+        cur = store.get(domain_key)
 
     from fleetkit.exec_client.codec import canonical_spec_sha256
     commission_fn = None
@@ -2122,9 +2127,11 @@ def _fetch_github_issue_and_comments(issue_repo, issue_number, *, gh_bin="gh", t
     if not repo_s or "/" not in repo_s or not isinstance(issue_number, int) or issue_number <= 0:
         return None, None
     t_s = max(0.2, min(float(timeout_s), 10.0))
-    run_kw = {"capture_output": True, "text": True, "timeout": t_s}
-    if gh_env is not None:
-        run_kw["env"] = gh_env
+    # Approval facts, revocation checks, and --brief-from-issue MUST bypass the gh shim read cache
+    # (shims/gh:219) so a recently edited issue or revoked approval is never served stale.
+    eff_env = dict(os.environ if gh_env is None else gh_env)
+    eff_env["FLEET_SHIM_CACHE"] = "off"
+    run_kw = {"capture_output": True, "text": True, "timeout": t_s, "env": eff_env}
     try:
         r_issue = run(
             [str(gh_bin or "gh"), "api", "repos/%s/issues/%d" % (repo_s, issue_number)],
