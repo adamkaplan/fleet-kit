@@ -826,7 +826,7 @@ def _load_or_save_exec_spec(state, domain_key, idem_key, build_spec_fn, default_
             entry["caller_fingerprint"] = str(caller_fingerprint)
         if isinstance(launch_meta, dict):
             lm = {}
-            for _k in ("worker", "reports_to", "repo", "idempotency_key"):
+            for _k in ("worker", "reports_to", "repo", "issue_repo", "idempotency_key"):
                 _v = launch_meta.get(_k)
                 if isinstance(_v, str) and _v.strip():
                     lm[_k] = _v.strip()
@@ -1021,6 +1021,9 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
             if isinstance(getattr(args, "shape", None), str) and args.shape: record["shape"] = args.shape
             issue = getattr(args, "issue", None)
             record["issue"] = None if issue is None else int(issue)
+            _ask_repo = str(getattr(issue, "repo", None) or (getattr(getattr(engine, "intents", None), "repo", None) if engine is not None else "") or "").strip()
+            if record["issue"] is not None and _ask_repo and "/" in _ask_repo:
+                record["issue_repo"] = _ask_repo
             D["save_record"](state, record)
             print("launched %s on Floor (session %s)" % (name, session_id), file=sys.stderr)
             print(_json(D["cloud_launch_again"]._launch_line(record, existing=False)))
@@ -1237,10 +1240,12 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
             spec["client_label"] = "%s.v%d" % (pre_comm["mandate_id"], int(pre_comm["grant_version"]))
             spec_sha256 = canonical_spec_sha256(spec)
         _pre_issue = getattr(args, "issue", None)
+        _pre_ask_repo = str(getattr(_pre_issue, "repo", None) or (getattr(getattr(engine, "intents", None), "repo", None) if engine is not None else "") or "").strip()
         _launch_meta = {
             "worker": name,
             "reports_to": str(getattr(args, "reports_to", None) or "").strip(),
             "repo": str(repo or "").strip(),
+            **({"issue_repo": _pre_ask_repo} if (_pre_issue is not None and _pre_ask_repo and "/" in _pre_ask_repo) else {}),
             "issue": int(_pre_issue) if (_pre_issue is not None and not isinstance(_pre_issue, bool)) else None,
             "idempotency_key": idem_key,
         }
@@ -1255,10 +1260,12 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
             raise D["Refusal"]("refused: could not prepare cached launch spec (%s); nothing was sent" % scrub(err, 120)) from None
     else:
         _pre_issue = getattr(args, "issue", None)
+        _pre_ask_repo = str(getattr(_pre_issue, "repo", None) or (getattr(getattr(engine, "intents", None), "repo", None) if engine is not None else "") or "").strip()
         _launch_meta = {
             "worker": name,
             "reports_to": str(getattr(args, "reports_to", None) or "").strip(),
             "repo": str(repo or "").strip(),
+            **({"issue_repo": _pre_ask_repo} if (_pre_issue is not None and _pre_ask_repo and "/" in _pre_ask_repo) else {}),
             "issue": int(_pre_issue) if (_pre_issue is not None and not isinstance(_pre_issue, bool)) else None,
             "idempotency_key": idem_key,
         }
@@ -1342,6 +1349,9 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
     if isinstance(getattr(args, "shape", None), str) and args.shape: record["shape"] = args.shape
     issue = getattr(args, "issue", None)
     record["issue"] = None if issue is None else int(issue)
+    _ask_repo = str(getattr(issue, "repo", None) or (getattr(getattr(engine, "intents", None), "repo", None) if engine is not None else "") or "").strip()
+    if record["issue"] is not None and _ask_repo and "/" in _ask_repo:
+        record["issue_repo"] = _ask_repo
     labels = D["cloud_pr_labels"].labels_of(args)
     if labels: record["pr_labels"] = labels
     try:
@@ -4068,8 +4078,10 @@ def _post_failed_objective_issue_comment(
     # 2) Post the comment once (never closing or patching the issue).
     if runner is None and intents is not None and callable(getattr(intents, "runner", None)):
         try:
-            from switchboard import handoff as _handoff
-            url = _handoff.post_ask_comment(engine, issue_num, body_text, author="exec-supervisor", repo=repo_s)
+            post_fn = (D.get("H") or {}).get("post_ask_comment") if isinstance(D, dict) else None
+            if not callable(post_fn):
+                raise RuntimeError("host post_ask_comment binding unavailable")
+            url = post_fn(engine, issue_num, body_text, author="exec-supervisor", repo=repo_s)
             return {"posted": True, "url": str(url or "")}
         except Exception as err:
             print(
@@ -4276,6 +4288,7 @@ class ExecSupervisorRunner:
                             "worker": str(lm.get("worker") or ""),
                             "reports_to": str(lm.get("reports_to") or ""),
                             "repo": str(lm.get("repo") or ""),
+                            **({"issue_repo": str(lm["issue_repo"])} if isinstance(lm.get("issue_repo"), str) and lm["issue_repo"] else {}),
                             "issue": lm.get("issue"),
                             "work_id": str(ent.get("work_id") or work_id or ""),
                             "exec_idempotency_key": str(lm.get("idempotency_key") or idempotency_key or ""),
@@ -4555,6 +4568,25 @@ class ExecSupervisorRunner:
                 entry_arg["objective_issue_comment_posted"] = False
                 if attempts >= _MAX_OBJECTIVE_COMMENT_ATTEMPTS:
                     entry_arg["objective_issue_comment_pending"] = False
+                    c_repo_f = str(entry_arg.get("objective_issue_comment_repo") or "")
+                    c_issue_f = int(entry_arg.get("objective_issue_comment_issue") or 0)
+                    c_err_f = str(com_res.get("error") or "unknown")
+                    print(
+                        "exec_supervisor: gave up posting objective-check comment on %s#%d for %s after %d attempts (%s)"
+                        % (scrub(c_repo_f, 80), c_issue_f, scrub(rid_arg, 40), attempts, scrub(c_err_f, 60)),
+                        file=sys.stderr,
+                    )
+                    c_target_f = str(entry_arg.get("target") or "").strip()
+                    if c_target_f and not entry_arg.get("objective_issue_comment_failure_notified"):
+                        _deliver_message(
+                            c_target_f,
+                            "Objective-check issue comment for %s (%s#%d) could not be posted after %d attempts (%s); issue stays open."
+                            % (scrub(rid_arg, 40), scrub(c_repo_f, 80), c_issue_f, attempts, scrub(c_err_f, 60)),
+                            issue=c_issue_f if c_issue_f > 0 else None,
+                            dedup_key="send:exec-supervisor:%s:objcomment-failed" % rid_arg,
+                            repo=c_repo_f or None,
+                        )
+                        entry_arg["objective_issue_comment_failure_notified"] = True
             try:
                 runner_self._save_delivered_journal(journal_doc, journal_path)
             except OSError as err:
@@ -4812,7 +4844,13 @@ class ExecSupervisorRunner:
                 except (TypeError, ValueError):
                     c_issue = 0
                 c_intents = getattr(engine, "intents", None) if engine is not None else None
-                c_repo = str(repo or (getattr(c_intents, "repo", None) if c_intents is not None else "") or "").strip()
+                c_issue_repo = str(
+                    (record.get("issue_repo") if isinstance(record, dict) else "")
+                    or (record.get("mandate_repo") if isinstance(record, dict) else "")
+                    or ""
+                ).strip()
+                c_intent_repo = str((getattr(c_intents, "repo", None) if c_intents is not None else "") or "").strip()
+                c_repo = c_issue_repo or c_intent_repo or str(repo or "").strip()
                 if c_issue > 0 and c_repo and "/" in c_repo:
                     journal_entry["objective_issue_comment_pending"] = True
                     journal_entry["objective_issue_comment_attempts"] = int((prior or {}).get("objective_issue_comment_attempts") or 0) if isinstance(prior, dict) else 0

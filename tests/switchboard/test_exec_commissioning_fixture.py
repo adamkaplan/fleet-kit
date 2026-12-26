@@ -4767,3 +4767,204 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
         self.assertEqual(objective_check_failure_phrase(r_unc), "objective check unclear; issue stays open")
         self.assertIn("objective check unclear; issue stays open", format_exec_result_wake(r_unc, {"worker": "w-chk"}))
         self.assertIn("Objective check unclear (indeterminate); issue stays open.", format_failed_objective_issue_comment(r_unc, {"worker": "w-chk"}))
+
+    def test_failed_objective_comment_via_real_host_posts_to_ask_repo_not_code_repo(self):
+        """Real fleet-switchboard host binding (`H['post_ask_comment']`) + fake `gh` executable:
+        - Must NOT raise NameError from standalone `from switchboard import handoff`.
+        - With code repo `acme-org/widget-service` and ask repo `acme-org/widget-asks` (same issue #42),
+          the failed objective-check comment must land ONLY on `acme-org/widget-asks#42`."""
+        import subprocess as _sp
+        st = Path(self._td.name) / "real-host-obj-comment"
+        (st / "cloud").mkdir(parents=True, exist_ok=True)
+        gh_log = st / "gh-calls.jsonl"
+        fake_gh = st / "fake-gh"
+        fake_gh.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            f"log_p = {str(gh_log)!r}\n"
+            "stdin_data = sys.stdin.read() if not sys.stdin.isatty() else ''\n"
+            "with open(log_p, 'a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps({'argv': sys.argv[1:], 'stdin': stdin_data}) + '\\n')\n"
+            "if 'POST' in sys.argv:\n"
+            "    print(json.dumps({'html_url': 'https://github.com/acme-org/widget-asks/issues/42#issuecomment-101'}))\n"
+            "else:\n"
+            "    print('[]')\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake_gh, 0o755)
+
+        ask_repo = "acme-org/widget-asks"
+        code_repo = "acme-org/widget-service"
+        (st / "cloud" / "w-s9.json").write_text(json.dumps({
+            "worker": "w-s9", "backend": "floor", "exec_transport": "queue",
+            "exec_owner": "owner-1", "exec_supervisor_id": "sup-host", "exec_environment": "production",
+            "work_id": "wrk_host_s9_1", "exec_idempotency_key": "c-host-s9-1",
+            "repo": code_repo, "issue": 42, "issue_repo": ask_repo, "reports_to": "lead-ops",
+        }), encoding="utf-8")
+
+        rcpt = {
+            "schema": "workspec.result.v1",
+            "work_id": "wrk_host_s9_1",
+            "result_id": "res_000000000000000000000042",
+            "idempotency_key": "c-host-s9-1",
+            "operation_id": "op_host_s9_1",
+            "origin": "direct", "owner": "owner-1", "supervisor_id": "sup-host",
+            "supervisor_generation": 1, "seq": 1, "terminal_state": "failed",
+            "resolved_rev": "a" * 40,
+            "proof": {"requirement": "verify_verdict", "satisfied": False, "evidence_sha256": "b" * 64, "landed_sha": ""},
+            "artifacts": [], "error_code": "objective_failed",
+            "summary": "FAIL_FILE_MISSING", "consumed": False,
+        }
+
+        sent_notices = []
+        class _HostEngine:
+            def __init__(self, reader):
+                self.intents = reader
+                self.audit = None
+                self.actor = "exec-supervisor"
+                self.config = {"intent_repo": ask_repo, "call_timeout_seconds": 10}
+            def _external(self, *_a, **_kw):
+                from contextlib import contextmanager
+                @contextmanager
+                def _cm():
+                    yield {}
+                return _cm()
+            def send(self, sender, recipient, text, issue=None, repo=None):
+                sent_notices.append((recipient, text, issue, repo))
+                return {"sent": True}
+
+        reader = sb.IntentReader(str(fake_gh), ask_repo, _sp.run, lambda: 1700000000, 10)
+        host_engine = _HostEngine(reader)
+
+        class _FakeTr:
+            def __init__(self):
+                self.cur = {"schema": "workspec.cursor.v1", "supervisor_id": "sup-host", "active_generation": 1, "last_acked_seq": 0}
+            def read_ack_cursor(self, _s): return dict(self.cur)
+            def list_receipt_seqs_after(self, _s, *, after_seq=0): return [1] if after_seq < 1 else []
+            def fetch_receipt(self, _s, seq): return dict(rcpt) if seq == 1 else None
+            def submit_ack(self, ack):
+                self.cur["last_acked_seq"] = int(ack["acked_seq"])
+                return {"accepted": True}
+
+        env_h = {
+            "CW_FLOOR_EXEC_QUEUE": "1",
+            "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-host",
+            "CW_FLOOR_EXEC_QUEUE_URL": "https://storage.example.internal/q",
+            "CW_FLOOR_EXEC_BLOB_URL": "https://storage.example.internal/b",
+        }
+        tr = _FakeTr()
+        runner = self.cf.ExecSupervisorRunner(str(st), env=env_h)
+        with mock.patch("fleetkit.exec_client.ExecQueueBlobTransport", return_value=tr), \
+             mock.patch("fleetkit.exec_client.floor_adapter.default_azure_storage_token_provider", return_value=lambda: "tok"), \
+             mock.patch.object(self.cf, "switchboard_authority", return_value="local"):
+            runner.tick(host_engine, now=lambda: 1700000000)
+
+        calls = [json.loads(ln) for ln in gh_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        post_calls = [c for c in calls if "POST" in c["argv"]]
+        self.assertEqual(len(post_calls), 1, f"expected exactly 1 POST via real host post_ask_comment, got {calls}")
+        self.assertIn(f"repos/{ask_repo}/issues/42/comments", post_calls[0]["argv"])
+        for c in calls:
+            self.assertNotIn(code_repo, " ".join(c["argv"]), "must never touch code repo when ask repo differs")
+        posted_body = json.loads(post_calls[0]["stdin"])["body"]
+        self.assertIn("res_000000000000000000000042", posted_body)
+        self.assertIn("Objective check did not pass (failed); issue stays open.", posted_body)
+        j = json.loads((st / "exec-delivered-results.json").read_text(encoding="utf-8"))
+        ent = j["delivered"]["res_000000000000000000000042"]
+        self.assertTrue(ent["objective_issue_comment_posted"])
+        self.assertEqual(ent["objective_issue_comment_repo"], ask_repo)
+        self.assertEqual(ent["objective_issue_comment_url"], "https://github.com/acme-org/widget-asks/issues/42#issuecomment-101")
+
+    def test_failed_objective_comment_exhausted_notifies_requester_once(self):
+        """When posting the failed objective-check issue comment fails all 3 attempts,
+        the requester is notified once so the missing comment never disappears silently."""
+        import subprocess as _sp
+        st = Path(self._td.name) / "obj-comment-3x-fail"
+        (st / "cloud").mkdir(parents=True, exist_ok=True)
+        fake_gh = st / "fake-gh-fail"
+        fake_gh.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "if 'POST' in sys.argv:\n"
+            "    sys.stderr.write('simulated post error\\n')\n"
+            "    sys.exit(1)\n"
+            "print('[]')\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake_gh, 0o755)
+
+        ask_repo = "acme-org/widget-asks"
+        (st / "cloud" / "w-fail3.json").write_text(json.dumps({
+            "worker": "w-fail3", "backend": "floor", "exec_transport": "queue",
+            "exec_owner": "owner-1", "exec_supervisor_id": "sup-f3", "exec_environment": "production",
+            "work_id": "wrk_f3_1", "exec_idempotency_key": "c-f3-1",
+            "repo": "acme-org/widget-service", "issue": 42, "issue_repo": ask_repo, "reports_to": "lead-ops",
+        }), encoding="utf-8")
+
+        rcpt = {
+            "schema": "workspec.result.v1",
+            "work_id": "wrk_f3_1",
+            "result_id": "res_0000000000000000000000f3",
+            "idempotency_key": "c-f3-1",
+            "operation_id": "op_f3_1",
+            "origin": "direct", "owner": "owner-1", "supervisor_id": "sup-f3",
+            "supervisor_generation": 1, "seq": 1, "terminal_state": "failed",
+            "resolved_rev": "a" * 40,
+            "proof": {"requirement": "verify_verdict", "satisfied": False, "evidence_sha256": "b" * 64, "landed_sha": ""},
+            "artifacts": [], "error_code": "objective_failed",
+            "summary": "FAIL_FILE_MISSING", "consumed": False,
+        }
+
+        sent_notices = []
+        class _HostEngine:
+            def __init__(self, reader):
+                self.intents = reader
+                self.audit = None
+                self.actor = "exec-supervisor"
+                self.config = {"intent_repo": ask_repo, "call_timeout_seconds": 10}
+            def _external(self, *_a, **_kw):
+                from contextlib import contextmanager
+                @contextmanager
+                def _cm():
+                    yield {}
+                return _cm()
+            def send(self, sender, recipient, text, issue=None, repo=None):
+                sent_notices.append((recipient, text, issue, repo))
+                return {"sent": True}
+
+        reader = sb.IntentReader(str(fake_gh), ask_repo, _sp.run, lambda: 1700000000, 10)
+        host_engine = _HostEngine(reader)
+
+        class _FakeTr:
+            def __init__(self):
+                self.cur = {"schema": "workspec.cursor.v1", "supervisor_id": "sup-f3", "active_generation": 1, "last_acked_seq": 0}
+            def read_ack_cursor(self, _s): return dict(self.cur)
+            def list_receipt_seqs_after(self, _s, *, after_seq=0): return [1] if after_seq < 1 else []
+            def fetch_receipt(self, _s, seq): return dict(rcpt) if seq == 1 else None
+            def submit_ack(self, ack):
+                self.cur["last_acked_seq"] = int(ack["acked_seq"])
+                return {"accepted": True}
+
+        env_f3 = {
+            "CW_FLOOR_EXEC_QUEUE": "1",
+            "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-f3",
+            "CW_FLOOR_EXEC_QUEUE_URL": "https://storage.example.internal/q",
+            "CW_FLOOR_EXEC_BLOB_URL": "https://storage.example.internal/b",
+        }
+        tr = _FakeTr()
+        runner = self.cf.ExecSupervisorRunner(str(st), env=env_f3)
+        with mock.patch("fleetkit.exec_client.ExecQueueBlobTransport", return_value=tr), \
+             mock.patch("fleetkit.exec_client.floor_adapter.default_azure_storage_token_provider", return_value=lambda: "tok"), \
+             mock.patch.object(self.cf, "switchboard_authority", return_value="local"):
+            for _ in range(4):
+                runner.tick(host_engine, now=lambda: 1700000000)
+
+        j = json.loads((st / "exec-delivered-results.json").read_text(encoding="utf-8"))
+        ent = j["delivered"]["res_0000000000000000000000f3"]
+        self.assertFalse(ent["objective_issue_comment_posted"])
+        self.assertFalse(ent["objective_issue_comment_pending"])
+        self.assertEqual(ent["objective_issue_comment_attempts"], 3)
+        self.assertTrue(ent["objective_issue_comment_failure_notified"])
+        fail_notices = [n for n in sent_notices if "could not be posted after 3 attempts" in n[1]]
+        self.assertEqual(len(fail_notices), 1)
+        self.assertEqual(fail_notices[0][0], "lead-ops")
+        self.assertIn("issue stays open", fail_notices[0][1])
