@@ -2129,7 +2129,7 @@ def _fetch_github_issue_and_comments(issue_repo, issue_number, *, gh_bin="gh", t
     t_s = max(0.2, min(float(timeout_s), 10.0))
     # Approval facts, revocation checks, and --brief-from-issue MUST bypass the gh shim read cache
     # (shims/gh:219) so a recently edited issue or revoked approval is never served stale.
-    eff_env = dict(os.environ if gh_env is None else gh_env)
+    eff_env = dict(gh_env) if isinstance(gh_env, dict) else dict(os.environ)
     eff_env["FLEET_SHIM_CACHE"] = "off"
     run_kw = {"capture_output": True, "text": True, "timeout": t_s, "env": eff_env}
     try:

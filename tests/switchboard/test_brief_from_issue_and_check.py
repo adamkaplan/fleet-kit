@@ -167,9 +167,11 @@ class TestBriefFromIssueAndLaunchCheck(unittest.TestCase):
 
         fetch_calls = []
 
+        norm_comments = [self.cf._normalize_gh_comment(asmt_comment), self.cf._normalize_gh_comment(appr_comment)]
+
         def fake_fetch(repo, issue, **kwargs):
             fetch_calls.append((repo, issue))
-            return body, [asmt_comment, appr_comment]
+            return body, norm_comments
 
         with tempfile.TemporaryDirectory() as td:
             state = Path(td) / "state"
@@ -259,7 +261,7 @@ class TestBriefFromIssueAndLaunchCheck(unittest.TestCase):
             edited_body = _sample_issue_body(extra_plan_note=" TAMPERED")
 
             def fake_fetch_edited(repo, issue, **kwargs):
-                return edited_body, [asmt_comment, appr_comment]
+                return edited_body, norm_comments
 
             with (
                 mock.patch.object(self.cf, "env_of", return_value=env_map),
