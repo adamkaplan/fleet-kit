@@ -4017,6 +4017,8 @@ class ExecSupervisorRunner:
         self._kernel_error_reported = False
         self._verified_kernel_key = None
         self._mandate_cancel_alerted = set()
+        self._mandate_unreadable_counts = {}
+        self._mandate_unreadable_alerted = set()
         self._mandate_issue_cache = {}
         self._cached_az_token_key = None
         self._cached_az_token_provider = None
@@ -5292,6 +5294,7 @@ class ExecSupervisorRunner:
             rec_idem = str(rec.get("exec_idempotency_key") or "").strip()
             if (rec_wid and rec_wid in terminal_work_ids) or (rec_idem and rec_idem in terminal_idem_keys):
                 continue
+            fresh_read = True
             try:
                 if provider is not None:
                     m_state = provider(rec, source)
@@ -5305,12 +5308,13 @@ class ExecSupervisorRunner:
                     m_issue_int = int(m_issue) if isinstance(m_issue, int) and not isinstance(m_issue, bool) else 0
                     cache_key = (m_repo, m_issue_int)
                     if cache_key in tick_issue_cache:
-                        m_state = tick_issue_cache[cache_key]
+                        m_state, fresh_read = tick_issue_cache[cache_key]
                     else:
                         now_m = mono()
                         cached_entry = self._mandate_issue_cache.get(cache_key)
                         if cached_entry is not None and (now_m - cached_entry[0]) < float(min_poll_gap_s):
                             m_state = cached_entry[1]
+                            fresh_read = False
                         else:
                             rem = _GH_MANDATE_READ_TIMEOUT_S if tick_deadline is None else min(_GH_MANDATE_READ_TIMEOUT_S, max(0.2, tick_deadline - time.monotonic()))
                             intents = getattr(engine, "intents", None) if engine is not None else None
@@ -5320,11 +5324,37 @@ class ExecSupervisorRunner:
                             _body, gh_comments = _fetch_github_issue_and_comments(m_repo, m_issue_int, gh_bin=eff_gh, timeout_s=rem, runner=eff_runner, gh_env=eff_env)
                             m_state = parse_mandate_issue_comments(gh_comments, expected_comment_authors=allowed_authors)
                             self._mandate_issue_cache[cache_key] = (now_m, m_state)
-                        tick_issue_cache[cache_key] = m_state
+                            fresh_read = True
+                        tick_issue_cache[cache_key] = (m_state, fresh_read)
                 lookup = str((m_state or {}).get("lookup") or "unreadable")
                 events = list((m_state or {}).get("events") or [])
             except Exception:
-                lookup, events = "unreadable", []
+                lookup, events, fresh_read = "unreadable", [], True
+            u_key = (str(rec.get("worker") or ""), mid, ver)
+            if lookup == "unreadable":
+                if fresh_read:
+                    u_cnt = self._mandate_unreadable_counts.get(u_key, 0) + 1
+                    self._mandate_unreadable_counts[u_key] = u_cnt
+                    if u_cnt >= 3 and u_key not in self._mandate_unreadable_alerted and engine is not None and hasattr(engine, "send"):
+                        self._mandate_unreadable_alerted.add(u_key)
+                        cos_agent = (D["H"].get("COS_AGENT") if isinstance(D["H"], dict) else None) or "chief-of-staff"
+                        u_repo = str(rec.get("exec_mandate_repo") or rec.get("repo") or "").strip()
+                        u_issue = rec.get("exec_mandate_issue") or rec.get("issue")
+                        u_issue_lbl = "%s#%s" % (scrub(u_repo, 80), scrub(u_issue, 20)) if u_repo and u_issue else scrub(u_issue or "unknown", 20)
+                        try:
+                            engine.send(
+                                "switchboard",
+                                cos_agent,
+                                "[mandate approval unreadable] worker=%s issue=%s: approval cannot be read; a withdrawal would not stop this job"
+                                % (scrub(rec.get("worker"), 40), u_issue_lbl),
+                                issue=u_issue,
+                                repo=u_repo or None,
+                            )
+                        except Exception:
+                            pass
+            else:
+                self._mandate_unreadable_counts.pop(u_key, None)
+                self._mandate_unreadable_alerted.discard(u_key)
             try:
                 out = reconcile_mandate_running_work(
                     rec,

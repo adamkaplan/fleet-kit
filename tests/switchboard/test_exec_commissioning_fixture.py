@@ -4049,3 +4049,70 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
         self.assertTrue(res["mandate_reconciled"][0]["issue_cancel"])
         self.assertEqual(len(queue_posts), 1)
         self.assertTrue(any(tok == "org-scoped-token" and cmd[0] == "/usr/bin/gh-org" for cmd, tok in seen_gh_envs), seen_gh_envs)
+
+        # 4) 3 consecutive unreadable approval reads -> 1 alert, NO cancel; once per outage;
+        #    alerts again ONLY after recovery and 3 new unreadable reads!
+        st_unr = Path(self._td.name) / "s6b-unreadable-alert"
+        (st_unr / "cloud").mkdir(parents=True, exist_ok=True)
+        (st_unr / "cloud" / "w-unr.json").write_text(json.dumps({
+            "worker": "w-unr", "backend": "floor", "exec_transport": "queue",
+            "exec_owner": "owner-1", "exec_supervisor_id": "sup-s6b", "exec_environment": "production",
+            "work_id": wid, "exec_idempotency_key": idem,
+            "exec_client_label": "mnd-s6b-618.v1",
+            "exec_mandate_repo": "acme-org/proj", "exec_mandate_issue": 618,
+            "issue": 618, "repo": REPO_NAME, "reports_to": "cos",
+        }), encoding="utf-8")
+        alerts = []
+        gh_mode = ["fail"]
+        def _toggle_gh(cmd, **kw):
+            if gh_mode[0] == "fail":
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="gh: 503")
+            if "/comments" in " ".join(cmd):
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps([gh_comments[0]]), stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"body": "## Goal\nTest\n"}), stderr="")
+
+        class _AlertEng:
+            def send(self, sender, target, text, **kw):
+                alerts.append((target, text, kw))
+                return {"sent": True}
+
+        clk = [100.0]
+        r_unr = self.cf.ExecSupervisorRunner(st_unr, env=env_mac)
+        try:
+            tr_unr = _make_tr()
+            queue_posts.clear()
+            # Reads 1 & 2 unreadable -> 0 alerts, 0 cancels
+            for _ in range(2):
+                clk[0] += 40.0
+                out = r_unr._reconcile_mandate_works(tr_unr, env_mac, 1900000020, gh_runner=_toggle_gh, engine=_AlertEng(), monotonic_fn=lambda: clk[0])
+                self.assertFalse(out[0]["issue_cancel"])
+            self.assertEqual(len(alerts), 0)
+            self.assertEqual(len(queue_posts), 0)
+            # Read 3 unreadable -> 1 alert, still 0 cancels!
+            clk[0] += 40.0
+            out3 = r_unr._reconcile_mandate_works(tr_unr, env_mac, 1900000020, gh_runner=_toggle_gh, engine=_AlertEng(), monotonic_fn=lambda: clk[0])
+            self.assertFalse(out3[0]["issue_cancel"])
+            self.assertEqual(len(alerts), 1)
+            self.assertIn("w-unr", alerts[0][1])
+            self.assertIn("acme-org/proj#618", alerts[0][1])
+            self.assertIn("approval cannot be read; a withdrawal would not stop this job", alerts[0][1])
+            self.assertEqual(len(queue_posts), 0)
+            # Read 4 unreadable -> still 1 alert (once per outage)
+            clk[0] += 40.0
+            r_unr._reconcile_mandate_works(tr_unr, env_mac, 1900000020, gh_runner=_toggle_gh, engine=_AlertEng(), monotonic_fn=lambda: clk[0])
+            self.assertEqual(len(alerts), 1)
+            # Recover (readable, still issued) -> resets counter & outage flag
+            gh_mode[0] = "ok"
+            clk[0] += 40.0
+            out_ok = r_unr._reconcile_mandate_works(tr_unr, env_mac, 1900000020, gh_runner=_toggle_gh, engine=_AlertEng(), monotonic_fn=lambda: clk[0])
+            self.assertFalse(out_ok[0]["issue_cancel"])
+            self.assertEqual(len(alerts), 1)
+            # Fail anew 3 times -> 2nd alert on the 3rd failure!
+            gh_mode[0] = "fail"
+            for expected_alerts in (1, 1, 2):
+                clk[0] += 40.0
+                r_unr._reconcile_mandate_works(tr_unr, env_mac, 1900000020, gh_runner=_toggle_gh, engine=_AlertEng(), monotonic_fn=lambda: clk[0])
+                self.assertEqual(len(alerts), expected_alerts)
+            self.assertEqual(len(queue_posts), 0)
+        finally:
+            r_unr.close()
