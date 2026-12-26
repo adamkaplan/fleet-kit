@@ -16,6 +16,7 @@ WORKSPEC_SCHEMA = "workspec.v1"
 ENVELOPE_SCHEMA = "workspec.envelope.v1"
 LOOKUP_SCHEMA = "workspec.lookup.v1"
 RESULT_SCHEMA = "workspec.result.v1"
+ARTIFACT_RESULT_SCHEMA = "workspec.result.artifact.v1"
 ACK_SCHEMA = "workspec.ack.v1"
 ACK_CURSOR_SCHEMA = "workspec.cursor.v1"
 SUPERVISOR_REGISTER_SCHEMA = "workspec.supervisor_register.v1"
@@ -160,6 +161,35 @@ _RESOLVES_TERMINAL_STATES = frozenset({"cancelled", "indeterminate"})
 _RESOLUTION_KINDS = frozenset({"late_observed_land", "confirmed_absent"})
 _RESULT_OPTIONAL_KEYS = frozenset({"acked", "ack_disposition", "ack_generation", "result_sha256"}) | _RESULT_LINKED_FOLLOWUP_KEYS
 _RESULT_ALL_KEYS = _RESULT_REQUIRED_KEYS | _RESULT_OPTIONAL_KEYS
+
+_ARTIFACT_RESULT_REQUIRED_KEYS = frozenset({
+    "schema",
+    "seq",
+    "work_id",
+    "result_id",
+    "operation_id",
+    "idempotency_key",
+    "owner",
+    "supervisor_id",
+    "supervisor_generation",
+    "origin",
+    "parent_work_id",
+    "client_label",
+    "consumed",
+    "summary",
+    "error_code",
+    "terminal_state",
+    "proof",
+    "artifacts",
+    "optional_outcomes",
+})
+_ARTIFACT_RESULT_OPTIONAL_KEYS = frozenset({"acked", "ack_disposition", "ack_generation", "result_sha256"})
+_ARTIFACT_RESULT_ALL_KEYS = _ARTIFACT_RESULT_REQUIRED_KEYS | _ARTIFACT_RESULT_OPTIONAL_KEYS
+_ARTIFACT_TERMINAL_STATES = frozenset({"delivered", "failed", "cancelled", "indeterminate"})
+_ARTIFACT_PROOF_KEYS = frozenset({"requirement", "satisfied", "candidate_sha256", "sources_sha256", "round_num"})
+_ARTIFACT_ENTRY_KEYS = frozenset({"name", "sha256", "bytes", "blob_ref"})
+_OPTIONAL_OUTCOME_KEYS = frozenset({"check_id", "status"})
+_OPTIONAL_OUTCOME_STATUSES = frozenset({"passed", "failed", "unavailable", "skipped"})
 
 
 class CodecError(Exception):
@@ -737,10 +767,98 @@ def validate_lookup_response(obj: object) -> dict:
     return dict(obj)
 
 
+def validate_artifact_result_receipt(obj: object) -> dict:
+    """Strictly validate a `workspec.result.artifact.v1` durable artifact result receipt.
+
+    Keeps `workspec.result.v1` byte-for-byte separate. Enforces closed keys,
+    `terminal_state` in `{"delivered", "failed", "cancelled", "indeterminate"}`
+    (never `"landed"`), `proof` without `landed_sha`, artifact SHA-256 entries,
+    and named `optional_outcomes`.
+    """
+    if not isinstance(obj, dict):
+        raise CodecError("missing_required_field", "artifact result receipt must be a JSON object")
+    if obj.get("schema") != ARTIFACT_RESULT_SCHEMA:
+        raise CodecError("invalid_schema_version", "unsupported artifact result receipt schema")
+    keys = set(obj.keys())
+    if keys - _ARTIFACT_RESULT_ALL_KEYS:
+        raise CodecError("unknown_field", "unknown field in artifact result receipt")
+    if _ARTIFACT_RESULT_REQUIRED_KEYS - keys:
+        raise CodecError("missing_required_field", "missing required field in artifact result receipt")
+    if not _is_valid_id(obj["result_id"]):
+        raise CodecError("missing_required_field", "invalid result_id in artifact result receipt")
+    if not _is_valid_id(obj["work_id"]):
+        raise CodecError("missing_required_field", "invalid work_id in artifact result receipt")
+    if obj["origin"] not in _ORIGIN_VALUES:
+        raise CodecError("unauthorized_origin", "invalid origin in artifact result receipt")
+    if not (isinstance(obj["owner"], str) and obj["owner"].strip()):
+        raise CodecError("unauthorized_origin", "invalid owner in artifact result receipt")
+    if not _is_valid_id(obj["supervisor_id"]):
+        raise CodecError("unauthorized_origin", "invalid supervisor_id in artifact result receipt")
+    if not _check_nat(obj["supervisor_generation"]) or obj["supervisor_generation"] < 1:
+        raise CodecError("stale_supervisor_generation", "invalid supervisor_generation in artifact result receipt")
+    if not _check_nat(obj["seq"]) or obj["seq"] < 1:
+        raise CodecError("invalid_ack_sequence", "invalid seq in artifact result receipt")
+    tstate = obj["terminal_state"]
+    if tstate not in _ARTIFACT_TERMINAL_STATES:
+        raise CodecError("invalid_state_transition", "invalid terminal_state in artifact result receipt")
+    if not isinstance(obj["consumed"], bool):
+        raise CodecError("missing_required_field", "consumed must be a boolean in artifact result receipt")
+    if not isinstance(obj["summary"], str) or not isinstance(obj["error_code"], str):
+        raise CodecError("missing_required_field", "summary and error_code must be strings")
+
+    proof = obj["proof"]
+    if not isinstance(proof, dict) or set(proof.keys()) != _ARTIFACT_PROOF_KEYS:
+        raise CodecError("proof_missing_or_invalid", "invalid proof keys in artifact result receipt")
+    if (
+        proof["requirement"] != "artifact_verified"
+        or not isinstance(proof["satisfied"], bool)
+        or not isinstance(proof["candidate_sha256"], str)
+        or not isinstance(proof["sources_sha256"], str)
+        or not _check_nat(proof["round_num"])
+    ):
+        raise CodecError("proof_missing_or_invalid", "invalid proof field types in artifact result receipt")
+    cand_sha = proof["candidate_sha256"]
+    src_sha = proof["sources_sha256"]
+    if cand_sha and not _SHA256_RE.fullmatch(cand_sha):
+        raise CodecError("proof_missing_or_invalid", "invalid proof.candidate_sha256")
+    if src_sha and not _SHA256_RE.fullmatch(src_sha):
+        raise CodecError("proof_missing_or_invalid", "invalid proof.sources_sha256")
+    if tstate == "delivered":
+        if not proof["satisfied"] or not cand_sha or not src_sha or proof["round_num"] < 1:
+            raise CodecError("proof_missing_or_invalid", "delivered receipt requires satisfied proof and valid digests")
+
+    artifacts = obj["artifacts"]
+    if not isinstance(artifacts, list):
+        raise CodecError("missing_required_field", "artifacts must be a list in artifact result receipt")
+    for art in artifacts:
+        if not isinstance(art, dict) or set(art.keys()) != _ARTIFACT_ENTRY_KEYS:
+            raise CodecError("missing_required_field", "invalid artifact entry in artifact result receipt")
+        if (
+            not (isinstance(art["name"], str) and art["name"].strip())
+            or not (isinstance(art["sha256"], str) and _SHA256_RE.fullmatch(art["sha256"]))
+            or not _check_nat(art["bytes"])
+            or not (isinstance(art["blob_ref"], str) and art["blob_ref"].strip())
+        ):
+            raise CodecError("invalid_brief_digest", "invalid artifact entry values in artifact result receipt")
+
+    opt_outcomes = obj["optional_outcomes"]
+    if not isinstance(opt_outcomes, list):
+        raise CodecError("missing_required_field", "optional_outcomes must be a list")
+    for oo in opt_outcomes:
+        if not isinstance(oo, dict) or set(oo.keys()) != _OPTIONAL_OUTCOME_KEYS:
+            raise CodecError("missing_required_field", "invalid optional_outcomes entry")
+        if not (isinstance(oo["check_id"], str) and oo["check_id"].strip()) or oo["status"] not in _OPTIONAL_OUTCOME_STATUSES:
+            raise CodecError("missing_required_field", "invalid optional_outcomes values")
+
+    return dict(obj)
+
+
 def validate_result_receipt(obj: object) -> dict:
-    """Strictly validate a `workspec.result.v1` durable result receipt."""
+    """Strictly validate a `workspec.result.v1` or `workspec.result.artifact.v1` durable result receipt."""
     if not isinstance(obj, dict):
         raise CodecError("missing_required_field", "result receipt must be a JSON object")
+    if obj.get("schema") == ARTIFACT_RESULT_SCHEMA:
+        return validate_artifact_result_receipt(obj)
     if obj.get("schema") != RESULT_SCHEMA:
         raise CodecError("invalid_schema_version", "unsupported result receipt schema")
     keys = set(obj.keys())

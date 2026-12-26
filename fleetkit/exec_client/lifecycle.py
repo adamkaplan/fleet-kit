@@ -565,20 +565,24 @@ def fetch_and_save_receipt_artifact(
         return {"fetched": False, "path": "", "bytes": 0, "sha256": "", "error": "no_artifact"}
     work_id = str(rcpt.get("work_id") or "")
     result_id = str(rcpt.get("result_id") or "")
-    art_path = str(target.get("path") or "")
+    art_path = str(target.get("path") or target.get("name") or "")
+    art_blob_ref = str(target.get("blob_ref") or "").strip()
     art_sha = str(target.get("sha256") or "")
     art_bytes = target.get("bytes", -1)
     eff_max = max_bytes if max_bytes is not None else (
         MAX_BUNDLE_ARTIFACT_BYTES if target.get("kind") == "git_bundle" else MAX_ARTIFACT_BYTES
     )
+    fetch_kw = {
+        "work_id": work_id,
+        "artifact_path": art_path,
+        "expected_sha256": art_sha,
+        "expected_bytes": art_bytes,
+        "max_bytes": eff_max,
+    }
+    if art_blob_ref:
+        fetch_kw["blob_ref"] = art_blob_ref
     try:
-        raw = transport.fetch_work_artifact(
-            work_id=work_id,
-            artifact_path=art_path,
-            expected_sha256=art_sha,
-            expected_bytes=art_bytes,
-            max_bytes=eff_max,
-        )
+        raw = transport.fetch_work_artifact(**fetch_kw)
     except (TransportError, CodecError) as err:
         return {"fetched": False, "path": "", "bytes": 0, "sha256": "", "error": getattr(err, "code", "fetch_failed")}
 
@@ -639,7 +643,7 @@ def fetch_and_save_all_receipt_artifacts(
             damaged.append({"artifact_path": "<invalid>", "error": "unknown_field"})
             errors.append({"artifact_path": "<invalid>", "error": "unknown_field"})
             continue
-        art_path = str(art.get("path") or "")
+        art_path = str(art.get("path") or art.get("name") or "")
         if art.get("omitted") is True:
             omitted.append({
                 "artifact_path": art_path,
@@ -783,14 +787,19 @@ def format_exec_result_wake(
     rid = _safe_header_token(rcpt.get("result_id") or "", 64)
     err = _safe_header_token(rcpt.get("error_code") or "", 64)
     proof = rcpt.get("proof") if isinstance(rcpt.get("proof"), dict) else {}
-    landed_sha = _safe_header_token(proof.get("landed_sha") or "", 64)
-    eff_commit = _safe_header_token(commit_sha or landed_sha or rcpt.get("resolved_rev") or "", 64)
-    eff_base = _safe_header_token(base_sha or "", 64)
+    is_artifact_rcpt = rcpt.get("schema") == "workspec.result.artifact.v1"
+    landed_sha = "" if is_artifact_rcpt else _safe_header_token(proof.get("landed_sha") or "", 64)
+    eff_commit = "" if is_artifact_rcpt else _safe_header_token(commit_sha or landed_sha or rcpt.get("resolved_rev") or "", 64)
+    eff_base = "" if is_artifact_rcpt else _safe_header_token(base_sha or "", 64)
     resolves_rid = _safe_header_token(rcpt.get("resolves_result_id") or "", 64)
     resolves_state = _safe_header_token(rcpt.get("resolves_terminal_state") or "", 32)
     res_kind = _safe_header_token(rcpt.get("resolution_kind") or "", 32)
-    # Unknown and indeterminate are NEVER verified; done requires satisfied proof; linked follow-ups carry verified controller facts.
-    verified = bool(resolves_rid) or (state == "done" and bool(proof.get("satisfied", False))) or (state in ("failed", "cancelled"))
+    # Unknown and indeterminate are NEVER verified; done/delivered require satisfied proof; linked follow-ups carry verified controller facts.
+    verified = (
+        bool(resolves_rid)
+        or (state in ("done", "delivered") and bool(proof.get("satisfied", False)))
+        or (state in ("failed", "cancelled"))
+    )
     raw_summary = str(rcpt.get("summary") or "")
     has_answer = bool(raw_summary.strip())
     sum_dec = decide_summary(
@@ -813,7 +822,10 @@ def format_exec_result_wake(
             header_parts = [f"Floor worker {worker} follow-up to {resolves_rid} (result_id={rid}; job was {prior_lbl}; change was not pushed)"]
     else:
         header_parts = [f"Floor worker {worker} finished ({state}, result_id={rid})"]
-        if state == "done" and proof.get("requirement") == "landed_commit" and bool(proof.get("satisfied", False)):
+        if is_artifact_rcpt and state == "delivered" and proof.get("requirement") == "artifact_verified" and bool(proof.get("satisfied", False)):
+            cand_sha = _safe_header_token(proof.get("candidate_sha256") or "", 64)
+            header_parts.append(f"delivered, verified artifact (candidate_sha256={cand_sha})" if cand_sha else "delivered, verified artifact")
+        elif state == "done" and proof.get("requirement") == "landed_commit" and bool(proof.get("satisfied", False)):
             header_parts.append("landed, objective not checked")
         elif is_failed_objective_check(rcpt):
             header_parts.append(objective_check_failure_phrase(rcpt))
@@ -823,6 +835,14 @@ def format_exec_result_wake(
                 header_parts.append(f"cancelled: approval withdrawn ({w_reason})")
             else:
                 header_parts.append("cancelled: approval withdrawn")
+    if is_artifact_rcpt:
+        opt_list = rcpt.get("optional_outcomes") if isinstance(rcpt.get("optional_outcomes"), list) else []
+        opt_parts = [
+            f"{_safe_header_token(o.get('check_id') or '', 48)}:{_safe_header_token(o.get('status') or '', 24)}"
+            for o in opt_list if isinstance(o, dict) and o.get("check_id")
+        ]
+        if opt_parts:
+            header_parts.append("optional_checks=" + ", ".join(opt_parts))
     if eff_commit:
         header_parts.append(f"commit={eff_commit}")
     if eff_base:
