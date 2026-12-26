@@ -4256,3 +4256,193 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
         finally:
             self.cf.MANDATE_EVENTS_PROVIDER = old_prov
             runner.close()
+
+    def test_linked_followup_receipt_validation_wake_cursor_and_read(self):
+        """Linked follow-up receipts on `workspec.result.v1`:
+        1) Strict codec validation: all 4 follow-up fields together or none; resolves_work_id==work_id;
+           resolves_result_id!=result_id; resolves_terminal_state in {'cancelled','indeterminate'};
+           resolution_kind in {'late_observed_land','confirmed_absent'}; other unknown fields refused.
+        2) Readable wake for both cases (late_observed_land & confirmed_absent), never 'objective met',
+           never plain 'finished (done,' for a cancelled or indeterminate follow-up.
+        3) End-to-end ExecSupervisorRunner.tick(): first result untouched, follow-up delivered once,
+           subsequent receipt advances cursor, and `cmd_read` shows BOTH results."""
+        import base64, hashlib, io, re as _re
+        from contextlib import redirect_stdout
+        from fleetkit.exec_client import (
+            CodecError, ExecQueueBlobTransport, blob_receipt_path, compute_result_id, validate_result_receipt,
+        )
+        from fleetkit.exec_client import floor_adapter as _fa
+        from fleetkit.exec_client.lifecycle import format_exec_result_wake
+
+        wid = "wrk_0123456789abcdef01234567"
+        ev1 = hashlib.sha256(b"first-cancelled").hexdigest()
+        rid1 = compute_result_id(wid, 1, "cancelled", ev1)
+        rcpt1 = {
+            "schema": "workspec.result.v1", "result_id": rid1, "work_id": wid, "operation_id": "op-1",
+            "idempotency_key": "c-fu-1", "origin": "direct", "owner": "owner-1", "parent_work_id": "",
+            "supervisor_id": "sup-fu", "supervisor_generation": 1, "seq": 1, "terminal_state": "cancelled",
+            "consumed": True, "client_label": "mnd-fu.v1", "resolved_rev": "a" * 40,
+            "proof": {"requirement": "landed_commit", "satisfied": False, "evidence_sha256": ev1, "landed_sha": ""},
+            "artifacts": [], "error_code": "", "summary": "cancelled",
+        }
+        ev2 = hashlib.sha256(b"followup-late-land").hexdigest()
+        rid2 = compute_result_id(wid, 2, "done", ev2)
+        landed = "c" * 40
+        rcpt2_land = {
+            "schema": "workspec.result.v1", "result_id": rid2, "work_id": wid, "operation_id": "op-2",
+            "idempotency_key": "c-fu-1", "origin": "direct", "owner": "owner-1", "parent_work_id": "",
+            "supervisor_id": "sup-fu", "supervisor_generation": 1, "seq": 2, "terminal_state": "done",
+            "consumed": True, "client_label": "mnd-fu.v1", "resolved_rev": "a" * 40,
+            "proof": {"requirement": "landed_commit", "satisfied": True, "evidence_sha256": ev2, "landed_sha": landed},
+            "artifacts": [], "error_code": "",
+            "summary": f"Follow-up to {rid1}: this job was cancelled, but its change is on the branch as {landed}",
+            "resolves_work_id": wid, "resolves_result_id": rid1,
+            "resolves_terminal_state": "cancelled", "resolution_kind": "late_observed_land",
+        }
+        ev2b = hashlib.sha256(b"followup-confirmed-absent").hexdigest()
+        rid2b = compute_result_id(wid, 2, "failed", ev2b)
+        rcpt2_absent = {
+            "schema": "workspec.result.v1", "result_id": rid2b, "work_id": wid, "operation_id": "op-2b",
+            "idempotency_key": "c-fu-1", "origin": "direct", "owner": "owner-1", "parent_work_id": "",
+            "supervisor_id": "sup-fu", "supervisor_generation": 1, "seq": 2, "terminal_state": "failed",
+            "consumed": True, "client_label": "mnd-fu.v1", "resolved_rev": "a" * 40,
+            "proof": {"requirement": "landed_commit", "satisfied": False, "evidence_sha256": ev2b, "landed_sha": ""},
+            "artifacts": [], "error_code": "",
+            "summary": f"Follow-up to {rid1}: this job was indeterminate, and its change was not pushed",
+            "resolves_work_id": wid, "resolves_result_id": rid1,
+            "resolves_terminal_state": "indeterminate", "resolution_kind": "confirmed_absent",
+        }
+
+        # 1) Codec accepts both valid follow-up shapes, and strictly refuses every invalid variant.
+        validate_result_receipt(rcpt1)
+        validate_result_receipt(rcpt2_land)
+        validate_result_receipt(rcpt2_absent)
+
+        partial = dict(rcpt2_land)
+        del partial["resolution_kind"]
+        with self.assertRaises(CodecError):
+            validate_result_receipt(partial)
+
+        wrong_wid = dict(rcpt2_land, resolves_work_id="wrk_999999999999999999999999")
+        with self.assertRaises(CodecError):
+            validate_result_receipt(wrong_wid)
+
+        self_rid = dict(rcpt2_land, resolves_result_id=rid2)
+        with self.assertRaises(CodecError):
+            validate_result_receipt(self_rid)
+
+        bad_prior = dict(rcpt2_land, resolves_terminal_state="done")
+        with self.assertRaises(CodecError):
+            validate_result_receipt(bad_prior)
+
+        bad_kind = dict(rcpt2_land, resolution_kind="other_kind")
+        with self.assertRaises(CodecError):
+            validate_result_receipt(bad_kind)
+
+        extra_unknown = dict(rcpt2_land, mystery_field="nope")
+        with self.assertRaises(CodecError) as ctx_unk:
+            validate_result_receipt(extra_unknown)
+        self.assertEqual(ctx_unk.exception.code, "unknown_field")
+
+        no_sha_land = dict(rcpt2_land, proof=dict(rcpt2_land["proof"], landed_sha=""))
+        with self.assertRaises(CodecError):
+            validate_result_receipt(no_sha_land)
+
+        absent_done = dict(rcpt2_absent, terminal_state="done", result_id=compute_result_id(wid, 2, "done", ev2b))
+        with self.assertRaises(CodecError):
+            validate_result_receipt(absent_done)
+
+        # 2) Readable wake text for both cases: never "objective met", never plain "finished (done,".
+        w_land = format_exec_result_wake(rcpt2_land, {"worker": "w-fu"})
+        self.assertIn(f"follow-up to {rid1}", w_land)
+        self.assertIn("job was cancelled", w_land)
+        self.assertIn(f"change is on the branch as {landed}", w_land)
+        self.assertNotIn("objective met", w_land.lower())
+        self.assertNotIn("finished (done,", w_land)
+
+        w_absent = format_exec_result_wake(rcpt2_absent, {"worker": "w-fu"})
+        self.assertIn(f"follow-up to {rid1}", w_absent)
+        self.assertIn("job was unclear", w_absent)
+        self.assertIn("change was not pushed", w_absent)
+        self.assertNotIn("objective met", w_absent.lower())
+        self.assertNotIn("finished (done,", w_absent)
+
+        # 3) Full ExecSupervisorRunner.tick(): seq=1 (cancelled), seq=2 (follow-up), seq=3 (later done) -> cursor=3, both saved, `read` shows both!
+        ev3 = hashlib.sha256(b"later-done").hexdigest()
+        wid3 = "wrk_fedcba9876543210fedcba98"
+        rid3 = compute_result_id(wid3, 3, "done", ev3)
+        rcpt3 = {
+            "schema": "workspec.result.v1", "result_id": rid3, "work_id": wid3, "operation_id": "op-3",
+            "idempotency_key": "c-fu-3", "origin": "direct", "owner": "owner-1", "parent_work_id": "",
+            "supervisor_id": "sup-fu", "supervisor_generation": 1, "seq": 3, "terminal_state": "done",
+            "consumed": True, "client_label": "mnd-fu.v1", "resolved_rev": "b" * 40,
+            "proof": {"requirement": "turn_evidence", "satisfied": True, "evidence_sha256": ev3, "landed_sha": ""},
+            "artifacts": [], "error_code": "", "summary": "later job ok",
+        }
+        st = Path(self._td.name) / "fu-e2e"
+        (st / "cloud").mkdir(parents=True, exist_ok=True)
+        (st / "cloud" / "w-fu.json").write_text(json.dumps({
+            "worker": "w-fu", "backend": "floor", "exec_transport": "queue",
+            "exec_owner": "owner-1", "exec_supervisor_id": "sup-fu", "exec_environment": "staging",
+            "work_id": wid, "exec_idempotency_key": "c-fu-1", "repo": REPO_NAME, "issue": 613, "reports_to": "widget-lead",
+        }), encoding="utf-8")
+        (st / "cloud" / "w-later.json").write_text(json.dumps({
+            "worker": "w-later", "backend": "floor", "exec_transport": "queue",
+            "exec_owner": "owner-1", "exec_supervisor_id": "sup-fu", "exec_environment": "staging",
+            "work_id": wid3, "exec_idempotency_key": "c-fu-3", "repo": REPO_NAME, "issue": 613, "reports_to": "widget-lead",
+        }), encoding="utf-8")
+
+        p1, p2, p3 = blob_receipt_path("sup-fu", 1), blob_receipt_path("sup-fu", 2), blob_receipt_path("sup-fu", 3)
+        cur_doc = {"schema": "workspec.cursor.v1", "supervisor_id": "sup-fu", "active_generation": 1, "last_acked_seq": 0, "updated_at": "", "updated_epoch_s": 0}
+        notices = []
+        def _http_fu(method, url, *, body=None, headers=None, **_kw):
+            if method == "GET" and "/work/cursors/" in url:
+                return 200, json.dumps(cur_doc).encode("utf-8")
+            if method == "GET" and "comp=list" in url:
+                return 200, f'<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs><Blob><Name>{p1}</Name></Blob><Blob><Name>{p2}</Name></Blob><Blob><Name>{p3}</Name></Blob></Blobs><NextMarker /></EnumerationResults>'.encode("utf-8")
+            if method == "GET" and p1 in url: return 200, json.dumps(rcpt1).encode("utf-8")
+            if method == "GET" and p2 in url: return 200, json.dumps(rcpt2_land).encode("utf-8")
+            if method == "GET" and p3 in url: return 200, json.dumps(rcpt3).encode("utf-8")
+            if method == "POST" and "/messages" in url:
+                m = _re.search(rb"<MessageText>([^<]+)</MessageText>", body or b"")
+                msg = json.loads(base64.b64decode(m.group(1)).decode("utf-8"))
+                if "seq" in msg:
+                    cur_doc["last_acked_seq"] = max(cur_doc["last_acked_seq"], int(msg["seq"]))
+                return 201, b""
+            raise AssertionError(f"unexpected HTTP {method} {url}")
+        def _mk_fu(**_kw):
+            t = ExecQueueBlobTransport(queue_url="https://example.queue.core.windows.net/cmd-stg", blob_url="https://example.blob.core.windows.net/floor-stg", azure_token_provider=lambda: "tok-fu")
+            t._http_once = _http_fu
+            return t
+        class _FuEng:
+            def send(self, sender, target, text, **kw):
+                notices.append((target, text))
+                return {"sent": True}
+        env_fu = {"CW_FLOOR_EXEC_QUEUE": "1", "CW_FLOOR_EXEC_QUEUE_URL": "https://example.queue.core.windows.net/cmd-stg", "CW_FLOOR_EXEC_BLOB_URL": "https://example.blob.core.windows.net/floor-stg", "CW_FLOOR_EXEC_OWNER": "owner-1", "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-fu", "CW_FLOOR_ENVIRONMENT": "staging"}
+        runner = self.cf.ExecSupervisorRunner(st, env=env_fu)
+        try:
+            with mock.patch.object(_fa, "build_exec_transport", side_effect=_mk_fu):
+                runner.tick(engine=_FuEng(), env=env_fu)
+        finally:
+            runner.close()
+        self.assertEqual(cur_doc["last_acked_seq"], 3)
+        jdoc = json.loads((st / "exec-delivered-results.json").read_text(encoding="utf-8"))["delivered"]
+        self.assertIn(rid1, jdoc)
+        self.assertIn(rid2, jdoc)
+        self.assertIn(rid3, jdoc)
+        self.assertEqual(jdoc[rid1]["status"], "cancelled")
+        self.assertEqual(jdoc[rid2]["resolves_result_id"], rid1)
+        self.assertEqual(jdoc[rid2]["resolution_kind"], "late_observed_land")
+        fu_notices = [t for _rcpt, t in notices if f"follow-up to {rid1}" in t]
+        self.assertEqual(len(fu_notices), 1)
+        self.assertIn(f"change is on the branch as {landed}", fu_notices[0])
+
+        # 4) `cmd_read` shows BOTH the original cancelled result and the linked follow-up result!
+        out_read = io.StringIO()
+        with mock.patch.dict(self.cw.H, {"state_dir_path": lambda: st}), \
+             mock.patch.object(self.cw, "route", lambda _w: None), \
+             redirect_stdout(out_read):
+            self.cw.cmd_read(types.SimpleNamespace(name="w-fu", limit=20), mock.Mock(), lambda: self.clock[0])
+        read_txt = out_read.getvalue()
+        self.assertIn(f"result_id={rid1}, state=cancelled", read_txt)
+        self.assertIn(f"result_id={rid2}, state=done, follow_up_to={rid1}, resolution=late_observed_land, landed_sha={landed}", read_txt)

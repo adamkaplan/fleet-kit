@@ -59,7 +59,7 @@
             "env": [
               {
                 "name": "SWITCHBOARD_PINNED_SHA",
-                "value": "1bbfc8b6ca39c9671198e9eb8cce83aa434640ab"
+                "value": "4620261f22c20353fd846b2d89d83f42511712c8"
               },
               {
                 "name": "SWITCHBOARD_MODE",

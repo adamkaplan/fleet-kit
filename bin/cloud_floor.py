@@ -1565,14 +1565,14 @@ def _format_saved_artifacts_for_read(state_dir, paths):
     return json.dumps(out)
 
 
-def _lookup_delivered_result_for_read(state, worker_name="", work_id=""):
-    """Read-only lookup of a durably saved delivered result in existing exec-delivered-results.json.
-    Never mutates state, never sends an ACK, and returns None if not found."""
+def _lookup_delivered_results_for_read(state, worker_name="", work_id=""):
+    """Read-only lookup of all durably saved delivered results in exec-delivered-results.json
+    matching `worker_name` or `work_id`, sorted oldest-first by `seq`."""
     path = os.path.join(str(state), "exec-delivered-results.json")
     doc = _read_safe_json_obj(path, max_bytes=2 * 1024 * 1024)
     if not isinstance(doc, dict) or not isinstance(doc.get("delivered"), dict):
-        return None
-    best = None
+        return []
+    matches = []
     for rid, ent in doc["delivered"].items():
         if not isinstance(ent, dict):
             continue
@@ -1580,10 +1580,38 @@ def _lookup_delivered_result_for_read(state, worker_name="", work_id=""):
         match_worker = bool(worker_name) and str(ent.get("worker") or "") == str(worker_name)
         if not (match_wid or match_worker):
             continue
-        cand = dict(ent, result_id=str(rid))
-        if best is None or int(cand.get("seq") or 0) >= int(best.get("seq") or 0):
-            best = cand
-    return best
+        matches.append(dict(ent, result_id=str(rid)))
+    matches.sort(key=lambda e: (int(e.get("seq") or 0), str(e.get("result_id") or "")))
+    return matches
+
+
+def _lookup_delivered_result_for_read(state, worker_name="", work_id=""):
+    """Read-only lookup of the newest durably saved delivered result in exec-delivered-results.json.
+    Never mutates state, never sends an ACK, and returns None if not found."""
+    matches = _lookup_delivered_results_for_read(state, worker_name=worker_name, work_id=work_id)
+    return matches[-1] if matches else None
+
+
+def _print_saved_result_history(entries):
+    """When a job has multiple saved receipts (e.g. an original cancelled/indeterminate result plus
+    a linked follow-up resolution), print every result in sequence order so `read` never hides the first."""
+    if len(entries) < 2:
+        return
+    for ent in entries:
+        rid = str(ent.get("result_id") or "")
+        seq = int(ent.get("seq") or 0)
+        st = str(ent.get("status") or "unknown")
+        parts = [f"seq={seq}", f"result_id={rid}", f"state={st}"]
+        if ent.get("resolves_result_id"):
+            parts.append(f"follow_up_to={ent['resolves_result_id']}")
+        if ent.get("resolution_kind"):
+            parts.append(f"resolution={ent['resolution_kind']}")
+        if ent.get("landed_sha"):
+            parts.append(f"landed_sha={ent['landed_sha']}")
+        line = "result: " + ", ".join(parts)
+        if ent.get("summary"):
+            line += " — " + str(ent["summary"])
+        print(scrub(line, 1000))
 
 
 def _read_floor(args, record):
@@ -1620,7 +1648,8 @@ def _read_floor(args, record):
                 print("proof_satisfied: " + ("yes" if proof_obj.get("satisfied") else "no"))
             if rcpt.get("artifacts"):
                 print("artifacts: " + scrub(json.dumps(rcpt["artifacts"], sort_keys=True), 4000))
-        saved = _lookup_delivered_result_for_read(D["H"]["state_dir_path"](), worker_name=args.name, work_id=str(record.get("work_id") or obs.get("work_id") or ""))
+        saved_all = _lookup_delivered_results_for_read(D["H"]["state_dir_path"](), worker_name=args.name, work_id=str(record.get("work_id") or obs.get("work_id") or ""))
+        saved = saved_all[-1] if saved_all else None
         if isinstance(saved, dict):
             if not (isinstance(rcpt, dict) and isinstance(rcpt.get("proof"), dict)):
                 if saved.get("landed_sha"):
@@ -1629,6 +1658,7 @@ def _read_floor(args, record):
                     print("proof_satisfied: " + ("yes" if saved.get("proof_satisfied") else "no"))
             if saved.get("artifact_paths"):
                 print("saved_artifacts: " + _format_saved_artifacts_for_read(D["H"]["state_dir_path"](), saved["artifact_paths"]))
+        _print_saved_result_history(saved_all)
         return D["H"]["EXIT_OK"]
     require_legacy_floor_record(record, "read/observe", args.name)
     limit = max(1, min(int(args.limit), 200))
@@ -4718,6 +4748,9 @@ class ExecSupervisorRunner:
                 "client_label": str(rcpt.get("client_label") or ""),
                 "artifact_paths": list(saved_paths),
             }
+            for _fk in ("resolves_work_id", "resolves_result_id", "resolves_terminal_state", "resolution_kind"):
+                if rcpt.get(_fk):
+                    journal_entry[_fk] = str(rcpt[_fk])
             if is_failed_objective_check(rcpt) and not (isinstance(prior, dict) and prior.get("objective_issue_comment_posted")):
                 try:
                     c_issue = int(issue) if not isinstance(issue, bool) and issue is not None else 0
@@ -5583,7 +5616,8 @@ def bind(namespace):
                 print(scrub("floor: state rejected, resolved_rev "))
                 print(scrub("error: " + code, 4000))
                 return D["H"]["EXIT_OK"]
-            saved = _lookup_delivered_result_for_read(state, worker_name=args.name)
+            saved_all = _lookup_delivered_results_for_read(state, worker_name=args.name)
+            saved = saved_all[-1] if saved_all else None
             if isinstance(saved, dict):
                 print(scrub("floor: state %s, resolved_rev %s" % (saved.get("status") or "unknown", saved.get("resolved_rev") or "")))
                 if saved.get("landed_sha"):
@@ -5596,6 +5630,7 @@ def bind(namespace):
                     print(scrub("error: " + str(saved["error_code"]), 4000))
                 if saved.get("artifact_paths"):
                     print("saved_artifacts: " + _format_saved_artifacts_for_read(state, saved["artifact_paths"]))
+                _print_saved_result_history(saved_all)
                 return D["H"]["EXIT_OK"]
         if not is_floor(record):
             return inner_read(args, runner, now)
