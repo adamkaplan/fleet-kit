@@ -13577,6 +13577,12 @@ def _cmd_launch(args, runner, now, socket_call=None):
     if getattr(args, "persistent", False) and not getattr(args, "cloud", False):   # before anything is read or called: the option is the cloud launcher's
         sys.stderr.write("%s: --persistent needs --cloud: an always-on orchestrator is a cloud pod; nothing was created\n" % PROG)
         return EXIT_USAGE
+    if getattr(args, "brief_from_issue", False) and not getattr(args, "cloud", False):
+        sys.stderr.write("%s: --brief-from-issue needs --cloud; nothing was sent\n" % PROG)
+        return EXIT_USAGE
+    if getattr(args, "check", False) and not getattr(args, "cloud", False):
+        sys.stderr.write("%s: --check needs --cloud; nothing was sent\n" % PROG)
+        return EXIT_USAGE
     if getattr(args, "role", None) == "tester" and getattr(args, "agent", None):   # #1963: before every route; the allowed agents are read from the checkout's agents/roles.tsv
         problem = load_module("tester_agent").line_for(args.agent, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
         if problem:
@@ -13584,6 +13590,8 @@ def _cmd_launch(args, runner, now, socket_call=None):
             return EXIT_USAGE
     if getattr(args, "cloud", False):   # a worker in the cloud (#371): its own module; nothing below runs
         code = run_cloud("cmd_launch", args, runner, now)
+        if getattr(args, "check", False):
+            return code
         if code == EXIT_OK and args.name in load_module("cloud_worker").cloud_launch_again.RETURNED:   # a second launch of a name returned the worker (#1619): it was armed by the first
             load_module("cloud_worker").cloud_launch_again.RETURNED.discard(args.name)
             return code
@@ -23281,6 +23289,8 @@ def add_core_parsers(sub):
     launch.add_argument("--overdue", metavar="WHEN", help="Wake --reports-to at this time if the worker has not "
                         "reported since the launch (60m, or an ISO time with a zone)")
     launch.add_argument("--brief-file", dest="brief_file", help="The first prompt: a file, or - for stdin")
+    launch.add_argument("--brief-from-issue", dest="brief_from_issue", action="store_true", help="With --cloud and --issue: build the brief verbatim from ## Goal, ## Plan, and ## Criteria of the same GitHub issue read used for approval hash verification (refuses missing/duplicate sections)")
+    launch.add_argument("--check", dest="check", action="store_true", help="With --cloud: read-only commissioning pre-check (validates brief, approval, and compiled Lean decision; never sends or writes state)")
     launch.add_argument("--allow-brief-mismatch", dest="allow_brief_mismatch", metavar="REASON", help="Start although the brief names another issue or a stale PR head than --issue (audited with the reason)")
     launch.add_argument("--memory-ok", dest="memory_ok", metavar="REASON", help="Skip the memory test of a new launch (audited with the reason)")
     launch.add_argument("--cloud", action="store_true", help="Run the worker in the cloud (needs --repo and --branch; --dir is its path in the pod, default /work; the pod always runs its own 'worker' agent: --agent is only recorded)")

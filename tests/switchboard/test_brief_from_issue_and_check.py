@@ -1,0 +1,277 @@
+"""Tests for `--brief-from-issue` (single-read Goal/Plan/Criteria + hashes) and read-only `launch --check`."""
+from __future__ import annotations
+
+import hashlib
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import sys
+import tempfile
+import time
+import types
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+BIN_DIR = REPO_ROOT / "bin"
+
+
+def _load_switchboard():
+    sys.path.insert(0, str(REPO_ROOT))
+    sys.path.insert(0, str(BIN_DIR))
+    loader = importlib.machinery.SourceFileLoader("t_sb_bfi", str(BIN_DIR / "fleet-switchboard"))
+    spec = importlib.util.spec_from_loader("t_sb_bfi", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def _sample_issue_body(*, extra_plan_note: str = "") -> str:
+    return (
+        "## Goal\n\n"
+        "Survive a brief transient outage when reading default branch.\n\n"
+        "## Plan\n\n"
+        f"Update the controller default-branch lookup with bounded retries.{extra_plan_note}\n\n"
+        "## Criteria\n\n"
+        "- Survives transient outage up to 10s.\n"
+        "- Never assumes a branch name.\n\n"
+        "## Delivery\n\n"
+        "- Target repository: `acme-org/widget-service`, `refs/heads/main` (`main_gated`).\n"
+    )
+
+
+class TestBriefFromIssueAndLaunchCheck(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.sb = _load_switchboard()
+        cls.cw = cls.sb.load_module("cloud_worker").bind(vars(cls.sb))
+        cls.cf = cls.cw.cloud_floor
+
+    def test_extract_brief_from_issue_body_verbatim_and_excludes_delivery(self) -> None:
+        body = _sample_issue_body()
+        brief = self.cf.extract_brief_from_issue_body(body)
+        self.assertIn("## Goal\n\nSurvive a brief transient outage", brief)
+        self.assertIn("## Plan\n\nUpdate the controller default-branch lookup", brief)
+        self.assertIn("## Criteria\n\n- Survives transient outage up to 10s.", brief)
+        self.assertNotIn("## Delivery", brief)
+        self.assertNotIn("main_gated", brief)
+
+    def test_extract_brief_ignores_fenced_headings(self) -> None:
+        body = (
+            "## Goal\n\nGoal text.\n\n"
+            "## Plan\n\nPlan text:\n```markdown\n## Goal\nfake\n## Criteria\nfake\n```\n\n"
+            "## Criteria\n\n- Criterion 1.\n\n"
+            "## Delivery\n\n- Deliver.\n"
+        )
+        brief = self.cf.extract_brief_from_issue_body(body)
+        self.assertIn("```markdown\n## Goal\nfake\n## Criteria\nfake\n```", brief)
+        self.assertNotIn("## Delivery", brief)
+
+    def test_extract_brief_refuses_missing_or_duplicate_sections(self) -> None:
+        missing_criteria = "## Goal\n\nGoal.\n\n## Plan\n\nPlan.\n\n## Delivery\n\nDeliver.\n"
+        with self.assertRaises(self.cw.Refusal):
+            self.cf.extract_brief_from_issue_body(missing_criteria)
+
+        dup_plan = "## Goal\n\nGoal.\n\n## Plan\n\nPlan 1.\n\n## Plan\n\nPlan 2.\n\n## Criteria\n\n- C1.\n"
+        with self.assertRaises(self.cw.Refusal):
+            self.cf.extract_brief_from_issue_body(dup_plan)
+
+        empty_goal = "## Goal\n\n## Plan\n\nPlan.\n\n## Criteria\n\n- C1.\n"
+        with self.assertRaises(self.cw.Refusal):
+            self.cf.extract_brief_from_issue_body(empty_goal)
+
+    def test_cli_parser_accepts_brief_from_issue_and_check_flags(self) -> None:
+        parser = self.sb.build_parser()
+        ns = parser.parse_args([
+            "launch", "ws-42-test",
+            "--cloud", "--agent", "coder", "--role", "coder",
+            "--repo", "acme-org/widget-service", "--issue", "42",
+            "--branch", "main", "--base", "main", "--hard", "30m",
+            "--brief-from-issue", "--check",
+        ])
+        self.assertTrue(ns.brief_from_issue)
+        self.assertTrue(ns.check)
+
+    def test_launch_check_with_brief_from_issue_single_read_never_sends_and_refuses_edit(self) -> None:
+        body = _sample_issue_body()
+        revs = self.cf.extract_exact_plan_revisions(body)
+        now_s = int(time.time())
+        deadline = now_s + 7200
+        asmt_comment = {
+            "id": 1001,
+            "user": {"login": "acme-bot"},
+            "created_at": "2026-12-26T10:00:00Z",
+            "updated_at": "2026-12-26T10:00:00Z",
+            "body": (
+                "```fleet-assessment\n"
+                + json.dumps({
+                    "assessment_id": "asmt-42-1",
+                    "author_id": "author-agent",
+                    "assessor_id": "assessor-agent",
+                    "assessment_verdict": "pass",
+                    "assessed_plan_rev": revs["plan_rev"],
+                    "assessed_criteria_rev": revs["criteria_rev"],
+                    "assessed_deliverable_rev": revs["delivery_rev"],
+                })
+                + "\n```"
+            ),
+        }
+        mandate_rec = {
+            "mandate_id": "mnd-42-1",
+            "grant_version": 1,
+            "principal_id": "principal-oid-1",
+            "tenant_id": "tenant-acme",
+            "environment": "staging",
+            "goal_rev": revs["goal_rev"],
+            "plan_rev": revs["plan_rev"],
+            "criteria_rev": revs["criteria_rev"],
+            "delivery_rev": revs["delivery_rev"],
+            "approved_assessment_id": "asmt-42-1",
+            "deliverable_kind": "required_landed_code",
+            "granted_approve_actor": "principal-oid-1",
+            "granted_commission_actor": "principal-oid-1",
+            "granted_choose_mode_actor": "principal-oid-1",
+            "ceiling": {
+                "effect_class": "land_gated",
+                "repo_access": "write",
+                "landing_policy": "main_gated",
+                "preview_access": "none",
+                "egress_profile": "standard",
+                "github_api_access": "none",
+                "deadline_epoch_s": deadline,
+                "remaining_timeout_seconds": 1800,
+                "remaining_seats": 1,
+                "max_inflight": 1,
+                "current_inflight": 0,
+                "max_brief_bytes": 65536,
+                "delegation_allowed": False,
+                "remaining_depth": 0,
+                "remaining_children": 0,
+                "min_proof_requirement": "landed_commit",
+            },
+            "allowed_repos": ["acme-org/widget-service"],
+            "allowed_source_refs": ["main"],
+            "allowed_landing_destinations": ["refs/heads/main"],
+        }
+        appr_comment = {
+            "id": 1002,
+            "user": {"login": "acme-bot"},
+            "created_at": "2026-12-26T10:01:00Z",
+            "updated_at": "2026-12-26T10:01:00Z",
+            "body": "```fleet-mandate-event\n" + json.dumps({"kind": "issued", "record": mandate_rec}) + "\n```",
+        }
+
+        fetch_calls = []
+
+        def fake_fetch(repo, issue, **kwargs):
+            fetch_calls.append((repo, issue))
+            return body, [asmt_comment, appr_comment]
+
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td) / "state"
+            state.mkdir(mode=0o700)
+            env_map = {
+                "CW_FLOOR_URL": "https://floor.example.internal",
+                "CW_FLOOR_EXEC_QUEUE": "1",
+                "CW_FLOOR_EXEC_QUEUE_URL": "https://st.queue.core.windows.net/q",
+                "CW_FLOOR_EXEC_BLOB_URL": "https://st.blob.core.windows.net/b",
+                "CW_FLOOR_REQUIRE_MANDATE": "1",
+                "CW_FLOOR_ENVIRONMENT": "staging",
+                "CW_FLOOR_TENANT_ID": "tenant-acme",
+                "CW_FLOOR_LANDING_POLICY": "main_gated",
+                "CW_FLOOR_LANDING_DESTINATION": "refs/heads/main",
+                "CW_MANDATE_ID": "mnd-42-1",
+                "CW_MANDATE_GRANT_VERSION": "1",
+                "CW_MANDATE_ISSUE_REPO": "acme-org/widget-service",
+                "CW_MANDATE_COMMENT_AUTHORS": "acme-bot",
+                "CW_FLOOR_CALLER": "acme-caller",
+            }
+            args = types.SimpleNamespace(
+                name="ws-42-check",
+                agent="coder",
+                role="coder",
+                repo="acme-org/widget-service",
+                issue=42,
+                branch="main",
+                base="main",
+                hard="30m",
+                idle=None,
+                reports_to="acme-lead",
+                brief_file=None,
+                brief_from_issue=True,
+                check=True,
+                shape=None,
+                stack=False,
+                preview=False,
+                priority_class="production",
+                no_commit=False,
+                charter=None,
+                pr_label=None,
+                mandate_id=None,
+                mandate_version=None,
+                mandate_repo=None,
+                child_landing_destinations=None,
+                child_delegatable_roles=None,
+                dir=None,
+            )
+            fake_engine = types.SimpleNamespace(intents=None, config={}, audit=None, actor="cli")
+            reserved = []
+
+            def fake_reserve(_st):
+                reserved.append(True)
+
+            out = io.StringIO()
+            err = io.StringIO()
+            with (
+                mock.patch.object(self.cf, "env_of", return_value=env_map),
+                mock.patch.object(self.cf, "_fetch_github_issue_and_comments", side_effect=fake_fetch),
+                mock.patch.object(self.cf, "_resolve_signed_in_principal_oid", return_value="principal-oid-1"),
+                mock.patch.dict(self.cf.D["H"], {"build_engine": lambda r, n, m: (fake_engine, state, {}), "uses_spire_land": lambda c, r: True}),
+                mock.patch.dict(self.cf.D, {"check_allowed": lambda r: None, "load_record": lambda s, n: None}),
+                mock.patch("fleetkit.exec_client.ExecQueueBlobTransport.enqueue_work_blob", side_effect=AssertionError("MUST NOT SEND")),
+                redirect_stdout(out),
+                redirect_stderr(err),
+            ):
+                rc = self.cf.launch_floor(args, None, lambda: float(now_s), fake_reserve, "acme-org/widget-service", "main", None)
+
+            self.assertEqual(rc, self.sb.EXIT_OK)
+            # Single GitHub read used for BOTH brief extraction AND approval hash verification.
+            self.assertEqual(len(fetch_calls), 1)
+            # Read-only --check NEVER reserves or writes any cloud/exec state files.
+            self.assertEqual(reserved, [])
+            self.assertEqual(list(state.iterdir()), [])
+            doc = json.loads(out.getvalue())
+            self.assertTrue(doc["check_only"])
+            self.assertTrue(doc["eligible"])
+            self.assertEqual(doc["mandate_id"], "mnd-42-1")
+            self.assertEqual(doc["grant_version"], 1)
+            self.assertEqual(doc["plan_rev"], revs["plan_rev"])
+            expected_brief = self.cf.extract_brief_from_issue_body(body)
+            self.assertEqual(doc["brief_sha256"], hashlib.sha256(expected_brief.encode("utf-8")).hexdigest())
+
+            # Now simulate an issue edit after approval: MUST refuse (plan_revision_mismatch) and send nothing.
+            edited_body = _sample_issue_body(extra_plan_note=" TAMPERED")
+
+            def fake_fetch_edited(repo, issue, **kwargs):
+                return edited_body, [asmt_comment, appr_comment]
+
+            with (
+                mock.patch.object(self.cf, "env_of", return_value=env_map),
+                mock.patch.object(self.cf, "_fetch_github_issue_and_comments", side_effect=fake_fetch_edited),
+                mock.patch.object(self.cf, "_resolve_signed_in_principal_oid", return_value="principal-oid-1"),
+                mock.patch.dict(self.cf.D["H"], {"build_engine": lambda r, n, m: (fake_engine, state, {}), "uses_spire_land": lambda c, r: True}),
+                mock.patch.dict(self.cf.D, {"check_allowed": lambda r: None, "load_record": lambda s, n: None}),
+                mock.patch("fleetkit.exec_client.ExecQueueBlobTransport.enqueue_work_blob", side_effect=AssertionError("MUST NOT SEND")),
+            ):
+                with self.assertRaises(self.cw.Refusal) as ctx:
+                    self.cf.launch_floor(args, None, lambda: float(now_s), fake_reserve, "acme-org/widget-service", "main", None)
+            self.assertIn("plan_revision_mismatch", str(ctx.exception))
+            self.assertEqual(list(state.iterdir()), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

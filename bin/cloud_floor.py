@@ -992,7 +992,7 @@ def _resolve_launch_mandate_optin(args, env=None):
     return True, mid, int(ver_val), mrepo
 
 
-def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base, who, session_id, existing, brief, pclass, exec_mode="http", mandate_optin=None):
+def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base, who, session_id, existing, brief, pclass, exec_mode="http", mandate_optin=None, check_only=False, prefetched_raw_facts=None):
     """Opt-in generic execution launch (`CW_FLOOR_EXEC_HTTP=1` or `CW_FLOOR_EXEC_QUEUE=1`): check existing, verify kernel, translate role, submit/reconcile durably, write cloud record."""
     from fleetkit.core.kernel_client import KernelError
     from fleetkit.exec_client import CodecError, ExecHttpClient, RoleCatalogError, SubmissionStore, TransportError, resolve_role
@@ -1214,8 +1214,11 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
             "deadline_epoch_s": int(spec["limits"]["deadline_epoch_s"]),
         }
         last_mandate_params = [None]
+        last_raw_facts = [None]
         def _run_commission_check():
-            if COMMISSION_FACTS_PROVIDER is not None:
+            if prefetched_raw_facts is not None:
+                raw_facts = prefetched_raw_facts
+            elif COMMISSION_FACTS_PROVIDER is not None:
                 raw_facts = COMMISSION_FACTS_PROVIDER(name, repo, spec) or {}
             else:
                 if isinstance(mandate_optin, dict):
@@ -1238,6 +1241,7 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
                     engine=engine,
                     repo_landing_available=bool(D["H"]["uses_spire_land"](config, repo)),
                 )
+            last_raw_facts[0] = raw_facts
             base_params = _build_commission_check_params(spec, raw_facts, int(stamp))
             mandate_facts = raw_facts.get("mandate")
             require_mandate = (
@@ -1293,12 +1297,29 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
             raise D["CloudError"]("Floor: commissioning check failed (%s); nothing was sent" % scrub(err, 120)) from None
         if not pre_comm.get("eligible"):
             ref_code = str(pre_comm.get("error_code") or "commissioning_refused")
-            rec_dec = store.record_local_pre_send_refusal(domain_key, spec_sha256, ref_code, refusal_meta=refusal_meta)
-            out_code = str(rec_dec.get("error_code") or ref_code)
+            if check_only:
+                out_code = ref_code
+            else:
+                rec_dec = store.record_local_pre_send_refusal(domain_key, spec_sha256, ref_code, refusal_meta=refusal_meta)
+                out_code = str(rec_dec.get("error_code") or ref_code)
             detail = _describe_mandate_ceiling_exceeded(last_mandate_params[0]) if out_code == "mandate_ceiling_exceeded" else ""
             if detail:
                 raise D["Refusal"]("refused: commissioning refused (%s: %s); nothing was sent" % (scrub(out_code, 80), scrub(detail, 240)))
             raise D["Refusal"]("refused: commissioning refused (%s); nothing was sent" % scrub(out_code, 80))
+        if check_only:
+            rf = last_raw_facts[0] if isinstance(last_raw_facts[0], dict) else {}
+            brief_obj = spec.get("brief") if isinstance(spec.get("brief"), dict) else {}
+            print(_json({
+                "check_only": True,
+                "eligible": True,
+                "error_code": "",
+                "mandate_id": str(pre_comm.get("mandate_id") or ""),
+                "grant_version": int(pre_comm.get("grant_version") or 0),
+                "brief_sha256": str(brief_obj.get("sha256") or ""),
+                "brief_bytes": int(brief_obj.get("bytes") or 0),
+                "plan_rev": str(rf.get("requested_plan_rev") or ""),
+            }))
+            return D["H"]["EXIT_OK"]
         if pre_comm.get("mandate_id") and int(pre_comm.get("grant_version") or 0) > 0:
             # Stamp opaque approval reference in client_label (matches workspec _LABEL_RE ^[A-Za-z0-9._-]{0,64}$).
             spec = dict(spec)
@@ -1324,6 +1345,23 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
         except (CodecError, FloorError, TransportError, OSError) as err:
             raise D["Refusal"]("refused: could not prepare cached launch spec (%s); nothing was sent" % scrub(err, 120)) from None
     else:
+        if check_only:
+            try:
+                spec = _build_spec(int(stamp) + hard_s)
+            except (CodecError, FloorError, OSError) as err:
+                raise D["Refusal"]("refused: could not prepare candidate launch spec (%s); nothing was sent" % scrub(err, 120)) from None
+            brief_obj = spec.get("brief") if isinstance(spec.get("brief"), dict) else {}
+            print(_json({
+                "check_only": True,
+                "eligible": True,
+                "error_code": "",
+                "mandate_id": "",
+                "grant_version": 0,
+                "brief_sha256": str(brief_obj.get("sha256") or ""),
+                "brief_bytes": int(brief_obj.get("bytes") or 0),
+                "plan_rev": "",
+            }))
+            return D["H"]["EXIT_OK"]
         _pre_issue = getattr(args, "issue", None)
         _pre_ask_repo = str(getattr(_pre_issue, "repo", None) or (getattr(getattr(engine, "intents", None), "repo", None) if engine is not None else "") or "").strip()
         _launch_meta = {
@@ -1432,25 +1470,59 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
 def launch_floor(args, runner, now, reserve, repo, branch, inner):
     """The Floor half of `launch --cloud`: everything is checked before the one submit, and the record is written only after Floor accepted it."""
     LaunchError, name = D["H"]["LaunchError"], args.name
-    brief = D["H"]["read_brief"](args.brief_file, sys.stdin)
-    args.brief_text = brief
+    check_only = bool(getattr(args, "check", False))
+    brief_from_issue = bool(getattr(args, "brief_from_issue", False))
+    if brief_from_issue and getattr(args, "brief_file", None) is not None:
+        raise D["Refusal"]("refused: --brief-from-issue and --brief-file do not combine; nothing was sent")
     engine, state, config = D["H"]["build_engine"](runner, now, "cli")
+    opted_in, opt_mid, opt_ver, opt_repo = _resolve_launch_mandate_optin(args, env_of())
+    mandate_optin = {"mandate_id": opt_mid, "grant_version": opt_ver, "mandate_repo": opt_repo, "mandate_issue": int(getattr(args, "issue", None) or 0)} if opted_in else None
+    prefetched_raw_facts = None
+    if brief_from_issue:
+        issue_val = getattr(args, "issue", None)
+        if not isinstance(issue_val, int) or isinstance(issue_val, bool) or issue_val <= 0:
+            raise D["Refusal"]("refused: --brief-from-issue requires --issue N; nothing was sent")
+        if isinstance(mandate_optin, dict):
+            m_repo = str(mandate_optin.get("mandate_repo") or "").strip()
+            m_id = str(mandate_optin.get("mandate_id") or "").strip()
+            m_ver = int(mandate_optin.get("grant_version") or 0)
+            m_issue = int(mandate_optin.get("mandate_issue") or issue_val)
+        else:
+            m_repo = (env_of().get("CW_MANDATE_ISSUE_REPO") or repo or "").strip()
+            m_id = (env_of().get("CW_MANDATE_ID") or "").strip()
+            m_ver_s = (env_of().get("CW_MANDATE_GRANT_VERSION") or "0").strip()
+            m_ver = int(m_ver_s) if m_ver_s.isdigit() else 0
+            m_issue = int(issue_val)
+        prefetched_raw_facts = build_github_mandate_facts(
+            m_repo,
+            m_issue,
+            mandate_id=m_id,
+            grant_version=m_ver,
+            env=env_of(),
+            engine=engine,
+            repo_landing_available=bool(D["H"]["uses_spire_land"](config, repo)),
+        )
+        brief = extract_brief_from_issue_body(prefetched_raw_facts.get("issue_body"))
+    else:
+        brief = D["H"]["read_brief"](args.brief_file, sys.stdin)
+    args.brief_text = brief
     check_floor_admission(args, repo, brief, config)
     if not re.fullmatch(r"[a-z][a-z0-9]*-[0-9]+-[a-z0-9]+(?:-[a-z0-9]+){0,3}", str(name or "")):
         print("%s: warning: worker name %s does not follow <repo-short>-<issue>-<slug> (e.g. fk-1011-orders-in-context)" % (D["H"]["PROG"], name), file=sys.stderr)
     pclass = check_priority_tier(args, engine, runner, now, repo=repo, config=config)
     D["check_allowed"](repo)
     D["cloud_pr_labels"].cloud_base.check(args)   # a base that is not a branch name is refused before anything is sent
-    reserve(state)
+    if not check_only:
+        reserve(state)
     existing = D["load_record"](state, name)
     if existing is not None and not is_floor(existing):
+        if check_only:
+            raise D["Refusal"]("refused: --check is not supported on legacy pod record %s; nothing was sent" % name)
         return inner(args, runner, now, reserve)   # a name that holds a pod: the old launch-again rules answer
     who = floor_who()
     session_id = existing.get("session") if existing else None
     session_id = session_id if isinstance(session_id, str) and session_id else session_key(who, name, repo)
     base = getattr(args, "base", None) or "main"
-    opted_in, opt_mid, opt_ver, opt_repo = _resolve_launch_mandate_optin(args, env_of())
-    mandate_optin = {"mandate_id": opt_mid, "grant_version": opt_ver, "mandate_repo": opt_repo, "mandate_issue": int(getattr(args, "issue", None) or 0)} if opted_in else None
     exec_mode = exec_transport_mode()
     if opted_in and exec_mode == "legacy":
         exec_mode = "queue"
@@ -1472,7 +1544,9 @@ def launch_floor(args, runner, now, reserve, repo, branch, inner):
         if exec_mode == "legacy":
             exec_mode = str(existing.get("exec_transport") or "queue")
     if exec_mode in ("http", "queue"):
-        return _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base, who, session_id, existing, brief, pclass, exec_mode=exec_mode, mandate_optin=mandate_optin)
+        return _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base, who, session_id, existing, brief, pclass, exec_mode=exec_mode, mandate_optin=mandate_optin, check_only=check_only, prefetched_raw_facts=prefetched_raw_facts)
+    if check_only:
+        raise D["Refusal"]("refused: --check requires workspec queue/http mode or --mandate-id; nothing was sent")
     if existing is not None and is_exec_http(existing):
         raise D["Refusal"]("refused: worker %s already exists on exec_transport=%s; cannot relaunch with CW_FLOOR_EXEC_HTTP/CW_FLOOR_EXEC_QUEUE off; nothing was sent" % (name, existing.get("exec_transport")))
     mode = verify_mode(args, brief)
@@ -2208,6 +2282,7 @@ def build_github_mandate_facts(
             fail_lookup = "unreadable"
         return {
             "require_mandate": True,
+            "issue_body": body,
             "deliverable_kind": "report",
             "assessment_verdict": "fail",
             "mandate": {
@@ -2221,6 +2296,7 @@ def build_github_mandate_facts(
         }
     return {
         "require_mandate": True,
+        "issue_body": body,
         "authenticated_principal_id": caller_oid,
         "approver_id": str(matched_rec.get("granted_approve_actor") or ""),
         "author_id": str(asmt.get("author_id") or ""),
@@ -2362,6 +2438,64 @@ def _markdown_section_text(body, headings):
         if collecting:
             buf.append(line.rstrip())
     return "\n".join(buf).strip()
+
+
+def extract_brief_from_issue_body(issue_body):
+    """Extract the verbatim `## Goal`, `## Plan`, and `## Criteria` sections from `issue_body`.
+
+    Ignores `## ` lines inside fenced code blocks. Refuses fail-closed if any of the
+    three sections is missing, duplicated, or empty. Excludes `## Delivery` and all
+    other sections.
+    """
+    if not isinstance(issue_body, str) or not issue_body.strip():
+        raise D["Refusal"]("refused: --brief-from-issue issue body is empty or unreadable; nothing was sent")
+    required = ("goal", "plan", "criteria")
+    counts = {k: 0 for k in required}
+    sections = {}
+    current_key = None
+    current_heading = ""
+    current_lines = []
+    in_fence = False
+
+    def _flush():
+        if current_key is not None and current_key not in sections:
+            body_text = "\n".join(current_lines).strip()
+            sections[current_key] = (current_heading, body_text)
+
+    for line in issue_body.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            if current_key is not None:
+                current_lines.append(line.rstrip())
+            continue
+        if not in_fence and stripped.startswith("## "):
+            _flush()
+            current_key = None
+            current_heading = ""
+            current_lines = []
+            title = stripped[3:].strip().lower()
+            if title in counts:
+                counts[title] += 1
+                current_key = title
+                current_heading = stripped
+            continue
+        if current_key is not None:
+            current_lines.append(line.rstrip())
+    _flush()
+
+    missing = [k for k in required if counts[k] == 0]
+    if missing:
+        raise D["Refusal"]("refused: --brief-from-issue missing required section(s): %s; nothing was sent" % ", ".join(missing))
+    dups = [k for k in required if counts[k] > 1]
+    if dups:
+        raise D["Refusal"]("refused: --brief-from-issue duplicate section(s): %s; nothing was sent" % ", ".join(dups))
+    empty = [k for k in required if not sections.get(k, ("", ""))[1]]
+    if empty:
+        raise D["Refusal"]("refused: --brief-from-issue empty section(s): %s; nothing was sent" % ", ".join(empty))
+
+    parts = [f"{sections[k][0]}\n\n{sections[k][1]}" for k in required]
+    return "\n\n".join(parts) + "\n"
 
 
 def extract_exact_plan_revisions(issue_body, *, comments=None):
