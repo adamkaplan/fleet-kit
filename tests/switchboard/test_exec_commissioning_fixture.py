@@ -3920,7 +3920,7 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
            so multi-account GitHub auth reads the withdrawal comment on private/org repos (plain gh
            without per-repo env returns 404 -> lookup='unreadable' -> issue_cancel=False).
         3) Resolves work_id via lookup and posts Floor cancel when withdrawn."""
-        import subprocess
+        import hashlib, subprocess
         import fleetkit.exec_client.floor_adapter as _fa
         from fleetkit.exec_client.codec import blob_lookup_path_for_key
         from fleetkit.exec_client.queue_transport import ExecQueueBlobTransport
