@@ -233,7 +233,8 @@ class TestBriefFromIssueAndLaunchCheck(unittest.TestCase):
                 mock.patch.dict(self.cf.D["H"], {"build_engine": lambda r, n, m: (fake_engine, state, {}), "uses_spire_land": lambda c, r: True}),
                 mock.patch.object(self.cw, "check_allowed", lambda r: None),
                 mock.patch.object(self.cw, "load_record", lambda s, n: None),
-                mock.patch("fleetkit.exec_client.ExecQueueBlobTransport.submit_work", side_effect=AssertionError("MUST NOT SEND")),
+                mock.patch("fleetkit.exec_client.ExecQueueBlobTransport.submit_admission", side_effect=AssertionError("MUST NOT SEND")),
+                mock.patch("fleetkit.exec_client.ExecQueueBlobTransport.prepare_admission", side_effect=AssertionError("MUST NOT PREPARE")),
                 redirect_stdout(out),
                 redirect_stderr(err),
             ):
@@ -267,7 +268,8 @@ class TestBriefFromIssueAndLaunchCheck(unittest.TestCase):
                 mock.patch.dict(self.cf.D["H"], {"build_engine": lambda r, n, m: (fake_engine, state, {}), "uses_spire_land": lambda c, r: True}),
                 mock.patch.object(self.cw, "check_allowed", lambda r: None),
                 mock.patch.object(self.cw, "load_record", lambda s, n: None),
-                mock.patch("fleetkit.exec_client.ExecQueueBlobTransport.submit_work", side_effect=AssertionError("MUST NOT SEND")),
+                mock.patch("fleetkit.exec_client.ExecQueueBlobTransport.submit_admission", side_effect=AssertionError("MUST NOT SEND")),
+                mock.patch("fleetkit.exec_client.ExecQueueBlobTransport.prepare_admission", side_effect=AssertionError("MUST NOT PREPARE")),
             ):
                 with self.assertRaises(self.cw.Refusal) as ctx:
                     self.cf.launch_floor(args, None, lambda: float(now_s), fake_reserve, "acme-org/widget-service", "main", None)
