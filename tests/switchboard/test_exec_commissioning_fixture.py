@@ -3667,10 +3667,11 @@ class TestExecCommissioningFixture(Base):
         notice_log = stop_st / "notices.jsonl"
         rcpt_file = stop_st / "rcpt.json"
         rcpt_file.write_text(json.dumps(rcpt_verify_fail), encoding="utf-8")
+        repo_root = Path(__file__).resolve().parents[2]
         child_script = f"""
 import json, os, signal, sys
-sys.path.insert(0, {str(REPO)!r})
-sys.path.insert(0, {str(REPO / "bin")!r})
+sys.path.insert(0, {str(repo_root)!r})
+sys.path.insert(0, {str(repo_root / "bin")!r})
 import cloud_floor as cf
 import fleetkit.exec_client.floor_adapter as _fa
 from fleetkit.exec_client.codec import blob_receipt_path
