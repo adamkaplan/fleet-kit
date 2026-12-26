@@ -250,7 +250,9 @@ class TestBriefFromIssueAndLaunchCheck(unittest.TestCase):
             self.assertEqual(list(state.iterdir()), [])
             doc = json.loads(out.getvalue())
             self.assertTrue(doc["check_only"])
+            self.assertTrue(doc["approval_checked"])
             self.assertTrue(doc["eligible"])
+            self.assertFalse(doc["worker_exists"])
             self.assertEqual(doc["mandate_id"], "mnd-42-1")
             self.assertEqual(doc["grant_version"], 1)
             self.assertEqual(doc["plan_rev"], revs["plan_rev"])
@@ -454,6 +456,242 @@ class TestBriefFromIssueAndLaunchCheck(unittest.TestCase):
                 with self.assertRaises(self.cw.Refusal) as ctx2:
                     self.cf.launch_floor(args, None, lambda: float(now_s), lambda _s: None, "acme-org/widget-service", "main", None)
             self.assertIn("nothing was sent", str(ctx2.exception))
+
+    def test_second_check_before_send_rereads_uncached_refusing_withdrawal_and_edit(self) -> None:
+        """On a real launch with --brief-from-issue, the 2nd commission check directly before
+        sending MUST re-read uncached and refuse if the approval was withdrawn or the issue edited."""
+        body = _sample_issue_body()
+        edited_body = _sample_issue_body(extra_plan_note=" EDITED_BETWEEN_CHECKS")
+        revs = self.cf.extract_exact_plan_revisions(body)
+        now_s = int(time.time())
+        deadline = now_s + 7200
+        asmt_cmt = self.cf._normalize_gh_comment({
+            "id": 3001,
+            "user": {"login": "acme-bot"},
+            "created_at": "2026-12-26T10:00:00Z",
+            "updated_at": "2026-12-26T10:00:00Z",
+            "body": (
+                "```fleet-assessment\n"
+                + json.dumps({
+                    "assessment_id": "asmt-44-1",
+                    "author_id": "author-agent",
+                    "assessor_id": "assessor-agent",
+                    "assessment_verdict": "pass",
+                    "assessed_plan_rev": revs["plan_rev"],
+                    "assessed_criteria_rev": revs["criteria_rev"],
+                    "assessed_deliverable_rev": revs["delivery_rev"],
+                })
+                + "\n```"
+            ),
+        })
+        mandate_rec = {
+            "mandate_id": "mnd-44-1",
+            "grant_version": 1,
+            "principal_id": "principal-oid-1",
+            "tenant_id": "tenant-acme",
+            "environment": "staging",
+            "goal_rev": revs["goal_rev"],
+            "plan_rev": revs["plan_rev"],
+            "criteria_rev": revs["criteria_rev"],
+            "delivery_rev": revs["delivery_rev"],
+            "approved_assessment_id": "asmt-44-1",
+            "deliverable_kind": "required_landed_code",
+            "granted_approve_actor": "principal-oid-1",
+            "granted_commission_actor": "principal-oid-1",
+            "granted_choose_mode_actor": "principal-oid-1",
+            "ceiling": {
+                "effect_class": "land_gated",
+                "repo_access": "write",
+                "landing_policy": "main_gated",
+                "preview_access": "none",
+                "egress_profile": "standard",
+                "github_api_access": "none",
+                "deadline_epoch_s": deadline,
+                "remaining_timeout_seconds": 1800,
+                "remaining_seats": 1,
+                "max_inflight": 1,
+                "current_inflight": 0,
+                "max_brief_bytes": 65536,
+                "delegation_allowed": False,
+                "remaining_depth": 0,
+                "remaining_children": 0,
+                "min_proof_requirement": "landed_commit",
+            },
+            "allowed_repos": ["acme-org/widget-service"],
+            "allowed_source_refs": ["main"],
+            "allowed_landing_destinations": ["refs/heads/main"],
+        }
+        appr_cmt = self.cf._normalize_gh_comment({
+            "id": 3002,
+            "user": {"login": "acme-bot"},
+            "created_at": "2026-12-26T10:01:00Z",
+            "updated_at": "2026-12-26T10:01:00Z",
+            "body": "```fleet-mandate-event\n" + json.dumps({"kind": "issued", "record": mandate_rec}) + "\n```",
+        })
+        revoke_cmt = self.cf._normalize_gh_comment({
+            "id": 3003,
+            "user": {"login": "acme-bot"},
+            "created_at": "2026-12-26T10:02:00Z",
+            "updated_at": "2026-12-26T10:02:00Z",
+            "body": "```fleet-mandate-event\n" + json.dumps({"kind": "revoked", "mandate_id": "mnd-44-1", "grant_version": 1, "reason": "withdrawn"}) + "\n```",
+        })
+
+        for case_name, second_resp, expected_err in (
+            ("withdrawn_between_checks", (body, [asmt_cmt, appr_cmt, revoke_cmt]), "mandate_revoked"),
+            ("edited_between_checks", (edited_body, [asmt_cmt, appr_cmt]), "brief_issue_changed_before_send"),
+        ):
+            with self.subTest(case=case_name), tempfile.TemporaryDirectory() as td:
+                state = Path(td) / "state"
+                state.mkdir(mode=0o700)
+                calls = []
+
+                def fake_fetch(repo, issue, **kwargs):
+                    calls.append((repo, issue))
+                    return (body, [asmt_cmt, appr_cmt]) if len(calls) == 1 else second_resp
+
+                env_map = {
+                    "CW_FLOOR_URL": "https://floor.example.internal",
+                    "CW_FLOOR_EXEC_QUEUE": "1",
+                    "CW_FLOOR_EXEC_QUEUE_URL": "http://127.0.0.1:18080/q",
+                    "CW_FLOOR_EXEC_BLOB_URL": "http://127.0.0.1:18080/b",
+                    "CW_FLOOR_REQUIRE_MANDATE": "1",
+                    "CW_FLOOR_ENVIRONMENT": "staging",
+                    "CW_FLOOR_TENANT_ID": "tenant-acme",
+                    "CW_FLOOR_LANDING_POLICY": "main_gated",
+                    "CW_FLOOR_LANDING_DESTINATION": "refs/heads/main",
+                    "CW_MANDATE_ID": "mnd-44-1",
+                    "CW_MANDATE_GRANT_VERSION": "1",
+                    "CW_MANDATE_ISSUE_REPO": "acme-org/widget-service",
+                    "CW_MANDATE_COMMENT_AUTHORS": "acme-bot",
+                    "CW_FLOOR_CALLER": "acme-caller",
+                }
+                args = types.SimpleNamespace(
+                    name=f"ws-44-{case_name[:8]}",
+                    agent="coder",
+                    role="coder",
+                    repo="acme-org/widget-service",
+                    issue=44,
+                    branch="main",
+                    base="main",
+                    hard="30m",
+                    idle=None,
+                    reports_to="acme-lead",
+                    brief_file=None,
+                    brief_from_issue=True,
+                    check=False,
+                    shape=None,
+                    stack=False,
+                    preview=False,
+                    priority_class="production",
+                    no_commit=False,
+                    charter=None,
+                    pr_label=None,
+                    mandate_id=None,
+                    mandate_version=None,
+                    mandate_repo=None,
+                    child_landing_destinations=None,
+                    child_delegatable_roles=None,
+                    dir=None,
+                )
+                fake_engine = types.SimpleNamespace(intents=None, config={}, audit=None, actor="cli")
+                with (
+                    mock.patch.object(self.cf, "env_of", return_value=env_map),
+                    mock.patch.object(self.cf, "_fetch_github_issue_and_comments", side_effect=fake_fetch),
+                    mock.patch.object(self.cf, "_resolve_signed_in_principal_oid", return_value="principal-oid-1"),
+                    mock.patch.dict(self.cf.D["H"], {"build_engine": lambda r, n, m: (fake_engine, state, {}), "uses_spire_land": lambda c, r: True}),
+                    mock.patch.object(self.cw, "check_allowed", lambda r: None),
+                    mock.patch.object(self.cw, "load_record", lambda s, n: None),
+                    mock.patch("fleetkit.exec_client.ExecQueueBlobTransport.submit_admission", side_effect=AssertionError("MUST NOT SEND")),
+                ):
+                    with self.assertRaises(self.cw.Refusal) as ctx:
+                        self.cf.launch_floor(args, None, lambda: float(now_s), lambda _s: None, "acme-org/widget-service", "main", None)
+                self.assertEqual(len(calls), 2)
+                self.assertIn(expected_err, str(ctx.exception))
+
+    def test_check_without_approval_and_existing_worker_report_accurately(self) -> None:
+        now_s = int(time.time())
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td) / "state"
+            state.mkdir(mode=0o700)
+            brief_f = Path(td) / "brief.txt"
+            brief_f.write_text("Check without mandate.\n", encoding="utf-8")
+            env_map = {
+                "CW_FLOOR_URL": "https://floor.example.internal",
+                "CW_FLOOR_EXEC_QUEUE": "1",
+                "CW_FLOOR_EXEC_QUEUE_URL": "http://127.0.0.1:18080/q",
+                "CW_FLOOR_EXEC_BLOB_URL": "http://127.0.0.1:18080/b",
+                "CW_FLOOR_ENVIRONMENT": "staging",
+                "CW_FLOOR_TENANT_ID": "tenant-acme",
+                "CW_FLOOR_CALLER": "acme-caller",
+            }
+            args = types.SimpleNamespace(
+                name="ws-45-noappr",
+                agent="coder",
+                role="coder",
+                repo="acme-org/widget-service",
+                issue=45,
+                branch="main",
+                base="main",
+                hard="30m",
+                idle=None,
+                reports_to="acme-lead",
+                brief_file=str(brief_f),
+                brief_from_issue=False,
+                check=True,
+                shape=None,
+                stack=False,
+                preview=False,
+                priority_class="production",
+                no_commit=False,
+                charter=None,
+                pr_label=None,
+                mandate_id=None,
+                mandate_version=None,
+                mandate_repo=None,
+                child_landing_destinations=None,
+                child_delegatable_roles=None,
+                dir=None,
+            )
+            fake_engine = types.SimpleNamespace(intents=None, config={}, audit=None, actor="cli")
+
+            # 1) No approval requirement -> approval_checked=False, eligible=False, worker_exists=False
+            out1 = io.StringIO()
+            with (
+                mock.patch.object(self.cf, "env_of", return_value=env_map),
+                mock.patch.dict(self.cf.D["H"], {"build_engine": lambda r, n, m: (fake_engine, state, {}), "uses_spire_land": lambda c, r: True}),
+                mock.patch.object(self.cw, "check_allowed", lambda r: None),
+                mock.patch.object(self.cw, "load_record", lambda s, n: None),
+                redirect_stdout(out1),
+            ):
+                rc1 = self.cf.launch_floor(args, None, lambda: float(now_s), lambda _s: None, "acme-org/widget-service", "main", None)
+            self.assertEqual(rc1, self.sb.EXIT_OK)
+            d1 = json.loads(out1.getvalue())
+            self.assertFalse(d1["approval_checked"])
+            self.assertFalse(d1["eligible"])
+            self.assertFalse(d1["worker_exists"])
+
+            # 2) Worker name already exists -> worker_exists=True, eligible=False, approval_checked=False
+            existing_rec = {
+                "worker": "ws-45-noappr",
+                "backend": "floor",
+                "exec_transport": "queue",
+                "session": "ses_existing_1",
+                "work_id": "wrk_existing_1",
+            }
+            out2 = io.StringIO()
+            with (
+                mock.patch.object(self.cf, "env_of", return_value=env_map),
+                mock.patch.dict(self.cf.D["H"], {"build_engine": lambda r, n, m: (fake_engine, state, {}), "uses_spire_land": lambda c, r: True}),
+                mock.patch.object(self.cw, "check_allowed", lambda r: None),
+                mock.patch.object(self.cw, "load_record", lambda s, n: existing_rec),
+                redirect_stdout(out2),
+            ):
+                rc2 = self.cf.launch_floor(args, None, lambda: float(now_s), lambda _s: None, "acme-org/widget-service", "main", None)
+            self.assertEqual(rc2, self.sb.EXIT_OK)
+            d2 = json.loads(out2.getvalue())
+            self.assertTrue(d2["worker_exists"])
+            self.assertFalse(d2["approval_checked"])
+            self.assertFalse(d2["eligible"])
 
 
 if __name__ == "__main__":
