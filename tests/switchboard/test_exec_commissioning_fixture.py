@@ -4837,21 +4837,22 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
         host_engine = _HostEngine(reader)
 
         import fleetkit.exec_client.floor_adapter as _fa
-        from fleetkit.exec_client import ExecQueueBlobTransport
-        cur_doc = {"schema": "workspec.cursor.v1", "supervisor_id": "sup-host", "active_generation": 1, "last_acked_seq": 0}
-        def _fake_http(method, url, *, headers=None, body=None, timeout_s=10.0):
-            if "/cursors/" in url:
+        from fleetkit.exec_client import ExecQueueBlobTransport, blob_receipt_path
+        p1 = blob_receipt_path("sup-host", 1)
+        cur_doc = {"schema": "workspec.cursor.v1", "supervisor_id": "sup-host", "active_generation": 1, "last_acked_seq": 0, "updated_at": "2026-12-26T00:00:00Z", "updated_epoch_s": 1700000000}
+        def _fake_http(method, url, *, headers=None, body=None, **_kw):
+            if method == "GET" and "/cursors/" in url:
                 return 200, json.dumps(cur_doc).encode("utf-8")
-            if "restype=container" in url and "comp=list" in url:
-                xml = "<EnumerationResults><Blobs><Blob><Name>results/sup-host/000000000001.json</Name></Blob></Blobs></EnumerationResults>"
+            if method == "GET" and "restype=container" in url and "comp=list" in url:
+                xml = f'<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs><Blob><Name>{p1}</Name></Blob></Blobs><NextMarker /></EnumerationResults>'
                 return 200, xml.encode("utf-8")
-            if "/results/sup-host/000000000001.json" in url:
+            if method == "GET" and p1 in url:
                 return 200, json.dumps(rcpt).encode("utf-8")
-            if "/messages" in url and method == "POST":
+            if method == "POST" and "/messages" in url:
                 cur_doc["last_acked_seq"] = 1
                 return 201, b""
             return 404, b""
-        def _make_tr(**_kw):
+        def _make_tr(*_a, **_kw):
             t = ExecQueueBlobTransport(
                 queue_url="https://example.queue.core.windows.net/cmd-prod",
                 blob_url="https://example.blob.core.windows.net/floor-prod",
@@ -4953,21 +4954,22 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
         host_engine = _HostEngine(reader)
 
         import fleetkit.exec_client.floor_adapter as _fa
-        from fleetkit.exec_client import ExecQueueBlobTransport
-        cur_doc = {"schema": "workspec.cursor.v1", "supervisor_id": "sup-f3", "active_generation": 1, "last_acked_seq": 0}
-        def _fake_http(method, url, *, headers=None, body=None, timeout_s=10.0):
-            if "/cursors/" in url:
+        from fleetkit.exec_client import ExecQueueBlobTransport, blob_receipt_path
+        p1 = blob_receipt_path("sup-f3", 1)
+        cur_doc = {"schema": "workspec.cursor.v1", "supervisor_id": "sup-f3", "active_generation": 1, "last_acked_seq": 0, "updated_at": "2026-12-26T00:00:00Z", "updated_epoch_s": 1700000000}
+        def _fake_http(method, url, *, headers=None, body=None, **_kw):
+            if method == "GET" and "/cursors/" in url:
                 return 200, json.dumps(cur_doc).encode("utf-8")
-            if "restype=container" in url and "comp=list" in url:
-                xml = "<EnumerationResults><Blobs><Blob><Name>results/sup-f3/000000000001.json</Name></Blob></Blobs></EnumerationResults>"
+            if method == "GET" and "restype=container" in url and "comp=list" in url:
+                xml = f'<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs><Blob><Name>{p1}</Name></Blob></Blobs><NextMarker /></EnumerationResults>'
                 return 200, xml.encode("utf-8")
-            if "/results/sup-f3/000000000001.json" in url:
+            if method == "GET" and p1 in url:
                 return 200, json.dumps(rcpt).encode("utf-8")
-            if "/messages" in url and method == "POST":
+            if method == "POST" and "/messages" in url:
                 cur_doc["last_acked_seq"] = 1
                 return 201, b""
             return 404, b""
-        def _make_tr(**_kw):
+        def _make_tr(*_a, **_kw):
             t = ExecQueueBlobTransport(
                 queue_url="https://example.queue.core.windows.net/cmd-prod",
                 blob_url="https://example.blob.core.windows.net/floor-prod",
