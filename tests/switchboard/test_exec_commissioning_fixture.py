@@ -3670,10 +3670,11 @@ class TestExecCommissioningFixture(Base):
         repo_root = Path(__file__).resolve().parents[2]
         child_script = f"""
 import json, os, signal, sys
+sys.path.insert(0, {str(TESTS_SWITCHBOARD_DIR)!r})
 sys.path.insert(0, {str(repo_root)!r})
 sys.path.insert(0, {str(repo_root / "bin")!r})
-import cloud_worker as cw
-cf = cw.floor()
+from support.core import sb
+cf = sb.load_module("cloud_worker").bind(vars(sb)).cloud_floor
 import fleetkit.exec_client.floor_adapter as _fa
 from fleetkit.exec_client.codec import blob_receipt_path
 from fleetkit.exec_client.queue_transport import ExecQueueBlobTransport
