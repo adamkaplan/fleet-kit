@@ -688,6 +688,16 @@ def is_failed_objective_check(rcpt: dict) -> bool:
     return state in ("failed", "indeterminate", "done")
 
 
+def objective_check_failure_phrase(rcpt: dict) -> str:
+    """Return the exact status phrase for a non-passing `verify_verdict` receipt, or '' otherwise."""
+    if not is_failed_objective_check(rcpt):
+        return ""
+    state = str(rcpt.get("terminal_state") or "").strip()
+    if state == "indeterminate":
+        return "objective check unclear; issue stays open"
+    return "objective check did not pass; issue stays open"
+
+
 def format_failed_objective_issue_comment(
     rcpt: dict,
     record: dict | None = None,
@@ -695,9 +705,9 @@ def format_failed_objective_issue_comment(
     binary: str | None = None,
     expected_sha256: str | None = None,
 ) -> str:
-    """Format a bounded, untrusted-delimited GitHub issue comment for a failed objective check.
+    """Format a bounded, untrusted-delimited GitHub issue comment for a non-passing objective check.
 
-    The issue stays open: this comment only records the failed check on the issue.
+    The issue stays open: this comment only records the check outcome on the issue.
     """
     worker = _safe_header_token((record or {}).get("worker") or rcpt.get("work_id") or "worker", 64)
     state = _safe_header_token(rcpt.get("terminal_state") or "failed", 32)
@@ -724,8 +734,13 @@ def format_failed_objective_issue_comment(
         meta.append(f"rev=`{rev}`")
     if err:
         meta.append(f"error=`{err}`")
+    if state == "indeterminate":
+        headline = f"Objective check unclear ({state}); issue stays open."
+    else:
+        headline = f"Objective check did not pass ({state}); issue stays open."
     return (
-        f"Objective check failed ({state}); issue stays open.\n\n"
+        headline
+        + "\n\n"
         + "; ".join(meta)
         + f"\n\n{_UNTRUSTED_START}\n{safe_summary}\n{_UNTRUSTED_END}"
     )
@@ -774,7 +789,7 @@ def format_exec_result_wake(
     if state == "done" and proof.get("requirement") == "landed_commit" and bool(proof.get("satisfied", False)):
         header_parts.append("landed, objective not checked")
     elif is_failed_objective_check(rcpt):
-        header_parts.append("objective check failed; issue stays open")
+        header_parts.append(objective_check_failure_phrase(rcpt))
     if eff_commit:
         header_parts.append(f"commit={eff_commit}")
     if eff_base:

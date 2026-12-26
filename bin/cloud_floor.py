@@ -3766,6 +3766,22 @@ def _format_exec_result_wake(
         base_sha=base_sha,
     )
 
+_MAX_OBJECTIVE_COMMENT_ATTEMPTS = 3
+
+def _issue_has_result_id_comment(comments, result_id):
+    """Return existing comment html_url if any comment body already mentions `result_id`, else ''."""
+    rid = str(result_id or "").strip()
+    if not rid or not isinstance(comments, list):
+        return ""
+    for item in comments:
+        if not isinstance(item, dict):
+            continue
+        body = item.get("body")
+        if isinstance(body, str) and rid in body:
+            url = item.get("html_url")
+            return str(url) if isinstance(url, str) and url else "existing"
+    return ""
+
 def _post_failed_objective_issue_comment(
     engine,
     rcpt,
@@ -3778,8 +3794,13 @@ def _post_failed_objective_issue_comment(
     timeout_s=5.0,
     binary=None,
     expected_sha256=None,
+    comment_body="",
+    result_id="",
 ):
-    """Post a failed objective check comment on the job's GitHub issue; NEVER closes the issue."""
+    """Post a non-passing objective check comment on the job's GitHub issue; NEVER closes the issue.
+
+    Checks existing issue comments for `result_id` FIRST so the comment is never posted twice.
+    """
     from fleetkit.exec_client.lifecycle import format_failed_objective_issue_comment
     try:
         issue_num = int(issue) if not isinstance(issue, bool) and issue is not None else 0
@@ -3789,40 +3810,99 @@ def _post_failed_objective_issue_comment(
     repo_s = str(repo or (getattr(intents, "repo", None) if intents is not None else "") or "").strip()
     if issue_num <= 0 or not repo_s or "/" not in repo_s:
         return {"posted": False, "skipped": True, "reason": "no_issue_or_repo"}
-    comment_body = format_failed_objective_issue_comment(
-        rcpt,
-        record,
-        binary=binary,
-        expected_sha256=expected_sha256,
-    )
-    if runner is None and intents is not None and callable(getattr(intents, "runner", None)):
-        try:
-            from switchboard import handoff as _handoff
-            url = _handoff.post_ask_comment(engine, issue_num, comment_body, author="exec-supervisor", repo=repo_s)
-            return {"posted": True, "url": str(url or "")}
-        except Exception as err:
-            print(
-                "exec_supervisor: failed to post objective-check failure comment on %s#%d (%s)"
-                % (scrub(repo_s, 80), issue_num, scrub(type(err).__name__, 40)),
-                file=sys.stderr,
-            )
-            return {"posted": False, "error": type(err).__name__}
+    rid = str(result_id or ((rcpt or {}).get("result_id") if isinstance(rcpt, dict) else "") or "").strip()
+    body_text = str(comment_body or "").strip()
+    if not body_text:
+        body_text = format_failed_objective_issue_comment(
+            rcpt or {},
+            record,
+            binary=binary,
+            expected_sha256=expected_sha256,
+        )
     src = env_of() if env is None else env
     gh_bin = (src.get("CW_GH_BIN") or "gh").strip() or "gh"
     run = subprocess.run if runner is None else runner
     t_s = max(0.2, min(float(timeout_s), 10.0))
-    path = "repos/%s/issues/%d/comments" % (repo_s, issue_num)
+    list_path = "repos/%s/issues/%d/comments?per_page=100" % (repo_s, issue_num)
+    post_path = "repos/%s/issues/%d/comments" % (repo_s, issue_num)
+
+    # 1) Check existing comments for result_id FIRST (fail closed if unreadable so we never double-post).
+    existing_comments = None
+    if runner is None and intents is not None and callable(getattr(intents, "runner", None)):
+        try:
+            env_gh = intents.env_for(repo_s) if callable(getattr(intents, "env_for", None)) else None
+            r_list = intents.runner(
+                [getattr(intents, "gh", gh_bin), "api", "--paginate", list_path],
+                capture_output=True, text=True, timeout=t_s,
+                **({"env": env_gh} if env_gh is not None else {}),
+            )
+            if r_list.returncode != 0:
+                print(
+                    "exec_supervisor: failed to list issue comments on %s#%d before posting (exit=%d)"
+                    % (scrub(repo_s, 80), issue_num, int(r_list.returncode)),
+                    file=sys.stderr,
+                )
+                return {"posted": False, "error": "gh_list_exit_%d" % int(r_list.returncode)}
+            existing_comments = json.loads(r_list.stdout or "[]")
+        except Exception as err:
+            print(
+                "exec_supervisor: failed to list issue comments on %s#%d before posting (%s)"
+                % (scrub(repo_s, 80), issue_num, scrub(type(err).__name__, 40)),
+                file=sys.stderr,
+            )
+            return {"posted": False, "error": type(err).__name__}
+    else:
+        try:
+            r_list = run(
+                [str(gh_bin), "api", "--paginate", list_path],
+                capture_output=True, text=True, timeout=t_s,
+            )
+            if r_list.returncode != 0:
+                print(
+                    "exec_supervisor: failed to list issue comments on %s#%d before posting (exit=%d)"
+                    % (scrub(repo_s, 80), issue_num, int(r_list.returncode)),
+                    file=sys.stderr,
+                )
+                return {"posted": False, "error": "gh_list_exit_%d" % int(r_list.returncode)}
+            existing_comments = json.loads(r_list.stdout or "[]")
+        except (OSError, ValueError, subprocess.TimeoutExpired) as err:
+            print(
+                "exec_supervisor: failed to list issue comments on %s#%d before posting (%s)"
+                % (scrub(repo_s, 80), issue_num, scrub(type(err).__name__, 40)),
+                file=sys.stderr,
+            )
+            return {"posted": False, "error": type(err).__name__}
+
+    if not isinstance(existing_comments, list):
+        return {"posted": False, "error": "gh_list_malformed"}
+    existing_url = _issue_has_result_id_comment(existing_comments, rid)
+    if existing_url:
+        return {"posted": True, "already_present": True, "url": "" if existing_url == "existing" else existing_url}
+
+    # 2) Post the comment once (never closing or patching the issue).
+    if runner is None and intents is not None and callable(getattr(intents, "runner", None)):
+        try:
+            from switchboard import handoff as _handoff
+            url = _handoff.post_ask_comment(engine, issue_num, body_text, author="exec-supervisor", repo=repo_s)
+            return {"posted": True, "url": str(url or "")}
+        except Exception as err:
+            print(
+                "exec_supervisor: failed to post objective-check comment on %s#%d (%s)"
+                % (scrub(repo_s, 80), issue_num, scrub(type(err).__name__, 40)),
+                file=sys.stderr,
+            )
+            return {"posted": False, "error": type(err).__name__}
     try:
         res = run(
-            [str(gh_bin), "api", path, "--method", "POST", "--input", "-"],
-            input=json.dumps({"body": comment_body}),
+            [str(gh_bin), "api", post_path, "--method", "POST", "--input", "-"],
+            input=json.dumps({"body": body_text}),
             capture_output=True,
             text=True,
             timeout=t_s,
         )
         if res.returncode != 0:
             print(
-                "exec_supervisor: failed to post objective-check failure comment on %s#%d (exit=%d)"
+                "exec_supervisor: failed to post objective-check comment on %s#%d (exit=%d)"
                 % (scrub(repo_s, 80), issue_num, int(res.returncode)),
                 file=sys.stderr,
             )
@@ -3837,7 +3917,7 @@ def _post_failed_objective_issue_comment(
         return {"posted": True, "url": url}
     except (OSError, subprocess.TimeoutExpired) as err:
         print(
-            "exec_supervisor: failed to post objective-check failure comment on %s#%d (%s)"
+            "exec_supervisor: failed to post objective-check comment on %s#%d (%s)"
             % (scrub(repo_s, 80), issue_num, scrub(type(err).__name__, 40)),
             file=sys.stderr,
         )
@@ -4208,6 +4288,50 @@ class ExecSupervisorRunner:
                 **extra,
             )
 
+        comment_attempted_this_tick = set()
+
+        def _attempt_objective_issue_comment(rid_arg, entry_arg):
+            if not isinstance(entry_arg, dict) or entry_arg.get("objective_issue_comment_pending") is not True:
+                return
+            attempts = int(entry_arg.get("objective_issue_comment_attempts") or 0)
+            if attempts >= _MAX_OBJECTIVE_COMMENT_ATTEMPTS:
+                entry_arg["objective_issue_comment_pending"] = False
+                try:
+                    runner_self._save_delivered_journal(journal_doc, journal_path)
+                except OSError:
+                    pass
+                return
+            comment_attempted_this_tick.add(rid_arg)
+            com_res = _post_failed_objective_issue_comment(
+                engine,
+                None,
+                None,
+                issue=entry_arg.get("objective_issue_comment_issue"),
+                repo=entry_arg.get("objective_issue_comment_repo"),
+                env=source,
+                comment_body=entry_arg.get("objective_issue_comment_body") or "",
+                result_id=rid_arg,
+            )
+            attempts += 1
+            entry_arg["objective_issue_comment_attempts"] = attempts
+            if com_res.get("posted"):
+                entry_arg["objective_issue_comment_posted"] = True
+                entry_arg["objective_issue_comment_pending"] = False
+                if com_res.get("url"):
+                    entry_arg["objective_issue_comment_url"] = str(com_res["url"])
+            else:
+                entry_arg["objective_issue_comment_posted"] = False
+                if attempts >= _MAX_OBJECTIVE_COMMENT_ATTEMPTS:
+                    entry_arg["objective_issue_comment_pending"] = False
+            try:
+                runner_self._save_delivered_journal(journal_doc, journal_path)
+            except OSError as err:
+                print(
+                    "exec_supervisor: failed to save objective-check comment state for %s (%s)"
+                    % (scrub(rid_arg, 40), type(err).__name__),
+                    file=sys.stderr,
+                )
+
         def deliver_fn(rcpt):
             # Order is always: verify reachable recipient (fail closed if relay down or unknown),
             # fetch verified artifact (hold ACK until all non-omitted files verify),
@@ -4425,8 +4549,9 @@ class ExecSupervisorRunner:
             )
 
             # Rule 3: Save result durably FIRST (notice_sent=False), then send notice, then mark
-            # notice_sent=True, then return disposition for ACK. On send failure/relay-down, roll back
-            # so neither delivered-journal nor ACK claims delivery (retries on next tick).
+            # notice_sent=True and save BEFORE any GitHub comment call, then post objective-check
+            # comment (if needed) and save again, then return disposition for ACK.
+            from fleetkit.exec_client.lifecycle import format_failed_objective_issue_comment, is_failed_objective_check
             proof_obj = rcpt.get("proof") if isinstance(rcpt.get("proof"), dict) else {}
             journal_entry = {
                 "disposition": disp,
@@ -4446,6 +4571,24 @@ class ExecSupervisorRunner:
                 "client_label": str(rcpt.get("client_label") or ""),
                 "artifact_paths": list(saved_paths),
             }
+            if is_failed_objective_check(rcpt) and not (isinstance(prior, dict) and prior.get("objective_issue_comment_posted")):
+                try:
+                    c_issue = int(issue) if not isinstance(issue, bool) and issue is not None else 0
+                except (TypeError, ValueError):
+                    c_issue = 0
+                c_intents = getattr(engine, "intents", None) if engine is not None else None
+                c_repo = str(repo or (getattr(c_intents, "repo", None) if c_intents is not None else "") or "").strip()
+                if c_issue > 0 and c_repo and "/" in c_repo:
+                    journal_entry["objective_issue_comment_pending"] = True
+                    journal_entry["objective_issue_comment_attempts"] = int((prior or {}).get("objective_issue_comment_attempts") or 0) if isinstance(prior, dict) else 0
+                    journal_entry["objective_issue_comment_issue"] = c_issue
+                    journal_entry["objective_issue_comment_repo"] = c_repo
+                    journal_entry["objective_issue_comment_body"] = format_failed_objective_issue_comment(
+                        rcpt,
+                        record,
+                        binary=kernel_key[0] or None,
+                        expected_sha256=kernel_key[1] or None,
+                    )
             journal_doc["delivered"][rid] = journal_entry
             try:
                 runner_self._save_delivered_journal(journal_doc, journal_path)
@@ -4490,26 +4633,13 @@ class ExecSupervisorRunner:
 
             journal_entry["target"] = primary_target
             journal_entry["notice_sent"] = True
-            from fleetkit.exec_client.lifecycle import is_failed_objective_check
-            if is_failed_objective_check(rcpt) and not (isinstance(prior, dict) and prior.get("objective_issue_comment_posted")):
-                com_res = _post_failed_objective_issue_comment(
-                    engine,
-                    rcpt,
-                    record,
-                    issue=issue,
-                    repo=repo,
-                    env=source,
-                    binary=kernel_key[0] or None,
-                    expected_sha256=kernel_key[1] or None,
-                )
-                journal_entry["objective_issue_comment_posted"] = bool(com_res.get("posted"))
-                if com_res.get("url"):
-                    journal_entry["objective_issue_comment_url"] = str(com_res["url"])
             try:
                 runner_self._save_delivered_journal(journal_doc, journal_path)
             except OSError as err:
                 print("exec_supervisor: failed to mark notice_sent for %s (%s)" % (scrub(rid, 40), type(err).__name__), file=sys.stderr)
                 return ""
+            if journal_entry.get("objective_issue_comment_pending") is True:
+                _attempt_objective_issue_comment(rid, journal_entry)
             # Persist work_id onto the cloud record when learned from a delivered receipt so finished queue jobs carry work_id.
             rcpt_wid = str(rcpt.get("work_id") or "").strip()
             rec_worker = str((record or {}).get("worker") or "").strip()
@@ -4751,6 +4881,20 @@ class ExecSupervisorRunner:
             self._report_disabled(engine, "stale_supervisor_generation")
             summary["disabled"] = True
             summary["reason"] = self._disabled_reason
+        # Step 2b: Retry any pending objective-check issue comments (up to 3 total attempts,
+        # checking existing comments for result_id first, never delaying ACKs or next results).
+        if time.monotonic() < tick_deadline:
+            for rid_c, ent_c in list((journal_doc.get("delivered") or {}).items()):
+                if time.monotonic() >= tick_deadline:
+                    break
+                if rid_c in comment_attempted_this_tick:
+                    continue
+                if (
+                    isinstance(ent_c, dict)
+                    and ent_c.get("objective_issue_comment_pending") is True
+                    and int(ent_c.get("objective_issue_comment_attempts") or 0) < _MAX_OBJECTIVE_COMMENT_ATTEMPTS
+                ):
+                    _attempt_objective_issue_comment(rid_c, ent_c)
         # Step 4: Detect Floor-rejected queued admissions (no receipt) via lookup -> save first as
         # notice_sent=False, wake requester once (retrying pending notices on error/restart),
         # mark notice_sent=True + terminal after successful send, send ZERO ACKs.
@@ -4973,6 +5117,13 @@ class ExecSupervisorRunner:
         confirmed_wids, confirmed_idems = self._confirmed_acked_keys()
         delivered_doc = _read_safe_json_obj(os.path.join(self.state_dir, "exec-delivered-results.json"), max_bytes=2 * 1024 * 1024)
         delivered_map = delivered_doc.get("delivered") if isinstance(delivered_doc, dict) and isinstance(delivered_doc.get("delivered"), dict) else {}
+        for ent in delivered_map.values():
+            if (
+                isinstance(ent, dict)
+                and ent.get("objective_issue_comment_pending") is True
+                and int(ent.get("objective_issue_comment_attempts") or 0) < _MAX_OBJECTIVE_COMMENT_ATTEMPTS
+            ):
+                return True
         for fname in os.listdir(records_dir):
             if not fname.endswith(".json"):
                 continue
