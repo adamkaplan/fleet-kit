@@ -4286,14 +4286,14 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
             "artifacts": [], "error_code": "", "summary": "cancelled",
         }
         ev2 = hashlib.sha256(b"followup-late-land").hexdigest()
-        rid2 = compute_result_id(wid, 2, "done", ev2)
+        rid2 = compute_result_id(wid, 2, "cancelled", ev2)
         landed = "c" * 40
         rcpt2_land = {
             "schema": "workspec.result.v1", "result_id": rid2, "work_id": wid, "operation_id": "op-2",
             "idempotency_key": "c-fu-1", "origin": "direct", "owner": "owner-1", "parent_work_id": "",
-            "supervisor_id": "sup-fu", "supervisor_generation": 1, "seq": 2, "terminal_state": "done",
+            "supervisor_id": "sup-fu", "supervisor_generation": 1, "seq": 2, "terminal_state": "cancelled",
             "consumed": True, "client_label": "mnd-fu.v1", "resolved_rev": "a" * 40,
-            "proof": {"requirement": "landed_commit", "satisfied": True, "evidence_sha256": ev2, "landed_sha": landed},
+            "proof": {"requirement": "landed_commit", "satisfied": False, "evidence_sha256": ev2, "landed_sha": landed},
             "artifacts": [], "error_code": "",
             "summary": f"Follow-up to {rid1}: this job was cancelled, but its change is on the branch as {landed}",
             "resolves_work_id": wid, "resolves_result_id": rid1,
@@ -4351,6 +4351,10 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
         absent_done = dict(rcpt2_absent, terminal_state="done", result_id=compute_result_id(wid, 2, "done", ev2b))
         with self.assertRaises(CodecError):
             validate_result_receipt(absent_done)
+
+        cancelled_done = dict(rcpt2_land, terminal_state="done", result_id=compute_result_id(wid, 2, "done", ev2))
+        with self.assertRaises(CodecError):
+            validate_result_receipt(cancelled_done)
 
         # 2) Readable wake text for both cases: never "objective met", never plain "finished (done,".
         w_land = format_exec_result_wake(rcpt2_land, {"worker": "w-fu"})
@@ -4445,4 +4449,4 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
             self.cw.cmd_read(types.SimpleNamespace(name="w-fu", limit=20), mock.Mock(), lambda: self.clock[0])
         read_txt = out_read.getvalue()
         self.assertIn(f"result_id={rid1}, state=cancelled", read_txt)
-        self.assertIn(f"result_id={rid2}, state=done, follow_up_to={rid1}, resolution=late_observed_land, landed_sha={landed}", read_txt)
+        self.assertIn(f"result_id={rid2}, state=cancelled, follow_up_to={rid1}, resolution=late_observed_land, landed_sha={landed}", read_txt)

@@ -798,6 +798,8 @@ def validate_result_receipt(obj: object) -> dict:
             raise CodecError("invalid_state_transition", "resolves_terminal_state must be cancelled or indeterminate")
         if r_kind not in _RESOLUTION_KINDS:
             raise CodecError("invalid_state_transition", "unsupported resolution_kind in result receipt")
+        if r_state == "cancelled" and obj["terminal_state"] == "done":
+            raise CodecError("invalid_state_transition", "cancelled job follow-up cannot carry done")
         if r_kind == "late_observed_land":
             if not proof["landed_sha"].strip():
                 raise CodecError("proof_missing_or_invalid", "late_observed_land requires proof.landed_sha")
