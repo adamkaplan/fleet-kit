@@ -4824,7 +4824,7 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
         class _HostEngine:
             def __init__(self, reader):
                 self.intents = reader
-                self.audit = None
+                self.audit = sb.AuditLog(st / "audit.jsonl")
                 self.actor = "exec-supervisor"
                 self.config = {"intent_repo": ask_repo, "call_timeout_seconds": 10}
             def _external(self, *_a, **_kw):
@@ -4945,7 +4945,7 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
         class _HostEngine:
             def __init__(self, reader):
                 self.intents = reader
-                self.audit = None
+                self.audit = sb.AuditLog(st / "audit.jsonl")
                 self.actor = "exec-supervisor"
                 self.config = {"intent_repo": ask_repo, "call_timeout_seconds": 10}
             def _external(self, *_a, **_kw):
