@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import time
 
 from fleetkit.exec_client.catalog import RoleCatalogError, resolve_role
@@ -121,11 +122,39 @@ def _short_hash(*parts) -> str:
     return hashlib.sha256("\0".join(str(p) for p in parts).encode("utf-8")).hexdigest()[:16]
 
 
-def _positive_seconds(value, default: int) -> int:
-    try:
-        return int(value) if value and int(value) > 0 else default
-    except (TypeError, ValueError):
+_DURATION_SECONDS_RE = re.compile(r"^([0-9]+)([smh]?)$")
+_DURATION_UNIT_SECONDS = {"": 1, "s": 1, "m": 60, "h": 3600}
+
+
+def parse_positive_duration_seconds(value, default: int, *, flag: str = "duration") -> int:
+    """Parse a positive duration in whole seconds or `<N><s|m|h>`; return `default` only when omitted.
+
+    Raises `ValueError` naming `value` for zero, negative, or malformed inputs (never silent fallback).
+    """
+    if value is None:
         return default
+    if isinstance(value, bool):
+        raise ValueError(f"bad {flag} {value!r} (use positive seconds or a number with s, m, h, e.g. 1800, 30m, 2h)")
+    if isinstance(value, int):
+        if value <= 0:
+            raise ValueError(f"bad {flag} {value!r} (must be > 0; use seconds or s, m, h, e.g. 1800, 30m, 2h)")
+        return value
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return default
+        m = _DURATION_SECONDS_RE.fullmatch(raw)
+        if not m:
+            raise ValueError(f"bad {flag} {value!r} (use positive seconds or a number with s, m, h, e.g. 1800, 30m, 2h)")
+        total = int(m.group(1)) * _DURATION_UNIT_SECONDS[m.group(2)]
+        if total <= 0:
+            raise ValueError(f"bad {flag} {value!r} (must be > 0; use seconds or s, m, h, e.g. 1800, 30m, 2h)")
+        return total
+    raise ValueError(f"bad {flag} {value!r} (use positive seconds or a number with s, m, h, e.g. 1800, 30m, 2h)")
+
+
+def _positive_seconds(value, default: int, *, flag: str = "duration") -> int:
+    return parse_positive_duration_seconds(value, default, flag=flag)
 
 
 def check_generic_role_admission(args, repo: str, env=None) -> None:
@@ -157,7 +186,7 @@ def translate_floor_workspec(
     role_name = getattr(args, "role", None) or getattr(args, "agent", None) or ""
     cat_path = (source.get("CW_ROLE_CATALOG_PATH") or "").strip() or None
     now_s = int(time.time() if now is None else now)
-    hard_s = _positive_seconds(getattr(args, "hard", None), 8 * 3600)
+    hard_s = _positive_seconds(getattr(args, "hard", None), 8 * 3600, flag="--hard")
     dl = int(deadline_epoch_s) if deadline_epoch_s is not None else now_s + hard_s
     name = str(getattr(args, "name", None) or "worker")
     op_id = operation_id or ("op_" + _short_hash(name, repo, now_s, brief))

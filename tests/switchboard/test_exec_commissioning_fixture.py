@@ -5159,3 +5159,134 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
             ent = j["delivered"][rid_d]
             self.assertTrue(ent["objective_issue_comment_posted"])
             self.assertEqual(ent["objective_issue_comment_repo"], blocked_repo)
+
+    def test_hard_and_idle_duration_parsing_through_real_launch_to_workspec(self):
+        """Real launch_floor -> workspec.v1 duration parsing (no silent 8h fallback):
+        - --hard 30m -> 1800s deadline
+        - --hard 1800 -> 1800s deadline
+        - --hard 30x / 0 / -5 / 0m / --idle 10x -> refused before sending, naming the value
+        - --hard omitted -> 8h (28800s) default
+        - _positive_seconds shares the same strict parser."""
+        from fleetkit.exec_client.floor_adapter import _positive_seconds
+
+        self.assertEqual(_positive_seconds("30m", 28800), 1800)
+        self.assertEqual(_positive_seconds("1800", 28800), 1800)
+        self.assertEqual(_positive_seconds("2h", 28800), 7200)
+        self.assertEqual(_positive_seconds("90s", 28800), 90)
+        self.assertEqual(_positive_seconds(None, 28800), 28800)
+        for bad in ("30x", "0", "0m", "-5", "-10m", True):
+            with self.assertRaises(ValueError):
+                _positive_seconds(bad, 28800, flag="--hard")
+
+        now_s = int(self.clock[0])
+        facts = lambda _n, _r, _s: _valid_raw_facts(deliverable_kind="report")
+
+        # 1) --hard 30m -> +1800s
+        tr_30m = _SyntheticQueueBlobTransport()
+        args_30m = self._args(name="w-dur-30m", role="policy-auditor")
+        args_30m.hard = "30m"
+        self._launch_outer(args_30m, facts_provider=facts, transport=tr_30m)
+        self.assertEqual(len(tr_30m.queue_posts), 1)
+        self.assertEqual(tr_30m.queue_posts[0]["limits"]["deadline_epoch_s"], now_s + 1800)
+
+        # 2) --hard 1800 -> identical +1800s
+        tr_1800 = _SyntheticQueueBlobTransport()
+        args_1800 = self._args(name="w-dur-1800", role="policy-auditor")
+        args_1800.hard = "1800"
+        self._launch_outer(args_1800, facts_provider=facts, transport=tr_1800)
+        self.assertEqual(len(tr_1800.queue_posts), 1)
+        self.assertEqual(tr_1800.queue_posts[0]["limits"]["deadline_epoch_s"], now_s + 1800)
+
+        # 3) --hard omitted -> +8h (28800s)
+        tr_def = _SyntheticQueueBlobTransport()
+        args_def = self._args(name="w-dur-def", role="policy-auditor")
+        args_def.hard = None
+        self._launch_outer(args_def, facts_provider=facts, transport=tr_def)
+        self.assertEqual(len(tr_def.queue_posts), 1)
+        self.assertEqual(tr_def.queue_posts[0]["limits"]["deadline_epoch_s"], now_s + 8 * 3600)
+
+        # 4) Bad --hard / --idle values -> refused BEFORE sending, naming the value
+        for attr, bad_val in (("hard", "30x"), ("hard", "0"), ("hard", "-5"), ("hard", "0m"), ("idle", "10x")):
+            tr_bad = _SyntheticQueueBlobTransport()
+            args_bad = self._args(name=f"w-dur-bad-{attr}", role="policy-auditor")
+            setattr(args_bad, attr, bad_val)
+            with self.assertRaises(self.cf.D["Refusal"]) as ctx:
+                self._launch_outer(args_bad, facts_provider=facts, transport=tr_bad)
+            self.assertIn(bad_val, str(ctx.exception))
+            self.assertEqual(tr_bad.queue_posts, [])
+            self.assertEqual(tr_bad.blob_puts, [])
+
+    def test_mandate_ceiling_exceeded_refusal_names_field_requested_and_allowed(self):
+        """When Lean refuses with `mandate_ceiling_exceeded`, the refusal text names the exceeded field,
+        requested value, and allowed ceiling (Lean still makes the decision)."""
+        now_s = int(self.clock[0])
+        allowed_dl = now_s + 3600
+        def _facts_tight(_n, _r, _s):
+            f = _valid_raw_facts(deliverable_kind="report")
+            f["require_mandate"] = True
+            f["approval_id"] = "mnd-tight:1"
+            f["mandate"] = {
+                "lookup": "present",
+                "mandate_id": "mnd-tight",
+                "grant_version": 1,
+                "commissioner_id": "owner-1",
+                "mode_chooser_id": "owner-1",
+                "action_held": False,
+                "requested_goal_rev": "goal-v1",
+                "events": [{
+                    "kind": "issued",
+                    "record": {
+                        "mandate_id": "mnd-tight",
+                        "grant_version": 1,
+                        "principal_id": "owner-1",
+                        "tenant_id": "tenant-1",
+                        "environment": "production",
+                        "goal_rev": "goal-v1",
+                        "plan_rev": f["approved_plan_rev"],
+                        "criteria_rev": f["approved_criteria_rev"],
+                        "delivery_rev": f["approved_deliverable_rev"],
+                        "deliverable_kind": "report",
+                        "approved_assessment_id": f["approved_assessment_id"],
+                        "granted_approve_actor": f["approver_id"],
+                        "granted_commission_actor": "owner-1",
+                        "granted_choose_mode_actor": "owner-1",
+                        "allowed_repos": [REPO_NAME],
+                        "allowed_source_refs": ["main"],
+                        "allowed_landing_destinations": [],
+                        "ceiling": {
+                            "effect_class": "artifact_only",
+                            "repo_access": "read",
+                            "landing_policy": "none",
+                            "min_proof_requirement": "turn_evidence",
+                            "preview_access": "none",
+                            "egress_profile": "read_only",
+                            "github_api_access": "none",
+                            "delegation_allowed": False,
+                            "deadline_epoch_s": allowed_dl,
+                            "remaining_timeout_seconds": 1800,
+                            "remaining_seats": 1,
+                            "max_brief_bytes": 65536,
+                            "remaining_depth": 0,
+                            "remaining_children": 0,
+                            "current_inflight": 0,
+                            "max_inflight": 1,
+                        },
+                    },
+                }],
+            }
+            return f
+
+        tr = _SyntheticQueueBlobTransport()
+        args = self._args(name="w-ceil-dl", role="policy-auditor")
+        args.hard = "2h"  # requested deadline = now + 7200 > allowed now + 3600
+        env = self._env()
+        env["CW_FLOOR_TENANT_ID"] = "tenant-1"
+        env["CW_FLOOR_ENVIRONMENT"] = "production"
+        with self.assertRaises(self.cf.D["Refusal"]) as ctx:
+            self._launch_outer(args, facts_provider=_facts_tight, transport=tr, env=env)
+        msg = str(ctx.exception)
+        self.assertIn("mandate_ceiling_exceeded", msg)
+        self.assertIn("deadline_epoch_s", msg)
+        self.assertIn(f"requested={now_s + 7200}", msg)
+        self.assertIn(f"allowed={allowed_dl}", msg)
+        self.assertEqual(tr.queue_posts, [])
