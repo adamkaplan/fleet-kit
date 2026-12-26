@@ -3766,6 +3766,83 @@ def _format_exec_result_wake(
         base_sha=base_sha,
     )
 
+def _post_failed_objective_issue_comment(
+    engine,
+    rcpt,
+    record,
+    *,
+    issue,
+    repo,
+    env=None,
+    runner=None,
+    timeout_s=5.0,
+    binary=None,
+    expected_sha256=None,
+):
+    """Post a failed objective check comment on the job's GitHub issue; NEVER closes the issue."""
+    from fleetkit.exec_client.lifecycle import format_failed_objective_issue_comment
+    try:
+        issue_num = int(issue) if not isinstance(issue, bool) and issue is not None else 0
+    except (TypeError, ValueError):
+        issue_num = 0
+    intents = getattr(engine, "intents", None) if engine is not None else None
+    repo_s = str(repo or (getattr(intents, "repo", None) if intents is not None else "") or "").strip()
+    if issue_num <= 0 or not repo_s or "/" not in repo_s:
+        return {"posted": False, "skipped": True, "reason": "no_issue_or_repo"}
+    comment_body = format_failed_objective_issue_comment(
+        rcpt,
+        record,
+        binary=binary,
+        expected_sha256=expected_sha256,
+    )
+    if runner is None and intents is not None and callable(getattr(intents, "runner", None)):
+        try:
+            from switchboard import handoff as _handoff
+            url = _handoff.post_ask_comment(engine, issue_num, comment_body, author="exec-supervisor", repo=repo_s)
+            return {"posted": True, "url": str(url or "")}
+        except Exception as err:
+            print(
+                "exec_supervisor: failed to post objective-check failure comment on %s#%d (%s)"
+                % (scrub(repo_s, 80), issue_num, scrub(type(err).__name__, 40)),
+                file=sys.stderr,
+            )
+            return {"posted": False, "error": type(err).__name__}
+    src = env_of() if env is None else env
+    gh_bin = (src.get("CW_GH_BIN") or "gh").strip() or "gh"
+    run = subprocess.run if runner is None else runner
+    t_s = max(0.2, min(float(timeout_s), 10.0))
+    path = "repos/%s/issues/%d/comments" % (repo_s, issue_num)
+    try:
+        res = run(
+            [str(gh_bin), "api", path, "--method", "POST", "--input", "-"],
+            input=json.dumps({"body": comment_body}),
+            capture_output=True,
+            text=True,
+            timeout=t_s,
+        )
+        if res.returncode != 0:
+            print(
+                "exec_supervisor: failed to post objective-check failure comment on %s#%d (exit=%d)"
+                % (scrub(repo_s, 80), issue_num, int(res.returncode)),
+                file=sys.stderr,
+            )
+            return {"posted": False, "error": "gh_exit_%d" % int(res.returncode)}
+        url = ""
+        try:
+            parsed = json.loads(res.stdout or "{}")
+            if isinstance(parsed, dict) and isinstance(parsed.get("html_url"), str):
+                url = parsed["html_url"]
+        except ValueError:
+            pass
+        return {"posted": True, "url": url}
+    except (OSError, subprocess.TimeoutExpired) as err:
+        print(
+            "exec_supervisor: failed to post objective-check failure comment on %s#%d (%s)"
+            % (scrub(repo_s, 80), issue_num, scrub(type(err).__name__, 40)),
+            file=sys.stderr,
+        )
+        return {"posted": False, "error": type(err).__name__}
+
 class ExecSupervisorRunner:
     """Single-instance, non-blocking, bounded supervisor runner for the switchboard daemon tick.
 
@@ -4190,8 +4267,9 @@ class ExecSupervisorRunner:
                         commit_sha = str(a.get("head_sha") or "")
                     if not base_sha and a.get("base_sha"):
                         base_sha = str(a.get("base_sha") or "")
+            proof_obj_pre = rcpt.get("proof") if isinstance(rcpt.get("proof"), dict) else {}
             if not commit_sha:
-                commit_sha = str(rcpt.get("resolved_rev") or "")
+                commit_sha = str(proof_obj_pre.get("landed_sha") or rcpt.get("resolved_rev") or "")
 
             now_s = int(time.time())
             if has_fetchable_arts:
@@ -4412,6 +4490,21 @@ class ExecSupervisorRunner:
 
             journal_entry["target"] = primary_target
             journal_entry["notice_sent"] = True
+            from fleetkit.exec_client.lifecycle import is_failed_objective_check
+            if is_failed_objective_check(rcpt) and not (isinstance(prior, dict) and prior.get("objective_issue_comment_posted")):
+                com_res = _post_failed_objective_issue_comment(
+                    engine,
+                    rcpt,
+                    record,
+                    issue=issue,
+                    repo=repo,
+                    env=source,
+                    binary=kernel_key[0] or None,
+                    expected_sha256=kernel_key[1] or None,
+                )
+                journal_entry["objective_issue_comment_posted"] = bool(com_res.get("posted"))
+                if com_res.get("url"):
+                    journal_entry["objective_issue_comment_url"] = str(com_res["url"])
             try:
                 runner_self._save_delivered_journal(journal_doc, journal_path)
             except OSError as err:

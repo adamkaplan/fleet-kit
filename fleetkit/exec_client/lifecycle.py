@@ -675,6 +675,62 @@ def fetch_and_save_all_receipt_artifacts(
     return {"fetched": fetched, "damaged": damaged, "pending": pending, "omitted": omitted, "errors": errors}
 
 
+def is_failed_objective_check(rcpt: dict) -> bool:
+    """True when a `verify_verdict` (objective check) receipt ended without a passing verdict."""
+    if not isinstance(rcpt, dict):
+        return False
+    proof = rcpt.get("proof")
+    if not isinstance(proof, dict) or proof.get("requirement") != "verify_verdict":
+        return False
+    state = str(rcpt.get("terminal_state") or "").strip()
+    if state == "done" and bool(proof.get("satisfied", False)):
+        return False
+    return state in ("failed", "indeterminate", "done")
+
+
+def format_failed_objective_issue_comment(
+    rcpt: dict,
+    record: dict | None = None,
+    *,
+    binary: str | None = None,
+    expected_sha256: str | None = None,
+) -> str:
+    """Format a bounded, untrusted-delimited GitHub issue comment for a failed objective check.
+
+    The issue stays open: this comment only records the failed check on the issue.
+    """
+    worker = _safe_header_token((record or {}).get("worker") or rcpt.get("work_id") or "worker", 64)
+    state = _safe_header_token(rcpt.get("terminal_state") or "failed", 32)
+    rid = _safe_header_token(rcpt.get("result_id") or "", 64)
+    wid = _safe_header_token(rcpt.get("work_id") or "", 64)
+    err = _safe_header_token(rcpt.get("error_code") or "", 64)
+    rev = _safe_header_token(rcpt.get("resolved_rev") or "", 64)
+    raw_summary = str(rcpt.get("summary") or "")
+    sum_dec = decide_summary(
+        {
+            "has_answer": bool(raw_summary.strip()),
+            "verified": state == "failed",
+            "raw_summary": raw_summary,
+            "max_chars": 1000,
+        },
+        binary=binary,
+        expected_sha256=expected_sha256,
+    )
+    safe_summary = _neutralize_untrusted_text(sum_dec["summary"])
+    meta = [f"worker=`{worker}`", f"result_id=`{rid}`"]
+    if wid:
+        meta.append(f"work_id=`{wid}`")
+    if rev:
+        meta.append(f"rev=`{rev}`")
+    if err:
+        meta.append(f"error=`{err}`")
+    return (
+        f"Objective check failed ({state}); issue stays open.\n\n"
+        + "; ".join(meta)
+        + f"\n\n{_UNTRUSTED_START}\n{safe_summary}\n{_UNTRUSTED_END}"
+    )
+
+
 def format_exec_result_wake(
     rcpt: dict,
     record: dict | None = None,
@@ -695,9 +751,10 @@ def format_exec_result_wake(
     state = _safe_header_token(rcpt.get("terminal_state") or "unknown", 32)
     rid = _safe_header_token(rcpt.get("result_id") or "", 64)
     err = _safe_header_token(rcpt.get("error_code") or "", 64)
-    eff_commit = _safe_header_token(commit_sha or rcpt.get("resolved_rev") or "", 64)
-    eff_base = _safe_header_token(base_sha or "", 64)
     proof = rcpt.get("proof") if isinstance(rcpt.get("proof"), dict) else {}
+    landed_sha = _safe_header_token(proof.get("landed_sha") or "", 64)
+    eff_commit = _safe_header_token(commit_sha or landed_sha or rcpt.get("resolved_rev") or "", 64)
+    eff_base = _safe_header_token(base_sha or "", 64)
     # Unknown and indeterminate are NEVER verified; done requires satisfied proof.
     verified = (state == "done" and bool(proof.get("satisfied", False))) or (state in ("failed", "cancelled"))
     raw_summary = str(rcpt.get("summary") or "")
@@ -714,6 +771,10 @@ def format_exec_result_wake(
     )
     safe_summary = _neutralize_untrusted_text(sum_dec["summary"])
     header_parts = [f"Floor worker {worker} finished ({state}, result_id={rid})"]
+    if state == "done" and proof.get("requirement") == "landed_commit" and bool(proof.get("satisfied", False)):
+        header_parts.append("landed, objective not checked")
+    elif is_failed_objective_check(rcpt):
+        header_parts.append("objective check failed; issue stays open")
     if eff_commit:
         header_parts.append(f"commit={eff_commit}")
     if eff_base:
