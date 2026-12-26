@@ -3672,7 +3672,8 @@ class TestExecCommissioningFixture(Base):
 import json, os, signal, sys
 sys.path.insert(0, {str(repo_root)!r})
 sys.path.insert(0, {str(repo_root / "bin")!r})
-import cloud_floor as cf
+import cloud_worker as cw
+cf = cw.floor()
 import fleetkit.exec_client.floor_adapter as _fa
 from fleetkit.exec_client.codec import blob_receipt_path
 from fleetkit.exec_client.queue_transport import ExecQueueBlobTransport
@@ -3710,7 +3711,7 @@ env = {{
 cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
 """
         proc = subprocess.run([_sys.executable, "-c", child_script], capture_output=True, text=True, timeout=30)
-        self.assertEqual(proc.returncode, -signal.SIGKILL)
+        self.assertEqual(proc.returncode, -signal.SIGKILL, proc.stderr)
         # Notice was sent ONCE and notice_sent=True was ALREADY saved before the SIGKILL!
         child_notices = [json.loads(ln) for ln in notice_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
         self.assertEqual(len(child_notices), 1)
