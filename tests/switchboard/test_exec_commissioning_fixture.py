@@ -5179,7 +5179,7 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
                 _positive_seconds(bad, 28800, flag="--hard")
 
         now_s = int(self.clock[0])
-        facts = lambda _n, _r, _s: _base_facts(deliverable_kind="report")
+        facts = lambda _n, _r, _s: _valid_raw_facts(deliverable_kind="report")
 
         # 1) --hard 30m -> +1800s
         tr_30m = _SyntheticQueueBlobTransport()
@@ -5222,7 +5222,7 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
         now_s = int(self.clock[0])
         allowed_dl = now_s + 3600
         def _facts_tight(_n, _r, _s):
-            f = _base_facts(deliverable_kind="report")
+            f = _valid_raw_facts(deliverable_kind="report")
             f["require_mandate"] = True
             f["approval_id"] = "mnd-tight:1"
             f["mandate"] = {
