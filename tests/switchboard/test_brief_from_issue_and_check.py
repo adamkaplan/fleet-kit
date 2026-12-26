@@ -533,11 +533,11 @@ class TestBriefFromIssueAndLaunchCheck(unittest.TestCase):
             "user": {"login": "acme-bot"},
             "created_at": "2026-12-26T10:02:00Z",
             "updated_at": "2026-12-26T10:02:00Z",
-            "body": "```fleet-mandate-event\n" + json.dumps({"kind": "revoked", "mandate_id": "mnd-44-1", "grant_version": 1, "reason": "withdrawn"}) + "\n```",
+            "body": "```fleet-mandate-event\n" + json.dumps({"kind": "withdrawn", "mandate_id": "mnd-44-1", "grant_version": 1}) + "\n```",
         })
 
         for case_name, second_resp, expected_err in (
-            ("withdrawn_between_checks", (body, [asmt_cmt, appr_cmt, revoke_cmt]), "mandate_revoked"),
+            ("withdrawn_between_checks", (body, [asmt_cmt, appr_cmt, revoke_cmt]), "mandate_withdrawn"),
             ("edited_between_checks", (edited_body, [asmt_cmt, appr_cmt]), "brief_issue_changed_before_send"),
         ):
             with self.subTest(case=case_name), tempfile.TemporaryDirectory() as td:
