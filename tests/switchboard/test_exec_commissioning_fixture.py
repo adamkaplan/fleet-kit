@@ -4426,7 +4426,8 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
         runner = self.cf.ExecSupervisorRunner(st, env=env_fu)
         try:
             with mock.patch.object(_fa, "build_exec_transport", side_effect=_mk_fu):
-                runner.tick(engine=_FuEng(), env=env_fu)
+                for _ in range(4):
+                    runner.tick(engine=_FuEng(), env=env_fu)
         finally:
             runner.close()
         self.assertEqual(cur_doc["last_acked_seq"], 3)
