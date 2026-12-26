@@ -5183,7 +5183,7 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
 
         # 1) --hard 30m -> +1800s
         tr_30m = _SyntheticQueueBlobTransport()
-        args_30m = self._args("w-dur-30m", role="policy-auditor")
+        args_30m = self._args(name="w-dur-30m", role="policy-auditor")
         args_30m.hard = "30m"
         self._launch_outer(args_30m, facts_provider=facts, transport=tr_30m)
         self.assertEqual(len(tr_30m.queue_posts), 1)
@@ -5191,7 +5191,7 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
 
         # 2) --hard 1800 -> identical +1800s
         tr_1800 = _SyntheticQueueBlobTransport()
-        args_1800 = self._args("w-dur-1800", role="policy-auditor")
+        args_1800 = self._args(name="w-dur-1800", role="policy-auditor")
         args_1800.hard = "1800"
         self._launch_outer(args_1800, facts_provider=facts, transport=tr_1800)
         self.assertEqual(len(tr_1800.queue_posts), 1)
@@ -5199,7 +5199,7 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
 
         # 3) --hard omitted -> +8h (28800s)
         tr_def = _SyntheticQueueBlobTransport()
-        args_def = self._args("w-dur-def", role="policy-auditor")
+        args_def = self._args(name="w-dur-def", role="policy-auditor")
         args_def.hard = None
         self._launch_outer(args_def, facts_provider=facts, transport=tr_def)
         self.assertEqual(len(tr_def.queue_posts), 1)
@@ -5208,7 +5208,7 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
         # 4) Bad --hard / --idle values -> refused BEFORE sending, naming the value
         for attr, bad_val in (("hard", "30x"), ("hard", "0"), ("hard", "-5"), ("hard", "0m"), ("idle", "10x")):
             tr_bad = _SyntheticQueueBlobTransport()
-            args_bad = self._args(f"w-dur-bad-{attr}", role="policy-auditor")
+            args_bad = self._args(name=f"w-dur-bad-{attr}", role="policy-auditor")
             setattr(args_bad, attr, bad_val)
             with self.assertRaises(self.cf.D["Refusal"]) as ctx:
                 self._launch_outer(args_bad, facts_provider=facts, transport=tr_bad)
@@ -5277,7 +5277,7 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
             return f
 
         tr = _SyntheticQueueBlobTransport()
-        args = self._args("w-ceil-dl", role="policy-auditor")
+        args = self._args(name="w-ceil-dl", role="policy-auditor")
         args.hard = "2h"  # requested deadline = now + 7200 > allowed now + 3600
         env = self._env()
         env["CW_FLOOR_TENANT_ID"] = "tenant-1"
