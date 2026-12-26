@@ -231,7 +231,8 @@ class TestBriefFromIssueAndLaunchCheck(unittest.TestCase):
                 mock.patch.object(self.cf, "_fetch_github_issue_and_comments", side_effect=fake_fetch),
                 mock.patch.object(self.cf, "_resolve_signed_in_principal_oid", return_value="principal-oid-1"),
                 mock.patch.dict(self.cf.D["H"], {"build_engine": lambda r, n, m: (fake_engine, state, {}), "uses_spire_land": lambda c, r: True}),
-                mock.patch.dict(self.cf.D, {"check_allowed": lambda r: None, "load_record": lambda s, n: None}),
+                mock.patch.object(self.cw, "check_allowed", lambda r: None),
+                mock.patch.object(self.cw, "load_record", lambda s, n: None),
                 mock.patch("fleetkit.exec_client.ExecQueueBlobTransport.enqueue_work_blob", side_effect=AssertionError("MUST NOT SEND")),
                 redirect_stdout(out),
                 redirect_stderr(err),
@@ -264,7 +265,8 @@ class TestBriefFromIssueAndLaunchCheck(unittest.TestCase):
                 mock.patch.object(self.cf, "_fetch_github_issue_and_comments", side_effect=fake_fetch_edited),
                 mock.patch.object(self.cf, "_resolve_signed_in_principal_oid", return_value="principal-oid-1"),
                 mock.patch.dict(self.cf.D["H"], {"build_engine": lambda r, n, m: (fake_engine, state, {}), "uses_spire_land": lambda c, r: True}),
-                mock.patch.dict(self.cf.D, {"check_allowed": lambda r: None, "load_record": lambda s, n: None}),
+                mock.patch.object(self.cw, "check_allowed", lambda r: None),
+                mock.patch.object(self.cw, "load_record", lambda s, n: None),
                 mock.patch("fleetkit.exec_client.ExecQueueBlobTransport.enqueue_work_blob", side_effect=AssertionError("MUST NOT SEND")),
             ):
                 with self.assertRaises(self.cw.Refusal) as ctx:
