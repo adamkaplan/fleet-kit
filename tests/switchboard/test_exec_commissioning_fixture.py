@@ -4480,9 +4480,9 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
             "authority": {
                 "effect_class": "artifact_only", "repo_access": "read", "landing_policy": "none",
                 "preview_access": "none", "egress_profile": "standard", "github_api_access": "none",
-                "delegation": {"allowed": False, "max_depth": 0, "max_children": 0, "delegatable_roles": []},
+                "delegation": {"allowed": False, "max_depth": 0, "max_children": 0},
             },
-            "limits": {"timeout_seconds": 600, "deadline_epoch_s": 2000000000, "max_rounds": 1},
+            "limits": {"timeout_seconds": 600, "deadline_epoch_s": 2000000000, "max_seats": 1, "max_brief_bytes": 65536},
             "proof_requirement": "turn_evidence",
         }
         self.cf._load_or_save_exec_spec(
