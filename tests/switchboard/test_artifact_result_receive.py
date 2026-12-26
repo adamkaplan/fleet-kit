@@ -159,10 +159,17 @@ class _FakeArtifactQueueTransport:
             raise CodecError("invalid_brief_digest", "fetched artifact sha256 or byte length mismatch")
         return raw
 
-    def ack_receipt(self, ack: dict) -> dict:
-        self.events.append(f"ack:{ack['seq']}:{ack['disposition']}")
-        self.acked.append(dict(ack))
-        self.cursor = max(self.cursor, int(ack["seq"]))
+    def ack_receipt(self, *, supervisor_id: str, supervisor_generation: int, result_id: str, work_id: str, seq: int, disposition: str) -> dict:
+        self.events.append(f"ack:{seq}:{disposition}")
+        self.acked.append({
+            "supervisor_id": supervisor_id,
+            "supervisor_generation": supervisor_generation,
+            "result_id": result_id,
+            "work_id": work_id,
+            "seq": seq,
+            "disposition": disposition,
+        })
+        self.cursor = max(self.cursor, int(seq))
         return {"acked": True, "last_acked_seq": self.cursor}
 
 
