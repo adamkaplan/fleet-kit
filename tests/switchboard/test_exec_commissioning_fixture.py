@@ -4752,8 +4752,8 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
         self.assertIn("objective check did not pass; issue stays open", format_exec_result_wake(r_neg, {"worker": "w-chk"}))
         self.assertIn("Objective check did not pass (failed); issue stays open.", format_failed_objective_issue_comment(r_neg, {"worker": "w-chk"}))
 
-        # 2) Could not run (infrastructure/runner error — even if prose mentions 'objective_failed')
-        for code in ("execution_failed", "gate_runner_unavailable", ""):
+        # 2) Could not run (infrastructure/runner error or any code other than `objective_failed`)
+        for code in ("execution_failed", "gate_runner_unavailable", "verify_failed", "verification_failed", "verdict_fail", "checks_failed", ""):
             r_norun = _mk("failed", code, "runner unavailable (prose mentions objective_failed)")
             self.assertEqual(objective_check_failure_phrase(r_norun), "objective check could not run; issue stays open")
             w_norun = format_exec_result_wake(r_norun, {"worker": "w-chk"})
