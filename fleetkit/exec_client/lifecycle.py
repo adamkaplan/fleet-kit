@@ -457,6 +457,17 @@ def _safe_header_token(value: object, limit: int = 128) -> str:
     return " ".join(_SINGLE_LINE_CTRL_RE.sub(" ", str(value or "")).split())[:limit]
 
 
+_SECRET_TOKEN_RE = re.compile(
+    r"(?i)(?:Bearer\s+[A-Za-z0-9._~+/=-]{8,}|(?:gh[pousr]_[A-Za-z0-9_]{12,})|(?:(?:token|secret|password|sig|apikey|api_key)\s*[=:]\s*\S+))"
+)
+
+
+def _scrub_reason_text(text: str, limit: int = 300) -> str:
+    """Single-line, secret-redacted, bounded text for controller-supplied unclear reasons."""
+    cleaned = _SECRET_TOKEN_RE.sub("<redacted>", str(text or ""))
+    return _safe_header_token(cleaned, limit)
+
+
 def _neutralize_untrusted_text(text: str) -> str:
     """Strip control chars/CR/line-separators, neutralize delimiters case-insensitively, and prefix lines."""
     cleaned = _CTRL_RE.sub("", text)
@@ -788,6 +799,10 @@ def format_exec_result_wake(
         expected_sha256=expected_sha256,
     )
     safe_summary = _neutralize_untrusted_text(sum_dec["summary"])
+    if not resolves_rid and state == "indeterminate" and has_answer:
+        reason_line = _scrub_reason_text(raw_summary, 300)
+        if reason_line and reason_line.lower() != str(sum_dec["summary"] or "").strip().lower():
+            safe_summary = safe_summary + "\n" + _neutralize_untrusted_text(f"unclear reason: {reason_line}")
     if resolves_rid:
         prior_lbl = "unclear" if resolves_state == "indeterminate" else (resolves_state or "cancelled")
         if res_kind == "late_observed_land":

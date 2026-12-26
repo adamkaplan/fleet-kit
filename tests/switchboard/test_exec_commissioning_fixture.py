@@ -4451,3 +4451,33 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
         read_txt = out_read.getvalue()
         self.assertIn(f"result_id={rid1}, state=cancelled", read_txt)
         self.assertIn(f"result_id={rid2}, state=cancelled, follow-up to {rid1}, resolution late_observed_land, landed {landed}", read_txt)
+
+    def test_indeterminate_wake_shows_scrubbed_floor_reason_clearly_marked_unclear(self):
+        """When Floor sends a reason on an `indeterminate` receipt, `format_exec_result_wake`
+        preserves the unverified marker AND includes the scrubbed reason clearly labelled as unclear."""
+        from fleetkit.exec_client.lifecycle import format_exec_result_wake
+
+        rcpt_with_reason = {
+            "schema": "workspec.result.v1",
+            "result_id": "res_0123456789abcdef01234567",
+            "work_id": "wrk_0123456789abcdef01234567",
+            "terminal_state": "indeterminate",
+            "error_code": "resumed_turn_prior_pi_timed_out",
+            "resolved_rev": "a" * 40,
+            "proof": {"requirement": "turn_evidence", "satisfied": False, "evidence_sha256": "b" * 64, "landed_sha": ""},
+            "summary": "The worker ran past its time limit across a restart and was stopped; no second worker was started. Bearer supersecrettoken12345",
+        }
+        wake = format_exec_result_wake(rcpt_with_reason, {"worker": "w-unclear"})
+        self.assertIn("finished (indeterminate,", wake)
+        self.assertIn("error=resumed_turn_prior_pi_timed_out", wake)
+        self.assertIn("unverified result (no verified answer)", wake)
+        self.assertIn("unclear reason: The worker ran past its time limit across a restart and was stopped; no second worker was started.", wake)
+        self.assertIn("<redacted>", wake)
+        self.assertNotIn("supersecrettoken12345", wake)
+        self.assertNotIn("finished (done,", wake)
+
+        # When Floor sends only the generic unverified marker (or empty summary), no duplicate unclear reason line is added.
+        rcpt_plain = dict(rcpt_with_reason, summary="unverified result (no verified answer)")
+        wake_plain = format_exec_result_wake(rcpt_plain, {"worker": "w-unclear"})
+        self.assertIn("unverified result (no verified answer)", wake_plain)
+        self.assertNotIn("unclear reason:", wake_plain)
