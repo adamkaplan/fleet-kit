@@ -306,13 +306,15 @@ class TestArtifactResultReceive(unittest.TestCase):
             self.assertEqual(res["delivered"], 1)
             self.assertEqual(len(tr.acked), 1)
             self.assertEqual(tr.acked[0]["disposition"], "escalated")
-            self.assertEqual(len(sent), 1)
-            txt = sent[0]["text"]
+            req_msgs = [m for m in sent if m["to"] == "widget-lead"]
+            self.assertEqual(len(req_msgs), 1)
+            txt = req_msgs[0]["text"]
             self.assertIn("failed", txt)
             self.assertIn("error=required_check_unavailable", txt)
             self.assertIn("optional_checks=opt-style:unavailable", txt)
-            self.assertNotIn("landed", txt.lower())
-            self.assertNotIn("commit=", txt)
+            for m in sent:
+                self.assertNotIn("landed", m["text"].lower())
+                self.assertNotIn("commit=", m["text"])
 
     def test_codec_rejects_landed_state_and_landed_sha_on_artifact_receipt(self) -> None:
         from fleetkit.exec_client.codec import CodecError, validate_result_receipt
