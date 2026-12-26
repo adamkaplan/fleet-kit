@@ -770,8 +770,11 @@ def format_exec_result_wake(
     landed_sha = _safe_header_token(proof.get("landed_sha") or "", 64)
     eff_commit = _safe_header_token(commit_sha or landed_sha or rcpt.get("resolved_rev") or "", 64)
     eff_base = _safe_header_token(base_sha or "", 64)
-    # Unknown and indeterminate are NEVER verified; done requires satisfied proof.
-    verified = (state == "done" and bool(proof.get("satisfied", False))) or (state in ("failed", "cancelled"))
+    resolves_rid = _safe_header_token(rcpt.get("resolves_result_id") or "", 64)
+    resolves_state = _safe_header_token(rcpt.get("resolves_terminal_state") or "", 32)
+    res_kind = _safe_header_token(rcpt.get("resolution_kind") or "", 32)
+    # Unknown and indeterminate are NEVER verified; done requires satisfied proof; linked follow-ups carry verified controller facts.
+    verified = bool(resolves_rid) or (state == "done" and bool(proof.get("satisfied", False))) or (state in ("failed", "cancelled"))
     raw_summary = str(rcpt.get("summary") or "")
     has_answer = bool(raw_summary.strip())
     sum_dec = decide_summary(
@@ -785,17 +788,25 @@ def format_exec_result_wake(
         expected_sha256=expected_sha256,
     )
     safe_summary = _neutralize_untrusted_text(sum_dec["summary"])
-    header_parts = [f"Floor worker {worker} finished ({state}, result_id={rid})"]
-    if state == "done" and proof.get("requirement") == "landed_commit" and bool(proof.get("satisfied", False)):
-        header_parts.append("landed, objective not checked")
-    elif is_failed_objective_check(rcpt):
-        header_parts.append(objective_check_failure_phrase(rcpt))
-    elif state == "cancelled" and isinstance(record, dict) and record.get("exec_cancel_reason_kind") == "approval_withdrawn":
-        w_reason = _safe_header_token(record.get("exec_cancel_reason") or "", 160)
-        if w_reason:
-            header_parts.append(f"cancelled: approval withdrawn ({w_reason})")
+    if resolves_rid:
+        prior_lbl = "unclear" if resolves_state == "indeterminate" else (resolves_state or "cancelled")
+        if res_kind == "late_observed_land":
+            sha_lbl = landed_sha or eff_commit or "unknown"
+            header_parts = [f"Floor worker {worker} follow-up to {resolves_rid} (result_id={rid}; job was {prior_lbl}; change is on the branch as {sha_lbl})"]
         else:
-            header_parts.append("cancelled: approval withdrawn")
+            header_parts = [f"Floor worker {worker} follow-up to {resolves_rid} (result_id={rid}; job was {prior_lbl}; change was not pushed)"]
+    else:
+        header_parts = [f"Floor worker {worker} finished ({state}, result_id={rid})"]
+        if state == "done" and proof.get("requirement") == "landed_commit" and bool(proof.get("satisfied", False)):
+            header_parts.append("landed, objective not checked")
+        elif is_failed_objective_check(rcpt):
+            header_parts.append(objective_check_failure_phrase(rcpt))
+        elif state == "cancelled" and isinstance(record, dict) and record.get("exec_cancel_reason_kind") == "approval_withdrawn":
+            w_reason = _safe_header_token(record.get("exec_cancel_reason") or "", 160)
+            if w_reason:
+                header_parts.append(f"cancelled: approval withdrawn ({w_reason})")
+            else:
+                header_parts.append("cancelled: approval withdrawn")
     if eff_commit:
         header_parts.append(f"commit={eff_commit}")
     if eff_base:

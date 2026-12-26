@@ -150,7 +150,15 @@ _RESULT_REQUIRED_KEYS = frozenset({
     "error_code",
     "summary",
 })
-_RESULT_OPTIONAL_KEYS = frozenset({"acked", "ack_disposition", "ack_generation", "result_sha256"})
+_RESULT_LINKED_FOLLOWUP_KEYS = frozenset({
+    "resolves_work_id",
+    "resolves_result_id",
+    "resolves_terminal_state",
+    "resolution_kind",
+})
+_RESOLVES_TERMINAL_STATES = frozenset({"cancelled", "indeterminate"})
+_RESOLUTION_KINDS = frozenset({"late_observed_land", "confirmed_absent"})
+_RESULT_OPTIONAL_KEYS = frozenset({"acked", "ack_disposition", "ack_generation", "result_sha256"}) | _RESULT_LINKED_FOLLOWUP_KEYS
 _RESULT_ALL_KEYS = _RESULT_REQUIRED_KEYS | _RESULT_OPTIONAL_KEYS
 
 
@@ -774,6 +782,30 @@ def validate_result_receipt(obj: object) -> dict:
     expected_rid = compute_result_id(obj["work_id"], int(obj["seq"]), obj["terminal_state"], ev_sha)
     if obj["result_id"] != expected_rid:
         raise CodecError("ack_conflict", "result_id does not match derived receipt identity")
+    present_fu = keys & _RESULT_LINKED_FOLLOWUP_KEYS
+    if present_fu:
+        if present_fu != _RESULT_LINKED_FOLLOWUP_KEYS:
+            raise CodecError("missing_required_field", "linked follow-up fields must all be present together")
+        r_wid = obj["resolves_work_id"]
+        r_rid = obj["resolves_result_id"]
+        r_state = obj["resolves_terminal_state"]
+        r_kind = obj["resolution_kind"]
+        if not _is_valid_id(r_wid) or r_wid != obj["work_id"]:
+            raise CodecError("ack_conflict", "resolves_work_id must match work_id")
+        if not _is_valid_id(r_rid) or r_rid == obj["result_id"]:
+            raise CodecError("ack_conflict", "resolves_result_id must be a distinct valid result_id")
+        if r_state not in _RESOLVES_TERMINAL_STATES:
+            raise CodecError("invalid_state_transition", "resolves_terminal_state must be cancelled or indeterminate")
+        if r_kind not in _RESOLUTION_KINDS:
+            raise CodecError("invalid_state_transition", "unsupported resolution_kind in result receipt")
+        if r_state == "cancelled" and obj["terminal_state"] == "done":
+            raise CodecError("invalid_state_transition", "cancelled job follow-up cannot carry done")
+        if r_kind == "late_observed_land":
+            if not proof["landed_sha"].strip():
+                raise CodecError("proof_missing_or_invalid", "late_observed_land requires proof.landed_sha")
+        elif r_kind == "confirmed_absent":
+            if obj["terminal_state"] == "done" or proof["landed_sha"].strip():
+                raise CodecError("invalid_state_transition", "confirmed_absent cannot carry done or landed_sha")
     artifacts = obj["artifacts"]
     if not isinstance(artifacts, list):
         raise CodecError("missing_required_field", "artifacts must be a list in result receipt")
