@@ -4472,26 +4472,18 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
         dkey1 = f"owner-1:sup-pr:{idem1}"
         spec1 = {
             "schema": "workspec.v1",
+            "operation_id": "op-presub-1",
             "idempotency_key": idem1,
-            "origin": "direct",
-            "owner": "owner-1",
-            "parent_work_id": "",
-            "supervisor_id": "sup-pr",
             "client_label": "mnd-pr.v1",
-            "role": "coder",
-            "repo": REPO_NAME,
-            "source_ref": "main",
-            "brief": "ship it",
-            "brief_sha256": hashlib.sha256(b"ship it").hexdigest(),
-            "limits": {"timeout_seconds": 600, "deadline_epoch_s": 2000000000, "max_rounds": 1},
+            "target": {"repo": REPO_NAME, "ref": "main"},
+            "brief": {"text": "ship it", "sha256": hashlib.sha256(b"ship it").hexdigest(), "bytes": 7},
             "authority": {
                 "effect_class": "artifact_only", "repo_access": "read", "landing_policy": "none",
                 "preview_access": "none", "egress_profile": "standard", "github_api_access": "none",
                 "delegation": {"allowed": False, "max_depth": 0, "max_children": 0, "delegatable_roles": []},
-                "proof_requirement": "turn_evidence",
             },
-            "environment": "staging",
-            "tenant_id": "tenant-1",
+            "limits": {"timeout_seconds": 600, "deadline_epoch_s": 2000000000, "max_rounds": 1},
+            "proof_requirement": "turn_evidence",
         }
         self.cf._load_or_save_exec_spec(
             st, dkey1, idem1, None, 2000000000, allow_create=True, prebuilt_spec=spec1,
