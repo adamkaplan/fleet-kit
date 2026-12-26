@@ -571,7 +571,13 @@ def github_audited(resolve, ok_of=None, refused=None, scope_kw=None):
                 return fn(*args, **kwargs)
             try:
                 scoped = kwargs.get(scope_kw) if scope_kw else None  # a write that changes part of a text names that part: the rest was already public
-                refuse_private_names(known[4], [scoped] if isinstance(scoped, str) and scoped else list(args) + list(kwargs.values()))
+                dest = known[4] if len(known) > 4 and isinstance(known[4], str) and known[4] else None
+                scan_values = (
+                    [scoped]
+                    if isinstance(scoped, str) and scoped
+                    else [v for v in (list(args) + list(kwargs.values())) if not (dest is not None and isinstance(v, str) and v == dest)]
+                )
+                refuse_private_names(known[4], scan_values)
                 guard = github_write(*known)
                 outcome = guard.__enter__()
             except (GithubAuditRefused, PublicNamesRefused) as err:

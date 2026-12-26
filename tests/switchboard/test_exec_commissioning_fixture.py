@@ -5013,3 +5013,149 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
         self.assertEqual(len(fail_notices), 1)
         self.assertEqual(fail_notices[0][0], "lead-ops")
         self.assertIn("issue stays open", fail_notices[0][1])
+
+    def test_github_audited_excludes_only_destination_repo_with_guard_active(self):
+        """With FLEET_PRIVATE_NAMES active (so built-in private patterns AND configured terms are ON):
+        (a) destination in blocked org + harmless text -> exactly 1 POST (red on 0362c668);
+        (b) same destination + blocked org name in body text -> PublicNamesRefused, 0 POSTs;
+        (c) public destination + private name in body text or extra argument -> PublicNamesRefused, 0 POSTs;
+        (d) failed objective-check note through real host (ExecSupervisorRunner.tick -> H['post_ask_comment'] -> fake gh)
+            to destination in blocked org -> exactly 1 POST and objective_issue_comment_posted=True."""
+        import subprocess as _sp
+        import fleetkit.exec_client.floor_adapter as _fa
+        from fleetkit.exec_client import ExecQueueBlobTransport, blob_receipt_path
+        from fleetkit.exec_client.codec import compute_result_id
+
+        st = Path(self._td.name) / "guard-active-dest-repo"
+        (st / "cloud").mkdir(parents=True, exist_ok=True)
+        gh_log = st / "gh-calls.jsonl"
+        fake_gh = st / "fake-gh"
+        fake_gh.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            f"log_p = {str(gh_log)!r}\n"
+            "stdin_data = sys.stdin.read() if not sys.stdin.isatty() else ''\n"
+            "with open(log_p, 'a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps({'argv': sys.argv[1:], 'stdin': stdin_data}) + '\\n')\n"
+            "if 'POST' in sys.argv:\n"
+            "    print(json.dumps({'html_url': 'https://github.com/example/issues/77#issuecomment-1'}))\n"
+            "else:\n"
+            "    print('[]')\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake_gh, 0o755)
+
+        # Build the built-in blocked org shape the same way bin/switchboard/audit.py does.
+        blocked_org = "jan" + "us-infra"
+        blocked_repo = blocked_org + "/widget-asks"
+        public_repo = "acme-org/public-widget"
+
+        class _HostEngine:
+            def __init__(self, reader, intent_repo):
+                self.intents = reader
+                self.audit = sb.AuditLog(st / "audit.jsonl")
+                self.actor = "exec-supervisor"
+                self.config = {"intent_repo": intent_repo, "call_timeout_seconds": 10}
+            def _external(self, *_a, **_kw):
+                from contextlib import contextmanager
+                @contextmanager
+                def _cm():
+                    yield {}
+                return _cm()
+            def send(self, sender, recipient, text, issue=None, repo=None):
+                return {"sent": True}
+
+        def _post_count():
+            if not gh_log.exists():
+                return 0
+            return sum(1 for ln in gh_log.read_text(encoding="utf-8").splitlines() if ln.strip() and "POST" in json.loads(ln)["argv"])
+
+        with mock.patch.dict(os.environ, {"FLEET_PRIVATE_NAMES": "secret-codename"}):
+            reader_priv = sb.IntentReader(str(fake_gh), blocked_repo, _sp.run, lambda: 1700000000, 10)
+            eng_priv = _HostEngine(reader_priv, blocked_repo)
+
+            # (a) Destination in blocked org + harmless text -> exactly 1 POST.
+            url_a = sb.post_ask_comment(eng_priv, 77, "Harmless objective check summary.", author="exec-supervisor", repo=blocked_repo)
+            self.assertEqual(url_a, "https://github.com/example/issues/77#issuecomment-1")
+            self.assertEqual(_post_count(), 1)
+
+            # (b) Same destination + blocked org name in the body text -> refused, 0 new POSTs.
+            with self.assertRaises(sb.PublicNamesRefused):
+                sb.post_ask_comment(eng_priv, 77, f"Body mentioning {blocked_org}/other-repo.", author="exec-supervisor", repo=blocked_repo)
+            self.assertEqual(_post_count(), 1)
+
+            # (c) Public destination + private name in body text or author argument -> refused, 0 new POSTs.
+            reader_pub = sb.IntentReader(str(fake_gh), public_repo, _sp.run, lambda: 1700000000, 10)
+            eng_pub = _HostEngine(reader_pub, public_repo)
+            with self.assertRaises(sb.PublicNamesRefused):
+                sb.post_ask_comment(eng_pub, 77, "Mentions secret-codename in body.", author="exec-supervisor", repo=public_repo)
+            with self.assertRaises(sb.PublicNamesRefused):
+                sb.post_ask_comment(eng_pub, 77, "Harmless body.", author="secret-codename", repo=public_repo)
+            self.assertEqual(_post_count(), 1)
+
+            # (d) Full failed objective-check note through real host with guard active -> exactly 1 new POST.
+            rid_d = compute_result_id("wrk_guard_d", 1, "failed", "b" * 64)
+            (st / "cloud" / "w-guard-d.json").write_text(json.dumps({
+                "worker": "w-guard-d", "backend": "floor", "exec_transport": "queue",
+                "exec_owner": "owner-1", "exec_supervisor_id": "sup-gd", "exec_environment": "production",
+                "work_id": "wrk_guard_d", "exec_idempotency_key": "c-gd-1",
+                "repo": "acme-org/widget-service", "issue": 77, "issue_repo": blocked_repo, "reports_to": "lead-ops",
+            }), encoding="utf-8")
+            rcpt_d = {
+                "schema": "workspec.result.v1",
+                "work_id": "wrk_guard_d",
+                "result_id": rid_d,
+                "idempotency_key": "c-gd-1",
+                "operation_id": "op_gd_1",
+                "origin": "direct", "owner": "owner-1", "parent_work_id": "", "supervisor_id": "sup-gd",
+                "supervisor_generation": 1, "seq": 1, "terminal_state": "failed",
+                "client_label": "tester",
+                "resolved_rev": "a" * 40,
+                "proof": {"requirement": "verify_verdict", "satisfied": False, "evidence_sha256": "b" * 64, "landed_sha": ""},
+                "artifacts": [], "error_code": "objective_failed",
+                "summary": "FAIL_FILE_MISSING", "consumed": True,
+            }
+            p1 = blob_receipt_path("sup-gd", 1)
+            cur_doc = {"schema": "workspec.cursor.v1", "supervisor_id": "sup-gd", "active_generation": 1, "last_acked_seq": 0, "updated_at": "2026-12-26T00:00:00Z", "updated_epoch_s": 1700000000}
+            def _fake_http(method, url, *, headers=None, body=None, **_kw):
+                if method == "GET" and "/cursors/" in url:
+                    return 200, json.dumps(cur_doc).encode("utf-8")
+                if method == "GET" and "restype=container" in url and "comp=list" in url:
+                    xml = f'<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs><Blob><Name>{p1}</Name></Blob></Blobs><NextMarker /></EnumerationResults>'
+                    return 200, xml.encode("utf-8")
+                if method == "GET" and p1 in url:
+                    return 200, json.dumps(rcpt_d).encode("utf-8")
+                if method == "POST" and "/messages" in url:
+                    cur_doc["last_acked_seq"] = 1
+                    return 201, b""
+                return 404, b""
+            def _make_tr(*_a, **_kw):
+                t = ExecQueueBlobTransport(
+                    queue_url="https://example.queue.core.windows.net/cmd-prod",
+                    blob_url="https://example.blob.core.windows.net/floor-prod",
+                    azure_token_provider=lambda: "tok",
+                )
+                t._http_once = _fake_http
+                return t
+            env_gd = {
+                "CW_FLOOR_EXEC_QUEUE": "1",
+                "CW_FLOOR_EXEC_OWNER": "owner-1",
+                "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-gd",
+                "CW_FLOOR_ENVIRONMENT": "production",
+                "CW_FLOOR_EXEC_QUEUE_URL": "https://example.queue.core.windows.net/cmd-prod",
+                "CW_FLOOR_EXEC_BLOB_URL": "https://example.blob.core.windows.net/floor-prod",
+            }
+            runner = self.cf.ExecSupervisorRunner(st, env=env_gd)
+            try:
+                with mock.patch.object(_fa, "build_exec_transport", side_effect=_make_tr), \
+                     mock.patch.object(self.cf, "switchboard_authority", return_value="local"):
+                    for _ in range(3):
+                        runner.tick(engine=eng_priv, env=env_gd)
+            finally:
+                runner.close()
+
+            self.assertEqual(_post_count(), 2)
+            j = json.loads((st / "exec-delivered-results.json").read_text(encoding="utf-8"))
+            ent = j["delivered"][rid_d]
+            self.assertTrue(ent["objective_issue_comment_posted"])
+            self.assertEqual(ent["objective_issue_comment_repo"], blocked_repo)
