@@ -4078,7 +4078,8 @@ def _post_failed_objective_issue_comment(
     # 2) Post the comment once (never closing or patching the issue).
     if runner is None and intents is not None and callable(getattr(intents, "runner", None)):
         try:
-            post_fn = (D.get("H") or {}).get("post_ask_comment") if isinstance(D, dict) else None
+            host_ns = D["H"] if D is not None else None
+            post_fn = host_ns.get("post_ask_comment") if isinstance(host_ns, dict) else None
             if not callable(post_fn):
                 raise RuntimeError("host post_ask_comment binding unavailable")
             url = post_fn(engine, issue_num, body_text, author="exec-supervisor", repo=repo_s)
