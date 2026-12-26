@@ -184,7 +184,7 @@ class TestArtifactResultReceive(unittest.TestCase):
             def send(self, sender, recipient, text, issue=None, repo=None):
                 transport.events.append(f"notice:{recipient}")
                 sent.append({"sender": sender, "to": recipient, "text": text, "issue": issue, "repo": repo})
-                return True
+                return {"sent": True}
 
         env_map = {
             "CW_FLOOR_URL": "https://floor.example.internal",
