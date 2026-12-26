@@ -761,7 +761,7 @@ class _ExecSpecCacheLock:
                 pass
             self._fd = None
 
-def _load_or_save_exec_spec(state, domain_key, idem_key, build_spec_fn, default_deadline_epoch_s, allow_create=True, *, caller_fingerprint="", prebuilt_spec=None, allow_fingerprint_reuse=False):
+def _load_or_save_exec_spec(state, domain_key, idem_key, build_spec_fn, default_deadline_epoch_s, allow_create=True, *, caller_fingerprint="", prebuilt_spec=None, allow_fingerprint_reuse=False, launch_meta=None):
     """Persist exact spec bytes, deadline, digest, and caller fingerprint under a cross-process lock; reuse on retry or refuse any changed request.
 
     Compares the FULL translated spec (carrying over ONLY the saved `deadline_epoch_s`).
@@ -824,6 +824,17 @@ def _load_or_save_exec_spec(state, domain_key, idem_key, build_spec_fn, default_
         }
         if caller_fingerprint:
             entry["caller_fingerprint"] = str(caller_fingerprint)
+        if isinstance(launch_meta, dict):
+            lm = {}
+            for _k in ("worker", "reports_to", "repo", "idempotency_key"):
+                _v = launch_meta.get(_k)
+                if isinstance(_v, str) and _v.strip():
+                    lm[_k] = _v.strip()
+            _iss = launch_meta.get("issue")
+            if isinstance(_iss, int) and not isinstance(_iss, bool) and _iss > 0:
+                lm["issue"] = _iss
+            if lm:
+                entry["launch_meta"] = lm
         doc["specs"][domain_key] = entry
         serialized = json.dumps(doc, sort_keys=True)
         # Reserve 64 bytes of headroom so binding `work_id` after admission never exceeds `_EXEC_SPEC_CACHE_MAX_BYTES`.
@@ -1225,20 +1236,38 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
             spec = dict(spec)
             spec["client_label"] = "%s.v%d" % (pre_comm["mandate_id"], int(pre_comm["grant_version"]))
             spec_sha256 = canonical_spec_sha256(spec)
+        _pre_issue = getattr(args, "issue", None)
+        _launch_meta = {
+            "worker": name,
+            "reports_to": str(getattr(args, "reports_to", None) or "").strip(),
+            "repo": str(repo or "").strip(),
+            "issue": int(_pre_issue) if (_pre_issue is not None and not isinstance(_pre_issue, bool)) else None,
+            "idempotency_key": idem_key,
+        }
         try:
             spec, spec_sha256 = _load_or_save_exec_spec(
                 state, domain_key, idem_key, _build_spec, int(stamp) + hard_s,
                 allow_create=True, caller_fingerprint=caller_fp, prebuilt_spec=spec,
+                launch_meta=_launch_meta,
             )
             prepared_admission = exec_transport.prepare_admission(spec)
         except (CodecError, FloorError, TransportError, OSError) as err:
             raise D["Refusal"]("refused: could not prepare cached launch spec (%s); nothing was sent" % scrub(err, 120)) from None
     else:
+        _pre_issue = getattr(args, "issue", None)
+        _launch_meta = {
+            "worker": name,
+            "reports_to": str(getattr(args, "reports_to", None) or "").strip(),
+            "repo": str(repo or "").strip(),
+            "issue": int(_pre_issue) if (_pre_issue is not None and not isinstance(_pre_issue, bool)) else None,
+            "idempotency_key": idem_key,
+        }
         try:
             spec, spec_sha256 = _load_or_save_exec_spec(
                 state, domain_key, idem_key, _build_spec, int(stamp) + hard_s,
                 allow_create=(cur is None or cur.get("state") == "not_submitted"),
                 caller_fingerprint=caller_fp,
+                launch_meta=_launch_meta,
             )
             if spec is None and cur is not None:
                 spec_sha256 = str(cur.get("spec_sha256") or "")
@@ -4227,6 +4256,32 @@ class ExecSupervisorRunner:
                 return rec
             if idempotency_key and rec.get("exec_idempotency_key") == idempotency_key:
                 return rec
+        if work_id or idempotency_key:
+            try:
+                spec_doc = _read_safe_json_obj(os.path.join(self.state_dir, "exec-spec-cache.json"), max_bytes=_EXEC_SPEC_CACHE_MAX_BYTES)
+                specs = spec_doc.get("specs") if isinstance(spec_doc, dict) and isinstance(spec_doc.get("specs"), dict) else {}
+                for dkey, ent in specs.items():
+                    if not isinstance(ent, dict):
+                        continue
+                    lm = ent.get("launch_meta") if isinstance(ent.get("launch_meta"), dict) else None
+                    if not lm:
+                        continue
+                    match_wid = bool(work_id) and str(ent.get("work_id") or "") == str(work_id)
+                    match_idem = bool(idempotency_key) and (
+                        str(lm.get("idempotency_key") or "") == str(idempotency_key)
+                        or str(dkey).endswith(":" + str(idempotency_key))
+                    )
+                    if match_wid or match_idem:
+                        return {
+                            "worker": str(lm.get("worker") or ""),
+                            "reports_to": str(lm.get("reports_to") or ""),
+                            "repo": str(lm.get("repo") or ""),
+                            "issue": lm.get("issue"),
+                            "work_id": str(ent.get("work_id") or work_id or ""),
+                            "exec_idempotency_key": str(lm.get("idempotency_key") or idempotency_key or ""),
+                        }
+            except Exception:
+                pass
         return None
 
     def _report_disabled(self, engine, reason, detail=""):
@@ -4779,7 +4834,9 @@ class ExecSupervisorRunner:
                 return ""
 
             if disp == "escalated":
-                # Failed / indeterminate: tell reports_to AND chief-of-staff; escalated ONLY if CoS received/held it.
+                # Failed / indeterminate: tell reports_to AND chief-of-staff; retry a failed
+                # requester send up to 3 times before ACK so transient errors do not drop the
+                # requester, then escalate to CoS noting the requester could not be reached.
                 cos_target = _resolve_target("")
                 if not cos_target:
                     journal_doc["delivered"].pop(rid, None)
@@ -4788,10 +4845,29 @@ class ExecSupervisorRunner:
                     except OSError:
                         pass
                     return ""
+                cos_msg = msg
                 if primary_target and primary_target != cos_target:
-                    _send_and_confirm(primary_target, msg, issue, repo, dedup_key=rid + ":req")
-                if not _send_and_confirm(cos_target, msg, issue, repo, dedup_key=rid):
-                    journal_doc["delivered"].pop(rid, None)
+                    prior_req_done = isinstance(prior, dict) and bool(prior.get("requester_notified"))
+                    if not prior_req_done:
+                        req_ok = _send_and_confirm(primary_target, msg, issue, repo, dedup_key=rid + ":req")
+                        if not req_ok:
+                            prev_att = int((prior or {}).get("requester_send_attempts") or 0) if isinstance(prior, dict) else 0
+                            attempts = prev_att + 1
+                            journal_entry["requester_send_attempts"] = attempts
+                            if attempts < 3:
+                                try:
+                                    runner_self._save_delivered_journal(journal_doc, journal_path)
+                                except OSError:
+                                    pass
+                                no_progress_reason[0] = "requester_send_retry"
+                                return ""
+                            journal_entry["requester_unreachable"] = primary_target
+                            cos_msg = msg + "\n[requester %s was not reached after %d attempts]" % (scrub(primary_target, 64), attempts)
+                        else:
+                            journal_entry["requester_notified"] = True
+                    else:
+                        journal_entry["requester_notified"] = True
+                if not _send_and_confirm(cos_target, cos_msg, issue, repo, dedup_key=rid):
                     try:
                         runner_self._save_delivered_journal(journal_doc, journal_path)
                     except OSError:

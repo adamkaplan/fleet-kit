@@ -4451,3 +4451,159 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
         read_txt = out_read.getvalue()
         self.assertIn(f"result_id={rid1}, state=cancelled", read_txt)
         self.assertIn(f"result_id={rid2}, state=cancelled, follow-up to {rid1}, resolution late_observed_land, landed {landed}", read_txt)
+
+    def test_presubmit_launch_meta_fallback_and_requester_send_bounded_retry(self):
+        """1) Crash between submit and save_record: `exec-spec-cache.json` already holds `launch_meta`
+           (`worker`, `reports_to`, `repo`, `issue`, `idempotency_key`), so when the result arrives
+           `_lookup_record_for_work` resolves the requester and delivers 1 notice.
+        2) Transient failure sending to the requester on `failed`/`indeterminate`: retried before ACK
+           using `:req` dedup key -> 1 notice to requester, 1 notice to CoS, cursor advances.
+        3) Persistent unreachable requester (3 failures): bounded retry stops blocking, notifies CoS
+           that the requester was not reached, and advances the cursor."""
+        import base64, hashlib, re as _re
+        from fleetkit.exec_client import ExecQueueBlobTransport, blob_receipt_path, compute_result_id
+        from fleetkit.exec_client import floor_adapter as _fa
+
+        # 1) Simulate crash between submit and save_record: write exec-spec-cache.json via
+        #    _load_or_save_exec_spec (with launch_meta) and do NOT write cloud/<worker>.json.
+        st = Path(self._td.name) / "presubmit-retry"
+        (st / "cloud").mkdir(parents=True, exist_ok=True)
+        idem1 = "c-presub-0001"
+        dkey1 = f"owner-1:sup-pr:{idem1}"
+        spec1 = {
+            "schema": "workspec.v1",
+            "idempotency_key": idem1,
+            "origin": "direct",
+            "owner": "owner-1",
+            "parent_work_id": "",
+            "supervisor_id": "sup-pr",
+            "client_label": "mnd-pr.v1",
+            "role": "coder",
+            "repo": REPO_NAME,
+            "source_ref": "main",
+            "brief": "ship it",
+            "brief_sha256": hashlib.sha256(b"ship it").hexdigest(),
+            "limits": {"timeout_seconds": 600, "deadline_epoch_s": 2000000000, "max_rounds": 1},
+            "authority": {
+                "effect_class": "artifact_only", "repo_access": "read", "landing_policy": "none",
+                "preview_access": "none", "egress_profile": "standard", "github_api_access": "none",
+                "delegation": {"allowed": False, "max_depth": 0, "max_children": 0, "delegatable_roles": []},
+                "proof_requirement": "turn_evidence",
+            },
+            "environment": "staging",
+            "tenant_id": "tenant-1",
+        }
+        self.cf._load_or_save_exec_spec(
+            st, dkey1, idem1, None, 2000000000, allow_create=True, prebuilt_spec=spec1,
+            launch_meta={"worker": "w-killed-mid-launch", "reports_to": "widget-lead", "repo": REPO_NAME, "issue": 613, "idempotency_key": idem1},
+        )
+        self.assertFalse((st / "cloud" / "w-killed-mid-launch.json").exists())
+
+        # Result 1: done for w-killed-mid-launch (no cloud/<worker>.json!) -> must still reach widget-lead!
+        wid1 = "wrk_111111111111111111111111"
+        ev1 = hashlib.sha256(b"done-1").hexdigest()
+        rid1 = compute_result_id(wid1, 1, "done", ev1)
+        rcpt1 = {
+            "schema": "workspec.result.v1", "result_id": rid1, "work_id": wid1, "operation_id": "op-1",
+            "idempotency_key": idem1, "origin": "direct", "owner": "owner-1", "parent_work_id": "",
+            "supervisor_id": "sup-pr", "supervisor_generation": 1, "seq": 1, "terminal_state": "done",
+            "consumed": True, "client_label": "mnd-pr.v1", "resolved_rev": "a" * 40,
+            "proof": {"requirement": "turn_evidence", "satisfied": True, "evidence_sha256": ev1, "landed_sha": ""},
+            "artifacts": [], "error_code": "", "summary": "done ok",
+        }
+        # Result 2: failed for w-retry-once -> requester send fails once, succeeds on 2nd tick -> cursor advances!
+        wid2 = "wrk_222222222222222222222222"
+        ev2 = hashlib.sha256(b"fail-2").hexdigest()
+        rid2 = compute_result_id(wid2, 2, "failed", ev2)
+        rcpt2 = {
+            "schema": "workspec.result.v1", "result_id": rid2, "work_id": wid2, "operation_id": "op-2",
+            "idempotency_key": "c-presub-0002", "origin": "direct", "owner": "owner-1", "parent_work_id": "",
+            "supervisor_id": "sup-pr", "supervisor_generation": 1, "seq": 2, "terminal_state": "failed",
+            "consumed": True, "client_label": "mnd-pr.v1", "resolved_rev": "b" * 40,
+            "proof": {"requirement": "turn_evidence", "satisfied": False, "evidence_sha256": ev2, "landed_sha": ""},
+            "artifacts": [], "error_code": "execution_failed", "summary": "failed once",
+        }
+        (st / "cloud" / "w-retry-once.json").write_text(json.dumps({
+            "worker": "w-retry-once", "backend": "floor", "exec_transport": "queue",
+            "exec_owner": "owner-1", "exec_supervisor_id": "sup-pr", "exec_environment": "staging",
+            "work_id": wid2, "exec_idempotency_key": "c-presub-0002",
+            "repo": REPO_NAME, "issue": 613, "reports_to": "flaky-lead",
+        }), encoding="utf-8")
+        # Result 3: failed for w-dead-req -> requester send fails 3 times -> CoS told requester unreachable, cursor moves!
+        wid3 = "wrk_333333333333333333333333"
+        ev3 = hashlib.sha256(b"fail-3").hexdigest()
+        rid3 = compute_result_id(wid3, 3, "failed", ev3)
+        rcpt3 = {
+            "schema": "workspec.result.v1", "result_id": rid3, "work_id": wid3, "operation_id": "op-3",
+            "idempotency_key": "c-presub-0003", "origin": "direct", "owner": "owner-1", "parent_work_id": "",
+            "supervisor_id": "sup-pr", "supervisor_generation": 1, "seq": 3, "terminal_state": "failed",
+            "consumed": True, "client_label": "mnd-pr.v1", "resolved_rev": "c" * 40,
+            "proof": {"requirement": "turn_evidence", "satisfied": False, "evidence_sha256": ev3, "landed_sha": ""},
+            "artifacts": [], "error_code": "execution_failed", "summary": "dead req",
+        }
+        (st / "cloud" / "w-dead-req.json").write_text(json.dumps({
+            "worker": "w-dead-req", "backend": "floor", "exec_transport": "queue",
+            "exec_owner": "owner-1", "exec_supervisor_id": "sup-pr", "exec_environment": "staging",
+            "work_id": wid3, "exec_idempotency_key": "c-presub-0003",
+            "repo": REPO_NAME, "issue": 613, "reports_to": "ghost-lead",
+        }), encoding="utf-8")
+
+        p1, p2, p3 = blob_receipt_path("sup-pr", 1), blob_receipt_path("sup-pr", 2), blob_receipt_path("sup-pr", 3)
+        cur_doc = {"schema": "workspec.cursor.v1", "supervisor_id": "sup-pr", "active_generation": 1, "last_acked_seq": 0, "updated_at": "", "updated_epoch_s": 0}
+        def _http_pr(method, url, *, body=None, headers=None, **_kw):
+            if method == "GET" and "/work/cursors/" in url:
+                return 200, json.dumps(cur_doc).encode("utf-8")
+            if method == "GET" and "comp=list" in url:
+                return 200, f'<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs><Blob><Name>{p1}</Name></Blob><Blob><Name>{p2}</Name></Blob><Blob><Name>{p3}</Name></Blob></Blobs><NextMarker /></EnumerationResults>'.encode("utf-8")
+            if method == "GET" and p1 in url: return 200, json.dumps(rcpt1).encode("utf-8")
+            if method == "GET" and p2 in url: return 200, json.dumps(rcpt2).encode("utf-8")
+            if method == "GET" and p3 in url: return 200, json.dumps(rcpt3).encode("utf-8")
+            if method == "POST" and "/messages" in url:
+                m = _re.search(rb"<MessageText>([^<]+)</MessageText>", body or b"")
+                msg = json.loads(base64.b64decode(m.group(1)).decode("utf-8"))
+                if "seq" in msg:
+                    cur_doc["last_acked_seq"] = max(cur_doc["last_acked_seq"], int(msg["seq"]))
+                return 201, b""
+            raise AssertionError(f"unexpected HTTP {method} {url}")
+        def _mk_pr(**_kw):
+            t = ExecQueueBlobTransport(queue_url="https://example.queue.core.windows.net/cmd-stg", blob_url="https://example.blob.core.windows.net/floor-stg", azure_token_provider=lambda: "tok-pr")
+            t._http_once = _http_pr
+            return t
+
+        flaky_attempts = [0]
+        ghost_attempts = [0]
+        delivered_sends = []
+        class _PrEng:
+            def send(self, sender, target, text, **kw):
+                if target == "flaky-lead":
+                    flaky_attempts[0] += 1
+                    if flaky_attempts[0] == 1:
+                        return {"sent": False, "queued": False}
+                if target == "ghost-lead":
+                    ghost_attempts[0] += 1
+                    return {"sent": False, "queued": False}
+                delivered_sends.append((target, text))
+                return {"sent": True}
+
+        env_pr = {"CW_FLOOR_EXEC_QUEUE": "1", "CW_FLOOR_EXEC_QUEUE_URL": "https://example.queue.core.windows.net/cmd-stg", "CW_FLOOR_EXEC_BLOB_URL": "https://example.blob.core.windows.net/floor-stg", "CW_FLOOR_EXEC_OWNER": "owner-1", "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-pr", "CW_FLOOR_ENVIRONMENT": "staging"}
+        runner = self.cf.ExecSupervisorRunner(st, env=env_pr)
+        try:
+            with mock.patch.object(_fa, "build_exec_transport", side_effect=_mk_pr):
+                for _ in range(9):
+                    runner.tick(engine=_PrEng(), env=env_pr)
+        finally:
+            runner.close()
+
+        self.assertEqual(cur_doc["last_acked_seq"], 3)
+        # 1) w-killed-mid-launch reached widget-lead via exec-spec-cache.json fallback!
+        seq1_sends = [t for rcpt, t in delivered_sends if rcpt == "widget-lead" and "w-killed-mid-launch" in t]
+        self.assertEqual(len(seq1_sends), 1)
+        # 2) flaky-lead failed once, retried and succeeded once -> 1 notice to flaky-lead + 1 to chief-of-staff!
+        self.assertEqual(flaky_attempts[0], 2)
+        self.assertEqual(len([t for rcpt, t in delivered_sends if rcpt == "flaky-lead" and "w-retry-once" in t]), 1)
+        self.assertEqual(len([t for rcpt, t in delivered_sends if rcpt == "chief-of-staff" and "w-retry-once" in t]), 1)
+        # 3) ghost-lead failed 3 times -> bounded retry stopped blocking and told CoS requester was not reached!
+        self.assertEqual(ghost_attempts[0], 3)
+        ghost_cos = [t for rcpt, t in delivered_sends if rcpt == "chief-of-staff" and "w-dead-req" in t]
+        self.assertEqual(len(ghost_cos), 1)
+        self.assertIn("requester ghost-lead was not reached after 3 attempts", ghost_cos[0])
