@@ -4153,6 +4153,8 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
                 return 200, f'<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs><Blob><Name>{p1_can}</Name></Blob></Blobs><NextMarker /></EnumerationResults>'.encode("utf-8")
             if method == "GET" and p1_can in url:
                 return 200, json.dumps(rcpt_can).encode("utf-8")
+            if method == "GET" and lk_path in url:
+                return 200, json.dumps({"schema": "workspec.lookup.v1", "idempotency_key": idem, "work_id": wid, "lookup_status": "admitted", "state": "cancelled", "lookup_seq": 2, "spec_sha256": "a" * 64, "resolved_rev": "b" * 40, "result_id": rcpt_can["result_id"], "error_code": "", "first_operation_id": "op-1", "last_operation_id": "op-1", "updated_at": "2026-12-26T02:00:00Z", "updated_epoch_s": 1900000100}).encode("utf-8")
             if method == "POST" and "/messages" in url:
                 return 201, b""
             raise AssertionError(f"unexpected HTTP {method} {url}")
@@ -4167,7 +4169,8 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
                 return {"sent": True}
         r_after_restart = self.cf.ExecSupervisorRunner(st, env=env_mac)
         try:
-            with mock.patch.object(_fa, "build_exec_transport", side_effect=_mk_can):
+            with mock.patch.object(_fa, "build_exec_transport", side_effect=_mk_can), \
+                 mock.patch.object(self.cf.subprocess, "run", side_effect=_multi_acct_gh):
                 r_after_restart.tick(engine=_CanEng(), env=env_mac)
         finally:
             r_after_restart.close()
@@ -4175,22 +4178,23 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
         self.assertIn("cancelled: approval withdrawn (withdrawn-while-running)", can_notices[0])
 
         # 6) build_github_mandate_facts uses engine.intents.gh + env_for(issue_repo) AND refuses when unreadable!
-        facts_ok = self.cf.build_github_mandate_facts(
-            "acme-org/proj", 618, mandate_id="mnd-s6b-618", grant_version=1,
-            env={"CW_MANDATE_COMMENT_AUTHORS": "org-user"}, engine=_EngWithIntents(),
-            principal_oid_provider=lambda: "p-1",
-        )
+        with mock.patch.object(self.cf.subprocess, "run", side_effect=_multi_acct_gh):
+            facts_ok = self.cf.build_github_mandate_facts(
+                "acme-org/proj", 618, mandate_id="mnd-s6b-618", grant_version=1,
+                env={"CW_MANDATE_COMMENT_AUTHORS": "org-user"}, engine=_EngWithIntents(),
+                principal_oid_provider=lambda: "p-1",
+            )
         self.assertEqual(facts_ok["mandate"]["lookup"], "present")
         class _UnreadableIntents:
             gh = "/usr/bin/gh-org"
             def env_for(self, repo): return {}
-            def runner(self, cmd, **kw): return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="gh: Not Found")
         class _UnreadableEng:
             intents = _UnreadableIntents()
-        facts_bad = self.cf.build_github_mandate_facts(
-            "acme-org/proj", 618, mandate_id="mnd-s6b-618", grant_version=1,
-            env={"CW_MANDATE_COMMENT_AUTHORS": "org-user"}, engine=_UnreadableEng(),
-            principal_oid_provider=lambda: "p-1",
-        )
+        with mock.patch.object(self.cf.subprocess, "run", side_effect=_multi_acct_gh):
+            facts_bad = self.cf.build_github_mandate_facts(
+                "acme-org/proj", 618, mandate_id="mnd-s6b-618", grant_version=1,
+                env={"CW_MANDATE_COMMENT_AUTHORS": "org-user"}, engine=_UnreadableEng(),
+                principal_oid_provider=lambda: "p-1",
+            )
         self.assertEqual(facts_bad["mandate"]["lookup"], "unreadable")
         self.assertEqual(facts_bad["assessment_verdict"], "fail")

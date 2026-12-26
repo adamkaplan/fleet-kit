@@ -1867,8 +1867,7 @@ def _resolve_intents_gh(engine, repo, *, gh_bin="gh", runner=None):
     intents = getattr(engine, "intents", None) if engine is not None else None
     eff_gh = (getattr(intents, "gh", None) if intents is not None else None) or gh_bin
     eff_env = intents.env_for(repo) if (intents is not None and callable(getattr(intents, "env_for", None))) else None
-    eff_runner = runner if runner is not None else (getattr(intents, "runner", None) if (intents is not None and callable(getattr(intents, "runner", None))) else None)
-    return eff_gh, eff_env, eff_runner
+    return eff_gh, eff_env, runner
 
 
 def _fetch_github_issue_and_comments(issue_repo, issue_number, *, gh_bin="gh", timeout_s=_GH_MANDATE_READ_TIMEOUT_S, runner=None, gh_env=None):
