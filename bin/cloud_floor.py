@@ -1862,6 +1862,36 @@ def _normalize_gh_comment(item):
     }
 
 
+def _read_disk_reminders(state):
+    """Read reminders.json from `state['state_dir']` if configured; returns `(has_store, items)`."""
+    state_dir = state.get("state_dir") if isinstance(state, dict) else None
+    if not state_dir:
+        return False, []
+    rfile = os.path.join(str(state_dir), "reminders.json")
+    if not os.path.isfile(rfile):
+        return True, []
+    try:
+        with open(rfile, encoding="utf-8") as handle:
+            raw = handle.read(1 << 20)
+        loaded = D["parse_bounded"](raw) if raw.strip() else []
+        items = loaded.get("reminders", []) if isinstance(loaded, dict) else (loaded if isinstance(loaded, list) else [])
+        return True, [r for r in items if isinstance(r, dict)]
+    except (OSError, ValueError):
+        return True, []
+
+
+def _mandate_alert_recipient(rec, supervisor_id=""):
+    """Recipient for mandate reconciliation alerts (`[mandate approval unreadable]` and
+    `[mandate cancel error]`): the job's requester (`reports_to`) when it is a valid
+    agent name (and not this supervisor itself), falling back to `chief-of-staff`."""
+    cos_agent = (D["H"].get("COS_AGENT") if isinstance(D["H"], dict) else None) or "chief-of-staff"
+    raw = (rec or {}).get("reports_to")
+    cand = raw.strip() if isinstance(raw, str) else ""
+    if cand and cand != str(supervisor_id or "") and CALLER_RE.fullmatch(cand):
+        return cand
+    return cos_agent
+
+
 def _resolve_intents_gh(engine, repo, *, gh_bin="gh", runner=None):
     """Resolve `(eff_gh, eff_env, eff_runner)` from `engine.intents` for per-repo GitHub auth."""
     intents = getattr(engine, "intents", None) if engine is not None else None
@@ -2797,30 +2827,25 @@ def handle_switchboard_v1(method, path, headers, body_bytes, expected_secret, st
         state["reports"].append({"from": sender, "session": auth["session"], "status": status, "text": text, "repo": body.get("repo")}); return 200, {"recorded": True}
     if route == ("POST", "/v1/remind"):
         when = body.get("when")
+        every = body.get("every")
+        if not isinstance(when, (str, int, float)) and isinstance(every, str) and every.strip():
+            when = every.strip()
         action = body.get("action")
         manage = action in ("list", "cancel", "cancel_key")
         if not manage and (not isinstance(when, (str, int, float)) or not text): return 400, {"error": "when and text are required"}
         to = body.get("to") or body.get("name") or sender
         if not isinstance(to, str) or not CALLER_RE.fullmatch(to): return 400, {"error": "bad recipient"}
         if action == "list":
-            return 200, {"recorded": False, "reminders": [r for r in state["reminders"] if sender in (r.get("to"), r.get("from"))]}
+            has_disk, disk_items = _read_disk_reminders(state)
+            source = disk_items if has_disk else state["reminders"]
+            return 200, {"recorded": False, "reminders": [r for r in source if sender in (r.get("to"), r.get("from"))]}
         if manage:
             target, field = (body.get("cancel"), "id") if action == "cancel" else (body.get("cancel_key"), "key")
             is_op = caller_kind_of(auth) in OPERATOR_CALLER_KINDS
             def _owns_reminder(r):
                 return is_op or sender in (r.get("from"), r.get("to"))
             if target is not None and not is_op:
-                disk_items = []
-                if state.get("state_dir"):
-                    try:
-                        rfile = os.path.join(str(state["state_dir"]), "reminders.json")
-                        if os.path.isfile(rfile):
-                            with open(rfile, encoding="utf-8") as handle:
-                                raw = handle.read(1 << 20)
-                            loaded = D["parse_bounded"](raw) if raw.strip() else []
-                            disk_items = loaded.get("reminders", []) if isinstance(loaded, dict) else (loaded if isinstance(loaded, list) else [])
-                    except (OSError, ValueError):
-                        disk_items = []
+                _has_disk, disk_items = _read_disk_reminders(state)
                 all_matching = [r for r in (list(state["reminders"]) + list(disk_items)) if isinstance(r, dict) and r.get(field) == target]
                 if all_matching and any(not _owns_reminder(r) for r in all_matching):
                     return 403, {"error": "only the reminder owner or the Chief of Staff may cancel it"}
@@ -5362,14 +5387,14 @@ class ExecSupervisorRunner:
                     self._mandate_unreadable_counts[u_key] = u_cnt
                     if u_cnt >= 3 and u_key not in self._mandate_unreadable_alerted and engine is not None and hasattr(engine, "send"):
                         self._mandate_unreadable_alerted.add(u_key)
-                        cos_agent = (D["H"].get("COS_AGENT") if isinstance(D["H"], dict) else None) or "chief-of-staff"
+                        alert_recipient = _mandate_alert_recipient(rec, self.supervisor_id)
                         u_repo = str(rec.get("exec_mandate_repo") or rec.get("repo") or "").strip()
                         u_issue = rec.get("exec_mandate_issue") or rec.get("issue")
                         u_issue_lbl = "%s#%s" % (scrub(u_repo, 80), scrub(u_issue, 20)) if u_repo and u_issue else scrub(u_issue or "unknown", 20)
                         try:
                             engine.send(
                                 "switchboard",
-                                cos_agent,
+                                alert_recipient,
                                 "[mandate approval unreadable] worker=%s issue=%s: approval cannot be read; a withdrawal would not stop this job"
                                 % (scrub(rec.get("worker"), 40), u_issue_lbl),
                                 issue=u_issue,
@@ -5399,11 +5424,11 @@ class ExecSupervisorRunner:
                 alert_key = (str(rec.get("worker") or ""), mid, ver)
                 if alert_key not in self._mandate_cancel_alerted and engine is not None and hasattr(engine, "send"):
                     self._mandate_cancel_alerted.add(alert_key)
-                    cos_agent = (D["H"].get("COS_AGENT") if isinstance(D["H"], dict) else None) or "chief-of-staff"
+                    alert_recipient = _mandate_alert_recipient(rec, self.supervisor_id)
                     try:
                         engine.send(
                             "switchboard",
-                            cos_agent,
+                            alert_recipient,
                             "[mandate cancel error] worker=%s mandate=%s.v%d could not send/confirm cancel: %s" % (scrub(rec.get("worker"), 40), mid, ver, err_txt),
                             issue=rec.get("exec_mandate_issue") or rec.get("issue"),
                             repo=rec.get("exec_mandate_repo") or rec.get("repo"),

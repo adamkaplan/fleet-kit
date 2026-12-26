@@ -209,9 +209,48 @@ def remind_manage(args, engine, state, sender, moment):
     return EXIT_OK
 
 
+def _normalize_remind_when_text(args, moment):
+    """When `--every` is given without a positional `<when>`, default `when` to `args.every` and
+    preserve any text that argparse placed in `args.when`."""
+    when = getattr(args, "when", None)
+    text_words = list(getattr(args, "text", None) or [])
+    every = getattr(args, "every", None)
+    if every:
+        if when is None:
+            when = every
+        elif isinstance(when, str) and not getattr(args, "text_file", None):
+            try:
+                parse_when(when, moment)
+            except ReminderError:
+                text_words = [when] + text_words
+                when = every
+    return when, text_words
+
+
+def _print_relayed_reminders(items, recipient_label):
+    rows = [r for r in (items or []) if isinstance(r, dict)]
+    rows.sort(key=lambda item: float(item["at"]) if _is_number(item.get("at")) else float("inf"))
+    for item in rows[:REMIND_LIST_MAX]:
+        rid = item.get("id") or "-"
+        when_s = iso(item["at"]) if _is_number(item.get("at")) else str(item.get("when") or "-")
+        to = item.get("to") or "-"
+        issue = item.get("issue") or "-"
+        key = _one_line(item.get("key") or "-", 80)
+        ttl = " ttl %s" % ttl_text(item["ttl"]) if _is_number(item.get("ttl")) and item["ttl"] > 0 else ""
+        every_v = item.get("every")
+        every_s = (" every=%s" % (ttl_text(every_v) if _is_number(every_v) and every_v > 0 else _one_line(str(every_v), 20))) if every_v else ""
+        print("%s  %s  to=%s  issue=%s  key=%s%s%s  %s" % (rid, when_s, to, issue, key, every_s, ttl, _one_line(item.get("text") or "", 120)))
+    if len(rows) > REMIND_LIST_MAX:
+        print("(%d more not shown)" % (len(rows) - REMIND_LIST_MAX))
+    if not rows:
+        sys.stderr.write("%s: no pending reminders for %s\n" % (PROG, recipient_label))
+
+
 def cmd_remind(args, runner, now):
-    if not (getattr(args, "list_mine", False) or getattr(args, "cancel", None) or getattr(args, "cancel_key", None)) and getattr(args, "text_file", None):
-        if args.text:
+    managing = bool(getattr(args, "list_mine", False) or getattr(args, "cancel", None) or getattr(args, "cancel_key", None))
+    eff_when, eff_text_words = (getattr(args, "when", None), list(getattr(args, "text", None) or [])) if managing else _normalize_remind_when_text(args, now())
+    if not managing and getattr(args, "text_file", None):
+        if eff_text_words:
             sys.stderr.write("%s: remind takes the text as words or from --text-file, not both; nothing armed\n" % PROG)
             return EXIT_USAGE
         relayed_text, problem = read_text_file(args.text_file)
@@ -219,11 +258,14 @@ def cmd_remind(args, runner, now):
             sys.stderr.write("%s: %s\n" % (PROG, problem))
             return EXIT_USAGE
     else:
-        relayed_text = " ".join(getattr(args, "text", None) or []).strip()
-    relay_payload = {"to": getattr(args, "name", None), "name": getattr(args, "name", None), "when": getattr(args, "when", None), "text": relayed_text, "args": [str(a) for a in vars(args).get("text", None) or []], "issue": getattr(args, "issue", None), "key": getattr(args, "key", None), "ttl": getattr(args, "ttl", None), "every": getattr(args, "every", None), "until_closed": getattr(args, "until_closed", None), "until_merged": getattr(args, "until_merged", None), "keep_if_closed": bool(getattr(args, "keep_if_closed", False)), "action": "list" if getattr(args, "list_mine", False) else ("cancel" if getattr(args, "cancel", None) else ("cancel_key" if getattr(args, "cancel_key", None) else "add")), "cancel": getattr(args, "cancel", None), "cancel_key": getattr(args, "cancel_key", None)}
+        relayed_text = " ".join(eff_text_words).strip()
+    relay_payload = {"to": getattr(args, "name", None), "name": getattr(args, "name", None), "when": eff_when, "text": relayed_text, "args": [str(a) for a in eff_text_words], "issue": getattr(args, "issue", None), "key": getattr(args, "key", None), "ttl": getattr(args, "ttl", None), "every": getattr(args, "every", None), "until_closed": getattr(args, "until_closed", None), "until_merged": getattr(args, "until_merged", None), "keep_if_closed": bool(getattr(args, "keep_if_closed", False)), "action": "list" if getattr(args, "list_mine", False) else ("cancel" if getattr(args, "cancel", None) else ("cancel_key" if getattr(args, "cancel_key", None) else "add")), "cancel": getattr(args, "cancel", None), "cancel_key": getattr(args, "cancel_key", None)}
     if relay_cli_done("remind", relay_payload):
         ans = relay_payload.get("_relay_ans") if isinstance(relay_payload.get("_relay_ans"), dict) else {}
-        if not (getattr(args, "list_mine", False) or getattr(args, "cancel", None) or getattr(args, "cancel_key", None)):
+        if getattr(args, "list_mine", False):
+            _print_relayed_reminders(ans.get("reminders"), getattr(args, "name", None) or "caller")
+            return EXIT_OK
+        if not managing:
             import uuid
             print(ans.get("id") or ("rem_" + uuid.uuid4().hex[:8]))
         if isinstance(ans.get("at"), (int, float)):
@@ -245,13 +287,13 @@ def cmd_remind(args, runner, now):
     if args.list_mine or args.cancel or getattr(args, "cancel_key", None):
         return remind_manage(args, engine, state, sender, moment)
     text_file = getattr(args, "text_file", None)   # a caller that builds its own namespace has none
-    if not args.name or not args.when or not (args.text or text_file):
+    if not args.name or not eff_when or not (eff_text_words or text_file):
         sys.stderr.write("%s: remind needs <name> <when> <text> (or --text-file F, or --list, or --cancel <id>)\n" % PROG)
         return EXIT_USAGE
     if text_file:
         text, problem = relayed_text, None   # already read and checked before the relay
     else:
-        text, problem = " ".join(args.text).strip(), None
+        text, problem = " ".join(eff_text_words).strip(), None
         if len(text) > TEXT_CAP:   # #1355: never armed to be cut on delivery
             problem = ("the text is %d characters, over the %d-character message cap: nothing armed. "
                        "Put it in a file and use --text-file F, which carries it in full in parts" % (len(text), TEXT_CAP))
@@ -304,13 +346,13 @@ def cmd_remind(args, runner, now):
         warning = ("%s: reminder is dropped if it closes (%s#%d closes or its pull request merges), with one notice to you; "
                    "use --keep-if-closed to keep it\n" % (PROG, repo, number))
     every = getattr(args, "every", None)
-    at = parse_when(args.when, moment)   # a one-off stays exact (a bad time is the usual error)
+    at = parse_when(eff_when, moment)   # a one-off stays exact (a bad time is the usual error)
     try:
         if every and not args.key:
             raise ReminderError("--every needs --key (the chain's name, for --cancel-key)")
         every = parse_every(every) if every else None
         if args.key or every:
-            at = grid_when(args.when, moment)   # #2544: a recurring one is on the 15-minute UTC grid
+            at = grid_when(eff_when, moment)   # #2544: a recurring one is on the 15-minute UTC grid
     except ReminderError as err:
         sys.stderr.write("%s: remind: %s; nothing armed\n" % (PROG, err))
         return EXIT_USAGE
