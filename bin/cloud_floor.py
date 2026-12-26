@@ -1160,6 +1160,7 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
                     mandate_id=m_id,
                     grant_version=m_ver,
                     env=env_of(),
+                    engine=engine,
                     repo_landing_available=bool(D["H"]["uses_spire_land"](config, repo)),
                 )
             base_params = _build_commission_check_params(spec, raw_facts, int(stamp))
@@ -1861,7 +1862,15 @@ def _normalize_gh_comment(item):
     }
 
 
-def _fetch_github_issue_and_comments(issue_repo, issue_number, *, gh_bin="gh", timeout_s=_GH_MANDATE_READ_TIMEOUT_S, runner=None):
+def _resolve_intents_gh(engine, repo, *, gh_bin="gh", runner=None):
+    """Resolve `(eff_gh, eff_env, eff_runner)` from `engine.intents` for per-repo GitHub auth."""
+    intents = getattr(engine, "intents", None) if engine is not None else None
+    eff_gh = (getattr(intents, "gh", None) if intents is not None else None) or gh_bin
+    eff_env = intents.env_for(repo) if (intents is not None and callable(getattr(intents, "env_for", None))) else None
+    return eff_gh, eff_env, runner
+
+
+def _fetch_github_issue_and_comments(issue_repo, issue_number, *, gh_bin="gh", timeout_s=_GH_MANDATE_READ_TIMEOUT_S, runner=None, gh_env=None):
     """Read an issue body and its comments via the existing authenticated `gh` CLI (zero new secrets).
     Fails closed (returns (None, None)) on any non-zero exit, timeout, or malformed JSON.
 
@@ -1873,10 +1882,13 @@ def _fetch_github_issue_and_comments(issue_repo, issue_number, *, gh_bin="gh", t
     if not repo_s or "/" not in repo_s or not isinstance(issue_number, int) or issue_number <= 0:
         return None, None
     t_s = max(0.2, min(float(timeout_s), 10.0))
+    run_kw = {"capture_output": True, "text": True, "timeout": t_s}
+    if gh_env is not None:
+        run_kw["env"] = gh_env
     try:
         r_issue = run(
             [str(gh_bin or "gh"), "api", "repos/%s/issues/%d" % (repo_s, issue_number)],
-            capture_output=True, text=True, timeout=t_s,
+            **run_kw,
         )
         if r_issue.returncode != 0:
             return None, None
@@ -1885,7 +1897,7 @@ def _fetch_github_issue_and_comments(issue_repo, issue_number, *, gh_bin="gh", t
             return None, None
         r_com = run(
             [str(gh_bin or "gh"), "api", "--paginate", "repos/%s/issues/%d/comments?per_page=100" % (repo_s, issue_number)],
-            capture_output=True, text=True, timeout=t_s,
+            **run_kw,
         )
         if r_com.returncode != 0:
             return None, None
@@ -1968,6 +1980,7 @@ def build_github_mandate_facts(
     grant_version,
     env=None,
     runner=None,
+    engine=None,
     principal_oid_provider=None,
     repo_landing_available=False,
     timeout_s=_GH_MANDATE_READ_TIMEOUT_S,
@@ -1991,7 +2004,8 @@ def build_github_mandate_facts(
     authors_raw = (src.get("CW_MANDATE_COMMENT_AUTHORS") or "").strip()
     allowed_authors = {a.strip() for a in authors_raw.split(",") if a.strip()} if authors_raw else None
     gh_bin = (src.get("CW_GH_BIN") or "gh").strip() or "gh"
-    body, comments = _fetch_github_issue_and_comments(issue_repo, issue_number, gh_bin=gh_bin, timeout_s=timeout_s, runner=runner)
+    eff_gh, eff_env, eff_runner = _resolve_intents_gh(engine, issue_repo, gh_bin=gh_bin, runner=runner)
+    body, comments = _fetch_github_issue_and_comments(issue_repo, issue_number, gh_bin=eff_gh, timeout_s=timeout_s, runner=eff_runner, gh_env=eff_env)
     if body is None or comments is None:
         return {
             "require_mandate": True,
@@ -2247,6 +2261,23 @@ def reconcile_mandate_running_work(record, *, lookup, events, mandate_id, grant_
     })
     if not action["issue_cancel"]:
         return {"action": action, "cancel_decision": None, "confirmed": False}
+
+    # Record withdrawal reason on the cloud record BEFORE sending cancel so it survives a restart
+    # between cancel and receipt delivery (manual cancels never set exec_cancel_reason_kind='approval_withdrawn').
+    for ev in reversed(list(events or [])):
+        if (
+            isinstance(ev, dict)
+            and ev.get("kind") == "withdrawn"
+            and str(ev.get("mandate_id") or "") == str(mandate_id)
+            and int(ev.get("grant_version") or 0) == int(grant_version)
+        ):
+            record["exec_cancel_reason_kind"] = "approval_withdrawn"
+            w_reason = str(ev.get("reason") or "").strip()
+            if w_reason:
+                record["exec_cancel_reason"] = scrub(w_reason, 160)
+            if save_record is not None:
+                save_record(record)
+            break
 
     prior_cancel = str(record.get("exec_cancel_state") or "active")
     idem_key = str(record.get("exec_idempotency_key") or "")
@@ -4014,6 +4045,8 @@ class ExecSupervisorRunner:
         self._kernel_error_reported = False
         self._verified_kernel_key = None
         self._mandate_cancel_alerted = set()
+        self._mandate_unreadable_counts = {}
+        self._mandate_unreadable_alerted = set()
         self._mandate_issue_cache = {}
         self._cached_az_token_key = None
         self._cached_az_token_provider = None
@@ -4990,9 +5023,10 @@ class ExecSupervisorRunner:
         if time.monotonic() < tick_deadline:
             summary["rejected_admissions"] = self._reconcile_rejected_admissions(exec_transport, engine, tick_deadline=tick_deadline, source=source)
         # Step 5: Reconcile active mandate-bound Floor jobs against governance approval events
-        # and retry Floor cancellation until Floor confirms terminal state.
-        if time.monotonic() < tick_deadline:
-            summary["mandate_reconciled"] = self._reconcile_mandate_works(exec_transport, source, int(time.time()), tick_deadline=tick_deadline, engine=engine)
+        # and retry Floor cancellation until Floor confirms terminal state. Always grant a small
+        # bounded window even if Step 1 consumed tick_deadline so a receipt stall cannot starve a withdrawal cancel.
+        mandate_deadline = max(tick_deadline, time.monotonic() + 2.5)
+        summary["mandate_reconciled"] = self._reconcile_mandate_works(exec_transport, source, int(time.time()), tick_deadline=mandate_deadline, engine=engine)
         summary["enabled"] = True
         return summary
 
@@ -5288,6 +5322,7 @@ class ExecSupervisorRunner:
             rec_idem = str(rec.get("exec_idempotency_key") or "").strip()
             if (rec_wid and rec_wid in terminal_work_ids) or (rec_idem and rec_idem in terminal_idem_keys):
                 continue
+            fresh_read = True
             try:
                 if provider is not None:
                     m_state = provider(rec, source)
@@ -5301,22 +5336,50 @@ class ExecSupervisorRunner:
                     m_issue_int = int(m_issue) if isinstance(m_issue, int) and not isinstance(m_issue, bool) else 0
                     cache_key = (m_repo, m_issue_int)
                     if cache_key in tick_issue_cache:
-                        m_state = tick_issue_cache[cache_key]
+                        m_state, fresh_read = tick_issue_cache[cache_key]
                     else:
                         now_m = mono()
                         cached_entry = self._mandate_issue_cache.get(cache_key)
                         if cached_entry is not None and (now_m - cached_entry[0]) < float(min_poll_gap_s):
                             m_state = cached_entry[1]
+                            fresh_read = False
                         else:
                             rem = _GH_MANDATE_READ_TIMEOUT_S if tick_deadline is None else min(_GH_MANDATE_READ_TIMEOUT_S, max(0.2, tick_deadline - time.monotonic()))
-                            _body, gh_comments = _fetch_github_issue_and_comments(m_repo, m_issue_int, gh_bin=gh_bin, timeout_s=rem, runner=gh_runner)
+                            eff_gh, eff_env, eff_runner = _resolve_intents_gh(engine, m_repo, gh_bin=gh_bin, runner=gh_runner)
+                            _body, gh_comments = _fetch_github_issue_and_comments(m_repo, m_issue_int, gh_bin=eff_gh, timeout_s=rem, runner=eff_runner, gh_env=eff_env)
                             m_state = parse_mandate_issue_comments(gh_comments, expected_comment_authors=allowed_authors)
                             self._mandate_issue_cache[cache_key] = (now_m, m_state)
-                        tick_issue_cache[cache_key] = m_state
+                            fresh_read = True
+                        tick_issue_cache[cache_key] = (m_state, fresh_read)
                 lookup = str((m_state or {}).get("lookup") or "unreadable")
                 events = list((m_state or {}).get("events") or [])
             except Exception:
-                lookup, events = "unreadable", []
+                lookup, events, fresh_read = "unreadable", [], True
+            u_key = (str(rec.get("worker") or ""), mid, ver)
+            if lookup == "unreadable":
+                if fresh_read:
+                    u_cnt = self._mandate_unreadable_counts.get(u_key, 0) + 1
+                    self._mandate_unreadable_counts[u_key] = u_cnt
+                    if u_cnt >= 3 and u_key not in self._mandate_unreadable_alerted and engine is not None and hasattr(engine, "send"):
+                        self._mandate_unreadable_alerted.add(u_key)
+                        cos_agent = (D["H"].get("COS_AGENT") if isinstance(D["H"], dict) else None) or "chief-of-staff"
+                        u_repo = str(rec.get("exec_mandate_repo") or rec.get("repo") or "").strip()
+                        u_issue = rec.get("exec_mandate_issue") or rec.get("issue")
+                        u_issue_lbl = "%s#%s" % (scrub(u_repo, 80), scrub(u_issue, 20)) if u_repo and u_issue else scrub(u_issue or "unknown", 20)
+                        try:
+                            engine.send(
+                                "switchboard",
+                                cos_agent,
+                                "[mandate approval unreadable] worker=%s issue=%s: approval cannot be read; a withdrawal would not stop this job"
+                                % (scrub(rec.get("worker"), 40), u_issue_lbl),
+                                issue=u_issue,
+                                repo=u_repo or None,
+                            )
+                        except Exception:
+                            pass
+            else:
+                self._mandate_unreadable_counts.pop(u_key, None)
+                self._mandate_unreadable_alerted.discard(u_key)
             try:
                 out = reconcile_mandate_running_work(
                     rec,

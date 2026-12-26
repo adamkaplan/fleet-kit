@@ -3911,3 +3911,290 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
         self.assertEqual(j_max3["delivered"][rcpt_verify_fail["result_id"]]["objective_issue_comment_attempts"], 3)
         self.assertFalse(j_max3["delivered"][rcpt_verify_fail["result_id"]]["objective_issue_comment_pending"])
         self.assertFalse(j_max3["delivered"][rcpt_verify_fail["result_id"]]["objective_issue_comment_posted"])
+
+    def test_s6b_mandate_reconcile_uses_engine_intents_env_for_repo_with_queue_unset(self):
+        """Regression (S6b / #614):
+        1) With CW_FLOOR_EXEC_QUEUE and CW_FLOOR_REQUIRE_MANDATE UNSET (Mac production settings),
+           ExecSupervisorRunner.tick() auto-enables queue mode for an active mandate-bound record.
+        2) _reconcile_mandate_works() MUST use engine.intents.gh + engine.intents.env_for(m_repo)
+           so multi-account GitHub auth reads the withdrawal comment on private/org repos (plain gh
+           without per-repo env returns 404 -> lookup='unreadable' -> issue_cancel=False).
+        3) Resolves work_id via lookup and posts Floor cancel when withdrawn."""
+        import hashlib, subprocess
+        import fleetkit.exec_client.floor_adapter as _fa
+        from fleetkit.exec_client.codec import blob_lookup_path_for_key
+        from fleetkit.exec_client.queue_transport import ExecQueueBlobTransport
+
+        st = Path(self._td.name) / "s6b-intents-env"
+        (st / "cloud").mkdir(parents=True, exist_ok=True)
+        idem = "c-s6b-000000000001"
+        wid = "wrk_s6b_0000000000000001"
+        (st / "cloud" / "w-s6b.json").write_text(json.dumps({
+            "worker": "w-s6b", "backend": "floor", "exec_transport": "queue",
+            "exec_owner": "owner-1", "exec_supervisor_id": "sup-s6b", "exec_environment": "production",
+            "work_id": "", "exec_idempotency_key": idem,
+            "exec_client_label": "mnd-s6b-618.v1",
+            "exec_mandate_repo": "acme-org/proj", "exec_mandate_issue": 618,
+            "issue": 618, "repo": REPO_NAME, "reports_to": "cos",
+        }), encoding="utf-8")
+
+        ts = "2026-12-26T01:59:19Z"
+        issued_ev = {
+            "kind": "issued",
+            "record": {
+                "mandate_id": "mnd-s6b-618", "grant_version": 1, "environment": "production",
+                "tenant_id": "t-1", "principal_id": "p-1",
+                "granted_commission_actor": "p-1", "granted_choose_mode_actor": "p-1", "granted_approve_actor": "p-1",
+                "deliverable_kind": "required_landed_code", "allowed_repos": [REPO_NAME],
+                "allowed_source_refs": ["main"], "allowed_landing_destinations": ["refs/heads/main"],
+                "goal_rev": "sha256:" + "1" * 64, "plan_rev": "sha256:" + "2" * 64,
+                "criteria_rev": "sha256:" + "3" * 64, "delivery_rev": "sha256:" + "4" * 64,
+                "approved_assessment_id": "asmt-1",
+                "ceiling": {
+                    "effect_class": "land_gated", "repo_access": "write", "landing_policy": "main_gated",
+                    "preview_access": "none", "egress_profile": "standard", "github_api_access": "none",
+                    "delegation_allowed": False, "remaining_depth": 0, "remaining_children": 0,
+                    "min_proof_requirement": "landed_commit", "deadline_epoch_s": 1999999999,
+                    "remaining_timeout_seconds": 1800, "remaining_seats": 1, "max_brief_bytes": 65536,
+                    "max_inflight": 1, "current_inflight": 0,
+                },
+            },
+        }
+        withdrawn_ev = {
+            "kind": "withdrawn", "mandate_id": "mnd-s6b-618", "grant_version": 1,
+            "actor_id": "p-1", "reason": "withdrawn-while-running",
+        }
+        gh_comments = [
+            {"id": 1, "user": {"login": "org-user"}, "created_at": ts, "updated_at": ts,
+             "body": self.cf.format_mandate_issue_comment(issued_ev)},
+            {"id": 2, "user": {"login": "org-user"}, "created_at": ts, "updated_at": ts,
+             "body": self.cf.format_mandate_issue_comment(withdrawn_ev)},
+        ]
+
+        seen_gh_envs = []
+        def _multi_acct_gh(cmd, **kw):
+            env_passed = kw.get("env") or {}
+            seen_gh_envs.append((list(cmd), env_passed.get("GH_TOKEN")))
+            if env_passed.get("GH_TOKEN") != "org-scoped-token":
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="gh: Not Found (HTTP 404)")
+            if "/comments" in " ".join(cmd):
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(gh_comments), stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"body": "## Goal\nTest\n"}), stderr="")
+
+        class _Intents:
+            gh = "/usr/bin/gh-org"
+            repo = "acme-org/proj"
+            def env_for(self, repo):
+                return {"GH_TOKEN": "org-scoped-token"} if repo == "acme-org/proj" else {}
+            def runner(self, cmd, **kw):
+                return _multi_acct_gh(cmd, **kw)
+
+        class _EngWithIntents:
+            intents = _Intents()
+            def send(self, sender, target, text, **kw):
+                return {"sent": True}
+
+        lk_path = blob_lookup_path_for_key(idem)
+        queue_posts = []
+        def _fake_http(method, url, *, body=None, headers=None, **_kw):
+            if method == "GET" and "/work/cursors/" in url:
+                return 200, json.dumps({
+                    "schema": "workspec.cursor.v1", "supervisor_id": "sup-s6b",
+                    "active_generation": 1, "last_acked_seq": 0,
+                    "updated_at": "2026-12-26T01:58:00Z", "updated_epoch_s": 1900000000,
+                }).encode("utf-8")
+            if method == "GET" and "comp=list" in url:
+                return 200, b'<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs /><NextMarker /></EnumerationResults>'
+            if method == "GET" and lk_path in url:
+                return 200, json.dumps({
+                    "schema": "workspec.lookup.v1", "idempotency_key": idem, "work_id": wid,
+                    "lookup_status": "admitted", "state": "running", "lookup_seq": 1,
+                    "spec_sha256": "a" * 64, "resolved_rev": "b" * 40, "result_id": "",
+                    "error_code": "", "first_operation_id": "op-1", "last_operation_id": "op-1",
+                    "updated_at": "2026-12-26T01:58:15Z", "updated_epoch_s": 1900000015,
+                }).encode("utf-8")
+            if method == "POST" and "/messages" in url:
+                queue_posts.append(body)
+                return 201, b""
+            raise AssertionError(f"unexpected HTTP {method} {url}")
+
+        def _make_tr(**_kw):
+            t = ExecQueueBlobTransport(
+                queue_url="https://example.queue.core.windows.net/cmd-prod",
+                blob_url="https://example.blob.core.windows.net/floor-prod",
+                azure_token_provider=lambda: "tok-s6b",
+            )
+            t._http_once = _fake_http
+            return t
+
+        # CW_FLOOR_EXEC_QUEUE and CW_FLOOR_REQUIRE_MANDATE are intentionally UNSET!
+        env_mac = {
+            "CW_FLOOR_EXEC_OWNER": "owner-1",
+            "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-s6b",
+            "CW_FLOOR_ENVIRONMENT": "production",
+            "CW_MANDATE_COMMENT_AUTHORS": "org-user",
+            "CW_FLOOR_EXEC_QUEUE_URL": "https://example.queue.core.windows.net/cmd-prod",
+            "CW_FLOOR_EXEC_BLOB_URL": "https://example.blob.core.windows.net/floor-prod",
+        }
+        runner = self.cf.ExecSupervisorRunner(st, env=env_mac)
+        try:
+            with mock.patch.object(_fa, "build_exec_transport", side_effect=_make_tr), \
+                 mock.patch.object(self.cf.subprocess, "run", side_effect=_multi_acct_gh):
+                res = runner.tick(engine=_EngWithIntents(), env=env_mac)
+        finally:
+            runner.close()
+
+        self.assertTrue(res["enabled"])
+        self.assertEqual(len(res["mandate_reconciled"]), 1)
+        self.assertTrue(res["mandate_reconciled"][0]["issue_cancel"])
+        self.assertEqual(len(queue_posts), 1)
+        self.assertTrue(any(tok == "org-scoped-token" and cmd[0] == "/usr/bin/gh-org" for cmd, tok in seen_gh_envs), seen_gh_envs)
+
+        # 4) 3 consecutive unreadable approval reads -> 1 alert, NO cancel; once per outage;
+        #    alerts again ONLY after recovery and 3 new unreadable reads!
+        st_unr = Path(self._td.name) / "s6b-unreadable-alert"
+        (st_unr / "cloud").mkdir(parents=True, exist_ok=True)
+        (st_unr / "cloud" / "w-unr.json").write_text(json.dumps({
+            "worker": "w-unr", "backend": "floor", "exec_transport": "queue",
+            "exec_owner": "owner-1", "exec_supervisor_id": "sup-s6b", "exec_environment": "production",
+            "work_id": wid, "exec_idempotency_key": idem,
+            "exec_client_label": "mnd-s6b-618.v1",
+            "exec_mandate_repo": "acme-org/proj", "exec_mandate_issue": 618,
+            "issue": 618, "repo": REPO_NAME, "reports_to": "cos",
+        }), encoding="utf-8")
+        alerts = []
+        gh_mode = ["fail"]
+        def _toggle_gh(cmd, **kw):
+            if gh_mode[0] == "fail":
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="gh: 503")
+            if "/comments" in " ".join(cmd):
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps([gh_comments[0]]), stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"body": "## Goal\nTest\n"}), stderr="")
+
+        class _AlertEng:
+            def send(self, sender, target, text, **kw):
+                alerts.append((target, text, kw))
+                return {"sent": True}
+
+        clk = [100.0]
+        r_unr = self.cf.ExecSupervisorRunner(st_unr, env=env_mac)
+        try:
+            tr_unr = _make_tr()
+            queue_posts.clear()
+            # Reads 1 & 2 unreadable -> 0 alerts, 0 cancels
+            for _ in range(2):
+                clk[0] += 40.0
+                out = r_unr._reconcile_mandate_works(tr_unr, env_mac, 1900000020, gh_runner=_toggle_gh, engine=_AlertEng(), monotonic_fn=lambda: clk[0])
+                self.assertFalse(out[0]["issue_cancel"])
+            self.assertEqual(len(alerts), 0)
+            self.assertEqual(len(queue_posts), 0)
+            # Read 3 unreadable -> 1 alert, still 0 cancels!
+            clk[0] += 40.0
+            out3 = r_unr._reconcile_mandate_works(tr_unr, env_mac, 1900000020, gh_runner=_toggle_gh, engine=_AlertEng(), monotonic_fn=lambda: clk[0])
+            self.assertFalse(out3[0]["issue_cancel"])
+            self.assertEqual(len(alerts), 1)
+            self.assertIn("w-unr", alerts[0][1])
+            self.assertIn("acme-org/proj#618", alerts[0][1])
+            self.assertIn("approval cannot be read; a withdrawal would not stop this job", alerts[0][1])
+            self.assertEqual(len(queue_posts), 0)
+            # Read 4 unreadable -> still 1 alert (once per outage)
+            clk[0] += 40.0
+            r_unr._reconcile_mandate_works(tr_unr, env_mac, 1900000020, gh_runner=_toggle_gh, engine=_AlertEng(), monotonic_fn=lambda: clk[0])
+            self.assertEqual(len(alerts), 1)
+            # Recover (readable, still issued) -> resets counter & outage flag
+            gh_mode[0] = "ok"
+            clk[0] += 40.0
+            out_ok = r_unr._reconcile_mandate_works(tr_unr, env_mac, 1900000020, gh_runner=_toggle_gh, engine=_AlertEng(), monotonic_fn=lambda: clk[0])
+            self.assertFalse(out_ok[0]["issue_cancel"])
+            self.assertEqual(len(alerts), 1)
+            # Fail anew 3 times -> 2nd alert on the 3rd failure!
+            gh_mode[0] = "fail"
+            for expected_alerts in (1, 1, 2):
+                clk[0] += 40.0
+                r_unr._reconcile_mandate_works(tr_unr, env_mac, 1900000020, gh_runner=_toggle_gh, engine=_AlertEng(), monotonic_fn=lambda: clk[0])
+                self.assertEqual(len(alerts), expected_alerts)
+            self.assertEqual(len(queue_posts), 0)
+        finally:
+            r_unr.close()
+
+        # 5) Withdrawal cancel reason persisted on cloud/w-s6b.json BEFORE receipt arrives,
+        #    survives a fresh ExecSupervisorRunner restart, and formats 'cancelled: approval withdrawn (<reason>)';
+        #    manual cancel stays plain 'cancelled'.
+        from fleetkit.exec_client.codec import blob_receipt_path, compute_result_id
+        from fleetkit.exec_client.lifecycle import format_exec_result_wake
+        saved_s6b = json.loads((st / "cloud" / "w-s6b.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved_s6b.get("exec_cancel_reason_kind"), "approval_withdrawn")
+        self.assertEqual(saved_s6b.get("exec_cancel_reason"), "withdrawn-while-running")
+
+        ev_can = hashlib.sha256(b"s6b-cancelled").hexdigest()
+        rcpt_can = {
+            "schema": "workspec.result.v1",
+            "result_id": compute_result_id(wid, 1, "cancelled", ev_can),
+            "work_id": wid, "operation_id": "op-1", "idempotency_key": idem,
+            "origin": "direct", "owner": "owner-1", "parent_work_id": "",
+            "supervisor_id": "sup-s6b", "supervisor_generation": 1, "seq": 1,
+            "terminal_state": "cancelled", "consumed": False, "client_label": "mnd-s6b-618.v1",
+            "resolved_rev": "b" * 40,
+            "proof": {"requirement": "landed_commit", "satisfied": False, "evidence_sha256": ev_can, "landed_sha": ""},
+            "artifacts": [], "error_code": "", "summary": "job_cancelled",
+        }
+        # Manual cancel (no exec_cancel_reason_kind) stays plain 'cancelled'
+        manual_wake = format_exec_result_wake(rcpt_can, {"worker": "w-manual"})
+        self.assertIn("finished (cancelled,", manual_wake)
+        self.assertNotIn("approval withdrawn", manual_wake)
+
+        # Fresh ExecSupervisorRunner (simulated restart between cancel & result) delivers withdrawal reason!
+        p1_can = blob_receipt_path("sup-s6b", 1)
+        can_notices = []
+        def _http_can(method, url, **_kw):
+            if method == "GET" and "/work/cursors/" in url:
+                return 200, json.dumps({"schema": "workspec.cursor.v1", "supervisor_id": "sup-s6b", "active_generation": 1, "last_acked_seq": 0, "updated_at": "2026-12-26T02:00:00Z", "updated_epoch_s": 1900000100}).encode("utf-8")
+            if method == "GET" and "comp=list" in url:
+                return 200, f'<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs><Blob><Name>{p1_can}</Name></Blob></Blobs><NextMarker /></EnumerationResults>'.encode("utf-8")
+            if method == "GET" and p1_can in url:
+                return 200, json.dumps(rcpt_can).encode("utf-8")
+            if method == "GET" and lk_path in url:
+                return 200, json.dumps({"schema": "workspec.lookup.v1", "idempotency_key": idem, "work_id": wid, "lookup_status": "admitted", "state": "cancelled", "lookup_seq": 2, "spec_sha256": "a" * 64, "resolved_rev": "b" * 40, "result_id": rcpt_can["result_id"], "error_code": "", "first_operation_id": "op-1", "last_operation_id": "op-1", "updated_at": "2026-12-26T02:00:00Z", "updated_epoch_s": 1900000100}).encode("utf-8")
+            if method == "POST" and "/messages" in url:
+                return 201, b""
+            raise AssertionError(f"unexpected HTTP {method} {url}")
+        def _mk_can(**_kw):
+            t = ExecQueueBlobTransport(queue_url="https://example.queue.core.windows.net/cmd-prod", blob_url="https://example.blob.core.windows.net/floor-prod", azure_token_provider=lambda: "tok-s6b")
+            t._http_once = _http_can
+            return t
+        class _CanEng:
+            intents = _Intents()
+            def send(self, sender, target, text, **kw):
+                can_notices.append(text)
+                return {"sent": True}
+        r_after_restart = self.cf.ExecSupervisorRunner(st, env=env_mac)
+        try:
+            with mock.patch.object(_fa, "build_exec_transport", side_effect=_mk_can), \
+                 mock.patch.object(self.cf.subprocess, "run", side_effect=_multi_acct_gh):
+                r_after_restart.tick(engine=_CanEng(), env=env_mac)
+        finally:
+            r_after_restart.close()
+        self.assertEqual(len(can_notices), 1)
+        self.assertIn("cancelled: approval withdrawn (withdrawn-while-running)", can_notices[0])
+
+        # 6) build_github_mandate_facts uses engine.intents.gh + env_for(issue_repo) AND refuses when unreadable!
+        with mock.patch.object(self.cf.subprocess, "run", side_effect=_multi_acct_gh):
+            facts_ok = self.cf.build_github_mandate_facts(
+                "acme-org/proj", 618, mandate_id="mnd-s6b-618", grant_version=1,
+                env={"CW_MANDATE_COMMENT_AUTHORS": "org-user"}, engine=_EngWithIntents(),
+                principal_oid_provider=lambda: "p-1",
+            )
+        self.assertEqual(facts_ok["mandate"]["lookup"], "present")
+        class _UnreadableIntents:
+            gh = "/usr/bin/gh-org"
+            def env_for(self, repo): return {}
+        class _UnreadableEng:
+            intents = _UnreadableIntents()
+        with mock.patch.object(self.cf.subprocess, "run", side_effect=_multi_acct_gh):
+            facts_bad = self.cf.build_github_mandate_facts(
+                "acme-org/proj", 618, mandate_id="mnd-s6b-618", grant_version=1,
+                env={"CW_MANDATE_COMMENT_AUTHORS": "org-user"}, engine=_UnreadableEng(),
+                principal_oid_provider=lambda: "p-1",
+            )
+        self.assertEqual(facts_bad["mandate"]["lookup"], "unreadable")
+        self.assertEqual(facts_bad["assessment_verdict"], "fail")
