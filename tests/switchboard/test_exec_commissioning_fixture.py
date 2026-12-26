@@ -4857,7 +4857,7 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
         with mock.patch("fleetkit.exec_client.ExecQueueBlobTransport", return_value=tr), \
              mock.patch("fleetkit.exec_client.floor_adapter.default_azure_storage_token_provider", return_value=lambda: "tok"), \
              mock.patch.object(self.cf, "switchboard_authority", return_value="local"):
-            runner.tick(host_engine, now=lambda: 1700000000)
+            runner.tick(engine=host_engine, env=env_h)
 
         calls = [json.loads(ln) for ln in gh_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
         post_calls = [c for c in calls if "POST" in c["argv"]]
@@ -4956,7 +4956,7 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
              mock.patch("fleetkit.exec_client.floor_adapter.default_azure_storage_token_provider", return_value=lambda: "tok"), \
              mock.patch.object(self.cf, "switchboard_authority", return_value="local"):
             for _ in range(4):
-                runner.tick(host_engine, now=lambda: 1700000000)
+                runner.tick(engine=host_engine, env=env_f3)
 
         j = json.loads((st / "exec-delivered-results.json").read_text(encoding="utf-8"))
         ent = j["delivered"]["res_0000000000000000000000f3"]

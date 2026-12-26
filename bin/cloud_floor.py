@@ -4578,13 +4578,13 @@ class ExecSupervisorRunner:
                     )
                     c_target_f = str(entry_arg.get("target") or "").strip()
                     if c_target_f and not entry_arg.get("objective_issue_comment_failure_notified"):
-                        _deliver_message(
+                        _send_and_confirm(
                             c_target_f,
                             "Objective-check issue comment for %s (%s#%d) could not be posted after %d attempts (%s); issue stays open."
                             % (scrub(rid_arg, 40), scrub(c_repo_f, 80), c_issue_f, attempts, scrub(c_err_f, 60)),
-                            issue=c_issue_f if c_issue_f > 0 else None,
+                            c_issue_f if c_issue_f > 0 else None,
+                            c_repo_f or None,
                             dedup_key="send:exec-supervisor:%s:objcomment-failed" % rid_arg,
-                            repo=c_repo_f or None,
                         )
                         entry_arg["objective_issue_comment_failure_notified"] = True
             try:
