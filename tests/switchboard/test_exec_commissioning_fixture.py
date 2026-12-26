@@ -4599,3 +4599,128 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
         ghost_cos = [t for rcpt, t in delivered_sends if rcpt == "chief-of-staff" and "w-dead-req" in t]
         self.assertEqual(len(ghost_cos), 1)
         self.assertIn("requester ghost-lead was not reached after 3 attempts", ghost_cos[0])
+
+    def test_delivery_works_without_cos_and_when_cos_fails_and_holds_when_neither_reachable(self):
+        """No lifecycle step or ACK may require a Chief of Staff:
+        1) Cluster relay with NO CoS at all: failed -> indeterminate -> done arrive in order at requester, cursor advances 0 -> 3.
+        2) CoS known, CoS send fails: failed -> indeterminate -> done still arrive at requester, cursor advances 0 -> 3.
+        3) Neither requester nor CoS reachable: result stays held unacknowledged (cursor 0), nothing lost, delivers once reachable."""
+        import base64, hashlib, re as _re
+        from fleetkit.exec_client import ExecQueueBlobTransport, blob_receipt_path, compute_result_id
+        from fleetkit.exec_client import floor_adapter as _fa
+
+        def _make_trio(sup_id):
+            rows = []
+            for seq, st_name, err_c, sat in (
+                (1, "failed", "execution_failed", False),
+                (2, "indeterminate", "ambiguous_dispatch_no_replay", False),
+                (3, "done", "", True),
+            ):
+                wid = f"wrk_{seq:024d}"
+                ev = hashlib.sha256(f"{sup_id}-{seq}-{st_name}".encode()).hexdigest()
+                rid = compute_result_id(wid, seq, st_name, ev)
+                rows.append({
+                    "schema": "workspec.result.v1", "result_id": rid, "work_id": wid, "operation_id": f"op-{seq}",
+                    "idempotency_key": f"c-{sup_id}-{seq}", "origin": "direct", "owner": "owner-1", "parent_work_id": "",
+                    "supervisor_id": sup_id, "supervisor_generation": 1, "seq": seq, "terminal_state": st_name,
+                    "consumed": True, "client_label": "mnd-nocos.v1", "resolved_rev": "a" * 40,
+                    "proof": {"requirement": "turn_evidence", "satisfied": sat, "evidence_sha256": ev, "landed_sha": ""},
+                    "artifacts": [], "error_code": err_c, "summary": f"summary {st_name}",
+                })
+            return rows
+
+        def _run_case(tag, *, known_agents, fail_targets, expect_cursor):
+            st = Path(self._td.name) / f"nocos-{tag}"
+            (st / "cloud").mkdir(parents=True, exist_ok=True)
+            sup_id = f"sup-{tag}"
+            trio = _make_trio(sup_id)
+            for r_doc in trio:
+                wname = f"w-{tag}-{r_doc['seq']}"
+                (st / "cloud" / f"{wname}.json").write_text(json.dumps({
+                    "worker": wname, "backend": "floor", "exec_transport": "queue",
+                    "exec_owner": "owner-1", "exec_supervisor_id": sup_id, "exec_environment": "staging",
+                    "work_id": r_doc["work_id"], "exec_idempotency_key": r_doc["idempotency_key"],
+                    "repo": REPO_NAME, "issue": 613, "reports_to": "widget-lead",
+                }), encoding="utf-8")
+            paths = {blob_receipt_path(sup_id, r_doc["seq"]): r_doc for r_doc in trio}
+            cur_doc = {"schema": "workspec.cursor.v1", "supervisor_id": sup_id, "active_generation": 1, "last_acked_seq": 0, "updated_at": "", "updated_epoch_s": 0}
+            def _http(method, url, *, body=None, headers=None, **_kw):
+                if method == "GET" and "/work/cursors/" in url:
+                    return 200, json.dumps(cur_doc).encode("utf-8")
+                if method == "GET" and "comp=list" in url:
+                    blobs = "".join(f"<Blob><Name>{p}</Name></Blob>" for p in paths)
+                    return 200, f'<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs>{blobs}</Blobs><NextMarker /></EnumerationResults>'.encode("utf-8")
+                for p, doc in paths.items():
+                    if method == "GET" and p in url:
+                        return 200, json.dumps(doc).encode("utf-8")
+                if method == "POST" and "/messages" in url:
+                    m = _re.search(rb"<MessageText>([^<]+)</MessageText>", body or b"")
+                    msg = json.loads(base64.b64decode(m.group(1)).decode("utf-8"))
+                    if "seq" in msg:
+                        cur_doc["last_acked_seq"] = max(cur_doc["last_acked_seq"], int(msg["seq"]))
+                    return 201, b""
+                raise AssertionError(f"unexpected HTTP {method} {url}")
+            def _mk(**_kw):
+                t = ExecQueueBlobTransport(queue_url="https://example.queue.core.windows.net/cmd-stg", blob_url="https://example.blob.core.windows.net/floor-stg", azure_token_provider=lambda: "tok")
+                t._http_once = _http
+                return t
+            sent = []
+            def _v1_send(path, payload, **_kw):
+                if path == "/v1/send":
+                    to = payload.get("to")
+                    if to in fail_targets:
+                        raise RuntimeError(f"simulated send failure to {to}")
+                    sent.append((to, payload.get("text") or ""))
+                    return {"queued": "pane"}
+                return {}
+            env_c = {"CW_FLOOR_EXEC_QUEUE": "1", "CW_FLOOR_EXEC_QUEUE_URL": "https://example.queue.core.windows.net/cmd-stg", "CW_FLOOR_EXEC_BLOB_URL": "https://example.blob.core.windows.net/floor-stg", "CW_FLOOR_EXEC_OWNER": "owner-1", "CW_FLOOR_EXEC_SUPERVISOR_ID": sup_id, "CW_FLOOR_ENVIRONMENT": "staging"}
+            runner = self.cf.ExecSupervisorRunner(st, env=env_c)
+            try:
+                with mock.patch.object(_fa, "build_exec_transport", side_effect=_mk), \
+                     mock.patch.object(self.cf, "switchboard_authority", return_value="cluster"), \
+                     mock.patch.object(self.cf, "_cluster_known_agents", return_value=set(known_agents)), \
+                     mock.patch.object(self.cf, "call_switchboard_v1", side_effect=_v1_send):
+                    for _ in range(5):
+                        runner.tick(engine=None, env=env_c)
+            finally:
+                runner.close()
+            self.assertEqual(cur_doc["last_acked_seq"], expect_cursor)
+            return sent, st, sup_id, _mk, env_c, cur_doc
+
+        # 1) Cluster relay with NO CoS at all -> failed, indeterminate, done arrive at widget-lead in order, cursor == 3!
+        sent1, *_ = _run_case("no-cos", known_agents={"widget-lead"}, fail_targets=set(), expect_cursor=3)
+        req1 = [txt for to, txt in sent1 if to == "widget-lead"]
+        self.assertEqual(len(req1), 3)
+        self.assertIn("finished (failed,", req1[0])
+        self.assertIn("finished (indeterminate,", req1[1])
+        self.assertIn("finished (done,", req1[2])
+
+        # 2) CoS known, CoS send fails -> failed, indeterminate, done still arrive at widget-lead in order, cursor == 3!
+        sent2, *_ = _run_case("cos-fails", known_agents={"widget-lead", "cos"}, fail_targets={"cos"}, expect_cursor=3)
+        req2 = [txt for to, txt in sent2 if to == "widget-lead"]
+        self.assertEqual(len(req2), 3)
+        self.assertIn("finished (failed,", req2[0])
+        self.assertIn("finished (indeterminate,", req2[1])
+        self.assertIn("finished (done,", req2[2])
+
+        # 3) Neither requester nor CoS reachable -> held unacknowledged (cursor 0), nothing lost, delivers once requester recovers!
+        sent3, st3, sup3, mk3, env3, cur3 = _run_case("neither", known_agents={"widget-lead"}, fail_targets={"widget-lead"}, expect_cursor=0)
+        self.assertEqual(sent3, [])
+        recovered = []
+        def _v1_rec(path, payload, **_kw):
+            if path == "/v1/send":
+                recovered.append((payload.get("to"), payload.get("text") or ""))
+                return {"queued": "pane"}
+            return {}
+        r3 = self.cf.ExecSupervisorRunner(st3, env=env3)
+        try:
+            with mock.patch.object(_fa, "build_exec_transport", side_effect=mk3), \
+                 mock.patch.object(self.cf, "switchboard_authority", return_value="cluster"), \
+                 mock.patch.object(self.cf, "_cluster_known_agents", return_value={"widget-lead"}), \
+                 mock.patch.object(self.cf, "call_switchboard_v1", side_effect=_v1_rec):
+                for _ in range(5):
+                    r3.tick(engine=None, env=env3)
+        finally:
+            r3.close()
+        self.assertEqual(cur3["last_acked_seq"], 3)
+        self.assertEqual(len(recovered), 3)

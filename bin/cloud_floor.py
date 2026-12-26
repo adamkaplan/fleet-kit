@@ -4834,23 +4834,25 @@ class ExecSupervisorRunner:
                 return ""
 
             if disp == "escalated":
-                # Failed / indeterminate: tell reports_to AND chief-of-staff; retry a failed
-                # requester send up to 3 times before ACK so transient errors do not drop the
-                # requester, then escalate to CoS noting the requester could not be reached.
+                # Failed / indeterminate: the notice to the requester is what counts — no
+                # lifecycle step or acknowledgement may require a Chief of Staff.
+                # If the requester is notified, save and ACK; any copy to CoS is best-effort
+                # when a CoS exists, and its failure never holds up delivery or ACK.
+                # Only if NEITHER requester nor CoS can be reached does the result stay held.
                 cos_target = _resolve_target("")
-                if not cos_target:
-                    journal_doc["delivered"].pop(rid, None)
-                    try:
-                        runner_self._save_delivered_journal(journal_doc, journal_path)
-                    except OSError:
-                        pass
-                    return ""
+                has_req = bool(primary_target and primary_target != cos_target)
+                req_ok = False
                 cos_msg = msg
-                if primary_target and primary_target != cos_target:
+                if has_req:
                     prior_req_done = isinstance(prior, dict) and bool(prior.get("requester_notified"))
-                    if not prior_req_done:
+                    if prior_req_done:
+                        req_ok = True
+                        journal_entry["requester_notified"] = True
+                    else:
                         req_ok = _send_and_confirm(primary_target, msg, issue, repo, dedup_key=rid + ":req")
-                        if not req_ok:
+                        if req_ok:
+                            journal_entry["requester_notified"] = True
+                        else:
                             prev_att = int((prior or {}).get("requester_send_attempts") or 0) if isinstance(prior, dict) else 0
                             attempts = prev_att + 1
                             journal_entry["requester_send_attempts"] = attempts
@@ -4863,17 +4865,18 @@ class ExecSupervisorRunner:
                                 return ""
                             journal_entry["requester_unreachable"] = primary_target
                             cos_msg = msg + "\n[requester %s was not reached after %d attempts]" % (scrub(primary_target, 64), attempts)
-                        else:
-                            journal_entry["requester_notified"] = True
-                    else:
-                        journal_entry["requester_notified"] = True
-                if not _send_and_confirm(cos_target, cos_msg, issue, repo, dedup_key=rid):
-                    try:
-                        runner_self._save_delivered_journal(journal_doc, journal_path)
-                    except OSError:
-                        pass
-                    return ""
-                primary_target = cos_target
+                if req_ok:
+                    if cos_target and cos_target != primary_target:
+                        _send_and_confirm(cos_target, msg, issue, repo, dedup_key=rid)
+                else:
+                    if not cos_target or not _send_and_confirm(cos_target, cos_msg, issue, repo, dedup_key=rid):
+                        try:
+                            runner_self._save_delivered_journal(journal_doc, journal_path)
+                        except OSError:
+                            pass
+                        no_progress_reason[0] = "recipient_unreachable"
+                        return ""
+                    primary_target = cos_target
             else:
                 ok = _send_and_confirm(primary_target, msg, issue, repo, dedup_key=rid)
                 if not ok and not use_cluster_relay and primary_target != cos_agent:
