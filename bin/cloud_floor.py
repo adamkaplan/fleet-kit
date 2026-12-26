@@ -1160,6 +1160,7 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
                     mandate_id=m_id,
                     grant_version=m_ver,
                     env=env_of(),
+                    engine=engine,
                     repo_landing_available=bool(D["H"]["uses_spire_land"](config, repo)),
                 )
             base_params = _build_commission_check_params(spec, raw_facts, int(stamp))
@@ -1861,6 +1862,15 @@ def _normalize_gh_comment(item):
     }
 
 
+def _resolve_intents_gh(engine, repo, *, gh_bin="gh", runner=None):
+    """Resolve `(eff_gh, eff_env, eff_runner)` from `engine.intents` for per-repo GitHub auth."""
+    intents = getattr(engine, "intents", None) if engine is not None else None
+    eff_gh = (getattr(intents, "gh", None) if intents is not None else None) or gh_bin
+    eff_env = intents.env_for(repo) if (intents is not None and callable(getattr(intents, "env_for", None))) else None
+    eff_runner = runner if runner is not None else (getattr(intents, "runner", None) if (intents is not None and callable(getattr(intents, "runner", None))) else None)
+    return eff_gh, eff_env, eff_runner
+
+
 def _fetch_github_issue_and_comments(issue_repo, issue_number, *, gh_bin="gh", timeout_s=_GH_MANDATE_READ_TIMEOUT_S, runner=None, gh_env=None):
     """Read an issue body and its comments via the existing authenticated `gh` CLI (zero new secrets).
     Fails closed (returns (None, None)) on any non-zero exit, timeout, or malformed JSON.
@@ -1971,6 +1981,7 @@ def build_github_mandate_facts(
     grant_version,
     env=None,
     runner=None,
+    engine=None,
     principal_oid_provider=None,
     repo_landing_available=False,
     timeout_s=_GH_MANDATE_READ_TIMEOUT_S,
@@ -1994,7 +2005,8 @@ def build_github_mandate_facts(
     authors_raw = (src.get("CW_MANDATE_COMMENT_AUTHORS") or "").strip()
     allowed_authors = {a.strip() for a in authors_raw.split(",") if a.strip()} if authors_raw else None
     gh_bin = (src.get("CW_GH_BIN") or "gh").strip() or "gh"
-    body, comments = _fetch_github_issue_and_comments(issue_repo, issue_number, gh_bin=gh_bin, timeout_s=timeout_s, runner=runner)
+    eff_gh, eff_env, eff_runner = _resolve_intents_gh(engine, issue_repo, gh_bin=gh_bin, runner=runner)
+    body, comments = _fetch_github_issue_and_comments(issue_repo, issue_number, gh_bin=eff_gh, timeout_s=timeout_s, runner=eff_runner, gh_env=eff_env)
     if body is None or comments is None:
         return {
             "require_mandate": True,
@@ -2250,6 +2262,23 @@ def reconcile_mandate_running_work(record, *, lookup, events, mandate_id, grant_
     })
     if not action["issue_cancel"]:
         return {"action": action, "cancel_decision": None, "confirmed": False}
+
+    # Record withdrawal reason on the cloud record BEFORE sending cancel so it survives a restart
+    # between cancel and receipt delivery (manual cancels never set exec_cancel_reason_kind='approval_withdrawn').
+    for ev in reversed(list(events or [])):
+        if (
+            isinstance(ev, dict)
+            and ev.get("kind") == "withdrawn"
+            and str(ev.get("mandate_id") or "") == str(mandate_id)
+            and int(ev.get("grant_version") or 0) == int(grant_version)
+        ):
+            record["exec_cancel_reason_kind"] = "approval_withdrawn"
+            w_reason = str(ev.get("reason") or "").strip()
+            if w_reason:
+                record["exec_cancel_reason"] = scrub(w_reason, 160)
+            if save_record is not None:
+                save_record(record)
+            break
 
     prior_cancel = str(record.get("exec_cancel_state") or "active")
     idem_key = str(record.get("exec_idempotency_key") or "")
@@ -5317,10 +5346,7 @@ class ExecSupervisorRunner:
                             fresh_read = False
                         else:
                             rem = _GH_MANDATE_READ_TIMEOUT_S if tick_deadline is None else min(_GH_MANDATE_READ_TIMEOUT_S, max(0.2, tick_deadline - time.monotonic()))
-                            intents = getattr(engine, "intents", None) if engine is not None else None
-                            eff_gh = (getattr(intents, "gh", None) if intents is not None else None) or gh_bin
-                            eff_env = intents.env_for(m_repo) if (intents is not None and callable(getattr(intents, "env_for", None))) else None
-                            eff_runner = gh_runner if gh_runner is not None else (getattr(intents, "runner", None) if (intents is not None and callable(getattr(intents, "runner", None))) else None)
+                            eff_gh, eff_env, eff_runner = _resolve_intents_gh(engine, m_repo, gh_bin=gh_bin, runner=gh_runner)
                             _body, gh_comments = _fetch_github_issue_and_comments(m_repo, m_issue_int, gh_bin=eff_gh, timeout_s=rem, runner=eff_runner, gh_env=eff_env)
                             m_state = parse_mandate_issue_comments(gh_comments, expected_comment_authors=allowed_authors)
                             self._mandate_issue_cache[cache_key] = (now_m, m_state)

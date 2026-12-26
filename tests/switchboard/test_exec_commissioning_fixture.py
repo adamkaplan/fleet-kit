@@ -4116,3 +4116,81 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
             self.assertEqual(len(queue_posts), 0)
         finally:
             r_unr.close()
+
+        # 5) Withdrawal cancel reason persisted on cloud/w-s6b.json BEFORE receipt arrives,
+        #    survives a fresh ExecSupervisorRunner restart, and formats 'cancelled: approval withdrawn (<reason>)';
+        #    manual cancel stays plain 'cancelled'.
+        from fleetkit.exec_client.codec import blob_receipt_path, compute_result_id
+        from fleetkit.exec_client.lifecycle import format_exec_result_wake
+        saved_s6b = json.loads((st / "cloud" / "w-s6b.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved_s6b.get("exec_cancel_reason_kind"), "approval_withdrawn")
+        self.assertEqual(saved_s6b.get("exec_cancel_reason"), "withdrawn-while-running")
+
+        ev_can = hashlib.sha256(b"s6b-cancelled").hexdigest()
+        rcpt_can = {
+            "schema": "workspec.result.v1",
+            "result_id": compute_result_id(wid, 1, "cancelled", ev_can),
+            "work_id": wid, "operation_id": "op-1", "idempotency_key": idem,
+            "origin": "direct", "owner": "owner-1", "parent_work_id": "",
+            "supervisor_id": "sup-s6b", "supervisor_generation": 1, "seq": 1,
+            "terminal_state": "cancelled", "consumed": False, "client_label": "mnd-s6b-618.v1",
+            "resolved_rev": "b" * 40,
+            "proof": {"requirement": "landed_commit", "satisfied": False, "evidence_sha256": ev_can, "landed_sha": ""},
+            "artifacts": [], "error_code": "", "summary": "job_cancelled",
+        }
+        # Manual cancel (no exec_cancel_reason_kind) stays plain 'cancelled'
+        manual_wake = format_exec_result_wake(rcpt_can, {"worker": "w-manual"})
+        self.assertIn("finished (cancelled,", manual_wake)
+        self.assertNotIn("approval withdrawn", manual_wake)
+
+        # Fresh ExecSupervisorRunner (simulated restart between cancel & result) delivers withdrawal reason!
+        p1_can = blob_receipt_path("sup-s6b", 1)
+        can_notices = []
+        def _http_can(method, url, **_kw):
+            if method == "GET" and "/work/cursors/" in url:
+                return 200, json.dumps({"schema": "workspec.cursor.v1", "supervisor_id": "sup-s6b", "active_generation": 1, "last_acked_seq": 0, "updated_at": "2026-12-26T02:00:00Z", "updated_epoch_s": 1900000100}).encode("utf-8")
+            if method == "GET" and "comp=list" in url:
+                return 200, f'<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs><Blob><Name>{p1_can}</Name></Blob></Blobs><NextMarker /></EnumerationResults>'.encode("utf-8")
+            if method == "GET" and p1_can in url:
+                return 200, json.dumps(rcpt_can).encode("utf-8")
+            if method == "POST" and "/messages" in url:
+                return 201, b""
+            raise AssertionError(f"unexpected HTTP {method} {url}")
+        def _mk_can(**_kw):
+            t = ExecQueueBlobTransport(queue_url="https://example.queue.core.windows.net/cmd-prod", blob_url="https://example.blob.core.windows.net/floor-prod", azure_token_provider=lambda: "tok-s6b")
+            t._http_once = _http_can
+            return t
+        class _CanEng:
+            intents = _Intents()
+            def send(self, sender, target, text, **kw):
+                can_notices.append(text)
+                return {"sent": True}
+        r_after_restart = self.cf.ExecSupervisorRunner(st, env=env_mac)
+        try:
+            with mock.patch.object(_fa, "build_exec_transport", side_effect=_mk_can):
+                r_after_restart.tick(engine=_CanEng(), env=env_mac)
+        finally:
+            r_after_restart.close()
+        self.assertEqual(len(can_notices), 1)
+        self.assertIn("cancelled: approval withdrawn (withdrawn-while-running)", can_notices[0])
+
+        # 6) build_github_mandate_facts uses engine.intents.gh + env_for(issue_repo) AND refuses when unreadable!
+        facts_ok = self.cf.build_github_mandate_facts(
+            "acme-org/proj", 618, mandate_id="mnd-s6b-618", grant_version=1,
+            env={"CW_MANDATE_COMMENT_AUTHORS": "org-user"}, engine=_EngWithIntents(),
+            principal_oid_provider=lambda: "p-1",
+        )
+        self.assertEqual(facts_ok["mandate"]["lookup"], "present")
+        class _UnreadableIntents:
+            gh = "/usr/bin/gh-org"
+            def env_for(self, repo): return {}
+            def runner(self, cmd, **kw): return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="gh: Not Found")
+        class _UnreadableEng:
+            intents = _UnreadableIntents()
+        facts_bad = self.cf.build_github_mandate_facts(
+            "acme-org/proj", 618, mandate_id="mnd-s6b-618", grant_version=1,
+            env={"CW_MANDATE_COMMENT_AUTHORS": "org-user"}, engine=_UnreadableEng(),
+            principal_oid_provider=lambda: "p-1",
+        )
+        self.assertEqual(facts_bad["mandate"]["lookup"], "unreadable")
+        self.assertEqual(facts_bad["assessment_verdict"], "fail")

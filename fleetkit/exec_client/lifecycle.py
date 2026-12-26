@@ -790,6 +790,12 @@ def format_exec_result_wake(
         header_parts.append("landed, objective not checked")
     elif is_failed_objective_check(rcpt):
         header_parts.append(objective_check_failure_phrase(rcpt))
+    elif state == "cancelled" and isinstance(record, dict) and record.get("exec_cancel_reason_kind") == "approval_withdrawn":
+        w_reason = _safe_header_token(record.get("exec_cancel_reason") or "", 160)
+        if w_reason:
+            header_parts.append(f"cancelled: approval withdrawn ({w_reason})")
+        else:
+            header_parts.append("cancelled: approval withdrawn")
     if eff_commit:
         header_parts.append(f"commit={eff_commit}")
     if eff_base:
