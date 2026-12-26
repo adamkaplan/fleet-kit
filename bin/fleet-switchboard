@@ -3193,7 +3193,7 @@ class Switchboard:
 
     # -- the CLI's entry points
 
-    def send(self, sender, recipient, text, issue=None, repo=None, interrupt=False):
+    def send(self, sender, recipient, text, issue=None, repo=None, interrupt=False, dedup_key=None, record_dedup=True):
         """Deliver `text` to `recipient` now, by the rule, without batching; a send to a blocked recipient is held. `interrupt`: only a
         boss to its own worker; raises InterruptRefused otherwise."""
         now = self.now()
@@ -3207,11 +3207,33 @@ class Switchboard:
                 if self.audit is not None:
                     self.audit.append(self.actor, "interrupt.refused", recipient, {"from": sender, "reason": reason})
                 raise InterruptRefused(reason)
-        fact = Fact("send:%s:%s" % (sender, uuid.uuid4().hex[:16]), recipient, "send", text, now,
+        raw_dk = str(dedup_key).strip() if isinstance(dedup_key, str) and dedup_key.strip() else None
+        if raw_dk is not None and not SEND_DEDUP_KEY_RE.fullmatch(raw_dk):
+            raw_dk = None
+        full_key = ("send:%s:%s" % (sender, raw_dk)) if raw_dk is not None else ("send:%s:%s" % (sender, uuid.uuid4().hex[:16]))
+        text_sha = hashlib.sha256(str(text).encode("utf-8")).hexdigest() if raw_dk is not None else ""
+        if raw_dk is not None:
+            prior = _send_dedup_check(self.state_dir, full_key, recipient, text_sha, now)
+            if prior == "dedup":
+                return {"sent": True, "action": "dedup", "key": full_key}
+            if prior == "conflict":
+                if self.audit is not None:
+                    self.audit.append(self.actor, "send.dedup_conflict", recipient, {"from": sender, "key": full_key})
+                return {"sent": False, "action": "dedup_conflict", "key": full_key, "reason": "dedup_key reused with different recipient or text"}
+            target_agent = discovery.agents.get(recipient)
+            target_sid = target_agent.session_id if target_agent is not None else None
+            if target_sid:
+                delivered, _ = self.delivered_keys(target_sid, now - SEND_DEDUP_TTL_S)
+                if full_key in delivered:
+                    _send_dedup_record(self.state_dir, full_key, recipient, text_sha, now)
+                    return {"sent": True, "action": "dedup", "key": full_key}
+        fact = Fact(full_key, recipient, "send", text, now,
                     issue=None if issue is None else int(issue), batch=False, sender=sender,
                     repo=repo or issue_repo(issue))
         fact.supersedes = self.waiting_earlier(discovery, recipient, sender, fact.repo, fact.issue, now)
         outcome = self.send_fact(fact, discovery, now, interrupt=interrupt)
+        if raw_dk is not None and record_dedup and (outcome.get("sent") is True or outcome.get("held") is True):
+            _send_dedup_record(self.state_dir, full_key, recipient, text_sha, now)
         if outcome.get("sent") and sender != recipient and sender in discovery.agents and self.state_dir is not None:
             # Beside `report`'s record: both count as being in touch with that boss. #352: only a send that woke the boss is one a report folds
             # into, and under v2_light nothing folds, so no issue is kept there.
@@ -4689,6 +4711,52 @@ def _prune_last_reports(data):
         stamp = lambda k: max([data[k].get("at", 0)] + list((data[k].get("send_to") or {}).values()))
         for old in sorted(data, key=stamp)[:len(data) - 500]:
             data.pop(old, None)
+
+
+SEND_DEDUP_FILE = "send-dedup.json"
+SEND_DEDUP_TTL_S = 86400
+SEND_DEDUP_MAX = 4096
+SEND_DEDUP_KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{1,96}$")
+
+
+def _send_dedup_check(state_dir, full_key, recipient, text_sha, now):
+    """Check durable `send-dedup.json` for `full_key`. Returns 'dedup', 'conflict', or None."""
+    if state_dir is None:
+        return None
+    try:
+        data = _read_small(state_dir, SEND_DEDUP_FILE)
+    except Exception:
+        return None
+    ent = data.get(full_key)
+    if not isinstance(ent, dict):
+        return None
+    at = ent.get("at")
+    if not _is_number(at) or (now - float(at)) > SEND_DEDUP_TTL_S:
+        return None
+    if ent.get("to") == recipient and ent.get("text_sha256") == text_sha:
+        return "dedup"
+    return "conflict"
+
+
+def _send_dedup_record(state_dir, full_key, recipient, text_sha, now):
+    """Persist `full_key -> {to, text_sha256, at}` atomically AFTER durable delivery."""
+    if state_dir is None:
+        return
+    try:
+        with agent_lock(state_dir, "files", seconds=2):
+            data = _read_small(state_dir, SEND_DEDUP_FILE)
+            cutoff = float(now) - SEND_DEDUP_TTL_S
+            cleaned = {
+                k: v for k, v in data.items()
+                if isinstance(k, str) and isinstance(v, dict) and _is_number(v.get("at")) and float(v["at"]) >= cutoff
+            }
+            cleaned[full_key] = {"to": recipient, "text_sha256": text_sha, "at": int(now)}
+            if len(cleaned) > SEND_DEDUP_MAX:
+                for old in sorted(cleaned, key=lambda k: float(cleaned[k]["at"]))[:len(cleaned) - SEND_DEDUP_MAX]:
+                    cleaned.pop(old, None)
+            _write_small(state_dir, SEND_DEDUP_FILE, cleaned)
+    except Exception:
+        pass
 
 
 def record_last_send(state_dir, sender, recipient, now, repo=None, issue=None):
