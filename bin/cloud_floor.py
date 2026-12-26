@@ -680,9 +680,68 @@ def _stamp(seconds, now):
     import time
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + seconds))
 
-def _seconds(value, default):
-    try: return int(value) if value and int(value) > 0 else default
-    except (TypeError, ValueError): return default
+def _seconds(value, default, *, flag="duration"):
+    from fleetkit.exec_client.floor_adapter import parse_positive_duration_seconds
+    try:
+        return parse_positive_duration_seconds(value, default, flag=flag)
+    except ValueError as err:
+        raise D["Refusal"]("refused: %s; nothing was sent" % scrub(err, 120)) from None
+
+
+def _describe_mandate_ceiling_exceeded(m_params):
+    """Text-only diagnostic explaining which ceiling field(s) failed when Lean returned `mandate_ceiling_exceeded`."""
+    if not isinstance(m_params, dict):
+        return ""
+    mid = str(m_params.get("mandate_id") or "")
+    ver = int(m_params.get("grant_version") or 0)
+    rec = None
+    for ev in m_params.get("events") or []:
+        if isinstance(ev, dict) and ev.get("kind") == "issued":
+            r = ev.get("record")
+            if isinstance(r, dict) and str(r.get("mandate_id") or "") == mid and int(r.get("grant_version") or 0) == ver:
+                rec = r
+    if not isinstance(rec, dict):
+        return ""
+    ceil = rec.get("ceiling") if isinstance(rec.get("ceiling"), dict) else {}
+    base = m_params.get("base") if isinstance(m_params.get("base"), dict) else {}
+    parts = []
+    if str(m_params.get("requested_tenant_id") or "") != str(rec.get("tenant_id") or ""):
+        parts.append("tenant_id requested=%s allowed=%s" % (m_params.get("requested_tenant_id"), rec.get("tenant_id")))
+    if str(m_params.get("requested_environment") or "") != str(rec.get("environment") or ""):
+        parts.append("environment requested=%s allowed=%s" % (m_params.get("requested_environment"), rec.get("environment")))
+    for label, req_k, ceil_k in (
+        ("deadline_epoch_s", "requested_deadline_epoch_s", "deadline_epoch_s"),
+        ("timeout_seconds", "requested_timeout_seconds", "remaining_timeout_seconds"),
+        ("seats", "requested_seats", "remaining_seats"),
+        ("brief_bytes", "requested_brief_bytes", "max_brief_bytes"),
+    ):
+        rv = int(m_params.get(req_k) or 0)
+        av = int(ceil.get(ceil_k) or 0)
+        if rv > av:
+            parts.append("%s requested=%d allowed=%d" % (label, rv, av))
+    req_repo = str(m_params.get("requested_repo") or "")
+    if req_repo not in (rec.get("allowed_repos") or []):
+        parts.append("repo requested=%s allowed=%s" % (req_repo, rec.get("allowed_repos") or []))
+    req_ref = str(m_params.get("requested_source_ref") or "")
+    if req_ref not in (rec.get("allowed_source_refs") or []):
+        parts.append("source_ref requested=%s allowed=%s" % (req_ref, rec.get("allowed_source_refs") or []))
+    lp = str(base.get("landing_policy") or "none")
+    dest = str(base.get("selected_landing_destination") or "")
+    if lp != "none" and dest not in (rec.get("allowed_landing_destinations") or []):
+        parts.append("landing_destination requested=%s allowed=%s" % (dest, rec.get("allowed_landing_destinations") or []))
+    eff_rank = {"read_only": 0, "artifact_only": 1, "workspace_write": 2, "land_gated": 3}
+    acc_rank = {"none": 0, "read": 1, "write": 2}
+    lp_rank = {"none": 0, "verify_only": 1, "branch_gated": 2, "main_gated": 3}
+    pr_rank = {"turn_evidence": 0, "verify_verdict": 1, "landed_commit": 2}
+    if eff_rank.get(str(base.get("effect_class") or ""), 99) > eff_rank.get(str(ceil.get("effect_class") or ""), -1):
+        parts.append("effect_class requested=%s allowed=%s" % (base.get("effect_class"), ceil.get("effect_class")))
+    if acc_rank.get(str(base.get("repo_access") or ""), 99) > acc_rank.get(str(ceil.get("repo_access") or ""), -1):
+        parts.append("repo_access requested=%s allowed=%s" % (base.get("repo_access"), ceil.get("repo_access")))
+    if lp_rank.get(lp, 99) > lp_rank.get(str(ceil.get("landing_policy") or ""), -1):
+        parts.append("landing_policy requested=%s allowed=%s" % (lp, ceil.get("landing_policy")))
+    if pr_rank.get(str(base.get("proof_requirement") or ""), -1) < pr_rank.get(str(ceil.get("min_proof_requirement") or ""), 99):
+        parts.append("proof_requirement requested=%s allowed_min=%s" % (base.get("proof_requirement"), ceil.get("min_proof_requirement")))
+    return "; ".join(parts)
 
 def check_priority_tier(args, engine, runner, now, repo=None, config=None):
     """The class and preview of a Floor launch, checked before anything is sent."""
@@ -951,7 +1010,8 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
     role_name = str(getattr(args, "role", None) or getattr(args, "agent", None) or "")
     preview = bool(getattr(args, "preview", False))
     stamp = now()
-    hard_s = _seconds(getattr(args, "hard", None), 8 * 3600)
+    hard_s = _seconds(getattr(args, "hard", None), 8 * 3600, flag="--hard")
+    idle_s = _seconds(getattr(args, "idle", None), 3600, flag="--idle")
     idem_key = launch_key(who, session_id)
     # 3-part Lean-aligned domain key: direct:<len>:<owner>:<len>:<caller_id>:<len>:<idempotency_key>
     domain_key = "direct:%d:%s:%d:%s:%d:%s" % (len(owner), owner, len(who), who, len(idem_key), idem_key)
@@ -1015,7 +1075,7 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
                       "session": session_id, "work_id": work_id, "runtime_id": "floor/" + session_id, "url": ENDPOINT_URL,
                       "seq": 1, "repo": repo, "branch": branch, "base": base, "agent": args.agent, "priority_class": pclass,
                       **({"preview": True} if preview else {}),
-                      "idle_deadline": _stamp(_seconds(getattr(args, "idle", None), 3600), stamp), "hard_deadline": _stamp(hard_s, stamp),
+                      "idle_deadline": _stamp(idle_s, stamp), "hard_deadline": _stamp(hard_s, stamp),
                       "started_at": int(stamp), "summary": brief_summary(brief, name)}
             if getattr(args, "reports_to", None): record.update(reports_to=args.reports_to)
             if isinstance(getattr(args, "shape", None), str) and args.shape: record["shape"] = args.shape
@@ -1153,6 +1213,7 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
             "caller_fingerprint": caller_fp,
             "deadline_epoch_s": int(spec["limits"]["deadline_epoch_s"]),
         }
+        last_mandate_params = [None]
         def _run_commission_check():
             if COMMISSION_FACTS_PROVIDER is not None:
                 raw_facts = COMMISSION_FACTS_PROVIDER(name, repo, spec) or {}
@@ -1222,6 +1283,7 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
                     "requested_deleg_children": int(deleg.get("max_children") or 0),
                     "base": base_params,
                 }
+                last_mandate_params[0] = m_params
                 return decide_mandate_commission(m_params)
             return decide_commission_check(base_params)
         commission_fn = _run_commission_check
@@ -1233,6 +1295,9 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
             ref_code = str(pre_comm.get("error_code") or "commissioning_refused")
             rec_dec = store.record_local_pre_send_refusal(domain_key, spec_sha256, ref_code, refusal_meta=refusal_meta)
             out_code = str(rec_dec.get("error_code") or ref_code)
+            detail = _describe_mandate_ceiling_exceeded(last_mandate_params[0]) if out_code == "mandate_ceiling_exceeded" else ""
+            if detail:
+                raise D["Refusal"]("refused: commissioning refused (%s: %s); nothing was sent" % (scrub(out_code, 80), scrub(detail, 240)))
             raise D["Refusal"]("refused: commissioning refused (%s); nothing was sent" % scrub(out_code, 80))
         if pre_comm.get("mandate_id") and int(pre_comm.get("grant_version") or 0) > 0:
             # Stamp opaque approval reference in client_label (matches workspec _LABEL_RE ^[A-Za-z0-9._-]{0,64}$).
@@ -1343,7 +1408,7 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
               "session": session_id, "work_id": work_id, "runtime_id": "floor/" + session_id, "url": ENDPOINT_URL,
               "seq": 1, "repo": repo, "branch": branch, "base": base, "agent": args.agent, "priority_class": pclass,
               **({"preview": True} if preview else {}),
-              "idle_deadline": _stamp(_seconds(getattr(args, "idle", None), 3600), stamp), "hard_deadline": _stamp(hard_s, stamp),
+              "idle_deadline": _stamp(idle_s, stamp), "hard_deadline": _stamp(hard_s, stamp),
               "started_at": int(stamp), "summary": brief_summary(brief, name)}
     if getattr(args, "reports_to", None): record.update(reports_to=args.reports_to)
     if isinstance(getattr(args, "shape", None), str) and args.shape: record["shape"] = args.shape
@@ -1423,6 +1488,8 @@ def launch_floor(args, runner, now, reserve, repo, branch, inner):
             if not (cs.isdigit() or re.fullmatch(r"[^/#\s]+/[^/#\s]+#\d+", cs)): raise FloorError("charter must be an issue number or owner/repo#N, not %s" % scrub(cs, 60))
             extra["env"]["FLOOR_CHARTER"] = cs if "#" in cs else "%s#%s" % (repo, cs)   # a verify launch: Floor runs it on the heavy executor, nothing is translated to author commits
     preview = bool(getattr(args, "preview", False))
+    legacy_idle_s = _seconds(getattr(args, "idle", None), 3600, flag="--idle")
+    legacy_hard_s = _seconds(getattr(args, "hard", None), 8 * 3600, flag="--hard")
     extra.update(**({"priority_class": pclass} if pclass != "production" else {}), **({"preview": True} if preview else {}))
     answer = submit_work(who, launch_key(who, session_id), session_id=session_id, repo=repo, ref=base, branch=branch, title=name,
                          brief=str(brief or "") if mode else translate_brief(brief, repo, branch, base), **extra)
@@ -1439,7 +1506,7 @@ def launch_floor(args, runner, now, reserve, repo, branch, inner):
     stamp = now()
     record = {"worker": name, "backend": "floor", "session": session_id, "work_id": work_id, "runtime_id": "floor/" + session_id, "url": ENDPOINT_URL,
               "seq": 1, "repo": repo, "branch": branch, "base": base, "agent": args.agent, **({"mode": mode} if mode else {}), "priority_class": pclass, **({"preview": True} if preview else {}),
-              "idle_deadline": _stamp(_seconds(getattr(args, "idle", None), 3600), stamp), "hard_deadline": _stamp(_seconds(getattr(args, "hard", None), 8 * 3600), stamp),
+              "idle_deadline": _stamp(legacy_idle_s, stamp), "hard_deadline": _stamp(legacy_hard_s, stamp),
               "started_at": int(stamp), "summary": brief_summary(brief, name),
               **({"stopped_audited": True} if mode in AGENT_MODES else {})}
     if getattr(args, "reports_to", None): record.update(reports_to=args.reports_to)
