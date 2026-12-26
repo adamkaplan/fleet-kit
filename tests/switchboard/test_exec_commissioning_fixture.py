@@ -4802,18 +4802,22 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
             "repo": code_repo, "issue": 42, "issue_repo": ask_repo, "reports_to": "lead-ops",
         }), encoding="utf-8")
 
+        from fleetkit.exec_client import ExecQueueBlobTransport, blob_receipt_path
+        from fleetkit.exec_client.codec import compute_result_id
+        rid1 = compute_result_id("wrk_host_s9_1", 1, "failed", "b" * 64)
         rcpt = {
             "schema": "workspec.result.v1",
             "work_id": "wrk_host_s9_1",
-            "result_id": "res_000000000000000000000042",
+            "result_id": rid1,
             "idempotency_key": "c-host-s9-1",
             "operation_id": "op_host_s9_1",
-            "origin": "direct", "owner": "owner-1", "supervisor_id": "sup-host",
+            "origin": "direct", "owner": "owner-1", "parent_work_id": "", "supervisor_id": "sup-host",
             "supervisor_generation": 1, "seq": 1, "terminal_state": "failed",
+            "client_label": "tester",
             "resolved_rev": "a" * 40,
             "proof": {"requirement": "verify_verdict", "satisfied": False, "evidence_sha256": "b" * 64, "landed_sha": ""},
             "artifacts": [], "error_code": "objective_failed",
-            "summary": "FAIL_FILE_MISSING", "consumed": False,
+            "summary": "FAIL_FILE_MISSING", "consumed": True,
         }
 
         sent_notices = []
@@ -4885,10 +4889,10 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
         for c in calls:
             self.assertNotIn(code_repo, " ".join(c["argv"]), "must never touch code repo when ask repo differs")
         posted_body = json.loads(post_calls[0]["stdin"])["body"]
-        self.assertIn("res_000000000000000000000042", posted_body)
+        self.assertIn(rid1, posted_body)
         self.assertIn("Objective check did not pass (failed); issue stays open.", posted_body)
         j = json.loads((st / "exec-delivered-results.json").read_text(encoding="utf-8"))
-        ent = j["delivered"]["res_000000000000000000000042"]
+        ent = j["delivered"][rid1]
         self.assertTrue(ent["objective_issue_comment_posted"])
         self.assertEqual(ent["objective_issue_comment_repo"], ask_repo)
         self.assertEqual(ent["objective_issue_comment_url"], "https://github.com/acme-org/widget-asks/issues/42#issuecomment-101")
@@ -4919,18 +4923,22 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
             "repo": "acme-org/widget-service", "issue": 42, "issue_repo": ask_repo, "reports_to": "lead-ops",
         }), encoding="utf-8")
 
+        from fleetkit.exec_client import ExecQueueBlobTransport, blob_receipt_path
+        from fleetkit.exec_client.codec import compute_result_id
+        rid_f3 = compute_result_id("wrk_f3_1", 1, "failed", "b" * 64)
         rcpt = {
             "schema": "workspec.result.v1",
             "work_id": "wrk_f3_1",
-            "result_id": "res_0000000000000000000000f3",
+            "result_id": rid_f3,
             "idempotency_key": "c-f3-1",
             "operation_id": "op_f3_1",
-            "origin": "direct", "owner": "owner-1", "supervisor_id": "sup-f3",
+            "origin": "direct", "owner": "owner-1", "parent_work_id": "", "supervisor_id": "sup-f3",
             "supervisor_generation": 1, "seq": 1, "terminal_state": "failed",
+            "client_label": "tester",
             "resolved_rev": "a" * 40,
             "proof": {"requirement": "verify_verdict", "satisfied": False, "evidence_sha256": "b" * 64, "landed_sha": ""},
             "artifacts": [], "error_code": "objective_failed",
-            "summary": "FAIL_FILE_MISSING", "consumed": False,
+            "summary": "FAIL_FILE_MISSING", "consumed": True,
         }
 
         sent_notices = []
@@ -4996,7 +5004,7 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
             runner.close()
 
         j = json.loads((st / "exec-delivered-results.json").read_text(encoding="utf-8"))
-        ent = j["delivered"]["res_0000000000000000000000f3"]
+        ent = j["delivered"][rid_f3]
         self.assertFalse(ent["objective_issue_comment_posted"])
         self.assertFalse(ent["objective_issue_comment_pending"])
         self.assertEqual(ent["objective_issue_comment_attempts"], 3)
