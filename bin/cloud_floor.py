@@ -5251,7 +5251,8 @@ class ExecSupervisorRunner:
                 if not fname.endswith(".json"):
                     continue
                 try:
-                    rec_obj = json.loads(Path(cdir, fname).read_text(encoding="utf-8"))
+                    with open(os.path.join(cdir, fname), encoding="utf-8") as _fh:
+                        rec_obj = json.load(_fh)
                 except Exception:
                     continue
                 if isinstance(rec_obj, dict) and str(rec_obj.get("work_id") or "").strip() == wid:

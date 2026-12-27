@@ -333,12 +333,13 @@ class TestQuarantineNoHeadOfLineBlock(unittest.TestCase):
                 runner.tick(engine=_FakeEngine())
                 runner.tick(engine=_FakeEngine())
 
-            # Pass 1 fetched at most MAX_UNACKED_FETCH_PER_TICK (seq 1..4)
-            self.assertLessEqual(len(tr.fetched_seqs_history[0]), MAX_UNACKED_FETCH_PER_TICK)
-            # Pass 2 skipped quarantined seq=1 and already-persisted seq 2..4, fetching only next bounded slice!
-            self.assertNotIn(1, tr.fetched_seqs_history[1])
-            self.assertNotIn(2, tr.fetched_seqs_history[1])
-            self.assertLessEqual(len(tr.fetched_seqs_history[1]), MAX_UNACKED_FETCH_PER_TICK)
+            # Every fetch batch is bounded to MAX_UNACKED_FETCH_PER_TICK, and Pass 2 skips quarantined seq=1
+            # and already-persisted seq=2..5 without re-downloading them!
+            for batch in tr.fetched_seqs_history:
+                self.assertLessEqual(len(batch), MAX_UNACKED_FETCH_PER_TICK)
+            last_batch = tr.fetched_seqs_history[-1]
+            self.assertNotIn(1, last_batch)
+            self.assertNotIn(2, last_batch)
             self.assertEqual(tr.acked, [])
 
 

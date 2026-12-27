@@ -816,13 +816,36 @@ class SupervisorLoop:
             if getattr(self.transport, "_supports_incremental_fetch", False):
                 if next_needed_seq in known_seqs:
                     fetched, fetch_quarantined = [], []
-                else:
+                elif next_needed_seq in q_seqs:
                     fetched, fetch_quarantined = self.transport.fetch_pending_receipts_with_quarantine(
                         supervisor_id=self.supervisor_id,
                         after_seq=remote_last_acked,
                         skip_seqs=known_seqs | q_seqs,
                         max_fetch=MAX_UNACKED_FETCH_PER_TICK,
                     )
+                else:
+                    fetched, fetch_quarantined = self.transport.fetch_pending_receipts_with_quarantine(
+                        supervisor_id=self.supervisor_id,
+                        after_seq=remote_last_acked,
+                        skip_seqs=known_seqs | q_seqs,
+                        max_fetch=1,
+                    )
+                    if fetch_quarantined and any(q.get("seq") == next_needed_seq for q in fetch_quarantined):
+                        self.store.record_quarantined(
+                            fetch_quarantined,
+                            owner=self.owner,
+                            supervisor_id=self.supervisor_id,
+                        )
+                        errors.extend(item["error_code"] for item in fetch_quarantined)
+                        q_seqs = self.store.quarantined_seqs(self.supervisor_id)
+                        more_fetched, more_q = self.transport.fetch_pending_receipts_with_quarantine(
+                            supervisor_id=self.supervisor_id,
+                            after_seq=remote_last_acked,
+                            skip_seqs=known_seqs | q_seqs,
+                            max_fetch=MAX_UNACKED_FETCH_PER_TICK,
+                        )
+                        fetched.extend(more_fetched)
+                        fetch_quarantined = more_q
             else:
                 fetched, fetch_quarantined = self.transport.fetch_pending_receipts_with_quarantine(
                     supervisor_id=self.supervisor_id,
@@ -897,6 +920,13 @@ class SupervisorLoop:
             if entry is None or "receipt" not in entry:
                 active_q = self.store.quarantined_seqs(self.supervisor_id)
                 if next_seq in active_q:
+                    if not errors:
+                        q_code = next(
+                            (str(q.get("error_code") or "") for q in self.store.quarantined_entries()
+                             if q.get("seq") == next_seq and str(q.get("supervisor_id") or "") in (self.supervisor_id, "")),
+                            "quarantined",
+                        ) or "quarantined"
+                        errors.append(q_code)
                     later_undelivered = [
                         e for e in self.store.pending_entries(self.owner, self.supervisor_id)
                         if int(e["receipt"]["seq"]) > next_seq and not e.get("local_disposition")
