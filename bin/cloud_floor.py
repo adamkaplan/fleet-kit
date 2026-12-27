@@ -5154,10 +5154,33 @@ class ExecSupervisorRunner:
                         return ""
                     primary_target = cos_target
             else:
+                owed_key = "job:%s:%s" % (str((record or {}).get("worker") or rcpt.get("work_id") or "worker"), rid)
+                owed_post = reports_to or primary_target
+                rec_owed_fn = D["H"].get("record_owed_item") if isinstance(D.get("H"), dict) else None
+                clr_owed_fn = D["H"].get("clear_owed_item") if isinstance(D.get("H"), dict) else None
                 ok = _send_and_confirm(primary_target, msg, issue, repo, dedup_key=rid)
-                if not ok and not use_cluster_relay and primary_target != cos_agent:
-                    primary_target = cos_agent
-                    ok = _send_and_confirm(cos_agent, msg, issue, repo, dedup_key=rid + ":cos")
+                if ok:
+                    if callable(clr_owed_fn):
+                        try:
+                            clr_owed_fn(runner_self.state_dir, owed_key)
+                        except Exception:
+                            pass
+                else:
+                    if callable(rec_owed_fn) and owed_post and owed_post != cos_agent:
+                        try:
+                            rec_owed_fn(
+                                runner_self.state_dir,
+                                owed_key,
+                                owed_post,
+                                "finished job %s (%s, result_id=%s)" % (str((record or {}).get("worker") or rcpt.get("work_id") or ""), str(rcpt.get("terminal_state") or ""), rid),
+                                now_s,
+                                repo=repo,
+                            )
+                        except Exception:
+                            pass
+                    if not use_cluster_relay and primary_target != cos_agent:
+                        primary_target = cos_agent
+                        ok = _send_and_confirm(cos_agent, msg, issue, repo, dedup_key=rid + ":cos")
                 if not ok:
                     journal_doc["delivered"].pop(rid, None)
                     try:

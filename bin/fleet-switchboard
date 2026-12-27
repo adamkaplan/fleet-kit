@@ -8468,6 +8468,160 @@ def early_decisions(engine, discovery=None):
 
 WAITING_ON_POLL_INTERVAL_S = 300.0
 WAITING_ON_GRACE_S = 1800.0
+WAITING_ON_BOUNDED_PERIOD_S = 86400.0
+OWED_ITEMS_FILE = "owed-items.json"
+
+
+def _load_owed_items(state_dir):
+    path = os.path.join(str(state_dir), OWED_ITEMS_FILE)
+    try:
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except (FileNotFoundError, OSError, ValueError):
+        return {}
+
+
+def _save_owed_items(state_dir, items):
+    path = os.path.join(str(state_dir), OWED_ITEMS_FILE)
+    if not items:
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        return
+    _write_private(path, json.dumps(items, indent=2, sort_keys=True) + "\n")
+
+
+def record_owed_item(state_dir, key, post, what, first_failed_at, repo=None):
+    """Persist an undeliverable owed item (finished job, due reminder, wake, decision) with stable first_failed_at."""
+    if state_dir is None or not key or not post:
+        return
+    items = _load_owed_items(state_dir)
+    prev = items.get(key) if isinstance(items.get(key), dict) else None
+    since_ts = int(prev.get("first_failed_at")) if prev and isinstance(prev.get("first_failed_at"), (int, float)) else int(first_failed_at)
+    items[key] = {
+        "post": str(post),
+        "what": str(what)[:240],
+        "first_failed_at": since_ts,
+        "repo": str(repo or "") or None,
+    }
+    _save_owed_items(state_dir, items)
+
+
+def clear_owed_item(state_dir, key):
+    if state_dir is None or not key:
+        return
+    items = _load_owed_items(state_dir)
+    if key in items:
+        items.pop(key, None)
+        _save_owed_items(state_dir, items)
+
+
+def _call_lean_owed_duty(engine, *, registered, retired, has_owed_item, issue_closed, first_failed_at, now, grace_seconds):
+    """Call compiled Lean `exec.owed_duty_step`. Returns `(decision_dict, kernel_err_str)`."""
+    try:
+        from fleetkit.exec_client.kernel import KernelError, decide_owed_duty
+        dec = decide_owed_duty({
+            "registered": bool(registered),
+            "retired": bool(retired),
+            "has_owed_item": bool(has_owed_item),
+            "issue_closed": bool(issue_closed),
+            "first_failed_at": max(0, int(first_failed_at)),
+            "now": max(0, int(now)),
+            "grace_seconds": max(0, int(grace_seconds)),
+        })
+        _waiting_on_clear_episode(engine, "kernel_unavailable")
+        return dec, ""
+    except Exception as err:
+        msg = "Lean kernel unavailable for owed-duty decision (%s)" % _one_line(str(err), 120)
+        _waiting_on_log_once(engine, "kernel_unavailable", "waiting_on.kernel_unavailable", msg)
+        return None, msg
+
+
+def _call_lean_bounded_wait(engine, *, subscribed_at, last_check_wake_at, period_seconds, now):
+    """Call compiled Lean `exec.bounded_wait_step`. Returns `(decision_dict, kernel_err_str)`."""
+    try:
+        from fleetkit.exec_client.kernel import decide_bounded_wait
+        dec = decide_bounded_wait({
+            "subscribed_at": max(0, int(subscribed_at)),
+            "last_check_wake_at": max(0, int(last_check_wake_at)),
+            "period_seconds": max(0, int(period_seconds)),
+            "now": max(0, int(now)),
+        })
+        _waiting_on_clear_episode(engine, "kernel_unavailable")
+        return dec, ""
+    except Exception as err:
+        msg = "Lean kernel unavailable for bounded-wait decision (%s)" % _one_line(str(err), 120)
+        _waiting_on_log_once(engine, "kernel_unavailable", "waiting_on.kernel_unavailable", msg)
+        return None, msg
+
+
+def owed_duty_pass(engine, now):
+    """Action A: evaluate undeliverable owed items (`owed-items.json`) via compiled Lean `exec.owed_duty_step`.
+    Covers registered, retired, AND unregistered posts, independent of whether `cos` is running.
+    If the Lean kernel is missing or fails, says so visibly and surfaces the entry to the person (never silence)."""
+    state = getattr(engine, "state_dir", None)
+    if state is None:
+        return []
+    items = _load_owed_items(state)
+    if not items:
+        return []
+    disc = getattr(engine, "discovery", None)
+    registered_set = known_waiting_on_subscribers(state, discovery=disc)
+    try:
+        retired_set = set(read_retired(Path(state)) or ())
+    except Exception:
+        retired_set = set()
+
+    entries = []
+    for key, rec in sorted(items.items()):
+        if not isinstance(rec, dict):
+            continue
+        post = str(rec.get("post") or "").strip()
+        what = str(rec.get("what") or "owed item").strip()
+        first_failed = int(rec.get("first_failed_at") or int(now))
+        repo = rec.get("repo") or None
+        if not post:
+            continue
+        is_ret = post in retired_set
+        is_reg = (post in registered_set) or is_ret
+        dec, kerr = _call_lean_owed_duty(
+            engine,
+            registered=is_reg,
+            retired=is_ret,
+            has_owed_item=True,
+            issue_closed=False,
+            first_failed_at=first_failed,
+            now=int(now),
+            grace_seconds=int(WAITING_ON_GRACE_S),
+        )
+        restart_cmd = "fleet-switchboard launch %s --headless" % post
+        if dec is None:
+            # Fail-visible: Lean kernel missing/failed -> visibly report and show entry to the person, never silence
+            entries.append({
+                "id": "owed:%s" % key,
+                "title": "Owed item for %s (Lean kernel unavailable)" % post,
+                "headline": "Lean kernel unavailable (%s); %s owed to %s — start post: %s" % (kerr, what, post, restart_cmd),
+                "ask": None,
+                "repo": repo,
+                "agent": post,
+                "kind": "owed-duty-surface",
+                "since": iso(first_failed),
+                "tier": "human",
+            })
+        elif dec.get("action") == "surface_human":
+            entries.append({
+                "id": "owed:%s" % key,
+                "title": "Owed item undeliverable to %s" % post,
+                "headline": "%s could not be delivered to %s for 30m+ — start post: %s" % (what, post, restart_cmd),
+                "ask": None,
+                "repo": repo,
+                "agent": post,
+                "kind": "owed-duty-surface",
+                "since": iso(int(dec.get("since") or first_failed)),
+                "tier": "human",
+            })
+    return entries
 
 
 def _read_waiting_on_issue_state(engine, repo, number, now):
@@ -8644,6 +8798,41 @@ def waiting_on_pass(engine, now):
         pass
     registered = known_waiting_on_subscribers(state, discovery=disc)
 
+    # Bounded wait (02 Law 2a): periodic "still open, check again" wake via compiled Lean `exec.bounded_wait_step`
+    meta_path = os.path.join(str(state), wo.META_FILE_NAME)
+    meta = wo.load_meta(meta_path)
+    meta_changed = False
+    active_meta_keys = set()
+    for sub, targets in sorted(after.items()):
+        for t in targets:
+            mk = wo.meta_key(sub, t)
+            active_meta_keys.add(mk)
+            ent = meta.get(mk)
+            if ent is None:
+                ent = {"subscribed_at": int(now), "last_check_wake_at": 0}
+                meta[mk] = ent
+                meta_changed = True
+            bdec, bkerr = _call_lean_bounded_wait(
+                engine,
+                subscribed_at=ent["subscribed_at"],
+                last_check_wake_at=ent["last_check_wake_at"],
+                period_seconds=int(WAITING_ON_BOUNDED_PERIOD_S),
+                now=int(now),
+            )
+            if bdec is not None and bdec.get("action") == "emit_periodic_check":
+                try:
+                    _deliver(sub, wo.periodic_check_text(t, sub), dedup_key=wo.wake_dedup_key())
+                    ent["last_check_wake_at"] = int(now)
+                    meta_changed = True
+                except Exception:
+                    failed_since.setdefault(sub, now)
+    for old_k in list(meta):
+        if old_k not in active_meta_keys:
+            meta.pop(old_k, None)
+            meta_changed = True
+    if meta_changed:
+        wo.save_meta(meta_path, meta, _write_private)
+
     # Prune tracking for subscribers no longer waiting or now live again (except pending wakes still failing)
     for k in list(failed_since):
         if k not in all_waiting_subs or (k in live and k not in pending_by_sub):
@@ -8651,6 +8840,11 @@ def waiting_on_pass(engine, now):
     for k in list(missing_since):
         if k not in all_waiting_subs or k in registered:
             missing_since.pop(k, None)
+
+    try:
+        retired_set = set(read_retired(Path(state)) or ())
+    except Exception:
+        retired_set = set()
 
     missing_entries = []
     for sub in sorted(all_waiting_subs):
@@ -8661,31 +8855,52 @@ def waiting_on_pass(engine, now):
             if parsed is not None:
                 first_repo = parsed[0]
                 break
-        if sub in failed_since:
-            first_seen = failed_since[sub]
-            if now - first_seen < WAITING_ON_GRACE_S:
-                continue
-            headline = "Waiter %s unreachable for 30m+ after %s closed" % (sub, ", ".join(targets))
-        elif sub in registered:
-            # Registered & not retired, issue still open: normal quiet/restarting post -> NO entry
-            continue
-        else:
-            # Retired or no longer registered while waiting on open issue: 30-min grace, stable `since`
-            first_seen = missing_since.setdefault(sub, now)
-            if now - first_seen < WAITING_ON_GRACE_S:
-                continue
-            headline = "Waiter %s disappeared while waiting on %s" % (sub, ", ".join(targets))
-        missing_entries.append({
-            "id": "waiting-on:%s" % sub,
-            "title": "Waiter %s disappeared" % sub,
-            "headline": headline,
-            "ask": None,
-            "repo": first_repo,
-            "agent": sub,
-            "kind": "waiting-on-missing-waiter",
-            "since": iso(first_seen),
-            "tier": "human",
-        })
+        has_owed = sub in failed_since or sub in pending_by_sub
+        is_ret = sub in retired_set
+        is_reg = (sub in registered) or is_ret
+        first_seen = failed_since[sub] if has_owed else (missing_since.setdefault(sub, now) if (not is_reg or is_ret) else int(now))
+        dec, kerr = _call_lean_owed_duty(
+            engine,
+            registered=is_reg,
+            retired=is_ret,
+            has_owed_item=has_owed,
+            issue_closed=False,
+            first_failed_at=int(first_seen),
+            now=int(now),
+            grace_seconds=int(WAITING_ON_GRACE_S),
+        )
+        restart_cmd = "fleet-switchboard launch %s --headless" % sub
+        if dec is None:
+            # Fail-visible: Lean kernel unavailable -> visibly show entry to person when owed or missing
+            if has_owed or (not is_reg or is_ret):
+                missing_entries.append({
+                    "id": "waiting-on:%s" % sub,
+                    "title": "Waiter %s (Lean kernel unavailable)" % sub,
+                    "headline": "Lean kernel unavailable (%s); waiter %s on %s — start post: %s" % (kerr, sub, ", ".join(targets), restart_cmd),
+                    "ask": None,
+                    "repo": first_repo,
+                    "agent": sub,
+                    "kind": "waiting-on-missing-waiter",
+                    "since": iso(first_seen),
+                    "tier": "human",
+                })
+        elif dec.get("action") == "surface_human":
+            reason = dec.get("reason") or ""
+            if reason == "owed_item_undeliverable":
+                headline = "Waiter %s unreachable for 30m+ after %s closed — start post: %s" % (sub, ", ".join(targets), restart_cmd)
+            else:
+                headline = "Waiter %s disappeared while waiting on %s — start post: %s" % (sub, ", ".join(targets), restart_cmd)
+            missing_entries.append({
+                "id": "waiting-on:%s" % sub,
+                "title": "Waiter %s disappeared" % sub,
+                "headline": headline,
+                "ask": None,
+                "repo": first_repo,
+                "agent": sub,
+                "kind": "waiting-on-missing-waiter",
+                "since": iso(int(dec.get("since") or first_seen)),
+                "tier": "human",
+            })
     return missing_entries
 
 
@@ -8772,6 +8987,10 @@ def publish_decisions(engine):
         decisions = list(decisions) + waiting_on_pass(engine, now)
     except Exception as err:
         engine._note("waiting_on.error", None, {"error": _one_line("%s: %s" % (type(err).__name__, err), 200)})
+    try:
+        decisions = list(decisions) + owed_duty_pass(engine, now)
+    except Exception as err:
+        engine._note("owed_duty.error", None, {"error": _one_line("%s: %s" % (type(err).__name__, err), 200)})
     apply_notice_effects(engine)
     store = decision_store(engine)
     try:

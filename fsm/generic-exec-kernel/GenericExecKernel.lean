@@ -1501,4 +1501,109 @@ theorem commission_landed_code_requires_exact_contract (inp : CommissionCheckInp
     · exfalso; apply hNotBad; simp [h1, h2]
   · exfalso; apply hNotBad; simp [h1]
 
+/-! ## Owed-item duty surfacing (Action A + #2648 waiter-missing rule) & Bounded Wait (02 Law 2a) -/
+
+inductive OwedDutyAction where
+  | none
+  | wait
+  | surfaceHuman
+  deriving DecidableEq, Repr
+
+structure OwedDutyInput where
+  registered : Bool
+  retired : Bool
+  hasOwedItem : Bool
+  issueClosed : Bool
+  firstFailedAt : Nat
+  now : Nat
+  graceSeconds : Nat
+  deriving DecidableEq, Repr
+
+structure OwedDutyDecision where
+  action : OwedDutyAction
+  reason : String
+  since : Nat
+  deriving DecidableEq, Repr
+
+def decideOwedDuty (inp : OwedDutyInput) : OwedDutyDecision :=
+  if inp.hasOwedItem || inp.issueClosed then
+    if inp.now >= inp.firstFailedAt + inp.graceSeconds then
+      { action := .surfaceHuman, reason := "owed_item_undeliverable", since := inp.firstFailedAt }
+    else
+      { action := .wait, reason := "grace_period", since := inp.firstFailedAt }
+  else if inp.registered && !inp.retired then
+    { action := .none, reason := "quiet_post_open_wait", since := 0 }
+  else if inp.now >= inp.firstFailedAt + inp.graceSeconds then
+    { action := .surfaceHuman, reason := "retired_or_unregistered_waiter", since := inp.firstFailedAt }
+  else
+    { action := .wait, reason := "grace_period", since := inp.firstFailedAt }
+
+/-- Witness: any owed item (even for a retired or unregistered post) surfaces to the person once graceSeconds elapses, keeping stable `since`. -/
+theorem owed_item_surfaces_after_grace (inp : OwedDutyInput)
+    (hOwed : inp.hasOwedItem = true)
+    (hElapsed : inp.now >= inp.firstFailedAt + inp.graceSeconds) :
+    decideOwedDuty inp = { action := .surfaceHuman, reason := "owed_item_undeliverable", since := inp.firstFailedAt } := by
+  unfold decideOwedDuty
+  simp [hOwed, hElapsed]
+
+/-- Counterexample / safety: before graceSeconds elapses (e.g. successor starts at minute 20), an owed item waits and does NOT alarm prematurely. -/
+theorem owed_item_waits_before_grace (inp : OwedDutyInput)
+    (hOwed : inp.hasOwedItem = true)
+    (hEarly : inp.now < inp.firstFailedAt + inp.graceSeconds) :
+    (decideOwedDuty inp).action = .wait := by
+  unfold decideOwedDuty
+  have hNot : ¬ (inp.now >= inp.firstFailedAt + inp.graceSeconds) := by omega
+  simp [hOwed, hNot]
+
+/-- Witness: a registered, non-retired quiet post waiting on an open issue with no owed item never alarms (even after 24h+). -/
+theorem quiet_registered_post_open_wait_never_surfaces (inp : OwedDutyInput)
+    (hReg : inp.registered = true)
+    (hNotRet : inp.retired = false)
+    (hNoOwed : inp.hasOwedItem = false)
+    (hOpen : inp.issueClosed = false) :
+    (decideOwedDuty inp).action = .none := by
+  unfold decideOwedDuty
+  simp [hReg, hNotRet, hNoOwed, hOpen]
+
+inductive BoundedWaitAction where
+  | silent
+  | emitPeriodicCheck
+  deriving DecidableEq, Repr
+
+structure BoundedWaitInput where
+  subscribedAt : Nat
+  lastCheckWakeAt : Nat
+  periodSeconds : Nat
+  now : Nat
+  deriving DecidableEq, Repr
+
+structure BoundedWaitDecision where
+  action : BoundedWaitAction
+  nextCheckAt : Nat
+  deriving DecidableEq, Repr
+
+def decideBoundedWait (inp : BoundedWaitInput) : BoundedWaitDecision :=
+  let anchor := if inp.lastCheckWakeAt > 0 then inp.lastCheckWakeAt else inp.subscribedAt
+  if inp.periodSeconds > 0 && inp.now >= anchor + inp.periodSeconds then
+    { action := .emitPeriodicCheck, nextCheckAt := inp.now + inp.periodSeconds }
+  else
+    { action := .silent, nextCheckAt := anchor + inp.periodSeconds }
+
+/-- Witness (02 Law 2a): once `periodSeconds > 0` elapses since subscription/last wake, emit one periodic check wake. -/
+theorem bounded_wait_emits_after_period (inp : BoundedWaitInput)
+    (hPos : inp.periodSeconds > 0)
+    (hElapsed : inp.now >= (if inp.lastCheckWakeAt > 0 then inp.lastCheckWakeAt else inp.subscribedAt) + inp.periodSeconds) :
+    (decideBoundedWait inp).action = .emitPeriodicCheck := by
+  unfold decideBoundedWait
+  simp [hPos, hElapsed]
+
+/-- Counterexample / anti-spam: before a full period elapses after a wake, `decideBoundedWait` stays silent (at most once per period). -/
+theorem bounded_wait_at_most_once_per_period (inp : BoundedWaitInput)
+    (hWoken : inp.lastCheckWakeAt > 0)
+    (hEarly : inp.now < inp.lastCheckWakeAt + inp.periodSeconds) :
+    (decideBoundedWait inp).action = .silent := by
+  unfold decideBoundedWait
+  have hNot : ¬ (inp.now >= inp.lastCheckWakeAt + inp.periodSeconds) := by omega
+  simp [hWoken, hNot]
+
 end GenericExecKernel

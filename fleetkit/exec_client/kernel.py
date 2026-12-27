@@ -259,3 +259,32 @@ def decide_mandate_running_action(params: dict, binary: str | None = None, expec
     ):
         raise KernelError("invalid exec.mandate_running_action response shape")
     return dict(res)
+
+
+def decide_owed_duty(params: dict, binary: str | None = None, expected_sha256: str | None = None) -> dict:
+    """Call compiled Lean `exec.owed_duty_step` and validate the response shape strictly."""
+    res = _call_serialized("exec.owed_duty_step", params, binary=binary, expected_sha256=expected_sha256)
+    if set(res.keys()) != {"action", "reason", "since"}:
+        raise KernelError("unexpected keys in exec.owed_duty_step response")
+    if (
+        res.get("action") not in ("none", "wait", "surface_human")
+        or not isinstance(res.get("reason"), str)
+        or isinstance(res.get("since"), bool)
+        or not isinstance(res.get("since"), int)
+    ):
+        raise KernelError("invalid exec.owed_duty_step response shape")
+    return dict(res)
+
+
+def decide_bounded_wait(params: dict, binary: str | None = None, expected_sha256: str | None = None) -> dict:
+    """Call compiled Lean `exec.bounded_wait_step` and validate the response shape strictly."""
+    res = _call_serialized("exec.bounded_wait_step", params, binary=binary, expected_sha256=expected_sha256)
+    if set(res.keys()) != {"action", "next_check_at"}:
+        raise KernelError("unexpected keys in exec.bounded_wait_step response")
+    if (
+        res.get("action") not in ("silent", "emit_periodic_check")
+        or isinstance(res.get("next_check_at"), bool)
+        or not isinstance(res.get("next_check_at"), int)
+    ):
+        raise KernelError("invalid exec.bounded_wait_step response shape")
+    return dict(res)

@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""Action A (owed-item surfacing without CoS) + Bounded Wait (02 Law 2a) via compiled Lean kernel."""
+
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO = Path(__file__).resolve().parents[2]
+SB_PATH = REPO / "bin" / "fleet-switchboard"
+WO_PATH = REPO / "tools" / "waiting_on.py"
+VECTORS_PATH = REPO / "fsm" / "generic-exec-kernel" / "vectors.json"
+
+
+def _load_mod(name: str, path: Path):
+    if name in sys.modules:
+        return sys.modules[name]
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    loader.exec_module(mod)
+    return mod
+
+
+def _write_private(path, text):
+    Path(path).write_text(text, encoding="utf-8")
+    os.chmod(path, 0o600)
+
+
+class TestOwedDutyAndBoundedWait(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.sb = _load_mod("sb_owed_duty_test", SB_PATH)
+        cls.wo = _load_mod("wo_owed_duty_test", WO_PATH)
+        cls.cw = cls.sb.load_module("cloud_worker").bind(vars(cls.sb))
+        cls.cf = cls.cw.cloud_floor
+
+    def test_lean_golden_vectors_replay_zero_diff(self) -> None:
+        kernel_bin = os.environ.get("FLEET_EXEC_KERNEL_BIN") or ""
+        self.assertTrue(kernel_bin and os.path.isfile(kernel_bin), "FLEET_EXEC_KERNEL_BIN must point to compiled Lean kernel")
+        res = subprocess.run([kernel_bin, "--replay", str(VECTORS_PATH)], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        summary = json.loads(res.stdout)
+        self.assertEqual(summary["failures"], [])
+        self.assertGreaterEqual(summary["total"], 100)
+        self.assertEqual(summary["passed"], summary["total"])
+
+    def test_no_cos_finished_job_dead_post_surfaces_after_30m_and_successor_at_20m_clears_and_receives_once(self) -> None:
+        # Scenario A: NO cos anywhere, post dead when job finishes -> 0 entries at 20m, 1 human entry at 30m
+        with tempfile.TemporaryDirectory() as d:
+            state = Path(d)
+            (state / "registry.json").write_text(json.dumps({"entries": {"post-alpha": {"session": "ses_1"}}}))
+            t0 = 10000
+            self.sb.record_owed_item(state, "job:w-1:res_1", "post-alpha", "finished job w-1 (done, result_id=res_1)", t0, repo="acme/api")
+
+            eng = type("E", (), {"state_dir": state, "discovery": type("D", (), {"agents": {}, "problems": []})(), "config": {}})()
+            # Minute 20 (1200s < 1800s): still in grace period -> 0 entries
+            self.assertEqual(self.sb.owed_duty_pass(eng, t0 + 1200), [])
+            # Minute 30 (1800s): 1 visible human entry with what is owed + restart command + stable since
+            entries = self.sb.owed_duty_pass(eng, t0 + 1800)
+            self.assertEqual(len(entries), 1)
+            self.assertEqual(entries[0]["tier"], "human")
+            self.assertEqual(entries[0]["agent"], "post-alpha")
+            self.assertIn("finished job w-1", entries[0]["headline"])
+            self.assertIn("fleet-switchboard launch post-alpha --headless", entries[0]["headline"])
+            since_30 = entries[0]["since"]
+            # Minute 45: stable `since`
+            entries_45 = self.sb.owed_duty_pass(eng, t0 + 2700)
+            self.assertEqual(entries_45[0]["since"], since_30)
+
+        # Scenario B: Successor starts at minute 20 -> finished job notice arrives ONCE, owed item cleared, 0 human entries at 30m
+        with tempfile.TemporaryDirectory() as d:
+            state = Path(d)
+            (state / "cloud").mkdir()
+            (state / "registry.json").write_text(json.dumps({"entries": {"post-beta": {"session": "ses_1"}}}))
+            (state / "cloud" / "w-beta.json").write_text(json.dumps({
+                "worker": "w-beta", "backend": "floor", "exec_transport": "queue",
+                "work_id": "wrk_beta_1", "reports_to": "post-beta", "issue": 42, "repo": "acme/api",
+            }))
+            rcpt = {
+                "schema": "workspec.result.v1", "seq": 1, "work_id": "wrk_beta_1", "result_id": "res_beta_1",
+                "operation_id": "op_beta", "idempotency_key": "idem_beta", "owner": "acme-owner",
+                "supervisor_id": "sup-acme-main", "supervisor_generation": 1, "origin": "direct",
+                "parent_work_id": "", "client_label": "coder", "consumed": True, "acked": False,
+                "ack_disposition": "", "ack_generation": 0, "terminal_state": "done", "error_code": "",
+                "summary": "All checks passed", "resolved_rev": "a" * 40,
+                "proof": {"requirement": "turn_evidence", "satisfied": True, "evidence_sha256": "b" * 64, "landed_sha": ""},
+                "artifacts": [],
+            }
+
+            class _Tr:
+                def __init__(self):
+                    self.cursor = 0
+                    self.acked = []
+
+                def register_supervisor(self, supervisor_id, registration_id, **kw):
+                    return {"registered": True, "active_generation": 1, "last_acked_seq": self.cursor}
+
+                def read_ack_cursor(self, supervisor_id):
+                    return {"schema": "workspec.cursor.v1", "supervisor_id": supervisor_id, "active_generation": 1, "last_acked_seq": self.cursor}
+
+                def fetch_pending_receipts_with_quarantine(self, *, supervisor_id, after_seq=0, **kw):
+                    return ([rcpt] if after_seq < 1 else [], [])
+
+                def ack_receipt(self, *, seq, **kw):
+                    self.cursor = seq
+                    self.acked.append(seq)
+                    return {"acked": True, "last_acked_seq": self.cursor}
+
+            post_alive = [False]
+            delivered = []
+
+            class _Eng:
+                state_dir = state
+                config = {}
+                discovery = type("D", (), {"agents": {}, "problems": []})()
+
+                def send(self, sender, recipient, text, issue=None, repo=None, dedup_key=None):
+                    # NO cos anywhere! Only post-beta exists once successor starts at minute 20
+                    if recipient == "post-beta" and post_alive[0]:
+                        delivered.append((recipient, text))
+                        return {"sent": True}
+                    return {"sent": False}
+
+            env = {
+                "CW_FLOOR_URL": "https://floor.example.internal",
+                "CW_FLOOR_EXEC_QUEUE": "1",
+                "CW_FLOOR_EXEC_QUEUE_URL": "http://127.0.0.1:18080/q",
+                "CW_FLOOR_EXEC_BLOB_URL": "http://127.0.0.1:18080/b",
+                "CW_FLOOR_EXEC_OWNER": "acme-owner",
+                "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-acme-main",
+                "CW_SWITCHBOARD_AUTHORITY": "local",
+            }
+            tr = _Tr()
+            eng = _Eng()
+            runner = self.cf.ExecSupervisorRunner(state_dir=state, env=env)
+            try:
+                with mock.patch("fleetkit.exec_client.floor_adapter.build_exec_transport", return_value=tr):
+                    # t=0: post-beta is dead, NO cos -> owed item recorded, ACK held
+                    runner.tick(engine=eng)
+                    self.assertEqual(delivered, [])
+                    self.assertEqual(tr.acked, [])
+                    owed_before = self.sb._load_owed_items(state)
+                    self.assertEqual(len(owed_before), 1)
+                    # Minute 20: successor starts under same name post-beta -> notice arrives ONCE, owed item cleared!
+                    post_alive[0] = True
+                    runner.tick(engine=eng)
+                    self.assertEqual(len(delivered), 1)
+                    self.assertEqual(delivered[0][0], "post-beta")
+                    self.assertEqual(tr.acked, [1])
+                    self.assertEqual(self.sb._load_owed_items(state), {})
+                    # Minute 30: 0 human entries!
+                    self.assertEqual(self.sb.owed_duty_pass(eng, 10000 + 1800), [])
+            finally:
+                runner.close()
+
+    def test_retired_and_unregistered_posts_with_owed_item_also_surface_after_30m(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            state = Path(d)
+            (state / "retired.json").write_text(json.dumps({"post-retired": {"at": 9000}}))
+            t0 = 10000
+            self.sb.record_owed_item(state, "job:w-ret:res_r", "post-retired", "finished job w-ret", t0, repo="acme/api")
+            self.sb.record_owed_item(state, "job:w-unr:res_u", "post-unregistered", "finished job w-unr", t0, repo="acme/api")
+            eng = type("E", (), {"state_dir": state, "discovery": type("D", (), {"agents": {}, "problems": []})(), "config": {}})()
+            self.assertEqual(self.sb.owed_duty_pass(eng, t0 + 1200), [])
+            entries = self.sb.owed_duty_pass(eng, t0 + 1800)
+            self.assertEqual(sorted(e["agent"] for e in entries), ["post-retired", "post-unregistered"])
+            self.assertTrue(all(e["tier"] == "human" for e in entries))
+
+    def test_two_posts_waiting_on_each_other_get_one_24h_periodic_check_each_and_no_spam(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            state = Path(d)
+            (state / "registry.json").write_text(json.dumps({"entries": {"post-a": {"session": "s1"}, "post-b": {"session": "s2"}}}))
+            self.wo.save(
+                str(state / self.wo.FILE_NAME),
+                {"post-a": ["issue:acme/api#101"], "post-b": ["issue:acme/api#102"]},
+                _write_private,
+            )
+            sent = []
+
+            class _Hub:
+                def _read_one(self, repo, path, now, fresh=False):
+                    return {"state": "open"}
+
+            class _Eng:
+                state_dir = state
+                hub = _Hub()
+                intents = None
+                discovery = type("D", (), {"agents": {"post-a": object(), "post-b": object()}, "problems": []})()
+                audit = None
+                config = {}
+
+                def send(self, sender, recipient, text, issue=None, repo=None, dedup_key=None):
+                    sent.append((recipient, text))
+                    return {"sent": True}
+
+            eng = _Eng()
+            t0 = 10000
+            # t0: subscribed_at recorded, 0 wakes
+            self.sb.waiting_on_pass(eng, float(t0))
+            self.assertEqual(sent, [])
+            # t0 + 23h59m: still silent
+            self.sb.waiting_on_pass(eng, float(t0 + 86340))
+            self.assertEqual(sent, [])
+            # t0 + 24h: BOTH post-a and post-b get EXACTLY ONE "still open, check again" wake
+            self.sb.waiting_on_pass(eng, float(t0 + 86400))
+            self.assertEqual(sorted(r for r, _ in sent), ["post-a", "post-b"])
+            for _, text in sent:
+                self.assertIn("still open, check again", text)
+            # t0 + 36h (< 24h since last wake): 0 additional wakes (at most once per period!)
+            self.sb.waiting_on_pass(eng, float(t0 + 86400 + 43200))
+            self.assertEqual(len(sent), 2)
+
+    def test_missing_or_failed_lean_kernel_is_visible_and_surfaces_to_person_never_silent(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            state = Path(d)
+            notes = []
+            self.sb.record_owed_item(state, "job:w-k:res_k", "post-k", "finished job w-k", 10000, repo="acme/api")
+
+            class _Eng:
+                state_dir = state
+                discovery = type("D", (), {"agents": {}, "problems": []})()
+                config = {}
+
+                def _note(self, event, subject, detail):
+                    notes.append((event, detail))
+
+            with mock.patch.dict(os.environ, {"FLEET_EXEC_KERNEL_BIN": "/nonexistent/path/to/missing-kernel"}):
+                entries = self.sb.owed_duty_pass(_Eng(), 10500.0)
+            self.assertEqual(len(entries), 1)
+            self.assertEqual(entries[0]["tier"], "human")
+            self.assertIn("Lean kernel unavailable", entries[0]["headline"])
+            self.assertIn("finished job w-k", entries[0]["headline"])
+            self.assertTrue(any(ev == "waiting_on.kernel_unavailable" for ev, _ in notes))
+
+
+if __name__ == "__main__":
+    unittest.main()

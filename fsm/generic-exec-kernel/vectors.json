@@ -3831,6 +3831,156 @@
         "allow_new_children": false,
         "allow_landing": true
       }
+    },
+    {
+      "id": "owed_quiet_registered_open_wait",
+      "method": "exec.owed_duty_step",
+      "params": {
+        "registered": true,
+        "retired": false,
+        "has_owed_item": false,
+        "issue_closed": false,
+        "first_failed_at": 1000,
+        "now": 87400,
+        "grace_seconds": 1800
+      },
+      "expected": {
+        "action": "none",
+        "reason": "quiet_post_open_wait",
+        "since": 0
+      }
+    },
+    {
+      "id": "owed_item_before_30m_grace_waits",
+      "method": "exec.owed_duty_step",
+      "params": {
+        "registered": true,
+        "retired": false,
+        "has_owed_item": true,
+        "issue_closed": false,
+        "first_failed_at": 1000,
+        "now": 2200,
+        "grace_seconds": 1800
+      },
+      "expected": {
+        "action": "wait",
+        "reason": "grace_period",
+        "since": 1000
+      }
+    },
+    {
+      "id": "owed_item_after_30m_surfaces_human",
+      "method": "exec.owed_duty_step",
+      "params": {
+        "registered": true,
+        "retired": false,
+        "has_owed_item": true,
+        "issue_closed": false,
+        "first_failed_at": 1000,
+        "now": 2800,
+        "grace_seconds": 1800
+      },
+      "expected": {
+        "action": "surface_human",
+        "reason": "owed_item_undeliverable",
+        "since": 1000
+      }
+    },
+    {
+      "id": "owed_item_retired_post_surfaces_human",
+      "method": "exec.owed_duty_step",
+      "params": {
+        "registered": true,
+        "retired": true,
+        "has_owed_item": true,
+        "issue_closed": false,
+        "first_failed_at": 1000,
+        "now": 2800,
+        "grace_seconds": 1800
+      },
+      "expected": {
+        "action": "surface_human",
+        "reason": "owed_item_undeliverable",
+        "since": 1000
+      }
+    },
+    {
+      "id": "owed_item_unregistered_post_surfaces_human",
+      "method": "exec.owed_duty_step",
+      "params": {
+        "registered": false,
+        "retired": false,
+        "has_owed_item": true,
+        "issue_closed": false,
+        "first_failed_at": 1000,
+        "now": 2800,
+        "grace_seconds": 1800
+      },
+      "expected": {
+        "action": "surface_human",
+        "reason": "owed_item_undeliverable",
+        "since": 1000
+      }
+    },
+    {
+      "id": "retired_waiter_open_issue_after_30m_surfaces_human",
+      "method": "exec.owed_duty_step",
+      "params": {
+        "registered": false,
+        "retired": true,
+        "has_owed_item": false,
+        "issue_closed": false,
+        "first_failed_at": 1000,
+        "now": 2800,
+        "grace_seconds": 1800
+      },
+      "expected": {
+        "action": "surface_human",
+        "reason": "retired_or_unregistered_waiter",
+        "since": 1000
+      }
+    },
+    {
+      "id": "bounded_wait_before_24h_silent",
+      "method": "exec.bounded_wait_step",
+      "params": {
+        "subscribed_at": 1000,
+        "last_check_wake_at": 0,
+        "period_seconds": 86400,
+        "now": 87399
+      },
+      "expected": {
+        "action": "silent",
+        "next_check_at": 87400
+      }
+    },
+    {
+      "id": "bounded_wait_at_24h_emits_check",
+      "method": "exec.bounded_wait_step",
+      "params": {
+        "subscribed_at": 1000,
+        "last_check_wake_at": 0,
+        "period_seconds": 86400,
+        "now": 87400
+      },
+      "expected": {
+        "action": "emit_periodic_check",
+        "next_check_at": 173800
+      }
+    },
+    {
+      "id": "bounded_wait_once_per_period_after_wake",
+      "method": "exec.bounded_wait_step",
+      "params": {
+        "subscribed_at": 1000,
+        "last_check_wake_at": 87400,
+        "period_seconds": 86400,
+        "now": 100000
+      },
+      "expected": {
+        "action": "silent",
+        "next_check_at": 173800
+      }
     }
   ]
 }
