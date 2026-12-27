@@ -8516,7 +8516,8 @@ def _owed_restart_hint(state_dir, post, *, is_retired=False, repo=None):
         if reg_path.is_file():
             try:
                 reg = json.loads(reg_path.read_text(encoding="utf-8"))
-                rec = (reg.get("agents") if isinstance(reg, dict) and isinstance(reg.get("agents"), dict) else reg).get(post) if isinstance(reg, dict) else None
+                reg_map = reg.get("entries") if isinstance(reg, dict) and isinstance(reg.get("entries"), dict) else (reg.get("agents") if isinstance(reg, dict) and isinstance(reg.get("agents"), dict) else reg)
+                rec = reg_map.get(post) if isinstance(reg_map, dict) else None
                 if isinstance(rec, dict):
                     if isinstance(rec.get("role"), str) and rec["role"].strip():
                         role_hint = rec["role"].strip()

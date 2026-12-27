@@ -4696,7 +4696,10 @@ class ExecSupervisorRunner:
                 return _cluster_resolve_recipient(cand, known, supervisor_id=runner_self.supervisor_id, cos_agent=cos_agent)
             return cand or cos_agent
 
+        last_send_crashed = [False]
+
         def _send_and_confirm(recipient, msg, issue, repo, dedup_key=None):
+            last_send_crashed[0] = False
             if use_cluster_relay:
                 known = _get_cluster_known()
                 if known is None:
@@ -4734,6 +4737,7 @@ class ExecSupervisorRunner:
                 else:
                     outcome = engine.send("switchboard", recipient, msg, issue=issue, repo=repo)
             except Exception as err:
+                last_send_crashed[0] = True
                 print("exec_supervisor: local delivery to %s failed (%s)" % (scrub(recipient, 40), type(err).__name__), file=sys.stderr)
                 return False
             if isinstance(outcome, dict) and outcome.get("action") == "dedup_conflict":
@@ -5186,7 +5190,7 @@ class ExecSupervisorRunner:
                     except (_owed.OwedItemsError, OSError) as _oerr:
                         print("exec_supervisor: failed to clear owed item %s (%s)" % (scrub(owed_key, 80), scrub(str(_oerr), 160)), file=sys.stderr)
                 else:
-                    if owed_post and owed_post != cos_agent:
+                    if not last_send_crashed[0] and owed_post and owed_post != cos_agent:
                         try:
                             _owed.record_owed_item(
                                 runner_self.state_dir,

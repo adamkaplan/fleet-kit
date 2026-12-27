@@ -324,7 +324,7 @@ class TestOwedDutyAndBoundedWait(unittest.TestCase):
                     self.acked.append(seq)
                     return {"acked": True, "last_acked_seq": self.cursor}
 
-            live_posts = {"cos", "other-post"}
+            live_posts = {"chief-of-staff", "other-post"}
             delivered: list[tuple[str, str, str | None]] = []
 
             class _Eng:
@@ -359,7 +359,7 @@ class TestOwedDutyAndBoundedWait(unittest.TestCase):
                     # AND job 2 for other-post arrives immediately unblocked!
                     runner.tick(engine=eng)
                 self.assertEqual(tr.acked, [1, 2])
-                self.assertEqual([r for r, _, _ in delivered], ["cos", "other-post"])
+                self.assertEqual([r for r, _, _ in delivered], ["chief-of-staff", "other-post"])
                 self.assertIn(f"job:w-ct-1:{rid1}", owed_items.load_strict(state))
 
                 # Minute 20 (<30m): still in grace -> 0 human entries
