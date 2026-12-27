@@ -108,6 +108,9 @@ class TestWaitingOnCli(unittest.TestCase):
 
     def test_add_list_remove_and_exit_codes(self):
         with tempfile.TemporaryDirectory() as home:
+            state_dir = Path(home) / ".local" / "state" / "fleet-switchboard"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            (state_dir / "registry.json").write_text(json.dumps({"entries": {"w1": {"session": "ses_w1", "role": "orchestrator"}}}))
             self.assertEqual(self.run_cli(home, "add", "w1", ISSUE).returncode, 0)
             out = self.run_cli(home, "list", "w1")
             self.assertEqual((out.returncode, out.stdout), (0, "w1 %s\n" % ISSUE))
@@ -191,6 +194,175 @@ class TestApplyEvent(unittest.TestCase):
                       {"kind": "issue-closed", "target": "bad"}, []):
             with self.assertRaises(ValueError, msg=event):
                 self.apply(event)
+
+    def test_crash_between_save_and_deliver_recovers_once_without_losing_wake(self):
+        self.seed({"w1": [ISSUE]})
+
+        class _SimulatedCrash(BaseException):
+            pass
+
+        def crash_before_send(sub, text):
+            # waiting-on.json is already cleared, pending file must hold the wake for recovery
+            self.assertEqual(wo.load(self.path), {})
+            raise _SimulatedCrash("power loss")
+
+        with self.assertRaises(_SimulatedCrash):
+            self.apply(CLOSED, crash_before_send)
+        self.assertEqual(wo.load(self.path), {})
+        # On restart, draining pending wakes delivers the wake exactly once
+        res = wo.drain_pending_wakes(self.dir, lambda s, t, dedup_key="": self.sent.append((s, t, dedup_key)), write_private)
+        self.assertEqual(res["woken"], ["w1"])
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.sent[0][0], "w1")
+        self.assertTrue(self.sent[0][2].startswith("waiting-on:"))
+        # Second drain is a no-op
+        res2 = wo.drain_pending_wakes(self.dir, lambda s, t, dedup_key="": self.sent.append((s, t, dedup_key)), write_private)
+        self.assertEqual(res2["woken"], [])
+        self.assertEqual(len(self.sent), 1)
+
+
+class TestWaitingOnServiceIntegration(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        loader = importlib.machinery.SourceFileLoader("sb_wo_int", str(REPO / "bin" / "fleet-switchboard"))
+        spec = importlib.util.spec_from_loader("sb_wo_int", loader)
+        cls.sb = importlib.util.module_from_spec(spec)
+        loader.exec_module(cls.sb)
+
+    def test_cli_add_refuses_unknown_subscriber_and_accepts_known(self):
+        with tempfile.TemporaryDirectory() as home:
+            env = {"PATH": "/usr/bin:/bin", "HOME": home}
+            out = subprocess.run(
+                [sys.executable, str(REPO / "bin" / "fleet-switchboard"), "waiting-on", "add", "ghost-unknown", ISSUE],
+                capture_output=True, text=True, timeout=60, env=env,
+            )
+            self.assertEqual(out.returncode, 1, out.stderr)
+            self.assertIn("unknown", out.stderr.lower())
+            # Register known agent w1 in state/registry.json -> add succeeds
+            state_dir = Path(home) / ".local" / "state" / "fleet-switchboard"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            (state_dir / "registry.json").write_text(json.dumps({"entries": {"w1": {"session": "ses_1", "role": "orchestrator"}}}))
+            ok = subprocess.run(
+                [sys.executable, str(REPO / "bin" / "fleet-switchboard"), "waiting-on", "add", "w1", ISSUE],
+                capture_output=True, text=True, timeout=60, env=env,
+            )
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+
+    def test_poll_reads_once_per_issue_wakes_on_closed_and_ignores_errors(self):
+        with tempfile.TemporaryDirectory() as d:
+            wo.save(os.path.join(d, wo.FILE_NAME), {"w1": [ISSUE], "w2": [ISSUE], "w3": [OTHER]}, write_private)
+            reads = []
+            sent = []
+
+            class _FakeHub:
+                def __init__(self, responses):
+                    self.responses = responses
+
+                def _read_one(self, repo, path, now, fresh=True):
+                    reads.append((repo, path))
+                    val = self.responses[(repo, path)]
+                    if isinstance(val, Exception):
+                        raise val
+                    return val
+
+            class _FakeAgent:
+                def __init__(self, name):
+                    self.name = name
+
+            class _FakeEngine:
+                def __init__(self, hub):
+                    self.state_dir = Path(d)
+                    self.hub = hub
+                    self.intents = None
+                    self.discovery = type("D", (), {"agents": {"w1": _FakeAgent("w1"), "w2": _FakeAgent("w2"), "w3": _FakeAgent("w3")}})()
+                    self.audit = None
+                    self.config = {}
+
+                def send(self, sender, recipient, text, issue=None, repo=None, dedup_key=None):
+                    sent.append((recipient, text, dedup_key))
+                    return {"sent": True}
+
+            # Pass 1: #12 open, #13 rate-limited error -> 0 wakes, 1 read per issue
+            eng1 = _FakeEngine(_FakeHub({
+                ("acme-org/widget-service", "issues/12"): {"state": "open"},
+                ("acme-org/widget-service", "issues/13"): RuntimeError("rate limited"),
+            }))
+            missing1 = self.sb.waiting_on_pass(eng1, 1000.0)
+            self.assertEqual(missing1, [])
+            self.assertEqual(sorted(reads), [("acme-org/widget-service", "issues/12"), ("acme-org/widget-service", "issues/13")])
+            self.assertEqual(sent, [])
+            self.assertEqual(wo.load(os.path.join(d, wo.FILE_NAME)), {"w1": [ISSUE], "w2": [ISSUE], "w3": [OTHER]})
+
+            # Pass 2: #12 closed, #13 unreadable ({}) -> w1 & w2 woken once each, #12 read once, #13 stays subscribed
+            reads.clear()
+            eng2 = _FakeEngine(_FakeHub({
+                ("acme-org/widget-service", "issues/12"): {"state": "closed"},
+                ("acme-org/widget-service", "issues/13"): {},
+            }))
+            self.sb.waiting_on_pass(eng2, 1060.0)
+            self.assertEqual(sorted(reads), [("acme-org/widget-service", "issues/12"), ("acme-org/widget-service", "issues/13")])
+            self.assertEqual([s[0] for s in sent], ["w1", "w2"])
+            self.assertEqual(wo.load(os.path.join(d, wo.FILE_NAME)), {"w3": [OTHER]})
+
+            # Pass 3: #12 no longer read; #13 closed -> w3 woken once
+            reads.clear()
+            eng3 = _FakeEngine(_FakeHub({("acme-org/widget-service", "issues/13"): {"state": "closed"}}))
+            self.sb.waiting_on_pass(eng3, 1120.0)
+            self.assertEqual(reads, [("acme-org/widget-service", "issues/13")])
+            self.assertEqual([s[0] for s in sent], ["w1", "w2", "w3"])
+            self.assertEqual(wo.load(os.path.join(d, wo.FILE_NAME)), {})
+
+    def test_disappeared_waiter_emits_one_human_decision_and_no_cos_message(self):
+        with tempfile.TemporaryDirectory() as d:
+            wo.save(os.path.join(d, wo.FILE_NAME), {"w-gone": [ISSUE]}, write_private)
+            sent = []
+
+            class _FakeHub:
+                def _read_one(self, repo, path, now, fresh=True):
+                    return {"state": "open"}
+
+            class _FakeEngine:
+                def __init__(self):
+                    self.state_dir = Path(d)
+                    self.hub = _FakeHub()
+                    self.intents = None
+                    self.discovery = type("D", (), {"agents": {}})()
+                    self.audit = None
+                    self.config = {}
+
+                def send(self, sender, recipient, text, issue=None, repo=None, dedup_key=None):
+                    sent.append((recipient, text))
+                    return {"sent": True}
+
+            missing = self.sb.waiting_on_pass(_FakeEngine(), 1000.0)
+            self.assertEqual(len(missing), 1)
+            self.assertEqual(missing[0]["tier"], "human")
+            self.assertEqual(missing[0]["agent"], "w-gone")
+            self.assertEqual(missing[0]["id"], "waiting-on:w-gone")
+            self.assertEqual(sent, [])
+
+    def test_question_d_launch_refuses_second_session_while_same_name_alive(self):
+        with tempfile.TemporaryDirectory() as d:
+            class _LiveAgent:
+                headless = True
+                pane = "pane-1"
+
+            class _FakeEngine:
+                state_dir = Path(d)
+                config = {}
+
+                def now(self):
+                    return 1000.0
+
+                def discover(self, now):
+                    return type("D", (), {"agents": {"caretaker-live": _LiveAgent()}})()
+
+            with self.assertRaises(self.sb.LaunchError) as ctx_h:
+                self.sb.launch_headless(_FakeEngine(), "caretaker-live", "orchestrator", d)
+            self.assertIn("already exists", str(ctx_h.exception))
+            with self.assertRaises(self.sb.LaunchError) as ctx_t:
+                self.sb.launch_agent(_FakeEngine(), "caretaker-live", "orchestrator", d, "ws-1")
+            self.assertIn("already runs", str(ctx_t.exception))
 
 
 if __name__ == "__main__":

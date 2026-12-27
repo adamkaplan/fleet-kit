@@ -7069,11 +7069,53 @@ def add_hud_parsers(sub):
     hud.add_argument("--write", action="store_true", help="Write state/hud.json (0600) and print nothing")
 
 
+def known_waiting_on_subscribers(state_dir, discovery=None):
+    """Known, non-retired agent names the service recognises as valid waiting_on subscribers."""
+    known = set()
+    if discovery is not None and isinstance(getattr(discovery, "agents", None), dict):
+        known.update(str(k) for k in discovery.agents if isinstance(k, str) and k)
+    if state_dir is not None:
+        sd = Path(state_dir)
+        reg_path = sd / "registry.json"
+        if reg_path.is_file():
+            try:
+                reg = json.loads(reg_path.read_text(encoding="utf-8"))
+                if isinstance(reg, dict):
+                    for bucket in ("entries", "agents"):
+                        if isinstance(reg.get(bucket), dict):
+                            known.update(str(k) for k in reg[bucket] if isinstance(k, str) and k)
+            except (OSError, ValueError):
+                pass
+        for sub_dir in ("agents", "cloud"):
+            p = sd / sub_dir
+            if p.is_dir():
+                try:
+                    for item in p.iterdir():
+                        if item.suffix == ".json" and item.is_file():
+                            known.add(item.stem)
+                except OSError:
+                    pass
+        try:
+            retired = read_retired(sd)
+            if isinstance(retired, (dict, set, list)):
+                known -= set(retired)
+        except Exception:
+            pass
+    return known
+
+
 def cmd_waiting_on(args, runner, now):
     """`waiting-on add|list|remove`: local waiting_on subscriptions (tools/waiting_on.py, state/waiting-on.json); no network."""
     argv = [args.verb] + [a for a in (args.subscriber, args.target) if a]
+    sd = state_dir_path()
     try:
-        text = load_module("waiting_on").run(state_dir_path(), argv, _write_private)
+        wo = load_module("waiting_on")
+        if args.verb == "add" and len(argv) == 3:
+            sub = wo.check_subscriber(argv[1])
+            wo.check_target(argv[2])
+            if sub not in known_waiting_on_subscribers(sd):
+                raise ValueError("unknown subscriber %s: waiting-on add requires a known agent" % sub)
+        text = wo.run(sd, argv, _write_private)
     except (ValueError, OSError) as err:
         print("%s: waiting-on: %s" % (PROG, _one_line(str(err), 160)), file=sys.stderr)
         return 1
@@ -8424,6 +8466,97 @@ def early_decisions(engine, discovery=None):
         return False
 
 
+def _read_waiting_on_issue_state(engine, repo, number, now):
+    """Read one GitHub issue's state (`open`/`closed`) or return None on any error/rate-limit (unreadable is not closed)."""
+    hub = getattr(engine, "hub", None)
+    if hub is not None and hasattr(hub, "_read_one"):
+        try:
+            doc = hub._read_one(repo, "issues/%d" % number, now, fresh=True)
+            if isinstance(doc, dict) and isinstance(doc.get("state"), str):
+                return doc["state"].strip().lower()
+            return None
+        except Exception:
+            return None
+    intents = getattr(engine, "intents", None)
+    if intents is not None and hasattr(intents, "_api"):
+        try:
+            doc = intents._api("repos/%s/issues/%d" % (repo, number), repo)
+            if isinstance(doc, dict) and isinstance(doc.get("state"), str):
+                return doc["state"].strip().lower()
+            return None
+        except Exception:
+            return None
+    return None
+
+
+def waiting_on_pass(engine, now):
+    """Regular pass over `waiting-on.json`:
+    1. Drains any durable crash-recovery pending wakes (`waiting-on-pending.json`) with deterministic dedup_key.
+    2. Reads each unique subscribed GitHub issue AT MOST ONCE per pass; if state == 'closed', calls `apply_event`.
+       Errors / rate limits / unreadable responses change nothing and retry on the next pass.
+    3. Any remaining subscriber no longer known/alive becomes ONE visible human decision entry (never a cos message)."""
+    state = getattr(engine, "state_dir", None)
+    if state is None:
+        return []
+    wo = load_module("waiting_on")
+
+    def _deliver(subscriber, text, dedup_key=""):
+        outcome = engine.send("switchboard", subscriber, text, dedup_key=dedup_key or None)
+        if isinstance(outcome, dict) and (
+            outcome.get("sent") is True
+            or outcome.get("held") is True
+            or outcome.get("action") in ("dedup", "dedup_conflict")
+        ):
+            return outcome
+        raise RuntimeError("waiting_on delivery not confirmed for %s" % subscriber)
+
+    wo.drain_pending_wakes(state, _deliver, _write_private)
+    path = os.path.join(str(state), wo.FILE_NAME)
+    store = wo.load(path)
+    if not store:
+        return []
+
+    seen_targets = sorted({t for targets in store.values() for t in targets if wo.parse_issue_target(t) is not None})
+    for target in seen_targets:
+        parsed = wo.parse_issue_target(target)
+        if parsed is None:
+            continue
+        repo, number = parsed
+        issue_state = _read_waiting_on_issue_state(engine, repo, number, now)
+        if issue_state == "closed":
+            try:
+                wo.apply_event(state, {"kind": "issue-closed", "target": target}, _deliver, _write_private)
+            except Exception:
+                pass
+
+    after = wo.load(path)
+    if not after:
+        return []
+    live = known_waiting_on_subscribers(state, discovery=getattr(engine, "discovery", None))
+    missing_entries = []
+    for sub, targets in sorted(after.items()):
+        if sub in live:
+            continue
+        first_repo = None
+        for t in targets:
+            parsed = wo.parse_issue_target(t)
+            if parsed is not None:
+                first_repo = parsed[0]
+                break
+        missing_entries.append({
+            "id": "waiting-on:%s" % sub,
+            "title": "Waiter %s disappeared" % sub,
+            "headline": "Waiter %s disappeared while waiting on %s" % (sub, ", ".join(targets)),
+            "ask": None,
+            "repo": first_repo,
+            "agent": sub,
+            "kind": "waiting-on-missing-waiter",
+            "since": iso(now),
+            "tier": "human",
+        })
+    return missing_entries
+
+
 def publish_decisions(engine):
     """The end of a pass: derive the list and hand it to the store (decisions.json when it changed, else a touch, so
     its age says the daemon is alive). Returns True when written."""
@@ -8503,6 +8636,10 @@ def publish_decisions(engine):
                            ((engine.config.get("impact_hold") or {}).get("calls_per_pass") or IMPACT_PASS_CALLS))
     except Exception as err:
         engine._note("tip_watch.error", None, {"error": _one_line("%s: %s" % (type(err).__name__, err), 200)})
+    try:
+        decisions = list(decisions) + waiting_on_pass(engine, now)
+    except Exception as err:
+        engine._note("waiting_on.error", None, {"error": _one_line("%s: %s" % (type(err).__name__, err), 200)})
     apply_notice_effects(engine)
     store = decision_store(engine)
     try:
