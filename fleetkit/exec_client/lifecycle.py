@@ -723,6 +723,33 @@ def objective_check_failure_phrase(rcpt: dict) -> str:
     return "objective check could not run; issue stays open"
 
 
+def submit_objective_check_before_coding(
+    submit_check_fn,
+    submit_coding_fn,
+    check_spec: dict,
+    coding_spec: dict,
+) -> tuple[dict, dict]:
+    """Enforce strict ordering (`workspec.objective_check.v1` before `workspec.v1`):
+    1. Validate the closed `workspec.objective_check.v1` message locally (including 32 KiB queue cap)
+       before touching the network.
+    2. Submit the check and require explicit stored confirmation (`decision` in `admit`/`idempotent_replay`).
+    3. Only after confirmation submit the coding job; if confirmation fails, the coding job is NEVER sent.
+    """
+    from fleetkit.exec_client.codec import CodecError, validate_objective_check_spec
+
+    validated = validate_objective_check_spec(check_spec)
+    check_reply = submit_check_fn(validated)
+    decision = str((check_reply or {}).get("decision") or "").strip() if isinstance(check_reply, dict) else ""
+    if decision not in ("admit", "idempotent_replay"):
+        err = str((check_reply or {}).get("error_code") or "not_confirmed").strip() if isinstance(check_reply, dict) else "not_confirmed"
+        raise CodecError(
+            "objective_check_not_confirmed",
+            f"coding job not sent because objective check was not confirmed stored (decision={decision or 'none'}, error={err})",
+        )
+    coding_reply = submit_coding_fn(coding_spec)
+    return check_reply, coding_reply
+
+
 def format_failed_objective_issue_comment(
     rcpt: dict,
     record: dict | None = None,
@@ -834,8 +861,19 @@ def format_exec_result_wake(
             header_parts.append(f"delivered, verified artifact (candidate_sha256={cand_sha})" if cand_sha else "delivered, verified artifact")
         elif state == "done" and proof.get("requirement") == "landed_commit" and bool(proof.get("satisfied", False)):
             header_parts.append("landed, objective not checked")
+        elif state == "done" and proof.get("requirement") == "verify_verdict" and bool(proof.get("satisfied", False)):
+            p_wid = _safe_header_token(rcpt.get("parent_work_id") or "", 64)
+            if p_wid:
+                header_parts.append(f"landed, objective met (for {p_wid})")
+            else:
+                header_parts.append("objective met")
         elif is_failed_objective_check(rcpt):
-            header_parts.append(objective_check_failure_phrase(rcpt))
+            p_wid = _safe_header_token(rcpt.get("parent_work_id") or "", 64)
+            phrase = objective_check_failure_phrase(rcpt)
+            if p_wid:
+                header_parts.append(f"landed, objective open ({phrase}; for {p_wid})")
+            else:
+                header_parts.append(phrase)
         elif state == "cancelled" and isinstance(record, dict) and record.get("exec_cancel_reason_kind") == "approval_withdrawn":
             w_reason = _safe_header_token(record.get("exec_cancel_reason") or "", 160)
             if w_reason:
