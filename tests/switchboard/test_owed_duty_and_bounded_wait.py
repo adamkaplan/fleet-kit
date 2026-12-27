@@ -531,19 +531,21 @@ class TestOwedDutyAndBoundedWait(unittest.TestCase):
                     v2_sent.append((sid, text))
                     return {"id": f"msg_{len(v2_sent)}"}
 
-            class _RealEngine(self.sb.Switchboard):
+            sb_mod = self.sb
+
+            class _RealEngine(sb_mod.Switchboard):
                 def discover(self, now):
                     agents = {
-                        "chief-of-staff": self.sb.AgentObservation(
+                        "chief-of-staff": sb_mod.AgentObservation(
                             name="chief-of-staff", pane="p_cos", session_id="ses_cos", status="idle",
                             fleet={"name": "chief-of-staff", "role": "chief-of-staff"},
                         ),
-                        "caretaker": self.sb.AgentObservation(
+                        "caretaker": sb_mod.AgentObservation(
                             name="caretaker", pane="p_ct", session_id=ct_state["sid"], status=ct_state["status"],
                             fleet={"name": "caretaker", "role": "orchestrator", "repo": "acme/api"},
                         ),
                     }
-                    return self.sb.Discovery(agents=agents, problems=[])
+                    return sb_mod.Discovery(agents=agents, problems=[])
 
             cfg = dict(self.sb.DEFAULTS, batch_seconds=0, v2_light=True)
             eng = _RealEngine(cfg, _FakeV2(), None, self.sb.AuditLog(state / "audit.jsonl"), now=lambda: clock[0], state_dir=state)
