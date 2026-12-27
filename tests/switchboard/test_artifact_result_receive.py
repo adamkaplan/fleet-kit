@@ -42,6 +42,11 @@ def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _pkg_sha(artifacts: list[dict]) -> str:
+    norm = sorted([[a["name"], a["sha256"]] for a in artifacts])
+    return hashlib.sha256(json.dumps(norm, separators=(",", ":"), ensure_ascii=True).encode("utf-8")).hexdigest()
+
+
 def _make_artifact_receipt(
     *,
     seq: int = 1,
@@ -56,20 +61,21 @@ def _make_artifact_receipt(
     optional_outcomes: list[dict] | None = None,
     summary: str = "Delivered report.md after independent content review.",
 ) -> dict:
-    cand_sha = _sha(candidate_bytes)
+    file_sha = _sha(candidate_bytes)
     src_sha = _sha(source_bytes)
     artifacts = (
         [
             {
                 "name": "report.md",
-                "sha256": cand_sha,
+                "sha256": file_sha,
                 "bytes": len(candidate_bytes),
-                "blob_ref": f"{work_id}/artifacts/report.md",
+                "blob_ref": f"{work_id}/round-1/report.md",
             }
         ]
         if include_artifacts
         else []
     )
+    cand_sha = _pkg_sha(artifacts) if artifacts else file_sha
     return {
         "schema": "workspec.result.artifact.v1",
         "seq": seq,
@@ -210,7 +216,7 @@ class TestArtifactResultReceive(unittest.TestCase):
     def test_delivered_artifact_saves_and_verifies_before_ack_and_says_delivered_never_landed(self) -> None:
         body = b"# Non-Git Design Report\nVerified body.\n"
         rcpt = _make_artifact_receipt(candidate_bytes=body)
-        tr = _FakeArtifactQueueTransport([rcpt], {f"{rcpt['work_id']}/artifacts/report.md": body})
+        tr = _FakeArtifactQueueTransport([rcpt], {f"{rcpt['work_id']}/round-1/report.md": body})
         rec = {
             "worker": "art-job-1",
             "backend": "floor",
@@ -252,7 +258,7 @@ class TestArtifactResultReceive(unittest.TestCase):
         good_body = b"# Non-Git Design Report\nVerified body.\n"
         tampered_body = b"# Non-Git Design Report\nTAMPERED body!\n"
         rcpt = _make_artifact_receipt(seq=1, candidate_bytes=good_body)
-        tr = _FakeArtifactQueueTransport([rcpt], {f"{rcpt['work_id']}/artifacts/report.md": tampered_body})
+        tr = _FakeArtifactQueueTransport([rcpt], {f"{rcpt['work_id']}/round-1/report.md": tampered_body})
         rec = {
             "worker": "art-job-corrupt",
             "backend": "floor",
@@ -346,23 +352,35 @@ class TestArtifactResultReceive(unittest.TestCase):
             validate_result_receipt(wrong_sha)
         self.assertEqual(ctx2.exception.code, "proof_missing_or_invalid")
 
-        # 3) delivered with multiple artifacts bound to canonical sorted "name:sha256\n" digest -> passes, wrong digest -> refused
+        # 3) delivered with multiple artifacts bound to uniform sorted JSON digest -> passes, wrong digest -> refused
         b1 = b"report body\n"
         b2 = b'{"ok":true}\n'
         s1, s2 = _sha(b1), _sha(b2)
-        manifest_digest = _sha(f"manifest.json:{s2}\nreport.md:{s1}\n".encode("utf-8"))
         multi = _make_artifact_receipt()
         multi["artifacts"] = [
-            {"name": "report.md", "sha256": s1, "bytes": len(b1), "blob_ref": f"{multi['work_id']}/artifacts/report.md"},
-            {"name": "manifest.json", "sha256": s2, "bytes": len(b2), "blob_ref": f"{multi['work_id']}/artifacts/manifest.json"},
+            {"name": "report.md", "sha256": s1, "bytes": len(b1), "blob_ref": f"{multi['work_id']}/round-1/report.md"},
+            {"name": "manifest.json", "sha256": s2, "bytes": len(b2), "blob_ref": f"{multi['work_id']}/round-1/manifest.json"},
         ]
-        multi["proof"] = dict(multi["proof"], candidate_sha256=manifest_digest)
+        multi["proof"] = dict(multi["proof"], candidate_sha256=_pkg_sha(multi["artifacts"]))
         self.assertEqual(validate_result_receipt(multi)["terminal_state"], "delivered")
 
         multi_bad = dict(multi, proof=dict(multi["proof"], candidate_sha256="c" * 64))
         with self.assertRaises(CodecError) as ctx3:
             validate_result_receipt(multi_bad)
         self.assertEqual(ctx3.exception.code, "proof_missing_or_invalid")
+
+        # 4) delivered with 0-byte file -> refused
+        zero_byte = _make_artifact_receipt(candidate_bytes=b"")
+        with self.assertRaises(CodecError) as ctx4:
+            validate_result_receipt(zero_byte)
+        self.assertEqual(ctx4.exception.code, "proof_missing_or_invalid")
+
+        # 5) non-ASCII / invalid artifact filename -> refused
+        bad_name = _make_artifact_receipt()
+        bad_name["artifacts"][0]["name"] = "report bad.md"
+        with self.assertRaises(CodecError) as ctx5:
+            validate_result_receipt(bad_name)
+        self.assertEqual(ctx5.exception.code, "invalid_brief_digest")
 
     def test_blob_ref_from_another_work_id_refused_in_codec_and_transport(self) -> None:
         from fleetkit.exec_client.codec import CodecError, validate_result_receipt

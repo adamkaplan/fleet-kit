@@ -188,6 +188,7 @@ _ARTIFACT_RESULT_ALL_KEYS = _ARTIFACT_RESULT_REQUIRED_KEYS | _ARTIFACT_RESULT_OP
 _ARTIFACT_TERMINAL_STATES = frozenset({"delivered", "failed", "cancelled", "indeterminate"})
 _ARTIFACT_PROOF_KEYS = frozenset({"requirement", "satisfied", "candidate_sha256", "sources_sha256", "round_num"})
 _ARTIFACT_ENTRY_KEYS = frozenset({"name", "sha256", "bytes", "blob_ref"})
+_ARTIFACT_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _OPTIONAL_OUTCOME_KEYS = frozenset({"check_id", "status"})
 _OPTIONAL_OUTCOME_STATUSES = frozenset({"passed", "failed", "unavailable", "skipped"})
 
@@ -837,12 +838,14 @@ def validate_artifact_result_receipt(obj: object) -> dict:
         if not isinstance(art, dict) or set(art.keys()) != _ARTIFACT_ENTRY_KEYS:
             raise CodecError("missing_required_field", "invalid artifact entry in artifact result receipt")
         if (
-            not (isinstance(art["name"], str) and art["name"].strip())
+            not (isinstance(art["name"], str) and _ARTIFACT_NAME_RE.fullmatch(art["name"]) and not all(ch == "." for ch in art["name"]))
             or not (isinstance(art["sha256"], str) and _SHA256_RE.fullmatch(art["sha256"]))
             or not _check_nat(art["bytes"])
             or not (isinstance(art["blob_ref"], str) and art["blob_ref"].strip())
         ):
             raise CodecError("invalid_brief_digest", "invalid artifact entry values in artifact result receipt")
+        if tstate == "delivered" and art["bytes"] < 1:
+            raise CodecError("proof_missing_or_invalid", "delivered artifact must be non-empty")
         if art["name"] in seen_art_names:
             raise CodecError("proof_missing_or_invalid", "duplicate artifact name in artifact result receipt")
         seen_art_names.add(art["name"])
@@ -861,11 +864,10 @@ def validate_artifact_result_receipt(obj: object) -> dict:
     if tstate == "delivered":
         if not artifacts:
             raise CodecError("proof_missing_or_invalid", "delivered artifact receipt requires at least one artifact")
-        if len(artifacts) == 1:
-            expected_cand_sha = artifacts[0]["sha256"]
-        else:
-            manifest_lines = "".join(f"{a['name']}:{a['sha256']}\n" for a in sorted(artifacts, key=lambda x: x["name"]))
-            expected_cand_sha = hashlib.sha256(manifest_lines.encode("utf-8")).hexdigest()
+        norm_pkg = sorted([[a["name"], a["sha256"]] for a in artifacts])
+        expected_cand_sha = hashlib.sha256(
+            json.dumps(norm_pkg, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+        ).hexdigest()
         if cand_sha != expected_cand_sha:
             raise CodecError("proof_missing_or_invalid", "proof.candidate_sha256 does not match delivered artifacts")
 
