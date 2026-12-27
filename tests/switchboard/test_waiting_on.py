@@ -599,6 +599,48 @@ class TestWaitingOnServiceIntegration(unittest.TestCase):
             self.assertEqual(self.sb.waiting_on_pass(_IncompleteEngine(), 6000.0), [])
             self.assertEqual(Path(d, wo.FILE_NAME).read_text(), "{corrupt")
 
+    def test_known_waiting_on_subscribers_excludes_retired_agent(self):
+        with tempfile.TemporaryDirectory() as d:
+            reg = self.sb.load_module("registry")
+            reg.upsert(d, "w-live", {"session": "ses_live", "role": "orchestrator"})
+            reg.upsert(d, "w-ret", {"session": "ses_ret", "role": "orchestrator"})
+            reg.retire(d, "w-ret", "test", "finished", session="ses_ret")
+            known = self.sb.known_waiting_on_subscribers(Path(d))
+            self.assertIn("w-live", known)
+            self.assertNotIn("w-ret", known)
+
+    def test_waiting_on_pass_surfaces_retired_waiter_after_grace(self):
+        with tempfile.TemporaryDirectory() as d:
+            reg = self.sb.load_module("registry")
+            reg.upsert(d, "w-live", {"session": "ses_live", "role": "orchestrator"})
+            reg.upsert(d, "w-ret", {"session": "ses_ret", "role": "orchestrator"})
+            reg.retire(d, "w-ret", "test", "finished", session="ses_ret")
+            wo.save(os.path.join(d, wo.FILE_NAME), {"w-live": [ISSUE], "w-ret": [ISSUE]}, write_private)
+
+            class _OpenHub:
+                def _read_one(self, repo, path, now, fresh=False):
+                    return {"state": "open"}
+
+            class _FakeEngine:
+                def __init__(self):
+                    self.state_dir = Path(d)
+                    self.hub = _OpenHub()
+                    self.intents = None
+                    self.discovery = type("D", (), {"agents": {}, "problems": []})()
+                    self.audit = None
+                    self.config = {}
+
+                def send(self, sender, recipient, text, issue=None, repo=None, dedup_key=None):
+                    return {"sent": False}
+
+            eng = _FakeEngine()
+            # During grace (<30m): no alarm for either
+            self.assertEqual(self.sb.waiting_on_pass(eng, 1000.0), [])
+            # After grace (>=30m): retired waiter surfaces, quiet live registered waiter stays silent
+            entries = self.sb.waiting_on_pass(eng, 2801.0)
+            self.assertEqual([e["agent"] for e in entries], ["w-ret"])
+            self.assertEqual(entries[0]["tier"], "human")
+
 
 if __name__ == "__main__":
     unittest.main()
