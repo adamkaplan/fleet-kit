@@ -192,6 +192,7 @@ class TestArtifactResultReceive(unittest.TestCase):
         transport: _FakeArtifactQueueTransport,
         record: dict,
         *,
+        owner: str = "acme-owner",
         supervisor_id: str = "sup-acme-main",
     ) -> tuple[dict, list[dict]]:
         cloud_dir = state / "cloud"
@@ -211,7 +212,7 @@ class TestArtifactResultReceive(unittest.TestCase):
             "CW_FLOOR_EXEC_QUEUE": "1",
             "CW_FLOOR_EXEC_QUEUE_URL": "http://127.0.0.1:18080/q",
             "CW_FLOOR_EXEC_BLOB_URL": "http://127.0.0.1:18080/b",
-            "CW_FLOOR_EXEC_OWNER": "acme-owner",
+            "CW_FLOOR_EXEC_OWNER": owner,
             "CW_FLOOR_EXEC_SUPERVISOR_ID": supervisor_id,
             "CW_SWITCHBOARD_AUTHORITY": "local",
         }
@@ -442,7 +443,8 @@ class TestArtifactResultReceive(unittest.TestCase):
         self.assertEqual(_sha(report_bytes), delivered["artifacts"][0]["sha256"])
 
         with tempfile.TemporaryDirectory() as tmp:
-            state = Path(tmp)
+            state = Path(tmp) / "state"
+            state.mkdir(mode=0o700)
             tr = _FakeArtifactQueueTransport(
                 [delivered],
                 {delivered["artifacts"][0]["blob_ref"]: report_bytes},
@@ -458,7 +460,13 @@ class TestArtifactResultReceive(unittest.TestCase):
                 "issue": 619,
                 "repo": "",
             }
-            res, sent = self._run_supervisor_tick(state, tr, rec, supervisor_id=delivered["supervisor_id"])
+            res, sent = self._run_supervisor_tick(
+                state,
+                tr,
+                rec,
+                owner=delivered["owner"],
+                supervisor_id=delivered["supervisor_id"],
+            )
             self.assertEqual(res["delivered"], 1)
             self.assertEqual(tr.acked[0]["disposition"], "accepted")
             saved = state / "exec-results" / delivered["result_id"] / "report.md"
