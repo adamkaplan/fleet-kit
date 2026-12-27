@@ -150,22 +150,23 @@ class TestOwedDutyAndBoundedWait(unittest.TestCase):
             eng = _Eng()
             runner = self.cf.ExecSupervisorRunner(state_dir=state, env=env)
             try:
+                from tools import owed_items
                 with mock.patch("fleetkit.exec_client.floor_adapter.build_exec_transport", return_value=tr):
-                    # t=0: post-beta is dead, NO cos -> owed item recorded, ACK held
+                    # t=0: post-beta is dead, NO cos -> owed item recorded, cloud ACK proceeds (decoupled custody vs wake)
                     runner.tick(engine=eng)
                     self.assertEqual(delivered, [])
-                    self.assertEqual(tr.acked, [])
-                    owed_before = self.sb._load_owed_items(state)
+                    self.assertEqual(tr.acked, [1])
+                    owed_before = owed_items.load_strict(state)
                     self.assertEqual(len(owed_before), 1)
-                    # Minute 20: successor starts under same name post-beta -> notice arrives ONCE, owed item cleared!
+                    # Minute 20: successor starts under same name post-beta -> owed_duty_pass delivers ONCE and clears!
                     post_alive[0] = True
-                    runner.tick(engine=eng)
+                    self.assertEqual(self.sb.owed_duty_pass(eng, 10000 + 1200), [])
                     self.assertEqual(len(delivered), 1)
                     self.assertEqual(delivered[0][0], "post-beta")
-                    self.assertEqual(tr.acked, [1])
-                    self.assertEqual(self.sb._load_owed_items(state), {})
-                    # Minute 30: 0 human entries!
+                    self.assertEqual(owed_items.load_strict(state), {})
+                    # Minute 30: 0 human entries and 0 duplicate deliveries!
                     self.assertEqual(self.sb.owed_duty_pass(eng, 10000 + 1800), [])
+                    self.assertEqual(len(delivered), 1)
             finally:
                 runner.close()
 
@@ -247,6 +248,214 @@ class TestOwedDutyAndBoundedWait(unittest.TestCase):
             self.assertIn("Lean kernel unavailable", entries[0]["headline"])
             self.assertIn("finished job w-k", entries[0]["headline"])
             self.assertTrue(any(ev == "waiting_on.kernel_unavailable" for ev, _ in notes))
+
+    def test_with_cos_present_dead_post_successor_at_40m_and_other_post_unblocked(self) -> None:
+        """Point 1: cos present, caretaker dead, job 1 finishes -> cos gets copy, job 2 for other-post
+        arrives unblocked, 1 human entry at minute 30, successor starts at minute 40 -> receives job 1 ONCE
+        and human entry disappears."""
+        from fleetkit.exec_client.codec import compute_result_id
+        from tools import owed_items
+
+        with tempfile.TemporaryDirectory() as d:
+            state = Path(d)
+            (state / "cloud").mkdir()
+            (state / "headless").mkdir()
+            (state / "headless" / "caretaker.json").write_text(json.dumps({"name": "caretaker", "session": "ses_old"}))
+            (state / "registry.json").write_text(
+                json.dumps({
+                    "entries": {
+                        "caretaker": {"session": "ses_old", "role": "orchestrator", "dir": "/home/user/wt", "repo": "acme/api"},
+                        "other-post": {"session": "ses_other"},
+                        "cos": {"session": "ses_cos"},
+                    }
+                })
+            )
+            wid1 = "wrk_111111111111111111111111"
+            wid2 = "wrk_222222222222222222222222"
+            rid1 = compute_result_id(wid1, 1, "done", "1" * 64)
+            rid2 = compute_result_id(wid2, 2, "done", "2" * 64)
+            (state / "cloud" / "w-ct-1.json").write_text(json.dumps({
+                "worker": "w-ct-1", "backend": "floor", "exec_transport": "queue",
+                "work_id": wid1, "reports_to": "caretaker", "repo": "acme/api", "issue": 10,
+            }))
+            (state / "cloud" / "w-other-2.json").write_text(json.dumps({
+                "worker": "w-other-2", "backend": "floor", "exec_transport": "queue",
+                "work_id": wid2, "reports_to": "other-post", "repo": "acme/api", "issue": 11,
+            }))
+            rcpt1 = {
+                "schema": "workspec.result.v1", "seq": 1, "work_id": wid1, "result_id": rid1,
+                "operation_id": "op_1111111111111111", "idempotency_key": "idem_ct_1", "owner": "acme-owner",
+                "supervisor_id": "sup-cos-test", "supervisor_generation": 1, "origin": "direct",
+                "parent_work_id": "", "client_label": "coder", "consumed": True, "acked": False,
+                "ack_disposition": "", "ack_generation": 0, "terminal_state": "done", "error_code": "",
+                "summary": "job 1 done for caretaker", "resolved_rev": "a" * 40,
+                "proof": {"requirement": "turn_evidence", "satisfied": True, "evidence_sha256": "1" * 64, "landed_sha": ""},
+                "artifacts": [],
+            }
+            rcpt2 = {
+                "schema": "workspec.result.v1", "seq": 2, "work_id": wid2, "result_id": rid2,
+                "operation_id": "op_2222222222222222", "idempotency_key": "idem_other_2", "owner": "acme-owner",
+                "supervisor_id": "sup-cos-test", "supervisor_generation": 1, "origin": "direct",
+                "parent_work_id": "", "client_label": "coder", "consumed": True, "acked": False,
+                "ack_disposition": "", "ack_generation": 0, "terminal_state": "done", "error_code": "",
+                "summary": "job 2 done for other-post", "resolved_rev": "b" * 40,
+                "proof": {"requirement": "turn_evidence", "satisfied": True, "evidence_sha256": "2" * 64, "landed_sha": ""},
+                "artifacts": [],
+            }
+
+            class _Tr:
+                _supports_incremental_fetch = True
+
+                def __init__(self):
+                    self.cursor = 0
+                    self.acked: list[int] = []
+
+                def register_supervisor(self, supervisor_id, registration_id, **kw):
+                    return {"registered": True, "active_generation": 1, "last_acked_seq": self.cursor}
+
+                def read_ack_cursor(self, supervisor_id):
+                    return {"schema": "workspec.cursor.v1", "supervisor_id": supervisor_id, "active_generation": 1, "last_acked_seq": self.cursor}
+
+                def fetch_pending_receipts_with_quarantine(self, *, supervisor_id, after_seq=0, **kw):
+                    return ([r for r in (rcpt1, rcpt2) if r["seq"] > after_seq], [])
+
+                def ack_receipt(self, *, seq, **kw):
+                    self.cursor = seq
+                    self.acked.append(seq)
+                    return {"acked": True, "last_acked_seq": self.cursor}
+
+            live_posts = {"cos", "other-post"}
+            delivered: list[tuple[str, str, str | None]] = []
+
+            class _Eng:
+                state_dir = state
+                config = {}
+                audit = None
+                discovery = type("D", (), {"agents": {}, "problems": []})()
+
+                def send(self, sender, recipient, text, issue=None, repo=None, dedup_key=None):
+                    if recipient in live_posts:
+                        delivered.append((recipient, text, dedup_key))
+                        return {"sent": True}
+                    return {"sent": False, "action": "hold"}
+
+            env = {
+                "CW_FLOOR_URL": "https://floor.example.internal",
+                "CW_FLOOR_EXEC_QUEUE": "1",
+                "CW_FLOOR_EXEC_QUEUE_URL": "http://127.0.0.1:18080/q",
+                "CW_FLOOR_EXEC_BLOB_URL": "http://127.0.0.1:18080/b",
+                "CW_FLOOR_EXEC_OWNER": "acme-owner",
+                "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-cos-test",
+                "CW_SWITCHBOARD_AUTHORITY": "local",
+            }
+            tr = _Tr()
+            eng = _Eng()
+            t0 = 1000.0
+            runner = self.cf.ExecSupervisorRunner(state_dir=state, env=env)
+            try:
+                with mock.patch("fleetkit.exec_client.floor_adapter.build_exec_transport", return_value=tr), \
+                     mock.patch("time.time", return_value=t0):
+                    # Minute 0: job 1 finishes (caretaker dead -> cos gets copy, owed item persisted, cloud cursor advances),
+                    # AND job 2 for other-post arrives immediately unblocked!
+                    runner.tick(engine=eng)
+                self.assertEqual(tr.acked, [1, 2])
+                self.assertEqual([r for r, _, _ in delivered], ["cos", "other-post"])
+                self.assertIn(f"job:w-ct-1:{rid1}", owed_items.load_strict(state))
+
+                # Minute 20 (<30m): still in grace -> 0 human entries
+                self.assertEqual(self.sb.owed_duty_pass(eng, t0 + 1200.0), [])
+
+                # Minute 30 (>=30m): 1 human entry for caretaker with working retire+launch command
+                e30 = self.sb.owed_duty_pass(eng, t0 + 1800.0)
+                self.assertEqual(len(e30), 1)
+                self.assertEqual(e30[0]["tier"], "human")
+                self.assertEqual(e30[0]["agent"], "caretaker")
+                self.assertIn("retire caretaker --reason successor", e30[0]["headline"])
+                self.assertIn("--agent orchestrator", e30[0]["headline"])
+                self.assertIn("--dir /home/user/wt", e30[0]["headline"])
+
+                # Minute 40: successor starts under the same name `caretaker` -> receives job 1 ONCE, entry disappears!
+                live_posts.add("caretaker")
+                e40 = self.sb.owed_duty_pass(eng, t0 + 2400.0)
+                self.assertEqual(e40, [])
+                ct_msgs = [(r, t, dk) for r, t, dk in delivered if r == "caretaker"]
+                self.assertEqual(len(ct_msgs), 1)
+                self.assertEqual(ct_msgs[0][2], rid1)
+                self.assertEqual(owed_items.load_strict(state), {})
+
+                # Minute 41: no duplicate delivery and no entries
+                self.assertEqual(self.sb.owed_duty_pass(eng, t0 + 2460.0), [])
+                self.assertEqual(len([1 for r, _, _ in delivered if r == "caretaker"]), 1)
+            finally:
+                runner.close()
+
+    def test_corrupt_owed_items_file_kept_intact_and_surfaces_human_entry(self) -> None:
+        """Point 3: unreadable owed-items.json is never silently empty, never overwritten, and surfaces a human entry."""
+        from tools import owed_items
+
+        with tempfile.TemporaryDirectory() as d:
+            state = Path(d)
+            bad_path = owed_items.owed_items_path(state)
+            bad_path.write_text("{corrupt", encoding="utf-8")
+
+            with self.assertRaises(owed_items.OwedItemsError):
+                owed_items.record_owed_item(state, "job:w:r", post="p1", what="job w", first_failed_at=1000)
+            self.assertEqual(bad_path.read_text(encoding="utf-8"), "{corrupt")
+
+            notes = []
+
+            class _Eng:
+                state_dir = state
+                discovery = type("D", (), {"agents": {}, "problems": []})()
+                config = {}
+
+                def _note(self, event, subject, detail):
+                    notes.append((event, detail))
+
+            entries = self.sb.owed_duty_pass(_Eng(), 1500.0)
+            self.assertEqual(len(entries), 1)
+            self.assertEqual(entries[0]["tier"], "human")
+            self.assertEqual(entries[0]["id"], "owed-items:unreadable")
+            self.assertEqual(bad_path.read_text(encoding="utf-8"), "{corrupt")
+            self.assertTrue(any(ev == "owed_duty.unreadable" for ev, _ in notes))
+
+    def test_24h_periodic_wake_failure_says_still_open_not_closed_and_restart_hint_truthful(self) -> None:
+        """Point 4: if a 24h periodic wake cannot be delivered while the issue is open, the entry says
+        'still open' (never 'after ... closed') and names a working restart command."""
+        with tempfile.TemporaryDirectory() as d:
+            state = Path(d)
+            (state / "registry.json").write_text(json.dumps({"entries": {"post-z": {"session": "sz", "role": "orchestrator", "dir": "/home/user/z", "repo": "acme/api"}}}))
+            self.wo.save(str(state / self.wo.FILE_NAME), {"post-z": ["issue:acme/api#202"]}, _write_private)
+
+            class _Hub:
+                def _read_one(self, repo, path, now, fresh=False):
+                    return {"state": "open"}
+
+            class _Eng:
+                state_dir = state
+                hub = _Hub()
+                intents = None
+                discovery = type("D", (), {"agents": {}, "problems": []})()
+                audit = None
+                config = {}
+
+                def send(self, sender, recipient, text, issue=None, repo=None, dedup_key=None):
+                    return {"sent": False, "action": "hold"}
+
+            eng = _Eng()
+            t0 = 10000
+            self.assertEqual(self.sb.waiting_on_pass(eng, float(t0)), [])
+            # At 24h: periodic check-in fails -> enters 30m grace
+            self.assertEqual(self.sb.waiting_on_pass(eng, float(t0 + 86400)), [])
+            # At 24h + 30m: surfaces human entry truthfully naming 'still open' (NOT 'closed') and working launch flags
+            e = self.sb.waiting_on_pass(eng, float(t0 + 86400 + 1800))
+            self.assertEqual(len(e), 1)
+            self.assertEqual(e[0]["tier"], "human")
+            self.assertIn("still open", e[0]["headline"])
+            self.assertNotIn("closed", e[0]["headline"])
+            self.assertIn("--agent orchestrator", e[0]["headline"])
+            self.assertIn("--dir /home/user/z", e[0]["headline"])
+            self.assertIn("--repo acme/api", e[0]["headline"])
 
 
 if __name__ == "__main__":

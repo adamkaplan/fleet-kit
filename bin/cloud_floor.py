@@ -5152,58 +5152,70 @@ class ExecSupervisorRunner:
                             pass
                         no_progress_reason[0] = "recipient_unreachable"
                         return ""
+                    if has_req and primary_target and primary_target != cos_target:
+                        from tools import owed_items as _owed
+                        _owed_key = "job:%s:%s" % (str((record or {}).get("worker") or rcpt.get("work_id") or "worker"), rid)
+                        try:
+                            _owed.record_owed_item(
+                                runner_self.state_dir,
+                                _owed_key,
+                                post=str(primary_target),
+                                what=("finished job %s (%s, result_id=%s)" % (str((record or {}).get("worker") or rcpt.get("work_id") or ""), str(rcpt.get("terminal_state") or ""), rid))[:240],
+                                first_failed_at=int(now_s),
+                                repo=str(repo or "") or None,
+                                message=msg,
+                                dedup_key=rid + ":req",
+                                issue=issue if isinstance(issue, int) and not isinstance(issue, bool) else None,
+                                kind="finished_job",
+                            )
+                            journal_entry["owed_post_pending"] = primary_target
+                        except (_owed.OwedItemsError, OSError) as _oerr:
+                            print("exec_supervisor: failed to persist owed item for %s (%s)" % (scrub(primary_target, 64), scrub(str(_oerr), 160)), file=sys.stderr)
+                            no_progress_reason[0] = "owed_item_write_failed"
+                            return ""
                     primary_target = cos_target
             else:
+                from tools import owed_items as _owed
                 owed_key = "job:%s:%s" % (str((record or {}).get("worker") or rcpt.get("work_id") or "worker"), rid)
                 owed_post = reports_to or primary_target
-                owed_path = os.path.join(runner_self.state_dir, "owed-items.json")
-                def _save_owed(obj):
-                    _tmp = owed_path + ".%d.tmp" % os.getpid()
-                    _fd = os.open(_tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-                    try:
-                        with os.fdopen(_fd, "w", encoding="utf-8") as _fh:
-                            _fh.write(json.dumps(obj, indent=2, sort_keys=True) + "\n")
-                        os.replace(_tmp, owed_path)
-                    except Exception:
-                        try:
-                            os.unlink(_tmp)
-                        except OSError:
-                            pass
-                        raise
 
                 ok = _send_and_confirm(primary_target, msg, issue, repo, dedup_key=rid)
                 if ok:
                     try:
-                        if os.path.isfile(owed_path):
-                            _od = json.loads(open(owed_path, encoding="utf-8").read())
-                            if isinstance(_od, dict) and owed_key in _od:
-                                _od.pop(owed_key, None)
-                                if not _od:
-                                    os.unlink(owed_path)
-                                else:
-                                    _save_owed(_od)
-                    except Exception:
-                        pass
+                        _owed.clear_owed_item(runner_self.state_dir, owed_key)
+                    except (_owed.OwedItemsError, OSError) as _oerr:
+                        print("exec_supervisor: failed to clear owed item %s (%s)" % (scrub(owed_key, 80), scrub(str(_oerr), 160)), file=sys.stderr)
                 else:
                     if owed_post and owed_post != cos_agent:
                         try:
-                            _od = json.loads(open(owed_path, encoding="utf-8").read()) if os.path.isfile(owed_path) else {}
-                            if not isinstance(_od, dict):
-                                _od = {}
-                            _prev = _od.get(owed_key) if isinstance(_od.get(owed_key), dict) else None
-                            _since = int(_prev["first_failed_at"]) if _prev and isinstance(_prev.get("first_failed_at"), (int, float)) else int(now_s)
-                            _od[owed_key] = {
-                                "post": str(owed_post),
-                                "what": ("finished job %s (%s, result_id=%s)" % (str((record or {}).get("worker") or rcpt.get("work_id") or ""), str(rcpt.get("terminal_state") or ""), rid))[:240],
-                                "first_failed_at": _since,
-                                "repo": str(repo or "") or None,
-                            }
-                            _save_owed(_od)
-                        except Exception:
-                            pass
-                    if not use_cluster_relay and primary_target != cos_agent:
-                        primary_target = cos_agent
-                        ok = _send_and_confirm(cos_agent, msg, issue, repo, dedup_key=rid + ":cos")
+                            _owed.record_owed_item(
+                                runner_self.state_dir,
+                                owed_key,
+                                post=str(owed_post),
+                                what=("finished job %s (%s, result_id=%s)" % (str((record or {}).get("worker") or rcpt.get("work_id") or ""), str(rcpt.get("terminal_state") or ""), rid))[:240],
+                                first_failed_at=int(now_s),
+                                repo=str(repo or "") or None,
+                                message=msg,
+                                dedup_key=rid,
+                                issue=issue if isinstance(issue, int) and not isinstance(issue, bool) else None,
+                                kind="finished_job",
+                            )
+                        except (_owed.OwedItemsError, OSError) as _oerr:
+                            print("exec_supervisor: failed to persist owed item for %s (%s)" % (scrub(owed_post, 64), scrub(str(_oerr), 160)), file=sys.stderr)
+                            journal_doc["delivered"].pop(rid, None)
+                            try:
+                                runner_self._save_delivered_journal(journal_doc, journal_path)
+                            except OSError:
+                                pass
+                            no_progress_reason[0] = "owed_item_write_failed"
+                            return ""
+                        # Copy to cos is informational only: NEVER counts as delivery to owed_post and NEVER clears owed_key.
+                        if not use_cluster_relay and primary_target != cos_agent:
+                            _send_and_confirm(cos_agent, msg, issue, repo, dedup_key=rid + ":cos")
+                        # Result is durably saved & verified locally (exec-results + receipt store + owed-items.json);
+                        # ACK cloud cursor so a dead post never head-of-line-blocks other posts' results.
+                        journal_entry["owed_post_pending"] = owed_post
+                        ok = True
                 if not ok:
                     journal_doc["delivered"].pop(rid, None)
                     try:

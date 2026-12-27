@@ -8472,49 +8472,68 @@ WAITING_ON_BOUNDED_PERIOD_S = 86400.0
 OWED_ITEMS_FILE = "owed-items.json"
 
 
-def _load_owed_items(state_dir):
-    path = os.path.join(str(state_dir), OWED_ITEMS_FILE)
-    try:
-        raw = json.loads(Path(path).read_text(encoding="utf-8"))
-        return raw if isinstance(raw, dict) else {}
-    except (FileNotFoundError, OSError, ValueError):
-        return {}
-
-
-def _save_owed_items(state_dir, items):
-    path = os.path.join(str(state_dir), OWED_ITEMS_FILE)
-    if not items:
-        try:
-            os.unlink(path)
-        except FileNotFoundError:
-            pass
-        return
-    _write_private(path, json.dumps(items, indent=2, sort_keys=True) + "\n")
-
-
-def record_owed_item(state_dir, key, post, what, first_failed_at, repo=None):
-    """Persist an undeliverable owed item (finished job, due reminder, wake, decision) with stable first_failed_at."""
+def record_owed_item(state_dir, key, post, what, first_failed_at, repo=None, message=None, dedup_key=None, issue=None, kind="finished_job"):
+    """Persist an undeliverable owed item via the shared tools/owed_items.py store (fail-loud, never overwrites corrupt file)."""
     if state_dir is None or not key or not post:
         return
-    items = _load_owed_items(state_dir)
-    prev = items.get(key) if isinstance(items.get(key), dict) else None
-    since_ts = int(prev.get("first_failed_at")) if prev and isinstance(prev.get("first_failed_at"), (int, float)) else int(first_failed_at)
-    items[key] = {
-        "post": str(post),
-        "what": str(what)[:240],
-        "first_failed_at": since_ts,
-        "repo": str(repo or "") or None,
-    }
-    _save_owed_items(state_dir, items)
+    owed = load_module("owed_items")
+    return owed.record_owed_item(
+        state_dir,
+        key,
+        post=post,
+        what=what,
+        first_failed_at=first_failed_at,
+        repo=repo,
+        message=message,
+        dedup_key=dedup_key,
+        issue=issue,
+        kind=kind,
+    )
 
 
 def clear_owed_item(state_dir, key):
     if state_dir is None or not key:
-        return
-    items = _load_owed_items(state_dir)
-    if key in items:
-        items.pop(key, None)
-        _save_owed_items(state_dir, items)
+        return False
+    owed = load_module("owed_items")
+    return owed.clear_owed_item(state_dir, key)
+
+
+def _owed_restart_hint(state_dir, post, *, is_retired=False, repo=None):
+    """Build a truthful, working restart command for a dead or retired post.
+
+    `fleet-switchboard launch <name> --headless` alone fails (`--agent and --dir are required`),
+    and a dead non-retired headless post with an existing `headless/<name>.json` record must be
+    retired first (`fleet-switchboard retire <name> --reason successor`) before re-launching
+    under the same name."""
+    role_hint = "<role>"
+    dir_hint = "<dir>"
+    repo_hint = str(repo).strip() if isinstance(repo, str) and repo.strip() else "<owner/repo>"
+    has_headless_record = False
+    if state_dir is not None:
+        headless_file = Path(state_dir) / "headless" / ("%s.json" % post)
+        has_headless_record = headless_file.is_file()
+        reg_path = Path(state_dir) / "registry.json"
+        if reg_path.is_file():
+            try:
+                reg = json.loads(reg_path.read_text(encoding="utf-8"))
+                rec = (reg.get("agents") if isinstance(reg, dict) and isinstance(reg.get("agents"), dict) else reg).get(post) if isinstance(reg, dict) else None
+                if isinstance(rec, dict):
+                    if isinstance(rec.get("role"), str) and rec["role"].strip():
+                        role_hint = rec["role"].strip()
+                    elif isinstance(rec.get("agent"), str) and rec["agent"].strip():
+                        role_hint = rec["agent"].strip()
+                    if isinstance(rec.get("directory"), str) and rec["directory"].strip():
+                        dir_hint = rec["directory"].strip()
+                    elif isinstance(rec.get("dir"), str) and rec["dir"].strip():
+                        dir_hint = rec["dir"].strip()
+                    if repo_hint == "<owner/repo>" and isinstance(rec.get("repo"), str) and rec["repo"].strip():
+                        repo_hint = rec["repo"].strip()
+            except (OSError, ValueError):
+                pass
+    launch_cmd = "%s launch %s --headless --agent %s --dir %s --repo %s" % (PROG, post, role_hint, dir_hint, repo_hint)
+    if has_headless_record and not is_retired:
+        return "%s retire %s --reason successor && %s" % (PROG, post, launch_cmd)
+    return launch_cmd
 
 
 def _call_lean_owed_duty(engine, *, registered, retired, has_owed_item, issue_closed, first_failed_at, now, grace_seconds):
@@ -8557,13 +8576,36 @@ def _call_lean_bounded_wait(engine, *, subscribed_at, last_check_wake_at, period
 
 
 def owed_duty_pass(engine, now):
-    """Action A: evaluate undeliverable owed items (`owed-items.json`) via compiled Lean `exec.owed_duty_step`.
-    Covers registered, retired, AND unregistered posts, independent of whether `cos` is running.
-    If the Lean kernel is missing or fails, says so visibly and surfaces the entry to the person (never silence)."""
+    """Action A: retry undelivered local owed items (`owed-items.json`) to their post and evaluate
+    any still-undeliverable items via compiled Lean `exec.owed_duty_step`.
+
+    - Covers registered, retired, AND unregistered posts, independent of whether `cos` is running.
+    - Retries delivery to the post (or its same-name successor) on every pass; clears the owed item
+      only once the post itself confirms delivery (a copy to `cos` never clears it).
+    - If `owed-items.json` is unreadable/corrupt, keeps the file intact, logs visibly once per episode,
+      and surfaces a `tier="human"` entry (never silently treats it as empty).
+    - If the Lean kernel is missing or fails, logs visibly and surfaces the entry to the person (never silence)."""
     state = getattr(engine, "state_dir", None)
     if state is None:
         return []
-    items = _load_owed_items(state)
+    owed = load_module("owed_items")
+    try:
+        items = owed.load_strict(state)
+        _waiting_on_clear_episode(engine, "owed_items_unreadable")
+    except (owed.OwedItemsError, OSError) as err:
+        msg = "owed-items.json unreadable (%s); file left intact" % _one_line(str(err), 140)
+        _waiting_on_log_once(engine, "owed_items_unreadable", "owed_duty.unreadable", msg)
+        return [{
+            "id": "owed-items:unreadable",
+            "title": "Owed items file unreadable",
+            "headline": "%s — inspect %s" % (msg, owed.owed_items_path(state)),
+            "ask": None,
+            "repo": None,
+            "agent": None,
+            "kind": "owed-duty-unreadable",
+            "since": iso(int(now)),
+            "tier": "human",
+        }]
     if not items:
         return []
     disc = getattr(engine, "discovery", None)
@@ -8583,6 +8625,44 @@ def owed_duty_pass(engine, now):
         repo = rec.get("repo") or None
         if not post:
             continue
+
+        # Retry local delivery to the post (or its same-name successor) before surfacing.
+        saved_msg = rec.get("message")
+        if isinstance(saved_msg, str) and saved_msg and hasattr(engine, "send"):
+            try:
+                outcome = engine.send(
+                    "switchboard",
+                    post,
+                    saved_msg,
+                    issue=rec.get("issue"),
+                    repo=repo,
+                    dedup_key=rec.get("dedup_key") or None,
+                )
+            except Exception:
+                outcome = None
+            if isinstance(outcome, dict) and (
+                outcome.get("sent") is True
+                or outcome.get("held") is True
+                or outcome.get("action") == "dedup"
+            ):
+                try:
+                    owed.clear_owed_item(state, key)
+                except (owed.OwedItemsError, OSError) as err:
+                    msg = "failed to clear delivered owed item %s (%s)" % (key, _one_line(str(err), 120))
+                    _waiting_on_log_once(engine, "owed_clear:%s" % key, "owed_duty.clear_failed", msg)
+                    entries.append({
+                        "id": "owed-clear:%s" % key,
+                        "title": "Owed item cleanup failed for %s" % post,
+                        "headline": msg,
+                        "ask": None,
+                        "repo": repo,
+                        "agent": post,
+                        "kind": "owed-duty-surface",
+                        "since": iso(int(now)),
+                        "tier": "human",
+                    })
+                continue
+
         is_ret = post in retired_set
         is_reg = (post in registered_set) or is_ret
         dec, kerr = _call_lean_owed_duty(
@@ -8595,7 +8675,7 @@ def owed_duty_pass(engine, now):
             now=int(now),
             grace_seconds=int(WAITING_ON_GRACE_S),
         )
-        restart_cmd = "fleet-switchboard launch %s --headless" % post
+        restart_cmd = _owed_restart_hint(state, post, is_retired=is_ret, repo=repo)
         if dec is None:
             # Fail-visible: Lean kernel missing/failed -> visibly report and show entry to the person, never silence
             entries.append({
@@ -8869,7 +8949,7 @@ def waiting_on_pass(engine, now):
             now=int(now),
             grace_seconds=int(WAITING_ON_GRACE_S),
         )
-        restart_cmd = "fleet-switchboard launch %s --headless" % sub
+        restart_cmd = _owed_restart_hint(state, sub, is_retired=is_ret, repo=first_repo)
         if dec is None:
             # Fail-visible: Lean kernel unavailable -> visibly show entry to person when owed or missing
             if has_owed or (not is_reg or is_ret):
@@ -8887,7 +8967,10 @@ def waiting_on_pass(engine, now):
         elif dec.get("action") == "surface_human":
             reason = dec.get("reason") or ""
             if reason == "owed_item_undeliverable":
-                headline = "Waiter %s unreachable for 30m+ after %s closed — start post: %s" % (sub, ", ".join(targets), restart_cmd)
+                if sub in pending_by_sub:
+                    headline = "Waiter %s unreachable for 30m+ after %s closed — start post: %s" % (sub, ", ".join(targets), restart_cmd)
+                else:
+                    headline = "Waiter %s unreachable for 30m+ for periodic 24h check-in while %s is still open — start post: %s" % (sub, ", ".join(targets), restart_cmd)
             else:
                 headline = "Waiter %s disappeared while waiting on %s — start post: %s" % (sub, ", ".join(targets), restart_cmd)
             missing_entries.append({
