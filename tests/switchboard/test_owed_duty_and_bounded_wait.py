@@ -560,7 +560,7 @@ class TestOwedDutyAndBoundedWait(unittest.TestCase):
                 def agent_get(self, pane):
                     sid = "ses_cos" if pane == "p_cos" else ct_state["sid"]
                     st = "idle" if pane == "p_cos" else ct_state["status"]
-                    return {"pane_id": pane, "agent_session": sid, "status": st}
+                    return {"pane_id": pane, "agent_session": sid, "state": st, "status": st}
 
                 def pane_process_info(self, pane):
                     return [{"cmdline": "/usr/bin/opencode"}]
