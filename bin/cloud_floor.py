@@ -5202,7 +5202,8 @@ class ExecSupervisorRunner:
                     pass
             try:
                 if rcpt.get("work_id"):
-                    self._wait_store().close_waits_for_work(str(rcpt.get("work_id")), reason=f"terminal_{state}")
+                    t_st = str(rcpt.get("terminal_state") or "unknown")
+                    self._wait_store().close_waits_for_work(str(rcpt.get("work_id")), reason=f"terminal_{t_st}")
             except Exception as err:
                 print(
                     "exec_supervisor: failed to close waits for %s (%s)"
