@@ -822,9 +822,27 @@ class ExecQueueBlobTransport:
         expected_sha256: str,
         expected_bytes: int,
         max_bytes: int = MAX_ARTIFACT_BYTES,
+        blob_ref: str = "",
     ) -> bytes:
-        """Fetch `{work_id}/{sha256}-{safe_rel}` from `floor-artifacts` via owner's Azure AD sign-in and verify sha256+bytes."""
-        rel_path = work_artifact_blob_path(work_id, artifact_path, expected_sha256)
+        """Fetch `{work_id}/{sha256}-{safe_rel}` (or validated relative `blob_ref`) from `floor-artifacts` via owner's Azure AD sign-in and verify sha256+bytes."""
+        if blob_ref:
+            ref_s = str(blob_ref).strip()
+            segs = [s for s in ref_s.split("/") if s]
+            if (
+                not ref_s
+                or ref_s.startswith("/")
+                or "://" in ref_s
+                or "?" in ref_s
+                or "#" in ref_s
+                or len(segs) < 2
+                or any(s in (".", "..") or not re.fullmatch(r"[A-Za-z0-9._:-]{1,256}", s) for s in segs)
+            ):
+                raise CodecError("unknown_field", "invalid artifact blob_ref")
+            if segs[0] != str(work_id):
+                raise CodecError("unauthorized_origin", "artifact blob_ref must be scoped to work_id")
+            rel_path = "/".join(segs)
+        else:
+            rel_path = work_artifact_blob_path(work_id, artifact_path, expected_sha256)
         limit = min(int(max_bytes), MAX_BUNDLE_ARTIFACT_BYTES)
         if isinstance(expected_bytes, bool) or not isinstance(expected_bytes, int) or expected_bytes < 0 or expected_bytes > limit:
             raise TransportError("response_too_large", "artifact expected_bytes exceeds maximum limit")

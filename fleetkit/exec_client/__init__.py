@@ -8,6 +8,7 @@ from fleetkit.exec_client.catalog import RoleCatalogError, compute_child_ceiling
 from fleetkit.exec_client.codec import (
     ACK_CURSOR_SCHEMA,
     ACK_DISPOSITIONS,
+    ARTIFACT_RESULT_SCHEMA,
     CodecError,
     blob_ack_cursor_path,
     blob_lookup_path_for_key,
@@ -28,6 +29,7 @@ from fleetkit.exec_client.codec import (
     parse_strict_json,
     validate_ack_cursor,
     validate_ack_envelope,
+    validate_artifact_result_receipt,
     validate_cancel_response,
     validate_child_ceiling,
     validate_envelope,

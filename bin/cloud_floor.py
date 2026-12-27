@@ -4106,6 +4106,7 @@ def floor_watch_sync(state_dir, records, engine=None):
 
 _EXEC_OUTCOME_DISPOSITION = {
     "done": "accepted",
+    "delivered": "accepted",
     "cancelled": "retired",
     "failed": "escalated",
     "indeterminate": "escalated",
