@@ -179,3 +179,15 @@ def clear_owed_item(state_dir: str | os.PathLike[str], key: str) -> bool:
         else:
             _atomic_write_private(path, items)
         return True
+
+
+def decide_owed_duty(payload: dict[str, Any]) -> dict[str, Any]:
+    """Delegate owed-duty policy to the compiled Lean kernel (keeps bin/fleet-switchboard stdlib-only)."""
+    from fleetkit.exec_client.kernel import decide_owed_duty as _decide
+    return _decide(payload)
+
+
+def decide_bounded_wait(payload: dict[str, Any]) -> dict[str, Any]:
+    """Delegate bounded-wait policy to the compiled Lean kernel (keeps bin/fleet-switchboard stdlib-only)."""
+    from fleetkit.exec_client.kernel import decide_bounded_wait as _decide
+    return _decide(payload)

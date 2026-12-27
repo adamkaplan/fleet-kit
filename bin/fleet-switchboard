@@ -7153,6 +7153,11 @@ def cmd_owed(args, runner, now):
         if not removed:
             print("%s: owed: %s not found" % (PROG, _one_line(str(args.item_id), 120)), file=sys.stderr)
             return 1
+        try:
+            actor = os.environ.get("FLEET_AGENT_NAME") or os.environ.get("OPENCODE_SESSION_ID") or "cli"
+            AuditLog(sd / "audit.jsonl").append(actor, "owed.cleared", str(args.item_id), {"by": actor, "at": iso(now()), "item_id": str(args.item_id)})
+        except Exception:
+            pass
         print("cleared owed item %s" % args.item_id)
         return 0
     except (owed.OwedItemsError, OSError) as err:
@@ -8577,8 +8582,7 @@ def _owed_restart_hint(state_dir, post, *, is_retired=False, repo=None):
 def _call_lean_owed_duty(engine, *, registered, retired, has_owed_item, issue_closed, first_failed_at, now, grace_seconds):
     """Call compiled Lean `exec.owed_duty_step`. Returns `(decision_dict, kernel_err_str)`."""
     try:
-        from fleetkit.exec_client.kernel import KernelError, decide_owed_duty
-        dec = decide_owed_duty({
+        dec = load_module("owed_items").decide_owed_duty({
             "registered": bool(registered),
             "retired": bool(retired),
             "has_owed_item": bool(has_owed_item),
@@ -8598,8 +8602,7 @@ def _call_lean_owed_duty(engine, *, registered, retired, has_owed_item, issue_cl
 def _call_lean_bounded_wait(engine, *, subscribed_at, last_check_wake_at, period_seconds, now):
     """Call compiled Lean `exec.bounded_wait_step`. Returns `(decision_dict, kernel_err_str)`."""
     try:
-        from fleetkit.exec_client.kernel import decide_bounded_wait
-        dec = decide_bounded_wait({
+        dec = load_module("owed_items").decide_bounded_wait({
             "subscribed_at": max(0, int(subscribed_at)),
             "last_check_wake_at": max(0, int(last_check_wake_at)),
             "period_seconds": max(0, int(period_seconds)),

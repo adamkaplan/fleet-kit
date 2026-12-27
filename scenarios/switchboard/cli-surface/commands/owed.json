@@ -1,0 +1,4 @@
+{
+ "command": "owed",
+ "help": "usage: fleet-switchboard owed [-h] {list,clear} [item_id] positional arguments: {list,clear} list or clear item_id Owed item id to clear (accepts <key> or owed:<key>) options: -h, --help show this help message and exit"
+}
