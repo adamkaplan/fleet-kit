@@ -521,6 +521,11 @@ class TestOwedDutyAndBoundedWait(unittest.TestCase):
                 def session_active(self):
                     return {}
 
+                def session_get(self, sid):
+                    if sid == "ses_cos":
+                        return {"id": sid, "metadata": {"fleet": {"name": "chief-of-staff", "role": "chief-of-staff"}}, "time": {"created": 900, "idle": 950}}
+                    return {"id": sid, "metadata": {"fleet": {"name": "caretaker", "role": "orchestrator", "repo": "acme/api"}}, "time": {"created": 900, "idle": 950}}
+
                 def message_list(self, sid, limit=50, type=None):
                     return []
 
