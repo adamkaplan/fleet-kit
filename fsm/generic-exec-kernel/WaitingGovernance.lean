@@ -163,6 +163,8 @@ def decideWaitGovernance (inp : WaitGovernanceInput) : WaitGovernanceDecision :=
         rejectDec inp rcpt "stale_epoch"
       else if !inp.optionInAllowed then
         rejectDec inp rcpt "invalid_option"
+      else if inp.disposition == .retry && !(inp.resumptionsUsed < inp.maxResumptions) then
+        rejectDec inp rcpt "resumptions_exhausted"
       else
         let personOnly := (inp.cause == .hold) || (rcpt == "owner") || (rcpt == "principal_inbox")
         let carrierOk :=
@@ -300,7 +302,7 @@ theorem cancel_succeeds_even_with_outdated_candidate
     (hOpt : inp.optionInAllowed = true)
     (hDisp : inp.disposition = .cancel)
     (hCar : inp.carrier = .person)
-    (hCand : inp.candidateMatches = false) :
+    (_hCand : inp.candidateMatches = false) :
     (decideWaitGovernance inp).accepted = true ∧
     (decideWaitGovernance inp).settled = true ∧
     (decideWaitGovernance inp).nextStatus = "cancelled" := by
