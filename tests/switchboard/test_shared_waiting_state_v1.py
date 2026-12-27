@@ -327,6 +327,7 @@ class TestSharedWaitingStateV1(unittest.TestCase):
         import http.server
         import tempfile
         import threading
+        import unittest.mock
         import urllib.parse
         import xml.etree.ElementTree as ET
         import cloud_floor
@@ -457,103 +458,110 @@ class TestSharedWaitingStateV1(unittest.TestCase):
                 self.assertEqual(tr.fetch_pending_receipts(supervisor_id=sup_id), [])
 
                 # Real receiver tick #1 (`open_auto`) -> 1 notice, 0 open questions
-                runner1 = cloud_floor.ExecSupervisorRunner(str(state_dir), env=env)
-                s1 = runner1.tick(engine=eng)
-                self.assertEqual(s1.get("waits_processed"), 1)
-                self.assertEqual(len(sent_notices), 1)
-                self.assertEqual(sent_notices[0][0], "widget-lead")
-                self.assertIn("waiting: trunk_contention, on widget-lead, until 1798383600", sent_notices[0][1])
-                self.assertEqual(runner1._wait_store().open_questions(), [])
+                with unittest.mock.patch(
+                    "fleetkit.exec_client.queue_transport.default_azure_storage_token_provider",
+                    return_value=lambda: "fake-az-token",
+                ), unittest.mock.patch(
+                    "fleetkit.exec_client.floor_adapter.default_azure_storage_token_provider",
+                    return_value=lambda: "fake-az-token",
+                ):
+                    runner1 = cloud_floor.ExecSupervisorRunner(str(state_dir), env=env)
+                    s1 = runner1.tick(engine=eng)
+                    self.assertEqual(s1.get("waits_processed"), 1)
+                    self.assertEqual(len(sent_notices), 1)
+                    self.assertEqual(sent_notices[0][0], "widget-lead")
+                    self.assertIn("waiting: trunk_contention, on widget-lead, until 1798383600", sent_notices[0][1])
+                    self.assertEqual(runner1._wait_store().open_questions(), [])
 
-                # Tick #2 + simulated restart (fresh runner2) -> 0 duplicate notices
-                s2 = runner1.tick(engine=eng)
-                self.assertEqual(s2.get("waits_processed"), 0)
-                runner1.close()
-                runner2 = cloud_floor.ExecSupervisorRunner(str(state_dir), env=env)
-                s3 = runner2.tick(engine=eng)
-                self.assertEqual(s3.get("waits_processed"), 0)
-                self.assertEqual(len(sent_notices), 1)
+                    # Tick #2 + simulated restart (fresh runner2) -> 0 duplicate notices
+                    s2 = runner1.tick(engine=eng)
+                    self.assertEqual(s2.get("waits_processed"), 0)
+                    runner1.close()
+                    runner2 = cloud_floor.ExecSupervisorRunner(str(state_dir), env=env)
+                    s3 = runner2.tick(engine=eng)
+                    self.assertEqual(s3.get("waits_processed"), 0)
+                    self.assertEqual(len(sent_notices), 1)
 
-                # Step 2: Floor promotes wait to `open_promoted` (same wait_id, new dedup_key)
-                ev_prom = build_wait_event(
-                    work_id=wid,
-                    cause="trunk_contention",
-                    occurrence=1,
-                    epoch=1,
-                    status="open_promoted",
-                    wake_at=1798387200,
-                    candidate_expires_at=1798980000,
-                    candidate_sha="a" * 40,
-                    target_branch="refs/heads/main",
-                    resumptions_used=1,
-                    max_resumptions=3,
-                    wake_reason="promoted",
-                    evidence={"error_code": "trunk_contention_exhausted", "rounds_used": 2, "artifact_ref": ""},
-                )
-                blobs[wait_blob_key] = json.dumps(ev_prom).encode("utf-8")
+                    # Step 2: Floor promotes wait to `open_promoted` (same wait_id, new dedup_key)
+                    ev_prom = build_wait_event(
+                        work_id=wid,
+                        cause="trunk_contention",
+                        occurrence=1,
+                        epoch=1,
+                        status="open_promoted",
+                        wake_at=1798387200,
+                        candidate_expires_at=1798980000,
+                        candidate_sha="a" * 40,
+                        target_branch="refs/heads/main",
+                        resumptions_used=1,
+                        max_resumptions=3,
+                        wake_reason="promoted",
+                        evidence={"error_code": "trunk_contention_exhausted", "rounds_used": 2, "artifact_ref": ""},
+                    )
+                    blobs[wait_blob_key] = json.dumps(ev_prom).encode("utf-8")
 
-                s4 = runner2.tick(engine=eng)
-                self.assertEqual(s4.get("waits_processed"), 1)
-                self.assertEqual(len(sent_notices), 2)
-                self.assertIn("question:", sent_notices[1][1])
-                self.assertEqual(len(runner2._wait_store().open_questions()), 1)
-
-                # Simulated restart (fresh runner3): question survives durably AND 0 duplicate notices on tick!
-                runner2.close()
-                runner3 = cloud_floor.ExecSupervisorRunner(str(state_dir), env=env)
-                try:
-                    s5 = runner3.tick(engine=eng)
-                    self.assertEqual(s5.get("waits_processed"), 0)
+                    s4 = runner2.tick(engine=eng)
+                    self.assertEqual(s4.get("waits_processed"), 1)
                     self.assertEqual(len(sent_notices), 2)
-                    self.assertEqual(len(runner3._wait_store().open_questions()), 1)
+                    self.assertIn("question:", sent_notices[1][1])
+                    self.assertEqual(len(runner2._wait_store().open_questions()), 1)
 
-                    # Step 3: `clarify` leaves question open, unchanged epoch=1, 0 queue messages sent
-                    r_clar = runner3.answer_wait(
-                        ev_prom["wait_id"],
-                        disposition="clarify",
-                        carrier="requester",
-                        answer_id="ans_clar1",
-                        exec_transport=tr,
-                    )
-                    self.assertTrue(r_clar["accepted"])
-                    self.assertFalse(r_clar["settled"])
-                    self.assertFalse(r_clar["queued"])
-                    self.assertEqual(r_clar["next_epoch"], 1)
-                    self.assertEqual(len(queue_messages), 0)
+                    # Simulated restart (fresh runner3): question survives durably AND 0 duplicate notices on tick!
+                    runner2.close()
+                    runner3 = cloud_floor.ExecSupervisorRunner(str(state_dir), env=env)
+                    try:
+                        s5 = runner3.tick(engine=eng)
+                        self.assertEqual(s5.get("waits_processed"), 0)
+                        self.assertEqual(len(sent_notices), 2)
+                        self.assertEqual(len(runner3._wait_store().open_questions()), 1)
 
-                    # Step 4: `retry` settles wait and enqueues `workspec.wait_answer.v1` on the ordinary Azure Queue!
-                    r_ret = runner3.answer_wait(
-                        ev_prom["wait_id"],
-                        disposition="retry",
-                        carrier="requester",
-                        answer_id="ans_retry1",
-                        simulated=True,
-                        is_production=False,
-                        exec_transport=tr,
-                    )
-                    self.assertTrue(r_ret["accepted"])
-                    self.assertTrue(r_ret["settled"])
-                    self.assertTrue(r_ret["queued"])
-                    self.assertEqual(len(queue_messages), 1)
-                    queued_msg = validate_wait_answer(queue_messages[0])
-                    self.assertEqual(queued_msg["disposition"], "retry")
-                    self.assertEqual(queued_msg["wait_id"], ev_prom["wait_id"])
-                    self.assertEqual(queued_msg["epoch"], 1)
-                    self.assertEqual(runner3._wait_store().open_questions(), [])
+                        # Step 3: `clarify` leaves question open, unchanged epoch=1, 0 queue messages sent
+                        r_clar = runner3.answer_wait(
+                            ev_prom["wait_id"],
+                            disposition="clarify",
+                            carrier="requester",
+                            answer_id="ans_clar1",
+                            exec_transport=tr,
+                        )
+                        self.assertTrue(r_clar["accepted"])
+                        self.assertFalse(r_clar["settled"])
+                        self.assertFalse(r_clar["queued"])
+                        self.assertEqual(r_clar["next_epoch"], 1)
+                        self.assertEqual(len(queue_messages), 0)
 
-                    # Step 5: Duplicate/late answer after settlement is rejected and enqueues 0 more messages
-                    r_late = runner3.answer_wait(
-                        ev_prom["wait_id"],
-                        disposition="cancel",
-                        carrier="person",
-                        answer_id="ans_late1",
-                        exec_transport=tr,
-                    )
-                    self.assertFalse(r_late["accepted"])
-                    self.assertEqual(r_late["error_code"], "already_settled")
-                    self.assertEqual(len(queue_messages), 1)
-                finally:
-                    runner3.close()
+                        # Step 4: `retry` settles wait and enqueues `workspec.wait_answer.v1` on the ordinary Azure Queue!
+                        r_ret = runner3.answer_wait(
+                            ev_prom["wait_id"],
+                            disposition="retry",
+                            carrier="requester",
+                            answer_id="ans_retry1",
+                            simulated=True,
+                            is_production=False,
+                            exec_transport=tr,
+                        )
+                        self.assertTrue(r_ret["accepted"])
+                        self.assertTrue(r_ret["settled"])
+                        self.assertTrue(r_ret["queued"])
+                        self.assertEqual(len(queue_messages), 1)
+                        queued_msg = validate_wait_answer(queue_messages[0])
+                        self.assertEqual(queued_msg["disposition"], "retry")
+                        self.assertEqual(queued_msg["wait_id"], ev_prom["wait_id"])
+                        self.assertEqual(queued_msg["epoch"], 1)
+                        self.assertEqual(runner3._wait_store().open_questions(), [])
+
+                        # Step 5: Duplicate/late answer after settlement is rejected and enqueues 0 more messages
+                        r_late = runner3.answer_wait(
+                            ev_prom["wait_id"],
+                            disposition="cancel",
+                            carrier="person",
+                            answer_id="ans_late1",
+                            exec_transport=tr,
+                        )
+                        self.assertFalse(r_late["accepted"])
+                        self.assertEqual(r_late["error_code"], "already_settled")
+                        self.assertEqual(len(queue_messages), 1)
+                    finally:
+                        runner3.close()
         finally:
             srv.shutdown()
             srv.server_close()
