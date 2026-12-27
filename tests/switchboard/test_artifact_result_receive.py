@@ -186,7 +186,14 @@ class TestArtifactResultReceive(unittest.TestCase):
         cls.cw = cls.sb.load_module("cloud_worker").bind(vars(cls.sb))
         cls.cf = cls.cw.cloud_floor
 
-    def _run_supervisor_tick(self, state: Path, transport: _FakeArtifactQueueTransport, record: dict) -> tuple[dict, list[dict]]:
+    def _run_supervisor_tick(
+        self,
+        state: Path,
+        transport: _FakeArtifactQueueTransport,
+        record: dict,
+        *,
+        supervisor_id: str = "sup-acme-main",
+    ) -> tuple[dict, list[dict]]:
         cloud_dir = state / "cloud"
         cloud_dir.mkdir(parents=True, exist_ok=True)
         (cloud_dir / f"{record['worker']}.json").write_text(json.dumps(record), encoding="utf-8")
@@ -205,7 +212,7 @@ class TestArtifactResultReceive(unittest.TestCase):
             "CW_FLOOR_EXEC_QUEUE_URL": "http://127.0.0.1:18080/q",
             "CW_FLOOR_EXEC_BLOB_URL": "http://127.0.0.1:18080/b",
             "CW_FLOOR_EXEC_OWNER": "acme-owner",
-            "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-acme-main",
+            "CW_FLOOR_EXEC_SUPERVISOR_ID": supervisor_id,
             "CW_SWITCHBOARD_AUTHORITY": "local",
         }
         runner = self.cf.ExecSupervisorRunner(state_dir=state, env=env_map)
@@ -440,6 +447,7 @@ class TestArtifactResultReceive(unittest.TestCase):
                 [delivered],
                 {delivered["artifacts"][0]["blob_ref"]: report_bytes},
             )
+            tr.cursor = 100
             rec = {
                 "worker": "acme-shared-ex",
                 "backend": "floor",
@@ -450,7 +458,7 @@ class TestArtifactResultReceive(unittest.TestCase):
                 "issue": 619,
                 "repo": "",
             }
-            res, sent = self._run_supervisor_tick(state, tr, rec)
+            res, sent = self._run_supervisor_tick(state, tr, rec, supervisor_id=delivered["supervisor_id"])
             self.assertEqual(res["delivered"], 1)
             self.assertEqual(tr.acked[0]["disposition"], "accepted")
             saved = state / "exec-results" / delivered["result_id"] / "report.md"
