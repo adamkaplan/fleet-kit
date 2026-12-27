@@ -99,6 +99,8 @@ class TestOwedDutyAndBoundedWait(unittest.TestCase):
             }
 
             class _Tr:
+                _supports_incremental_fetch = True
+
                 def __init__(self):
                     self.cursor = 0
                     self.acked = []
