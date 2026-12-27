@@ -23470,7 +23470,9 @@ def _dispatch(args, known, available):
         return call_command(handler, **available)
     try:
         if handler is not None:
-            if args.action in ENSURE_ON_USE_COMMANDS or getattr(handler, "ensure_on_use", False) is True:  # PR 16: the daemon is alive when a command needs it
+            if (args.action in ENSURE_ON_USE_COMMANDS or getattr(handler, "ensure_on_use", False) is True) and not (
+                args.action == "launch" and getattr(args, "check", False)
+            ):  # PR 16: the daemon is alive when a command needs it; read-only `launch --check` never starts one
                 ensure_on_use(spawn)
             if args.action in LEDGER_ACTIONS or getattr(handler, "ledger", False) is True:
                 try:
@@ -23642,6 +23644,30 @@ USE_ENSURE_PATIENCE = 2.0  # seconds a command waits for a daemon it started; th
 
 # ------------------------------------------------------------ the daemon on use
 
+def _is_temp_state_dir(path):
+    """True when `path` lies inside an OS temporary directory (/tmp, /var/tmp, $TMPDIR, tempfile.gettempdir())."""
+    import tempfile
+    try:
+        resolved = Path(path).resolve()
+    except OSError:
+        resolved = Path(path)
+    roots = []
+    for raw in (tempfile.gettempdir(), os.environ.get("TMPDIR"), "/tmp", "/var/tmp"):
+        if not raw:
+            continue
+        try:
+            roots.append(Path(raw).resolve())
+        except OSError:
+            roots.append(Path(raw))
+    for root in roots:
+        try:
+            resolved.relative_to(root)
+            return True
+        except ValueError:
+            continue
+    return False
+
+
 def ensure_on_use(spawn=subprocess.Popen, patience=None, sleep=time.sleep, state_dir=None):
     if not ENSURE_ON_USE or fault("no-ensure-on-use") or (os.environ.get("FLEET_SWITCHBOARD_NO_DAEMON") or "").strip().lower() in ("1", "true", "yes"):
         return None
@@ -23651,6 +23677,9 @@ def ensure_on_use(spawn=subprocess.Popen, patience=None, sleep=time.sleep, state
         return None
     try:
         state = ensure_state_dir(state_dir)
+        allow_temp = (os.environ.get("FLEET_SWITCHBOARD_ALLOW_TEMP_DAEMON") or "").strip().lower() in ("1", "true", "yes")
+        if spawn is subprocess.Popen and _is_temp_state_dir(state) and not allow_temp:
+            return None
         return ensure_daemon(state, spawn, USE_ENSURE_PATIENCE if patience is None else patience, sleep)
     except (LockError, ConfigError, OSError) as err:
         why = "" if isinstance(err, LockError) else " (%s)" % _one_line(str(err), 120)
