@@ -1,7 +1,9 @@
-"""Crash-safe store for undeliverable owed items (Action A).
+"""Crash-safe, lock-protected store for undeliverable owed items (Action A).
 
 Shared by `bin/cloud_floor.py` and `bin/fleet-switchboard` so there is one
 implementation and zero silent loss:
+- Exclusive `fcntl.flock` lock (`owed-items.json.lock`) around every read-modify-write
+  so concurrent threads or processes (daemon passes + CLI `owed clear`) cannot lose updates.
 - Never swallows write errors.
 - Never silently treats an unreadable/corrupt file as empty.
 - Never overwrites or deletes an unreadable/corrupt file.
@@ -9,12 +11,15 @@ implementation and zero silent loss:
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import fcntl
 import json
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 FILE_NAME = "owed-items.json"
+LOCK_FILE_NAME = "owed-items.json.lock"
 
 
 class OwedItemsError(RuntimeError):
@@ -23,6 +28,22 @@ class OwedItemsError(RuntimeError):
 
 def owed_items_path(state_dir: str | os.PathLike[str]) -> Path:
     return Path(state_dir) / FILE_NAME
+
+
+@contextmanager
+def _owed_lock(state_dir: str | os.PathLike[str]) -> Iterator[None]:
+    base = Path(state_dir)
+    base.mkdir(parents=True, exist_ok=True)
+    lock_path = base / LOCK_FILE_NAME
+    fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
 
 
 def _validate_store(raw: Any, path: Path) -> dict[str, dict[str, Any]]:
@@ -44,8 +65,7 @@ def _validate_store(raw: Any, path: Path) -> dict[str, dict[str, Any]]:
     return out
 
 
-def load_strict(state_dir: str | os.PathLike[str]) -> dict[str, dict[str, Any]]:
-    """Read owed-items.json strictly. Missing -> {}. Unreadable/corrupt -> raises OwedItemsError."""
+def _load_strict_unlocked(state_dir: str | os.PathLike[str]) -> dict[str, dict[str, Any]]:
     path = owed_items_path(state_dir)
     if not path.exists():
         return {}
@@ -58,6 +78,12 @@ def load_strict(state_dir: str | os.PathLike[str]) -> dict[str, dict[str, Any]]:
     except ValueError as err:
         raise OwedItemsError(f"{path} is not valid JSON ({err})") from err
     return _validate_store(doc, path)
+
+
+def load_strict(state_dir: str | os.PathLike[str]) -> dict[str, dict[str, Any]]:
+    """Read owed-items.json strictly under lock. Missing -> {}. Unreadable/corrupt -> raises OwedItemsError."""
+    with _owed_lock(state_dir):
+        return _load_strict_unlocked(state_dir)
 
 
 def _atomic_write_private(path: Path, data: dict[str, dict[str, Any]]) -> None:
@@ -91,7 +117,7 @@ def record_owed_item(
     issue: int | None = None,
     kind: str = "finished_job",
 ) -> dict[str, Any]:
-    """Record or update an owed item, preserving its original first_failed_at.
+    """Record or update an owed item under exclusive flock, preserving original first_failed_at.
 
     Raises OwedItemsError on any read/schema/write failure (never overwrites a
     corrupt file and never silently swallows write errors).
@@ -100,51 +126,56 @@ def record_owed_item(
         raise OwedItemsError("owed item key must be a non-empty string")
     if not isinstance(post, str) or not post.strip():
         raise OwedItemsError("owed item post must be a non-empty string")
-    items = load_strict(state_dir)
-    prev = items.get(key)
-    since_ts = int(prev["first_failed_at"]) if prev is not None else int(first_failed_at)
-    entry: dict[str, Any] = {
-        "post": post.strip(),
-        "what": str(what or "owed item").strip()[:240],
-        "first_failed_at": max(0, since_ts),
-        "repo": str(repo).strip() if isinstance(repo, str) and repo.strip() else None,
-        "kind": str(kind or "finished_job").strip(),
-    }
-    if isinstance(message, str) and message:
-        entry["message"] = message
-    elif prev is not None and isinstance(prev.get("message"), str) and prev["message"]:
-        entry["message"] = prev["message"]
-    if isinstance(dedup_key, str) and dedup_key.strip():
-        entry["dedup_key"] = dedup_key.strip()
-    elif prev is not None and isinstance(prev.get("dedup_key"), str) and prev["dedup_key"].strip():
-        entry["dedup_key"] = prev["dedup_key"].strip()
-    if isinstance(issue, int) and not isinstance(issue, bool):
-        entry["issue"] = issue
-    elif prev is not None and isinstance(prev.get("issue"), int) and not isinstance(prev.get("issue"), bool):
-        entry["issue"] = prev["issue"]
-    items[key] = entry
-    _atomic_write_private(owed_items_path(state_dir), items)
-    return entry
+    with _owed_lock(state_dir):
+        items = _load_strict_unlocked(state_dir)
+        prev = items.get(key)
+        since_ts = int(prev["first_failed_at"]) if prev is not None else int(first_failed_at)
+        entry: dict[str, Any] = {
+            "post": post.strip(),
+            "what": str(what or "owed item").strip()[:240],
+            "first_failed_at": max(0, since_ts),
+            "repo": str(repo).strip() if isinstance(repo, str) and repo.strip() else None,
+            "kind": str(kind or "finished_job").strip(),
+        }
+        if isinstance(message, str) and message:
+            entry["message"] = message
+        elif prev is not None and isinstance(prev.get("message"), str) and prev["message"]:
+            entry["message"] = prev["message"]
+        if isinstance(dedup_key, str) and dedup_key.strip():
+            entry["dedup_key"] = dedup_key.strip()
+        elif prev is not None and isinstance(prev.get("dedup_key"), str) and prev["dedup_key"].strip():
+            entry["dedup_key"] = prev["dedup_key"].strip()
+        if isinstance(issue, int) and not isinstance(issue, bool):
+            entry["issue"] = issue
+        elif prev is not None and isinstance(prev.get("issue"), int) and not isinstance(prev.get("issue"), bool):
+            entry["issue"] = prev["issue"]
+        items[key] = entry
+        _atomic_write_private(owed_items_path(state_dir), items)
+        return entry
 
 
 def clear_owed_item(state_dir: str | os.PathLike[str], key: str) -> bool:
-    """Remove an owed item once delivered to its post. Raises OwedItemsError on read/write failure."""
+    """Remove an owed item under exclusive flock. Raises OwedItemsError on read/write failure."""
     if not isinstance(key, str) or not key.strip():
         return False
-    path = owed_items_path(state_dir)
-    if not path.exists():
-        return False
-    items = load_strict(state_dir)
-    if key not in items:
-        return False
-    items.pop(key, None)
-    if not items:
-        try:
-            path.unlink()
-        except FileNotFoundError:
-            pass
-        except OSError as err:
-            raise OwedItemsError(f"failed to remove empty {path} ({err})") from err
-    else:
-        _atomic_write_private(path, items)
-    return True
+    norm = key.strip()
+    if norm.startswith("owed:"):
+        norm = norm[len("owed:"):]
+    with _owed_lock(state_dir):
+        path = owed_items_path(state_dir)
+        if not path.exists():
+            return False
+        items = _load_strict_unlocked(state_dir)
+        if norm not in items:
+            return False
+        items.pop(norm, None)
+        if not items:
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as err:
+                raise OwedItemsError(f"failed to remove empty {path} ({err})") from err
+        else:
+            _atomic_write_private(path, items)
+        return True

@@ -457,6 +457,178 @@ class TestOwedDutyAndBoundedWait(unittest.TestCase):
             self.assertIn("--dir /home/user/z", e[0]["headline"])
             self.assertIn("--repo acme/api", e[0]["headline"])
 
+    def test_concurrent_processes_recording_owed_items_lose_zero_updates(self) -> None:
+        """Question 1: exclusive flock on owed-items.json prevents lost updates across concurrent processes."""
+        import subprocess
+        from tools import owed_items
+
+        with tempfile.TemporaryDirectory() as d:
+            worker_code = (
+                "import sys; sys.path.insert(0, sys.argv[1]); "
+                "from tools import owed_items; "
+                "sd, prefix = sys.argv[2], sys.argv[3]; "
+                "for i in range(20): "
+                "    owed_items.record_owed_item(sd, f'{prefix}:{i}', post='p1', what=f'job {prefix}-{i}', first_failed_at=1000+i)"
+            )
+            p1 = subprocess.Popen([sys.executable, "-c", worker_code, str(REPO), d, "procA"])
+            p2 = subprocess.Popen([sys.executable, "-c", worker_code, str(REPO), d, "procB"])
+            self.assertEqual(p1.wait(timeout=30), 0)
+            self.assertEqual(p2.wait(timeout=30), 0)
+            items = owed_items.load_strict(d)
+            self.assertEqual(len(items), 40)
+            for prefix in ("procA", "procB"):
+                for i in range(20):
+                    self.assertIn(f"{prefix}:{i}", items)
+
+    def test_real_engine_dead_registered_post_not_lost_to_held_sends_cos_copy_30m_entry_successor_once(self) -> None:
+        """Question 2: real Switchboard engine returns held:True for a dead registered post; verify owed-items
+        is NOT cleared by held:True, cos gets its copy, 1 human entry at 30m, successor gets 1 real delivery."""
+        from fleetkit.exec_client.codec import compute_result_id
+        from tools import owed_items
+
+        with tempfile.TemporaryDirectory() as d:
+            state = Path(d)
+            (state / "cloud").mkdir()
+            (state / "registry.json").write_text(json.dumps({
+                "entries": {
+                    "caretaker": {"session": "ses_ct_dead", "role": "orchestrator", "dir": "/home/user/ct", "repo": "acme/api"},
+                    "chief-of-staff": {"session": "ses_cos", "role": "chief-of-staff"},
+                }
+            }))
+            wid = "wrk_333333333333333333333333"
+            rid = compute_result_id(wid, 1, "done", "3" * 64)
+            (state / "cloud" / "w-real-1.json").write_text(json.dumps({
+                "worker": "w-real-1", "backend": "floor", "exec_transport": "queue",
+                "work_id": wid, "reports_to": "caretaker", "repo": "acme/api", "issue": 55,
+            }))
+            rcpt = {
+                "schema": "workspec.result.v1", "seq": 1, "work_id": wid, "result_id": rid,
+                "operation_id": "op_3333333333333333", "idempotency_key": "idem_real_1", "owner": "acme-owner",
+                "supervisor_id": "sup-real-eng", "supervisor_generation": 1, "origin": "direct",
+                "parent_work_id": "", "client_label": "coder", "consumed": True, "acked": False,
+                "ack_disposition": "", "ack_generation": 0, "terminal_state": "done", "error_code": "",
+                "summary": "real engine job done", "resolved_rev": "c" * 40,
+                "proof": {"requirement": "turn_evidence", "satisfied": True, "evidence_sha256": "3" * 64, "landed_sha": ""},
+                "artifacts": [],
+            }
+
+            clock = [1000.0]
+            ct_state = {"status": "dead", "sid": "ses_ct_dead"}
+            v2_sent: list[tuple[str, str]] = []
+
+            class _FakeV2:
+                def messages(self, sid, limit=50):
+                    return []
+
+                def prompt_async(self, sid, text, **kw):
+                    v2_sent.append((sid, text))
+                    return {"ok": True}
+
+                def synthetic(self, sid, text, **kw):
+                    v2_sent.append((sid, text))
+                    return {"ok": True}
+
+            class _RealEngine(self.sb.Switchboard):
+                def discover(self, now):
+                    agents = {
+                        "chief-of-staff": self.sb.AgentObservation(
+                            name="chief-of-staff", pane="p_cos", session_id="ses_cos", status="idle",
+                            fleet={"name": "chief-of-staff", "role": "chief-of-staff"},
+                        ),
+                        "caretaker": self.sb.AgentObservation(
+                            name="caretaker", pane="p_ct", session_id=ct_state["sid"], status=ct_state["status"],
+                            fleet={"name": "caretaker", "role": "orchestrator", "repo": "acme/api"},
+                        ),
+                    }
+                    return self.sb.Discovery(agents=agents, problems=[])
+
+            eng = _RealEngine({"defaults": {"batch_seconds": 0}}, _FakeV2(), None, None, now=lambda: clock[0], state_dir=state)
+            # First prove why the guard matters: raw Switchboard.send on a DEAD registered post returns held:True!
+            raw_dead = eng.send("switchboard", "caretaker", "raw probe to dead post")
+            self.assertIs(raw_dead.get("sent"), False)
+            self.assertIs(raw_dead.get("held"), True)
+
+            class _Tr:
+                _supports_incremental_fetch = True
+
+                def __init__(self):
+                    self.cursor = 0
+                    self.acked: list[int] = []
+
+                def register_supervisor(self, supervisor_id, registration_id, **kw):
+                    return {"registered": True, "active_generation": 1, "last_acked_seq": self.cursor}
+
+                def read_ack_cursor(self, supervisor_id):
+                    return {"schema": "workspec.cursor.v1", "supervisor_id": supervisor_id, "active_generation": 1, "last_acked_seq": self.cursor}
+
+                def fetch_pending_receipts_with_quarantine(self, *, supervisor_id, after_seq=0, **kw):
+                    return ([rcpt] if after_seq < 1 else [], [])
+
+                def ack_receipt(self, *, seq, **kw):
+                    self.cursor = seq
+                    self.acked.append(seq)
+                    return {"acked": True, "last_acked_seq": self.cursor}
+
+            env = {
+                "CW_FLOOR_URL": "https://floor.example.internal",
+                "CW_FLOOR_EXEC_QUEUE": "1",
+                "CW_FLOOR_EXEC_QUEUE_URL": "http://127.0.0.1:18080/q",
+                "CW_FLOOR_EXEC_BLOB_URL": "http://127.0.0.1:18080/b",
+                "CW_FLOOR_EXEC_OWNER": "acme-owner",
+                "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-real-eng",
+                "CW_SWITCHBOARD_AUTHORITY": "local",
+            }
+            tr = _Tr()
+            runner = self.cf.ExecSupervisorRunner(state_dir=state, env=env)
+            try:
+                with mock.patch("fleetkit.exec_client.floor_adapter.build_exec_transport", return_value=tr), \
+                     mock.patch("time.time", return_value=clock[0]):
+                    runner.tick(engine=eng)
+                # Real cos got its copy; dead caretaker did NOT get swallowed into held-sends; owed-items holds it!
+                self.assertEqual([sid for sid, _ in v2_sent], ["ses_cos"])
+                self.assertIn(f"job:w-real-1:{rid}", owed_items.load_strict(state))
+
+                # Minute 30: 1 human entry naming both restart and dismiss command
+                clock[0] = 1000.0 + 1800.0
+                e30 = self.sb.owed_duty_pass(eng, clock[0])
+                self.assertEqual(len(e30), 1)
+                self.assertEqual(e30[0]["tier"], "human")
+                self.assertIn(f"fleet-switchboard owed clear job:w-real-1:{rid}", e30[0]["headline"])
+                self.assertEqual([sid for sid, _ in v2_sent], ["ses_cos"])
+
+                # Minute 40: successor comes online (same name, new session, status="idle") -> 1 real delivery, entry gone!
+                ct_state["status"] = "idle"
+                ct_state["sid"] = "ses_ct_successor"
+                clock[0] = 1000.0 + 2400.0
+                e40 = self.sb.owed_duty_pass(eng, clock[0])
+                self.assertEqual(e40, [])
+                self.assertEqual([sid for sid, _ in v2_sent], ["ses_cos", "ses_ct_successor"])
+                self.assertEqual(owed_items.load_strict(state), {})
+            finally:
+                runner.close()
+
+    def test_owed_clear_cli_dismisses_entry_for_post_that_never_returns(self) -> None:
+        """Question 3: `fleet-switchboard owed clear <id>` dismisses an entry for a post that never returns."""
+        import types
+        from tools import owed_items
+
+        with tempfile.TemporaryDirectory() as d:
+            state = Path(d)
+            key = "job:w-gone:res_gone"
+            owed_items.record_owed_item(state, key, post="post-gone", what="finished job w-gone", first_failed_at=1000, repo="acme/api")
+            eng = type("E", (), {"state_dir": state, "discovery": type("D", (), {"agents": {}, "problems": []})(), "config": {}})()
+            e30 = self.sb.owed_duty_pass(eng, 2800.0)
+            self.assertEqual(len(e30), 1)
+            self.assertIn(f"fleet-switchboard owed clear {key}", e30[0]["headline"])
+
+            with mock.patch.object(self.sb, "state_dir_path", return_value=state):
+                rc_list = self.sb.cmd_owed(types.SimpleNamespace(verb="list", item_id=None), None, lambda: 2800.0)
+                self.assertEqual(rc_list, 0)
+                rc_clear = self.sb.cmd_owed(types.SimpleNamespace(verb="clear", item_id=f"owed:{key}"), None, lambda: 2800.0)
+                self.assertEqual(rc_clear, 0)
+            self.assertEqual(owed_items.load_strict(state), {})
+            self.assertEqual(self.sb.owed_duty_pass(eng, 2860.0), [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4728,6 +4728,16 @@ class ExecSupervisorRunner:
                 return isinstance(ans, dict) and ans.get("queued") in ("pane", "floor") and not ans.get("error")
             if engine is None or not hasattr(engine, "send"):
                 return False
+            if hasattr(engine, "discover"):
+                try:
+                    _disc = engine.discover(engine.now() if hasattr(engine, "now") else time.time())
+                    _agents = getattr(_disc, "agents", None) if _disc is not None else None
+                    if isinstance(_agents, dict):
+                        _obs = _agents.get(recipient)
+                        if _obs is None or getattr(_obs, "problem", None) or (hasattr(_obs, "status") and _obs.status not in ("idle", "working", "blocked")):
+                            return False
+                except Exception:
+                    pass
             try:
                 if isinstance(dedup_key, str) and dedup_key.strip():
                     try:

@@ -7133,6 +7133,43 @@ def add_waiting_on_parsers(sub):
     wo.add_argument("target", nargs="?", help="issue:<owner>/<repo>#<n> or platform:floor-controller")
 
 
+def cmd_owed(args, runner, now):
+    """`owed list` or `owed clear <id>`: inspect or dismiss an undeliverable owed item when its post will not return."""
+    sd = state_dir_path()
+    owed = load_module("owed_items")
+    try:
+        if args.verb == "list":
+            items = owed.load_strict(sd)
+            if not items:
+                print("(none)")
+                return 0
+            for key, rec in sorted(items.items()):
+                print("%s\t%s\t%s\t%s" % (key, rec.get("post", ""), iso(int(rec.get("first_failed_at") or 0)), rec.get("what", "")))
+            return 0
+        if not args.item_id:
+            print("%s: owed clear requires an item id (run `%s owed list` to see ids)" % (PROG, PROG), file=sys.stderr)
+            return 1
+        removed = owed.clear_owed_item(sd, args.item_id)
+        if not removed:
+            print("%s: owed: %s not found" % (PROG, _one_line(str(args.item_id), 120)), file=sys.stderr)
+            return 1
+        print("cleared owed item %s" % args.item_id)
+        return 0
+    except (owed.OwedItemsError, OSError) as err:
+        print("%s: owed: %s" % (PROG, _one_line(str(err), 160)), file=sys.stderr)
+        return 1
+
+
+cmd_owed.direct = True   # one local lock-protected file: no daemon start
+
+
+def add_owed_parsers(sub):
+    """`owed list` or `owed clear <id>`."""
+    ow = sub.add_parser("owed", allow_abbrev=False, help="List or dismiss undeliverable owed items (state/owed-items.json)")
+    ow.add_argument("verb", choices=["list", "clear"], help="list or clear")
+    ow.add_argument("item_id", nargs="?", help="Owed item id to clear (accepts <key> or owed:<key>)")
+
+
 def cmd_swarm(args, runner, now):
     """`swarm board|btw|launch ...`: the floor-acp client (tools/swarm_cli.py); writes state/swarm.json for the HUD."""
     out = lambda text, err=False: print(text, file=sys.stderr if err else sys.stdout)
@@ -8628,8 +8665,17 @@ def owed_duty_pass(engine, now):
             continue
 
         # Retry local delivery to the post (or its same-name successor) before surfacing.
+        # Never count `held: True` as delivered (a dead post may be held in held-sends.json and never read it),
+        # and skip engine.send entirely when live discovery shows the post is absent/dead/not ready.
         saved_msg = rec.get("message")
-        if isinstance(saved_msg, str) and saved_msg and hasattr(engine, "send"):
+        post_ready = True
+        live_disc = engine.discover(now) if hasattr(engine, "discover") else disc
+        live_agents = getattr(live_disc, "agents", None) if live_disc is not None else None
+        if isinstance(live_agents, dict) and hasattr(engine, "discover"):
+            obs = live_agents.get(post)
+            if obs is None or getattr(obs, "problem", None) or (hasattr(obs, "status") and obs.status not in ("idle", "working")):
+                post_ready = False
+        if post_ready and isinstance(saved_msg, str) and saved_msg and hasattr(engine, "send"):
             try:
                 outcome = engine.send(
                     "switchboard",
@@ -8643,7 +8689,6 @@ def owed_duty_pass(engine, now):
                 outcome = None
             if isinstance(outcome, dict) and (
                 outcome.get("sent") is True
-                or outcome.get("held") is True
                 or outcome.get("action") == "dedup"
             ):
                 try:
@@ -8677,12 +8722,13 @@ def owed_duty_pass(engine, now):
             grace_seconds=int(WAITING_ON_GRACE_S),
         )
         restart_cmd = _owed_restart_hint(state, post, is_retired=is_ret, repo=repo)
+        dismiss_cmd = "%s owed clear %s" % (PROG, key)
         if dec is None:
             # Fail-visible: Lean kernel missing/failed -> visibly report and show entry to the person, never silence
             entries.append({
                 "id": "owed:%s" % key,
                 "title": "Owed item for %s (Lean kernel unavailable)" % post,
-                "headline": "Lean kernel unavailable (%s); %s owed to %s — start post: %s" % (kerr, what, post, restart_cmd),
+                "headline": "Lean kernel unavailable (%s); %s owed to %s — start post: %s (or dismiss: %s)" % (kerr, what, post, restart_cmd, dismiss_cmd),
                 "ask": None,
                 "repo": repo,
                 "agent": post,
@@ -8694,7 +8740,7 @@ def owed_duty_pass(engine, now):
             entries.append({
                 "id": "owed:%s" % key,
                 "title": "Owed item undeliverable to %s" % post,
-                "headline": "%s could not be delivered to %s for 30m+ — start post: %s" % (what, post, restart_cmd),
+                "headline": "%s could not be delivered to %s for 30m+ — start post: %s (or dismiss: %s)" % (what, post, restart_cmd, dismiss_cmd),
                 "ask": None,
                 "repo": repo,
                 "agent": post,
