@@ -558,7 +558,9 @@ class TestOwedDutyAndBoundedWait(unittest.TestCase):
 
             class _FakeHerdr:
                 def agent_get(self, pane):
-                    return {"pane": pane, "status": "idle" if pane == "p_cos" else ct_state["status"]}
+                    sid = "ses_cos" if pane == "p_cos" else ct_state["sid"]
+                    st = "idle" if pane == "p_cos" else ct_state["status"]
+                    return {"pane_id": pane, "agent_session": sid, "status": st}
 
                 def pane_process_info(self, pane):
                     return [{"cmdline": [cfg["opencode"]]}]
