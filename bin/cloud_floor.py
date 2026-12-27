@@ -5235,12 +5235,12 @@ class ExecSupervisorRunner:
                 return {"enabled": True, "disabled": True, "error": "invalid_delivery_disposition", "delivered": 0, "acked": []}
             return {"enabled": True, "error": err_code, "delivered": 0, "acked": []}
 
-        # One-time quarantine alerts (surviving restarts): notify matched requester AND cos once
-        # about each unreadable receipt (job if readable, seq, reason, raw file path; never "delivered"/"landed").
+        # One-time quarantine alerts (per recipient, surviving restarts): notify matched requester AND cos
+        # once each about each unreadable receipt (job if readable, seq, reason, raw file path; never "delivered"/"landed").
         try:
-            unalerted_q = receipt_store.unalerted_quarantined(self.supervisor_id)
+            active_q_items = receipt_store.quarantined_for_alerts(self.supervisor_id)
         except Exception:
-            unalerted_q = []
+            active_q_items = []
         def _find_record_by_work_id(wid):
             if not wid:
                 return None
@@ -5259,8 +5259,8 @@ class ExecSupervisorRunner:
                     return rec_obj
             return None
 
-        if unalerted_q and (use_cluster_relay or (engine is not None and hasattr(engine, "send"))):
-            for q_item in unalerted_q:
+        if active_q_items and (use_cluster_relay or (engine is not None and hasattr(engine, "send"))):
+            for q_item in active_q_items:
                 q_seq = int(q_item.get("seq") or 0)
                 q_err = scrub(str(q_item.get("error_code") or "invalid_receipt"), 80)
                 q_wid = scrub(str(q_item.get("work_id") or "").strip(), 80)
@@ -5277,20 +5277,19 @@ class ExecSupervisorRunner:
                     "ACK held until settled (later results still processed)."
                     % (q_seq, job_desc, q_err, path_desc)
                 )
+                already_alerted = set(str(r) for r in (q_item.get("alerted_recipients") or []))
                 targets = []
                 if q_req and q_req != cos_agent:
                     targets.append((q_req, "q:%s:%d:req" % (self.supervisor_id, q_seq)))
                 targets.append((cos_agent, "q:%s:%d:cos" % (self.supervisor_id, q_seq)))
-                sent_any = False
                 for tgt, dkey in targets:
+                    if tgt in already_alerted:
+                        continue
                     try:
                         if _send_and_confirm(tgt, q_msg, q_issue, q_repo, dedup_key=dkey):
-                            sent_any = True
-                    except Exception:
-                        pass
-                if sent_any and q_seq > 0:
-                    try:
-                        receipt_store.mark_quarantined_alerted(self.supervisor_id, q_seq)
+                            if q_seq > 0:
+                                receipt_store.mark_quarantined_recipient_alerted(self.supervisor_id, q_seq, tgt)
+                            already_alerted.add(tgt)
                     except Exception:
                         pass
 

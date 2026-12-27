@@ -353,6 +353,183 @@ class TestQuarantineNoHeadOfLineBlock(unittest.TestCase):
             self.assertNotIn(2, last_batch)
             self.assertEqual(tr.acked, [])
 
+    def test_first_download_cutoff_second_whole_delivers_with_zero_alarm(self) -> None:
+        from fleetkit.exec_client.queue_transport import ExecQueueBlobTransport
+
+        good_1 = _make_valid_v1_receipt(seq=1, work_id="wrk_glitch_1")
+        good_raw = json.dumps(good_1, sort_keys=True).encode("utf-8")
+        calls = {"n": 0}
+
+        tr = ExecQueueBlobTransport(
+            queue_url="http://127.0.0.1:18080/q",
+            blob_url="http://127.0.0.1:18080/b",
+            azure_token_provider=lambda: "tok",
+        )
+
+        def _fake_raw(sup, seq):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return good_raw[:25]  # cut-off JSON on first download
+            return good_raw
+
+        with (
+            mock.patch.object(tr, "list_receipt_seqs_after", return_value=[1]),
+            mock.patch.object(tr, "_fetch_receipt_blob_raw", side_effect=_fake_raw),
+        ):
+            valid, quarantined = tr.fetch_pending_receipts_with_quarantine(
+                supervisor_id="sup-acme-main", after_seq=0, max_fetch=1,
+            )
+
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(quarantined, [])
+        self.assertEqual(len(valid), 1)
+        self.assertEqual(valid[0]["work_id"], "wrk_glitch_1")
+
+    def test_bad_for_three_fetches_then_whole_alerts_once_and_recovers_keeping_saved_file(self) -> None:
+        bad_raw = _make_bad_receipt_raw(seq=1, work_id="wrk_heal_n", result_id="res_heal_n")
+        good_n = _make_valid_v1_receipt(seq=1, work_id="wrk_heal_n")
+        good_n_raw = json.dumps(good_n, sort_keys=True).encode("utf-8")
+        good_n1 = _make_valid_v1_receipt(seq=2, work_id="wrk_after_n")
+
+        seq1_fetches = {"count": 0}
+
+        class _HealingTransport(_FakeIncrementalTransport):
+            def fetch_pending_receipts_with_quarantine(self, *, supervisor_id, after_seq=0, skip_seqs=None, max_fetch=None):
+                skip = set(skip_seqs or ())
+                if 1 not in skip and 1 > after_seq:
+                    seq1_fetches["count"] += 1
+                    # Bad on fetches 1, 2, 3; whole on fetch 4
+                    self.raw_by_seq[1] = good_n_raw if seq1_fetches["count"] >= 4 else bad_raw
+                return super().fetch_pending_receipts_with_quarantine(
+                    supervisor_id=supervisor_id, after_seq=after_seq, skip_seqs=skip_seqs, max_fetch=max_fetch,
+                )
+
+        tr = _HealingTransport({
+            1: bad_raw,
+            2: json.dumps(good_n1, sort_keys=True).encode("utf-8"),
+        })
+        sent: list[dict] = []
+
+        class _FakeEngine:
+            def send(self, sender, recipient, text, issue=None, repo=None):
+                sent.append({"to": recipient, "text": text})
+                return {"sent": True}
+
+        now_clock = {"t": 1_700_000_000.0}
+
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td) / "state"
+            state.mkdir(mode=0o700)
+            self._write_worker(state, worker="w-heal", work_id="wrk_heal_n", reports_to="req-heal")
+            self._write_worker(state, worker="w-after", work_id="wrk_after_n", reports_to="req-after")
+
+            def _tick_restarted():
+                r = self.cf.ExecSupervisorRunner(state_dir=state, env=self._env())
+                try:
+                    with (
+                        mock.patch("fleetkit.exec_client.floor_adapter.build_exec_transport", return_value=tr),
+                        mock.patch("fleetkit.exec_client.supervisor.time.time", side_effect=lambda: now_clock["t"]),
+                    ):
+                        return r.tick(engine=_FakeEngine())
+                finally:
+                    r.close()
+
+            # Fetch 1 (t=0): seq=1 bad -> quarantined + 1 alarm; seq=2 delivered; next recheck at +60s
+            res1 = _tick_restarted()
+            self.assertEqual(res1["delivered"], 1)
+            self.assertEqual(seq1_fetches["count"], 1)
+            self.assertEqual(tr.acked, [])
+            q_files = list((state / "exec-quarantine").glob("*seq-1*.json"))
+            self.assertEqual(len(q_files), 1)
+            saved_file = q_files[0]
+
+            # Before +60s (t=+30s): seq=1 is NOT re-fetched (backoff respected across restart)
+            now_clock["t"] += 30.0
+            _tick_restarted()
+            self.assertEqual(seq1_fetches["count"], 1)
+
+            # At +61s: Fetch 2 still bad -> backoff grows to 120s, NO second alarm
+            now_clock["t"] += 31.0
+            _tick_restarted()
+            self.assertEqual(seq1_fetches["count"], 2)
+
+            # At +61+100s (< 120s): still skipped (backoff grew!)
+            now_clock["t"] += 100.0
+            _tick_restarted()
+            self.assertEqual(seq1_fetches["count"], 2)
+
+            # At +61+121s: Fetch 3 still bad -> backoff grows to 240s, NO second alarm
+            now_clock["t"] += 21.0
+            _tick_restarted()
+            self.assertEqual(seq1_fetches["count"], 3)
+
+            # At +241s later: Fetch 4 whole -> seq=1 delivered ONCE, ACKs [1, 2] catch up, saved file KEPT!
+            now_clock["t"] += 241.0
+            res_heal = _tick_restarted()
+            self.assertEqual(seq1_fetches["count"], 4)
+            self.assertEqual(res_heal["delivered"], 1)
+            self.assertEqual([a["seq"] for a in tr.acked], [1, 2])
+            self.assertTrue(saved_file.is_file(), "saved quarantine raw file must be kept as evidence")
+
+            # Exactly ONE quarantine alarm to req-heal + ONE normal delivery notice to req-heal;
+            # exactly ONE quarantine alarm to cos; exactly ONE normal notice to req-after.
+            req_heal_msgs = [m["text"] for m in sent if m["to"] == "req-heal"]
+            cos_msgs = [m["text"] for m in sent if m["to"] == self.sb.COS_AGENT]
+            req_after_msgs = [m["text"] for m in sent if m["to"] == "req-after"]
+            self.assertEqual(len([t for t in req_heal_msgs if "quarantine" in t]), 1)
+            self.assertEqual(len([t for t in req_heal_msgs if "quarantine" not in t]), 1)
+            self.assertEqual(len(cos_msgs), 1)
+            self.assertEqual(len(req_after_msgs), 1)
+
+    def test_per_recipient_quarantine_alert_retries_only_missing_requester_across_restart(self) -> None:
+        bad_raw = _make_bad_receipt_raw(seq=1, work_id="wrk_bad_req", result_id="res_bad_req")
+        tr = _FakeIncrementalTransport({1: bad_raw})
+        sent: list[dict] = []
+        fail_req = {"flag": True}
+
+        class _FlakyReqEngine:
+            def send(self, sender, recipient, text, issue=None, repo=None):
+                if recipient == "req-flaky" and fail_req["flag"]:
+                    return {"sent": False}
+                sent.append({"to": recipient, "text": text})
+                return {"sent": True}
+
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td) / "state"
+            state.mkdir(mode=0o700)
+            self._write_worker(state, worker="w-flaky", work_id="wrk_bad_req", reports_to="req-flaky")
+
+            # Tick 1: cos succeeds, req-flaky fails
+            r1 = self.cf.ExecSupervisorRunner(state_dir=state, env=self._env())
+            try:
+                with mock.patch("fleetkit.exec_client.floor_adapter.build_exec_transport", return_value=tr):
+                    r1.tick(engine=_FlakyReqEngine())
+            finally:
+                r1.close()
+
+            self.assertEqual([m["to"] for m in sent], [self.sb.COS_AGENT])
+
+            # Tick 2 (after restart): req-flaky now reachable -> ONLY req-flaky retried, cos NOT duplicated!
+            fail_req["flag"] = False
+            r2 = self.cf.ExecSupervisorRunner(state_dir=state, env=self._env())
+            try:
+                with mock.patch("fleetkit.exec_client.floor_adapter.build_exec_transport", return_value=tr):
+                    r2.tick(engine=_FlakyReqEngine())
+            finally:
+                r2.close()
+
+            self.assertEqual([m["to"] for m in sent], [self.sb.COS_AGENT, "req-flaky"])
+
+            # Tick 3 (after restart): both already alerted -> ZERO additional alerts!
+            r3 = self.cf.ExecSupervisorRunner(state_dir=state, env=self._env())
+            try:
+                with mock.patch("fleetkit.exec_client.floor_adapter.build_exec_transport", return_value=tr):
+                    r3.tick(engine=_FlakyReqEngine())
+            finally:
+                r3.close()
+
+            self.assertEqual([m["to"] for m in sent], [self.sb.COS_AGENT, "req-flaky"])
+
 
 if __name__ == "__main__":
     unittest.main()

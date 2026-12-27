@@ -52,6 +52,8 @@ MAX_STORE_BYTES = 8 * 1024 * 1024
 MAX_QUARANTINE_ITEMS = 256
 MAX_ACKED_RECORDS = 512
 MAX_UNACKED_FETCH_PER_TICK = 4
+QUARANTINE_RECHECK_MIN_S = 60
+QUARANTINE_RECHECK_MAX_S = 3600
 
 _ACTIVE_SUPERVISOR_LOCKS_GUARD = threading.Lock()
 _ACTIVE_SUPERVISOR_LOCKS: set[str] = set()
@@ -333,7 +335,9 @@ class SupervisorReceiptStore:
                 raw_b = raw_item.get("raw_bytes")
                 if isinstance(raw_b, (bytes, bytearray)) and seq_int > 0:
                     item["raw_path"] = self._save_quarantine_raw(qdir, sup, seq_int, bytes(raw_b))
-                # Deduplicate by (supervisor_id, seq) when seq > 0, preserving alerted=True & existing raw_path.
+                # Deduplicate by (supervisor_id, seq) when seq > 0, preserving alerted_recipients & existing raw_path,
+                # and advancing persisted exponential recheck backoff (1m -> 2m -> ... -> 1h).
+                now_s = int(time.time())
                 replaced = False
                 if seq_int > 0:
                     for idx, existing in enumerate(qlist):
@@ -342,15 +346,27 @@ class SupervisorReceiptStore:
                         if ex_seq == seq_int and (ex_sup == sup or not ex_sup or not sup):
                             merged = dict(existing)
                             merged.update(item)
+                            prev_recips = list(existing.get("alerted_recipients") or [])
+                            if prev_recips:
+                                merged["alerted_recipients"] = prev_recips
+                            else:
+                                merged.setdefault("alerted_recipients", [])
                             if existing.get("alerted"):
                                 merged["alerted"] = True
                             if existing.get("raw_path") and not item.get("raw_path"):
                                 merged["raw_path"] = existing["raw_path"]
+                            attempts = max(1, int(existing.get("recheck_attempts") or 1)) + 1
+                            delay = min(QUARANTINE_RECHECK_MAX_S, QUARANTINE_RECHECK_MIN_S * (2 ** (attempts - 1)))
+                            merged["recheck_attempts"] = attempts
+                            merged["next_recheck_epoch_s"] = now_s + delay
                             qlist[idx] = merged
                             replaced = True
                             break
                 if not replaced:
                     item.setdefault("alerted", False)
+                    item.setdefault("alerted_recipients", [])
+                    item["recheck_attempts"] = 1
+                    item["next_recheck_epoch_s"] = now_s + QUARANTINE_RECHECK_MIN_S
                     qlist.append(item)
             if len(qlist) > MAX_QUARANTINE_ITEMS:
                 doc["quarantined"] = qlist[-MAX_QUARANTINE_ITEMS:]
@@ -367,6 +383,56 @@ class SupervisorReceiptStore:
                 if isinstance(q_seq, int) and not isinstance(q_seq, bool) and q_seq > 0 and (q_sup == sup or not q_sup):
                     out.add(q_seq)
             return out
+
+    def due_quarantined_seqs(self, supervisor_id: str, *, now_epoch_s: int | None = None) -> set[int]:
+        sup = str(supervisor_id or "").strip()
+        now_s = int(time.time()) if now_epoch_s is None else int(now_epoch_s)
+        with _file_lock(self.path):
+            doc = self._load()
+            out: set[int] = set()
+            for q in doc.get("quarantined", []):
+                q_sup = str(q.get("supervisor_id") or "").strip()
+                q_seq = q.get("seq")
+                nxt = q.get("next_recheck_epoch_s")
+                if (
+                    isinstance(q_seq, int) and not isinstance(q_seq, bool) and q_seq > 0
+                    and (q_sup == sup or not q_sup)
+                    and (nxt is None or int(nxt) <= now_s)
+                ):
+                    out.add(q_seq)
+            return out
+
+    def quarantined_for_alerts(self, supervisor_id: str) -> list[dict]:
+        """Return all active quarantined entries for `supervisor_id` (each carries `alerted_recipients`)."""
+        sup = str(supervisor_id or "").strip()
+        with _file_lock(self.path):
+            doc = self._load()
+            out: list[dict] = []
+            for q in doc.get("quarantined", []):
+                q_sup = str(q.get("supervisor_id") or "").strip()
+                if q_sup == sup or not q_sup:
+                    out.append(dict(q))
+            out.sort(key=lambda e: int(e.get("seq") or 0))
+            return out
+
+    def mark_quarantined_recipient_alerted(self, supervisor_id: str, seq: int, recipient: str) -> None:
+        sup = str(supervisor_id or "").strip()
+        recip = str(recipient or "").strip()
+        if not recip:
+            return
+        with _file_lock(self.path):
+            doc = self._load()
+            changed = False
+            for q in doc.get("quarantined", []):
+                q_sup = str(q.get("supervisor_id") or "").strip()
+                if q.get("seq") == int(seq) and (q_sup == sup or not q_sup):
+                    recips = list(q.get("alerted_recipients") or [])
+                    if recip not in recips:
+                        recips.append(recip)
+                        q["alerted_recipients"] = recips
+                        changed = True
+            if changed:
+                self._save(doc)
 
     def unalerted_quarantined(self, supervisor_id: str) -> list[dict]:
         sup = str(supervisor_id or "").strip()
@@ -811,6 +877,8 @@ class SupervisorLoop:
             if isinstance(e.get("receipt"), dict) and "seq" in e["receipt"]
         }
         q_seqs = self.store.quarantined_seqs(self.supervisor_id)
+        due_q_seqs = self.store.due_quarantined_seqs(self.supervisor_id)
+        skip_q_seqs = q_seqs - due_q_seqs
         next_needed_seq = self.store.last_acked_seq(self.owner, self.supervisor_id) + 1
         try:
             if getattr(self.transport, "_supports_incremental_fetch", False):
@@ -820,14 +888,14 @@ class SupervisorLoop:
                     fetched, fetch_quarantined = self.transport.fetch_pending_receipts_with_quarantine(
                         supervisor_id=self.supervisor_id,
                         after_seq=remote_last_acked,
-                        skip_seqs=known_seqs | q_seqs,
+                        skip_seqs=known_seqs | skip_q_seqs,
                         max_fetch=MAX_UNACKED_FETCH_PER_TICK,
                     )
                 else:
                     fetched, fetch_quarantined = self.transport.fetch_pending_receipts_with_quarantine(
                         supervisor_id=self.supervisor_id,
                         after_seq=remote_last_acked,
-                        skip_seqs=known_seqs | q_seqs,
+                        skip_seqs=known_seqs | skip_q_seqs,
                         max_fetch=1,
                     )
                     if fetch_quarantined and any(q.get("seq") == next_needed_seq for q in fetch_quarantined):
@@ -838,10 +906,12 @@ class SupervisorLoop:
                         )
                         errors.extend(item["error_code"] for item in fetch_quarantined)
                         q_seqs = self.store.quarantined_seqs(self.supervisor_id)
+                        due_q_seqs = self.store.due_quarantined_seqs(self.supervisor_id)
+                        skip_q_seqs = q_seqs - due_q_seqs
                         more_fetched, more_q = self.transport.fetch_pending_receipts_with_quarantine(
                             supervisor_id=self.supervisor_id,
                             after_seq=remote_last_acked,
-                            skip_seqs=known_seqs | q_seqs,
+                            skip_seqs=known_seqs | skip_q_seqs,
                             max_fetch=MAX_UNACKED_FETCH_PER_TICK,
                         )
                         fetched.extend(more_fetched)
@@ -869,6 +939,10 @@ class SupervisorLoop:
         if store_quarantined:
             errors.extend(item["error_code"] for item in store_quarantined)
         server_pending_seqs = {int(r["seq"]) for r in validated}
+        # Any previously quarantined seq that healed on re-fetch is cleared from active quarantine
+        # (its saved raw evidence file on disk stays untouched).
+        for healed_seq in server_pending_seqs & q_seqs:
+            self.store.clear_quarantined_seq(self.supervisor_id, healed_seq)
 
         # Step 2: Re-ack any already-committed receipt the server still reports as pending.
         last_acked = self.store.last_acked_seq(self.owner, self.supervisor_id)

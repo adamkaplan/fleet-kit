@@ -731,14 +731,25 @@ class ExecQueueBlobTransport:
         quarantined: list[dict] = []
         for idx, seq in enumerate(to_fetch):
             # Sign-in or network errors propagate to stop the pass with one clear message.
-            raw = self._fetch_receipt_blob_raw(sup, seq)
-            try:
-                parsed = parse_strict_json(raw)
-                rcpt = validate_result_receipt(parsed)
-                if int(rcpt["seq"]) != seq:
-                    raise CodecError("invalid_ack_sequence", "receipt seq does not match blob path seq")
-                valid.append(rcpt)
-            except CodecError as err:
+            # On a CodecError (e.g. cut-off download or brief storage glitch), immediately
+            # re-fetch once before treating the receipt as unreadable/quarantined.
+            last_err: CodecError | None = None
+            raw = b""
+            for attempt in range(2):
+                raw = self._fetch_receipt_blob_raw(sup, seq)
+                try:
+                    parsed = parse_strict_json(raw)
+                    rcpt = validate_result_receipt(parsed)
+                    if int(rcpt["seq"]) != seq:
+                        raise CodecError("invalid_ack_sequence", "receipt seq does not match blob path seq")
+                    valid.append(rcpt)
+                    last_err = None
+                    break
+                except CodecError as err:
+                    last_err = err
+                    if attempt == 0:
+                        continue
+            if last_err is not None:
                 wid, rid = "", ""
                 try:
                     j = json.loads(raw.decode("utf-8", errors="replace"))
@@ -749,7 +760,7 @@ class ExecQueueBlobTransport:
                     pass
                 quarantined.append({
                     "index": idx,
-                    "error_code": err.code,
+                    "error_code": last_err.code,
                     "seq": seq,
                     "result_id": rid,
                     "work_id": wid,
