@@ -441,11 +441,14 @@ class TestArtifactResultReceive(unittest.TestCase):
                 {delivered["artifacts"][0]["blob_ref"]: report_bytes},
             )
             rec = {
+                "worker": "acme-shared-ex",
+                "backend": "floor",
+                "exec_transport": "queue",
+                "exec_idempotency_key": delivered["idempotency_key"],
                 "work_id": delivered["work_id"],
-                "worker_name": "acme-shared-ex",
                 "reports_to": "widget-lead",
-                "issue_number": 619,
-                "repo": "acme-org/widget-asks",
+                "issue": 619,
+                "repo": "",
             }
             res, sent = self._run_supervisor_tick(state, tr, rec)
             self.assertEqual(res["delivered"], 1)
