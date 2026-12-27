@@ -79,7 +79,7 @@ class TestObjectiveCheckV1(unittest.TestCase):
                     check,
                     coding,
                 )
-            self.assertEqual(ctx.exception.error_code, "objective_check_not_confirmed")
+            self.assertEqual(ctx.exception.code, "objective_check_not_confirmed")
             self.assertEqual(called_coding, [])
 
         # 3) Oversized check (>32 KiB queue cap) refused locally BEFORE touching network
@@ -94,7 +94,7 @@ class TestObjectiveCheckV1(unittest.TestCase):
                 big_payload,
                 coding,
             )
-        self.assertEqual(ctx.exception.error_code, "message_too_large")
+        self.assertEqual(ctx.exception.code, "message_too_large")
         self.assertEqual(called_check, [])
         self.assertEqual(called_coding, [])
 
