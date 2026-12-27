@@ -5156,8 +5156,9 @@ class ExecSupervisorRunner:
             else:
                 owed_key = "job:%s:%s" % (str((record or {}).get("worker") or rcpt.get("work_id") or "worker"), rid)
                 owed_post = reports_to or primary_target
-                rec_owed_fn = D["H"].get("record_owed_item") if isinstance(D.get("H"), dict) else None
-                clr_owed_fn = D["H"].get("clear_owed_item") if isinstance(D.get("H"), dict) else None
+                _h = D["H"] if isinstance(D["H"], dict) else {}
+                rec_owed_fn = _h.get("record_owed_item")
+                clr_owed_fn = _h.get("clear_owed_item")
                 ok = _send_and_confirm(primary_target, msg, issue, repo, dedup_key=rid)
                 if ok:
                     if callable(clr_owed_fn):
