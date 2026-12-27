@@ -53,10 +53,10 @@ def _exec_kernel_bin() -> str:
 
 
 def _load_cf():
-    sb_loader = importlib.machinery.SourceFileLoader("sb_multi_art", str(REPO / "bin/fleet-switchboard"))
-    sb_mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("sb_multi_art", sb_loader))
-    sb_loader.exec_module(sb_mod)
-    return sb_mod.load_module("cloud_floor")
+    cf_loader = importlib.machinery.SourceFileLoader("cloud_floor_multi_art_test", str(REPO / "bin/cloud_floor.py"))
+    cf = importlib.util.module_from_spec(importlib.util.spec_from_loader("cloud_floor_multi_art_test", cf_loader))
+    cf_loader.exec_module(cf)
+    return cf
 
 
 class _MockArtifactBlobServer:
