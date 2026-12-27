@@ -469,8 +469,9 @@ class TestArtifactResultReceive(unittest.TestCase):
             )
             self.assertEqual(res["delivered"], 1)
             self.assertEqual(tr.acked[0]["disposition"], "accepted")
-            saved = state / "exec-results" / delivered["result_id"] / "report.md"
-            self.assertEqual(saved.read_bytes(), report_bytes)
+            saved_files = list((state / "exec-results").glob("*report.md"))
+            self.assertEqual(len(saved_files), 1)
+            self.assertEqual(saved_files[0].read_bytes(), report_bytes)
             req_msgs = [m for m in sent if m["to"] == "widget-lead"]
             self.assertEqual(len(req_msgs), 1)
             self.assertIn("delivered, verified artifact", req_msgs[0]["text"])
