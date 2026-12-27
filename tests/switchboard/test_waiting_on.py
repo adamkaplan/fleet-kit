@@ -339,7 +339,7 @@ class TestWaitingOnServiceIntegration(unittest.TestCase):
             sent = []
 
             class _FakeHub:
-                def _read_one(self, repo, path, now, fresh=True):
+                def _read_one(self, repo, path, now, fresh=False):
                     return {"state": "open"}
 
             class _FakeEngine:
@@ -355,12 +355,110 @@ class TestWaitingOnServiceIntegration(unittest.TestCase):
                     sent.append((recipient, text))
                     return {"sent": True}
 
-            missing = self.sb.waiting_on_pass(_FakeEngine(), 1000.0)
+            eng = _FakeEngine()
+            # Unregistered/retired waiter: grace period (< 30m) -> no alarm yet
+            self.assertEqual(self.sb.waiting_on_pass(eng, 1000.0), [])
+            # After 30m -> one visible human decision entry, 0 cos messages
+            missing = self.sb.waiting_on_pass(eng, 2801.0)
             self.assertEqual(len(missing), 1)
             self.assertEqual(missing[0]["tier"], "human")
             self.assertEqual(missing[0]["agent"], "w-gone")
             self.assertEqual(missing[0]["id"], "waiting-on:w-gone")
             self.assertEqual(sent, [])
+
+    def test_registered_quiet_post_with_open_issue_never_alarms_even_after_24h(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "registry.json").write_text(json.dumps({"entries": {"quiet-post": {"session": "ses_q"}}}))
+            wo.save(os.path.join(d, wo.FILE_NAME), {"quiet-post": [ISSUE]}, write_private)
+
+            class _FakeHub:
+                def _read_one(self, repo, path, now, fresh=False):
+                    return {"state": "open"}
+
+            class _FakeEngine:
+                def __init__(self):
+                    self.state_dir = Path(d)
+                    self.hub = _FakeHub()
+                    self.intents = None
+                    self.discovery = type("D", (), {"agents": {}, "problems": []})()
+                    self.audit = None
+                    self.config = {}
+
+                def send(self, sender, recipient, text, issue=None, repo=None, dedup_key=None):
+                    return {"sent": False}
+
+            eng = _FakeEngine()
+            self.assertEqual(self.sb.waiting_on_pass(eng, 1000.0), [])
+            # 24 hours later (86400s): still registered & not retired, issue still open -> NO entry at all!
+            self.assertEqual(self.sb.waiting_on_pass(eng, 1000.0 + 86400.0), [])
+
+    def test_pending_wake_after_crash_with_empty_store_alarms_after_30min(self):
+        with tempfile.TemporaryDirectory() as d:
+            # waiting-on.json is empty (cleared before crash), waiting-on-pending.json holds the unsent wake
+            wo.save(os.path.join(d, wo.FILE_NAME), {}, write_private)
+            wo.save_pending(
+                os.path.join(d, wo.PENDING_FILE_NAME),
+                {"waiting-on:deadbeef0123456789abcdef": {"subscriber": "w-lost", "event": CLOSED}},
+                write_private,
+            )
+
+            class _FakeEngine:
+                def __init__(self):
+                    self.state_dir = Path(d)
+                    self.hub = None
+                    self.intents = None
+                    self.discovery = type("D", (), {"agents": {}, "problems": []})()
+                    self.audit = None
+                    self.config = {}
+
+                def send(self, sender, recipient, text, issue=None, repo=None, dedup_key=None):
+                    return {"sent": False, "action": "hold"}
+
+            eng = _FakeEngine()
+            self.assertEqual(self.sb.waiting_on_pass(eng, 1000.0), [])
+            self.assertEqual(self.sb.waiting_on_pass(eng, 2700.0), [])
+            m = self.sb.waiting_on_pass(eng, 2801.0)
+            self.assertEqual(len(m), 1)
+            self.assertEqual(m[0]["tier"], "human")
+            self.assertEqual(m[0]["agent"], "w-lost")
+            self.assertEqual(m[0]["id"], "waiting-on:w-lost")
+
+    def test_incomplete_discovery_logs_once_per_episode(self):
+        with tempfile.TemporaryDirectory() as d:
+            wo.save(os.path.join(d, wo.FILE_NAME), {"w1": [ISSUE]}, write_private)
+            notes = []
+
+            class _FakeHub:
+                def _read_one(self, repo, path, now, fresh=False):
+                    return {"state": "open"}
+
+            class _EpEngine:
+                def __init__(self):
+                    self.state_dir = Path(d)
+                    self.hub = _FakeHub()
+                    self.intents = None
+                    self.discovery = type("D", (), {"agents": {}, "problems": ["herdr down"]})()
+                    self.audit = None
+                    self.config = {}
+
+                def _note(self, event, subject, detail):
+                    notes.append(event)
+
+                def send(self, sender, recipient, text, issue=None, repo=None, dedup_key=None):
+                    return {"sent": False}
+
+            eng = _EpEngine()
+            self.sb.waiting_on_pass(eng, 1000.0)
+            self.sb.waiting_on_pass(eng, 1005.0)
+            self.sb.waiting_on_pass(eng, 1010.0)
+            # Logged ONLY ONCE across 3 consecutive failing passes
+            self.assertEqual(notes.count("waiting_on.incomplete_discovery"), 1)
+            # Discovery recovers -> episode clears; next outage logs once again
+            eng.discovery = type("D", (), {"agents": {"w1": object()}, "problems": []})()
+            self.sb.waiting_on_pass(eng, 1015.0)
+            eng.discovery = type("D", (), {"agents": {}, "problems": ["herdr down again"]})()
+            self.sb.waiting_on_pass(eng, 1020.0)
+            self.assertEqual(notes.count("waiting_on.incomplete_discovery"), 2)
 
     def test_question_d_launch_refuses_second_session_while_same_name_alive(self):
         with tempfile.TemporaryDirectory() as d:
