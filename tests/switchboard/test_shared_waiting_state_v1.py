@@ -450,7 +450,6 @@ class TestSharedWaitingStateV1(unittest.TestCase):
                 tr = ExecQueueBlobTransport(
                     queue_url=env["FLEET_EXEC_QUEUE_URL"],
                     blob_url=env["FLEET_EXEC_BLOB_URL"],
-                    supervisor_id=sup_id,
                     queue_sas_provider=lambda: env["FLEET_EXEC_QUEUE_SAS"],
                     blob_sas_provider=lambda: env["FLEET_EXEC_BLOB_SAS"],
                 )

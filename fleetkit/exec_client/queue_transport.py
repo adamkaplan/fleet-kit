@@ -782,9 +782,9 @@ class ExecQueueBlobTransport:
         """List `waits/<supervisor_id>/<wait_id>.json` blobs (completely outside `receipts/` so older receivers never stall)."""
         sup = validate_supervisor_id(supervisor_id)
         prefix = f"waits/{sup}/"
-        q = urllib.parse.urlencode({"restype": "container", "comp": "list", "prefix": prefix})
+        q = {"restype": "container", "comp": "list", "prefix": prefix, "maxresults": str(self._page_size)}
         url, hdrs, is_bearer = self._with_sas_or_bearer(self._blob_url, "", self._blob_sas_provider, extra_query=q)
-        status, body = self._http_idempotent("GET", url, headers=hdrs, allow_404=True)
+        status, body = self._http_idempotent("GET", url, headers=hdrs)
         if status in (401, 403) and is_bearer:
             raise TransportError("azure_login_expired", "Azure sign-in expired or unauthorized for waits list; run az login", status_code=status)
         if status == 404:
@@ -807,7 +807,7 @@ class ExecQueueBlobTransport:
             raise CodecError("invalid_wait_id", "invalid wait_id path segment")
         path = f"waits/{sup}/{wait_id}.json"
         url, hdrs, is_bearer = self._with_sas_or_bearer(self._blob_url, "/" + path, self._blob_sas_provider)
-        status, body = self._http_idempotent("GET", url, headers=hdrs, allow_404=False)
+        status, body = self._http_idempotent("GET", url, headers=hdrs)
         if status in (401, 403) and is_bearer:
             raise TransportError("azure_login_expired", "Azure sign-in expired or unauthorized for wait blob; run az login", status_code=status)
         if status != 200:
@@ -816,7 +816,7 @@ class ExecQueueBlobTransport:
 
     def fetch_pending_waits(self, *, supervisor_id: str | None = None) -> list[dict]:
         """Fetch all valid `workspec.wait.v1` events under `waits/<supervisor_id>/`."""
-        sup = validate_supervisor_id(supervisor_id or self._supervisor_id)
+        sup = validate_supervisor_id(supervisor_id or "")
         out: list[dict] = []
         for wid in self.list_wait_ids(sup):
             try:
