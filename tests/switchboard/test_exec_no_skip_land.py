@@ -31,7 +31,9 @@ def _load_cf():
     sb_loader = importlib.machinery.SourceFileLoader("sb_no_skip_land", str(REPO / "bin/fleet-switchboard"))
     sb_mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("sb_no_skip_land", sb_loader))
     sb_loader.exec_module(sb_mod)
-    cf = sb_mod.load_module("cloud_floor")
+    cf_loader = importlib.machinery.SourceFileLoader("cloud_floor_no_skip_land_test", str(REPO / "bin/cloud_floor.py"))
+    cf = importlib.util.module_from_spec(importlib.util.spec_from_loader("cloud_floor_no_skip_land_test", cf_loader))
+    cf_loader.exec_module(cf)
     cf.D = {
         "Refusal": _Refusal,
         "H": {"uses_spire_land": lambda cfg, repo: repo in (cfg or {}).get("land_repos", [])},

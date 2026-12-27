@@ -670,7 +670,6 @@ class TestExecClientWiring(Base):
                 ("fk-2589-ro", "tester", 300, "", ""),
                 ("fk-2589-ao", "policy-auditor", 300, "", ""),
                 ("fk-2589-coder", "coder", 1200, "work/fk-2589-coder", "refs/heads/main"),
-                ("fk-2589-cwriter", "custom-writer", 600, "work/fk-2589-cwriter", ""),
             ):
                 code, _, _ = self._call_launch_floor(self._args(name=name, role=role, hard=hard))
                 self.assertEqual(code, 0, f"role={role}")
@@ -681,6 +680,13 @@ class TestExecClientWiring(Base):
                 # Clamped strictly below hard (with clock margin), never raising deadline
                 self.assertLess(sent_spec["limits"]["timeout_seconds"], hard)
                 self.assertEqual(sent_spec["limits"]["deadline_epoch_s"], int(self.clock[0]) + hard)
+
+            # Write role without gated landing (custom-writer) is refused before sending (#2622 / 4b072cc20)
+            before_cw = self.server.count("POST", "/v1/work/admissions")
+            with self.assertRaises(self.m.Refusal) as cm_cw:
+                self._call_launch_floor(self._args(name="fk-2589-cwriter", role="custom-writer", hard=600))
+            self.assertIn("without gated landing", str(cm_cw.exception))
+            self.assertEqual(self.server.count("POST", "/v1/work/admissions"), before_cw)
 
             # --preview refused before sending when role grant has preview_access="none"
             before = self.server.count("POST", "/v1/work/admissions")
@@ -923,30 +929,39 @@ class TestExecClientWiring(Base):
             self.assertEqual(res_held["acked"], [2])
             self.engine.held_agents.discard("chief-of-staff")
 
-            # 5. failed receipt when reports_to succeeds but CoS is unreachable -> NOT escalated, NOT acked!
+            # 5a. Zero-CoS (#2637 / 5d4427e15): failed receipt when reports_to IS reachable and CoS is
+            #     unreachable -> delivered to reports_to and ACKed as escalated without requiring CoS!
             self._call_launch_floor(self._args(name="fk-2589-esc", role="policy-auditor", reports_to="boss-one"))
             wid_esc = self.m.load_record(str(self.state), "fk-2589-esc")["work_id"]
             self.server.pending_receipts.append(_make_receipt(seq=3, work_id=wid_esc, terminal_state="failed", error_code="boom", evidence_sha256="3" * 64))
             res_no_cos = self.floor.exec_supervisor_tick(self.state, self.engine)
-            self.assertEqual(res_no_cos["acked"], [])
-            self.assertEqual(self.server.cursors.get("switchboard-fleet"), 2)
-
-            # Once CoS is available, seq=3 is delivered to CoS and acked as escalated!
-            self.engine.known_agents.add("chief-of-staff")
-            res_with_cos = self.floor.exec_supervisor_tick(self.state, self.engine)
-            self.assertEqual(res_with_cos["acked"], [3])
+            self.assertEqual(res_no_cos["acked"], [3])
+            self.assertEqual(self.server.cursors.get("switchboard-fleet"), 3)
             self.assertEqual(self.server.acked_receipts[("switchboard-fleet", 3)]["disposition"], "escalated")
 
-            # 6. Crash BEFORE engine.send returns (exception inside send) -> journal NOT written, NOT acked!
-            self.server.pending_receipts.append(_make_receipt(seq=4, work_id=wid_esc, terminal_state="done", evidence_sha256="4" * 64))
+            # 5b. Neither reports_to nor CoS reachable -> HELD (not acked); once reachable, delivered & acked!
+            self.engine.known_agents.discard("boss-one")
+            self.server.pending_receipts.append(_make_receipt(seq=4, work_id=wid_esc, terminal_state="failed", error_code="boom2", evidence_sha256="5" * 64))
+            res_neither = self.floor.exec_supervisor_tick(self.state, self.engine)
+            self.assertEqual(res_neither["acked"], [])
+            self.assertEqual(self.server.cursors.get("switchboard-fleet"), 3)
+            self.engine.known_agents.add("boss-one")
+            self.engine.known_agents.add("chief-of-staff")
+            res_both_up = self.floor.exec_supervisor_tick(self.state, self.engine)
+            self.assertEqual(res_both_up["acked"], [4])
+            self.assertEqual(self.server.acked_receipts[("switchboard-fleet", 4)]["disposition"], "escalated")
+
+            # 6. Crash BEFORE engine.send returns (exception inside send) -> journal NOT marked sent, NOT acked!
+            self.server.pending_receipts.append(_make_receipt(seq=5, work_id=wid_esc, terminal_state="done", evidence_sha256="4" * 64))
             self.engine.on_send = lambda entry: (_ for _ in ()).throw(RuntimeError("crash before send"))
             res_crash = self.floor.exec_supervisor_tick(self.state, self.engine)
             self.assertEqual(res_crash["acked"], [])
             journal = json.loads((self.state / "exec-delivered-results.json").read_text(encoding="utf-8"))
-            self.assertNotIn(self.server.pending_receipts[0]["result_id"], journal["delivered"])
+            rid5 = self.server.pending_receipts[0]["result_id"]
+            self.assertFalse(journal["delivered"].get(rid5, {}).get("notice_sent", False))
             self.engine.on_send = None
             res_recover = self.floor.exec_supervisor_tick(self.state, self.engine)
-            self.assertEqual(res_recover["acked"], [4])
+            self.assertEqual(res_recover["acked"], [5])
 
     def test_daemon_restart_and_duplicate_result_wake_once(self):
         with mock.patch.dict(os.environ, {"CW_FLOOR_EXEC_HTTP": "1"}):
@@ -1230,7 +1245,8 @@ class TestExecClientWiring(Base):
             self.assertIn("nothing was sent", str(cm_miss.exception).lower())
 
     def test_journal_save_failure_after_send_repeats_and_crash_between_inflight_and_post_reconciles(self):
-        # Item #5a: _save_delivered_journal raises OSError AFTER engine.send succeeds -> NOT acked, repeats next tick!
+        # Item #5a-1 (save-before-send, #2625 / 0c81b3964): _save_delivered_journal raises OSError
+        # BEFORE engine.send -> 0 sent, 0 acked; next pass delivers once and acks!
         with mock.patch.dict(os.environ, {"CW_FLOOR_EXEC_HTTP": "1"}):
             self._call_launch_floor(self._args(name="fk-2589-jfail", role="policy-auditor", reports_to="boss-one"))
             wid = self.m.load_record(str(self.state), "fk-2589-jfail")["work_id"]
@@ -1241,13 +1257,41 @@ class TestExecClientWiring(Base):
                 with redirect_stderr(err_buf):
                     r_fail = self.floor.exec_supervisor_tick(self.state, self.engine)
             self.assertEqual(r_fail["acked"], [])
-            self.assertEqual(len(self.engine.sent), 1)  # sent once, journal save failed -> NOT acked!
+            self.assertEqual(len(self.engine.sent), 0)  # pre-send journal save failed -> 0 sent, 0 acked!
             self.assertEqual(self.server.cursors.get("switchboard-fleet", 0), 0)
 
-            # Next tick when disk recovers: repeats wake with same result_id, saves journal, and acks!
+            # Next tick when disk recovers: delivers once, saves journal, and acks!
             r_ok = self.floor.exec_supervisor_tick(self.state, self.engine)
             self.assertEqual(r_ok["acked"], [1])
-            self.assertEqual(len(self.engine.sent), 2)
+            self.assertEqual(len(self.engine.sent), 1)
+
+            # Item #5a-2: pre-send journal save (notice_sent=False) succeeds, engine.send runs, then
+            # post-send journal save (notice_sent=True) fails -> NOT acked, next pass repeats with same result_id!
+            rcpt2 = _make_receipt(seq=2, work_id=wid, terminal_state="done", evidence_sha256="8" * 64)
+            self.server.pending_receipts.append(rcpt2)
+            orig_save = self.floor.ExecSupervisorRunner._save_delivered_journal
+            save_calls = {"n": 0}
+
+            def _fail_second_save(runner_inst, doc, path):
+                save_calls["n"] += 1
+                if save_calls["n"] == 2:
+                    raise OSError("disk full after send")
+                return orig_save(runner_inst, doc, path)
+
+            with mock.patch.object(self.floor.ExecSupervisorRunner, "_save_delivered_journal", autospec=True, side_effect=_fail_second_save):
+                err_buf2 = io.StringIO()
+                with redirect_stderr(err_buf2):
+                    r_fail2 = self.floor.exec_supervisor_tick(self.state, self.engine)
+            self.assertEqual(r_fail2["acked"], [])
+            self.assertEqual(len(self.engine.sent), 2)  # seq=2 sent once, post-send save failed -> NOT acked!
+            self.assertIn(rcpt2["result_id"], self.engine.sent[-1]["text"])
+            self.assertEqual(self.server.cursors.get("switchboard-fleet", 0), 1)
+
+            # Next tick when disk recovers: sends seq=2 again with same result_id, marks notice_sent=True, and acks!
+            r_ok2 = self.floor.exec_supervisor_tick(self.state, self.engine)
+            self.assertEqual(r_ok2["acked"], [2])
+            self.assertEqual(len(self.engine.sent), 3)
+            self.assertIn(rcpt2["result_id"], self.engine.sent[-1]["text"])
 
             # Item #5b: crash between try_begin_submit (transport_queued persisted) and POST /v1/work/admissions!
             args_crash = self._args(name="fk-2589-inflight", role="policy-auditor")
