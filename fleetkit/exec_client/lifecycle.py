@@ -20,6 +20,7 @@ from pathlib import Path
 
 from fleetkit.exec_client.client import translate_role_to_workspec
 from fleetkit.exec_client.codec import (
+    ARTIFACT_RESULT_SCHEMA,
     CodecError,
     make_child_file_envelope,
     make_http_envelope,
