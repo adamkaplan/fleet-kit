@@ -19,6 +19,7 @@ inductive WaitCause where
   | reviewerUnavailable
   | undecidedGroup
   | repeatedNoopRepair
+  | checkpoint
   | limitReached
   | unknownFailure
   deriving Repr, DecidableEq

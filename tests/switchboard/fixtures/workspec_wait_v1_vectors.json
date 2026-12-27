@@ -332,6 +332,33 @@
         "work_id": "wrk_0123456789abcdef01234567"
       },
       "schema_target": "workspec.wait.v1"
+    },
+    {
+      "expected_error": "invalid_limit_kind",
+      "name": "turn_allowance_in_limit_reached_refused",
+      "payload": {
+        "candidate_expires_at": 1798980000,
+        "candidate_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "cause": "limit_reached",
+        "dedup_key": "wait:wait_f3aac2f3ca11d737:1:limit_reached",
+        "epoch": 1,
+        "evidence": {
+          "artifact_ref": "work/candidates/wrk_0123456789abcdef01234567/bundle.tar.gz",
+          "error_code": "turn_allowance_spent",
+          "rounds_used": 3
+        },
+        "max_resumptions": 3,
+        "msg_sha256": "c03b0c949e0facca13c7a805808f5da3bd066b861b044a82a03ab5c1c70b918b",
+        "occurrence": 1,
+        "resumptions_used": 0,
+        "schema": "workspec.wait.v1",
+        "status": "open_promoted",
+        "target_branch": "refs/heads/main",
+        "wait_id": "wait_f3aac2f3ca11d737",
+        "wake_at": 1798383600,
+        "work_id": "wrk_0123456789abcdef01234567"
+      },
+      "schema_target": "workspec.wait.v1"
     }
   ],
   "positive": [
@@ -521,8 +548,33 @@
         "wait_id": "wait_949130ee2b41a45c",
         "work_id": "wrk_0123456789abcdef01234567"
       }
+    },
+    {
+      "name": "wait_checkpoint_open_auto",
+      "payload": {
+        "candidate_expires_at": 1798980000,
+        "candidate_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "cause": "checkpoint",
+        "dedup_key": "wait:wait_3050bd49fd259f5b:1:checkpoint",
+        "epoch": 1,
+        "evidence": {
+          "artifact_ref": "work/candidates/wrk_0123456789abcdef01234567/bundle.tar.gz",
+          "error_code": "turn_allowance_spent",
+          "rounds_used": 3
+        },
+        "max_resumptions": 3,
+        "msg_sha256": "7a395c2fc8c4439afa45f296f0fe9f1f3d5d6d611a80b5a0d7b43678ea5ddb61",
+        "occurrence": 1,
+        "resumptions_used": 0,
+        "schema": "workspec.wait.v1",
+        "status": "open_auto",
+        "target_branch": "refs/heads/main",
+        "wait_id": "wait_3050bd49fd259f5b",
+        "wake_at": 1798383600,
+        "work_id": "wrk_0123456789abcdef01234567"
+      }
     }
   ],
   "schema": "workspec.wait.v1.vectors",
-  "version": 3
+  "version": 4
 }

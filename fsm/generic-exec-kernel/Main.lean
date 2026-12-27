@@ -661,6 +661,7 @@ private def parseWaitCause (s : String) : Except String WaitCause :=
   | "reviewer_unavailable" => pure .reviewerUnavailable
   | "undecided_group" => pure .undecidedGroup
   | "repeated_noop_repair" => pure .repeatedNoopRepair
+  | "checkpoint" => pure .checkpoint
   | "limit_reached" => pure .limitReached
   | "unknown_failure" => pure .unknownFailure
   | other => throw s!"invalid wait cause: {other}"

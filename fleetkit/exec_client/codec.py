@@ -1012,14 +1012,13 @@ WAIT_CAUSES = frozenset({
     "reviewer_unavailable",
     "undecided_group",
     "repeated_noop_repair",
+    "checkpoint",
     "limit_reached",
     "unknown_failure",
 })
 WAIT_LIMIT_KINDS = frozenset({
     "deadline_reached",
     "budget_exhausted",
-    "turn_allowance_spent",
-    "fuse_spent",
     "explicit_stop",
     "approval_revoked",
 })
