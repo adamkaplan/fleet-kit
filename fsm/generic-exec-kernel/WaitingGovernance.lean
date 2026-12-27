@@ -19,6 +19,8 @@ inductive WaitCause where
   | reviewerUnavailable
   | undecidedGroup
   | repeatedNoopRepair
+  | limitReached
+  | unknownFailure
   deriving Repr, DecidableEq
 
 inductive WaitStatus where
@@ -102,7 +104,7 @@ def resolveRecipient (cause : WaitCause) (requesterAlive hasSuccessor : Bool) (e
     "owner"
   else
     match cause with
-    | .hold => "owner"
+    | .hold | .limitReached | .unknownFailure => "owner"
     | _ =>
         if requesterAlive then "requester"
         else if hasSuccessor then "successor"
@@ -163,10 +165,12 @@ def decideWaitGovernance (inp : WaitGovernanceInput) : WaitGovernanceDecision :=
         rejectDec inp rcpt "stale_epoch"
       else if !inp.optionInAllowed then
         rejectDec inp rcpt "invalid_option"
+      else if inp.disposition == .retry && (inp.cause == .limitReached || inp.cause == .unknownFailure) then
+        rejectDec inp rcpt "retry_forbidden_for_cause"
       else if inp.disposition == .retry && !(inp.resumptionsUsed < inp.maxResumptions) then
         rejectDec inp rcpt "resumptions_exhausted"
       else
-        let personOnly := (inp.cause == .hold) || (rcpt == "owner") || (rcpt == "principal_inbox")
+        let personOnly := (inp.cause == .hold) || (inp.cause == .limitReached) || (inp.cause == .unknownFailure) || (rcpt == "owner") || (rcpt == "principal_inbox")
         let carrierOk :=
           if personOnly then inp.carrier == .person
           else inp.carrier == .person || inp.carrier == .requester
@@ -325,5 +329,26 @@ theorem second_answer_after_settled_rejected
     (decideWaitGovernance inp).accepted = false ∧
     (decideWaitGovernance inp).errorCode = "already_settled" := by
   simp [decideWaitGovernance, rejectDec, hEv, hSt]
+
+theorem limit_reached_always_routes_to_owner (a s e : Bool) :
+    resolveRecipient .limitReached a s e = "owner" := by
+  cases e <;> rfl
+
+theorem unknown_failure_always_routes_to_owner (a s e : Bool) :
+    resolveRecipient .unknownFailure a s e = "owner" := by
+  cases e <;> rfl
+
+theorem retry_forbidden_on_unknown_failure
+    (inp : WaitGovernanceInput)
+    (hEv : inp.event = .submitAnswer)
+    (hSt : inp.status = .openPromoted)
+    (hSim : inp.simulated = false)
+    (hEp : inp.answerEpoch = inp.epoch)
+    (hOpt : inp.optionInAllowed = true)
+    (hCause : inp.cause = .unknownFailure)
+    (hDisp : inp.disposition = .retry) :
+    (decideWaitGovernance inp).accepted = false ∧
+    (decideWaitGovernance inp).errorCode = "retry_forbidden_for_cause" := by
+  simp [decideWaitGovernance, rejectDec, hEv, hSt, hSim, hEp, hOpt, hCause, hDisp]
 
 end WaitingGovernance

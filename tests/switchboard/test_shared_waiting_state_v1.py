@@ -28,7 +28,7 @@ class TestSharedWaitingStateV1(unittest.TestCase):
     def test_frozen_shared_vectors_v2_schema_and_protocol(self) -> None:
         doc = json.loads(FIXTURE.read_text(encoding="utf-8"))
         self.assertEqual(doc["schema"], "workspec.wait.v1.vectors")
-        self.assertEqual(doc["version"], 2)
+        self.assertEqual(doc["version"], 3)
 
         for vec in doc["positive"]:
             with self.subTest(positive=vec["name"]):

@@ -5537,6 +5537,21 @@ class ExecSupervisorRunner:
                 "evidence": dict(ev.get("evidence") or {}),
                 "recommendation": "accept: once principal review confirms the change",
             }
+        if cause == "limit_reached":
+            lkind = str((ev.get("evidence") or {}).get("error_code") or "limit_reached")
+            return {
+                "question": f"Wait {ev['wait_id']} reached limit ({lkind}); issue a new mandate / edit or close?",
+                "options": ["edit", "cancel", "reject", "dated_not_now", "clarify"],
+                "evidence": dict(ev.get("evidence") or {}),
+                "recommendation": "cancel: unless principal explicitly raises the limit",
+            }
+        if cause == "unknown_failure":
+            return {
+                "question": f"Wait {ev['wait_id']} hit an unhealed unknown failure (attempt closed); submit a new revision or close?",
+                "options": ["edit", "cancel", "reject", "clarify"],
+                "evidence": dict(ev.get("evidence") or {}),
+                "recommendation": "edit: inspect evidence and provide a revised brief, or cancel",
+            }
         return {
             "question": f"Wait {ev['wait_id']} ({cause}) requires a decision; retry or cancel?",
             "options": ["retry", "cancel", "dated_not_now", "clarify"],

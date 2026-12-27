@@ -1012,6 +1012,16 @@ WAIT_CAUSES = frozenset({
     "reviewer_unavailable",
     "undecided_group",
     "repeated_noop_repair",
+    "limit_reached",
+    "unknown_failure",
+})
+WAIT_LIMIT_KINDS = frozenset({
+    "deadline_reached",
+    "budget_exhausted",
+    "turn_allowance_spent",
+    "fuse_spent",
+    "explicit_stop",
+    "approval_revoked",
 })
 WAIT_STATUSES = frozenset({"open_auto", "open_promoted"})
 WAIT_ANSWER_DISPOSITIONS = frozenset({"retry", "cancel", "accept", "edit", "reject", "dated_not_now"})
@@ -1130,6 +1140,11 @@ def validate_wait_event(obj: object) -> dict:
         or not isinstance(ev["artifact_ref"], str)
     ):
         raise CodecError("invalid_evidence", "invalid evidence field types")
+    if cause == "limit_reached" and ev["error_code"] not in WAIT_LIMIT_KINDS:
+        raise CodecError(
+            "invalid_limit_kind",
+            "limit_reached requires typed evidence.error_code in WAIT_LIMIT_KINDS",
+        )
     msg_sha = obj["msg_sha256"]
     if not isinstance(msg_sha, str) or not _SHA256_RE.fullmatch(msg_sha):
         raise CodecError("invalid_msg_digest", "invalid msg_sha256 format")
