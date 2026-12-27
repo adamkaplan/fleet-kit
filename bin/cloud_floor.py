@@ -5156,27 +5156,49 @@ class ExecSupervisorRunner:
             else:
                 owed_key = "job:%s:%s" % (str((record or {}).get("worker") or rcpt.get("work_id") or "worker"), rid)
                 owed_post = reports_to or primary_target
-                _h = D["H"] if isinstance(D["H"], dict) else {}
-                rec_owed_fn = _h.get("record_owed_item")
-                clr_owed_fn = _h.get("clear_owed_item")
+                owed_path = os.path.join(runner_self.state_dir, "owed-items.json")
+                def _save_owed(obj):
+                    _tmp = owed_path + ".%d.tmp" % os.getpid()
+                    _fd = os.open(_tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                    try:
+                        with os.fdopen(_fd, "w", encoding="utf-8") as _fh:
+                            _fh.write(json.dumps(obj, indent=2, sort_keys=True) + "\n")
+                        os.replace(_tmp, owed_path)
+                    except Exception:
+                        try:
+                            os.unlink(_tmp)
+                        except OSError:
+                            pass
+                        raise
+
                 ok = _send_and_confirm(primary_target, msg, issue, repo, dedup_key=rid)
                 if ok:
-                    if callable(clr_owed_fn):
-                        try:
-                            clr_owed_fn(runner_self.state_dir, owed_key)
-                        except Exception:
-                            pass
+                    try:
+                        if os.path.isfile(owed_path):
+                            _od = json.loads(open(owed_path, encoding="utf-8").read())
+                            if isinstance(_od, dict) and owed_key in _od:
+                                _od.pop(owed_key, None)
+                                if not _od:
+                                    os.unlink(owed_path)
+                                else:
+                                    _save_owed(_od)
+                    except Exception:
+                        pass
                 else:
-                    if callable(rec_owed_fn) and owed_post and owed_post != cos_agent:
+                    if owed_post and owed_post != cos_agent:
                         try:
-                            rec_owed_fn(
-                                runner_self.state_dir,
-                                owed_key,
-                                owed_post,
-                                "finished job %s (%s, result_id=%s)" % (str((record or {}).get("worker") or rcpt.get("work_id") or ""), str(rcpt.get("terminal_state") or ""), rid),
-                                now_s,
-                                repo=repo,
-                            )
+                            _od = json.loads(open(owed_path, encoding="utf-8").read()) if os.path.isfile(owed_path) else {}
+                            if not isinstance(_od, dict):
+                                _od = {}
+                            _prev = _od.get(owed_key) if isinstance(_od.get(owed_key), dict) else None
+                            _since = int(_prev["first_failed_at"]) if _prev and isinstance(_prev.get("first_failed_at"), (int, float)) else int(now_s)
+                            _od[owed_key] = {
+                                "post": str(owed_post),
+                                "what": ("finished job %s (%s, result_id=%s)" % (str((record or {}).get("worker") or rcpt.get("work_id") or ""), str(rcpt.get("terminal_state") or ""), rid))[:240],
+                                "first_failed_at": _since,
+                                "repo": str(repo or "") or None,
+                            }
+                            _save_owed(_od)
                         except Exception:
                             pass
                     if not use_cluster_relay and primary_target != cos_agent:
