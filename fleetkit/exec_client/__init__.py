@@ -105,6 +105,7 @@ from fleetkit.exec_client.supervisor import (
     SupervisorLockError,
     SupervisorLoop,
     SupervisorReceiptStore,
+    WaitGovernanceStore,
 )
 
 __all__ = [

@@ -5497,6 +5497,17 @@ class ExecSupervisorRunner:
         # mark notice_sent=True + terminal after successful send, send ZERO ACKs.
         if time.monotonic() < tick_deadline:
             summary["rejected_admissions"] = self._reconcile_rejected_admissions(exec_transport, engine, tick_deadline=tick_deadline, source=source)
+        # Step 4b: Poll additive `waits/<supervisor_id>/<wait_id>.json` blobs (outside receipt cursor),
+        # decide governance via compiled Lean `exec.wait_governance_step`, send one notice per `dedup_key`,
+        # and persist open questions ONLY on `open_promoted` (`open_auto` resumes without a question).
+        if time.monotonic() < tick_deadline:
+            summary["waits_processed"] = self._poll_pending_waits(
+                exec_transport,
+                engine,
+                _send_and_confirm,
+                _find_record_by_work_id,
+                kernel_key=kernel_key,
+            )
         # Step 5: Reconcile active mandate-bound Floor jobs against governance approval events
         # and retry Floor cancellation until Floor confirms terminal state. Always grant a small
         # bounded window even if Step 1 consumed tick_deadline so a receipt stall cannot starve a withdrawal cancel.
@@ -5504,6 +5515,213 @@ class ExecSupervisorRunner:
         summary["mandate_reconciled"] = self._reconcile_mandate_works(exec_transport, source, int(time.time()), tick_deadline=mandate_deadline, engine=engine)
         summary["enabled"] = True
         return summary
+
+    def _wait_store(self):
+        from fleetkit.exec_client.supervisor import WaitGovernanceStore
+        return WaitGovernanceStore(os.path.join(self.state_dir, "exec-wait-governance.json"))
+
+    def _build_wait_promotion_packet(self, ev):
+        cause = str(ev.get("cause") or "")
+        exhausted = int(ev.get("resumptions_used") or 0) >= int(ev.get("max_resumptions") or 1)
+        if exhausted:
+            return {
+                "question": f"Wait {ev['wait_id']} ({cause}) exhausted automatic resumptions ({ev['resumptions_used']}/{ev['max_resumptions']}); cancel or issue a new mandate?",
+                "options": ["cancel", "reject"],
+                "evidence": dict(ev.get("evidence") or {}),
+                "recommendation": "cancel: automatic resumption allowance is exhausted",
+            }
+        if cause == "hold":
+            return {
+                "question": f"Wait {ev['wait_id']} is held on a protected path; approve or reject?",
+                "options": ["accept", "reject", "cancel", "dated_not_now", "clarify"],
+                "evidence": dict(ev.get("evidence") or {}),
+                "recommendation": "accept: once principal review confirms the change",
+            }
+        return {
+            "question": f"Wait {ev['wait_id']} ({cause}) requires a decision; retry or cancel?",
+            "options": ["retry", "cancel", "dated_not_now", "clarify"],
+            "evidence": dict(ev.get("evidence") or {}),
+            "recommendation": "retry: resume once condition is clear",
+        }
+
+    def _poll_pending_waits(self, exec_transport, engine, send_and_confirm, find_record_by_work_id, *, kernel_key=None):
+        """Poll `waits/<supervisor_id>/<wait_id>.json` outside the receipt cursor, decide governance in Lean,
+        send one notice per `dedup_key`, and store open questions ONLY on `open_promoted` (`open_auto` stores none)."""
+        if not hasattr(exec_transport, "fetch_pending_waits"):
+            return 0
+        try:
+            waits = exec_transport.fetch_pending_waits(supervisor_id=self.supervisor_id)
+        except Exception as err:
+            print("exec_supervisor: wait poll failed (%s)" % scrub(err, 120), file=sys.stderr)
+            return 0
+        if not waits:
+            return 0
+        from fleetkit.exec_client.kernel import decide_wait_governance
+        from fleetkit.exec_client.lifecycle import format_wait_notice
+        store = self._wait_store()
+        k_bin = kernel_key[0] if kernel_key else None
+        k_sha = kernel_key[1] if kernel_key else None
+        processed = 0
+        for ev in waits:
+            dk = str(ev.get("dedup_key") or "")
+            if not dk or store.has_sent_dedup_key(dk):
+                continue
+            rec = find_record_by_work_id(str(ev.get("work_id") or ""))
+            worker_lbl = str(rec.get("worker") or "") if isinstance(rec, dict) else ""
+            reports_to = str(rec.get("reports_to") or "").strip() if isinstance(rec, dict) else ""
+            successor = str(rec.get("successor") or "").strip() if isinstance(rec, dict) else ""
+            issue = rec.get("issue") if isinstance(rec, dict) else None
+            repo = str(rec.get("repo") or "").strip() if isinstance(rec, dict) else ""
+            is_promoted = (str(ev.get("status") or "") == "open_promoted") or (int(ev.get("resumptions_used") or 0) >= int(ev.get("max_resumptions") or 1))
+            packet = self._build_wait_promotion_packet(ev) if is_promoted else None
+            requester_alive = bool(reports_to)
+            dec = decide_wait_governance(
+                {
+                    "event": "open_wait",
+                    "cause": str(ev["cause"]),
+                    "status": str(ev["status"]),
+                    "epoch": int(ev["epoch"]),
+                    "wake_at": int(ev["wake_at"]),
+                    "candidate_expires_at": int(ev["candidate_expires_at"]),
+                    "resumptions_used": int(ev["resumptions_used"]),
+                    "max_resumptions": int(ev["max_resumptions"]),
+                    "requester_alive": requester_alive,
+                    "has_successor": bool(successor),
+                    "has_question": bool(packet and packet.get("question")),
+                    "has_options": bool(packet and packet.get("options")),
+                    "has_evidence": bool(packet and isinstance(packet.get("evidence"), dict)),
+                    "has_recommendation": bool(packet and packet.get("recommendation")),
+                },
+                binary=k_bin or None,
+                expected_sha256=k_sha or None,
+            )
+            if not dec.get("accepted"):
+                continue
+            rcpt_role = str(dec.get("recipient") or "requester")
+            if rcpt_role == "requester" and reports_to:
+                target = reports_to
+            elif rcpt_role == "successor" and successor:
+                target = successor
+            else:
+                target = rcpt_role
+            notice = format_wait_notice(
+                ev,
+                target,
+                worker=worker_lbl,
+                promotion_packet=packet if dec.get("next_status") == "open_promoted" else None,
+            )
+            sent_ok = send_and_confirm(target, notice, issue, repo, dedup_key=dk)
+            if sent_ok:
+                store.record_wait_observation(
+                    ev,
+                    recipient=target,
+                    next_status=str(dec["next_status"]),
+                    promotion_packet=packet if dec.get("next_status") == "open_promoted" else None,
+                    mark_dedup_sent=True,
+                )
+                processed += 1
+        return processed
+
+    def answer_wait(
+        self,
+        wait_id,
+        *,
+        disposition,
+        carrier,
+        answer_id,
+        simulated=False,
+        is_production=False,
+        real_person_approval=False,
+        expected_candidate_sha="",
+        expected_target_branch="",
+        payload=None,
+        within_mandate=True,
+        exec_transport=None,
+    ):
+        """Record a governance answer for a durable `wait_id` via compiled Lean `exec.wait_governance_step`
+        and forward `workspec.wait_answer.v1` to Floor through the ordinary Azure Storage Queue when required."""
+        from fleetkit.exec_client.codec import build_wait_answer
+        from fleetkit.exec_client.kernel import decide_wait_governance
+
+        store = self._wait_store()
+        rec = store.get_wait(str(wait_id))
+        if rec is None:
+            return {"accepted": False, "error_code": "wait_not_found", "queued": False}
+        packet = rec.get("open_question") if isinstance(rec.get("open_question"), dict) else {}
+        allowed_opts = list(packet.get("options") or [])
+        option_ok = (str(disposition) in allowed_opts) if allowed_opts else True
+        cand_sha = str(expected_candidate_sha or rec.get("candidate_sha") or "")
+        t_branch = str(expected_target_branch or rec.get("target_branch") or "")
+        cand_matches = (not rec.get("candidate_sha")) or (cand_sha == rec.get("candidate_sha"))
+        branch_matches = (not rec.get("target_branch")) or (t_branch == rec.get("target_branch"))
+        new_wake_at = int((payload or {}).get("wake_at") or 0) if isinstance(payload, dict) else 0
+
+        dec = decide_wait_governance(
+            {
+                "event": "submit_answer",
+                "cause": str(rec["cause"]),
+                "status": str(rec["status"]),
+                "epoch": int(rec["epoch"]),
+                "answer_epoch": int(rec["epoch"]),
+                "wake_at": int(rec["wake_at"]),
+                "new_wake_at": new_wake_at,
+                "candidate_expires_at": int(rec["candidate_expires_at"]),
+                "resumptions_used": int(rec["resumptions_used"]),
+                "max_resumptions": int(rec["max_resumptions"]),
+                "requester_alive": rec.get("recipient") not in ("successor", "principal_inbox"),
+                "has_successor": rec.get("recipient") == "successor",
+                "disposition": str(disposition),
+                "carrier": str(carrier),
+                "option_in_allowed": option_ok,
+                "within_mandate": bool(within_mandate),
+                "candidate_matches": bool(cand_matches),
+                "target_branch_matches": bool(branch_matches),
+                "is_production": bool(is_production),
+                "real_person_approval": bool(real_person_approval),
+                "simulated": bool(simulated),
+            }
+        )
+        if not dec.get("accepted"):
+            return {"accepted": False, "error_code": str(dec.get("error_code") or "rejected"), "queued": False}
+
+        queued = False
+        answer_msg = None
+        if dec.get("forward_to_floor"):
+            answer_msg = build_wait_answer(
+                work_id=str(rec["work_id"]),
+                wait_id=str(rec["wait_id"]),
+                epoch=int(rec["epoch"]),
+                answer_id=str(answer_id),
+                disposition=str(disposition),
+                carrier=str(carrier),
+                simulated=bool(simulated),
+                expected_candidate_sha=cand_sha,
+                expected_target_branch=t_branch,
+                payload=dict(payload or {}),
+            )
+            if exec_transport is None:
+                exec_transport = build_exec_transport(env=env_of())
+            q_res = exec_transport.submit_wait_answer(answer_msg)
+            queued = bool((q_res or {}).get("queued"))
+
+        store.record_answer(
+            str(rec["wait_id"]),
+            answer_id=str(answer_id),
+            disposition=str(disposition),
+            carrier=str(carrier),
+            next_status=str(dec["next_status"]),
+            next_epoch=int(dec["next_epoch"]),
+            settled=bool(dec["settled"]),
+            payload=dict(payload or {}),
+        )
+        return {
+            "accepted": True,
+            "settled": bool(dec["settled"]),
+            "next_status": str(dec["next_status"]),
+            "next_epoch": int(dec["next_epoch"]),
+            "queued": queued,
+            "answer": answer_msg,
+        }
 
     def _record_belongs_to_runner(self, rec, source=None):
         """True iff `rec` belongs to this runner's configured (owner, supervisor_id, environment).

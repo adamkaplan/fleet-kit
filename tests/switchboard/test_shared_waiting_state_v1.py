@@ -314,6 +314,245 @@ class TestSharedWaitingStateV1(unittest.TestCase):
         )
         self.assertEqual(a_defer["payload"], {"wake_at": 1798470000})
 
+    def test_real_receiver_tick_reads_wait_blob_dedups_across_restart_and_queues_answer(self) -> None:
+        """End-to-end through REAL `ExecSupervisorRunner.tick()` + REAL `ExecQueueBlobTransport`
+        against a real HTTP mock of Azure Queue + Blob (no direct calls to wait helpers):
+        1) `open_auto` sends 1 notice, stores 0 open questions, 0 duplicates across tick + restart.
+        2) `open_promoted` sends 1 notice, stores durable open question surviving restart with 0 duplicates.
+        3) `clarify` keeps epoch unchanged and sends 0 queue messages; `retry` sends `workspec.wait_answer.v1`
+           through the ordinary Azure Storage Queue (`POST /messages`); duplicate/late answer rejected.
+        4) `receipts/<sup_id>/` cursor is completely unaffected (older receivers never stall).
+        """
+        import base64
+        import http.server
+        import tempfile
+        import threading
+        import urllib.parse
+        import xml.etree.ElementTree as ET
+        import cloud_floor
+        from fleetkit.exec_client.queue_transport import ExecQueueBlobTransport
+
+        blobs: dict[str, bytes] = {}
+        queue_messages: list[dict] = []
+
+        class _FakeAzHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_GET(self):
+                parsed = urllib.parse.urlparse(self.path)
+                qs = urllib.parse.parse_qs(parsed.query)
+                if parsed.path.startswith("/blob") and qs.get("comp") == ["list"]:
+                    prefix = (qs.get("prefix") or [""])[0]
+                    names = sorted(k for k in blobs if k.startswith(prefix))
+                    items = "".join(f"<Blob><Name>{n}</Name></Blob>" for n in names)
+                    xml = f'<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs>{items}</Blobs></EnumerationResults>'.encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/xml")
+                    self.end_headers()
+                    self.wfile.write(xml)
+                    return
+                if parsed.path.startswith("/blob/"):
+                    key = parsed.path[len("/blob/"):]
+                    if key in blobs:
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.end_headers()
+                        self.wfile.write(blobs[key])
+                    else:
+                        self.send_response(404)
+                        self.end_headers()
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self):
+                parsed = urllib.parse.urlparse(self.path)
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length)
+                if parsed.path == "/queue/messages":
+                    root = ET.fromstring(body)
+                    txt = root.findtext("MessageText") or ""
+                    decoded = json.loads(base64.b64decode(txt).decode("utf-8"))
+                    queue_messages.append(decoded)
+                    self.send_response(201)
+                    self.end_headers()
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FakeAzHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                state_dir = Path(tmp)
+                (state_dir / "cloud").mkdir(parents=True, exist_ok=True)
+                wid = "wrk_0123456789abcdef01234567"
+                sup_id = "sup-wait-test"
+                # Register matching cloud worker record so requester target resolves to `widget-lead`
+                (state_dir / "cloud" / "w-trunk.json").write_text(
+                    json.dumps({
+                        "worker": "w-trunk",
+                        "work_id": wid,
+                        "reports_to": "widget-lead",
+                        "issue": 42,
+                        "repo": "acme-org/widget-service",
+                        "exec_transport": "http",
+                        "owner": "owner-a",
+                        "supervisor_id": sup_id,
+                    }),
+                    encoding="utf-8",
+                )
+
+                sent_notices: list[tuple[str, str, str | None]] = []
+
+                class _FakeEngine:
+                    actor = "daemon"
+
+                    def send(self, sender, recipient, text, issue=None, repo=None, dedup_key=None, **_kw):
+                        sent_notices.append((recipient, text, dedup_key))
+                        return True
+
+                eng = _FakeEngine()
+                env = {
+                    "FLEET_EXEC_QUEUE_URL": f"http://127.0.0.1:{port}/queue",
+                    "FLEET_EXEC_BLOB_URL": f"http://127.0.0.1:{port}/blob",
+                    "FLEET_EXEC_QUEUE_SAS": "sv=2022-11-02&sig=fake",
+                    "FLEET_EXEC_BLOB_SAS": "sv=2022-11-02&sig=fake",
+                    "FLEET_EXEC_SUPERVISOR_ID": sup_id,
+                    "FLEET_EXEC_OWNER": "owner-a",
+                }
+                if "FLEET_EXEC_KERNEL_BIN" in __import__("os").environ:
+                    env["FLEET_EXEC_KERNEL_BIN"] = __import__("os").environ["FLEET_EXEC_KERNEL_BIN"]
+
+                # Step 1: Floor writes `open_auto` wait event to `waits/<sup_id>/<wait_id>.json`
+                ev_auto = build_wait_event(
+                    work_id=wid,
+                    cause="trunk_contention",
+                    occurrence=1,
+                    epoch=1,
+                    status="open_auto",
+                    wake_at=1798383600,
+                    candidate_expires_at=1798980000,
+                    candidate_sha="a" * 40,
+                    target_branch="refs/heads/main",
+                    resumptions_used=0,
+                    max_resumptions=3,
+                    wake_reason="auto_retry",
+                    evidence={"error_code": "trunk_contention", "rounds_used": 1, "artifact_ref": ""},
+                )
+                wait_blob_key = f"waits/{sup_id}/{ev_auto['wait_id']}.json"
+                blobs[wait_blob_key] = json.dumps(ev_auto).encode("utf-8")
+
+                # Older receiver listing only `receipts/` sees nothing and never stalls
+                tr = ExecQueueBlobTransport(
+                    queue_url=env["FLEET_EXEC_QUEUE_URL"],
+                    blob_url=env["FLEET_EXEC_BLOB_URL"],
+                    supervisor_id=sup_id,
+                    queue_sas_provider=lambda: env["FLEET_EXEC_QUEUE_SAS"],
+                    blob_sas_provider=lambda: env["FLEET_EXEC_BLOB_SAS"],
+                )
+                self.assertEqual(tr.fetch_pending_receipts(supervisor_id=sup_id), [])
+
+                # Real receiver tick #1 (`open_auto`) -> 1 notice, 0 open questions
+                runner1 = cloud_floor.ExecSupervisorRunner(str(state_dir), owner="owner-a", supervisor_id=sup_id, env=env)
+                s1 = runner1.tick(engine=eng)
+                self.assertEqual(s1.get("waits_processed"), 1)
+                self.assertEqual(len(sent_notices), 1)
+                self.assertEqual(sent_notices[0][0], "widget-lead")
+                self.assertIn("waiting: trunk_contention, on widget-lead, until 1798383600", sent_notices[0][1])
+                self.assertEqual(runner1._wait_store().open_questions(), [])
+
+                # Tick #2 + simulated restart (fresh runner2) -> 0 duplicate notices
+                s2 = runner1.tick(engine=eng)
+                self.assertEqual(s2.get("waits_processed"), 0)
+                runner2 = cloud_floor.ExecSupervisorRunner(str(state_dir), owner="owner-a", supervisor_id=sup_id, env=env)
+                s3 = runner2.tick(engine=eng)
+                self.assertEqual(s3.get("waits_processed"), 0)
+                self.assertEqual(len(sent_notices), 1)
+
+                # Step 2: Floor promotes wait to `open_promoted` (same wait_id, new dedup_key)
+                ev_prom = build_wait_event(
+                    work_id=wid,
+                    cause="trunk_contention",
+                    occurrence=1,
+                    epoch=1,
+                    status="open_promoted",
+                    wake_at=1798387200,
+                    candidate_expires_at=1798980000,
+                    candidate_sha="a" * 40,
+                    target_branch="refs/heads/main",
+                    resumptions_used=1,
+                    max_resumptions=3,
+                    wake_reason="promoted",
+                    evidence={"error_code": "trunk_contention_exhausted", "rounds_used": 2, "artifact_ref": ""},
+                )
+                blobs[wait_blob_key] = json.dumps(ev_prom).encode("utf-8")
+
+                s4 = runner2.tick(engine=eng)
+                self.assertEqual(s4.get("waits_processed"), 1)
+                self.assertEqual(len(sent_notices), 2)
+                self.assertIn("question:", sent_notices[1][1])
+                self.assertEqual(len(runner2._wait_store().open_questions()), 1)
+
+                # Simulated restart (fresh runner3): question survives durably AND 0 duplicate notices on tick!
+                runner3 = cloud_floor.ExecSupervisorRunner(str(state_dir), owner="owner-a", supervisor_id=sup_id, env=env)
+                s5 = runner3.tick(engine=eng)
+                self.assertEqual(s5.get("waits_processed"), 0)
+                self.assertEqual(len(sent_notices), 2)
+                self.assertEqual(len(runner3._wait_store().open_questions()), 1)
+
+                # Step 3: `clarify` leaves question open, unchanged epoch=1, 0 queue messages sent
+                r_clar = runner3.answer_wait(
+                    ev_prom["wait_id"],
+                    disposition="clarify",
+                    carrier="requester",
+                    answer_id="ans_clar1",
+                    exec_transport=tr,
+                )
+                self.assertTrue(r_clar["accepted"])
+                self.assertFalse(r_clar["settled"])
+                self.assertFalse(r_clar["queued"])
+                self.assertEqual(r_clar["next_epoch"], 1)
+                self.assertEqual(len(queue_messages), 0)
+
+                # Step 4: `retry` settles wait and enqueues `workspec.wait_answer.v1` on the ordinary Azure Queue!
+                r_ret = runner3.answer_wait(
+                    ev_prom["wait_id"],
+                    disposition="retry",
+                    carrier="requester",
+                    answer_id="ans_retry1",
+                    simulated=True,
+                    is_production=False,
+                    exec_transport=tr,
+                )
+                self.assertTrue(r_ret["accepted"])
+                self.assertTrue(r_ret["settled"])
+                self.assertTrue(r_ret["queued"])
+                self.assertEqual(len(queue_messages), 1)
+                queued_msg = validate_wait_answer(queue_messages[0])
+                self.assertEqual(queued_msg["disposition"], "retry")
+                self.assertEqual(queued_msg["wait_id"], ev_prom["wait_id"])
+                self.assertEqual(queued_msg["epoch"], 1)
+                self.assertEqual(runner3._wait_store().open_questions(), [])
+
+                # Step 5: Duplicate/late answer after settlement is rejected and enqueues 0 more messages
+                r_late = runner3.answer_wait(
+                    ev_prom["wait_id"],
+                    disposition="cancel",
+                    carrier="person",
+                    answer_id="ans_late1",
+                    exec_transport=tr,
+                )
+                self.assertFalse(r_late["accepted"])
+                self.assertEqual(r_late["error_code"], "already_settled")
+                self.assertEqual(len(queue_messages), 1)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
