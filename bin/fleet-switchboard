@@ -7086,7 +7086,7 @@ def known_waiting_on_subscribers(state_dir, discovery=None):
                             known.update(str(k) for k in reg[bucket] if isinstance(k, str) and k)
             except (OSError, ValueError):
                 pass
-        for sub_dir in ("agents", "cloud"):
+        for sub_dir in ("headless", "agents", "cloud"):
             p = sd / sub_dir
             if p.is_dir():
                 try:
