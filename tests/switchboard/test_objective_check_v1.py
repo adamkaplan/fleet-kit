@@ -41,7 +41,7 @@ class TestObjectiveCheckV1(unittest.TestCase):
             with self.subTest(refused=vec["name"]):
                 with self.assertRaises(CodecError) as ctx:
                     validate_objective_check_spec(vec["payload"])
-                self.assertEqual(ctx.exception.error_code, vec["expected_error"])
+                self.assertEqual(ctx.exception.code, vec["expected_error"])
 
     def test_confirm_before_coding_submit_strict_order_and_refusal(self) -> None:
         check = build_objective_check_spec(
