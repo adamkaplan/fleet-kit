@@ -3,11 +3,11 @@
 The store is a plain dict {subscriber: [target, ...]} (targets sorted, no duplicates). Every function but `load`/`save` is pure: it never
 mutates its argument and does no I/O. A target is `issue:<owner>/<repo>#<n>` or `platform:floor-controller`; anything else is a ValueError.
 `load`/`save` are the thin file half (state/waiting-on.json): a missing, corrupt or wrong-typed file reads as empty."""
-import hashlib
 import inspect
 import json
 import os
 import re
+import uuid
 
 _SUBSCRIBER = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 _TARGET = re.compile(r"issue:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[0-9]+|platform:floor-controller")
@@ -52,10 +52,11 @@ def wake_text(event, subscriber):
     return "waiting_on: %s changed (%s); resume %s" % (event["target"], what, subscriber)
 
 
-def wake_dedup_key(event, subscriber):
-    """Deterministic dedup key matching SEND_DEDUP_KEY_RE (^[A-Za-z0-9._:-]{1,96}$)."""
-    raw = "%s|%s|%s|%s" % (event.get("kind") or "", event.get("target") or "", event.get("version") or "", subscriber)
-    return "waiting-on:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+def wake_dedup_key(event=None, subscriber=None):
+    """Fresh per-wake dedup key matching SEND_DEDUP_KEY_RE (^[A-Za-z0-9._:-]{1,96}$).
+    Created once when persisted to `waiting-on-pending.json` and kept across retries of that wake,
+    so a later re-subscription to the same issue gets a new key and is never swallowed."""
+    return "waiting-on:" + uuid.uuid4().hex[:24]
 
 
 def parse_issue_target(target):
@@ -160,23 +161,35 @@ def save(path, store, write_private):
     write_private(path, json.dumps(store, indent=2, sort_keys=True) + "\n")
 
 
-def load_pending(path):
-    """Load durable pending wakes `{dedup_key: {'subscriber': str, 'event': dict}}`; missing/corrupt -> {}."""
+def load_pending(path, strict=False):
+    """Load durable pending wakes `{dedup_key: {'subscriber': str, 'event': dict}}`.
+    Missing -> {}. When `strict=True`, corrupt/unreadable/wrong-typed raises ValueError instead of
+    silently returning {} and risking overwriting saved wakes."""
     try:
         with open(path, encoding="utf-8") as handle:
             raw = json.load(handle)
-    except (FileNotFoundError, OSError, ValueError):
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as err:
+        if strict:
+            raise ValueError("%s is unreadable (%s): move it aside or fix it" % (path, err))
         return {}
     if not isinstance(raw, dict):
+        if strict:
+            raise ValueError("%s is not a JSON object" % path)
         return {}
     out = {}
     for dk, entry in raw.items():
         if not isinstance(dk, str) or not dk or not isinstance(entry, dict):
+            if strict:
+                raise ValueError("%s contains invalid pending entry %r" % (path, dk))
             continue
         try:
             sub = check_subscriber(entry.get("subscriber"))
             ev = check_event(entry.get("event"))
         except ValueError:
+            if strict:
+                raise
             continue
         out[dk] = {"subscriber": sub, "event": ev}
     return out
@@ -207,10 +220,11 @@ def _call_deliver(deliver, name, text, dedup_key):
 
 
 def drain_pending_wakes(state_dir, deliver, write_private):
-    """Retry any wake saved to `waiting-on-pending.json` before a crash. Deterministic dedup_key guarantees
-    at-most-once delivery even if a crash occurred between `deliver` succeeding and clearing the pending file."""
+    """Retry any wake saved to `waiting-on-pending.json` before a crash. Each pending entry keeps its own
+    per-wake `dedup_key` across retries for at-most-once delivery. A damaged pending file raises ValueError
+    and is never overwritten."""
     pending_path = os.path.join(str(state_dir), PENDING_FILE_NAME)
-    pending = load_pending(pending_path)
+    pending = load_pending(pending_path, strict=True)
     if not pending:
         return {"woken": [], "failed": []}
     woken, failed = [], []
@@ -231,16 +245,16 @@ def drain_pending_wakes(state_dir, deliver, write_private):
 def apply_event(state_dir, event, deliver, write_private):
     """Wake every subscriber the event matches. Pending wakes are persisted BEFORE clearing `waiting-on.json`,
     and the cleared store is saved BEFORE any delivery so a crash between save and deliver recovers on restart
-    without losing the wake (and with deterministic dedup_key avoids duplicate wakes). A subscriber whose
-    `deliver(subscriber, text)` raises is put back in `waiting-on.json`."""
+    without losing the wake. Each wake gets its own fresh `dedup_key` kept across retries. A damaged store or
+    damaged pending file raises ValueError and is never overwritten."""
     event = check_event(event)
     path = os.path.join(str(state_dir), FILE_NAME)
     pending_path = os.path.join(str(state_dir), PENDING_FILE_NAME)
     before = load(path, True)   # an unreadable file is refused (ValueError), never rewritten without its bad entries
+    pending = load_pending(pending_path, strict=True)
     names, cleared = subscribers_to_wake(before, event)
     if not names:
         return {"woken": [], "failed": []}
-    pending = load_pending(pending_path)
     dks = {}
     for name in names:
         dk = wake_dedup_key(event, name)
@@ -261,7 +275,7 @@ def apply_event(state_dir, event, deliver, write_private):
             back = subscribe(back, name, event["target"])
         save(path, back, write_private)
     # Remove handled entries (both woken and rolled-back-to-waiting-on.json) from pending
-    cur_pending = load_pending(pending_path)
+    cur_pending = load_pending(pending_path, strict=True)
     for name in names:
         cur_pending.pop(dks[name], None)
     save_pending(pending_path, cur_pending, write_private)

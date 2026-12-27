@@ -8466,12 +8466,17 @@ def early_decisions(engine, discovery=None):
         return False
 
 
+WAITING_ON_POLL_INTERVAL_S = 300.0
+WAITING_ON_GRACE_S = 1800.0
+
+
 def _read_waiting_on_issue_state(engine, repo, number, now):
-    """Read one GitHub issue's state (`open`/`closed`) or return None on any error/rate-limit (unreadable is not closed)."""
+    """Read one GitHub issue's state (`open`/`closed`) using the cache (`fresh=False`), or return None on any
+    error/rate-limit (unreadable is not closed)."""
     hub = getattr(engine, "hub", None)
     if hub is not None and hasattr(hub, "_read_one"):
         try:
-            doc = hub._read_one(repo, "issues/%d" % number, now, fresh=True)
+            doc = hub._read_one(repo, "issues/%d" % number, now, fresh=False)
             if isinstance(doc, dict) and isinstance(doc.get("state"), str):
                 return doc["state"].strip().lower()
             return None
@@ -8489,50 +8494,136 @@ def _read_waiting_on_issue_state(engine, repo, number, now):
     return None
 
 
+def _waiting_on_log(engine, event, msg):
+    note = getattr(engine, "_note", None)
+    if callable(note):
+        try:
+            note(event, None, {"message": _one_line(msg, 200)})
+            return
+        except Exception:
+            pass
+    print("waiting_on: %s" % _one_line(msg, 200), file=sys.stderr)
+
+
 def waiting_on_pass(engine, now):
     """Regular pass over `waiting-on.json`:
-    1. Drains any durable crash-recovery pending wakes (`waiting-on-pending.json`) with deterministic dedup_key.
-    2. Reads each unique subscribed GitHub issue AT MOST ONCE per pass; if state == 'closed', calls `apply_event`.
-       Errors / rate limits / unreadable responses change nothing and retry on the next pass.
-    3. Any remaining subscriber no longer known/alive becomes ONE visible human decision entry (never a cos message)."""
+    1. Refuses damaged `waiting-on.json` or `waiting-on-pending.json` (logs one line, overwrites nothing).
+    2. Drains any durable crash-recovery pending wakes (`waiting-on-pending.json`) keeping each wake's own
+       `dedup_key`. `dedup_conflict` is NOT treated as delivered.
+    3. Reads each unique subscribed GitHub issue AT MOST ONCE every 5 minutes (`WAITING_ON_POLL_INTERVAL_S`,
+       also after an error/rate limit), using the existing cache (`fresh=False`). If `state == 'closed'`,
+       calls `apply_event`. Unreadable is not closed.
+    4. If discovery is whole and registry is readable, checks live agents:
+       - A waiter whose closed-issue wake cannot be delivered gets a 30-minute grace period (`WAITING_ON_GRACE_S`)
+         for a successor, then becomes ONE visible `tier='human'` entry with stable `since` (never a cos message).
+       - A disappeared waiter on an open issue becomes ONE visible `tier='human'` entry with stable `since`."""
     state = getattr(engine, "state_dir", None)
     if state is None:
         return []
     wo = load_module("waiting_on")
+    path = os.path.join(str(state), wo.FILE_NAME)
+    pending_path = os.path.join(str(state), wo.PENDING_FILE_NAME)
+
+    try:
+        store = wo.load(path, strict=True)
+        wo.load_pending(pending_path, strict=True)
+    except (ValueError, OSError) as err:
+        _waiting_on_log(engine, "waiting_on.unreadable", "skipped pass: %s" % err)
+        return []
 
     def _deliver(subscriber, text, dedup_key=""):
         outcome = engine.send("switchboard", subscriber, text, dedup_key=dedup_key or None)
         if isinstance(outcome, dict) and (
             outcome.get("sent") is True
             or outcome.get("held") is True
-            or outcome.get("action") in ("dedup", "dedup_conflict")
+            or outcome.get("action") == "dedup"
         ):
             return outcome
         raise RuntimeError("waiting_on delivery not confirmed for %s" % subscriber)
 
-    wo.drain_pending_wakes(state, _deliver, _write_private)
-    path = os.path.join(str(state), wo.FILE_NAME)
-    store = wo.load(path)
+    failed_since = engine.__dict__.setdefault("waiting_on_failed_since", {})
+    missing_since = engine.__dict__.setdefault("waiting_on_missing_since", {})
+    last_read = engine.__dict__.setdefault("waiting_on_last_read", {})
+
+    try:
+        drained = wo.drain_pending_wakes(state, _deliver, _write_private)
+        for sub in drained.get("woken") or ():
+            failed_since.pop(sub, None)
+            missing_since.pop(sub, None)
+        for sub in drained.get("failed") or ():
+            failed_since.setdefault(sub, now)
+    except (ValueError, OSError) as err:
+        _waiting_on_log(engine, "waiting_on.pending_unreadable", "skipped pending drain: %s" % err)
+        return []
+
     if not store:
+        failed_since.clear()
+        missing_since.clear()
         return []
 
     seen_targets = sorted({t for targets in store.values() for t in targets if wo.parse_issue_target(t) is not None})
     for target in seen_targets:
+        if now - last_read.get(target, -1e18) < WAITING_ON_POLL_INTERVAL_S:
+            continue
         parsed = wo.parse_issue_target(target)
         if parsed is None:
             continue
         repo, number = parsed
+        last_read[target] = now
         issue_state = _read_waiting_on_issue_state(engine, repo, number, now)
         if issue_state == "closed":
             try:
-                wo.apply_event(state, {"kind": "issue-closed", "target": target}, _deliver, _write_private)
-            except Exception:
-                pass
+                res = wo.apply_event(state, {"kind": "issue-closed", "target": target}, _deliver, _write_private)
+                for sub in res.get("woken") or ():
+                    failed_since.pop(sub, None)
+                    missing_since.pop(sub, None)
+                for sub in res.get("failed") or ():
+                    failed_since.setdefault(sub, now)
+            except (ValueError, OSError) as err:
+                _waiting_on_log(engine, "waiting_on.apply_error", "apply_event failed for %s: %s" % (target, err))
+                return []
 
-    after = wo.load(path)
-    if not after:
+    try:
+        after = wo.load(path, strict=True)
+    except (ValueError, OSError) as err:
+        _waiting_on_log(engine, "waiting_on.unreadable", "skipped missing-waiter check: %s" % err)
         return []
-    live = known_waiting_on_subscribers(state, discovery=getattr(engine, "discovery", None))
+    if not after:
+        failed_since.clear()
+        missing_since.clear()
+        return []
+
+    # Fail closed on incomplete discovery or unreadable registry.json: what was not read whole decides nothing.
+    disc = getattr(engine, "discovery", None)
+    if disc is None or bool(getattr(disc, "problems", None)) or not isinstance(getattr(disc, "agents", None), dict):
+        _waiting_on_log(engine, "waiting_on.incomplete_discovery", "skipped missing-waiter check: agent discovery incomplete")
+        return []
+    reg_path = Path(state) / "registry.json"
+    if reg_path.is_file():
+        try:
+            reg = json.loads(reg_path.read_text(encoding="utf-8"))
+            if not isinstance(reg, dict):
+                raise ValueError("registry.json is not a JSON object")
+        except (OSError, ValueError) as err:
+            _waiting_on_log(engine, "waiting_on.registry_unreadable", "skipped missing-waiter check: registry.json unreadable (%s)" % err)
+            return []
+
+    live = {str(k) for k in disc.agents if isinstance(k, str) and k}
+    try:
+        retired = read_retired(Path(state))
+        if isinstance(retired, (dict, set, list)):
+            live -= set(retired)
+    except Exception:
+        pass
+
+    # Prune tracking for subscribers no longer waiting or now live again
+    for k in list(failed_since):
+        if k not in after or k in live:
+            failed_since.pop(k, None)
+    for k in list(missing_since):
+        if k not in after or k in live:
+            missing_since.pop(k, None)
+
     missing_entries = []
     for sub, targets in sorted(after.items()):
         if sub in live:
@@ -8543,15 +8634,23 @@ def waiting_on_pass(engine, now):
             if parsed is not None:
                 first_repo = parsed[0]
                 break
+        if sub in failed_since:
+            first_seen = failed_since[sub]
+            if now - first_seen < WAITING_ON_GRACE_S:
+                continue
+            headline = "Waiter %s unreachable for 30m+ after %s closed" % (sub, ", ".join(targets))
+        else:
+            first_seen = missing_since.setdefault(sub, now)
+            headline = "Waiter %s disappeared while waiting on %s" % (sub, ", ".join(targets))
         missing_entries.append({
             "id": "waiting-on:%s" % sub,
             "title": "Waiter %s disappeared" % sub,
-            "headline": "Waiter %s disappeared while waiting on %s" % (sub, ", ".join(targets)),
+            "headline": headline,
             "ask": None,
             "repo": first_repo,
             "agent": sub,
             "kind": "waiting-on-missing-waiter",
-            "since": iso(now),
+            "since": iso(first_seen),
             "tier": "human",
         })
     return missing_entries

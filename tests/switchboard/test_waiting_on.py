@@ -220,6 +220,27 @@ class TestApplyEvent(unittest.TestCase):
         self.assertEqual(res2["woken"], [])
         self.assertEqual(len(self.sent), 1)
 
+    def test_second_wait_on_same_issue_gets_distinct_dedup_key(self):
+        keys = []
+        self.seed({"w1": [ISSUE]})
+        self.apply(CLOSED, lambda s, t, dedup_key="": keys.append(dedup_key))
+        # Re-subscribe to same issue after reopen and close again -> must get a fresh dedup_key
+        self.seed({"w1": [ISSUE]})
+        self.apply(CLOSED, lambda s, t, dedup_key="": keys.append(dedup_key))
+        self.assertEqual(len(keys), 2)
+        self.assertNotEqual(keys[0], keys[1])
+
+    def test_damaged_pending_file_is_refused_and_never_overwritten(self):
+        self.seed({"w1": [ISSUE]})
+        pending_path = os.path.join(self.dir, wo.PENDING_FILE_NAME)
+        Path(pending_path).write_text("{damaged json")
+        with self.assertRaises(ValueError):
+            wo.drain_pending_wakes(self.dir, lambda s, t, dedup_key="": self.sent.append((s, t)), write_private)
+        self.assertEqual(Path(pending_path).read_text(), "{damaged json")
+        with self.assertRaises(ValueError):
+            self.apply(CLOSED)
+        self.assertEqual(Path(pending_path).read_text(), "{damaged json")
+
 
 class TestWaitingOnServiceIntegration(unittest.TestCase):
     @classmethod
@@ -258,7 +279,7 @@ class TestWaitingOnServiceIntegration(unittest.TestCase):
                 def __init__(self, responses):
                     self.responses = responses
 
-                def _read_one(self, repo, path, now, fresh=True):
+                def _read_one(self, repo, path, now, fresh=False):
                     reads.append((repo, path))
                     val = self.responses[(repo, path)]
                     if isinstance(val, Exception):
@@ -274,7 +295,7 @@ class TestWaitingOnServiceIntegration(unittest.TestCase):
                     self.state_dir = Path(d)
                     self.hub = hub
                     self.intents = None
-                    self.discovery = type("D", (), {"agents": {"w1": _FakeAgent("w1"), "w2": _FakeAgent("w2"), "w3": _FakeAgent("w3")}})()
+                    self.discovery = type("D", (), {"agents": {"w1": _FakeAgent("w1"), "w2": _FakeAgent("w2"), "w3": _FakeAgent("w3")}, "problems": []})()
                     self.audit = None
                     self.config = {}
 
@@ -293,21 +314,21 @@ class TestWaitingOnServiceIntegration(unittest.TestCase):
             self.assertEqual(sent, [])
             self.assertEqual(wo.load(os.path.join(d, wo.FILE_NAME)), {"w1": [ISSUE], "w2": [ISSUE], "w3": [OTHER]})
 
-            # Pass 2: #12 closed, #13 unreadable ({}) -> w1 & w2 woken once each, #12 read once, #13 stays subscribed
+            # Pass 2 (>= 5m later): #12 closed, #13 unreadable ({}) -> w1 & w2 woken once each, #12 read once, #13 stays subscribed
             reads.clear()
             eng2 = _FakeEngine(_FakeHub({
                 ("acme-org/widget-service", "issues/12"): {"state": "closed"},
                 ("acme-org/widget-service", "issues/13"): {},
             }))
-            self.sb.waiting_on_pass(eng2, 1060.0)
+            self.sb.waiting_on_pass(eng2, 1305.0)
             self.assertEqual(sorted(reads), [("acme-org/widget-service", "issues/12"), ("acme-org/widget-service", "issues/13")])
             self.assertEqual([s[0] for s in sent], ["w1", "w2"])
             self.assertEqual(wo.load(os.path.join(d, wo.FILE_NAME)), {"w3": [OTHER]})
 
-            # Pass 3: #12 no longer read; #13 closed -> w3 woken once
+            # Pass 3 (>= 5m later): #12 no longer read; #13 closed -> w3 woken once
             reads.clear()
             eng3 = _FakeEngine(_FakeHub({("acme-org/widget-service", "issues/13"): {"state": "closed"}}))
-            self.sb.waiting_on_pass(eng3, 1120.0)
+            self.sb.waiting_on_pass(eng3, 1610.0)
             self.assertEqual(reads, [("acme-org/widget-service", "issues/13")])
             self.assertEqual([s[0] for s in sent], ["w1", "w2", "w3"])
             self.assertEqual(wo.load(os.path.join(d, wo.FILE_NAME)), {})
@@ -326,7 +347,7 @@ class TestWaitingOnServiceIntegration(unittest.TestCase):
                     self.state_dir = Path(d)
                     self.hub = _FakeHub()
                     self.intents = None
-                    self.discovery = type("D", (), {"agents": {}})()
+                    self.discovery = type("D", (), {"agents": {}, "problems": []})()
                     self.audit = None
                     self.config = {}
 
@@ -363,6 +384,122 @@ class TestWaitingOnServiceIntegration(unittest.TestCase):
             with self.assertRaises(self.sb.LaunchError) as ctx_t:
                 self.sb.launch_agent(_FakeEngine(), "caretaker-live", "orchestrator", d, "ws-1")
             self.assertIn("already runs", str(ctx_t.exception))
+
+    def test_poll_interval_5min_throttle_also_after_error_and_dedup_conflict_not_delivered(self):
+        with tempfile.TemporaryDirectory() as d:
+            wo.save(os.path.join(d, wo.FILE_NAME), {"w1": [ISSUE]}, write_private)
+            reads = []
+            send_results = [{"sent": False, "action": "dedup_conflict"}, {"sent": True}]
+
+            class _FakeHub:
+                def __init__(self):
+                    self.mode = "error"
+
+                def _read_one(self, repo, path, now, fresh=False):
+                    reads.append((repo, path, fresh, now))
+                    if self.mode == "error":
+                        raise RuntimeError("rate limited")
+                    return {"state": "closed"}
+
+            class _FakeAgent:
+                pass
+
+            class _FakeEngine:
+                def __init__(self, hub):
+                    self.state_dir = Path(d)
+                    self.hub = hub
+                    self.intents = None
+                    self.discovery = type("D", (), {"agents": {"w1": _FakeAgent()}, "problems": []})()
+                    self.audit = None
+                    self.config = {}
+
+                def send(self, sender, recipient, text, issue=None, repo=None, dedup_key=None):
+                    return send_results.pop(0)
+
+            hub = _FakeHub()
+            eng = _FakeEngine(hub)
+            # t=1000: read fails -> throttled for 5 minutes (300s)
+            self.sb.waiting_on_pass(eng, 1000.0)
+            self.assertEqual(len(reads), 1)
+            self.assertIs(reads[0][2], False)  # fresh=False uses cache
+            # t=1100 (< 300s later): must NOT read GitHub again
+            self.sb.waiting_on_pass(eng, 1100.0)
+            self.assertEqual(len(reads), 1)
+            # t=1301 (>= 300s later): reads again, sees closed, send returns dedup_conflict -> NOT counted as delivered!
+            hub.mode = "closed"
+            self.sb.waiting_on_pass(eng, 1301.0)
+            self.assertEqual(len(reads), 2)
+            self.assertEqual(wo.load(os.path.join(d, wo.FILE_NAME)), {"w1": [ISSUE]})
+            # t=1602 (>= 300s later): send succeeds -> cleared
+            self.sb.waiting_on_pass(eng, 1602.0)
+            self.assertEqual(wo.load(os.path.join(d, wo.FILE_NAME)), {})
+
+    def test_dead_waiter_still_in_registry_30min_grace_and_stable_since(self):
+        with tempfile.TemporaryDirectory() as d:
+            # w-dead is still in registry.json, but NOT in live discovery.agents
+            Path(d, "registry.json").write_text(json.dumps({"entries": {"w-dead": {"session": "ses_dead"}}}))
+            wo.save(os.path.join(d, wo.FILE_NAME), {"w-dead": [ISSUE]}, write_private)
+
+            class _FakeHub:
+                def _read_one(self, repo, path, now, fresh=False):
+                    return {"state": "closed"}
+
+            class _FakeEngine:
+                def __init__(self):
+                    self.state_dir = Path(d)
+                    self.hub = _FakeHub()
+                    self.intents = None
+                    self.discovery = type("D", (), {"agents": {}, "problems": []})()
+                    self.audit = None
+                    self.config = {}
+
+                def send(self, sender, recipient, text, issue=None, repo=None, dedup_key=None):
+                    return {"sent": False, "action": "hold"}
+
+            eng = _FakeEngine()
+            # t=1000: dead waiter cannot be reached -> no alarm yet (30-min grace for successor)
+            m0 = self.sb.waiting_on_pass(eng, 1000.0)
+            self.assertEqual(m0, [])
+            # t=2700 (28.3m < 30m): still in grace period -> no alarm yet
+            m1 = self.sb.waiting_on_pass(eng, 2700.0)
+            self.assertEqual(m1, [])
+            # t=2801 (>= 30m): one visible human decision entry with stable `since` == iso(1000.0)
+            m2 = self.sb.waiting_on_pass(eng, 2801.0)
+            self.assertEqual(len(m2), 1)
+            self.assertEqual(m2[0]["tier"], "human")
+            self.assertEqual(m2[0]["agent"], "w-dead")
+            since_first = m2[0]["since"]
+            # t=3500: `since` MUST stay identical (no churn in decisions.json)
+            m3 = self.sb.waiting_on_pass(eng, 3500.0)
+            self.assertEqual(len(m3), 1)
+            self.assertEqual(m3[0]["since"], since_first)
+
+    def test_incomplete_discovery_or_corrupt_store_emits_no_false_alarm(self):
+        with tempfile.TemporaryDirectory() as d:
+            wo.save(os.path.join(d, wo.FILE_NAME), {"w1": [ISSUE]}, write_private)
+
+            class _FakeHub:
+                def _read_one(self, repo, path, now, fresh=False):
+                    return {"state": "open"}
+
+            class _IncompleteEngine:
+                def __init__(self):
+                    self.state_dir = Path(d)
+                    self.hub = _FakeHub()
+                    self.intents = None
+                    self.discovery = type("D", (), {"agents": {}, "problems": ["herdr unreachable"]})()
+                    self.audit = None
+                    self.config = {}
+
+                def send(self, sender, recipient, text, issue=None, repo=None, dedup_key=None):
+                    return {"sent": False}
+
+            # Discovery has problems -> must skip missing-waiter alarm (0 false alarms!)
+            self.assertEqual(self.sb.waiting_on_pass(_IncompleteEngine(), 5000.0), [])
+            # Corrupt waiting-on.json -> must not alarm or overwrite
+            Path(d, wo.FILE_NAME).write_text("{corrupt")
+            self.assertEqual(self.sb.waiting_on_pass(_IncompleteEngine(), 6000.0), [])
+            self.assertEqual(Path(d, wo.FILE_NAME).read_text(), "{corrupt")
 
 
 if __name__ == "__main__":
