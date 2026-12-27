@@ -51,6 +51,7 @@ SUPERVISOR_STORE_SCHEMA = "fleetkit.supervisor_receipts.v1"
 MAX_STORE_BYTES = 8 * 1024 * 1024
 MAX_QUARANTINE_ITEMS = 256
 MAX_ACKED_RECORDS = 512
+MAX_UNACKED_FETCH_PER_TICK = 4
 
 _ACTIVE_SUPERVISOR_LOCKS_GUARD = threading.Lock()
 _ACTIVE_SUPERVISOR_LOCKS: set[str] = set()
@@ -273,17 +274,170 @@ class SupervisorReceiptStore:
             doc = self._load()
             return [dict(q) for q in doc.get("quarantined", [])]
 
-    def record_quarantined(self, items: list[dict]) -> None:
+    def _quarantine_dir(self, quarantine_dir: Path | None = None) -> Path:
+        return Path(quarantine_dir) if quarantine_dir is not None else (self.path.parent / "exec-quarantine")
+
+    def _save_quarantine_raw(self, qdir: Path, supervisor_id: str, seq: int, raw_bytes: bytes) -> str:
+        qdir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(qdir, 0o700)
+        except OSError:
+            pass
+        safe_sup = "".join(ch if (ch.isalnum() or ch in "._-") else "_" for ch in (supervisor_id or "sup"))[:64] or "sup"
+        dest = qdir / f"{safe_sup}-seq-{int(seq)}.json"
+        if not dest.exists():
+            tmp = qdir / f".{dest.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(raw_bytes)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(tmp, dest)
+                try:
+                    os.chmod(dest, 0o600)
+                except OSError:
+                    pass
+            except Exception:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+        return str(dest)
+
+    def record_quarantined(
+        self,
+        items: list[dict],
+        *,
+        owner: str = "",
+        supervisor_id: str = "",
+        quarantine_dir: Path | None = None,
+    ) -> None:
         if not items:
             return
+        qdir = self._quarantine_dir(quarantine_dir)
         with _file_lock(self.path):
             doc = self._load()
             qlist = doc["quarantined"]
-            for item in items:
-                qlist.append(dict(item))
+            for raw_item in items:
+                item = {k: v for k, v in raw_item.items() if k != "raw_bytes"}
+                sup = str(item.get("supervisor_id") or supervisor_id or "").strip()
+                own = str(item.get("owner") or owner or "").strip()
+                seq = item.get("seq")
+                seq_int = int(seq) if isinstance(seq, int) and not isinstance(seq, bool) else 0
+                if sup:
+                    item["supervisor_id"] = sup
+                if own:
+                    item["owner"] = own
+                raw_b = raw_item.get("raw_bytes")
+                if isinstance(raw_b, (bytes, bytearray)) and seq_int > 0:
+                    item["raw_path"] = self._save_quarantine_raw(qdir, sup, seq_int, bytes(raw_b))
+                # Deduplicate by (supervisor_id, seq) when seq > 0, preserving alerted=True & existing raw_path.
+                replaced = False
+                if seq_int > 0:
+                    for idx, existing in enumerate(qlist):
+                        ex_sup = str(existing.get("supervisor_id") or "").strip()
+                        ex_seq = existing.get("seq")
+                        if ex_seq == seq_int and (ex_sup == sup or not ex_sup or not sup):
+                            merged = dict(existing)
+                            merged.update(item)
+                            if existing.get("alerted"):
+                                merged["alerted"] = True
+                            if existing.get("raw_path") and not item.get("raw_path"):
+                                merged["raw_path"] = existing["raw_path"]
+                            qlist[idx] = merged
+                            replaced = True
+                            break
+                if not replaced:
+                    item.setdefault("alerted", False)
+                    qlist.append(item)
             if len(qlist) > MAX_QUARANTINE_ITEMS:
                 doc["quarantined"] = qlist[-MAX_QUARANTINE_ITEMS:]
             self._save(doc)
+
+    def quarantined_seqs(self, supervisor_id: str) -> set[int]:
+        sup = str(supervisor_id or "").strip()
+        with _file_lock(self.path):
+            doc = self._load()
+            out: set[int] = set()
+            for q in doc.get("quarantined", []):
+                q_sup = str(q.get("supervisor_id") or "").strip()
+                q_seq = q.get("seq")
+                if isinstance(q_seq, int) and not isinstance(q_seq, bool) and q_seq > 0 and (q_sup == sup or not q_sup):
+                    out.add(q_seq)
+            return out
+
+    def unalerted_quarantined(self, supervisor_id: str) -> list[dict]:
+        sup = str(supervisor_id or "").strip()
+        with _file_lock(self.path):
+            doc = self._load()
+            out: list[dict] = []
+            for q in doc.get("quarantined", []):
+                q_sup = str(q.get("supervisor_id") or "").strip()
+                if (q_sup == sup or not q_sup) and not q.get("alerted"):
+                    out.append(dict(q))
+            out.sort(key=lambda e: int(e.get("seq") or 0))
+            return out
+
+    def mark_quarantined_alerted(self, supervisor_id: str, seq: int) -> None:
+        sup = str(supervisor_id or "").strip()
+        with _file_lock(self.path):
+            doc = self._load()
+            changed = False
+            for q in doc.get("quarantined", []):
+                q_sup = str(q.get("supervisor_id") or "").strip()
+                if q.get("seq") == int(seq) and (q_sup == sup or not q_sup):
+                    if not q.get("alerted"):
+                        q["alerted"] = True
+                        changed = True
+            if changed:
+                self._save(doc)
+
+    def clear_quarantined_seq(self, supervisor_id: str, seq: int) -> None:
+        sup = str(supervisor_id or "").strip()
+        with _file_lock(self.path):
+            doc = self._load()
+            before = doc.get("quarantined", [])
+            after = [
+                q for q in before
+                if not (q.get("seq") == int(seq) and (str(q.get("supervisor_id") or "").strip() in (sup, "")))
+            ]
+            if len(after) != len(before):
+                doc["quarantined"] = after
+                self._save(doc)
+
+    def try_rehydrate_quarantined(self, expected_owner: str, expected_supervisor_id: str) -> list[dict]:
+        """Re-check saved quarantine raw files against the current validator (e.g. after an upgrade).
+        Any receipt that now validates is persisted normally and cleared from quarantine."""
+        candidates = []
+        with _file_lock(self.path):
+            doc = self._load()
+            for q in doc.get("quarantined", []):
+                q_sup = str(q.get("supervisor_id") or "").strip()
+                raw_path = str(q.get("raw_path") or "").strip()
+                q_seq = q.get("seq")
+                if raw_path and isinstance(q_seq, int) and not isinstance(q_seq, bool) and q_seq > 0 and (q_sup == expected_supervisor_id or not q_sup):
+                    candidates.append((q_seq, Path(raw_path)))
+        promoted: list[dict] = []
+        for q_seq, path in sorted(candidates):
+            if not path.is_file():
+                continue
+            try:
+                raw = path.read_bytes()
+                parsed = parse_strict_json(raw)
+                rcpt = validate_result_receipt(parsed)
+                if int(rcpt["seq"]) != q_seq:
+                    continue
+                if rcpt["owner"] != expected_owner or rcpt["supervisor_id"] != expected_supervisor_id:
+                    continue
+            except (OSError, CodecError):
+                continue
+            validated, _ = self.persist_fetched_with_quarantine([rcpt], expected_owner, expected_supervisor_id)
+            if validated:
+                self.clear_quarantined_seq(expected_supervisor_id, q_seq)
+                promoted.extend(validated)
+        return promoted
 
     def persist_fetched_with_quarantine(
         self,
@@ -644,14 +798,19 @@ class SupervisorLoop:
                         acked_seqs.append(seq)
                 self.store.sync_remote_cursor(self.owner, self.supervisor_id, remote_last_acked)
 
-        # Step 1a: For incremental Queue/Blob transports, never re-fetch receipts already saved in
-        # SupervisorReceiptStore, and fetch at most 1 new receipt per tick (strictly in seq order) so
-        # any backlog size makes steady progress within the tick budget.
+        # Step 1a: Re-check any saved quarantined raw receipts first (e.g. after a codec upgrade).
+        self.store.try_rehydrate_quarantined(self.owner, self.supervisor_id)
+
+        # For incremental Queue/Blob transports, never re-fetch receipts already saved in
+        # SupervisorReceiptStore or already quarantined, and bound each pass to at most
+        # MAX_UNACKED_FETCH_PER_TICK new receipts so a long backlog past a quarantined receipt
+        # never re-downloads the whole queue.
         known_seqs = {
             int(e["receipt"]["seq"])
             for e in self.store.pending_entries(self.owner, self.supervisor_id)
             if isinstance(e.get("receipt"), dict) and "seq" in e["receipt"]
         }
+        q_seqs = self.store.quarantined_seqs(self.supervisor_id)
         next_needed_seq = self.store.last_acked_seq(self.owner, self.supervisor_id) + 1
         try:
             if getattr(self.transport, "_supports_incremental_fetch", False):
@@ -661,8 +820,8 @@ class SupervisorLoop:
                     fetched, fetch_quarantined = self.transport.fetch_pending_receipts_with_quarantine(
                         supervisor_id=self.supervisor_id,
                         after_seq=remote_last_acked,
-                        skip_seqs=known_seqs,
-                        max_fetch=1,
+                        skip_seqs=known_seqs | q_seqs,
+                        max_fetch=MAX_UNACKED_FETCH_PER_TICK,
                     )
             else:
                 fetched, fetch_quarantined = self.transport.fetch_pending_receipts_with_quarantine(
@@ -673,7 +832,11 @@ class SupervisorLoop:
             return self._summary(0, 0, acked_seqs, errors, current_gen, queued_acks=queued_acks)
 
         if fetch_quarantined:
-            self.store.record_quarantined(fetch_quarantined)
+            self.store.record_quarantined(
+                fetch_quarantined,
+                owner=self.owner,
+                supervisor_id=self.supervisor_id,
+            )
             errors.extend(item["error_code"] for item in fetch_quarantined)
 
         # Step 1: Persist valid receipts durably BEFORE any local delivery or remote ack.
@@ -725,23 +888,46 @@ class SupervisorLoop:
             acked_seqs.append(seq)
 
         # Step 3: Deliver and ack strictly contiguous unacked receipts (`last_acked_seq + 1`).
+        # When `next_seq` itself is quarantined (unreadable), continue bounded local delivery of
+        # later valid receipts so one bad receipt never hides later results, while holding ALL
+        # remote ACKs strictly in order (`>= next_seq` stays unacked until `next_seq` is settled).
         next_seq = self.store.last_acked_seq(self.owner, self.supervisor_id) + 1
         while True:
             entry = self.store.get_entry(self.owner, self.supervisor_id, next_seq)
             if entry is None or "receipt" not in entry:
-                higher = [e for e in self.store.pending_entries(self.owner, self.supervisor_id) if int(e["receipt"]["seq"]) > next_seq]
-                if higher:
-                    gap_seq = int(higher[0]["receipt"]["seq"])
-                    gap_dec = self.store.check_ack_with_kernel(
-                        owner=self.owner,
-                        supervisor_id=self.supervisor_id,
-                        seq=gap_seq,
-                        ack_gen=current_gen,
-                        active_supervisor_gen=current_gen,
-                        disposition="accepted",
-                    )
-                    if not gap_dec["acked"] and gap_dec["error_code"]:
-                        errors.append(gap_dec["error_code"])
+                active_q = self.store.quarantined_seqs(self.supervisor_id)
+                if next_seq in active_q:
+                    later_undelivered = [
+                        e for e in self.store.pending_entries(self.owner, self.supervisor_id)
+                        if int(e["receipt"]["seq"]) > next_seq and not e.get("local_disposition")
+                    ][:MAX_UNACKED_FETCH_PER_TICK]
+                    for later_entry in later_undelivered:
+                        lrcpt = later_entry["receipt"]
+                        lseq = int(lrcpt["seq"])
+                        ldisp = str(self.deliver_fn(dict(lrcpt)) or "").strip()
+                        if not ldisp:
+                            continue
+                        if ldisp not in ACK_DISPOSITIONS:
+                            raise CodecError(
+                                "invalid_delivery_disposition",
+                                f"deliver_fn returned invalid disposition {ldisp!r} for seq={lseq} work_id={lrcpt.get('work_id')!r}; expected one of {sorted(ACK_DISPOSITIONS)}",
+                            )
+                        self.store.record_local_delivery(self.owner, self.supervisor_id, lseq, ldisp)
+                        delivered_count += 1
+                else:
+                    higher = [e for e in self.store.pending_entries(self.owner, self.supervisor_id) if int(e["receipt"]["seq"]) > next_seq]
+                    if higher:
+                        gap_seq = int(higher[0]["receipt"]["seq"])
+                        gap_dec = self.store.check_ack_with_kernel(
+                            owner=self.owner,
+                            supervisor_id=self.supervisor_id,
+                            seq=gap_seq,
+                            ack_gen=current_gen,
+                            active_supervisor_gen=current_gen,
+                            disposition="accepted",
+                        )
+                        if not gap_dec["acked"] and gap_dec["error_code"]:
+                            errors.append(gap_dec["error_code"])
                 break
 
             rcpt = entry["receipt"]

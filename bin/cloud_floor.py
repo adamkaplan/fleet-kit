@@ -5235,20 +5235,82 @@ class ExecSupervisorRunner:
                 return {"enabled": True, "disabled": True, "error": "invalid_delivery_disposition", "delivered": 0, "acked": []}
             return {"enabled": True, "error": err_code, "delivered": 0, "acked": []}
 
-        # Rate-limited diagnostic whenever a tick ends with 0 progress despite waiting results.
+        # One-time quarantine alerts (surviving restarts): notify matched requester AND cos once
+        # about each unreadable receipt (job if readable, seq, reason, raw file path; never "delivered"/"landed").
+        try:
+            unalerted_q = receipt_store.unalerted_quarantined(self.supervisor_id)
+        except Exception:
+            unalerted_q = []
+        def _find_record_by_work_id(wid):
+            if not wid:
+                return None
+            cdir = os.path.join(self.state_dir, "cloud")
+            if not os.path.isdir(cdir):
+                return None
+            for fname in sorted(os.listdir(cdir)):
+                if not fname.endswith(".json"):
+                    continue
+                try:
+                    rec_obj = json.loads(Path(cdir, fname).read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                if isinstance(rec_obj, dict) and str(rec_obj.get("work_id") or "").strip() == wid:
+                    return rec_obj
+            return None
+
+        if unalerted_q and (use_cluster_relay or (engine is not None and hasattr(engine, "send"))):
+            for q_item in unalerted_q:
+                q_seq = int(q_item.get("seq") or 0)
+                q_err = scrub(str(q_item.get("error_code") or "invalid_receipt"), 80)
+                q_wid = scrub(str(q_item.get("work_id") or "").strip(), 80)
+                q_path = str(q_item.get("raw_path") or "").strip()
+                q_rec = _find_record_by_work_id(q_wid) if q_wid else None
+                q_worker = str(q_rec.get("worker") or "").strip() if isinstance(q_rec, dict) else ""
+                q_issue = q_rec.get("issue") if isinstance(q_rec, dict) else None
+                q_repo = str(q_rec.get("repo") or "").strip() if isinstance(q_rec, dict) else ""
+                q_req = str(q_rec.get("reports_to") or "").strip() if isinstance(q_rec, dict) else ""
+                job_desc = ("worker=%s work_id=%s" % (q_worker, q_wid)) if (q_worker and q_wid) else (("work_id=%s" % q_wid) if q_wid else "work_id=unreadable")
+                path_desc = (" raw=%s" % q_path) if q_path else ""
+                q_msg = (
+                    "[exec_supervisor quarantine] unreadable receipt seq=%d (%s, reason=%s);%s "
+                    "ACK held until settled (later results still processed)."
+                    % (q_seq, job_desc, q_err, path_desc)
+                )
+                targets = []
+                if q_req and q_req != cos_agent:
+                    targets.append((q_req, "q:%s:%d:req" % (self.supervisor_id, q_seq)))
+                targets.append((cos_agent, "q:%s:%d:cos" % (self.supervisor_id, q_seq)))
+                sent_any = False
+                for tgt, dkey in targets:
+                    try:
+                        if _send_and_confirm(tgt, q_msg, q_issue, q_repo, dedup_key=dkey):
+                            sent_any = True
+                    except Exception:
+                        pass
+                if sent_any and q_seq > 0:
+                    try:
+                        receipt_store.mark_quarantined_alerted(self.supervisor_id, q_seq)
+                    except Exception:
+                        pass
+
+        # Rate-limited diagnostic whenever a tick ends with 0 progress despite waiting or quarantined results.
         if (
             int(summary.get("delivered") or 0) == 0
             and not (summary.get("acked") or [])
             and not (summary.get("queued_acks") or [])
-            and not (summary.get("errors") or [])
         ):
             try:
                 waiting = receipt_store.pending_entries(self.owner, self.supervisor_id)
             except Exception:
                 waiting = []
-            if waiting or int(summary.get("fetched") or 0) > 0:
+            try:
+                q_waiting = receipt_store.quarantined_seqs(self.supervisor_id)
+            except Exception:
+                q_waiting = set()
+            if waiting or q_waiting or int(summary.get("fetched") or 0) > 0:
                 next_seq_wait = receipt_store.last_acked_seq(self.owner, self.supervisor_id) + 1
-                self._log_no_progress_rate_limited(next_seq_wait, no_progress_reason[0] or "no_contiguous_next_seq")
+                err_tag = ("quarantined:" + ",".join(str(e) for e in (summary.get("errors") or [])[:2])) if (next_seq_wait in q_waiting or (summary.get("errors") or [])) else ""
+                self._log_no_progress_rate_limited(next_seq_wait, no_progress_reason[0] or err_tag or "no_contiguous_next_seq")
 
         # Step 2: Pending artifact retries come AFTER new wakes, at most ONE per tick,
         # guarded per entry so damaged fields or kernel/network/disk errors never raise out of tick().

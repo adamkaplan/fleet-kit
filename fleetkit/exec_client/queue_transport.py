@@ -739,12 +739,21 @@ class ExecQueueBlobTransport:
                     raise CodecError("invalid_ack_sequence", "receipt seq does not match blob path seq")
                 valid.append(rcpt)
             except CodecError as err:
+                wid, rid = "", ""
+                try:
+                    j = json.loads(raw.decode("utf-8", errors="replace"))
+                    if isinstance(j, dict):
+                        wid = str(j.get("work_id") or "")[:64]
+                        rid = str(j.get("result_id") or "")[:64]
+                except Exception:
+                    pass
                 quarantined.append({
                     "index": idx,
                     "error_code": err.code,
                     "seq": seq,
-                    "result_id": "",
-                    "work_id": "",
+                    "result_id": rid,
+                    "work_id": wid,
+                    "raw_bytes": raw,
                 })
         valid.sort(key=lambda r: int(r["seq"]))
         return valid, quarantined
