@@ -590,7 +590,6 @@ class TestSharedWaitingStateV1(unittest.TestCase):
         from tests.switchboard.support.core import sb
         cloud_floor = sb.load_module("cloud_worker").bind(vars(sb)).cloud_floor
         from fleetkit.exec_client.queue_transport import ExecQueueBlobTransport
-        from tools import wait_answer as wait_answer_cli
 
         blobs: dict[str, bytes] = {}
         queue_messages: list[dict] = []
@@ -772,7 +771,7 @@ class TestSharedWaitingStateV1(unittest.TestCase):
                             cause="trunk_contention",
                             occurrence=1,
                             epoch=2,
-                            status="open_auto",
+                            status="open_promoted",
                             wake_at=defer_until,
                             candidate_expires_at=defer_until + 86400,
                             candidate_sha="b" * 40,
@@ -783,13 +782,20 @@ class TestSharedWaitingStateV1(unittest.TestCase):
                             evidence={"error_code": "trunk_contention", "rounds_used": 2, "artifact_ref": ""},
                         )
                         blobs[f"waits/{sup_id}/{ev_req['wait_id']}.json"] = json.dumps(ev_req_e2).encode("utf-8")
+                        # Before wake_at: held (0 new notices, no re-opened question yet)
                         runner.tick(engine=eng)
                         self.assertEqual(len(sent_log), 1)
+                        # After wake_at: question comes back and notifies once!
+                        with unittest.mock.patch("time.time", return_value=float(defer_until + 5)):
+                            runner.tick(engine=eng)
+                        self.assertEqual(len(sent_log), 2)
+                        self.assertEqual(sent_log[1][0], "widget-lead")
+                        self.assertIsNotNone(runner._wait_store().get_wait(ev_req["wait_id"])["open_question"])
 
                         env_prod = dict(env_stg, CW_FLOOR_ENVIRONMENT="production")
                         buf_prod = io.StringIO()
                         with redirect_stdout(buf_prod):
-                            rc_prod = wait_answer_cli.main(
+                            rc_prod = cloud_floor.cmd_wait_answer(
                                 [
                                     "--state-dir", str(state_dir),
                                     "--wait-id", ev_owner["wait_id"],
@@ -805,7 +811,7 @@ class TestSharedWaitingStateV1(unittest.TestCase):
 
                         buf_stg = io.StringIO()
                         with redirect_stdout(buf_stg):
-                            rc_stg = wait_answer_cli.main(
+                            rc_stg = cloud_floor.cmd_wait_answer(
                                 [
                                     "--state-dir", str(state_dir),
                                     "--wait-id", ev_owner["wait_id"],

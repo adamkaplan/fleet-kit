@@ -5203,8 +5203,12 @@ class ExecSupervisorRunner:
             try:
                 if rcpt.get("work_id"):
                     self._wait_store().close_waits_for_work(str(rcpt.get("work_id")), reason=f"terminal_{state}")
-            except Exception:
-                pass
+            except Exception as err:
+                print(
+                    "exec_supervisor: failed to close waits for %s (%s)"
+                    % (scrub(rcpt.get("work_id"), 48), scrub(type(err).__name__, 40)),
+                    file=sys.stderr,
+                )
             return disp
 
         # Step 1: New wakes ALWAYS go first!
@@ -6393,6 +6397,43 @@ def queue_pane_resume_command(state, agent, reason):
     state.setdefault("pane_commands", []).append(cmd)
     state.setdefault("pane_outbox", []).append(cmd)
     return cmd
+
+
+def cmd_wait_answer(argv=None, *, exec_transport=None, env=None):
+    """Subcommand on `bin/cloud_floor.py` (`wait-answer`) to answer an open `workspec.wait.v1` question."""
+    import argparse
+    import uuid
+    ap = argparse.ArgumentParser(prog="cloud_floor.py wait-answer", description="Answer an open workspec.wait.v1 question.")
+    ap.add_argument("--state-dir", required=True)
+    ap.add_argument("--wait-id", required=True)
+    ap.add_argument("--disposition", required=True, choices=["retry", "cancel", "reject", "dated_not_now", "clarify"])
+    ap.add_argument("--carrier", required=True, choices=["person", "requester"])
+    ap.add_argument("--answer-id", default="")
+    ap.add_argument("--wake-at", type=int, default=0)
+    ap.add_argument("--simulated", action="store_true")
+    args = ap.parse_args(argv)
+    eff_env = dict(os.environ if env is None else env)
+    runner = ExecSupervisorRunner(args.state_dir, env=eff_env)
+    payload = {"wake_at": int(args.wake_at)} if args.disposition == "dated_not_now" else {}
+    ans_id = args.answer_id.strip() or f"ans_{uuid.uuid4().hex[:16]}"
+    res = runner.answer_wait(
+        args.wait_id,
+        disposition=args.disposition,
+        carrier=args.carrier,
+        answer_id=ans_id,
+        simulated=bool(args.simulated),
+        payload=payload,
+        exec_transport=exec_transport,
+    )
+    print(json.dumps(res, sort_keys=True))
+    return 0 if res.get("accepted") else 1
+
+
+if __name__ == "__main__":
+    if len(sys.argv) >= 2 and sys.argv[1] == "wait-answer":
+        raise SystemExit(cmd_wait_answer(sys.argv[2:]))
+    print("usage: cloud_floor.py wait-answer --state-dir DIR --wait-id ID --disposition DISP --carrier CARRIER", file=sys.stderr)
+    raise SystemExit(2)
 if __name__ == "__main__":
     import sys as _sys
     _args = _sys.argv[1:]
