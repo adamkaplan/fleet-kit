@@ -1,0 +1,76 @@
+{
+  "description": "Shared workspec.result.artifact.v1 contract fixtures tested by both execution backend and FleetKit.",
+  "report_md_utf8": "# Quarterly Verification Summary\n\nAll required checks passed against the pinned sources.\n",
+  "delivered": {
+    "schema": "workspec.result.artifact.v1",
+    "seq": 101,
+    "work_id": "wrk_pass4_example_001",
+    "result_id": "res_pass4_example_001",
+    "operation_id": "op_pass4_example_001",
+    "idempotency_key": "idem_pass4_example_001",
+    "owner": "acme-widget-acceptance",
+    "supervisor_id": "sup-laptop-main",
+    "supervisor_generation": 1,
+    "origin": "direct",
+    "parent_work_id": "",
+    "client_label": "mnd-pass4-stg-1.v1",
+    "consumed": true,
+    "acked": false,
+    "ack_disposition": "",
+    "ack_generation": 0,
+    "terminal_state": "delivered",
+    "proof": {
+      "requirement": "artifact_verified",
+      "satisfied": true,
+      "candidate_sha256": "260f6ef4c968f81bfbd3b7fde0d1b9249b804dc213eb45f1c5824f6740e39ca5",
+      "sources_sha256": "0ba268f0e6511eb2093a2f0890c928ea4f66f705c57a5fff112faf2f72b356e7",
+      "round_num": 1
+    },
+    "artifacts": [
+      {
+        "name": "report.md",
+        "sha256": "7dd64bf5b351d40e8a680a9b681d8553f60b8f7fe3ac92e2b2779f96906a5455",
+        "bytes": 89,
+        "blob_ref": "wrk_pass4_example_001/round-1/report.md"
+      }
+    ],
+    "optional_outcomes": [
+      {
+        "check_id": "style_opt",
+        "status": "passed"
+      }
+    ],
+    "summary": "delivered: verified artifact (1 file, 0 git tokens, 0 land calls)",
+    "error_code": ""
+  },
+  "failed": {
+    "schema": "workspec.result.artifact.v1",
+    "seq": 102,
+    "work_id": "wrk_pass4_example_002",
+    "result_id": "res_pass4_example_002",
+    "operation_id": "op_pass4_example_002",
+    "idempotency_key": "idem_pass4_example_002",
+    "owner": "acme-widget-acceptance",
+    "supervisor_id": "sup-laptop-main",
+    "supervisor_generation": 1,
+    "origin": "direct",
+    "parent_work_id": "",
+    "client_label": "mnd-pass4-stg-2.v1",
+    "consumed": true,
+    "acked": false,
+    "ack_disposition": "",
+    "ack_generation": 0,
+    "terminal_state": "failed",
+    "proof": {
+      "requirement": "artifact_verified",
+      "satisfied": false,
+      "candidate_sha256": "",
+      "sources_sha256": "0ba268f0e6511eb2093a2f0890c928ea4f66f705c57a5fff112faf2f72b356e7",
+      "round_num": 1
+    },
+    "artifacts": [],
+    "optional_outcomes": [],
+    "summary": "refused: required_check_failed (fact_check)",
+    "error_code": "required_check_failed"
+  }
+}

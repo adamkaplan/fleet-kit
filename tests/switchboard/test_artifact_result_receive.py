@@ -416,6 +416,47 @@ class TestArtifactResultReceive(unittest.TestCase):
                 validate_result_receipt(bad)
             self.assertEqual(ctx.exception.code, "proof_missing_or_invalid")
 
+    def test_shared_artifact_receipt_examples_fixture(self) -> None:
+        from fleetkit.exec_client.codec import validate_result_receipt
+
+        fixture_path = Path(__file__).resolve().parent / "fixtures" / "artifact_receipt_examples.json"
+        fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+        report_bytes = fixture["report_md_utf8"].encode("utf-8")
+        self.assertEqual(len(report_bytes), 89)
+
+        delivered = validate_result_receipt(fixture["delivered"])
+        failed = validate_result_receipt(fixture["failed"])
+        self.assertEqual(delivered["terminal_state"], "delivered")
+        self.assertEqual(failed["terminal_state"], "failed")
+        self.assertEqual(
+            delivered["proof"]["candidate_sha256"],
+            "260f6ef4c968f81bfbd3b7fde0d1b9249b804dc213eb45f1c5824f6740e39ca5",
+        )
+        self.assertEqual(_sha(report_bytes), delivered["artifacts"][0]["sha256"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            tr = _FakeArtifactQueueTransport(
+                [delivered],
+                {delivered["artifacts"][0]["blob_ref"]: report_bytes},
+            )
+            rec = {
+                "work_id": delivered["work_id"],
+                "worker_name": "acme-shared-ex",
+                "reports_to": "widget-lead",
+                "issue_number": 619,
+                "repo": "acme-org/widget-asks",
+            }
+            res, sent = self._run_supervisor_tick(state, tr, rec)
+            self.assertEqual(res["delivered"], 1)
+            self.assertEqual(tr.acked[0]["disposition"], "accepted")
+            saved = state / "exec-results" / delivered["result_id"] / "report.md"
+            self.assertEqual(saved.read_bytes(), report_bytes)
+            req_msgs = [m for m in sent if m["to"] == "widget-lead"]
+            self.assertEqual(len(req_msgs), 1)
+            self.assertIn("delivered, verified artifact", req_msgs[0]["text"])
+            self.assertNotIn("landed", req_msgs[0]["text"].lower())
+
 
 if __name__ == "__main__":
     unittest.main()
