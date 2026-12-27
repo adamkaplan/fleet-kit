@@ -56,7 +56,7 @@ def _load_cf():
     sb_loader = importlib.machinery.SourceFileLoader("sb_multi_art", str(REPO / "bin/fleet-switchboard"))
     sb_mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("sb_multi_art", sb_loader))
     sb_loader.exec_module(sb_mod)
-    return sb_mod.load_module("cloud_floor")
+    return sb_mod.load_module("cloud_worker").bind(vars(sb_mod)).cloud_floor
 
 
 class _MockArtifactBlobServer:
