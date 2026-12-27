@@ -518,6 +518,9 @@ class TestOwedDutyAndBoundedWait(unittest.TestCase):
             v2_sent: list[tuple[str, str]] = []
 
             class _FakeV2:
+                def session_active(self):
+                    return {}
+
                 def message_list(self, sid, limit=50, type=None):
                     return []
 
@@ -527,7 +530,7 @@ class TestOwedDutyAndBoundedWait(unittest.TestCase):
                 def inbox_list(self, sid):
                     return []
 
-                def synthetic(self, sid, text, **kw):
+                def synthetic(self, sid, text, *args, **kw):
                     v2_sent.append((sid, text))
                     return {"id": f"msg_{len(v2_sent)}"}
 
