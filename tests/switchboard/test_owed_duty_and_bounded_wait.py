@@ -85,11 +85,11 @@ class TestOwedDutyAndBoundedWait(unittest.TestCase):
             (state / "registry.json").write_text(json.dumps({"entries": {"post-beta": {"session": "ses_1"}}}))
             (state / "cloud" / "w-beta.json").write_text(json.dumps({
                 "worker": "w-beta", "backend": "floor", "exec_transport": "queue",
-                "work_id": "wrk_beta_1", "reports_to": "post-beta", "issue": 42, "repo": "acme/api",
+                "work_id": "wrk_0123456789abcdef01234567", "reports_to": "post-beta", "issue": 42, "repo": "acme/api",
             }))
             rcpt = {
-                "schema": "workspec.result.v1", "seq": 1, "work_id": "wrk_beta_1", "result_id": "res_beta_1",
-                "operation_id": "op_beta", "idempotency_key": "idem_beta", "owner": "acme-owner",
+                "schema": "workspec.result.v1", "seq": 1, "work_id": "wrk_0123456789abcdef01234567", "result_id": "res_0123456789abcdef01234567",
+                "operation_id": "op_0123456789abcdef", "idempotency_key": "idem_beta_1", "owner": "acme-owner",
                 "supervisor_id": "sup-acme-main", "supervisor_generation": 1, "origin": "direct",
                 "parent_work_id": "", "client_label": "coder", "consumed": True, "acked": False,
                 "ack_disposition": "", "ack_generation": 0, "terminal_state": "done", "error_code": "",
