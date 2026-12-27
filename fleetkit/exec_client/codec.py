@@ -1002,3 +1002,171 @@ def validate_cancel_response(obj: object) -> dict:
             raise CodecError("missing_required_field", "missing error_code in reject cancel response")
         return {"decision": "reject", "error_code": err}
     raise CodecError("invalid_state_transition", "invalid decision in cancel response")
+
+
+OBJECTIVE_CHECK_SCHEMA = "workspec.objective_check.v1"
+_OBJECTIVE_CHECK_KEYS = frozenset({
+    "schema",
+    "coding_work_id",
+    "command",
+    "timeout_seconds",
+    "check_files",
+    "spec_sha256",
+})
+_OBJECTIVE_CHECK_FILE_KEYS = frozenset({"path", "sha256", "bytes", "content_b64"})
+_OBJECTIVE_CHECK_WORK_ID_RE = re.compile(r"^wrk_[0-9a-f]{24,64}$")
+_OBJECTIVE_CHECK_PATH_RE = re.compile(r"^[A-Za-z0-9._/-]{1,128}$")
+_OBJECTIVE_CHECK_MAX_COMMAND = 4096
+_OBJECTIVE_CHECK_MAX_TIMEOUT_S = 600
+_OBJECTIVE_CHECK_MAX_FILES = 16
+_OBJECTIVE_CHECK_MAX_FILE_BYTES = 24576
+_OBJECTIVE_CHECK_MAX_TOTAL_BYTES = 24576
+# Azure Storage Queue caps messages at 64 KiB after queue-level base64 (~48 KiB raw);
+# cap the complete serialized JSON message (including base64 check_files & envelope headroom) at 32 KiB.
+OBJECTIVE_CHECK_MAX_MESSAGE_BYTES = 32768
+
+
+def _objective_check_spec_sha256(body_without_hash: dict) -> str:
+    canonical = json.dumps(body_without_hash, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def _validate_objective_check_path(raw_path: object) -> str:
+    if not isinstance(raw_path, str) or not _OBJECTIVE_CHECK_PATH_RE.fullmatch(raw_path):
+        raise CodecError("invalid_check_file_path", "check_files.path must be a safe relative path (1..128 chars)")
+    if raw_path.startswith("/") or raw_path.endswith("/") or "//" in raw_path:
+        raise CodecError("invalid_check_file_path", "check_files.path must be a normalized relative path")
+    parts = raw_path.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        raise CodecError("invalid_check_file_path", "check_files.path must not contain '.' or '..' segments")
+    return raw_path
+
+
+def build_objective_check_spec(
+    coding_work_id: str,
+    command: str,
+    *,
+    timeout_seconds: int = 300,
+    check_files: list[tuple[str, bytes]] | tuple[tuple[str, bytes], ...] = (),
+) -> dict:
+    """Build and strictly validate a closed `workspec.objective_check.v1` message."""
+    import base64
+
+    encoded_files = []
+    for rel_path, raw_bytes in check_files:
+        if not isinstance(raw_bytes, (bytes, bytearray)):
+            raise CodecError("invalid_check_file_digest", "check_files content must be bytes")
+        data = bytes(raw_bytes)
+        encoded_files.append({
+            "path": _validate_objective_check_path(rel_path),
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "bytes": len(data),
+            "content_b64": base64.b64encode(data).decode("ascii"),
+        })
+    body = {
+        "schema": OBJECTIVE_CHECK_SCHEMA,
+        "coding_work_id": coding_work_id,
+        "command": command,
+        "timeout_seconds": timeout_seconds,
+        "check_files": encoded_files,
+    }
+    body["spec_sha256"] = _objective_check_spec_sha256(body)
+    return validate_objective_check_spec(body)
+
+
+def validate_objective_check_spec(obj: object) -> dict:
+    """Strictly validate a closed `workspec.objective_check.v1` message (shared by FleetKit & Floor)."""
+    import base64
+
+    if not isinstance(obj, dict):
+        raise CodecError("missing_required_field", "objective check spec must be a JSON object")
+    keys = set(obj.keys())
+    extra = keys - _OBJECTIVE_CHECK_KEYS
+    if extra:
+        raise CodecError("unknown_field", f"unknown field(s) in {OBJECTIVE_CHECK_SCHEMA}: {sorted(extra)}")
+    missing = _OBJECTIVE_CHECK_KEYS - keys
+    if missing:
+        raise CodecError("missing_required_field", f"missing field(s) in {OBJECTIVE_CHECK_SCHEMA}: {sorted(missing)}")
+
+    if obj["schema"] != OBJECTIVE_CHECK_SCHEMA:
+        raise CodecError("invalid_schema", f"schema must be {OBJECTIVE_CHECK_SCHEMA!r}")
+
+    coding_work_id = obj["coding_work_id"]
+    if not isinstance(coding_work_id, str) or not _OBJECTIVE_CHECK_WORK_ID_RE.fullmatch(coding_work_id):
+        raise CodecError("invalid_work_id", "coding_work_id must match wrk_<24..64 hex>")
+
+    command = obj["command"]
+    if not isinstance(command, str) or not command.strip() or len(command) > _OBJECTIVE_CHECK_MAX_COMMAND or "\x00" in command:
+        raise CodecError("invalid_command", "command must be a non-empty string (<=4096 chars, no NUL)")
+
+    timeout_seconds = obj["timeout_seconds"]
+    if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, int) or not (1 <= timeout_seconds <= _OBJECTIVE_CHECK_MAX_TIMEOUT_S):
+        raise CodecError("invalid_timeout", f"timeout_seconds must be an integer in 1..{_OBJECTIVE_CHECK_MAX_TIMEOUT_S}")
+
+    raw_files = obj["check_files"]
+    if not isinstance(raw_files, list) or len(raw_files) > _OBJECTIVE_CHECK_MAX_FILES:
+        raise CodecError("invalid_check_file_path", f"check_files must be a list of at most {_OBJECTIVE_CHECK_MAX_FILES} items")
+
+    seen_paths: set[str] = set()
+    total_bytes = 0
+    clean_files: list[dict] = []
+    for entry in raw_files:
+        if not isinstance(entry, dict):
+            raise CodecError("invalid_check_file_digest", "check_files item must be a JSON object")
+        ekeys = set(entry.keys())
+        if ekeys - _OBJECTIVE_CHECK_FILE_KEYS:
+            raise CodecError("unknown_field", f"unknown field(s) in check_files item: {sorted(ekeys - _OBJECTIVE_CHECK_FILE_KEYS)}")
+        if _OBJECTIVE_CHECK_FILE_KEYS - ekeys:
+            raise CodecError("missing_required_field", f"missing field(s) in check_files item: {sorted(_OBJECTIVE_CHECK_FILE_KEYS - ekeys)}")
+        rel_path = _validate_objective_check_path(entry["path"])
+        if rel_path in seen_paths:
+            raise CodecError("invalid_check_file_path", f"duplicate check_files path: {rel_path}")
+        seen_paths.add(rel_path)
+
+        fbytes = entry["bytes"]
+        if isinstance(fbytes, bool) or not isinstance(fbytes, int) or not (0 <= fbytes <= _OBJECTIVE_CHECK_MAX_FILE_BYTES):
+            raise CodecError("invalid_check_file_digest", f"check_files.bytes out of range for {rel_path}")
+        fsha = entry["sha256"]
+        if not isinstance(fsha, str) or not _SHA256_RE.fullmatch(fsha):
+            raise CodecError("invalid_check_file_digest", f"check_files.sha256 invalid for {rel_path}")
+        fb64 = entry["content_b64"]
+        if not isinstance(fb64, str):
+            raise CodecError("invalid_check_file_digest", f"check_files.content_b64 must be string for {rel_path}")
+        try:
+            decoded = base64.b64decode(fb64.encode("ascii"), validate=True)
+        except Exception as err:
+            raise CodecError("invalid_check_file_digest", f"check_files.content_b64 invalid base64 for {rel_path}") from err
+        if len(decoded) != fbytes or hashlib.sha256(decoded).hexdigest() != fsha:
+            raise CodecError("invalid_check_file_digest", f"check_files digest/length mismatch for {rel_path}")
+        total_bytes += len(decoded)
+        if total_bytes > _OBJECTIVE_CHECK_MAX_TOTAL_BYTES:
+            raise CodecError("invalid_check_file_digest", f"check_files total bytes exceeds {_OBJECTIVE_CHECK_MAX_TOTAL_BYTES}")
+        clean_files.append({
+            "path": rel_path,
+            "sha256": fsha,
+            "bytes": fbytes,
+            "content_b64": fb64,
+        })
+
+    spec_sha = obj["spec_sha256"]
+    if not isinstance(spec_sha, str) or not _SHA256_RE.fullmatch(spec_sha):
+        raise CodecError("invalid_spec_digest", "spec_sha256 must be 64 lowercase hex chars")
+    body_without_hash = {
+        "schema": OBJECTIVE_CHECK_SCHEMA,
+        "coding_work_id": coding_work_id,
+        "command": command,
+        "timeout_seconds": timeout_seconds,
+        "check_files": clean_files,
+    }
+    expected_sha = _objective_check_spec_sha256(body_without_hash)
+    if spec_sha != expected_sha:
+        raise CodecError("invalid_spec_digest", "spec_sha256 does not match canonical payload")
+
+    full_doc = dict(body_without_hash, spec_sha256=spec_sha)
+    serialized_bytes = len(json.dumps(full_doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+    if serialized_bytes > OBJECTIVE_CHECK_MAX_MESSAGE_BYTES:
+        raise CodecError(
+            "message_too_large",
+            f"serialized {OBJECTIVE_CHECK_SCHEMA} message is {serialized_bytes} bytes (max {OBJECTIVE_CHECK_MAX_MESSAGE_BYTES} for queue delivery)",
+        )
+    return full_doc
