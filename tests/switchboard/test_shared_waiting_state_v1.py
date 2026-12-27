@@ -826,7 +826,40 @@ class TestSharedWaitingStateV1(unittest.TestCase):
                         self.assertTrue(json.loads(buf_stg.getvalue())["queued"])
                         self.assertEqual(runner._wait_store().principal_inbox_items(), [])
 
-                        runner._wait_store().close_waits_for_work(wid_req, reason="terminal_done")
+                        # Item 3: Real terminal receipt for wid_req arrives via Blob -> real runner.tick() closes wait & inbox (NO direct close_waits_for_work call!)
+                        from fleetkit.exec_client.codec import blob_receipt_path
+                        term_rcpt = {
+                            "schema": "workspec.result.v1",
+                            "seq": 1,
+                            "work_id": wid_req,
+                            "result_id": compute_result_id(wid_req, 1, "done", "c" * 64),
+                            "operation_id": "op_term_req1",
+                            "idempotency_key": "idem_term_req1",
+                            "owner": "owner-a",
+                            "supervisor_id": sup_id,
+                            "supervisor_generation": 1,
+                            "origin": "direct",
+                            "parent_work_id": "",
+                            "client_label": "w-req",
+                            "consumed": True,
+                            "summary": "Landed cleanly on main",
+                            "error_code": "",
+                            "terminal_state": "done",
+                            "resolved_rev": "c" * 40,
+                            "proof": {
+                                "requirement": "landed_commit",
+                                "satisfied": True,
+                                "evidence_sha256": "c" * 64,
+                                "landed_sha": "c" * 40,
+                            },
+                            "artifacts": [],
+                        }
+                        blobs[blob_receipt_path(sup_id, 1)] = json.dumps(term_rcpt).encode("utf-8")
+                        tick_term = runner.tick(engine=eng)
+                        self.assertEqual(tick_term.get("delivered"), 1)
+                        self.assertEqual(runner._wait_store().get_wait(ev_req["wait_id"])["status"], "closed")
+                        self.assertEqual(runner._wait_store().open_questions(), [])
+                        self.assertEqual(runner._wait_store().principal_inbox_items(), [])
                         r_closed = runner.answer_wait(
                             ev_req["wait_id"],
                             disposition="cancel",
@@ -842,6 +875,27 @@ class TestSharedWaitingStateV1(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_cloud_floor_cli_subprocess_supports_pane_relay_wait_answer_and_rejects_unknown(self) -> None:
+        """Start `bin/cloud_floor.py` as a REAL subprocess with `pane-relay`, `wait-answer`, and an unknown subcommand."""
+        import subprocess
+        import sys
+        script = str(Path(__file__).resolve().parents[2] / "bin" / "cloud_floor.py")
+
+        # 1) pane-relay branch is STILL reached (missing --kit-root value hits pane-relay's own validation, not wait-answer!)
+        p_relay = subprocess.run([sys.executable, script, "pane-relay", "--kit-root"], capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(p_relay.returncode, 0)
+        self.assertIn("--kit-root needs a value", p_relay.stderr + p_relay.stdout)
+
+        # 2) wait-answer branch works as a real subprocess
+        p_wait = subprocess.run([sys.executable, script, "wait-answer", "--help"], capture_output=True, text=True, timeout=15)
+        self.assertEqual(p_wait.returncode, 0)
+        self.assertIn("--wait-id", p_wait.stdout)
+
+        # 3) unknown subcommand fails with usage
+        p_unk = subprocess.run([sys.executable, script, "unknown-subcmd"], capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(p_unk.returncode, 0)
+        self.assertIn("usage: cloud_floor.py", p_unk.stderr + p_unk.stdout)
 
 
 if __name__ == "__main__":

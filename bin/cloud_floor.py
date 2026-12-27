@@ -6431,15 +6431,12 @@ def cmd_wait_answer(argv=None, *, exec_transport=None, env=None):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) >= 2 and sys.argv[1] == "wait-answer":
-        raise SystemExit(cmd_wait_answer(sys.argv[2:]))
-    print("usage: cloud_floor.py wait-answer --state-dir DIR --wait-id ID --disposition DISP --carrier CARRIER", file=sys.stderr)
-    raise SystemExit(2)
-if __name__ == "__main__":
     import sys as _sys
     _args = _sys.argv[1:]
+    if _args[:1] == ["wait-answer"]:
+        raise SystemExit(cmd_wait_answer(_args[1:]))
     if _args[:1] != ["pane-relay"]:
-        raise SystemExit("usage: cloud_floor.py pane-relay --kit-root DIR --state-dir DIR")
+        raise SystemExit("usage: cloud_floor.py <pane-relay|wait-answer> ...")
     _kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
     for _flag in ("--kit-root", "--state-dir"):
         if _flag in _args:
