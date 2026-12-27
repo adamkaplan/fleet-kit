@@ -231,8 +231,11 @@ class TestQuarantineNoHeadOfLineBlock(unittest.TestCase):
             # Tick 1: n (seq=1) quarantined -> raw bytes saved (0o600), req-bad + cos alerted ONCE;
             #         n+1 (seq=2) delivered to req-good ONCE; ZERO ACKs sent (last_acked_seq == 0).
             runner1 = self.cf.ExecSupervisorRunner(state_dir=state, env=self._env())
-            with mock.patch("fleetkit.exec_client.floor_adapter.build_exec_transport", return_value=tr):
-                res1 = runner1.tick(engine=_FakeEngine())
+            try:
+                with mock.patch("fleetkit.exec_client.floor_adapter.build_exec_transport", return_value=tr):
+                    res1 = runner1.tick(engine=_FakeEngine())
+            finally:
+                runner1.close()
 
             self.assertEqual(res1["delivered"], 1)
             self.assertEqual(tr.acked, [])
@@ -271,11 +274,15 @@ class TestQuarantineNoHeadOfLineBlock(unittest.TestCase):
             sent.clear()
             runner2 = self.cf.ExecSupervisorRunner(state_dir=state, env=self._env())
             err_buf = io.StringIO()
-            with (
-                mock.patch("fleetkit.exec_client.floor_adapter.build_exec_transport", return_value=tr),
-                redirect_stderr(err_buf),
-            ):
-                res2 = runner2.tick(engine=_FakeEngine())
+            try:
+                with (
+                    mock.patch("fleetkit.exec_client.floor_adapter.build_exec_transport", return_value=tr),
+                    redirect_stderr(err_buf),
+                ):
+                    res2 = runner2.tick(engine=_FakeEngine())
+            finally:
+                runner2.close()
+            self.assertNotIn("skipped", res2)
             self.assertEqual(res2["delivered"], 0)
             self.assertEqual(sent, [])
             self.assertEqual(tr.acked, [])
@@ -294,12 +301,16 @@ class TestQuarantineNoHeadOfLineBlock(unittest.TestCase):
 
             sent.clear()
             runner3 = self.cf.ExecSupervisorRunner(state_dir=state, env=self._env())
-            with (
-                mock.patch("fleetkit.exec_client.floor_adapter.build_exec_transport", return_value=tr),
-                mock.patch("fleetkit.exec_client.supervisor.validate_result_receipt", side_effect=_upgraded_validate),
-                mock.patch("fleetkit.exec_client.codec.validate_result_receipt", side_effect=_upgraded_validate),
-            ):
-                res3 = runner3.tick(engine=_FakeEngine())
+            try:
+                with (
+                    mock.patch("fleetkit.exec_client.floor_adapter.build_exec_transport", return_value=tr),
+                    mock.patch("fleetkit.exec_client.supervisor.validate_result_receipt", side_effect=_upgraded_validate),
+                    mock.patch("fleetkit.exec_client.codec.validate_result_receipt", side_effect=_upgraded_validate),
+                ):
+                    res3 = runner3.tick(engine=_FakeEngine())
+            finally:
+                runner3.close()
+            self.assertNotIn("skipped", res3)
 
             # n is delivered ONCE; n+1 gets ZERO second notice; ACKs [1, 2] catch up strictly in order!
             self.assertEqual(res3["delivered"], 1)
