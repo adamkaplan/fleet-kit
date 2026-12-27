@@ -259,3 +259,33 @@ def decide_mandate_running_action(params: dict, binary: str | None = None, expec
     ):
         raise KernelError("invalid exec.mandate_running_action response shape")
     return dict(res)
+
+
+def decide_wait_governance(params: dict, binary: str | None = None, expected_sha256: str | None = None) -> dict:
+    """Call compiled Lean `exec.wait_governance_step` and validate the closed response shape."""
+    res = _call_serialized("exec.wait_governance_step", params, binary=binary, expected_sha256=expected_sha256)
+    expected_keys = {
+        "accepted",
+        "settled",
+        "next_status",
+        "next_epoch",
+        "recipient",
+        "emit_notice",
+        "forward_to_floor",
+        "error_code",
+    }
+    if set(res.keys()) != expected_keys:
+        raise KernelError("unexpected keys in exec.wait_governance_step response")
+    if (
+        not isinstance(res.get("accepted"), bool)
+        or not isinstance(res.get("settled"), bool)
+        or not isinstance(res.get("next_status"), str)
+        or isinstance(res.get("next_epoch"), bool)
+        or not isinstance(res.get("next_epoch"), int)
+        or not isinstance(res.get("recipient"), str)
+        or not isinstance(res.get("emit_notice"), bool)
+        or not isinstance(res.get("forward_to_floor"), bool)
+        or not isinstance(res.get("error_code"), str)
+    ):
+        raise KernelError("invalid exec.wait_governance_step response shape")
+    return dict(res)

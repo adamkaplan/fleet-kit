@@ -1002,3 +1002,261 @@ def validate_cancel_response(obj: object) -> dict:
             raise CodecError("missing_required_field", "missing error_code in reject cancel response")
         return {"decision": "reject", "error_code": err}
     raise CodecError("invalid_state_transition", "invalid decision in cancel response")
+
+
+WAIT_SCHEMA = "workspec.wait.v1"
+WAIT_ANSWER_SCHEMA = "workspec.wait_answer.v1"
+WAIT_CAUSES = frozenset({
+    "hold",
+    "trunk_contention",
+    "reviewer_unavailable",
+    "undecided_group",
+    "repeated_noop_repair",
+})
+WAIT_STATUSES = frozenset({"open_auto", "open_promoted"})
+WAIT_ANSWER_DISPOSITIONS = frozenset({"retry", "cancel", "accept", "edit", "reject", "dated_not_now"})
+WAIT_ANSWER_CARRIERS = frozenset({"person", "requester"})
+
+_WAIT_KEYS = frozenset({
+    "schema",
+    "work_id",
+    "wait_id",
+    "occurrence",
+    "epoch",
+    "cause",
+    "status",
+    "wake_at",
+    "candidate_expires_at",
+    "candidate_sha",
+    "target_branch",
+    "resumptions_used",
+    "max_resumptions",
+    "dedup_key",
+    "evidence",
+    "msg_sha256",
+})
+_WAIT_EVIDENCE_KEYS = frozenset({"error_code", "rounds_used", "artifact_ref"})
+_WAIT_ANSWER_KEYS = frozenset({
+    "schema",
+    "work_id",
+    "wait_id",
+    "epoch",
+    "answer_id",
+    "disposition",
+    "carrier",
+    "simulated",
+    "expected_candidate_sha",
+    "expected_target_branch",
+    "payload",
+    "msg_sha256",
+})
+_SHA1_HEX_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def _wait_canonical_sha256(body_without_digest: dict) -> str:
+    raw = json.dumps(
+        body_without_digest,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def compute_wait_id(work_id: str, cause: str, occurrence: int) -> str:
+    """Deterministic `wait_id` excluding `epoch`: `wait_<sha256(work_id:cause:occurrence)[:16]>`."""
+    if not _is_valid_id(work_id):
+        raise CodecError("invalid_work_id", "invalid work_id for wait_id")
+    if not isinstance(cause, str) or cause not in WAIT_CAUSES:
+        raise CodecError("invalid_wait_cause", "invalid cause for wait_id")
+    if not _check_nat(occurrence) or occurrence < 1:
+        raise CodecError("invalid_occurrence", "occurrence must be an integer >= 1")
+    digest = hashlib.sha256(f"{work_id}:{cause}:{occurrence}".encode("utf-8")).hexdigest()[:16]
+    return f"wait_{digest}"
+
+
+def validate_wait_event(obj: object) -> dict:
+    """Strictly validate a closed `workspec.wait.v1` non-terminal wait event."""
+    if not isinstance(obj, dict):
+        raise CodecError("missing_required_field", "wait event must be a JSON object")
+    if obj.get("schema") != WAIT_SCHEMA:
+        raise CodecError("invalid_schema", "unsupported wait event schema")
+    keys = set(obj.keys())
+    if keys - _WAIT_KEYS:
+        raise CodecError("unknown_field", "unknown field in workspec.wait.v1")
+    if _WAIT_KEYS - keys:
+        raise CodecError("missing_required_field", "missing required field in workspec.wait.v1")
+    wid = obj["work_id"]
+    if not _is_valid_id(wid):
+        raise CodecError("invalid_work_id", "invalid work_id in workspec.wait.v1")
+    cause = obj["cause"]
+    if not isinstance(cause, str) or cause not in WAIT_CAUSES:
+        raise CodecError("invalid_wait_cause", "invalid cause in workspec.wait.v1")
+    occ = obj["occurrence"]
+    if not _check_nat(occ) or occ < 1:
+        raise CodecError("invalid_occurrence", "occurrence must be an integer >= 1")
+    expected_wait_id = compute_wait_id(wid, cause, occ)
+    if obj["wait_id"] != expected_wait_id:
+        raise CodecError("invalid_wait_id", "wait_id must equal wait_<sha256(work_id:cause:occurrence)[:16]>")
+    epoch = obj["epoch"]
+    if not _check_nat(epoch) or epoch < 1:
+        raise CodecError("invalid_epoch", "epoch must be an integer >= 1")
+    status = obj["status"]
+    if not isinstance(status, str) or status not in WAIT_STATUSES:
+        raise CodecError("invalid_wait_status", "status must be open_auto or open_promoted")
+    wake_at = obj["wake_at"]
+    cand_exp = obj["candidate_expires_at"]
+    if not (_check_nat(wake_at) and _check_nat(cand_exp)) or not (wake_at < cand_exp):
+        raise CodecError("invalid_wake_window", "wake_at must be strictly before candidate_expires_at")
+    cand_sha = obj["candidate_sha"]
+    if not isinstance(cand_sha, str) or (cand_sha != "" and not _SHA1_HEX_RE.fullmatch(cand_sha)):
+        raise CodecError("invalid_candidate_sha", "candidate_sha must be 40-hex or empty")
+    tbranch = obj["target_branch"]
+    if not isinstance(tbranch, str):
+        raise CodecError("invalid_target_branch", "target_branch must be a string")
+    res_used = obj["resumptions_used"]
+    max_res = obj["max_resumptions"]
+    if not (_check_nat(res_used) and _check_nat(max_res)) or max_res < 1:
+        raise CodecError("invalid_resumptions", "resumptions_used >= 0 and max_resumptions >= 1 required")
+    dedup_key = obj["dedup_key"]
+    if not isinstance(dedup_key, str) or not dedup_key.startswith(f"wait:{expected_wait_id}:{epoch}:"):
+        raise CodecError("invalid_dedup_key", "dedup_key must start with wait:<wait_id>:<epoch>:")
+    ev = obj["evidence"]
+    if not isinstance(ev, dict) or set(ev.keys()) != _WAIT_EVIDENCE_KEYS:
+        raise CodecError("invalid_evidence", "evidence must have exact keys error_code, rounds_used, artifact_ref")
+    if (
+        not isinstance(ev["error_code"], str)
+        or not _check_nat(ev["rounds_used"])
+        or not isinstance(ev["artifact_ref"], str)
+    ):
+        raise CodecError("invalid_evidence", "invalid evidence field types")
+    msg_sha = obj["msg_sha256"]
+    if not isinstance(msg_sha, str) or not _SHA256_RE.fullmatch(msg_sha):
+        raise CodecError("invalid_msg_digest", "invalid msg_sha256 format")
+    body = {k: v for k, v in obj.items() if k != "msg_sha256"}
+    if _wait_canonical_sha256(body) != msg_sha:
+        raise CodecError("invalid_msg_digest", "msg_sha256 mismatch")
+    return dict(obj)
+
+
+def build_wait_event(
+    *,
+    work_id: str,
+    cause: str,
+    occurrence: int,
+    epoch: int,
+    status: str,
+    wake_at: int,
+    candidate_expires_at: int,
+    candidate_sha: str,
+    target_branch: str,
+    resumptions_used: int,
+    max_resumptions: int,
+    wake_reason: str,
+    evidence: dict,
+) -> dict:
+    """Build and strictly validate a sealed `workspec.wait.v1` event."""
+    w_id = compute_wait_id(work_id, cause, occurrence)
+    body = {
+        "schema": WAIT_SCHEMA,
+        "work_id": work_id,
+        "wait_id": w_id,
+        "occurrence": occurrence,
+        "epoch": epoch,
+        "cause": cause,
+        "status": status,
+        "wake_at": wake_at,
+        "candidate_expires_at": candidate_expires_at,
+        "candidate_sha": candidate_sha,
+        "target_branch": target_branch,
+        "resumptions_used": resumptions_used,
+        "max_resumptions": max_resumptions,
+        "dedup_key": f"wait:{w_id}:{epoch}:{wake_reason}",
+        "evidence": dict(evidence),
+    }
+    body["msg_sha256"] = _wait_canonical_sha256(body)
+    return validate_wait_event(body)
+
+
+def validate_wait_answer(obj: object) -> dict:
+    """Strictly validate a closed `workspec.wait_answer.v1` Governance -> Floor answer envelope."""
+    if not isinstance(obj, dict):
+        raise CodecError("missing_required_field", "wait answer must be a JSON object")
+    if obj.get("schema") != WAIT_ANSWER_SCHEMA:
+        raise CodecError("invalid_schema", "unsupported wait answer schema")
+    keys = set(obj.keys())
+    if keys - _WAIT_ANSWER_KEYS:
+        raise CodecError("unknown_field", "unknown field in workspec.wait_answer.v1")
+    if _WAIT_ANSWER_KEYS - keys:
+        raise CodecError("missing_required_field", "missing required field in workspec.wait_answer.v1")
+    if not _is_valid_id(obj["work_id"]):
+        raise CodecError("invalid_work_id", "invalid work_id in workspec.wait_answer.v1")
+    if not _is_valid_id(obj["wait_id"]) or not str(obj["wait_id"]).startswith("wait_"):
+        raise CodecError("invalid_wait_id", "invalid wait_id in workspec.wait_answer.v1")
+    if not _check_nat(obj["epoch"]) or obj["epoch"] < 1:
+        raise CodecError("invalid_epoch", "epoch must be an integer >= 1")
+    if not _is_valid_id(obj["answer_id"]):
+        raise CodecError("invalid_answer_id", "invalid answer_id in workspec.wait_answer.v1")
+    disp = obj["disposition"]
+    if not isinstance(disp, str) or disp not in WAIT_ANSWER_DISPOSITIONS:
+        raise CodecError("invalid_disposition", "disposition must be one of retry, cancel, accept, edit, reject, dated_not_now")
+    carrier = obj["carrier"]
+    if not isinstance(carrier, str) or carrier not in WAIT_ANSWER_CARRIERS:
+        raise CodecError("invalid_carrier", "carrier must be person or requester")
+    if not isinstance(obj["simulated"], bool):
+        raise CodecError("invalid_simulated", "simulated must be a boolean")
+    exp_sha = obj["expected_candidate_sha"]
+    if not isinstance(exp_sha, str) or (exp_sha != "" and not _SHA1_HEX_RE.fullmatch(exp_sha)):
+        raise CodecError("invalid_candidate_sha", "expected_candidate_sha must be 40-hex or empty")
+    if not isinstance(obj["expected_target_branch"], str):
+        raise CodecError("invalid_target_branch", "expected_target_branch must be a string")
+    payload = obj["payload"]
+    if not isinstance(payload, dict):
+        raise CodecError("invalid_payload", "payload must be a JSON object")
+    if disp in ("retry", "cancel", "accept", "reject"):
+        if payload != {}:
+            raise CodecError("invalid_payload", f"payload must be empty object for {disp}")
+    elif disp == "dated_not_now":
+        if set(payload.keys()) != {"wake_at"} or not _check_nat(payload["wake_at"]) or payload["wake_at"] < 1:
+            raise CodecError("invalid_payload", "dated_not_now payload must be {wake_at: int >= 1}")
+    elif disp == "edit":
+        if set(payload.keys()) != {"delta_brief"} or not isinstance(payload["delta_brief"], str) or not payload["delta_brief"].strip():
+            raise CodecError("invalid_payload", "edit payload must be {delta_brief: non-empty str}")
+    msg_sha = obj["msg_sha256"]
+    if not isinstance(msg_sha, str) or not _SHA256_RE.fullmatch(msg_sha):
+        raise CodecError("invalid_msg_digest", "invalid msg_sha256 format")
+    body = {k: v for k, v in obj.items() if k != "msg_sha256"}
+    if _wait_canonical_sha256(body) != msg_sha:
+        raise CodecError("invalid_msg_digest", "msg_sha256 mismatch")
+    return dict(obj)
+
+
+def build_wait_answer(
+    *,
+    work_id: str,
+    wait_id: str,
+    epoch: int,
+    answer_id: str,
+    disposition: str,
+    carrier: str,
+    simulated: bool,
+    expected_candidate_sha: str,
+    expected_target_branch: str,
+    payload: dict | None = None,
+) -> dict:
+    """Build and strictly validate a sealed `workspec.wait_answer.v1` envelope."""
+    body = {
+        "schema": WAIT_ANSWER_SCHEMA,
+        "work_id": work_id,
+        "wait_id": wait_id,
+        "epoch": epoch,
+        "answer_id": answer_id,
+        "disposition": disposition,
+        "carrier": carrier,
+        "simulated": simulated,
+        "expected_candidate_sha": expected_candidate_sha,
+        "expected_target_branch": expected_target_branch,
+        "payload": dict(payload or {}),
+    }
+    body["msg_sha256"] = _wait_canonical_sha256(body)
+    return validate_wait_answer(body)
