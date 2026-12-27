@@ -549,8 +549,24 @@ class TestOwedDutyAndBoundedWait(unittest.TestCase):
                     ))
                     return disc
 
+            class _FakeHerdr:
+                def agent_get(self, pane):
+                    return {"pane": pane, "status": "idle" if pane == "p_cos" else ct_state["status"]}
+
+                def pane_process_info(self, pane):
+                    return []
+
+                def pane_report_metadata_token(self, *a, **kw):
+                    return {}
+
+                def pane_clear_token(self, *a, **kw):
+                    return {}
+
+                def notification_show(self, *a, **kw):
+                    return {}
+
             cfg = dict(self.sb.DEFAULTS, batch_seconds=0, v2_light=True)
-            eng = _RealEngine(cfg, _FakeV2(), None, self.sb.AuditLog(state / "audit.jsonl"), now=lambda: clock[0], state_dir=state)
+            eng = _RealEngine(cfg, _FakeV2(), _FakeHerdr(), self.sb.AuditLog(state / "audit.jsonl"), now=lambda: clock[0], state_dir=state)
             # First prove why the guard matters: raw Switchboard.send on a DEAD registered post returns held:True!
             raw_dead = eng.send("switchboard", "caretaker", "raw probe to dead post")
             self.assertIs(raw_dead.get("sent"), False)
