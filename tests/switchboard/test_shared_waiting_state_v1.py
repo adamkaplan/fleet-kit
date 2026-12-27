@@ -417,12 +417,13 @@ class TestSharedWaitingStateV1(unittest.TestCase):
 
                 eng = _FakeEngine()
                 env = {
-                    "FLEET_EXEC_QUEUE_URL": f"http://127.0.0.1:{port}/queue",
-                    "FLEET_EXEC_BLOB_URL": f"http://127.0.0.1:{port}/blob",
-                    "FLEET_EXEC_QUEUE_SAS": "sv=2022-11-02&sig=fake",
-                    "FLEET_EXEC_BLOB_SAS": "sv=2022-11-02&sig=fake",
-                    "FLEET_EXEC_SUPERVISOR_ID": sup_id,
-                    "FLEET_EXEC_OWNER": "owner-a",
+                    "CW_FLOOR_EXEC_QUEUE": "1",
+                    "CW_FLOOR_EXEC_QUEUE_URL": f"http://127.0.0.1:{port}/queue",
+                    "CW_FLOOR_EXEC_BLOB_URL": f"http://127.0.0.1:{port}/blob",
+                    "CW_FLOOR_EXEC_QUEUE_SAS": "sv=2022-11-02&sig=fake",
+                    "CW_FLOOR_EXEC_BLOB_SAS": "sv=2022-11-02&sig=fake",
+                    "CW_FLOOR_EXEC_SUPERVISOR_ID": sup_id,
+                    "CW_FLOOR_EXEC_OWNER": "owner-a",
                 }
                 if "FLEET_EXEC_KERNEL_BIN" in __import__("os").environ:
                     env["FLEET_EXEC_KERNEL_BIN"] = __import__("os").environ["FLEET_EXEC_KERNEL_BIN"]
@@ -448,15 +449,15 @@ class TestSharedWaitingStateV1(unittest.TestCase):
 
                 # Older receiver listing only `receipts/` sees nothing and never stalls
                 tr = ExecQueueBlobTransport(
-                    queue_url=env["FLEET_EXEC_QUEUE_URL"],
-                    blob_url=env["FLEET_EXEC_BLOB_URL"],
-                    queue_sas_provider=lambda: env["FLEET_EXEC_QUEUE_SAS"],
-                    blob_sas_provider=lambda: env["FLEET_EXEC_BLOB_SAS"],
+                    queue_url=env["CW_FLOOR_EXEC_QUEUE_URL"],
+                    blob_url=env["CW_FLOOR_EXEC_BLOB_URL"],
+                    queue_sas_provider=lambda: env["CW_FLOOR_EXEC_QUEUE_SAS"],
+                    blob_sas_provider=lambda: env["CW_FLOOR_EXEC_BLOB_SAS"],
                 )
                 self.assertEqual(tr.fetch_pending_receipts(supervisor_id=sup_id), [])
 
                 # Real receiver tick #1 (`open_auto`) -> 1 notice, 0 open questions
-                runner1 = cloud_floor.ExecSupervisorRunner(str(state_dir), owner="owner-a", supervisor_id=sup_id, env=env)
+                runner1 = cloud_floor.ExecSupervisorRunner(str(state_dir), env=env)
                 s1 = runner1.tick(engine=eng)
                 self.assertEqual(s1.get("waits_processed"), 1)
                 self.assertEqual(len(sent_notices), 1)
@@ -467,7 +468,8 @@ class TestSharedWaitingStateV1(unittest.TestCase):
                 # Tick #2 + simulated restart (fresh runner2) -> 0 duplicate notices
                 s2 = runner1.tick(engine=eng)
                 self.assertEqual(s2.get("waits_processed"), 0)
-                runner2 = cloud_floor.ExecSupervisorRunner(str(state_dir), owner="owner-a", supervisor_id=sup_id, env=env)
+                runner1.close()
+                runner2 = cloud_floor.ExecSupervisorRunner(str(state_dir), env=env)
                 s3 = runner2.tick(engine=eng)
                 self.assertEqual(s3.get("waits_processed"), 0)
                 self.assertEqual(len(sent_notices), 1)
@@ -497,57 +499,61 @@ class TestSharedWaitingStateV1(unittest.TestCase):
                 self.assertEqual(len(runner2._wait_store().open_questions()), 1)
 
                 # Simulated restart (fresh runner3): question survives durably AND 0 duplicate notices on tick!
-                runner3 = cloud_floor.ExecSupervisorRunner(str(state_dir), owner="owner-a", supervisor_id=sup_id, env=env)
-                s5 = runner3.tick(engine=eng)
-                self.assertEqual(s5.get("waits_processed"), 0)
-                self.assertEqual(len(sent_notices), 2)
-                self.assertEqual(len(runner3._wait_store().open_questions()), 1)
+                runner2.close()
+                runner3 = cloud_floor.ExecSupervisorRunner(str(state_dir), env=env)
+                try:
+                    s5 = runner3.tick(engine=eng)
+                    self.assertEqual(s5.get("waits_processed"), 0)
+                    self.assertEqual(len(sent_notices), 2)
+                    self.assertEqual(len(runner3._wait_store().open_questions()), 1)
 
-                # Step 3: `clarify` leaves question open, unchanged epoch=1, 0 queue messages sent
-                r_clar = runner3.answer_wait(
-                    ev_prom["wait_id"],
-                    disposition="clarify",
-                    carrier="requester",
-                    answer_id="ans_clar1",
-                    exec_transport=tr,
-                )
-                self.assertTrue(r_clar["accepted"])
-                self.assertFalse(r_clar["settled"])
-                self.assertFalse(r_clar["queued"])
-                self.assertEqual(r_clar["next_epoch"], 1)
-                self.assertEqual(len(queue_messages), 0)
+                    # Step 3: `clarify` leaves question open, unchanged epoch=1, 0 queue messages sent
+                    r_clar = runner3.answer_wait(
+                        ev_prom["wait_id"],
+                        disposition="clarify",
+                        carrier="requester",
+                        answer_id="ans_clar1",
+                        exec_transport=tr,
+                    )
+                    self.assertTrue(r_clar["accepted"])
+                    self.assertFalse(r_clar["settled"])
+                    self.assertFalse(r_clar["queued"])
+                    self.assertEqual(r_clar["next_epoch"], 1)
+                    self.assertEqual(len(queue_messages), 0)
 
-                # Step 4: `retry` settles wait and enqueues `workspec.wait_answer.v1` on the ordinary Azure Queue!
-                r_ret = runner3.answer_wait(
-                    ev_prom["wait_id"],
-                    disposition="retry",
-                    carrier="requester",
-                    answer_id="ans_retry1",
-                    simulated=True,
-                    is_production=False,
-                    exec_transport=tr,
-                )
-                self.assertTrue(r_ret["accepted"])
-                self.assertTrue(r_ret["settled"])
-                self.assertTrue(r_ret["queued"])
-                self.assertEqual(len(queue_messages), 1)
-                queued_msg = validate_wait_answer(queue_messages[0])
-                self.assertEqual(queued_msg["disposition"], "retry")
-                self.assertEqual(queued_msg["wait_id"], ev_prom["wait_id"])
-                self.assertEqual(queued_msg["epoch"], 1)
-                self.assertEqual(runner3._wait_store().open_questions(), [])
+                    # Step 4: `retry` settles wait and enqueues `workspec.wait_answer.v1` on the ordinary Azure Queue!
+                    r_ret = runner3.answer_wait(
+                        ev_prom["wait_id"],
+                        disposition="retry",
+                        carrier="requester",
+                        answer_id="ans_retry1",
+                        simulated=True,
+                        is_production=False,
+                        exec_transport=tr,
+                    )
+                    self.assertTrue(r_ret["accepted"])
+                    self.assertTrue(r_ret["settled"])
+                    self.assertTrue(r_ret["queued"])
+                    self.assertEqual(len(queue_messages), 1)
+                    queued_msg = validate_wait_answer(queue_messages[0])
+                    self.assertEqual(queued_msg["disposition"], "retry")
+                    self.assertEqual(queued_msg["wait_id"], ev_prom["wait_id"])
+                    self.assertEqual(queued_msg["epoch"], 1)
+                    self.assertEqual(runner3._wait_store().open_questions(), [])
 
-                # Step 5: Duplicate/late answer after settlement is rejected and enqueues 0 more messages
-                r_late = runner3.answer_wait(
-                    ev_prom["wait_id"],
-                    disposition="cancel",
-                    carrier="person",
-                    answer_id="ans_late1",
-                    exec_transport=tr,
-                )
-                self.assertFalse(r_late["accepted"])
-                self.assertEqual(r_late["error_code"], "already_settled")
-                self.assertEqual(len(queue_messages), 1)
+                    # Step 5: Duplicate/late answer after settlement is rejected and enqueues 0 more messages
+                    r_late = runner3.answer_wait(
+                        ev_prom["wait_id"],
+                        disposition="cancel",
+                        carrier="person",
+                        answer_id="ans_late1",
+                        exec_transport=tr,
+                    )
+                    self.assertFalse(r_late["accepted"])
+                    self.assertEqual(r_late["error_code"], "already_settled")
+                    self.assertEqual(len(queue_messages), 1)
+                finally:
+                    runner3.close()
         finally:
             srv.shutdown()
             srv.server_close()
