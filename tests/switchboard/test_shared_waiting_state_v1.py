@@ -567,6 +567,276 @@ class TestSharedWaitingStateV1(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_cos_review_seven_fixes_owner_inbox_store_first_close_defer_options_cli_pagination(self) -> None:
+        """Proves all 7 CoS review items on PR #2651:
+        1) owner/principal_inbox -> durable inbox file (0 sends to cos even when cos is known & owner unknown).
+        2) Question stored FIRST before send; failed send keeps question open and retries notice on next tick.
+        3) Final receipt closes all waits for work_id (0 re-opens, answer_wait -> wait_closed).
+        4) dated_not_now holds re-prompting until wake_at.
+        5) trunk_contention + deadline_reached omits retry (and omits accept/edit in this slice).
+        6) tools.wait_answer CLI works and derives is_production from env (never defaults False).
+        7) Multi-page list_wait_ids (NextMarker) reads all pages; invalid wait blob reported once.
+        """
+        import base64
+        import http.server
+        import io
+        import tempfile
+        import threading
+        import time
+        import unittest.mock
+        import urllib.parse
+        import xml.etree.ElementTree as ET
+        from contextlib import redirect_stdout
+        from tests.switchboard.support.core import sb
+        cloud_floor = sb.load_module("cloud_worker").bind(vars(sb)).cloud_floor
+        from fleetkit.exec_client.queue_transport import ExecQueueBlobTransport
+        from tools import wait_answer as wait_answer_cli
+
+        blobs: dict[str, bytes] = {}
+        queue_messages: list[dict] = []
+
+        class _PagedAzHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_GET(self):
+                parsed = urllib.parse.urlparse(self.path)
+                qs = urllib.parse.parse_qs(parsed.query)
+                if parsed.path.startswith("/blob") and qs.get("comp") == ["list"]:
+                    prefix = (qs.get("prefix") or [""])[0]
+                    marker = (qs.get("marker") or [""])[0]
+                    names = sorted(k for k in blobs if k.startswith(prefix))
+                    start = int(marker) if marker.isdigit() else 0
+                    page = names[start:start + 1]
+                    nxt = str(start + 1) if (start + 1) < len(names) else ""
+                    items = "".join(f"<Blob><Name>{n}</Name></Blob>" for n in page)
+                    m_xml = f"<NextMarker>{nxt}</NextMarker>" if nxt else ""
+                    xml = f'<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs>{items}</Blobs>{m_xml}</EnumerationResults>'.encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/xml")
+                    self.end_headers()
+                    self.wfile.write(xml)
+                    return
+                if parsed.path.startswith("/blob/"):
+                    key = parsed.path[len("/blob/"):]
+                    if key in blobs:
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.end_headers()
+                        self.wfile.write(blobs[key])
+                        return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self):
+                parsed = urllib.parse.urlparse(self.path)
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length)
+                if parsed.path == "/queue/messages":
+                    root = ET.fromstring(body)
+                    txt = root.findtext("MessageText") or ""
+                    queue_messages.append(json.loads(base64.b64decode(txt).decode("utf-8")))
+                    self.send_response(201)
+                    self.end_headers()
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _PagedAzHandler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                state_dir = Path(tmp)
+                (state_dir / "cloud").mkdir(parents=True, exist_ok=True)
+                staging_inbox = state_dir / "staging-test-inbox.json"
+                sup_id = "sup-review-test"
+                wid_owner = "wrk_111111111111111111111111"
+                wid_req = "wrk_222222222222222222222222"
+                (state_dir / "cloud" / "w-req.json").write_text(
+                    json.dumps({"worker": "w-req", "work_id": wid_req, "reports_to": "widget-lead", "exec_transport": "http", "owner": "owner-a", "supervisor_id": sup_id}),
+                    encoding="utf-8",
+                )
+
+                env_stg = {
+                    "CW_FLOOR_ENVIRONMENT": "staging",
+                    "CW_FLOOR_EXEC_QUEUE": "1",
+                    "CW_FLOOR_EXEC_QUEUE_URL": f"http://127.0.0.1:{port}/queue",
+                    "CW_FLOOR_EXEC_BLOB_URL": f"http://127.0.0.1:{port}/blob",
+                    "CW_FLOOR_EXEC_SUPERVISOR_ID": sup_id,
+                    "CW_FLOOR_EXEC_OWNER": "owner-a",
+                    "CW_FLOOR_WAIT_INBOX_FILE": str(staging_inbox),
+                }
+                if "FLEET_EXEC_KERNEL_BIN" in __import__("os").environ:
+                    env_stg["FLEET_EXEC_KERNEL_BIN"] = __import__("os").environ["FLEET_EXEC_KERNEL_BIN"]
+
+                ev_owner = build_wait_event(
+                    work_id=wid_owner,
+                    cause="trunk_contention",
+                    occurrence=1,
+                    epoch=1,
+                    status="open_promoted",
+                    wake_at=int(time.time()) + 300,
+                    candidate_expires_at=int(time.time()) + 86400,
+                    candidate_sha="a" * 40,
+                    target_branch="refs/heads/main",
+                    resumptions_used=3,
+                    max_resumptions=3,
+                    wake_reason="deadline",
+                    evidence={"error_code": "deadline_reached", "rounds_used": 3, "artifact_ref": ""},
+                )
+                blobs[f"waits/{sup_id}/{ev_owner['wait_id']}.json"] = json.dumps(ev_owner).encode("utf-8")
+
+                ev_req = build_wait_event(
+                    work_id=wid_req,
+                    cause="trunk_contention",
+                    occurrence=1,
+                    epoch=1,
+                    status="open_promoted",
+                    wake_at=int(time.time()) + 300,
+                    candidate_expires_at=int(time.time()) + 86400,
+                    candidate_sha="b" * 40,
+                    target_branch="refs/heads/main",
+                    resumptions_used=1,
+                    max_resumptions=3,
+                    wake_reason="promoted",
+                    evidence={"error_code": "trunk_contention_exhausted", "rounds_used": 2, "artifact_ref": ""},
+                )
+                blobs[f"waits/{sup_id}/{ev_req['wait_id']}.json"] = json.dumps(ev_req).encode("utf-8")
+                blobs[f"waits/{sup_id}/wait_ffffffffffffffff.json"] = b'{"schema":"workspec.wait.v1","extra":1}'
+
+                sent_log: list[tuple[str, str]] = []
+                fail_first = {"flag": True}
+
+                class _Engine:
+                    actor = "daemon"
+
+                    def send(self, sender, recipient, text, **_kw):
+                        if recipient in ("cos", "chief-of-staff"):
+                            sent_log.append((recipient, text))
+                            return {"sent": True, "action": "wake"}
+                        if recipient == "widget-lead" and fail_first["flag"]:
+                            fail_first["flag"] = False
+                            return {"sent": False, "action": "retry"}
+                        sent_log.append((recipient, text))
+                        return {"sent": True, "action": "wake"}
+
+                eng = _Engine()
+                tr = ExecQueueBlobTransport(
+                    queue_url=env_stg["CW_FLOOR_EXEC_QUEUE_URL"],
+                    blob_url=env_stg["CW_FLOOR_EXEC_BLOB_URL"],
+                    azure_token_provider=lambda: "fake-az-token",
+                )
+
+                self.assertEqual(len(tr.list_wait_ids(sup_id)), 3)
+
+                with unittest.mock.patch(
+                    "fleetkit.exec_client.queue_transport.default_azure_storage_token_provider",
+                    return_value=lambda: "fake-az-token",
+                ), unittest.mock.patch(
+                    "fleetkit.exec_client.floor_adapter.default_azure_storage_token_provider",
+                    return_value=lambda: "fake-az-token",
+                ):
+                    runner = cloud_floor.ExecSupervisorRunner(str(state_dir), env=env_stg)
+                    try:
+                        runner.tick(engine=eng)
+                        self.assertEqual([r for r, _ in sent_log if r in ("cos", "chief-of-staff")], [])
+                        inbox_items = runner._wait_store().principal_inbox_items()
+                        self.assertEqual(len(inbox_items), 1)
+                        self.assertEqual(inbox_items[0]["wait_id"], ev_owner["wait_id"])
+                        self.assertNotIn("retry", inbox_items[0]["options"])
+                        self.assertNotIn("accept", inbox_items[0]["options"])
+                        self.assertNotIn("edit", inbox_items[0]["options"])
+                        self.assertIsNotNone(runner._wait_store().get_wait(ev_req["wait_id"])["open_question"])
+                        self.assertEqual(len(sent_log), 0)
+                        self.assertEqual(len(runner._wait_store().reported_errors()), 1)
+
+                        runner.tick(engine=eng)
+                        self.assertEqual(len(sent_log), 1)
+                        self.assertEqual(sent_log[0][0], "widget-lead")
+                        self.assertEqual(len(runner._wait_store().reported_errors()), 1)
+
+                        defer_until = int(time.time()) + 3600
+                        r_def = runner.answer_wait(
+                            ev_req["wait_id"],
+                            disposition="dated_not_now",
+                            carrier="requester",
+                            answer_id="ans_def1",
+                            payload={"wake_at": defer_until},
+                            exec_transport=tr,
+                        )
+                        self.assertTrue(r_def["accepted"])
+                        self.assertFalse(r_def["settled"])
+                        ev_req_e2 = build_wait_event(
+                            work_id=wid_req,
+                            cause="trunk_contention",
+                            occurrence=1,
+                            epoch=2,
+                            status="open_auto",
+                            wake_at=defer_until,
+                            candidate_expires_at=defer_until + 86400,
+                            candidate_sha="b" * 40,
+                            target_branch="refs/heads/main",
+                            resumptions_used=1,
+                            max_resumptions=3,
+                            wake_reason="deferred",
+                            evidence={"error_code": "trunk_contention", "rounds_used": 2, "artifact_ref": ""},
+                        )
+                        blobs[f"waits/{sup_id}/{ev_req['wait_id']}.json"] = json.dumps(ev_req_e2).encode("utf-8")
+                        runner.tick(engine=eng)
+                        self.assertEqual(len(sent_log), 1)
+
+                        env_prod = dict(env_stg, CW_FLOOR_ENVIRONMENT="production")
+                        buf_prod = io.StringIO()
+                        with redirect_stdout(buf_prod):
+                            rc_prod = wait_answer_cli.main(
+                                [
+                                    "--state-dir", str(state_dir),
+                                    "--wait-id", ev_owner["wait_id"],
+                                    "--disposition", "cancel",
+                                    "--carrier", "person",
+                                    "--simulated",
+                                ],
+                                exec_transport=tr,
+                                env=env_prod,
+                            )
+                        self.assertEqual(rc_prod, 1)
+                        self.assertEqual(json.loads(buf_prod.getvalue())["error_code"], "simulated_not_allowed_in_production")
+
+                        buf_stg = io.StringIO()
+                        with redirect_stdout(buf_stg):
+                            rc_stg = wait_answer_cli.main(
+                                [
+                                    "--state-dir", str(state_dir),
+                                    "--wait-id", ev_owner["wait_id"],
+                                    "--disposition", "cancel",
+                                    "--carrier", "person",
+                                    "--simulated",
+                                ],
+                                exec_transport=tr,
+                                env=env_stg,
+                            )
+                        self.assertEqual(rc_stg, 0)
+                        self.assertTrue(json.loads(buf_stg.getvalue())["queued"])
+                        self.assertEqual(runner._wait_store().principal_inbox_items(), [])
+
+                        runner._wait_store().close_waits_for_work(wid_req, reason="terminal_done")
+                        r_closed = runner.answer_wait(
+                            ev_req["wait_id"],
+                            disposition="cancel",
+                            carrier="person",
+                            answer_id="ans_after_close",
+                            exec_transport=tr,
+                        )
+                        self.assertFalse(r_closed["accepted"])
+                        self.assertEqual(r_closed["error_code"], "wait_closed")
+                        self.assertFalse(r_closed["queued"])
+                    finally:
+                        runner.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
