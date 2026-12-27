@@ -83,12 +83,15 @@ class TestOwedDutyAndBoundedWait(unittest.TestCase):
             state = Path(d)
             (state / "cloud").mkdir()
             (state / "registry.json").write_text(json.dumps({"entries": {"post-beta": {"session": "ses_1"}}}))
+            from fleetkit.exec_client.codec import derive_result_id
+            wid_b = "wrk_0123456789abcdef01234567"
+            rid_b = derive_result_id(wid_b, 1)
             (state / "cloud" / "w-beta.json").write_text(json.dumps({
                 "worker": "w-beta", "backend": "floor", "exec_transport": "queue",
-                "work_id": "wrk_0123456789abcdef01234567", "reports_to": "post-beta", "issue": 42, "repo": "acme/api",
+                "work_id": wid_b, "reports_to": "post-beta", "issue": 42, "repo": "acme/api",
             }))
             rcpt = {
-                "schema": "workspec.result.v1", "seq": 1, "work_id": "wrk_0123456789abcdef01234567", "result_id": "res_0123456789abcdef01234567",
+                "schema": "workspec.result.v1", "seq": 1, "work_id": wid_b, "result_id": rid_b,
                 "operation_id": "op_0123456789abcdef", "idempotency_key": "idem_beta_1", "owner": "acme-owner",
                 "supervisor_id": "sup-acme-main", "supervisor_generation": 1, "origin": "direct",
                 "parent_work_id": "", "client_label": "coder", "consumed": True, "acked": False,
