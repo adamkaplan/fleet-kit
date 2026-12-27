@@ -1147,3 +1147,256 @@ class SupervisorLoop:
                 break
             self._sleep_fn(float(poll_interval_s))
         return results
+
+
+class WaitGovernanceStore:
+    """Durable, flock-protected governance store for `workspec.wait.v1` notices, open questions,
+    and the principal durable inbox (never falling back to `cos`).
+
+    - Stores open questions FIRST before notifying; marks `dedup_key` sent ONLY after confirmed delivery.
+    - `open_auto`: never creates an open question.
+    - `open_promoted`: stores the complete promotion packet durably until settled/cancelled/closed.
+    - `owner` / `principal_inbox` recipients write to `inbox_path` (separate test inbox on staging).
+    - `close_waits_for_work(work_id)`: closes all waits & inbox items when the final receipt arrives.
+    """
+
+    def __init__(self, path: str | Path, *, inbox_path: str | Path | None = None):
+        self.path = Path(path)
+        self._lock_path = self.path.parent / f"{self.path.name}.lock"
+        self.inbox_path = Path(inbox_path) if inbox_path else (self.path.parent / "principal-wait-inbox.json")
+
+    def _with_lock(self, fn):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(self._lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            data = self._read_unlocked()
+            res, mutated = fn(data)
+            if mutated:
+                self._write_unlocked(data)
+            return res
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+    def _read_unlocked(self) -> dict:
+        if not self.path.exists():
+            return {
+                "sent_dedup_keys": [],
+                "closed_work_ids": [],
+                "reported_errors": {},
+                "waits": {},
+            }
+        raw = self.path.read_text(encoding="utf-8")
+        obj = json.loads(raw)
+        if not isinstance(obj, dict):
+            raise CodecError("corrupt_wait_store", "wait governance store must be a JSON object")
+        obj.setdefault("sent_dedup_keys", [])
+        obj.setdefault("closed_work_ids", [])
+        obj.setdefault("reported_errors", {})
+        obj.setdefault("waits", {})
+        return obj
+
+    def _write_unlocked(self, data: dict) -> None:
+        tmp = self.path.parent / f".{self.path.name}.{os.getpid()}.tmp"
+        tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(str(tmp), str(self.path))
+
+    def _sync_principal_inbox_unlocked(self, data: dict) -> None:
+        items = [
+            {
+                "wait_id": r["wait_id"],
+                "work_id": r["work_id"],
+                "cause": r["cause"],
+                "epoch": r["epoch"],
+                "recipient": r["recipient"],
+                "wake_at": r["wake_at"],
+                "question": r["open_question"]["question"],
+                "options": list(r["open_question"]["options"]),
+                "evidence": dict(r["open_question"]["evidence"]),
+                "recommendation": r["open_question"]["recommendation"],
+            }
+            for r in data["waits"].values()
+            if isinstance(r, dict)
+            and r.get("status") == "open_promoted"
+            and r.get("recipient") in ("owner", "principal_inbox")
+            and isinstance(r.get("open_question"), dict)
+        ]
+        items.sort(key=lambda x: (str(x["work_id"]), str(x["wait_id"])))
+        self.inbox_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.inbox_path.parent / f".{self.inbox_path.name}.{os.getpid()}.tmp"
+        tmp.write_text(json.dumps({"items": items}, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(str(tmp), str(self.inbox_path))
+
+    def principal_inbox_items(self) -> list[dict]:
+        if not self.inbox_path.exists():
+            return []
+        try:
+            obj = json.loads(self.inbox_path.read_text(encoding="utf-8"))
+            return list(obj.get("items") or []) if isinstance(obj, dict) else []
+        except Exception:
+            return []
+
+    def has_sent_dedup_key(self, dedup_key: str) -> bool:
+        return bool(self._with_lock(lambda d: (dedup_key in d["sent_dedup_keys"], False)))
+
+    def mark_dedup_sent(self, dedup_key: str) -> None:
+        def _op(d: dict):
+            if dedup_key not in d["sent_dedup_keys"]:
+                d["sent_dedup_keys"].append(dedup_key)
+                return True, True
+            return False, False
+        self._with_lock(_op)
+
+    def is_work_closed(self, work_id: str) -> bool:
+        return bool(self._with_lock(lambda d: (str(work_id) in d["closed_work_ids"], False)))
+
+    def close_waits_for_work(self, work_id: str, *, reason: str = "terminal_receipt") -> int:
+        """Close all waits for `work_id` when its final receipt arrives and remove them from the principal inbox."""
+        wid_s = str(work_id or "").strip()
+        if not wid_s:
+            return 0
+
+        def _op(d: dict):
+            closed = 0
+            mutated = False
+            if wid_s not in d["closed_work_ids"]:
+                d["closed_work_ids"].append(wid_s)
+                mutated = True
+            for rec in d["waits"].values():
+                if isinstance(rec, dict) and rec.get("work_id") == wid_s and rec.get("status") not in ("settled", "cancelled", "closed"):
+                    rec["status"] = "closed"
+                    rec["closed_reason"] = str(reason)
+                    rec["open_question"] = None
+                    closed += 1
+                    mutated = True
+            if mutated:
+                self._sync_principal_inbox_unlocked(d)
+            return closed, mutated
+
+        return int(self._with_lock(_op))
+
+    def is_deferred_until(self, wait_id: str, now_s: int) -> bool:
+        def _op(d: dict):
+            rec = d["waits"].get(wait_id)
+            if not isinstance(rec, dict):
+                return False, False
+            du = int(rec.get("deferred_until") or 0)
+            return (du > 0 and int(now_s) < du), False
+        return bool(self._with_lock(_op))
+
+    def record_error_once(self, err_key: str, detail: str) -> bool:
+        """Record an error key once; returns True iff this is the first time `err_key` was seen."""
+        def _op(d: dict):
+            if err_key in d["reported_errors"]:
+                return False, False
+            d["reported_errors"][err_key] = str(detail)
+            return True, True
+        return bool(self._with_lock(_op))
+
+    def reported_errors(self) -> dict:
+        return dict(self._with_lock(lambda d: (dict(d["reported_errors"]), False)))
+
+    def record_wait_observation(
+        self,
+        wait_event: dict,
+        *,
+        recipient: str,
+        next_status: str,
+        promotion_packet: dict | None = None,
+        mark_dedup_sent: bool = False,
+    ) -> dict:
+        """Persist wait observation (and sync principal inbox for owner/principal_inbox) atomically.
+
+        Stores `open_question` ONLY when `next_status == "open_promoted"` (never on `open_auto`).
+        Never overwrites an already-settled, cancelled, or closed wait record.
+        """
+        wid = str(wait_event["wait_id"])
+        dk = str(wait_event["dedup_key"])
+
+        def _op(d: dict):
+            mutated = False
+            if mark_dedup_sent and dk not in d["sent_dedup_keys"]:
+                d["sent_dedup_keys"].append(dk)
+                mutated = True
+            existing = d["waits"].get(wid)
+            if isinstance(existing, dict) and existing.get("status") in ("settled", "cancelled", "closed"):
+                return dict(existing), mutated
+            rec = {
+                "wait_id": wid,
+                "work_id": str(wait_event["work_id"]),
+                "cause": str(wait_event["cause"]),
+                "occurrence": int(wait_event["occurrence"]),
+                "epoch": int(wait_event["epoch"]),
+                "status": str(next_status),
+                "recipient": str(recipient),
+                "wake_at": int(wait_event["wake_at"]),
+                "candidate_expires_at": int(wait_event["candidate_expires_at"]),
+                "candidate_sha": str(wait_event["candidate_sha"]),
+                "target_branch": str(wait_event["target_branch"]),
+                "resumptions_used": int(wait_event["resumptions_used"]),
+                "max_resumptions": int(wait_event["max_resumptions"]),
+                "evidence": dict(wait_event.get("evidence") or {}),
+                "open_question": dict(promotion_packet) if (next_status == "open_promoted" and isinstance(promotion_packet, dict)) else None,
+                "answers": list(existing.get("answers") or []) if isinstance(existing, dict) else [],
+                "deferred_until": int(existing.get("deferred_until") or 0) if isinstance(existing, dict) else 0,
+            }
+            d["waits"][wid] = rec
+            self._sync_principal_inbox_unlocked(d)
+            return dict(rec), True
+
+        return self._with_lock(_op)
+
+    def get_wait(self, wait_id: str) -> dict | None:
+        return self._with_lock(lambda d: (dict(d["waits"][wait_id]) if wait_id in d["waits"] else None, False))
+
+    def open_questions(self) -> list[dict]:
+        def _op(d: dict):
+            out = [
+                dict(r)
+                for r in d["waits"].values()
+                if isinstance(r, dict) and r.get("status") == "open_promoted" and isinstance(r.get("open_question"), dict)
+            ]
+            out.sort(key=lambda r: (str(r.get("work_id") or ""), str(r.get("wait_id") or "")))
+            return out, False
+
+        return self._with_lock(_op)
+
+    def record_answer(
+        self,
+        wait_id: str,
+        *,
+        answer_id: str,
+        disposition: str,
+        carrier: str,
+        next_status: str,
+        next_epoch: int,
+        settled: bool,
+        payload: dict | None = None,
+    ) -> dict:
+        def _op(d: dict):
+            rec = d["waits"].get(wait_id)
+            if not isinstance(rec, dict):
+                raise CodecError("wait_not_found", f"unknown wait_id: {wait_id}")
+            rec["status"] = str(next_status)
+            rec["epoch"] = int(next_epoch)
+            rec.setdefault("answers", []).append({
+                "answer_id": str(answer_id),
+                "disposition": str(disposition),
+                "carrier": str(carrier),
+                "settled": bool(settled),
+                "payload": dict(payload or {}),
+            })
+            if disposition == "dated_not_now" and isinstance(payload, dict) and payload.get("wake_at"):
+                rec["deferred_until"] = int(payload["wake_at"])
+                rec["open_question"] = None
+            if settled:
+                rec["settled_answer_id"] = str(answer_id)
+                rec["settled_disposition"] = str(disposition)
+                rec["open_question"] = None
+            self._sync_principal_inbox_unlocked(d)
+            return dict(rec), True
+
+        return self._with_lock(_op)

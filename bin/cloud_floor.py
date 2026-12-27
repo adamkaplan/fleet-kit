@@ -5200,6 +5200,16 @@ class ExecSupervisorRunner:
                     )
                 except Exception:
                     pass
+            try:
+                if rcpt.get("work_id"):
+                    t_st = str(rcpt.get("terminal_state") or "unknown")
+                    self._wait_store().close_waits_for_work(str(rcpt.get("work_id")), reason=f"terminal_{t_st}")
+            except Exception as err:
+                print(
+                    "exec_supervisor: failed to close waits for %s (%s)"
+                    % (scrub(rcpt.get("work_id"), 48), scrub(type(err).__name__, 40)),
+                    file=sys.stderr,
+                )
             return disp
 
         # Step 1: New wakes ALWAYS go first!
@@ -5497,6 +5507,17 @@ class ExecSupervisorRunner:
         # mark notice_sent=True + terminal after successful send, send ZERO ACKs.
         if time.monotonic() < tick_deadline:
             summary["rejected_admissions"] = self._reconcile_rejected_admissions(exec_transport, engine, tick_deadline=tick_deadline, source=source)
+        # Step 4b: Poll additive `waits/<supervisor_id>/<wait_id>.json` blobs (outside receipt cursor),
+        # decide governance via compiled Lean `exec.wait_governance_step`, send one notice per `dedup_key`,
+        # and persist open questions ONLY on `open_promoted` (`open_auto` resumes without a question).
+        if time.monotonic() < tick_deadline:
+            summary["waits_processed"] = self._poll_pending_waits(
+                exec_transport,
+                engine,
+                _send_and_confirm,
+                _find_record_by_work_id,
+                kernel_key=kernel_key,
+            )
         # Step 5: Reconcile active mandate-bound Floor jobs against governance approval events
         # and retry Floor cancellation until Floor confirms terminal state. Always grant a small
         # bounded window even if Step 1 consumed tick_deadline so a receipt stall cannot starve a withdrawal cancel.
@@ -5504,6 +5525,277 @@ class ExecSupervisorRunner:
         summary["mandate_reconciled"] = self._reconcile_mandate_works(exec_transport, source, int(time.time()), tick_deadline=mandate_deadline, engine=engine)
         summary["enabled"] = True
         return summary
+
+    def _wait_store(self):
+        from fleetkit.exec_client.supervisor import WaitGovernanceStore
+        inbox = (self._env.get("CW_FLOOR_WAIT_INBOX_FILE") or "").strip() or None
+        return WaitGovernanceStore(os.path.join(self.state_dir, "exec-wait-governance.json"), inbox_path=inbox)
+
+    def _is_production_env(self):
+        """Derive production vs staging strictly from configured environment (never default False)."""
+        env_name = (self._env.get("CW_FLOOR_ENVIRONMENT") or self._env.get("FLOOR_ENVIRONMENT") or "").strip().lower()
+        blob_url = (self._env.get("CW_FLOOR_EXEC_BLOB_URL") or self._env.get("CW_FLOOR_BLOB_URL") or "").strip().lower()
+        if env_name == "staging" or blob_url.rstrip("/").endswith("-stg"):
+            return False
+        return True
+
+    def _build_wait_promotion_packet(self, ev):
+        """Choose valid options from BOTH `cause` and `evidence.error_code` (omitting `accept`/`edit` in this slice)."""
+        cause = str(ev.get("cause") or "")
+        err = str((ev.get("evidence") or {}).get("error_code") or "")
+        exhausted = int(ev.get("resumptions_used") or 0) >= int(ev.get("max_resumptions") or 1)
+        terminal_limit_errs = ("deadline_reached", "budget_exhausted", "approval_revoked", "explicit_stop")
+        if exhausted or err in terminal_limit_errs:
+            why = err if err in terminal_limit_errs else f"resumptions exhausted ({ev['resumptions_used']}/{ev['max_resumptions']})"
+            return {
+                "question": f"Wait {ev['wait_id']} ({cause}: {why}) cannot retry automatically; close or reject?",
+                "options": ["cancel", "reject"],
+                "evidence": dict(ev.get("evidence") or {}),
+                "recommendation": "cancel: automatic resumption is no longer permitted",
+            }
+        if cause == "hold":
+            return {
+                "question": f"Wait {ev['wait_id']} is held on a protected path; reject, cancel, defer, or clarify?",
+                "options": ["reject", "cancel", "dated_not_now", "clarify"],
+                "evidence": dict(ev.get("evidence") or {}),
+                "recommendation": "cancel: protected path hold requires principal review",
+            }
+        if cause in ("limit_reached", "unknown_failure"):
+            return {
+                "question": f"Wait {ev['wait_id']} ({cause}: {err or 'unknown'}) requires principal action; close, reject, or clarify?",
+                "options": ["cancel", "reject", "clarify"],
+                "evidence": dict(ev.get("evidence") or {}),
+                "recommendation": "cancel: inspect evidence before starting a new attempt",
+            }
+        return {
+            "question": f"Wait {ev['wait_id']} ({cause}) requires a decision; retry, cancel, defer, or clarify?",
+            "options": ["retry", "cancel", "dated_not_now", "clarify"],
+            "evidence": dict(ev.get("evidence") or {}),
+            "recommendation": "retry: resume once condition is clear",
+        }
+
+    def _poll_pending_waits(self, exec_transport, engine, send_and_confirm, find_record_by_work_id, *, kernel_key=None, now_s=None):
+        """Poll `waits/<supervisor_id>/<wait_id>.json` outside the receipt cursor:
+        - Paginates all blobs and reports invalid files / Lean refusals once each.
+        - Skips waits for already-closed work_ids and holds deferred (`dated_not_now`) waits until `wake_at`.
+        - Stores open questions FIRST before notifying; retries notice until confirmed.
+        - Routes `owner` / `principal_inbox` strictly to the durable principal inbox (NEVER falls back to `cos`).
+        """
+        if not (hasattr(exec_transport, "fetch_pending_waits_with_errors") or hasattr(exec_transport, "fetch_pending_waits")):
+            return 0
+        store = self._wait_store()
+        try:
+            if hasattr(exec_transport, "fetch_pending_waits_with_errors"):
+                waits, invalid = exec_transport.fetch_pending_waits_with_errors(supervisor_id=self.supervisor_id)
+            else:
+                waits, invalid = exec_transport.fetch_pending_waits(supervisor_id=self.supervisor_id), []
+        except Exception as err:
+            print("exec_supervisor: wait poll failed (%s)" % scrub(err, 120), file=sys.stderr)
+            return 0
+        for bad in invalid:
+            bkey = f"invalid_wait:{bad.get('wait_id')}:{bad.get('error_code')}"
+            if store.record_error_once(bkey, bad.get("detail") or bad.get("error_code") or "invalid_wait"):
+                print("exec_supervisor: invalid wait blob %s (%s)" % (scrub(bad.get("wait_id"), 48), scrub(bad.get("error_code"), 48)), file=sys.stderr)
+        if not waits:
+            return 0
+        from fleetkit.exec_client.kernel import decide_wait_governance
+        from fleetkit.exec_client.lifecycle import format_wait_notice
+        k_bin = kernel_key[0] if kernel_key else None
+        k_sha = kernel_key[1] if kernel_key else None
+        cur_now = int(time.time()) if now_s is None else int(now_s)
+        processed = 0
+        for ev in waits:
+            wid = str(ev.get("work_id") or "")
+            wait_id = str(ev.get("wait_id") or "")
+            dk = str(ev.get("dedup_key") or "")
+            if not dk or store.is_work_closed(wid) or store.has_sent_dedup_key(dk):
+                continue
+            if store.is_deferred_until(wait_id, cur_now):
+                continue
+            rec = find_record_by_work_id(wid)
+            worker_lbl = str(rec.get("worker") or "") if isinstance(rec, dict) else ""
+            reports_to = str(rec.get("reports_to") or "").strip() if isinstance(rec, dict) else ""
+            successor = str(rec.get("successor") or "").strip() if isinstance(rec, dict) else ""
+            issue = rec.get("issue") if isinstance(rec, dict) else None
+            repo = str(rec.get("repo") or "").strip() if isinstance(rec, dict) else ""
+            is_promoted = (str(ev.get("status") or "") == "open_promoted") or (int(ev.get("resumptions_used") or 0) >= int(ev.get("max_resumptions") or 1))
+            packet = self._build_wait_promotion_packet(ev) if is_promoted else None
+            requester_alive = bool(reports_to)
+            dec = decide_wait_governance(
+                {
+                    "event": "open_wait",
+                    "cause": str(ev["cause"]),
+                    "status": str(ev["status"]),
+                    "epoch": int(ev["epoch"]),
+                    "wake_at": int(ev["wake_at"]),
+                    "candidate_expires_at": int(ev["candidate_expires_at"]),
+                    "resumptions_used": int(ev["resumptions_used"]),
+                    "max_resumptions": int(ev["max_resumptions"]),
+                    "requester_alive": requester_alive,
+                    "has_successor": bool(successor),
+                    "has_question": bool(packet and packet.get("question")),
+                    "has_options": bool(packet and packet.get("options")),
+                    "has_evidence": bool(packet and isinstance(packet.get("evidence"), dict)),
+                    "has_recommendation": bool(packet and packet.get("recommendation")),
+                },
+                binary=k_bin or None,
+                expected_sha256=k_sha or None,
+            )
+            if not dec.get("accepted"):
+                rkey = f"lean_refusal:{wait_id}:{ev.get('epoch')}:{dec.get('error_code')}"
+                if store.record_error_once(rkey, str(dec.get("error_code") or "refused")):
+                    print("exec_supervisor: wait %s refused by Lean (%s)" % (scrub(wait_id, 48), scrub(dec.get("error_code"), 48)), file=sys.stderr)
+                continue
+            rcpt_role = str(dec.get("recipient") or "requester")
+            if rcpt_role in ("owner", "principal_inbox"):
+                # Durable principal inbox ONLY — NEVER route through _cluster_resolve_recipient or fall back to cos!
+                store.record_wait_observation(
+                    ev,
+                    recipient=rcpt_role,
+                    next_status=str(dec["next_status"]),
+                    promotion_packet=packet if dec.get("next_status") == "open_promoted" else None,
+                    mark_dedup_sent=True,
+                )
+                processed += 1
+                continue
+            if rcpt_role == "requester" and reports_to:
+                target = reports_to
+            elif rcpt_role == "successor" and successor:
+                target = successor
+            else:
+                # Unknown non-owner target -> durable principal inbox, NEVER cos
+                store.record_wait_observation(
+                    ev,
+                    recipient="principal_inbox",
+                    next_status=str(dec["next_status"]),
+                    promotion_packet=packet if dec.get("next_status") == "open_promoted" else None,
+                    mark_dedup_sent=True,
+                )
+                processed += 1
+                continue
+            # Store FIRST, then notify; mark dedup_key sent ONLY after confirmed delivery (retries on failure).
+            store.record_wait_observation(
+                ev,
+                recipient=target,
+                next_status=str(dec["next_status"]),
+                promotion_packet=packet if dec.get("next_status") == "open_promoted" else None,
+                mark_dedup_sent=False,
+            )
+            notice = format_wait_notice(
+                ev,
+                target,
+                worker=worker_lbl,
+                promotion_packet=packet if dec.get("next_status") == "open_promoted" else None,
+            )
+            sent_ok = send_and_confirm(target, notice, issue, repo, dedup_key=dk)
+            if sent_ok:
+                store.mark_dedup_sent(dk)
+                processed += 1
+        return processed
+
+    def answer_wait(
+        self,
+        wait_id,
+        *,
+        disposition,
+        carrier,
+        answer_id,
+        simulated=False,
+        is_production=None,
+        real_person_approval=False,
+        expected_candidate_sha="",
+        expected_target_branch="",
+        payload=None,
+        within_mandate=True,
+        exec_transport=None,
+    ):
+        """Record a governance answer for a durable `wait_id` via compiled Lean `exec.wait_governance_step`
+        and forward `workspec.wait_answer.v1` to Floor through the ordinary Azure Storage Queue when required."""
+        from fleetkit.exec_client.codec import build_wait_answer
+        from fleetkit.exec_client.kernel import decide_wait_governance
+
+        store = self._wait_store()
+        rec = store.get_wait(str(wait_id))
+        if rec is None:
+            return {"accepted": False, "error_code": "wait_not_found", "queued": False}
+        if rec.get("status") == "closed" or store.is_work_closed(str(rec.get("work_id") or "")):
+            return {"accepted": False, "error_code": "wait_closed", "queued": False}
+        eff_prod = self._is_production_env() if is_production is None else bool(is_production)
+        packet = rec.get("open_question") if isinstance(rec.get("open_question"), dict) else {}
+        allowed_opts = list(packet.get("options") or [])
+        option_ok = (str(disposition) in allowed_opts) if allowed_opts else True
+        cand_sha = str(expected_candidate_sha or rec.get("candidate_sha") or "")
+        t_branch = str(expected_target_branch or rec.get("target_branch") or "")
+        cand_matches = (not rec.get("candidate_sha")) or (cand_sha == rec.get("candidate_sha"))
+        branch_matches = (not rec.get("target_branch")) or (t_branch == rec.get("target_branch"))
+        new_wake_at = int((payload or {}).get("wake_at") or 0) if isinstance(payload, dict) else 0
+
+        dec = decide_wait_governance(
+            {
+                "event": "submit_answer",
+                "cause": str(rec["cause"]),
+                "status": str(rec["status"]),
+                "epoch": int(rec["epoch"]),
+                "answer_epoch": int(rec["epoch"]),
+                "wake_at": int(rec["wake_at"]),
+                "new_wake_at": new_wake_at,
+                "candidate_expires_at": int(rec["candidate_expires_at"]),
+                "resumptions_used": int(rec["resumptions_used"]),
+                "max_resumptions": int(rec["max_resumptions"]),
+                "requester_alive": rec.get("recipient") not in ("successor", "principal_inbox"),
+                "has_successor": rec.get("recipient") == "successor",
+                "disposition": str(disposition),
+                "carrier": str(carrier),
+                "option_in_allowed": option_ok,
+                "within_mandate": bool(within_mandate),
+                "candidate_matches": bool(cand_matches),
+                "target_branch_matches": bool(branch_matches),
+                "is_production": eff_prod,
+                "real_person_approval": bool(real_person_approval),
+                "simulated": bool(simulated),
+            }
+        )
+        if not dec.get("accepted"):
+            return {"accepted": False, "error_code": str(dec.get("error_code") or "rejected"), "queued": False}
+
+        queued = False
+        answer_msg = None
+        if dec.get("forward_to_floor"):
+            answer_msg = build_wait_answer(
+                work_id=str(rec["work_id"]),
+                wait_id=str(rec["wait_id"]),
+                epoch=int(rec["epoch"]),
+                answer_id=str(answer_id),
+                disposition=str(disposition),
+                carrier=str(carrier),
+                simulated=bool(simulated),
+                expected_candidate_sha=cand_sha,
+                expected_target_branch=t_branch,
+                payload=dict(payload or {}),
+            )
+            if exec_transport is None:
+                exec_transport = build_exec_transport(env=self._env)
+            q_res = exec_transport.submit_wait_answer(answer_msg)
+            queued = bool((q_res or {}).get("queued"))
+
+        store.record_answer(
+            str(rec["wait_id"]),
+            answer_id=str(answer_id),
+            disposition=str(disposition),
+            carrier=str(carrier),
+            next_status=str(dec["next_status"]),
+            next_epoch=int(dec["next_epoch"]),
+            settled=bool(dec["settled"]),
+            payload=dict(payload or {}),
+        )
+        return {
+            "accepted": True,
+            "settled": bool(dec["settled"]),
+            "next_status": str(dec["next_status"]),
+            "next_epoch": int(dec["next_epoch"]),
+            "queued": queued,
+            "answer": answer_msg,
+        }
 
     def _record_belongs_to_runner(self, rec, source=None):
         """True iff `rec` belongs to this runner's configured (owner, supervisor_id, environment).
@@ -6106,11 +6398,45 @@ def queue_pane_resume_command(state, agent, reason):
     state.setdefault("pane_commands", []).append(cmd)
     state.setdefault("pane_outbox", []).append(cmd)
     return cmd
+
+
+def cmd_wait_answer(argv=None, *, exec_transport=None, env=None):
+    """Subcommand on `bin/cloud_floor.py` (`wait-answer`) to answer an open `workspec.wait.v1` question."""
+    import argparse
+    import uuid
+    ap = argparse.ArgumentParser(prog="cloud_floor.py wait-answer", description="Answer an open workspec.wait.v1 question.")
+    ap.add_argument("--state-dir", required=True)
+    ap.add_argument("--wait-id", required=True)
+    ap.add_argument("--disposition", required=True, choices=["retry", "cancel", "reject", "dated_not_now", "clarify"])
+    ap.add_argument("--carrier", required=True, choices=["person", "requester"])
+    ap.add_argument("--answer-id", default="")
+    ap.add_argument("--wake-at", type=int, default=0)
+    ap.add_argument("--simulated", action="store_true")
+    args = ap.parse_args(argv)
+    eff_env = dict(os.environ if env is None else env)
+    runner = ExecSupervisorRunner(args.state_dir, env=eff_env)
+    payload = {"wake_at": int(args.wake_at)} if args.disposition == "dated_not_now" else {}
+    ans_id = args.answer_id.strip() or f"ans_{uuid.uuid4().hex[:16]}"
+    res = runner.answer_wait(
+        args.wait_id,
+        disposition=args.disposition,
+        carrier=args.carrier,
+        answer_id=ans_id,
+        simulated=bool(args.simulated),
+        payload=payload,
+        exec_transport=exec_transport,
+    )
+    print(json.dumps(res, sort_keys=True))
+    return 0 if res.get("accepted") else 1
+
+
 if __name__ == "__main__":
     import sys as _sys
     _args = _sys.argv[1:]
+    if _args[:1] == ["wait-answer"]:
+        raise SystemExit(cmd_wait_answer(_args[1:]))
     if _args[:1] != ["pane-relay"]:
-        raise SystemExit("usage: cloud_floor.py pane-relay --kit-root DIR --state-dir DIR")
+        raise SystemExit("usage: cloud_floor.py <pane-relay|wait-answer> ...")
     _kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
     for _flag in ("--kit-root", "--state-dir"):
         if _flag in _args:

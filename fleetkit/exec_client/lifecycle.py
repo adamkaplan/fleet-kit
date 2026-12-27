@@ -723,6 +723,49 @@ def objective_check_failure_phrase(rcpt: dict) -> str:
     return "objective check could not run; issue stays open"
 
 
+def format_wait_notice(
+    wait_event: dict,
+    recipient: str,
+    *,
+    worker: str = "",
+    promotion_packet: dict | None = None,
+) -> str:
+    """Format a non-terminal waiting notice (`waiting: <cause>, on <recipient>, until <wake_at>`).
+
+    A wait is NEVER a terminal receipt; this notice intentionally avoids terminal wording.
+    """
+    from fleetkit.exec_client.codec import validate_wait_event
+
+    ev = validate_wait_event(wait_event)
+    cause = _safe_header_token(ev["cause"], 48)
+    rcpt = _safe_header_token(recipient or "requester", 64)
+    wid = _safe_header_token(ev["work_id"], 64)
+    wait_id = _safe_header_token(ev["wait_id"], 64)
+    status = _safe_header_token(ev["status"], 32)
+    wake_at = int(ev["wake_at"])
+    epoch = int(ev["epoch"])
+    lbl = _safe_header_token(worker or wid, 64)
+    lines = [
+        f"waiting: {cause}, on {rcpt}, until {wake_at} "
+        f"(worker={lbl}, wait_id={wait_id}, epoch={epoch}, status={status}, work_id={wid})"
+    ]
+    if isinstance(promotion_packet, dict) and status == "open_promoted":
+        q = _safe_header_token(str(promotion_packet.get("question") or ""), 200)
+        opts = [
+            _safe_header_token(str(o), 32)
+            for o in (promotion_packet.get("options") or [])
+            if str(o).strip()
+        ]
+        rec = _safe_header_token(str(promotion_packet.get("recommendation") or ""), 120)
+        if q:
+            lines.append(f"question: {q}")
+        if opts:
+            lines.append("options: " + ", ".join(opts))
+        if rec:
+            lines.append(f"recommendation: {rec}")
+    return "\n".join(lines)
+
+
 def format_failed_objective_issue_comment(
     rcpt: dict,
     record: dict | None = None,
@@ -828,7 +871,8 @@ def format_exec_result_wake(
         else:
             header_parts = [f"Floor worker {worker} follow-up to {resolves_rid} (result_id={rid}; job was {prior_lbl}; change was not pushed)"]
     else:
-        header_parts = [f"Floor worker {worker} finished ({state}, result_id={rid})"]
+        display_state = "declined by person" if err == "person_rejected" else state
+        header_parts = [f"Floor worker {worker} finished ({display_state}, result_id={rid})"]
         if is_artifact_rcpt and state == "delivered" and proof.get("requirement") == "artifact_verified" and bool(proof.get("satisfied", False)):
             cand_sha = _safe_header_token(proof.get("candidate_sha256") or "", 64)
             header_parts.append(f"delivered, verified artifact (candidate_sha256={cand_sha})" if cand_sha else "delivered, verified artifact")

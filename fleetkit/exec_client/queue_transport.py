@@ -57,6 +57,8 @@ from fleetkit.exec_client.codec import (
     validate_lookup_response,
     validate_result_receipt,
     validate_supervisor_id,
+    validate_wait_answer,
+    validate_wait_event,
     work_artifact_blob_path,
 )
 from fleetkit.exec_client.http_transport import (
@@ -775,6 +777,91 @@ class ExecQueueBlobTransport:
         if quarantined:
             raise CodecError(quarantined[0]["error_code"], "invalid receipt in pending blob receipts")
         return valid
+
+    def list_wait_ids(self, supervisor_id: str) -> list[str]:
+        """List all `waits/<supervisor_id>/<wait_id>.json` blobs across all pages (outside `receipts/`)."""
+        sup = validate_supervisor_id(supervisor_id)
+        prefix = f"waits/{sup}/"
+        pat = re.compile(rf"^{re.escape(prefix)}(wait_[0-9a-f]{{16}})\.json$")
+        wait_ids: set[str] = set()
+        marker = ""
+        pages_used = 0
+        while True:
+            if pages_used >= self._max_list_pages:
+                raise TransportError("blob_list_truncated", "wait blob listing exceeded maximum page bound")
+            q = {"restype": "container", "comp": "list", "prefix": prefix, "maxresults": str(self._page_size)}
+            if marker:
+                q["marker"] = marker
+            url, hdrs, is_bearer = self._with_sas_or_bearer(self._blob_url, "", self._blob_sas_provider, extra_query=q)
+            status, body = self._http_idempotent("GET", url, headers=hdrs)
+            pages_used += 1
+            if status in (401, 403) and is_bearer:
+                raise TransportError("azure_login_expired", "Azure sign-in expired or unauthorized for waits list; run az login", status_code=status)
+            if status == 404:
+                return sorted(wait_ids)
+            if status != 200:
+                raise TransportError("transport_http_error", f"list waits failed with HTTP {status}", status_code=status)
+            names, next_marker = _parse_blob_list_xml(body)
+            for name in names:
+                m = pat.match(name)
+                if m:
+                    wait_ids.add(m.group(1))
+            if not next_marker:
+                break
+            marker = next_marker
+        return sorted(wait_ids)
+
+    def fetch_wait_event(self, supervisor_id: str, wait_id: str) -> dict:
+        """Read and strictly validate `waits/<supervisor_id>/<wait_id>.json` as `workspec.wait.v1`."""
+        sup = validate_supervisor_id(supervisor_id)
+        if not re.fullmatch(r"wait_[0-9a-f]{16}", str(wait_id or "")):
+            raise CodecError("invalid_wait_id", "invalid wait_id path segment")
+        path = f"waits/{sup}/{wait_id}.json"
+        url, hdrs, is_bearer = self._with_sas_or_bearer(self._blob_url, "/" + path, self._blob_sas_provider)
+        status, body = self._http_idempotent("GET", url, headers=hdrs)
+        if status in (401, 403) and is_bearer:
+            raise TransportError("azure_login_expired", "Azure sign-in expired or unauthorized for wait blob; run az login", status_code=status)
+        if status != 200:
+            raise TransportError("transport_http_error", f"fetch wait {wait_id} failed with HTTP {status}", status_code=status)
+        return validate_wait_event(parse_strict_json(body))
+
+    def fetch_pending_waits_with_errors(self, *, supervisor_id: str | None = None) -> tuple[list[dict], list[dict]]:
+        """Fetch all valid `workspec.wait.v1` events under `waits/<supervisor_id>/` and report invalid blobs."""
+        sup = validate_supervisor_id(supervisor_id or "")
+        valid: list[dict] = []
+        invalid: list[dict] = []
+        for wid in self.list_wait_ids(sup):
+            try:
+                valid.append(self.fetch_wait_event(sup, wid))
+            except CodecError as err:
+                invalid.append({"wait_id": wid, "error_code": err.code, "detail": str(err)})
+        return valid, invalid
+
+    def fetch_pending_waits(self, *, supervisor_id: str | None = None) -> list[dict]:
+        """Fetch all valid `workspec.wait.v1` events under `waits/<supervisor_id>/`."""
+        valid, _invalid = self.fetch_pending_waits_with_errors(supervisor_id=supervisor_id)
+        return valid
+
+    def submit_wait_answer(self, answer: dict) -> dict:
+        """Validate `workspec.wait_answer.v1` and enqueue it onto the ordinary Azure Storage Queue."""
+        validated = validate_wait_answer(answer)
+        xml_bytes, _ = _xml_queue_message(validated)
+        if len(xml_bytes) > self._max_request_bytes:
+            raise TransportError("request_too_large", "wait answer queue message exceeds maximum request size")
+        q_url, q_hdrs, q_bearer = self._with_sas_or_bearer(self._queue_url, "/messages", self._queue_sas_provider)
+        q_hdrs["Content-Type"] = "application/xml"
+        status, _ = self._http_once("POST", q_url, body=xml_bytes, headers=q_hdrs)
+        if status in (401, 403) and q_bearer:
+            raise TransportError("azure_login_expired", "Azure sign-in expired or unauthorized for wait answer queue; run az login", status_code=status)
+        if status in (200, 201):
+            return {
+                "queued": True,
+                "status_code": status,
+                "wait_id": validated["wait_id"],
+                "answer_id": validated["answer_id"],
+                "disposition": validated["disposition"],
+            }
+        raise TransportError("transport_http_error", f"wait answer queue post failed with HTTP {status}", status_code=status)
 
     def ack_receipt(
         self,

@@ -1,6 +1,7 @@
 import Lean.Data.Json
 import GenericExecKernel
 import MandateGovernance
+import WaitingGovernance
 
 /-! Native newline-delimited JSON-RPC 2.0 server for `fleet-generic-exec-kernel`.
     Protocol-compatible with `fleetkit/core/kernel_client.py` (`KernelClient`):
@@ -12,7 +13,7 @@ import MandateGovernance
       - `exec.delivery_ack`
     Also supports `--version` and `--replay <vectors.json>`. -/
 
-open Lean GenericExecKernel MandateGovernance
+open Lean GenericExecKernel MandateGovernance WaitingGovernance
 
 private def okResp (id : Json) (r : Json) : Json :=
   Json.mkObj [("jsonrpc", Json.str "2.0"), ("id", id), ("result", r)]
@@ -41,7 +42,8 @@ private def helloJson : Json :=
       Json.str "exec.format_summary",
       Json.str "exec.commission_check",
       Json.str "exec.mandate_commission_check",
-      Json.str "exec.mandate_running_action"
+      Json.str "exec.mandate_running_action",
+      Json.str "exec.wait_governance_step"
     ])
   ]
 
@@ -652,6 +654,96 @@ private def handleMandateRunningAction (p : Json) : Except String Json := do
     ("allow_landing", Json.bool dec.allowLanding)
   ])
 
+private def parseWaitCause (s : String) : Except String WaitCause :=
+  match s with
+  | "hold" => pure .hold
+  | "trunk_contention" => pure .trunkContention
+  | "reviewer_unavailable" => pure .reviewerUnavailable
+  | "undecided_group" => pure .undecidedGroup
+  | "repeated_noop_repair" => pure .repeatedNoopRepair
+  | "checkpoint" => pure .checkpoint
+  | "limit_reached" => pure .limitReached
+  | "unknown_failure" => pure .unknownFailure
+  | other => throw s!"invalid wait cause: {other}"
+
+private def parseWaitStatus (s : String) : Except String WaitStatus :=
+  match s with
+  | "open_auto" => pure .openAuto
+  | "open_promoted" => pure .openPromoted
+  | "settled" => pure .settled
+  | "cancelled" => pure .cancelled
+  | other => throw s!"invalid wait status: {other}"
+
+private def parseWaitEventKind (s : String) : Except String WaitEventKind :=
+  match s with
+  | "open_wait" => pure .openWait
+  | "submit_answer" => pure .submitAnswer
+  | "exhausted" => pure .exhausted
+  | other => throw s!"invalid wait event: {other}"
+
+private def parseWaitDisposition (s : String) : Except String WaitDisposition :=
+  match s with
+  | "" => pure .none
+  | "retry" => pure .retry
+  | "cancel" => pure .cancel
+  | "accept" => pure .accept
+  | "edit" => pure .edit
+  | "reject" => pure .reject
+  | "clarify" => pure .clarify
+  | "dated_not_now" => pure .datedNotNow
+  | other => throw s!"invalid wait disposition: {other}"
+
+private def parseWaitCarrier (s : String) : Except String WaitCarrier :=
+  match s with
+  | "" => pure .none
+  | "person" => pure .person
+  | "requester" => pure .requester
+  | _ => pure .other
+
+private def handleWaitGovernanceStep (p : Json) : Except String Json := do
+  let event ← parseWaitEventKind (← p.getObjValAs? String "event")
+  let cause ← parseWaitCause (← p.getObjValAs? String "cause")
+  let status ← parseWaitStatus (← p.getObjValAs? String "status")
+  let epoch ← p.getObjValAs? Nat "epoch"
+  let answerEpoch := (p.getObjValAs? Nat "answer_epoch").toOption.getD epoch
+  let wakeAt := (p.getObjValAs? Nat "wake_at").toOption.getD 0
+  let newWakeAt := (p.getObjValAs? Nat "new_wake_at").toOption.getD 0
+  let candidateExpiresAt := (p.getObjValAs? Nat "candidate_expires_at").toOption.getD 0
+  let resumptionsUsed := (p.getObjValAs? Nat "resumptions_used").toOption.getD 0
+  let maxResumptions := (p.getObjValAs? Nat "max_resumptions").toOption.getD 1
+  let requesterAlive := (p.getObjValAs? Bool "requester_alive").toOption.getD true
+  let hasSuccessor := (p.getObjValAs? Bool "has_successor").toOption.getD false
+  let hasQuestion := (p.getObjValAs? Bool "has_question").toOption.getD false
+  let hasOptions := (p.getObjValAs? Bool "has_options").toOption.getD false
+  let hasEvidence := (p.getObjValAs? Bool "has_evidence").toOption.getD false
+  let hasRecommendation := (p.getObjValAs? Bool "has_recommendation").toOption.getD false
+  let disposition ← parseWaitDisposition ((p.getObjValAs? String "disposition").toOption.getD "")
+  let carrier ← parseWaitCarrier ((p.getObjValAs? String "carrier").toOption.getD "")
+  let optionInAllowed := (p.getObjValAs? Bool "option_in_allowed").toOption.getD true
+  let withinMandate := (p.getObjValAs? Bool "within_mandate").toOption.getD true
+  let candidateMatches := (p.getObjValAs? Bool "candidate_matches").toOption.getD true
+  let targetBranchMatches := (p.getObjValAs? Bool "target_branch_matches").toOption.getD true
+  let isProduction := (p.getObjValAs? Bool "is_production").toOption.getD false
+  let realPersonApproval := (p.getObjValAs? Bool "real_person_approval").toOption.getD false
+  let simulated := (p.getObjValAs? Bool "simulated").toOption.getD false
+  let dec := decideWaitGovernance {
+    event, cause, status, epoch, answerEpoch, wakeAt, newWakeAt, candidateExpiresAt,
+    resumptionsUsed, maxResumptions, requesterAlive, hasSuccessor,
+    hasQuestion, hasOptions, hasEvidence, hasRecommendation,
+    disposition, carrier, optionInAllowed, withinMandate,
+    candidateMatches, targetBranchMatches, isProduction, realPersonApproval, simulated
+  }
+  pure (Json.mkObj [
+    ("accepted", Json.bool dec.accepted),
+    ("settled", Json.bool dec.settled),
+    ("next_status", Json.str dec.nextStatus),
+    ("next_epoch", Json.num dec.nextEpoch),
+    ("recipient", Json.str dec.recipient),
+    ("emit_notice", Json.bool dec.emitNotice),
+    ("forward_to_floor", Json.bool dec.forwardToFloor),
+    ("error_code", Json.str dec.errorCode)
+  ])
+
 private def dispatchMethod (method : String) (params : Json) : Except String Json :=
   if method == "exec.admit" then handleAdmit params
   else if method == "exec.admission_step" then handleAdmissionStep params
@@ -665,6 +757,7 @@ private def dispatchMethod (method : String) (params : Json) : Except String Jso
   else if method == "exec.commission_check" then handleCommissionCheck params
   else if method == "exec.mandate_commission_check" then handleMandateCommissionCheck params
   else if method == "exec.mandate_running_action" then handleMandateRunningAction params
+  else if method == "exec.wait_governance_step" then handleWaitGovernanceStep params
   else throw s!"unknown method: {method}"
 
 private def handleLine (line : String) : Json × Bool :=
@@ -684,7 +777,8 @@ private def handleLine (line : String) : Json × Bool :=
                   method == "exec.supervisor_register" || method == "exec.cancel_step" ||
                   method == "exec.observe_state" || method == "exec.artifact_read_auth" ||
                   method == "exec.format_summary" || method == "exec.commission_check" ||
-                  method == "exec.mandate_commission_check" || method == "exec.mandate_running_action" then
+                  method == "exec.mandate_commission_check" || method == "exec.mandate_running_action" ||
+                  method == "exec.wait_governance_step" then
             match dispatchMethod method params with
             | .ok r => (okResp id r, false)
             | .error e => (errResp id (-32602) "Invalid params" (some e), false)
