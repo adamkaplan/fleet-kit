@@ -477,6 +477,53 @@ class TestArtifactResultReceive(unittest.TestCase):
             self.assertIn("delivered, verified artifact", req_msgs[0]["text"])
             self.assertNotIn("landed", req_msgs[0]["text"].lower())
 
+    def test_refused_artifact_with_preserved_candidate_uses_not_accepted_candidate_filename_and_label(self) -> None:
+        cand_body = b"Unaccepted candidate text.\n"
+        rcpt = _make_artifact_receipt(
+            seq=1,
+            work_id="wrk_art_refused_cand",
+            result_id="res_art_refused_cand",
+            terminal_state="failed",
+            satisfied=False,
+            error_code="artifact_digest_mismatch",
+            candidate_bytes=cand_body,
+            include_artifacts=True,
+            summary="artifact delivery refused: artifact_digest_mismatch; NOT ACCEPTED",
+        )
+        tr = _FakeArtifactQueueTransport(
+            [rcpt],
+            {rcpt["artifacts"][0]["blob_ref"]: cand_body},
+        )
+        rec = {
+            "worker": "art-refused-cand",
+            "backend": "floor",
+            "exec_transport": "queue",
+            "exec_idempotency_key": rcpt["idempotency_key"],
+            "work_id": rcpt["work_id"],
+            "reports_to": "widget-lead",
+            "issue": 619,
+            "repo": "",
+        }
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td) / "state"
+            state.mkdir(mode=0o700)
+            res, sent = self._run_supervisor_tick(state, tr, rec)
+            self.assertEqual(res["delivered"], 1)
+            self.assertEqual(tr.acked[0]["disposition"], "escalated")
+
+            saved_files = list((state / "exec-results").glob("*report.md"))
+            self.assertEqual(len(saved_files), 1)
+            self.assertIn("not_accepted_candidate", saved_files[0].name)
+            self.assertEqual(saved_files[0].read_bytes(), cand_body)
+
+            req_msgs = [m for m in sent if m["to"] == "widget-lead"]
+            self.assertEqual(len(req_msgs), 1)
+            txt = req_msgs[0]["text"]
+            self.assertIn(f"not_accepted_candidate={saved_files[0]}", txt)
+            self.assertNotIn("full_answer=", txt)
+            self.assertNotIn("delivered, verified artifact", txt)
+            self.assertNotIn("landed", txt.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

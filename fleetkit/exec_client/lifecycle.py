@@ -590,7 +590,13 @@ def fetch_and_save_receipt_artifact(
     prefix = artifact_result_prefix(result_id)
     rel_name = art_path.replace("/", "__") if "/" in art_path else Path(art_path).name
     safe_base = _SAFE_FNAME_RE.sub("_", rel_name or "artifact.txt")[:64].lstrip(".") or "artifact.txt"
-    final_path = out_dir / f"{prefix}{safe_base}"
+    is_unaccepted_art = (
+        isinstance(rcpt, dict)
+        and rcpt.get("schema") == ARTIFACT_RESULT_SCHEMA
+        and str(rcpt.get("terminal_state") or "") != "delivered"
+    )
+    cand_tag = "not_accepted_candidate_" if is_unaccepted_art else ""
+    final_path = out_dir / f"{prefix}{cand_tag}{safe_base}"
     tmp_path = None
     try:
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -852,15 +858,18 @@ def format_exec_result_wake(
     all_paths = [p for p in (artifact_paths or []) if isinstance(p, str) and p.strip()]
     if artifact_path and artifact_path not in all_paths:
         all_paths.insert(0, artifact_path)
+    is_unaccepted_art = is_artifact_rcpt and state != "delivered"
+    ans_label = "not_accepted_candidate" if is_unaccepted_art else "full_answer"
+    multi_label = "not_accepted_candidates" if is_unaccepted_art else "artifacts"
     if len(all_paths) == 1:
-        header_parts.append(f"full_answer={_safe_header_token(all_paths[0], 256)}")
+        header_parts.append(f"{ans_label}={_safe_header_token(all_paths[0], 256)}")
     elif len(all_paths) > 1:
         joined = ", ".join(_safe_header_token(p, 256) for p in all_paths)
-        header_parts.append(f"artifacts={joined}")
+        header_parts.append(f"{multi_label}={joined}")
     elif artifact_note:
-        header_parts.append(f"full_answer=pending ({_safe_header_token(artifact_note, 160)})")
+        header_parts.append(f"{ans_label}=pending ({_safe_header_token(artifact_note, 160)})")
     elif artifact_pending:
-        header_parts.append("full_answer=pending (full text not here yet; retrying)")
+        header_parts.append(f"{ans_label}=pending (full text not here yet; retrying)")
     if all_paths and artifact_pending:
         header_parts.append("more_artifacts=pending (retrying)")
     if damaged_artifacts:
