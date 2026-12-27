@@ -554,7 +554,7 @@ class TestOwedDutyAndBoundedWait(unittest.TestCase):
                     ))
                     return disc
 
-            cfg = dict(self.sb.DEFAULTS, batch_seconds=0, v2_light=True)
+            cfg = dict(self.sb.DEFAULTS, batch_seconds=0, v2_light=True, opencode="/usr/bin/opencode")
 
             class _FakeHerdr:
                 def agent_get(self, pane):
@@ -563,7 +563,7 @@ class TestOwedDutyAndBoundedWait(unittest.TestCase):
                     return {"pane_id": pane, "agent_session": sid, "status": st}
 
                 def pane_process_info(self, pane):
-                    return [{"cmdline": [cfg["opencode"]]}]
+                    return [{"cmdline": "/usr/bin/opencode"}]
 
                 def pane_report_metadata_token(self, *a, **kw):
                     return {}
