@@ -825,7 +825,8 @@ def validate_artifact_result_receipt(obj: object) -> dict:
     if src_sha and not _SHA256_RE.fullmatch(src_sha):
         raise CodecError("proof_missing_or_invalid", "invalid proof.sources_sha256")
     if tstate == "delivered":
-        if not proof["satisfied"] or not cand_sha or not src_sha or proof["round_num"] < 1:
+        is_partial_open = (not proof["satisfied"]) and obj["error_code"] == "partial_delivery_open"
+        if (not proof["satisfied"] and not is_partial_open) or not cand_sha or not src_sha or proof["round_num"] < 1:
             raise CodecError("proof_missing_or_invalid", "delivered receipt requires satisfied proof and valid digests")
     elif proof["satisfied"]:
         raise CodecError("proof_missing_or_invalid", "non-delivered artifact receipt cannot carry proof.satisfied=true")
