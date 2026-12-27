@@ -330,7 +330,7 @@ class TestSharedWaitingStateV1(unittest.TestCase):
         import unittest.mock
         import urllib.parse
         import xml.etree.ElementTree as ET
-        from tests.switchboard.harness import sb
+        from tests.switchboard.support.core import sb
         cloud_floor = sb.load_module("cloud_worker").bind(vars(sb)).cloud_floor
         from fleetkit.exec_client.queue_transport import ExecQueueBlobTransport
 
