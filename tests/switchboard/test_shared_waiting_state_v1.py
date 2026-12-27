@@ -330,7 +330,8 @@ class TestSharedWaitingStateV1(unittest.TestCase):
         import unittest.mock
         import urllib.parse
         import xml.etree.ElementTree as ET
-        import cloud_floor
+        from tests.switchboard.harness import sb
+        cloud_floor = sb.load_module("cloud_worker").bind(vars(sb)).cloud_floor
         from fleetkit.exec_client.queue_transport import ExecQueueBlobTransport
 
         blobs: dict[str, bytes] = {}
@@ -414,7 +415,7 @@ class TestSharedWaitingStateV1(unittest.TestCase):
 
                     def send(self, sender, recipient, text, issue=None, repo=None, dedup_key=None, **_kw):
                         sent_notices.append((recipient, text, dedup_key))
-                        return True
+                        return {"sent": True, "action": "wake"}
 
                 eng = _FakeEngine()
                 env = {
