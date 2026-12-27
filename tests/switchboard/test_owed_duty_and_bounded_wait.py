@@ -463,13 +463,14 @@ class TestOwedDutyAndBoundedWait(unittest.TestCase):
         from tools import owed_items
 
         with tempfile.TemporaryDirectory() as d:
-            worker_code = (
-                "import sys; sys.path.insert(0, sys.argv[1]); "
-                "from tools import owed_items; "
-                "sd, prefix = sys.argv[2], sys.argv[3]; "
-                "for i in range(20): "
-                "    owed_items.record_owed_item(sd, f'{prefix}:{i}', post='p1', what=f'job {prefix}-{i}', first_failed_at=1000+i)"
-            )
+            worker_code = "\n".join([
+                "import sys",
+                "sys.path.insert(0, sys.argv[1])",
+                "from tools import owed_items",
+                "sd, prefix = sys.argv[2], sys.argv[3]",
+                "for i in range(20):",
+                "    owed_items.record_owed_item(sd, f'{prefix}:{i}', post='p1', what=f'job {prefix}-{i}', first_failed_at=1000+i)",
+            ])
             p1 = subprocess.Popen([sys.executable, "-c", worker_code, str(REPO), d, "procA"])
             p2 = subprocess.Popen([sys.executable, "-c", worker_code, str(REPO), d, "procB"])
             self.assertEqual(p1.wait(timeout=30), 0)
@@ -517,16 +518,18 @@ class TestOwedDutyAndBoundedWait(unittest.TestCase):
             v2_sent: list[tuple[str, str]] = []
 
             class _FakeV2:
-                def messages(self, sid, limit=50):
+                def message_list(self, sid, limit=50, type=None):
                     return []
 
-                def prompt_async(self, sid, text, **kw):
-                    v2_sent.append((sid, text))
-                    return {"ok": True}
+                def message_pages(self, sid, page_size, kind, max_pages):
+                    return []
+
+                def inbox_list(self, sid):
+                    return []
 
                 def synthetic(self, sid, text, **kw):
                     v2_sent.append((sid, text))
-                    return {"ok": True}
+                    return {"id": f"msg_{len(v2_sent)}"}
 
             class _RealEngine(self.sb.Switchboard):
                 def discover(self, now):
@@ -542,7 +545,8 @@ class TestOwedDutyAndBoundedWait(unittest.TestCase):
                     }
                     return self.sb.Discovery(agents=agents, problems=[])
 
-            eng = _RealEngine({"defaults": {"batch_seconds": 0}}, _FakeV2(), None, None, now=lambda: clock[0], state_dir=state)
+            cfg = dict(self.sb.DEFAULTS, batch_seconds=0, v2_light=True)
+            eng = _RealEngine(cfg, _FakeV2(), None, self.sb.AuditLog(state / "audit.jsonl"), now=lambda: clock[0], state_dir=state)
             # First prove why the guard matters: raw Switchboard.send on a DEAD registered post returns held:True!
             raw_dead = eng.send("switchboard", "caretaker", "raw probe to dead post")
             self.assertIs(raw_dead.get("sent"), False)
