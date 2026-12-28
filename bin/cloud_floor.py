@@ -589,9 +589,10 @@ def check_floor_admission(args, repo, brief, config):
                 if os.path.isfile(_sp):
                     _owner, _ = _exec_supervisor_identity(_ensure_floor_settings())
                     _who = floor_who()
+                    _cid = (_ensure_floor_settings().get("CW_FLOOR_EXEC_CALLER_ID") or _who).strip()
                     _sid = session_key(_who, getattr(args, "name", ""), repo)
                     _ik = launch_key(_who, _sid)
-                    _dk = "direct:%d:%s:%d:%s:%d:%s" % (len(_owner), _owner, len(_who), _who, len(_ik), _ik)
+                    _dk = "direct:%d:%s:%d:%s:%d:%s" % (len(_owner), _owner, len(_cid), _cid, len(_ik), _ik)
                     _prior = SubmissionStore(_sp).get(_dk)
                     if _prior is not None and _prior.get("state") in ("rejected", "indeterminate", "transport_queued", "in_flight"):
                         return   # allow terminal refusal retrieval or read-only pending reconciliation
@@ -1013,8 +1014,9 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
     hard_s = _seconds(getattr(args, "hard", None), 8 * 3600, flag="--hard")
     idle_s = _seconds(getattr(args, "idle", None), 3600, flag="--idle")
     idem_key = launch_key(who, session_id)
+    exec_caller_id = (env_of().get("CW_FLOOR_EXEC_CALLER_ID") or who).strip()
     # 3-part Lean-aligned domain key: direct:<len>:<owner>:<len>:<caller_id>:<len>:<idempotency_key>
-    domain_key = "direct:%d:%s:%d:%s:%d:%s" % (len(owner), owner, len(who), who, len(idem_key), idem_key)
+    domain_key = "direct:%d:%s:%d:%s:%d:%s" % (len(owner), owner, len(exec_caller_id), exec_caller_id, len(idem_key), idem_key)
     caller_fp = _raw_caller_fingerprint(
         repo, branch, base, role_name, brief, preview, hard_s,
         issue=getattr(args, "issue", None), reports_to=getattr(args, "reports_to", None) or "",
@@ -1200,7 +1202,7 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
         client = ExecHttpClient(transport=exec_transport, store=store)
         cur = store.get(domain_key)
 
-    from fleetkit.exec_client.codec import canonical_spec_sha256
+    from fleetkit.exec_client.codec import canonical_spec_sha256, compute_work_id
     commission_fn = None
     refusal_meta = None
     prepared_admission = None

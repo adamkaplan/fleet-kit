@@ -774,7 +774,7 @@ def submit_objective_check_before_coding(
         err = str((check_reply or {}).get("error_code") or "not_confirmed").strip() if isinstance(check_reply, dict) else "not_confirmed"
         raise CodecError(
             "objective_check_not_confirmed",
-            f"coding job not sent because objective check was not confirmed stored (decision={decision or 'none'}, error={err})",
+            f"objective check not confirmed (decision={decision or 'none'}, error={err}); coding job not sent",
         )
     coding_reply = submit_coding_fn(coding_spec)
     return check_reply, coding_reply

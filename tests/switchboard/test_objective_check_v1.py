@@ -398,6 +398,160 @@ class TestObjectiveCheckV1(unittest.TestCase):
             finally:
                 Path(tf_path).unlink(missing_ok=True)
 
+    def test_launch_path_refuses_unconfirmed_check_and_uses_exec_caller_id(self) -> None:
+        """Test through bin/cloud_floor._launch_floor_exec_http (not only helper):
+        1) CW_FLOOR_EXEC_CALLER_ID controls domain_key -> coding_work_id in workspec.objective_check.v1;
+        2) Silent Floor (timeout), Floor refusal, or wrong-digest confirm blob raises CloudError with 0 coding jobs sent."""
+        import sys
+        import tempfile
+        import types
+        from unittest import mock
+
+        bin_dir = str(Path(__file__).resolve().parents[2] / "bin")
+        if bin_dir not in sys.path:
+            sys.path.insert(0, bin_dir)
+        import cloud_floor
+        from fleetkit.exec_client import codec
+        from fleetkit.exec_client.queue_transport import ExecQueueBlobTransport
+
+        class _FakeRefusal(Exception):
+            pass
+
+        class _FakeCloudError(Exception):
+            pass
+
+        class _FakeLaunchError(Exception):
+            pass
+
+        for case_name, blob_resps, expected_err in (
+            ("timeout", [(404, b"")], "objective_check_confirm_timeout"),
+            (
+                "refusal",
+                [(200, json.dumps({
+                    "schema": "workspec.objective_check.confirm.v1",
+                    "decision": "reject",
+                    "error_code": "unauthorized_origin",
+                    "coding_work_id": "PLACEHOLDER",
+                    "spec_sha256": "PLACEHOLDER",
+                }).encode("utf-8"))],
+                "unauthorized_origin",
+            ),
+            (
+                "wrong_digest",
+                [(200, json.dumps({
+                    "schema": "workspec.objective_check.confirm.v1",
+                    "decision": "admit",
+                    "coding_work_id": "PLACEHOLDER",
+                    "spec_sha256": "0" * 64,
+                    "state": "registered",
+                }).encode("utf-8"))],
+                "objective_check_digest_mismatch",
+            ),
+        ):
+            with self.subTest(case=case_name), tempfile.TemporaryDirectory() as td:
+                tr = ExecQueueBlobTransport(
+                    queue_url="https://acct.queue.core.windows.net/cmd-q",
+                    blob_url="https://acct.blob.core.windows.net/floor-b",
+                    azure_token_provider=lambda: "tok-test",
+                    sleep_fn=lambda _s: None,
+                )
+                seen_checks = []
+                coding_submissions = []
+                now_t = {"v": 100.0}
+
+                def _fake_once(method, url, headers=None, body=None):
+                    return 201, b""
+
+                orig_submit_chk = tr.submit_objective_check
+
+                def _wrapped_submit_chk(chk_spec):
+                    seen_checks.append(chk_spec)
+                    resolved_resps = []
+                    for st, raw in blob_resps:
+                        if raw:
+                            obj = json.loads(raw.decode("utf-8"))
+                            if obj.get("coding_work_id") == "PLACEHOLDER":
+                                obj["coding_work_id"] = chk_spec["coding_work_id"]
+                            if obj.get("spec_sha256") == "PLACEHOLDER":
+                                obj["spec_sha256"] = chk_spec["spec_sha256"]
+                            raw = json.dumps(obj).encode("utf-8")
+                        resolved_resps.append((st, raw))
+                    idx = {"n": 0}
+
+                    def _fake_idem(method, url, headers=None, max_response_bytes=65536):
+                        i = min(idx["n"], len(resolved_resps) - 1)
+                        idx["n"] += 1
+                        now_t["v"] += 15.0
+                        return resolved_resps[i]
+
+                    with mock.patch.object(tr, "_http_once", side_effect=_fake_once), \
+                         mock.patch.object(tr, "_http_idempotent", side_effect=_fake_idem):
+                        return orig_submit_chk(chk_spec, confirm_timeout_s=20.0, poll_interval_s=1.0, clock=lambda: now_t["v"])
+
+                args = types.SimpleNamespace(
+                    name=f"w-{case_name}",
+                    role="coder",
+                    agent=None,
+                    preview=False,
+                    hard=None,
+                    idle=None,
+                    issue=648,
+                    reports_to="cos",
+                    objective_check_cmd="pytest -q tests/smoke.py",
+                    objective_check_files=None,
+                    objective_check_timeout=120,
+                    objective_check_red_evidence="acr:ch999-red-before-coding",
+                    mandate_id=None,
+                    mandate_version=None,
+                    mandate_repo=None,
+                )
+                env_map = {
+                    "CW_FLOOR_EXEC_QUEUE": "1",
+                    "CW_FLOOR_EXEC_OWNER": "spire-floor-stg-acceptance",
+                    "CW_FLOOR_EXEC_CALLER_ID": "caller-stg-queue",
+                    "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-laptop-main",
+                    "CW_FLOOR_ENVIRONMENT": "staging",
+                }
+                fake_d = {
+                    "Refusal": _FakeRefusal,
+                    "CloudError": _FakeCloudError,
+                    "H": {"LaunchError": _FakeLaunchError},
+                }
+
+                with mock.patch.object(cloud_floor, "D", fake_d, create=True), \
+                     mock.patch.object(cloud_floor, "env_of", return_value=env_map), \
+                     mock.patch.object(cloud_floor, "_exec_supervisor_identity", return_value=("spire-floor-stg-acceptance", "sup-laptop-main")), \
+                     mock.patch.object(cloud_floor, "_verify_exec_kernel", return_value=None), \
+                     mock.patch("fleetkit.exec_client.floor_adapter.build_exec_transport", return_value=tr), \
+                     mock.patch.object(tr, "submit_objective_check", side_effect=_wrapped_submit_chk), \
+                     mock.patch.object(tr, "submit_admission", side_effect=lambda s: coding_submissions.append(s)):
+                    with self.assertRaises(_FakeCloudError) as ctx:
+                        cloud_floor._launch_floor_exec_http(
+                            args,
+                            engine="floor",
+                            state=td,
+                            config={},
+                            now=lambda: 1798478000,
+                            repo="janus-infra/spire-floor",
+                            branch="floor-land-test",
+                            base="floor-land-test",
+                            who="kit-exec-wiring",
+                            session_id="ses_test_1234",
+                            existing=None,
+                            brief="Add one line to README.md",
+                            pclass="standard",
+                            exec_mode="queue",
+                        )
+                self.assertIn(expected_err, str(ctx.exception))
+                self.assertEqual(len(coding_submissions), 0, "0 coding jobs must be sent on unconfirmed check")
+                self.assertEqual(len(seen_checks), 1)
+                expected_ik = cloud_floor.launch_key("kit-exec-wiring", "ses_test_1234")
+                expected_dk = (
+                    f"direct:{len('spire-floor-stg-acceptance')}:spire-floor-stg-acceptance:"
+                    f"{len('caller-stg-queue')}:caller-stg-queue:{len(expected_ik)}:{expected_ik}"
+                )
+                self.assertEqual(seen_checks[0]["coding_work_id"], codec.compute_work_id(expected_dk))
+
 
 if __name__ == "__main__":
     unittest.main()
