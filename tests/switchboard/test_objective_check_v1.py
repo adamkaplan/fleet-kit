@@ -417,6 +417,17 @@ class TestObjectiveCheckV1(unittest.TestCase):
                 with self.assertRaises(_FakeRefusal):
                     cloud_floor._prepare_launch_objective_check(a_bad, coding_wid)
 
+            # bash -n pre-send syntax check rejects malformed shell commands with the error line
+            a_syntax = types.SimpleNamespace(
+                objective_check_cmd="if then fi ((",
+                objective_check_files=None,
+                objective_check_timeout=300,
+                objective_check_red_evidence="acr:ch999-red-before-coding",
+            )
+            with self.assertRaises(_FakeRefusal) as ctx_syn:
+                cloud_floor._prepare_launch_objective_check(a_syntax, coding_wid)
+            self.assertIn("bash -n", str(ctx_syn.exception))
+
             with tempfile.NamedTemporaryFile("wb", delete=False) as tf:
                 tf.write(b"assert 1 == 1\n")
                 tf_path = tf.name

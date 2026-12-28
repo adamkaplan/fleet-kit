@@ -1383,7 +1383,10 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
                 spec = _build_spec(int(stamp) + hard_s)
             except (CodecError, FloorError, OSError) as err:
                 raise D["Refusal"]("refused: could not prepare candidate launch spec (%s); nothing was sent" % scrub(err, 120)) from None
+            _chk_spec, _ = _prepare_launch_objective_check(args, compute_work_id(domain_key))
             brief_obj = spec.get("brief") if isinstance(spec.get("brief"), dict) else {}
+            auth_obj = spec.get("authority") if isinstance(spec.get("authority"), dict) else {}
+            tgt_obj = spec.get("target") if isinstance(spec.get("target"), dict) else {}
             print(_json({
                 "check_only": True,
                 "approval_checked": False,
@@ -1395,6 +1398,11 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
                 "brief_sha256": str(brief_obj.get("sha256") or ""),
                 "brief_bytes": int(brief_obj.get("bytes") or 0),
                 "plan_rev": "",
+                "landing_policy": str(auth_obj.get("landing_policy") or ""),
+                "landing_destination": str(tgt_obj.get("landing_destination") or ""),
+                "objective_check_sha256": str((_chk_spec or {}).get("spec_sha256") or ""),
+                "floor_ceiling_checked": False,
+                "floor_ceiling_note": "Floor's own permission limits are only checked by Floor",
             }))
             return D["H"]["EXIT_OK"]
         _pre_issue = getattr(args, "issue", None)
@@ -1575,6 +1583,13 @@ def _prepare_launch_objective_check(args, coding_work_id):
     cmd_s = str(cmd).strip()
     if not cmd_s:
         raise D["Refusal"]("refused: --objective-check-cmd must not be empty; nothing was sent")
+    try:
+        _bn = subprocess.run(["bash", "-n"], input=cmd_s + "\n", text=True, capture_output=True, timeout=5, check=False)
+    except OSError as exc:
+        raise D["Refusal"]("refused: could not syntax-check --objective-check-cmd with bash -n (%s); nothing was sent" % scrub(exc, 80)) from None
+    if _bn.returncode != 0:
+        _err_line = ((_bn.stderr or _bn.stdout or "").strip().splitlines() or ["syntax error"])[0]
+        raise D["Refusal"]("refused: --objective-check-cmd failed bash -n syntax check (%s); nothing was sent" % scrub(_err_line, 160))
     red_norm = red_ev.lower().strip("<>[]()\"' ")
     if not red_ev or len(red_norm) < 4 or red_norm in _PLACEHOLDER_RED_EVIDENCE or red_ev.startswith("<") and red_ev.endswith(">"):
         raise D["Refusal"](
