@@ -1383,7 +1383,7 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
                 spec = _build_spec(int(stamp) + hard_s)
             except (CodecError, FloorError, OSError) as err:
                 raise D["Refusal"]("refused: could not prepare candidate launch spec (%s); nothing was sent" % scrub(err, 120)) from None
-            _chk_spec, _ = _prepare_launch_objective_check(args, compute_work_id(domain_key))
+            _chk_spec, _ = _prepare_launch_objective_check(args, compute_work_id(domain_key), supervisor_id=supervisor_id)
             brief_obj = spec.get("brief") if isinstance(spec.get("brief"), dict) else {}
             auth_obj = spec.get("authority") if isinstance(spec.get("authority"), dict) else {}
             tgt_obj = spec.get("target") if isinstance(spec.get("target"), dict) else {}
@@ -1401,6 +1401,7 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
                 "landing_policy": str(auth_obj.get("landing_policy") or ""),
                 "landing_destination": str(tgt_obj.get("landing_destination") or ""),
                 "objective_check_sha256": str((_chk_spec or {}).get("spec_sha256") or ""),
+                "objective_check_supervisor_id": str((_chk_spec or {}).get("supervisor_id") or ""),
                 "floor_ceiling_checked": False,
                 "floor_ceiling_note": "Floor's own permission limits are only checked by Floor",
             }))
@@ -1427,7 +1428,7 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
         except (CodecError, FloorError, OSError) as err:
             raise D["Refusal"]("refused: could not prepare cached launch spec (%s); nothing was sent" % scrub(err, 120)) from None
 
-    obj_check_spec, obj_check_red_ev = _prepare_launch_objective_check(args, compute_work_id(domain_key))
+    obj_check_spec, obj_check_red_ev = _prepare_launch_objective_check(args, compute_work_id(domain_key), supervisor_id=supervisor_id)
     if obj_check_spec is not None and not hasattr(exec_transport, "submit_objective_check"):
         raise D["Refusal"]("refused: --objective-check-cmd requires workspec queue transport (submit_objective_check unavailable); nothing was sent")
 
@@ -1558,7 +1559,7 @@ _PLACEHOLDER_RED_EVIDENCE = frozenset({
 })
 
 
-def _prepare_launch_objective_check(args, coding_work_id):
+def _prepare_launch_objective_check(args, coding_work_id, supervisor_id=None):
     """Parse and strictly validate optional `--objective-check-*` launch flags BEFORE anything is sent.
 
     Enforces:
@@ -1618,6 +1619,7 @@ def _prepare_launch_objective_check(args, coding_work_id):
             cmd_s,
             timeout_seconds=int(timeout_s),
             check_files=check_files,
+            supervisor_id=supervisor_id,
         )
     except (CodecError, ValueError, TypeError) as err:
         raise D["Refusal"]("refused: invalid objective check spec (%s); nothing was sent" % scrub(err, 120)) from None

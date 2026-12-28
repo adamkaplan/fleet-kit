@@ -599,6 +599,19 @@ class TestObjectiveCheckV1(unittest.TestCase):
                     f"{len('caller-stg-queue')}:caller-stg-queue:{len(expected_ik)}:{expected_ik}"
                 )
                 self.assertEqual(seen_checks[0]["coding_work_id"], codec.compute_work_id(expected_dk))
+                self.assertEqual(seen_checks[0]["supervisor_id"], "sup-laptop-main")
+
+        # Condition 3: supervisor_id is part of spec_sha256; omitted digest unchanged; tamper rejected
+        wid_t = "wrk_" + "b" * 24
+        s_no = build_objective_check_spec(wid_t, "echo ok", timeout_seconds=60)
+        s_sup = build_objective_check_spec(wid_t, "echo ok", timeout_seconds=60, supervisor_id="sup-laptop-main")
+        self.assertNotIn("supervisor_id", s_no)
+        self.assertEqual(s_sup["supervisor_id"], "sup-laptop-main")
+        self.assertNotEqual(s_no["spec_sha256"], s_sup["spec_sha256"])
+        tampered = dict(s_sup, supervisor_id="sup-other")
+        with self.assertRaises(CodecError) as ctx_t:
+            validate_objective_check_spec(tampered)
+        self.assertEqual(ctx_t.exception.code, "invalid_spec_digest")
 
 
 if __name__ == "__main__":

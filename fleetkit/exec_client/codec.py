@@ -1013,6 +1013,8 @@ _OBJECTIVE_CHECK_KEYS = frozenset({
     "check_files",
     "spec_sha256",
 })
+_OBJECTIVE_CHECK_OPTIONAL_KEYS = frozenset({"supervisor_id"})
+_OBJECTIVE_CHECK_SUPERVISOR_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 _OBJECTIVE_CHECK_FILE_KEYS = frozenset({"path", "sha256", "bytes", "content_b64"})
 _OBJECTIVE_CHECK_WORK_ID_RE = re.compile(r"^wrk_[0-9a-f]{24,64}$")
 _OBJECTIVE_CHECK_PATH_RE = re.compile(r"^[A-Za-z0-9._/-]{1,128}$")
@@ -1048,6 +1050,7 @@ def build_objective_check_spec(
     *,
     timeout_seconds: int = 300,
     check_files: list[tuple[str, bytes]] | tuple[tuple[str, bytes], ...] = (),
+    supervisor_id: str | None = None,
 ) -> dict:
     """Build and strictly validate a closed `workspec.objective_check.v1` message."""
     import base64
@@ -1063,13 +1066,15 @@ def build_objective_check_spec(
             "bytes": len(data),
             "content_b64": base64.b64encode(data).decode("ascii"),
         })
-    body = {
+    body: dict = {
         "schema": OBJECTIVE_CHECK_SCHEMA,
         "coding_work_id": coding_work_id,
         "command": command,
         "timeout_seconds": timeout_seconds,
         "check_files": encoded_files,
     }
+    if supervisor_id is not None and str(supervisor_id).strip():
+        body["supervisor_id"] = str(supervisor_id).strip()
     body["spec_sha256"] = _objective_check_spec_sha256(body)
     return validate_objective_check_spec(body)
 
@@ -1081,12 +1086,19 @@ def validate_objective_check_spec(obj: object) -> dict:
     if not isinstance(obj, dict):
         raise CodecError("missing_required_field", "objective check spec must be a JSON object")
     keys = set(obj.keys())
-    extra = keys - _OBJECTIVE_CHECK_KEYS
+    extra = keys - (_OBJECTIVE_CHECK_KEYS | _OBJECTIVE_CHECK_OPTIONAL_KEYS)
     if extra:
         raise CodecError("unknown_field", f"unknown field(s) in {OBJECTIVE_CHECK_SCHEMA}: {sorted(extra)}")
     missing = _OBJECTIVE_CHECK_KEYS - keys
     if missing:
         raise CodecError("missing_required_field", f"missing field(s) in {OBJECTIVE_CHECK_SCHEMA}: {sorted(missing)}")
+
+    sup_id = None
+    if "supervisor_id" in obj:
+        raw_sup = obj["supervisor_id"]
+        if not isinstance(raw_sup, str) or not _OBJECTIVE_CHECK_SUPERVISOR_ID_RE.fullmatch(raw_sup):
+            raise CodecError("unauthorized_origin", "supervisor_id must match [A-Za-z0-9._:-]{1,128}")
+        sup_id = raw_sup
 
     if obj["schema"] != OBJECTIVE_CHECK_SCHEMA:
         raise CodecError("invalid_schema", f"schema must be {OBJECTIVE_CHECK_SCHEMA!r}")
@@ -1151,13 +1163,15 @@ def validate_objective_check_spec(obj: object) -> dict:
     spec_sha = obj["spec_sha256"]
     if not isinstance(spec_sha, str) or not _SHA256_RE.fullmatch(spec_sha):
         raise CodecError("invalid_spec_digest", "spec_sha256 must be 64 lowercase hex chars")
-    body_without_hash = {
+    body_without_hash: dict = {
         "schema": OBJECTIVE_CHECK_SCHEMA,
         "coding_work_id": coding_work_id,
         "command": command,
         "timeout_seconds": timeout_seconds,
         "check_files": clean_files,
     }
+    if sup_id is not None:
+        body_without_hash["supervisor_id"] = sup_id
     expected_sha = _objective_check_spec_sha256(body_without_hash)
     if spec_sha != expected_sha:
         raise CodecError("invalid_spec_digest", "spec_sha256 does not match canonical payload")
