@@ -12504,6 +12504,7 @@ class TestEveryViewDerivesFromTheRegistry(BaselineWorld):
         "cmd_retire": ("test_retire_frees_the_name_of_a_headless_worker_and_undo_restores_the_record_unless_the_name_was_taken", "undo"),
         "known_waiting_on_subscribers": ("test_known_waiting_on_subscribers_excludes_retired_agent", "known_waiting_on_subscribers"),
         "waiting_on_pass": ("test_waiting_on_pass_surfaces_retired_waiter_after_grace", "waiting_on_pass"),
+        "owed_duty_pass": ("test_retired_and_unregistered_posts_with_owed_item_also_surface_after_30m", "owed_duty_pass"),
     }
 
     def registry_callers(self):

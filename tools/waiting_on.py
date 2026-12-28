@@ -15,6 +15,7 @@ _ISSUE_TARGET = re.compile(r"issue:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([0-9]+)")
 MAX_TARGET = 200
 FILE_NAME = "waiting-on.json"
 PENDING_FILE_NAME = "waiting-on-pending.json"
+META_FILE_NAME = "waiting-on-meta.json"
 
 
 def check_subscriber(subscriber):
@@ -50,6 +51,43 @@ def check_event(event):
 def wake_text(event, subscriber):
     what = "closed" if event["kind"] == "issue-closed" else "version %s" % event["version"]
     return "waiting_on: %s changed (%s); resume %s" % (event["target"], what, subscriber)
+
+
+def periodic_check_text(target, subscriber):
+    return "waiting_on: %s still open, check again; resume %s" % (target, subscriber)
+
+
+def meta_key(subscriber, target):
+    return "%s\t%s" % (subscriber, target)
+
+
+def load_meta(path):
+    """Load bounded-wait timestamps `{key: {'subscribed_at': int, 'last_check_wake_at': int}}`; missing/corrupt -> {}."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            raw = json.load(handle)
+    except (FileNotFoundError, OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for k, v in raw.items():
+        if isinstance(k, str) and isinstance(v, dict):
+            sa = v.get("subscribed_at")
+            lw = v.get("last_check_wake_at", 0)
+            if isinstance(sa, int) and not isinstance(sa, bool) and isinstance(lw, int) and not isinstance(lw, bool):
+                out[k] = {"subscribed_at": sa, "last_check_wake_at": lw}
+    return out
+
+
+def save_meta(path, meta, write_private):
+    if not meta:
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        return
+    write_private(path, json.dumps(meta, indent=2, sort_keys=True) + "\n")
 
 
 def wake_dedup_key(event=None, subscriber=None):

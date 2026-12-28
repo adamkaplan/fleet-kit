@@ -129,6 +129,8 @@ class TestGenericExecClient(Base):
             "exec.commission_check": ec_kernel.decide_commission_check,
             "exec.mandate_commission_check": ec_kernel.decide_mandate_commission,
             "exec.mandate_running_action": ec_kernel.decide_mandate_running_action,
+            "exec.owed_duty_step": ec_kernel.decide_owed_duty,
+            "exec.bounded_wait_step": ec_kernel.decide_bounded_wait,
         }
         for vec in vectors:
             with self.subTest(vector=vec["id"]):

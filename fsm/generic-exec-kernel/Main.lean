@@ -652,6 +652,54 @@ private def handleMandateRunningAction (p : Json) : Except String Json := do
     ("allow_landing", Json.bool dec.allowLanding)
   ])
 
+private def owedDutyActionStr : OwedDutyAction → String
+  | .none => "none"
+  | .wait => "wait"
+  | .surfaceHuman => "surface_human"
+
+private def handleOwedDutyStep (p : Json) : Except String Json := do
+  let registered ← p.getObjValAs? Bool "registered"
+  let retired ← p.getObjValAs? Bool "retired"
+  let hasOwedItem ← p.getObjValAs? Bool "has_owed_item"
+  let issueClosed ← p.getObjValAs? Bool "issue_closed"
+  let firstFailedAt ← p.getObjValAs? Nat "first_failed_at"
+  let now ← p.getObjValAs? Nat "now"
+  let graceSeconds ← p.getObjValAs? Nat "grace_seconds"
+  let dec := decideOwedDuty {
+    registered := registered
+    retired := retired
+    hasOwedItem := hasOwedItem
+    issueClosed := issueClosed
+    firstFailedAt := firstFailedAt
+    now := now
+    graceSeconds := graceSeconds
+  }
+  pure (Json.mkObj [
+    ("action", Json.str (owedDutyActionStr dec.action)),
+    ("reason", Json.str dec.reason),
+    ("since", Json.num dec.since)
+  ])
+
+private def boundedWaitActionStr : BoundedWaitAction → String
+  | .silent => "silent"
+  | .emitPeriodicCheck => "emit_periodic_check"
+
+private def handleBoundedWaitStep (p : Json) : Except String Json := do
+  let subscribedAt ← p.getObjValAs? Nat "subscribed_at"
+  let lastCheckWakeAt ← p.getObjValAs? Nat "last_check_wake_at"
+  let periodSeconds ← p.getObjValAs? Nat "period_seconds"
+  let now ← p.getObjValAs? Nat "now"
+  let dec := decideBoundedWait {
+    subscribedAt := subscribedAt
+    lastCheckWakeAt := lastCheckWakeAt
+    periodSeconds := periodSeconds
+    now := now
+  }
+  pure (Json.mkObj [
+    ("action", Json.str (boundedWaitActionStr dec.action)),
+    ("next_check_at", Json.num dec.nextCheckAt)
+  ])
+
 private def dispatchMethod (method : String) (params : Json) : Except String Json :=
   if method == "exec.admit" then handleAdmit params
   else if method == "exec.admission_step" then handleAdmissionStep params
@@ -665,6 +713,8 @@ private def dispatchMethod (method : String) (params : Json) : Except String Jso
   else if method == "exec.commission_check" then handleCommissionCheck params
   else if method == "exec.mandate_commission_check" then handleMandateCommissionCheck params
   else if method == "exec.mandate_running_action" then handleMandateRunningAction params
+  else if method == "exec.owed_duty_step" then handleOwedDutyStep params
+  else if method == "exec.bounded_wait_step" then handleBoundedWaitStep params
   else throw s!"unknown method: {method}"
 
 private def handleLine (line : String) : Json × Bool :=
@@ -684,7 +734,8 @@ private def handleLine (line : String) : Json × Bool :=
                   method == "exec.supervisor_register" || method == "exec.cancel_step" ||
                   method == "exec.observe_state" || method == "exec.artifact_read_auth" ||
                   method == "exec.format_summary" || method == "exec.commission_check" ||
-                  method == "exec.mandate_commission_check" || method == "exec.mandate_running_action" then
+                  method == "exec.mandate_commission_check" || method == "exec.mandate_running_action" ||
+                  method == "exec.owed_duty_step" || method == "exec.bounded_wait_step" then
             match dispatchMethod method params with
             | .ok r => (okResp id r, false)
             | .error e => (errResp id (-32602) "Invalid params" (some e), false)
