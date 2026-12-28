@@ -867,3 +867,30 @@ class ExecQueueBlobTransport:
         if len(raw) != expected_bytes or hashlib.sha256(raw).hexdigest() != expected_sha256:
             raise CodecError("invalid_brief_digest", "fetched artifact sha256 or byte length mismatch")
         return raw
+
+    def submit_objective_check(self, check_spec: dict) -> dict:
+        """Validate and enqueue a closed `workspec.objective_check.v1` message on the ordinary Azure Queue."""
+        from .codec import validate_objective_check_spec
+
+        validated = validate_objective_check_spec(check_spec)
+        xml_body, _ = _xml_queue_message(validated)
+        url, hdrs, _ = self._with_sas_or_bearer(
+            self._queue_url,
+            "/messages",
+            self._queue_sas_provider,
+        )
+        hdrs["Content-Type"] = "application/xml; charset=utf-8"
+        status, _ = self._http_once("POST", url, headers=hdrs, body=xml_body)
+        if status not in (200, 201, 202, 204):
+            raise TransportError(
+                "transport_http_error",
+                f"objective check queue enqueue failed with HTTP {status}",
+                status_code=status,
+            )
+        return {
+            "decision": "admit",
+            "coding_work_id": validated["coding_work_id"],
+            "spec_sha256": validated["spec_sha256"],
+            "queued": True,
+            "status_code": status,
+        }

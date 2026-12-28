@@ -164,6 +164,141 @@ class TestObjectiveCheckV1(unittest.TestCase):
         self.assertIn("objective check unclear; issue stays open", w_unc)
         self.assertNotIn("objective met", w_unc)
 
+    def test_four_distinct_outcomes_with_digest_and_landed_commit(self) -> None:
+        from fleetkit.exec_client import classify_objective_check_outcome
+
+        coding_wid = "wrk_" + "a" * 24
+        check_wid = "wrk_" + "b" * 24
+        chk_sha = "c" * 64
+        landed_sha = "1" * 40
+        rec_with_chk = {"worker": "w-code", "exec_objective_check_sha256": chk_sha}
+        rec_no_chk = {"worker": "w-code"}
+
+        # 1) no_check_given
+        r_land = {
+            "schema": "workspec.result.v1",
+            "work_id": coding_wid,
+            "result_id": compute_result_id(coding_wid, 1, "done", "a" * 64),
+            "terminal_state": "done",
+            "error_code": "",
+            "proof": {"requirement": "landed_commit", "satisfied": True, "evidence_sha256": "a" * 64, "landed_sha": landed_sha},
+            "summary": "Landed",
+            "artifacts": [],
+        }
+        self.assertEqual(classify_objective_check_outcome(r_land, rec_no_chk), "no_check_given")
+        w_none = format_exec_result_wake(r_land, rec_no_chk)
+        self.assertIn("no check given", w_none)
+        self.assertIn(f"commit={landed_sha}", w_none)
+
+        # pending when check attached
+        self.assertEqual(classify_objective_check_outcome(r_land, rec_with_chk), "pending")
+        w_pend = format_exec_result_wake(r_land, rec_with_chk)
+        self.assertIn(f"check_sha256={chk_sha}", w_pend)
+
+        # 2) met
+        r_met = {
+            "schema": "workspec.result.v1",
+            "work_id": check_wid,
+            "parent_work_id": coding_wid,
+            "result_id": compute_result_id(check_wid, 2, "done", "b" * 64),
+            "terminal_state": "done",
+            "error_code": "",
+            "resolved_rev": landed_sha,
+            "check_spec_sha256": chk_sha,
+            "proof": {"requirement": "verify_verdict", "satisfied": True, "evidence_sha256": "b" * 64, "landed_sha": ""},
+            "summary": "Passed",
+            "artifacts": [],
+        }
+        self.assertEqual(classify_objective_check_outcome(r_met, rec_with_chk), "met")
+        w_met = format_exec_result_wake(r_met, rec_with_chk)
+        self.assertIn(f"check_sha256={chk_sha}", w_met)
+        self.assertIn(f"commit={landed_sha}", w_met)
+
+        # 3) missed
+        r_miss = dict(r_met, terminal_state="failed", error_code="objective_failed", proof={"requirement": "verify_verdict", "satisfied": False, "evidence_sha256": "d" * 64, "landed_sha": ""})
+        self.assertEqual(classify_objective_check_outcome(r_miss, rec_with_chk), "missed")
+        w_miss = format_exec_result_wake(r_miss, rec_with_chk)
+        self.assertIn("missed; not repaired automatically", w_miss)
+        self.assertIn(f"check_sha256={chk_sha}", w_miss)
+        self.assertIn(f"commit={landed_sha}", w_miss)
+
+        # 4) could_not_run (never treated as code fault)
+        r_cnr = dict(r_miss, error_code="objective_check_could_not_run")
+        self.assertEqual(classify_objective_check_outcome(r_cnr, rec_with_chk), "could_not_run")
+        w_cnr = format_exec_result_wake(r_cnr, rec_with_chk)
+        self.assertIn("not a fault in the code", w_cnr)
+        self.assertIn(f"check_sha256={chk_sha}", w_cnr)
+        self.assertIn(f"commit={landed_sha}", w_cnr)
+
+    def test_queue_transport_submit_objective_check_and_cli_prepare(self) -> None:
+        import base64
+        import tempfile
+        import types
+        import xml.etree.ElementTree as ET
+        from unittest import mock
+
+        from fleetkit.exec_client.queue_transport import ExecQueueBlobTransport
+
+        tr = ExecQueueBlobTransport(
+            queue_url="https://acct.queue.core.windows.net/cmd-q",
+            blob_url="https://acct.blob.core.windows.net/floor-b",
+            azure_token_provider=lambda: "tok-test",
+        )
+        sent = []
+
+        def _fake_http(method, url, headers=None, body=None):
+            sent.append((method, url, body))
+            return 201, b""
+
+        spec = build_objective_check_spec("wrk_" + "a" * 24, "pytest -q tests/smoke.py", timeout_seconds=120)
+        with mock.patch.object(tr, "_http_once", side_effect=_fake_http):
+            out = tr.submit_objective_check(spec)
+        self.assertEqual(out["decision"], "admit")
+        self.assertEqual(out["spec_sha256"], spec["spec_sha256"])
+        self.assertEqual(len(sent), 1)
+        root = ET.fromstring(sent[0][2])
+        msg_obj = json.loads(base64.b64decode(root.findtext("MessageText") or "").decode("utf-8"))
+        self.assertEqual(msg_obj["schema"], "workspec.objective_check.v1")
+        self.assertEqual(msg_obj["spec_sha256"], spec["spec_sha256"])
+
+        # Test bin/cloud_floor._prepare_launch_objective_check validation & red-evidence enforcement
+        import sys
+        bin_dir = str(Path(__file__).resolve().parents[2] / "bin")
+        if bin_dir not in sys.path:
+            sys.path.insert(0, bin_dir)
+        import cloud_floor
+
+        class _FakeRefusal(Exception):
+            pass
+
+        with mock.patch.object(cloud_floor, "D", {"Refusal": _FakeRefusal}, create=True):
+            # No flags -> (None, "")
+            a_none = types.SimpleNamespace(objective_check_cmd=None, objective_check_files=None, objective_check_timeout=300, objective_check_red_evidence=None)
+            self.assertEqual(cloud_floor._prepare_launch_objective_check(a_none, "wrk_" + "a" * 24), (None, ""))
+
+            # --objective-check-cmd without --objective-check-red-evidence -> refused
+            a_nored = types.SimpleNamespace(objective_check_cmd="pytest -q", objective_check_files=None, objective_check_timeout=300, objective_check_red_evidence=None)
+            with self.assertRaises(_FakeRefusal):
+                cloud_floor._prepare_launch_objective_check(a_nored, "wrk_" + "a" * 24)
+
+            # Valid --objective-check-cmd + --objective-check-red-evidence + --objective-check-file
+            with tempfile.NamedTemporaryFile("wb", delete=False) as tf:
+                tf.write(b"assert 1 == 1\n")
+                tf_path = tf.name
+            try:
+                a_ok = types.SimpleNamespace(
+                    objective_check_cmd="python3 check.py",
+                    objective_check_files=[f"check.py={tf_path}"],
+                    objective_check_timeout=180,
+                    objective_check_red_evidence="acr:ch999-red-before-coding",
+                )
+                c_spec, r_ev = cloud_floor._prepare_launch_objective_check(a_ok, "wrk_" + "a" * 24)
+                self.assertEqual(c_spec["schema"], "workspec.objective_check.v1")
+                self.assertEqual(c_spec["timeout_seconds"], 180)
+                self.assertEqual(r_ev, "acr:ch999-red-before-coding")
+            finally:
+                Path(tf_path).unlink(missing_ok=True)
+
 
 if __name__ == "__main__":
     unittest.main()
