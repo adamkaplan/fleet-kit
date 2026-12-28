@@ -801,10 +801,17 @@ def format_exec_result_wake(
     resolves_rid = _safe_header_token(rcpt.get("resolves_result_id") or "", 64)
     resolves_state = _safe_header_token(rcpt.get("resolves_terminal_state") or "", 32)
     res_kind = _safe_header_token(rcpt.get("resolution_kind") or "", 32)
+    is_partial_delivery = (
+        is_artifact_rcpt
+        and state == "delivered"
+        and not bool(proof.get("satisfied", False))
+        and err == "partial_delivery_open"
+    )
     # Unknown and indeterminate are NEVER verified; done/delivered require satisfied proof; linked follow-ups carry verified controller facts.
     verified = (
         bool(resolves_rid)
         or (state in ("done", "delivered") and bool(proof.get("satisfied", False)))
+        or is_partial_delivery
         or (state in ("failed", "cancelled"))
     )
     raw_summary = str(rcpt.get("summary") or "")
@@ -828,8 +835,13 @@ def format_exec_result_wake(
         else:
             header_parts = [f"Floor worker {worker} follow-up to {resolves_rid} (result_id={rid}; job was {prior_lbl}; change was not pushed)"]
     else:
-        header_parts = [f"Floor worker {worker} finished ({state}, result_id={rid})"]
-        if is_artifact_rcpt and state == "delivered" and proof.get("requirement") == "artifact_verified" and bool(proof.get("satisfied", False)):
+        display_state = "partly delivered, open" if is_partial_delivery else state
+        header_parts = [f"Floor worker {worker} finished ({display_state}, result_id={rid})"]
+        if is_partial_delivery:
+            cand_sha = _safe_header_token(proof.get("candidate_sha256") or "", 64)
+            suffix = f" (clean subset candidate_sha256={cand_sha})" if cand_sha else ""
+            header_parts.append(f"partly delivered, open: objective stays open{suffix}")
+        elif is_artifact_rcpt and state == "delivered" and proof.get("requirement") == "artifact_verified" and bool(proof.get("satisfied", False)):
             cand_sha = _safe_header_token(proof.get("candidate_sha256") or "", 64)
             header_parts.append(f"delivered, verified artifact (candidate_sha256={cand_sha})" if cand_sha else "delivered, verified artifact")
         elif state == "done" and proof.get("requirement") == "landed_commit" and bool(proof.get("satisfied", False)):

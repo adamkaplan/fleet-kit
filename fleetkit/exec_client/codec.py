@@ -13,6 +13,8 @@ import json
 import re
 
 WORKSPEC_SCHEMA = "workspec.v1"
+GROUP_WORKSPEC_SCHEMA = "workspec.group.v1"
+GROUP_CONTRIBUTION_ROLES = frozenset({"finder", "challenger"})
 ENVELOPE_SCHEMA = "workspec.envelope.v1"
 LOOKUP_SCHEMA = "workspec.lookup.v1"
 RESULT_SCHEMA = "workspec.result.v1"
@@ -414,18 +416,243 @@ def validate_workspec(spec: object) -> dict:
     }
 
 
+_GROUP_WORKSPEC_REQUIRED_KEYS = frozenset({
+    "schema",
+    "operation_id",
+    "idempotency_key",
+    "client_label",
+    "revision_id",
+    "decision_id",
+    "partial_delivery_allowed",
+    "group_budget_max",
+    "contributions",
+    "required_check_ids",
+    "limits",
+    "supervisor_hint",
+})
+_GROUP_WORKSPEC_ALL_KEYS = _GROUP_WORKSPEC_REQUIRED_KEYS
+_GROUP_CONTRIBUTION_REQUIRED_KEYS = frozenset({"contrib_id", "contributor_id", "brief", "sources"})
+_GROUP_CONTRIBUTION_OPTIONAL_KEYS = frozenset({"role"})
+_GROUP_CONTRIBUTION_ALL_KEYS = _GROUP_CONTRIBUTION_REQUIRED_KEYS | _GROUP_CONTRIBUTION_OPTIONAL_KEYS
+_GROUP_LIMITS_REQUIRED_KEYS = frozenset({"deadline_epoch_s", "timeout_seconds", "max_seats"})
+
+
+def validate_group_workspec(spec: dict, *, require_swarm_roles: bool = False) -> dict:
+    """Validate a strict closed-key `workspec.group.v1` request.
+
+    - Never accepts `mode` or `required_seats` (09 Bind: both come from the
+      recorded coordination decision referenced by `decision_id`, never the request).
+    - When `require_swarm_roles=True`, requires an explicit `role` (`finder` or
+      `challenger`) on every contribution with at least one finder and one challenger.
+    """
+    if not isinstance(spec, dict):
+        raise CodecError("missing_required_field", "group workspec must be a JSON object")
+    if spec.get("schema") != GROUP_WORKSPEC_SCHEMA:
+        raise CodecError("invalid_schema_version", f"expected {GROUP_WORKSPEC_SCHEMA}")
+    if "mode" in spec:
+        raise CodecError("unknown_field", "group workspec must not carry mode; use decision_id")
+    if "required_seats" in spec:
+        raise CodecError("unknown_field", "group workspec must not carry required_seats; it belongs in the coordination decision")
+    keys = set(spec.keys())
+    unknown = keys - _GROUP_WORKSPEC_ALL_KEYS
+    if unknown:
+        raise CodecError("unknown_field", f"unexpected group workspec keys: {sorted(unknown)}")
+    missing = _GROUP_WORKSPEC_REQUIRED_KEYS - keys
+    if missing:
+        raise CodecError("missing_required_field", f"missing group workspec keys: {sorted(missing)}")
+    for id_k in ("operation_id", "idempotency_key", "revision_id", "decision_id"):
+        if not _is_valid_id(spec.get(id_k)):
+            raise CodecError("missing_required_field", f"invalid {id_k}")
+    cl = spec.get("client_label")
+    if not isinstance(cl, str) or not cl.strip():
+        raise CodecError("missing_required_field", "client_label must be a non-empty string")
+    sh = spec.get("supervisor_hint")
+    if not isinstance(sh, dict) or not isinstance(sh.get("delivery_target"), str) or not sh["delivery_target"].strip():
+        raise CodecError("missing_required_field", "supervisor_hint.delivery_target is required")
+    if not isinstance(spec.get("partial_delivery_allowed"), bool):
+        raise CodecError("missing_required_field", "partial_delivery_allowed must be bool")
+    gb = spec.get("group_budget_max")
+    if isinstance(gb, bool) or not isinstance(gb, int) or gb < 1:
+        raise CodecError("missing_required_field", "group_budget_max must be positive int")
+    req_checks = spec.get("required_check_ids")
+    if not isinstance(req_checks, list) or not all(isinstance(x, str) and x.strip() for x in req_checks):
+        raise CodecError("missing_required_field", "required_check_ids must be list of non-empty strings")
+    limits = spec.get("limits")
+    if not isinstance(limits, dict):
+        raise CodecError("missing_required_field", "limits must be a JSON object")
+    lim_missing = _GROUP_LIMITS_REQUIRED_KEYS - set(limits.keys())
+    if lim_missing:
+        raise CodecError("missing_required_field", f"missing group limits keys: {sorted(lim_missing)}")
+    for lk in _GROUP_LIMITS_REQUIRED_KEYS:
+        lv = limits.get(lk)
+        if isinstance(lv, bool) or not isinstance(lv, int) or lv < 1:
+            raise CodecError("missing_required_field", f"limits.{lk} must be positive int")
+    contribs = spec.get("contributions")
+    if not isinstance(contribs, list) or not contribs:
+        raise CodecError("missing_required_field", "contributions must be a non-empty list")
+    seen_cids = set()
+    finder_count = 0
+    challenger_count = 0
+    for c in contribs:
+        if not isinstance(c, dict):
+            raise CodecError("missing_required_field", "contribution entry must be an object")
+        ck = set(c.keys())
+        if ck - _GROUP_CONTRIBUTION_ALL_KEYS:
+            raise CodecError("unknown_field", f"unexpected contribution keys: {sorted(ck - _GROUP_CONTRIBUTION_ALL_KEYS)}")
+        if _GROUP_CONTRIBUTION_REQUIRED_KEYS - ck:
+            raise CodecError("missing_required_field", f"missing contribution keys: {sorted(_GROUP_CONTRIBUTION_REQUIRED_KEYS - ck)}")
+        if not _is_valid_id(c.get("contrib_id")) or not _is_valid_id(c.get("contributor_id")):
+            raise CodecError("missing_required_field", "invalid contrib_id or contributor_id")
+        if c["contrib_id"] in seen_cids:
+            raise CodecError("missing_required_field", "duplicate contrib_id")
+        seen_cids.add(c["contrib_id"])
+        if not isinstance(c.get("brief"), str) or not c["brief"].strip():
+            raise CodecError("missing_required_field", "contribution brief must be non-empty string")
+        if not isinstance(c.get("sources"), list):
+            raise CodecError("missing_required_field", "contribution sources must be a list")
+        role = c.get("role")
+        if role is not None:
+            if not isinstance(role, str) or role not in GROUP_CONTRIBUTION_ROLES:
+                raise CodecError("missing_required_field", "contribution role must be 'finder' or 'challenger'")
+            if role == "finder":
+                finder_count += 1
+            elif role == "challenger":
+                challenger_count += 1
+        elif require_swarm_roles:
+            raise CodecError("missing_required_field", "contribution role ('finder' or 'challenger') is required for swarm")
+    if require_swarm_roles:
+        if finder_count < 1:
+            raise CodecError("missing_required_field", "swarm requires at least one finder contribution")
+        if challenger_count < 1:
+            raise CodecError("missing_required_field", "swarm requires at least one challenger contribution")
+    return spec
+
+
+def build_group_workspec(
+    *,
+    operation_id: str,
+    idempotency_key: str,
+    client_label: str,
+    revision_id: str,
+    decision_id: str,
+    group_budget_max: int,
+    contributions: list[dict],
+    required_check_ids: list[str],
+    deadline_epoch_s: int,
+    timeout_seconds: int,
+    max_seats: int,
+    supervisor_hint: dict,
+    partial_delivery_allowed: bool = False,
+    require_swarm_roles: bool = False,
+) -> dict:
+    """Build and validate a `workspec.group.v1` request (never sets `mode` or `required_seats`)."""
+    spec: dict = {
+        "schema": GROUP_WORKSPEC_SCHEMA,
+        "operation_id": operation_id,
+        "idempotency_key": idempotency_key,
+        "client_label": client_label,
+        "revision_id": revision_id,
+        "decision_id": decision_id,
+        "partial_delivery_allowed": bool(partial_delivery_allowed),
+        "group_budget_max": int(group_budget_max),
+        "contributions": [dict(c) for c in contributions],
+        "required_check_ids": list(required_check_ids),
+        "limits": {
+            "deadline_epoch_s": int(deadline_epoch_s),
+            "timeout_seconds": int(timeout_seconds),
+            "max_seats": int(max_seats),
+        },
+        "supervisor_hint": dict(supervisor_hint),
+    }
+    return validate_group_workspec(spec, require_swarm_roles=require_swarm_roles)
+
+
+def build_swarm_workspec(
+    *,
+    operation_id: str,
+    idempotency_key: str,
+    client_label: str,
+    revision_id: str,
+    decision_id: str,
+    group_budget_max: int,
+    contributions: list[dict],
+    required_check_ids: list[str],
+    deadline_epoch_s: int,
+    timeout_seconds: int,
+    max_seats: int,
+    supervisor_hint: dict,
+    partial_delivery_allowed: bool = False,
+) -> dict:
+    """Build a strict Swarm `workspec.group.v1` request carrying explicit `role` (`finder`/`challenger`)
+    on every contribution, and NEVER carrying `mode` or `required_seats` (those belong in the
+    recorded coordination decision referenced by `decision_id`)."""
+    return build_group_workspec(
+        operation_id=operation_id,
+        idempotency_key=idempotency_key,
+        client_label=client_label,
+        revision_id=revision_id,
+        decision_id=decision_id,
+        group_budget_max=group_budget_max,
+        contributions=contributions,
+        required_check_ids=required_check_ids,
+        deadline_epoch_s=deadline_epoch_s,
+        timeout_seconds=timeout_seconds,
+        max_seats=max_seats,
+        supervisor_hint=supervisor_hint,
+        partial_delivery_allowed=partial_delivery_allowed,
+        require_swarm_roles=True,
+    )
+
+
+def build_swarm_coordination_decision(
+    decision_id: str,
+    *,
+    mandate_id: str,
+    required_seats: int,
+    chosen_by: str,
+    rationale: str,
+    coordination_revision: int = 1,
+) -> dict:
+    """Build a recorded Swarm coordination decision entry (carries `mode="swarm"` and explicit `required_seats`)."""
+    if not _is_valid_id(decision_id) or not _is_valid_id(mandate_id):
+        raise CodecError("missing_required_field", "decision_id and mandate_id are required")
+    if isinstance(required_seats, bool) or not isinstance(required_seats, int) or required_seats < 2:
+        raise CodecError("missing_required_field", "swarm required_seats must be int >= 2")
+    if not isinstance(chosen_by, str) or not chosen_by.strip():
+        raise CodecError("missing_required_field", "chosen_by is required")
+    if not isinstance(rationale, str) or not rationale.strip():
+        raise CodecError("missing_required_field", "rationale is required")
+    if isinstance(coordination_revision, bool) or not isinstance(coordination_revision, int) or coordination_revision < 1:
+        raise CodecError("missing_required_field", "coordination_revision must be positive int")
+    return {
+        "decision_id": decision_id,
+        "mode": "swarm",
+        "mandate_id": mandate_id,
+        "required_seats": required_seats,
+        "chosen_by": chosen_by.strip(),
+        "rationale": rationale.strip(),
+        "coordination_revision": coordination_revision,
+    }
+
+
 def make_http_envelope(spec: dict) -> dict:
     validate_workspec(spec)
     return {"schema": ENVELOPE_SCHEMA, "transport": "http", "spec": spec}
 
 
 def make_queue_inline_envelope(spec: dict) -> dict:
-    validate_workspec(spec)
+    if isinstance(spec, dict) and spec.get("schema") == GROUP_WORKSPEC_SCHEMA:
+        validate_group_workspec(spec)
+    else:
+        validate_workspec(spec)
     return {"schema": ENVELOPE_SCHEMA, "op": "admit", "spec": spec}
 
 
 def make_queue_blob_envelope(spec: dict, blob_path: str) -> tuple[dict, bytes]:
-    validate_workspec(spec)
+    if isinstance(spec, dict) and spec.get("schema") == GROUP_WORKSPEC_SCHEMA:
+        validate_group_workspec(spec)
+    else:
+        validate_workspec(spec)
     if not isinstance(blob_path, str) or not blob_path.strip():
         raise CodecError("missing_required_field", "blob_path is required")
     blob_bytes = json.dumps(spec, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
@@ -825,7 +1052,8 @@ def validate_artifact_result_receipt(obj: object) -> dict:
     if src_sha and not _SHA256_RE.fullmatch(src_sha):
         raise CodecError("proof_missing_or_invalid", "invalid proof.sources_sha256")
     if tstate == "delivered":
-        if not proof["satisfied"] or not cand_sha or not src_sha or proof["round_num"] < 1:
+        is_partial_open = (not proof["satisfied"]) and obj["error_code"] == "partial_delivery_open"
+        if (not proof["satisfied"] and not is_partial_open) or not cand_sha or not src_sha or proof["round_num"] < 1:
             raise CodecError("proof_missing_or_invalid", "delivered receipt requires satisfied proof and valid digests")
     elif proof["satisfied"]:
         raise CodecError("proof_missing_or_invalid", "non-delivered artifact receipt cannot carry proof.satisfied=true")
