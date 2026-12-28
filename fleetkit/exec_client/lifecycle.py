@@ -899,16 +899,19 @@ def format_exec_result_wake(
             p_wid = _safe_header_token(rcpt.get("parent_work_id") or "", 64)
             rcpt_sha = _safe_header_token(rcpt.get("check_spec_sha256") or "", 64)
             rec_sha = _safe_header_token((record or {}).get("exec_objective_check_sha256") or "", 64)
-            if p_wid:
-                header_parts.append(f"landed, objective met (for {p_wid})")
-            else:
-                header_parts.append("objective met")
-            if rcpt_sha:
-                header_parts.append(f"check_sha256={rcpt_sha}")
-            elif rec_sha:
-                header_parts.append(f"check_sha256={rec_sha} (from local launch record)")
-            else:
-                header_parts.append("check_sha256=unknown (local launch record missing)")
+            # Only render objective-check text when the receipt actually belongs to an objective check
+            # (an ordinary verify-only job without parent_work_id or check digest stays unchanged).
+            if p_wid or rcpt_sha or rec_sha:
+                if p_wid:
+                    header_parts.append(f"landed, objective met (for {p_wid})")
+                else:
+                    header_parts.append("objective met")
+                if rcpt_sha:
+                    header_parts.append(f"check_sha256={rcpt_sha}")
+                elif rec_sha:
+                    header_parts.append(f"check_sha256={rec_sha} (from local launch record)")
+                else:
+                    header_parts.append("check_sha256=unknown (local launch record missing)")
         elif is_failed_objective_check(rcpt):
             p_wid = _safe_header_token(rcpt.get("parent_work_id") or "", 64)
             rcpt_sha = _safe_header_token(rcpt.get("check_spec_sha256") or "", 64)

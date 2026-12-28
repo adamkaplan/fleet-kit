@@ -239,6 +239,20 @@ class TestObjectiveCheckV1(unittest.TestCase):
         w_missing_rec = format_exec_result_wake(r_no_field, None)
         self.assertIn("check_sha256=unknown (local launch record missing)", w_missing_rec)
 
+        # Point 3 (19:40Z): plain verify-only job (no parent_work_id, no check digest) is NOT an objective check
+        plain_verify_rcpt = {
+            "schema": "workspec.result.v1",
+            "work_id": "wrk_plainverify000000000000",
+            "result_id": "res_plain_verify_1",
+            "seq": 20,
+            "terminal_state": "done",
+            "summary": "All 12 verification checks passed.",
+            "proof": {"requirement": "verify_verdict", "satisfied": True, "evidence_ref": "verdict://ok"},
+        }
+        w_plain = format_exec_result_wake(plain_verify_rcpt, {"worker": "plain-verifier"})
+        self.assertNotIn("objective met", w_plain)
+        self.assertNotIn("check_sha256=", w_plain)
+
     def test_queue_transport_submit_objective_check_confirm_polling_and_red_cases(self) -> None:
         import base64
         import tempfile
@@ -361,6 +375,28 @@ class TestObjectiveCheckV1(unittest.TestCase):
         msg_obj = json.loads(base64.b64decode(root.findtext("MessageText") or "").decode("utf-8"))
         self.assertEqual(msg_obj["schema"], "workspec.objective_check.v1")
         self.assertEqual(msg_obj["spec_sha256"], spec["spec_sha256"])
+
+        # Case E (Point 2, 19:40Z): stale refusal for older spec A present on poll 1, then admit for B on poll 2 -> B accepted, coding job sent once
+        stale_refuse_a = json.dumps({
+            "schema": "workspec.objective_check.confirm.v1",
+            "decision": "reject",
+            "error_code": "unauthorized_origin",
+            "coding_work_id": coding_wid,
+            "spec_sha256": "1" * 64,
+        }).encode("utf-8")
+        tr_e, _, once_e, idem_e, clk_e = _make_transport([(200, stale_refuse_a), (200, ok_blob)])
+        coding_sent_e = []
+        with mock.patch.object(tr_e, "_http_once", side_effect=once_e), \
+             mock.patch.object(tr_e, "_http_idempotent", side_effect=idem_e):
+            chk_out_e, _ = submit_objective_check_before_coding(
+                lambda s: tr_e.submit_objective_check(s, confirm_timeout_s=30.0, poll_interval_s=1.0, clock=clk_e),
+                lambda s: (coding_sent_e.append(s) or {"decision": "admit"}),
+                spec,
+                {"schema": "workspec.v1"},
+            )
+        self.assertTrue(chk_out_e["confirmed"])
+        self.assertEqual(chk_out_e["decision"], "admit")
+        self.assertEqual(len(coding_sent_e), 1)
 
         # Point 3: bin/cloud_floor._prepare_launch_objective_check rejects empty & placeholder red evidence
         import sys

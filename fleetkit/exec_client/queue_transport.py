@@ -933,15 +933,17 @@ class ExecQueueBlobTransport:
                 doc_dec = str(doc.get("decision") or "")
                 if doc_wid == wid:
                     if doc_dec == "reject":
-                        return {
-                            "decision": "reject",
-                            "error_code": str(doc.get("error_code") or "objective_check_rejected"),
-                            "coding_work_id": wid,
-                            "spec_sha256": want_sha,
-                            "confirmed": False,
-                            "confirm_blob": confirm_path,
-                        }
-                    if doc_dec in ("admit", "idempotent_replay"):
+                        if doc_sha == want_sha:
+                            return {
+                                "decision": "reject",
+                                "error_code": str(doc.get("error_code") or "objective_check_rejected"),
+                                "coding_work_id": wid,
+                                "spec_sha256": want_sha,
+                                "confirmed": False,
+                                "confirm_blob": confirm_path,
+                            }
+                        # Stale refusal for a different (older) spec_sha256: keep polling for the new spec.
+                    elif doc_dec in ("admit", "idempotent_replay"):
                         if doc_sha == want_sha:
                             return {
                                 "decision": doc_dec,
