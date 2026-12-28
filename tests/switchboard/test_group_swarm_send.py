@@ -23,21 +23,21 @@ def _sample_swarm_contributions():
             "contributor_id": "seat-a",
             "role": "finder",
             "brief": "Inspect module A for defects.",
-            "sources": [{"name": "a.py", "sha256": "a" * 64, "content": "x = 1\n"}],
+            "sources": [{"name": "a.py", "sha256": "9e26bf369911c45c243c684147b23fc9e1dcfcf257d299a1c632016a6fcd33f4", "content": "x = 1\n"}],
         },
         {
             "contrib_id": "finder-b",
             "contributor_id": "seat-b",
             "role": "finder",
             "brief": "Inspect module B for defects.",
-            "sources": [{"name": "a.py", "sha256": "a" * 64, "content": "x = 1\n"}],
+            "sources": [{"name": "a.py", "sha256": "9e26bf369911c45c243c684147b23fc9e1dcfcf257d299a1c632016a6fcd33f4", "content": "x = 1\n"}],
         },
         {
             "contrib_id": "challenger-c",
             "contributor_id": "seat-c",
             "role": "challenger",
             "brief": "Challenge finder-a and finder-b claims independently.",
-            "sources": [{"name": "a.py", "sha256": "a" * 64, "content": "x = 1\n"}],
+            "sources": [{"name": "a.py", "sha256": "9e26bf369911c45c243c684147b23fc9e1dcfcf257d299a1c632016a6fcd33f4", "content": "x = 1\n"}],
         },
     ]
 
