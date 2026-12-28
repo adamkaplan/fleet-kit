@@ -4983,6 +4983,8 @@ class ExecSupervisorRunner:
             if not disp:
                 return ""
             record = runner_self._lookup_record_for_work(rcpt.get("work_id"), idempotency_key=rcpt.get("idempotency_key"))
+            if record is None and str(rcpt.get("parent_work_id") or "").strip():
+                record = runner_self._lookup_record_for_work(str(rcpt.get("parent_work_id") or "").strip())
             raw_boss = (record or {}).get("reports_to")
             reports_to = raw_boss.strip() if isinstance(raw_boss, str) and raw_boss.strip() else ""
             if reports_to == runner_self.supervisor_id:

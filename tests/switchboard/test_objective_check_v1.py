@@ -613,6 +613,59 @@ class TestObjectiveCheckV1(unittest.TestCase):
             validate_objective_check_spec(tampered)
         self.assertEqual(ctx_t.exception.code, "invalid_spec_digest")
 
+    def test_child_receipt_parent_work_id_resolves_coding_record_and_digest(self) -> None:
+        """Bug B end-to-end check on FleetKit side: a Floor objective-check child receipt
+        (`origin="direct"`, `parent_work_id=coding_work_id`, `error_code="objective_failed"`)
+        passes real `validate_result_receipt`, resolves the coding job's launch record via
+        `parent_work_id`, and surfaces the coding job ID and `check_sha256`."""
+        import hashlib
+        from fleetkit.exec_client import codec, lifecycle
+
+        coding_wid = "wrk_" + "9" * 24
+        child_wid = "wrk_" + "a" * 24
+        chk_sha = hashlib.sha256(b"objective-check-spec").hexdigest()
+        seq = 56
+        rcpt = {
+            "schema": "workspec.result.v1",
+            "result_id": codec.compute_result_id(child_wid, seq, "failed", ""),
+            "work_id": child_wid,
+            "operation_id": f"op_{coding_wid}:objcheck:a1",
+            "idempotency_key": f"{coding_wid}:objcheck:a1",
+            "origin": "direct",
+            "owner": "acme-owner",
+            "parent_work_id": coding_wid,
+            "supervisor_id": "sup-laptop-main",
+            "supervisor_generation": 1,
+            "seq": seq,
+            "terminal_state": "failed",
+            "consumed": False,
+            "client_label": "objective_check.v1",
+            "resolved_rev": "e" * 40,
+            "proof": {
+                "requirement": "verify_verdict",
+                "satisfied": False,
+                "evidence_sha256": "",
+                "landed_sha": "",
+            },
+            "artifacts": [],
+            "error_code": "objective_failed",
+            "summary": "objective check objective_failed (exit 1).",
+        }
+        codec.validate_result_receipt(rcpt)
+        rec = {
+            "name": "widget-missed-check",
+            "work_id": coding_wid,
+            "exec_objective_check_sha256": chk_sha,
+            "reports_to": "cos",
+            "issue": "648",
+            "repo": "acme-org/widget-service",
+        }
+        self.assertEqual(lifecycle.classify_objective_check_outcome(rcpt, rec), "missed")
+        wake = lifecycle.format_exec_result_wake(rcpt, rec)
+        self.assertIn(coding_wid, wake)
+        self.assertIn(chk_sha, wake)
+        self.assertIn("missed", wake)
+
 
 if __name__ == "__main__":
     unittest.main()
