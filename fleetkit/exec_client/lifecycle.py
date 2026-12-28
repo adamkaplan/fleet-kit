@@ -750,6 +750,8 @@ def classify_objective_check_outcome(rcpt: dict, record: dict | None = None) -> 
         )
         if not is_obj_chk:
             return ""
+        if err_c == "objective_check_not_needed":
+            return "not_needed"
         if state == "done" and sat:
             return "met"
         if _is_negative_objective_verdict(rcpt):
@@ -894,6 +896,19 @@ def format_exec_result_wake(
             header_parts = [f"Floor worker {worker} follow-up to {resolves_rid} (result_id={rid}; job was {prior_lbl}; change is on the branch as {sha_lbl})"]
         else:
             header_parts = [f"Floor worker {worker} follow-up to {resolves_rid} (result_id={rid}; job was {prior_lbl}; change was not pushed)"]
+    elif err == "objective_check_not_needed":
+        p_wid = _safe_header_token(rcpt.get("parent_work_id") or "", 64)
+        rcpt_sha = _safe_header_token(rcpt.get("check_spec_sha256") or "", 64)
+        rec_sha = _safe_header_token((record or {}).get("exec_objective_check_sha256") or "", 64)
+        header_parts = [f"Floor worker {worker} objective check not needed (result_id={rid})"]
+        if p_wid:
+            header_parts.append(f"not checked, the coding job did not land (for {p_wid})")
+        else:
+            header_parts.append("not checked, the coding job did not land")
+        if rcpt_sha:
+            header_parts.append(f"check_sha256={rcpt_sha}")
+        elif rec_sha:
+            header_parts.append(f"check_sha256={rec_sha} (from local launch record)")
     else:
         header_parts = [f"Floor worker {worker} finished ({state}, result_id={rid})"]
         if is_artifact_rcpt and state == "delivered" and proof.get("requirement") == "artifact_verified" and bool(proof.get("satisfied", False)):

@@ -666,6 +666,39 @@ class TestObjectiveCheckV1(unittest.TestCase):
         self.assertIn(chk_sha, wake)
         self.assertIn("missed", wake)
 
+        # Case 3 notice: terminal_state='cancelled', error_code='objective_check_not_needed'
+        # must pass validate_result_receipt, classify as 'not_needed', and say
+        # "not checked, the coding job did not land" (never "cancelled" in the header).
+        n_wid = f"{coding_wid}:objective_check"
+        n_rcpt = {
+            "schema": "workspec.result.v1",
+            "result_id": codec.compute_result_id(n_wid, 66, "cancelled", ""),
+            "work_id": n_wid,
+            "operation_id": f"oc_end_{coding_wid}_not_needed",
+            "idempotency_key": f"oc_end_{coding_wid}_not_needed",
+            "origin": "delegated",
+            "owner": "acme-owner",
+            "parent_work_id": coding_wid,
+            "supervisor_id": "sup-laptop-main",
+            "supervisor_generation": 1,
+            "seq": 66,
+            "terminal_state": "cancelled",
+            "consumed": False,
+            "client_label": f"objective-check:{coding_wid}",
+            "resolved_rev": "",
+            "proof": {"requirement": "verify_verdict", "satisfied": False, "evidence_sha256": "", "landed_sha": ""},
+            "artifacts": [],
+            "error_code": "objective_check_not_needed",
+            "summary": "objective not checked: the coding job did not land",
+        }
+        codec.validate_result_receipt(n_rcpt)
+        self.assertEqual(lifecycle.classify_objective_check_outcome(n_rcpt, rec), "not_needed")
+        n_wake = lifecycle.format_exec_result_wake(n_rcpt, rec)
+        self.assertIn("not checked, the coding job did not land", n_wake)
+        self.assertNotIn("cancelled", n_wake.splitlines()[0].lower())
+        self.assertIn(coding_wid, n_wake)
+        self.assertIn(chk_sha, n_wake)
+
 
 if __name__ == "__main__":
     unittest.main()
