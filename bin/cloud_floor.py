@@ -1383,7 +1383,8 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
                 spec = _build_spec(int(stamp) + hard_s)
             except (CodecError, FloorError, OSError) as err:
                 raise D["Refusal"]("refused: could not prepare candidate launch spec (%s); nothing was sent" % scrub(err, 120)) from None
-            _chk_spec, _ = _prepare_launch_objective_check(args, compute_work_id(domain_key), supervisor_id=supervisor_id)
+            _coding_wid = compute_work_id(domain_key)
+            _chk_spec, _ = _prepare_launch_objective_check(args, _coding_wid, supervisor_id=supervisor_id)
             brief_obj = spec.get("brief") if isinstance(spec.get("brief"), dict) else {}
             auth_obj = spec.get("authority") if isinstance(spec.get("authority"), dict) else {}
             tgt_obj = spec.get("target") if isinstance(spec.get("target"), dict) else {}
@@ -1395,6 +1396,7 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
                 "error_code": "",
                 "mandate_id": "",
                 "grant_version": 0,
+                "coding_work_id": _coding_wid,
                 "brief_sha256": str(brief_obj.get("sha256") or ""),
                 "brief_bytes": int(brief_obj.get("bytes") or 0),
                 "plan_rev": "",
