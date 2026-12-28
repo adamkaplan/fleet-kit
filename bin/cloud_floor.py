@@ -1494,6 +1494,7 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
             "exec_objective_check_status": "registered",
             "exec_objective_check_sha256": str(obj_check_spec["spec_sha256"]),
             "exec_objective_check_red_evidence": obj_check_red_ev,
+            "exec_objective_check_red_evidence_note": "given by the requester, not verified",
         }
         if obj_check_spec is not None
         else {"exec_objective_check_status": "no_check_given"}
@@ -1506,8 +1507,9 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
         )
     else:
         print(
-            "%s: objective_check=registered (spec_sha256=%s, coding_work_id=%s)"
-            % (D["H"]["PROG"], obj_check_spec["spec_sha256"], obj_check_spec["coding_work_id"]),
+            "%s: objective_check=registered (spec_sha256=%s, coding_work_id=%s, "
+            "red_evidence=%s [given by the requester, not verified])"
+            % (D["H"]["PROG"], obj_check_spec["spec_sha256"], obj_check_spec["coding_work_id"], scrub(obj_check_red_ev, 120)),
             file=sys.stderr,
         )
     record = {"worker": name, "backend": "floor", "exec_transport": exec_mode, "exec_role": role_name,
@@ -1541,12 +1543,18 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
     print(_json(D["cloud_launch_again"]._launch_line(record)))
     return D["H"]["EXIT_OK"]
 
+_PLACEHOLDER_RED_EVIDENCE = frozenset({
+    "tbd", "todo", "none", "n/a", "na", "placeholder", "fake", "test", "xxx", "...", "null", "unknown", "pending",
+})
+
+
 def _prepare_launch_objective_check(args, coding_work_id):
     """Parse and strictly validate optional `--objective-check-*` launch flags BEFORE anything is sent.
 
     Enforces:
     - `--objective-check-file` and `--objective-check-red-evidence` require `--objective-check-cmd`.
-    - `--objective-check-cmd` requires `--objective-check-red-evidence` (check must be proven red before coding).
+    - `--objective-check-cmd` requires a non-placeholder `--objective-check-red-evidence`
+      (recorded as given by the requester, not verified).
     - Builds and validates the closed `workspec.objective_check.v1` payload (including 32 KiB queue cap).
     """
     from fleetkit.exec_client.codec import build_objective_check_spec
@@ -1565,8 +1573,12 @@ def _prepare_launch_objective_check(args, coding_work_id):
     cmd_s = str(cmd).strip()
     if not cmd_s:
         raise D["Refusal"]("refused: --objective-check-cmd must not be empty; nothing was sent")
-    if not red_ev:
-        raise D["Refusal"]("refused: --objective-check-cmd requires --objective-check-red-evidence proving the check was red once before coding; nothing was sent")
+    red_norm = red_ev.lower().strip("<>[]()\"' ")
+    if not red_ev or len(red_norm) < 4 or red_norm in _PLACEHOLDER_RED_EVIDENCE or red_ev.startswith("<") and red_ev.endswith(">"):
+        raise D["Refusal"](
+            "refused: --objective-check-cmd requires a concrete non-placeholder --objective-check-red-evidence "
+            "(given by the requester, not verified) proving the check was red once before coding; nothing was sent"
+        )
 
     check_files = []
     for item in raw_files:

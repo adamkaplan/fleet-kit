@@ -222,15 +222,24 @@ class TestObjectiveCheckV1(unittest.TestCase):
         self.assertIn(f"check_sha256={chk_sha}", w_miss)
         self.assertIn(f"commit={landed_sha}", w_miss)
 
-        # 4) could_not_run (never treated as code fault)
-        r_cnr = dict(r_miss, error_code="objective_check_could_not_run")
-        self.assertEqual(classify_objective_check_outcome(r_cnr, rec_with_chk), "could_not_run")
-        w_cnr = format_exec_result_wake(r_cnr, rec_with_chk)
-        self.assertIn("not a fault in the code", w_cnr)
-        self.assertIn(f"check_sha256={chk_sha}", w_cnr)
-        self.assertIn(f"commit={landed_sha}", w_cnr)
+        # 4) could_not_run (including #319 objective_check_expired ending 'pending', never treated as code fault)
+        for ec in ("objective_check_could_not_run", "objective_check_expired"):
+            r_cnr = dict(r_miss, error_code=ec)
+            self.assertEqual(classify_objective_check_outcome(r_cnr, rec_with_chk), "could_not_run")
+            w_cnr = format_exec_result_wake(r_cnr, rec_with_chk)
+            self.assertIn("not a fault in the code", w_cnr)
+            self.assertIn(f"check_sha256={chk_sha}", w_cnr)
+            self.assertIn(f"commit={landed_sha}", w_cnr)
 
-    def test_queue_transport_submit_objective_check_and_cli_prepare(self) -> None:
+        # Point 4: workspec.result.v1 carries no check_spec_sha256; digest comes from local record or says missing
+        r_no_field = dict(r_met)
+        r_no_field.pop("check_spec_sha256", None)
+        w_from_rec = format_exec_result_wake(r_no_field, rec_with_chk)
+        self.assertIn(f"check_sha256={chk_sha} (from local launch record)", w_from_rec)
+        w_missing_rec = format_exec_result_wake(r_no_field, None)
+        self.assertIn("check_sha256=unknown (local launch record missing)", w_missing_rec)
+
+    def test_queue_transport_submit_objective_check_confirm_polling_and_red_cases(self) -> None:
         import base64
         import tempfile
         import types
@@ -239,29 +248,121 @@ class TestObjectiveCheckV1(unittest.TestCase):
 
         from fleetkit.exec_client.queue_transport import ExecQueueBlobTransport
 
-        tr = ExecQueueBlobTransport(
-            queue_url="https://acct.queue.core.windows.net/cmd-q",
-            blob_url="https://acct.blob.core.windows.net/floor-b",
-            azure_token_provider=lambda: "tok-test",
-        )
-        sent = []
+        coding_wid = "wrk_" + "a" * 24
+        spec = build_objective_check_spec(coding_wid, "pytest -q tests/smoke.py", timeout_seconds=120)
 
-        def _fake_http(method, url, headers=None, body=None):
-            sent.append((method, url, body))
-            return 201, b""
+        def _make_transport(blob_responses):
+            tr = ExecQueueBlobTransport(
+                queue_url="https://acct.queue.core.windows.net/cmd-q",
+                blob_url="https://acct.blob.core.windows.net/floor-b",
+                azure_token_provider=lambda: "tok-test",
+                sleep_fn=lambda _s: None,
+            )
+            sent_q = []
+            idx = {"n": 0}
+            now_t = {"v": 100.0}
 
-        spec = build_objective_check_spec("wrk_" + "a" * 24, "pytest -q tests/smoke.py", timeout_seconds=120)
-        with mock.patch.object(tr, "_http_once", side_effect=_fake_http):
-            out = tr.submit_objective_check(spec)
-        self.assertEqual(out["decision"], "admit")
-        self.assertEqual(out["spec_sha256"], spec["spec_sha256"])
-        self.assertEqual(len(sent), 1)
-        root = ET.fromstring(sent[0][2])
+            def _fake_once(method, url, headers=None, body=None):
+                sent_q.append((method, url, body))
+                return 201, b""
+
+            def _fake_idem(method, url, headers=None, max_response_bytes=65536):
+                i = min(idx["n"], len(blob_responses) - 1)
+                idx["n"] += 1
+                now_t["v"] += 10.0
+                return blob_responses[i]
+
+            return tr, sent_q, _fake_once, _fake_idem, (lambda: now_t["v"])
+
+        # Case A (RED): Queue HTTP 201, Floor stays silent (404 until timeout) -> reject + 0 coding jobs
+        tr_a, sent_a, once_a, idem_a, clk_a = _make_transport([(404, b"")])
+        coding_sent_a = []
+        with mock.patch.object(tr_a, "_http_once", side_effect=once_a), \
+             mock.patch.object(tr_a, "_http_idempotent", side_effect=idem_a):
+            with self.assertRaises(CodecError) as ctx_a:
+                submit_objective_check_before_coding(
+                    lambda s: tr_a.submit_objective_check(s, confirm_timeout_s=20.0, poll_interval_s=1.0, clock=clk_a),
+                    lambda s: coding_sent_a.append(s),
+                    spec,
+                    {"schema": "workspec.v1"},
+                )
+        self.assertEqual(ctx_a.exception.code, "objective_check_not_confirmed")
+        self.assertIn("objective_check_confirm_timeout", str(ctx_a.exception))
+        self.assertEqual(coding_sent_a, [])
+
+        # Case B (RED): Queue HTTP 201, Floor refuses in confirm blob -> reject + 0 coding jobs
+        refuse_blob = json.dumps({
+            "schema": "workspec.objective_check.confirm.v1",
+            "decision": "reject",
+            "error_code": "unauthorized_origin",
+            "coding_work_id": coding_wid,
+            "spec_sha256": spec["spec_sha256"],
+        }).encode("utf-8")
+        tr_b, _, once_b, idem_b, clk_b = _make_transport([(200, refuse_blob)])
+        coding_sent_b = []
+        with mock.patch.object(tr_b, "_http_once", side_effect=once_b), \
+             mock.patch.object(tr_b, "_http_idempotent", side_effect=idem_b):
+            with self.assertRaises(CodecError) as ctx_b:
+                submit_objective_check_before_coding(
+                    lambda s: tr_b.submit_objective_check(s, confirm_timeout_s=20.0, poll_interval_s=1.0, clock=clk_b),
+                    lambda s: coding_sent_b.append(s),
+                    spec,
+                    {"schema": "workspec.v1"},
+                )
+        self.assertEqual(ctx_b.exception.code, "objective_check_not_confirmed")
+        self.assertIn("unauthorized_origin", str(ctx_b.exception))
+        self.assertEqual(coding_sent_b, [])
+
+        # Case C (RED): Queue HTTP 201, blob holds confirmation for ANOTHER spec_sha256 -> reject + 0 coding jobs
+        other_blob = json.dumps({
+            "schema": "workspec.objective_check.confirm.v1",
+            "decision": "admit",
+            "coding_work_id": coding_wid,
+            "spec_sha256": "0" * 64,
+            "state": "registered",
+        }).encode("utf-8")
+        tr_c, _, once_c, idem_c, clk_c = _make_transport([(200, other_blob)])
+        coding_sent_c = []
+        with mock.patch.object(tr_c, "_http_once", side_effect=once_c), \
+             mock.patch.object(tr_c, "_http_idempotent", side_effect=idem_c):
+            with self.assertRaises(CodecError) as ctx_c:
+                submit_objective_check_before_coding(
+                    lambda s: tr_c.submit_objective_check(s, confirm_timeout_s=20.0, poll_interval_s=1.0, clock=clk_c),
+                    lambda s: coding_sent_c.append(s),
+                    spec,
+                    {"schema": "workspec.v1"},
+                )
+        self.assertEqual(ctx_c.exception.code, "objective_check_not_confirmed")
+        self.assertIn("objective_check_digest_mismatch", str(ctx_c.exception))
+        self.assertEqual(coding_sent_c, [])
+
+        # Case D (GREEN): Queue HTTP 201 + 404 then matching confirm blob -> confirmed, coding job sent once
+        ok_blob = json.dumps({
+            "schema": "workspec.objective_check.confirm.v1",
+            "decision": "admit",
+            "coding_work_id": coding_wid,
+            "spec_sha256": spec["spec_sha256"],
+            "state": "registered",
+        }).encode("utf-8")
+        tr_d, sent_d, once_d, idem_d, clk_d = _make_transport([(404, b""), (200, ok_blob)])
+        coding_sent_d = []
+        with mock.patch.object(tr_d, "_http_once", side_effect=once_d), \
+             mock.patch.object(tr_d, "_http_idempotent", side_effect=idem_d):
+            chk_out, _ = submit_objective_check_before_coding(
+                lambda s: tr_d.submit_objective_check(s, confirm_timeout_s=30.0, poll_interval_s=1.0, clock=clk_d),
+                lambda s: (coding_sent_d.append(s) or {"decision": "admit"}),
+                spec,
+                {"schema": "workspec.v1"},
+            )
+        self.assertTrue(chk_out["confirmed"])
+        self.assertEqual(chk_out["decision"], "admit")
+        self.assertEqual(len(coding_sent_d), 1)
+        root = ET.fromstring(sent_d[0][2])
         msg_obj = json.loads(base64.b64decode(root.findtext("MessageText") or "").decode("utf-8"))
         self.assertEqual(msg_obj["schema"], "workspec.objective_check.v1")
         self.assertEqual(msg_obj["spec_sha256"], spec["spec_sha256"])
 
-        # Test bin/cloud_floor._prepare_launch_objective_check validation & red-evidence enforcement
+        # Point 3: bin/cloud_floor._prepare_launch_objective_check rejects empty & placeholder red evidence
         import sys
         bin_dir = str(Path(__file__).resolve().parents[2] / "bin")
         if bin_dir not in sys.path:
@@ -272,16 +373,14 @@ class TestObjectiveCheckV1(unittest.TestCase):
             pass
 
         with mock.patch.object(cloud_floor, "D", {"Refusal": _FakeRefusal}, create=True):
-            # No flags -> (None, "")
             a_none = types.SimpleNamespace(objective_check_cmd=None, objective_check_files=None, objective_check_timeout=300, objective_check_red_evidence=None)
-            self.assertEqual(cloud_floor._prepare_launch_objective_check(a_none, "wrk_" + "a" * 24), (None, ""))
+            self.assertEqual(cloud_floor._prepare_launch_objective_check(a_none, coding_wid), (None, ""))
 
-            # --objective-check-cmd without --objective-check-red-evidence -> refused
-            a_nored = types.SimpleNamespace(objective_check_cmd="pytest -q", objective_check_files=None, objective_check_timeout=300, objective_check_red_evidence=None)
-            with self.assertRaises(_FakeRefusal):
-                cloud_floor._prepare_launch_objective_check(a_nored, "wrk_" + "a" * 24)
+            for bad_red in (None, "", "tbd", "placeholder", "N/A", "<ref>", "ok"):
+                a_bad = types.SimpleNamespace(objective_check_cmd="pytest -q", objective_check_files=None, objective_check_timeout=300, objective_check_red_evidence=bad_red)
+                with self.assertRaises(_FakeRefusal):
+                    cloud_floor._prepare_launch_objective_check(a_bad, coding_wid)
 
-            # Valid --objective-check-cmd + --objective-check-red-evidence + --objective-check-file
             with tempfile.NamedTemporaryFile("wb", delete=False) as tf:
                 tf.write(b"assert 1 == 1\n")
                 tf_path = tf.name
@@ -292,7 +391,7 @@ class TestObjectiveCheckV1(unittest.TestCase):
                     objective_check_timeout=180,
                     objective_check_red_evidence="acr:ch999-red-before-coding",
                 )
-                c_spec, r_ev = cloud_floor._prepare_launch_objective_check(a_ok, "wrk_" + "a" * 24)
+                c_spec, r_ev = cloud_floor._prepare_launch_objective_check(a_ok, coding_wid)
                 self.assertEqual(c_spec["schema"], "workspec.objective_check.v1")
                 self.assertEqual(c_spec["timeout_seconds"], 180)
                 self.assertEqual(r_ev, "acr:ch999-red-before-coding")

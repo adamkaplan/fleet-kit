@@ -897,21 +897,33 @@ def format_exec_result_wake(
                 header_parts.append("landed, objective not checked (no check given)")
         elif state == "done" and proof.get("requirement") == "verify_verdict" and bool(proof.get("satisfied", False)):
             p_wid = _safe_header_token(rcpt.get("parent_work_id") or "", 64)
-            chk_sha = _safe_header_token(rcpt.get("check_spec_sha256") or (record or {}).get("exec_objective_check_sha256") or "", 64)
-            sha_part = f"; check_sha256={chk_sha}" if chk_sha else ""
+            rcpt_sha = _safe_header_token(rcpt.get("check_spec_sha256") or "", 64)
+            rec_sha = _safe_header_token((record or {}).get("exec_objective_check_sha256") or "", 64)
             if p_wid:
-                header_parts.append(f"landed, objective met (for {p_wid}{sha_part})")
+                header_parts.append(f"landed, objective met (for {p_wid})")
             else:
-                header_parts.append(f"objective met ({sha_part.lstrip('; ')})" if sha_part else "objective met")
+                header_parts.append("objective met")
+            if rcpt_sha:
+                header_parts.append(f"check_sha256={rcpt_sha}")
+            elif rec_sha:
+                header_parts.append(f"check_sha256={rec_sha} (from local launch record)")
+            else:
+                header_parts.append("check_sha256=unknown (local launch record missing)")
         elif is_failed_objective_check(rcpt):
             p_wid = _safe_header_token(rcpt.get("parent_work_id") or "", 64)
-            chk_sha = _safe_header_token(rcpt.get("check_spec_sha256") or (record or {}).get("exec_objective_check_sha256") or "", 64)
-            sha_part = f"; check_sha256={chk_sha}" if chk_sha else ""
+            rcpt_sha = _safe_header_token(rcpt.get("check_spec_sha256") or "", 64)
+            rec_sha = _safe_header_token((record or {}).get("exec_objective_check_sha256") or "", 64)
             phrase = objective_check_failure_phrase(rcpt)
             if p_wid:
-                header_parts.append(f"landed, objective open ({phrase}; for {p_wid}{sha_part})")
+                header_parts.append(f"landed, objective open ({phrase}; for {p_wid})")
             else:
-                header_parts.append(f"{phrase}{sha_part}")
+                header_parts.append(phrase)
+            if rcpt_sha:
+                header_parts.append(f"check_sha256={rcpt_sha}")
+            elif rec_sha:
+                header_parts.append(f"check_sha256={rec_sha} (from local launch record)")
+            else:
+                header_parts.append("check_sha256=unknown (local launch record missing)")
         elif state == "cancelled" and isinstance(record, dict) and record.get("exec_cancel_reason_kind") == "approval_withdrawn":
             w_reason = _safe_header_token(record.get("exec_cancel_reason") or "", 160)
             if w_reason:
