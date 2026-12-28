@@ -249,6 +249,7 @@ class TestObjectiveCheckV1(unittest.TestCase):
             "summary": "All 12 verification checks passed.",
             "proof": {"requirement": "verify_verdict", "satisfied": True, "evidence_ref": "verdict://ok"},
         }
+        self.assertEqual(classify_objective_check_outcome(plain_verify_rcpt, {"worker": "plain-verifier"}), "")
         w_plain = format_exec_result_wake(plain_verify_rcpt, {"worker": "plain-verifier"})
         self.assertNotIn("objective met", w_plain)
         self.assertNotIn("check_sha256=", w_plain)

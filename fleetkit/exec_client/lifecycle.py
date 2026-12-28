@@ -740,6 +740,16 @@ def classify_objective_check_outcome(rcpt: dict, record: dict | None = None) -> 
     state = str(rcpt.get("terminal_state") or "").strip()
     sat = bool(proof.get("satisfied", False))
     if req == "verify_verdict":
+        err_c = str(rcpt.get("error_code") or "").strip()
+        is_obj_chk = bool(
+            str(rcpt.get("parent_work_id") or "").strip()
+            or str(rcpt.get("check_spec_sha256") or "").strip()
+            or str((record or {}).get("exec_objective_check_sha256") or "").strip()
+            or err_c in _NEGATIVE_OBJECTIVE_VERDICT_CODES
+            or err_c.startswith("objective_check_")
+        )
+        if not is_obj_chk:
+            return ""
         if state == "done" and sat:
             return "met"
         if _is_negative_objective_verdict(rcpt):
