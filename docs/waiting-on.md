@@ -19,19 +19,29 @@ the same event wakes no one. Other targets are untouched; an unknown event wakes
 ## Command
 
 `fleet-switchboard waiting-on add <subscriber> <target>`, `waiting-on list [subscriber]` and `waiting-on remove <subscriber> <target>`
-read and write the local file only (no network, no daemon start); a bad subscriber or target exits 1 with one line.
+read and write the local file only (no network, no daemon start); a bad subscriber or target exits 1 with one line. `waiting-on add`
+refuses a subscriber name the service does not know (must be a non-retired agent known in `registry.json`, `agents/`, `cloud/`, or live discovery).
 
-## Slice 2b: waking on an event
+## Waking on an event & regular GitHub polling
 
 `apply_event(state_dir, event, deliver, write_private)` in `tools/waiting_on.py` is the one place an event is applied. `check_event` defines
-the accepted event shapes and `wake_text` the one-line wake message (read them there; they are the single definition). The store is read
-strictly: an unreadable file or one with a bad entry is refused (`ValueError`) and never rewritten. The cleared store is saved atomically
-**before** delivering; a subscriber whose `deliver(subscriber, text)` raises is put back into the store and listed under `failed`, and the
-others still wake. It returns `{"woken": [...], "failed": [...]}`.
+the accepted event shapes and `wake_text` the one-line wake message (read them there; they are the single definition). Both `waiting-on.json`
+and `waiting-on-pending.json` are read strictly: an unreadable file or one with a bad entry is refused (`ValueError`) and never overwritten.
+Before clearing `waiting-on.json`, `apply_event` persists each matched wake into `waiting-on-pending.json` (mode `0600`) with a fresh per-wake
+`dedup_key` (`waiting-on:<24 hex>`), then saves the cleared store atomically **before** delivering. If the process crashes between saving and
+delivering, `drain_pending_wakes` recovers the wake on restart using that same `dedup_key` (at-most-once delivery without swallowing a later
+re-subscription to the same issue). A subscriber whose `deliver` raises is put back into `waiting-on.json` and listed under `failed`, while
+others still wake.
 
 `tools/in-cluster-switchboard-server` serves `POST /v1/waiting-on/event` (`waiting_on_event`, a thin call into `apply_event`). It uses the
 same `X-Switchboard-Auth` check as the other `/v1` routes (401 without it), refuses a body over 4 KiB (413), answers 400 for a bad event or
 an unreadable store, and delivers through the server's existing `eng.send` path.
 
-Producers are out of scope here: an issue-closed notifier and the floor-controller rollout are expected to post these events. Nothing polls
-GitHub or the controller yet. An ask counts as complete when its issue is closed; other kinds of ask are not covered.
+The regular switchboard pass (`waiting_on_pass` inside `publish_decisions`) drains any pending wakes and polls each unique subscribed GitHub
+issue **at most once every 5 minutes** (`WAITING_ON_POLL_INTERVAL_S = 300.0`, also after an error or rate limit) using the existing cache
+(`fresh=False`). When `state == "closed"`, it calls `apply_event` (handling closed-later, already-closed, and lost events with one mechanism).
+Read errors, rate limits, and unreadable responses change nothing and retry after the interval. If a known waiter disappears or a closed-issue
+wake cannot be delivered for 30 minutes (`WAITING_ON_GRACE_S = 1800.0`), `waiting_on_pass` emits one visible `tier="human"` entry in
+`decisions.json` with a stable `since` timestamp (never a `cos` message). If discovery is incomplete or `registry.json` / `waiting-on.json`
+is unreadable, the missing-waiter check is skipped with one log line (zero false alarms). An ask counts as complete when its issue is closed;
+`platform:floor-controller` events still arrive via `/v1/waiting-on/event`.
