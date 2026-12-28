@@ -507,7 +507,7 @@ class TestObjectiveCheckV1(unittest.TestCase):
                 )
                 env_map = {
                     "CW_FLOOR_EXEC_QUEUE": "1",
-                    "CW_FLOOR_EXEC_OWNER": "spire-floor-stg-acceptance",
+                    "CW_FLOOR_EXEC_OWNER": "acme-owner",
                     "CW_FLOOR_EXEC_CALLER_ID": "caller-stg-queue",
                     "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-laptop-main",
                     "CW_FLOOR_ENVIRONMENT": "staging",
@@ -520,7 +520,7 @@ class TestObjectiveCheckV1(unittest.TestCase):
 
                 with mock.patch.object(cloud_floor, "D", fake_d, create=True), \
                      mock.patch.object(cloud_floor, "env_of", return_value=env_map), \
-                     mock.patch.object(cloud_floor, "_exec_supervisor_identity", return_value=("spire-floor-stg-acceptance", "sup-laptop-main")), \
+                     mock.patch.object(cloud_floor, "_exec_supervisor_identity", return_value=("acme-owner", "sup-laptop-main")), \
                      mock.patch.object(cloud_floor, "_verify_exec_kernel", return_value=None), \
                      mock.patch("fleetkit.exec_client.floor_adapter.build_exec_transport", return_value=tr), \
                      mock.patch.object(tr, "submit_objective_check", side_effect=_wrapped_submit_chk), \
@@ -532,9 +532,9 @@ class TestObjectiveCheckV1(unittest.TestCase):
                             state=td,
                             config={},
                             now=lambda: 1798478000,
-                            repo="janus-infra/spire-floor",
-                            branch="floor-land-test",
-                            base="floor-land-test",
+                            repo="acme-org/widget-service",
+                            branch="widget-land-test",
+                            base="widget-land-test",
                             who="kit-exec-wiring",
                             session_id="ses_test_1234",
                             existing=None,
@@ -547,7 +547,7 @@ class TestObjectiveCheckV1(unittest.TestCase):
                 self.assertEqual(len(seen_checks), 1)
                 expected_ik = cloud_floor.launch_key("kit-exec-wiring", "ses_test_1234")
                 expected_dk = (
-                    f"direct:{len('spire-floor-stg-acceptance')}:spire-floor-stg-acceptance:"
+                    f"direct:{len('acme-owner')}:acme-owner:"
                     f"{len('caller-stg-queue')}:caller-stg-queue:{len(expected_ik)}:{expected_ik}"
                 )
                 self.assertEqual(seen_checks[0]["coding_work_id"], codec.compute_work_id(expected_dk))
