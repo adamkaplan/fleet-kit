@@ -420,6 +420,7 @@ _GROUP_WORKSPEC_REQUIRED_KEYS = frozenset({
     "schema",
     "operation_id",
     "idempotency_key",
+    "client_label",
     "revision_id",
     "decision_id",
     "partial_delivery_allowed",
@@ -427,12 +428,9 @@ _GROUP_WORKSPEC_REQUIRED_KEYS = frozenset({
     "contributions",
     "required_check_ids",
     "limits",
-})
-_GROUP_WORKSPEC_OPTIONAL_KEYS = frozenset({
-    "client_label",
     "supervisor_hint",
 })
-_GROUP_WORKSPEC_ALL_KEYS = _GROUP_WORKSPEC_REQUIRED_KEYS | _GROUP_WORKSPEC_OPTIONAL_KEYS
+_GROUP_WORKSPEC_ALL_KEYS = _GROUP_WORKSPEC_REQUIRED_KEYS
 _GROUP_CONTRIBUTION_REQUIRED_KEYS = frozenset({"contrib_id", "contributor_id", "brief", "sources"})
 _GROUP_CONTRIBUTION_OPTIONAL_KEYS = frozenset({"role"})
 _GROUP_CONTRIBUTION_ALL_KEYS = _GROUP_CONTRIBUTION_REQUIRED_KEYS | _GROUP_CONTRIBUTION_OPTIONAL_KEYS
@@ -465,6 +463,12 @@ def validate_group_workspec(spec: dict, *, require_swarm_roles: bool = False) ->
     for id_k in ("operation_id", "idempotency_key", "revision_id", "decision_id"):
         if not _is_valid_id(spec.get(id_k)):
             raise CodecError("missing_required_field", f"invalid {id_k}")
+    cl = spec.get("client_label")
+    if not isinstance(cl, str) or not cl.strip():
+        raise CodecError("missing_required_field", "client_label must be a non-empty string")
+    sh = spec.get("supervisor_hint")
+    if not isinstance(sh, dict) or not isinstance(sh.get("delivery_target"), str) or not sh["delivery_target"].strip():
+        raise CodecError("missing_required_field", "supervisor_hint.delivery_target is required")
     if not isinstance(spec.get("partial_delivery_allowed"), bool):
         raise CodecError("missing_required_field", "partial_delivery_allowed must be bool")
     gb = spec.get("group_budget_max")
@@ -528,6 +532,7 @@ def build_group_workspec(
     *,
     operation_id: str,
     idempotency_key: str,
+    client_label: str,
     revision_id: str,
     decision_id: str,
     group_budget_max: int,
@@ -536,9 +541,8 @@ def build_group_workspec(
     deadline_epoch_s: int,
     timeout_seconds: int,
     max_seats: int,
+    supervisor_hint: dict,
     partial_delivery_allowed: bool = False,
-    client_label: str | None = None,
-    supervisor_hint: dict | None = None,
     require_swarm_roles: bool = False,
 ) -> dict:
     """Build and validate a `workspec.group.v1` request (never sets `mode` or `required_seats`)."""
@@ -546,6 +550,7 @@ def build_group_workspec(
         "schema": GROUP_WORKSPEC_SCHEMA,
         "operation_id": operation_id,
         "idempotency_key": idempotency_key,
+        "client_label": client_label,
         "revision_id": revision_id,
         "decision_id": decision_id,
         "partial_delivery_allowed": bool(partial_delivery_allowed),
@@ -557,11 +562,8 @@ def build_group_workspec(
             "timeout_seconds": int(timeout_seconds),
             "max_seats": int(max_seats),
         },
+        "supervisor_hint": dict(supervisor_hint),
     }
-    if client_label is not None:
-        spec["client_label"] = client_label
-    if supervisor_hint is not None:
-        spec["supervisor_hint"] = dict(supervisor_hint)
     return validate_group_workspec(spec, require_swarm_roles=require_swarm_roles)
 
 
@@ -569,6 +571,7 @@ def build_swarm_workspec(
     *,
     operation_id: str,
     idempotency_key: str,
+    client_label: str,
     revision_id: str,
     decision_id: str,
     group_budget_max: int,
@@ -577,9 +580,8 @@ def build_swarm_workspec(
     deadline_epoch_s: int,
     timeout_seconds: int,
     max_seats: int,
+    supervisor_hint: dict,
     partial_delivery_allowed: bool = False,
-    client_label: str | None = None,
-    supervisor_hint: dict | None = None,
 ) -> dict:
     """Build a strict Swarm `workspec.group.v1` request carrying explicit `role` (`finder`/`challenger`)
     on every contribution, and NEVER carrying `mode` or `required_seats` (those belong in the
@@ -587,6 +589,7 @@ def build_swarm_workspec(
     return build_group_workspec(
         operation_id=operation_id,
         idempotency_key=idempotency_key,
+        client_label=client_label,
         revision_id=revision_id,
         decision_id=decision_id,
         group_budget_max=group_budget_max,
@@ -595,9 +598,8 @@ def build_swarm_workspec(
         deadline_epoch_s=deadline_epoch_s,
         timeout_seconds=timeout_seconds,
         max_seats=max_seats,
-        partial_delivery_allowed=partial_delivery_allowed,
-        client_label=client_label,
         supervisor_hint=supervisor_hint,
+        partial_delivery_allowed=partial_delivery_allowed,
         require_swarm_roles=True,
     )
 
