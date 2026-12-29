@@ -416,6 +416,7 @@ class TestCaretakerDirectToOwner(unittest.TestCase):
             )
             audit = sb.AuditLog(state / "audit.jsonl")
             eng = types.SimpleNamespace(
+                actor="cli",
                 config=cfg,
                 state_dir=state,
                 audit=audit,
