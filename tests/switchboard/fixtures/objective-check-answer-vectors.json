@@ -58,7 +58,7 @@
         "landed_sha": ""
       },
       "artifacts": [],
-      "error_code": "objective_check_failed",
+      "error_code": "objective_failed",
       "summary": "objective missed: check exited non-zero",
       "acked": false,
       "ack_disposition": "",

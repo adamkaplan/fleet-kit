@@ -115,13 +115,14 @@ class TestObjectiveCheckV1(unittest.TestCase):
         w_land = format_exec_result_wake(r_land, {"worker": "w-code"})
         self.assertIn("landed, objective not checked", w_land)
 
-        # 2) Linked check passes -> "landed, objective met"
+        # 2) Linked check passes -> "landed, objective met" (with checked commit)
         r_met = {
             "schema": "workspec.result.v1",
             "work_id": check_wid,
             "parent_work_id": coding_wid,
             "result_id": compute_result_id(check_wid, 2, "done", "b" * 64),
             "terminal_state": "done",
+            "resolved_rev": "a" * 40,
             "proof": {"requirement": "verify_verdict", "satisfied": True, "evidence_sha256": "b" * 64, "landed_sha": ""},
             "summary": "Check passed",
             "artifacts": [],
@@ -129,6 +130,7 @@ class TestObjectiveCheckV1(unittest.TestCase):
         self.assertFalse(is_failed_objective_check(r_met))
         w_met = format_exec_result_wake(r_met, {"worker": "w-chk"})
         self.assertIn(f"landed, objective met (for {coding_wid})", w_met)
+        self.assertIn("commit=" + "a" * 40, w_met)
 
         # 3) Linked check fails (negative verdict) -> "landed, objective open (objective check did not pass; ...)"
         r_fail = {
@@ -138,6 +140,7 @@ class TestObjectiveCheckV1(unittest.TestCase):
             "result_id": compute_result_id(check_wid, 3, "failed", "c" * 64),
             "terminal_state": "failed",
             "error_code": "objective_failed",
+            "resolved_rev": "a" * 40,
             "proof": {"requirement": "verify_verdict", "satisfied": False, "evidence_sha256": "c" * 64, "landed_sha": ""},
             "summary": "Assertion failed",
             "artifacts": [],
@@ -725,6 +728,47 @@ class TestObjectiveCheckV1(unittest.TestCase):
                 expected_outcomes[kind],
                 f"mismatch for vector kind={kind}",
             )
+            wake = lifecycle.format_exec_result_wake(rcpt)
+            header = wake.splitlines()[0]
+            has_commit = bool(
+                (rcpt.get("proof") or {}).get("landed_sha") or rcpt.get("resolved_rev")
+            )
+            if has_commit:
+                want_sha = (rcpt.get("proof") or {}).get("landed_sha") or rcpt.get("resolved_rev")
+                self.assertIn(f"commit={want_sha}", header, f"commit missing for kind={kind}: {header}")
+            else:
+                self.assertNotIn(
+                    "landed, objective",
+                    header.lower(),
+                    f"vector kind={kind} has no commit but header claimed landed: {header}",
+                )
+
+    def test_bash_n_timeout_refuses_cleanly(self) -> None:
+        """Point 4: subprocess.TimeoutExpired during bash -n must refuse cleanly (nothing sent)."""
+        import subprocess
+        import sys
+        import types
+        from unittest import mock
+
+        bin_dir = str(Path(__file__).resolve().parents[2] / "bin")
+        if bin_dir not in sys.path:
+            sys.path.insert(0, bin_dir)
+        import cloud_floor
+
+        class _FakeRefusal(Exception):
+            pass
+
+        with mock.patch.object(cloud_floor, "D", {"Refusal": _FakeRefusal}, create=True), \
+             mock.patch.object(cloud_floor.subprocess, "run", side_effect=subprocess.TimeoutExpired(["bash", "-n"], 5)):
+            a = types.SimpleNamespace(
+                objective_check_cmd="echo ok",
+                objective_check_files=None,
+                objective_check_timeout=60,
+                objective_check_red_evidence="acr:ch999-red",
+            )
+            with self.assertRaises(_FakeRefusal) as ctx:
+                cloud_floor._prepare_launch_objective_check(a, "wrk_" + "a" * 24)
+            self.assertIn("bash -n", str(ctx.exception))
 
 
 if __name__ == "__main__":

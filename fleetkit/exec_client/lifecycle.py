@@ -701,7 +701,6 @@ def is_failed_objective_check(rcpt: dict) -> bool:
 
 _NEGATIVE_OBJECTIVE_VERDICT_CODES = frozenset({
     "objective_failed",
-    "objective_check_failed",
 })
 
 
@@ -925,11 +924,15 @@ def format_exec_result_wake(
             p_wid = _safe_header_token(rcpt.get("parent_work_id") or "", 64)
             rcpt_sha = _safe_header_token(rcpt.get("check_spec_sha256") or "", 64)
             rec_sha = _safe_header_token((record or {}).get("exec_objective_check_sha256") or "", 64)
+            rec_landed = _safe_header_token((record or {}).get("exec_landed_sha") or (record or {}).get("landed_sha") or "", 64)
+            proven_landed = eff_commit or rec_landed
             # Only render objective-check text when the receipt actually belongs to an objective check
             # (an ordinary verify-only job without parent_work_id or check digest stays unchanged).
             if p_wid or rcpt_sha or rec_sha:
-                if p_wid:
+                if p_wid and proven_landed:
                     header_parts.append(f"landed, objective met (for {p_wid})")
+                elif p_wid:
+                    header_parts.append(f"objective met (for {p_wid})")
                 else:
                     header_parts.append("objective met")
                 if rcpt_sha:
@@ -942,11 +945,19 @@ def format_exec_result_wake(
             p_wid = _safe_header_token(rcpt.get("parent_work_id") or "", 64)
             rcpt_sha = _safe_header_token(rcpt.get("check_spec_sha256") or "", 64)
             rec_sha = _safe_header_token((record or {}).get("exec_objective_check_sha256") or "", 64)
+            rec_landed = _safe_header_token((record or {}).get("exec_landed_sha") or (record or {}).get("landed_sha") or "", 64)
+            proven_landed = eff_commit or rec_landed
             phrase = objective_check_failure_phrase(rcpt)
-            if p_wid:
-                header_parts.append(f"landed, objective open ({phrase}; for {p_wid})")
+            if proven_landed:
+                if p_wid:
+                    header_parts.append(f"landed, objective open ({phrase}; for {p_wid})")
+                else:
+                    header_parts.append(f"landed, objective open ({phrase})")
             else:
-                header_parts.append(phrase)
+                if p_wid:
+                    header_parts.append(f"not checked ({phrase}; for {p_wid})")
+                else:
+                    header_parts.append(f"not checked ({phrase})")
             if rcpt_sha:
                 header_parts.append(f"check_sha256={rcpt_sha}")
             elif rec_sha:

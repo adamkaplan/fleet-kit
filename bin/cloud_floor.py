@@ -1588,7 +1588,7 @@ def _prepare_launch_objective_check(args, coding_work_id, supervisor_id=None):
         raise D["Refusal"]("refused: --objective-check-cmd must not be empty; nothing was sent")
     try:
         _bn = subprocess.run(["bash", "-n"], input=cmd_s + "\n", text=True, capture_output=True, timeout=5, check=False)
-    except OSError as exc:
+    except (OSError, subprocess.TimeoutExpired) as exc:
         raise D["Refusal"]("refused: could not syntax-check --objective-check-cmd with bash -n (%s); nothing was sent" % scrub(exc, 80)) from None
     if _bn.returncode != 0:
         _err_line = ((_bn.stderr or _bn.stdout or "").strip().splitlines() or ["syntax error"])[0]
