@@ -717,10 +717,10 @@ def objective_check_failure_phrase(rcpt: dict) -> str:
         return ""
     state = str(rcpt.get("terminal_state") or "").strip()
     if state == "indeterminate":
-        return "objective check unclear; issue stays open (could not run; not a fault in the code)"
+        return "objective check unclear; issue stays open"
     if _is_negative_objective_verdict(rcpt):
-        return "objective check did not pass; issue stays open (missed; not repaired automatically)"
-    return "objective check could not run; issue stays open (not a fault in the code)"
+        return "objective check did not pass; issue stays open"
+    return "objective check could not run; issue stays open"
 
 
 def classify_objective_check_outcome(rcpt: dict, record: dict | None = None) -> str:
@@ -979,6 +979,8 @@ def format_exec_result_wake(
                     header_parts.append(f"check_sha256={rec_sha} (from local launch record)")
                 else:
                     header_parts.append("check_sha256=unknown (local launch record missing)")
+            else:
+                header_parts.append(objective_check_failure_phrase(rcpt))
         elif state == "cancelled" and isinstance(record, dict) and record.get("exec_cancel_reason_kind") == "approval_withdrawn":
             w_reason = _safe_header_token(record.get("exec_cancel_reason") or "", 160)
             if w_reason:

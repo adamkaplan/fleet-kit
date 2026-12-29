@@ -770,7 +770,7 @@ class TestObjectiveCheckV1(unittest.TestCase):
         }
         self.assertEqual(
             lifecycle.format_exec_result_wake(r_plain_fail).splitlines()[0],
-            f"Floor worker {p_wid} finished (failed, result_id={r_plain_fail['result_id']}); commit={'e' * 40}; error=check_failed",
+            f"Floor worker {p_wid} finished (failed, result_id={r_plain_fail['result_id']}); objective check could not run; issue stays open; commit={'e' * 40}; error=check_failed",
         )
 
     def test_bash_n_timeout_refuses_cleanly(self) -> None:
