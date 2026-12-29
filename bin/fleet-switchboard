@@ -8674,7 +8674,12 @@ def owed_duty_pass(engine, now):
         post_ready = True
         live_disc = engine.discover(now) if hasattr(engine, "discover") else disc
         live_agents = getattr(live_disc, "agents", None) if live_disc is not None else None
-        if isinstance(live_agents, dict) and hasattr(engine, "discover"):
+        disc_complete = (
+            live_disc is not None
+            and not bool(getattr(live_disc, "problems", None))
+            and isinstance(live_agents, dict)
+        )
+        if disc_complete and hasattr(engine, "discover"):
             obs = live_agents.get(post)
             if obs is None or getattr(obs, "problem", None) or (hasattr(obs, "status") and obs.status not in ("idle", "working")):
                 post_ready = False
@@ -8740,10 +8745,15 @@ def owed_duty_pass(engine, now):
                 "tier": "human",
             })
         elif dec.get("action") == "surface_human":
+            proven_gone = is_ret or (disc_complete and (post not in live_agents or not is_reg))
+            if proven_gone:
+                headline = "%s could not be delivered to %s for 30m+ — start post: %s (or dismiss: %s)" % (what, post, restart_cmd, dismiss_cmd)
+            else:
+                headline = "%s could not be delivered to %s for 30m+, state of the agent unknown (or dismiss: %s)" % (what, post, dismiss_cmd)
             entries.append({
                 "id": "owed:%s" % key,
                 "title": "Owed item undeliverable to %s" % post,
-                "headline": "%s could not be delivered to %s for 30m+ — start post: %s (or dismiss: %s)" % (what, post, restart_cmd, dismiss_cmd),
+                "headline": headline,
                 "ask": None,
                 "repo": repo,
                 "agent": post,
@@ -8901,12 +8911,19 @@ def waiting_on_pass(engine, now):
         missing_since.clear()
         return []
 
-    # Fail closed on incomplete discovery or unreadable registry.json: what was not read whole decides nothing.
+    # Incomplete discovery (e.g. herdr not running): log once per episode, but DO NOT disable the pass.
+    # `retired.json` still proves an agent is gone, and undelivered wakes (>30m) still surface with
+    # "could not be delivered, state of the agent unknown" (never "dead", no restart hint unless proven gone).
     disc = getattr(engine, "discovery", None)
-    if disc is None or bool(getattr(disc, "problems", None)) or not isinstance(getattr(disc, "agents", None), dict):
-        _waiting_on_log_once(engine, "incomplete_discovery", "waiting_on.incomplete_discovery", "skipped missing-waiter check: agent discovery incomplete")
-        return []
-    _waiting_on_clear_episode(engine, "incomplete_discovery")
+    disc_complete = (
+        disc is not None
+        and not bool(getattr(disc, "problems", None))
+        and isinstance(getattr(disc, "agents", None), dict)
+    )
+    if not disc_complete:
+        _waiting_on_log_once(engine, "incomplete_discovery", "waiting_on.incomplete_discovery", "agent discovery incomplete; using retired.json and delivery failures only")
+    else:
+        _waiting_on_clear_episode(engine, "incomplete_discovery")
 
     reg_path = Path(state) / "registry.json"
     if reg_path.is_file():
@@ -8919,14 +8936,14 @@ def waiting_on_pass(engine, now):
             _waiting_on_log_once(engine, "registry_unreadable", "waiting_on.registry_unreadable", "skipped missing-waiter check: registry.json unreadable (%s)" % err)
             return []
 
-    live = {str(k) for k in disc.agents if isinstance(k, str) and k}
+    live = {str(k) for k in disc.agents if isinstance(k, str) and k} if disc_complete else set()
     try:
         retired = read_retired(Path(state))
         if isinstance(retired, (dict, set, list)):
             live -= set(retired)
     except Exception:
         pass
-    registered = known_waiting_on_subscribers(state, discovery=disc)
+    registered = known_waiting_on_subscribers(state, discovery=disc if disc_complete else None)
 
     # Bounded wait (02 Law 2a): periodic "still open, check again" wake via compiled Lean `exec.bounded_wait_step`
     meta_path = os.path.join(str(state), wo.META_FILE_NAME)
@@ -8987,7 +9004,11 @@ def waiting_on_pass(engine, now):
                 break
         has_owed = sub in failed_since or sub in pending_by_sub
         is_ret = sub in retired_set
-        is_reg = (sub in registered) or is_ret
+        if not disc_complete and not is_ret and not has_owed:
+            # Discovery unavailable and agent is not proven gone (not in retired.json) and has no
+            # undelivered wake: do not emit a false alarm on an open issue.
+            continue
+        is_reg = (sub in registered) or is_ret or (not disc_complete and has_owed)
         first_seen = failed_since[sub] if has_owed else (missing_since.setdefault(sub, now) if (not is_reg or is_ret) else int(now))
         dec, kerr = _call_lean_owed_duty(
             engine,
@@ -8999,14 +9020,16 @@ def waiting_on_pass(engine, now):
             now=int(now),
             grace_seconds=int(WAITING_ON_GRACE_S),
         )
+        proven_gone = is_ret or (disc_complete and (sub not in live or not is_reg))
         restart_cmd = _owed_restart_hint(state, sub, is_retired=is_ret, repo=first_repo)
         if dec is None:
             # Fail-visible: Lean kernel unavailable -> visibly show entry to person when owed or missing
             if has_owed or (not is_reg or is_ret):
+                hint_part = (" — start post: %s" % restart_cmd) if proven_gone else ", state of the agent unknown"
                 missing_entries.append({
                     "id": "waiting-on:%s" % sub,
                     "title": "Waiter %s (Lean kernel unavailable)" % sub,
-                    "headline": "Lean kernel unavailable (%s); waiter %s on %s — start post: %s" % (kerr, sub, ", ".join(targets), restart_cmd),
+                    "headline": "Lean kernel unavailable (%s); waiter %s on %s%s" % (kerr, sub, ", ".join(targets), hint_part),
                     "ask": None,
                     "repo": first_repo,
                     "agent": sub,
@@ -9017,15 +9040,24 @@ def waiting_on_pass(engine, now):
         elif dec.get("action") == "surface_human":
             reason = dec.get("reason") or ""
             if reason == "owed_item_undeliverable":
-                if sub in pending_by_sub:
-                    headline = "Waiter %s unreachable for 30m+ after %s closed — start post: %s" % (sub, ", ".join(targets), restart_cmd)
+                if not proven_gone:
+                    if sub in pending_by_sub:
+                        headline = "Wake for %s could not be delivered to %s for 30m+, state of the agent unknown" % (", ".join(targets), sub)
+                    else:
+                        headline = "Periodic 24h check-in for %s could not be delivered to %s for 30m+, state of the agent unknown" % (", ".join(targets), sub)
+                    title = "Wake could not be delivered to %s" % sub
                 else:
-                    headline = "Waiter %s unreachable for 30m+ for periodic 24h check-in while %s is still open — start post: %s" % (sub, ", ".join(targets), restart_cmd)
+                    if sub in pending_by_sub:
+                        headline = "Waiter %s unreachable for 30m+ after %s closed — start post: %s" % (sub, ", ".join(targets), restart_cmd)
+                    else:
+                        headline = "Waiter %s unreachable for 30m+ for periodic 24h check-in while %s is still open — start post: %s" % (sub, ", ".join(targets), restart_cmd)
+                    title = "Waiter %s disappeared" % sub
             else:
                 headline = "Waiter %s disappeared while waiting on %s — start post: %s" % (sub, ", ".join(targets), restart_cmd)
+                title = "Waiter %s disappeared" % sub
             missing_entries.append({
                 "id": "waiting-on:%s" % sub,
-                "title": "Waiter %s disappeared" % sub,
+                "title": title,
                 "headline": headline,
                 "ask": None,
                 "repo": first_repo,

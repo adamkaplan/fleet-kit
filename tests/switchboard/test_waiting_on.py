@@ -641,6 +641,102 @@ class TestWaitingOnServiceIntegration(unittest.TestCase):
             self.assertEqual([e["agent"] for e in entries], ["w-ret"])
             self.assertEqual(entries[0]["tier"], "human")
 
+    def test_herdr_unreachable_retired_counts_as_gone_and_undelivered_wake_says_state_unknown(self):
+        """Red on a4594ccd: unreachable herdr must NOT disable waiting_on_pass:
+        1) retired.json still counts as proven gone -> surfaces with restart hint after 30m.
+        2) unretired waiter on OPEN issue stays silent (0 false alarms).
+        3) undelivered closed-issue wake >30m for unretired waiter surfaces
+           'could not be delivered ... state of the agent unknown' (never 'dead', no restart hint)."""
+        with tempfile.TemporaryDirectory() as d:
+            reg = self.sb.load_module("registry")
+            reg.upsert(d, "w-open", {"session": "ses_open", "role": "orchestrator"})
+            reg.upsert(d, "w-ret", {"session": "ses_ret", "role": "orchestrator"})
+            reg.upsert(d, "w-wake", {"session": "ses_wake", "role": "orchestrator"})
+            reg.retire(d, "w-ret", "test", "finished", session="ses_ret")
+            issue_open = "issue:acme/api#10"
+            issue_closed = "issue:acme/api#11"
+            wo.save(
+                os.path.join(d, wo.FILE_NAME),
+                {"w-open": [issue_open], "w-ret": [issue_open], "w-wake": [issue_closed]},
+                write_private,
+            )
+
+            class _Hub:
+                def _read_one(self, repo, path, now, fresh=False):
+                    return {"state": "closed"} if path.endswith("/11") else {"state": "open"}
+
+            class _HerdrlessEngine:
+                def __init__(self):
+                    self.state_dir = Path(d)
+                    self.hub = _Hub()
+                    self.intents = None
+                    self.discovery = type("D", (), {"agents": {}, "problems": ["herdr unreachable"]})()
+                    self.audit = None
+                    self.config = {}
+
+                def send(self, sender, recipient, text, issue=None, repo=None, dedup_key=None):
+                    return {"sent": False}
+
+            eng = _HerdrlessEngine()
+            # t=1000: within 30m grace -> no alarm yet
+            self.assertEqual(self.sb.waiting_on_pass(eng, 1000.0), [])
+            # t=2801 (>30m): w-ret (proven gone via retired.json) AND w-wake (undelivered wake) surface;
+            # w-open (unretired, open issue) stays silent.
+            entries = self.sb.waiting_on_pass(eng, 2801.0)
+            by_agent = {e["agent"]: e for e in entries}
+            self.assertEqual(sorted(by_agent), ["w-ret", "w-wake"])
+            # w-ret: proven gone -> restart hint allowed
+            self.assertIn("start post:", by_agent["w-ret"]["headline"])
+            # w-wake: not proven gone -> "could not be delivered ... state of the agent unknown", NO "dead", NO restart hint
+            h_wake = by_agent["w-wake"]["headline"]
+            self.assertIn("could not be delivered", h_wake)
+            self.assertIn("state of the agent unknown", h_wake)
+            self.assertNotIn("dead", h_wake.lower())
+            self.assertNotIn("start post:", h_wake)
+
+    def test_herdr_unreachable_owed_cloud_result_says_state_unknown_unless_retired(self):
+        """Red on a4594ccd: same guard for cloud job results in owed_duty_pass when herdr is unreachable."""
+        with tempfile.TemporaryDirectory() as d:
+            owed = self.sb.load_module("owed_items")
+            reg = self.sb.load_module("registry")
+            reg.upsert(d, "post-unk", {"session": "ses_unk", "role": "orchestrator"})
+            reg.upsert(d, "post-ret", {"session": "ses_ret", "role": "orchestrator"})
+            reg.retire(d, "post-ret", "test", "finished", session="ses_ret")
+            owed.record_owed_item(
+                d, "job:w-unk:res_1", post="post-unk", what="finished job w-unk",
+                first_failed_at=1000, repo="acme/api", message="job w-unk finished",
+            )
+            owed.record_owed_item(
+                d, "job:w-ret:res_2", post="post-ret", what="finished job w-ret",
+                first_failed_at=1000, repo="acme/api", message="job w-ret finished",
+            )
+
+            class _HerdrlessEngine:
+                def __init__(self):
+                    self.state_dir = Path(d)
+                    self.discovery = type("D", (), {"agents": {}, "problems": ["herdr unreachable"]})()
+                    self.audit = None
+                    self.config = {}
+
+                def discover(self, now):
+                    return self.discovery
+
+                def send(self, sender, recipient, text, issue=None, repo=None, dedup_key=None):
+                    return {"sent": False}
+
+            eng = _HerdrlessEngine()
+            entries = self.sb.owed_duty_pass(eng, 2801.0)
+            by_agent = {e["agent"]: e for e in entries}
+            self.assertEqual(sorted(by_agent), ["post-ret", "post-unk"])
+            # post-unk: herdr unreachable, not retired -> state unknown, NO restart hint, NO "dead"
+            h_unk = by_agent["post-unk"]["headline"]
+            self.assertIn("could not be delivered", h_unk)
+            self.assertIn("state of the agent unknown", h_unk)
+            self.assertNotIn("dead", h_unk.lower())
+            self.assertNotIn("start post:", h_unk)
+            # post-ret: proven gone via retired.json -> restart hint included
+            self.assertIn("start post:", by_agent["post-ret"]["headline"])
+
 
 if __name__ == "__main__":
     unittest.main()
