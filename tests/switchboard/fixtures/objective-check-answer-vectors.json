@@ -1,0 +1,233 @@
+[
+  {
+    "kind": "met",
+    "recipient_supervisor_id": "sup-laptop-main",
+    "receipt": {
+      "schema": "workspec.result.v1",
+      "result_id": "res_c251b6860f76ee2b351f3d83",
+      "work_id": "wrk_vec_01:objective_check",
+      "operation_id": "op_oc_vec_01",
+      "idempotency_key": "idem_oc_vec_01",
+      "origin": "delegated",
+      "owner": "owner-stg",
+      "parent_work_id": "wrk_vec_01",
+      "supervisor_id": "sup-laptop-main",
+      "supervisor_generation": 1,
+      "seq": 1,
+      "terminal_state": "done",
+      "consumed": false,
+      "client_label": "objective-check:wrk_vec_01",
+      "resolved_rev": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "proof": {
+        "requirement": "verify_verdict",
+        "satisfied": true,
+        "evidence_sha256": "",
+        "landed_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "artifacts": [],
+      "error_code": "",
+      "summary": "objective met on landed commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "acked": false,
+      "ack_disposition": "",
+      "ack_generation": 0
+    }
+  },
+  {
+    "kind": "open_failed",
+    "recipient_supervisor_id": "sup-laptop-main",
+    "receipt": {
+      "schema": "workspec.result.v1",
+      "result_id": "res_86471a6208bb09116c026a4e",
+      "work_id": "wrk_vec_02:objective_check",
+      "operation_id": "op_oc_vec_02",
+      "idempotency_key": "idem_oc_vec_02",
+      "origin": "delegated",
+      "owner": "owner-stg",
+      "parent_work_id": "wrk_vec_02",
+      "supervisor_id": "sup-laptop-main",
+      "supervisor_generation": 1,
+      "seq": 2,
+      "terminal_state": "failed",
+      "consumed": false,
+      "client_label": "objective-check:wrk_vec_02",
+      "resolved_rev": "",
+      "proof": {
+        "requirement": "verify_verdict",
+        "satisfied": false,
+        "evidence_sha256": "",
+        "landed_sha": ""
+      },
+      "artifacts": [],
+      "error_code": "objective_check_failed",
+      "summary": "objective missed: check exited non-zero",
+      "acked": false,
+      "ack_disposition": "",
+      "ack_generation": 0
+    }
+  },
+  {
+    "kind": "open_could_not_run",
+    "recipient_supervisor_id": "sup-laptop-main",
+    "receipt": {
+      "schema": "workspec.result.v1",
+      "result_id": "res_2665f524b35d33ce25ce9437",
+      "work_id": "wrk_vec_03:objective_check",
+      "operation_id": "op_oc_vec_03",
+      "idempotency_key": "idem_oc_vec_03",
+      "origin": "delegated",
+      "owner": "owner-stg",
+      "parent_work_id": "wrk_vec_03",
+      "supervisor_id": "sup-laptop-main",
+      "supervisor_generation": 1,
+      "seq": 3,
+      "terminal_state": "failed",
+      "consumed": false,
+      "client_label": "objective-check:wrk_vec_03",
+      "resolved_rev": "",
+      "proof": {
+        "requirement": "verify_verdict",
+        "satisfied": false,
+        "evidence_sha256": "",
+        "landed_sha": ""
+      },
+      "artifacts": [],
+      "error_code": "objective_check_could_not_run",
+      "summary": "objective open, check could not run (objective_check_could_not_run)",
+      "acked": false,
+      "ack_disposition": "",
+      "ack_generation": 0
+    }
+  },
+  {
+    "kind": "open_unauthorized_same_owner",
+    "recipient_supervisor_id": "sup-laptop-main",
+    "receipt": {
+      "schema": "workspec.result.v1",
+      "result_id": "res_a87df33f755c651aadc05185",
+      "work_id": "wrk_vec_04:objective_check",
+      "operation_id": "op_oc_vec_04",
+      "idempotency_key": "idem_oc_vec_04",
+      "origin": "delegated",
+      "owner": "owner-stg",
+      "parent_work_id": "wrk_vec_04",
+      "supervisor_id": "sup-laptop-main",
+      "supervisor_generation": 1,
+      "seq": 4,
+      "terminal_state": "failed",
+      "consumed": false,
+      "client_label": "objective-check:wrk_vec_04",
+      "resolved_rev": "",
+      "proof": {
+        "requirement": "verify_verdict",
+        "satisfied": false,
+        "evidence_sha256": "",
+        "landed_sha": ""
+      },
+      "artifacts": [],
+      "error_code": "unauthorized_origin",
+      "summary": "objective open, check could not run (unauthorized_origin): check origin does not match coding job owner/inbox",
+      "acked": false,
+      "ack_disposition": "",
+      "ack_generation": 0
+    }
+  },
+  {
+    "kind": "open_unclear",
+    "recipient_supervisor_id": "sup-laptop-main",
+    "receipt": {
+      "schema": "workspec.result.v1",
+      "result_id": "res_ba6a287f4e631c7611fec26f",
+      "work_id": "wrk_vec_05:objective_check",
+      "operation_id": "op_oc_vec_05",
+      "idempotency_key": "idem_oc_vec_05",
+      "origin": "delegated",
+      "owner": "owner-stg",
+      "parent_work_id": "wrk_vec_05",
+      "supervisor_id": "sup-laptop-main",
+      "supervisor_generation": 1,
+      "seq": 5,
+      "terminal_state": "failed",
+      "consumed": false,
+      "client_label": "objective-check:wrk_vec_05",
+      "resolved_rev": "",
+      "proof": {
+        "requirement": "verify_verdict",
+        "satisfied": false,
+        "evidence_sha256": "",
+        "landed_sha": ""
+      },
+      "artifacts": [],
+      "error_code": "coding_outcome_unclear",
+      "summary": "objective open, check could not run (coding_outcome_unclear): coding job outcome remained indeterminate past expiry",
+      "acked": false,
+      "ack_disposition": "",
+      "ack_generation": 0
+    }
+  },
+  {
+    "kind": "closed_not_needed",
+    "recipient_supervisor_id": "sup-laptop-main",
+    "receipt": {
+      "schema": "workspec.result.v1",
+      "result_id": "res_4d97825cf7e534fe6117d693",
+      "work_id": "wrk_vec_06:objective_check",
+      "operation_id": "op_oc_vec_06",
+      "idempotency_key": "idem_oc_vec_06",
+      "origin": "delegated",
+      "owner": "owner-stg",
+      "parent_work_id": "wrk_vec_06",
+      "supervisor_id": "sup-laptop-main",
+      "supervisor_generation": 1,
+      "seq": 6,
+      "terminal_state": "cancelled",
+      "consumed": false,
+      "client_label": "objective-check:wrk_vec_06",
+      "resolved_rev": "",
+      "proof": {
+        "requirement": "verify_verdict",
+        "satisfied": false,
+        "evidence_sha256": "",
+        "landed_sha": ""
+      },
+      "artifacts": [],
+      "error_code": "objective_check_not_needed",
+      "summary": "objective not checked: the coding job did not land",
+      "acked": false,
+      "ack_disposition": "",
+      "ack_generation": 0
+    }
+  },
+  {
+    "kind": "expired_orphan",
+    "recipient_supervisor_id": "sup-laptop-main",
+    "receipt": {
+      "schema": "workspec.result.v1",
+      "result_id": "res_660b5aa811a61ca23efb15f9",
+      "work_id": "wrk_vec_07:objective_check",
+      "operation_id": "op_oc_vec_07",
+      "idempotency_key": "idem_oc_vec_07",
+      "origin": "delegated",
+      "owner": "owner-stg",
+      "parent_work_id": "wrk_vec_07",
+      "supervisor_id": "sup-laptop-main",
+      "supervisor_generation": 1,
+      "seq": 7,
+      "terminal_state": "failed",
+      "consumed": false,
+      "client_label": "objective-check:wrk_vec_07",
+      "resolved_rev": "",
+      "proof": {
+        "requirement": "verify_verdict",
+        "satisfied": false,
+        "evidence_sha256": "",
+        "landed_sha": ""
+      },
+      "artifacts": [],
+      "error_code": "objective_check_expired",
+      "summary": "objective open, check could not run (objective_check_expired): coding job never arrived before expiry",
+      "acked": false,
+      "ack_disposition": "",
+      "ack_generation": 0
+    }
+  }
+]

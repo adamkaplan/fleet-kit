@@ -699,6 +699,33 @@ class TestObjectiveCheckV1(unittest.TestCase):
         self.assertIn(coding_wid, n_wake)
         self.assertIn(chk_sha, n_wake)
 
+    def test_shared_lean_answer_vectors_validate_and_classify(self) -> None:
+        """Read the exact Lean-exported objective-check answer vectors (from spire-floor#331)
+        through FleetKit's real `validate_result_receipt` and `classify_objective_check_outcome`."""
+        from fleetkit.exec_client import codec, lifecycle
+
+        vec_path = Path(__file__).resolve().parent / "fixtures" / "objective-check-answer-vectors.json"
+        vectors = json.loads(vec_path.read_text(encoding="utf-8"))
+        self.assertGreaterEqual(len(vectors), 7)
+        expected_outcomes = {
+            "met": "met",
+            "open_failed": "missed",
+            "open_could_not_run": "could_not_run",
+            "open_unauthorized_same_owner": "could_not_run",
+            "open_unclear": "could_not_run",
+            "closed_not_needed": "not_needed",
+            "expired_orphan": "could_not_run",
+        }
+        for vec in vectors:
+            rcpt = vec["receipt"]
+            codec.validate_result_receipt(rcpt)
+            kind = vec["kind"]
+            self.assertEqual(
+                lifecycle.classify_objective_check_outcome(rcpt),
+                expected_outcomes[kind],
+                f"mismatch for vector kind={kind}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

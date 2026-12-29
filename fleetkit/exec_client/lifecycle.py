@@ -701,6 +701,7 @@ def is_failed_objective_check(rcpt: dict) -> bool:
 
 _NEGATIVE_OBJECTIVE_VERDICT_CODES = frozenset({
     "objective_failed",
+    "objective_check_failed",
 })
 
 
