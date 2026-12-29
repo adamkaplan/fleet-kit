@@ -362,13 +362,17 @@ def _base_problem(value):
     if parts.query or parts.fragment: return "it must not carry a query or fragment (the SAS is a separate setting)"
     return D["endpoint_problem"]("%s://%s" % (parts.scheme, parts.netloc))
 
-def transport():
-    """The transport: the test seam, else an HTTP client of CW_FLOOR_URL (read from the private settings)."""
-    if TRANSPORT is not None: return TRANSPORT
+def transport(queue_url=None):
+    """The transport: the test seam, else an HTTP/queue client (optionally targeting `queue_url` for a Caretaker's own queue)."""
+    if TRANSPORT is not None:
+        if queue_url and callable(getattr(TRANSPORT, "for_queue", None)):
+            return TRANSPORT.for_queue(queue_url)
+        return TRANSPORT
     D["use_settings"]()
     env = env_of()
-    queue, blob = (env.get("CW_FLOOR_QUEUE_URL") or "").strip(), (env.get("CW_FLOOR_BLOB_URL") or "").strip()
-    mode = (env.get("CW_FLOOR_TRANSPORT") or "").strip().lower() or ("queue" if queue and blob else "http")
+    queue = (str(queue_url or "").strip()) or (env.get("CW_FLOOR_QUEUE_URL") or "").strip()
+    blob = (env.get("CW_FLOOR_BLOB_URL") or "").strip()
+    mode = "queue" if queue_url else ((env.get("CW_FLOOR_TRANSPORT") or "").strip().lower() or ("queue" if queue and blob else "http"))
     if mode not in ("queue", "http"): raise D["Refusal"]("CW_FLOOR_TRANSPORT is not queue or http; nothing was created")
     if mode == "queue":
         if not queue or not blob:
@@ -1548,10 +1552,13 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
             % (D["H"]["PROG"], obj_check_spec["spec_sha256"], obj_check_spec["coding_work_id"], scrub(obj_check_red_ev, 120)),
             file=sys.stderr,
         )
+    _rec_queue_url = (env.get("CW_FLOOR_EXEC_QUEUE_URL") or env.get("CW_FLOOR_QUEUE_URL") or "").strip()
     record = {"worker": name, "backend": "floor", "exec_transport": exec_mode, "exec_role": role_name,
               "exec_owner": owner, "exec_supervisor_id": supervisor_id, "exec_environment": rec_env,
               "exec_idempotency_key": idem_key, "exec_spec_sha256": spec_sha256,
               "exec_deadline_epoch_s": int(spec["limits"]["deadline_epoch_s"]), "exec_domain_key": domain_key,
+              **({"floor_queue_url": _rec_queue_url} if _rec_queue_url else {}),
+              **({"mode": "orchestrator"} if args.agent in NOT_AUTHORS else {}),
               **({"exec_client_label": spec_label} if spec_label else {}),
               **obj_check_meta,
               **mandate_meta,
@@ -4131,6 +4138,7 @@ def floor_watch_sync(state_dir, records, engine=None):
         list_truncated = bool(getattr(sessions, "truncated", False))
         sessions = {k: v for k, v in sessions.items() if isinstance(v, dict)}
     except Exception as err:
+        _LAST_WATCH_SYNC[str(state_dir)] = {"records": list(records), "read_ok": False, "at": int(time.time())}
         if isinstance(err, _stayed_name("Refusal")):
             env = env_of()
             if not any((env.get(k) or "").strip() for k in ("CW_FLOOR_URL", "CW_FLOOR_QUEUE_URL", "CW_FLOOR_BLOB_URL", "CW_FLOOR_TRANSPORT")):
@@ -4253,14 +4261,18 @@ def floor_watch_sync(state_dir, records, engine=None):
             elif not _not_author(found.get("mode"), found.get("agent")):
                 live_rows.append(_live_row(records[-1], found, v_state))
     _write_floor_live(state_dir, {"sessions": live_rows})
+    _LAST_WATCH_SYNC[str(state_dir)] = {"records": list(records), "read_ok": True, "at": int(time.time())}
     return records
 
 
+_LAST_WATCH_SYNC = {}   # state_dir -> {"records": [...], "read_ok": bool, "at": int}
 CARETAKER_ANSWER_WAKES_FILE = "caretaker-answer-wakes.json"
 CARETAKER_ANSWER_WAKES_LOCK = "caretaker-answer-wakes.lock"
 CARETAKER_HEALTH_STATE_FILE = "caretaker-health-state.json"
 CARETAKER_READ_GRACE_S = 600
 CARETAKER_BACKOFF_GRACE_S = 1800
+CARETAKER_WAKE_BACKOFF_BASE_S = 15
+CARETAKER_WAKE_BACKOFF_MAX_S = 300
 
 
 def is_floor_caretaker(record):
@@ -4283,8 +4295,12 @@ def find_floor_caretaker_record(state_dir, name):
     return None
 
 
-def wake_floor_caretaker(state_dir, name, text, *, engine=None, sender="switchboard"):
-    """Send one Floor `op=message` wake directly to a tracked cloud Caretaker (never falls back to cos)."""
+def wake_floor_caretaker(state_dir, name, text, *, seq=None, key=None, engine=None, sender="switchboard"):
+    """Send one Floor `op=message` wake directly to a tracked cloud Caretaker over ITS OWN queue.
+
+    When `seq` and `key` are passed (from a durable pending wake entry), they are reused verbatim
+    so retries after `ack_timeout` are strictly idempotent and never deliver twice.
+    """
     rec = find_floor_caretaker_record(state_dir, name)
     if rec is None:
         return {"sent": False, "error": "caretaker_record_not_found"}
@@ -4295,19 +4311,22 @@ def wake_floor_caretaker(state_dir, name, text, *, engine=None, sender="switchbo
         clean_text = clean_text[: D["MESSAGE_MAX"]]
     try:
         who, session_id = floor_who(), rec["session"]
-        seq = int(rec.get("seq", 1)) + 1
-        held, key = transport(), send_key(session_id, seq, clean_text)
-        receipt = _call(held.message, who, rec["work_id"], key, seq, clean_text)
-        rec["seq"] = seq
-        D["save_record"](state_dir, rec)
-        ack = _wait_ack(held, key, receipt)
+        use_seq = int(seq) if seq is not None else int(rec.get("seq", 1)) + 1
+        use_key = str(key) if key else send_key(session_id, use_seq, clean_text)
+        queue_url = str(rec.get("floor_queue_url") or rec.get("exec_queue_url") or "").strip() or None
+        held = transport(queue_url=queue_url)
+        receipt = _call(held.message, who, rec["work_id"], use_key, use_seq, clean_text)
+        if int(rec.get("seq", 0)) < use_seq:
+            rec["seq"] = use_seq
+            D["save_record"](state_dir, rec)
+        ack = _wait_ack(held, use_key, receipt)
         if engine is not None:
-            D["_audit"](engine, "cloud.caretaker_wake", name, {"from": sender, "chars": len(clean_text), "backend": "floor", "seq": seq, "ack": scrub(ack, 80)})
+            D["_audit"](engine, "cloud.caretaker_wake", name, {"from": sender, "chars": len(clean_text), "backend": "floor", "seq": use_seq, "ack": scrub(ack, 80)})
         if ack is None:
-            return {"sent": False, "error": "ack_timeout", "seq": seq}
+            return {"sent": False, "error": "ack_timeout", "seq": use_seq, "key": use_key}
         if str(ack).startswith(("refused", "rejected")):
-            return {"sent": False, "error": scrub(str(ack), 120), "seq": seq}
-        return {"sent": True, "seq": seq, "ack": ack}
+            return {"sent": False, "error": scrub(str(ack), 120), "seq": use_seq, "key": use_key}
+        return {"sent": True, "seq": use_seq, "key": use_key, "ack": ack}
     except Exception as err:
         return {"sent": False, "error": "%s: %s" % (type(err).__name__, scrub(err, 160))}
 
@@ -4329,26 +4348,34 @@ def _caretaker_wakes_save(state_dir, doc):
 
 
 def record_caretaker_answer_wake(state_dir, *, caretaker, repo, number, question_since, comment_id, sender, body, now):
-    """Durably enqueue ONE owner-answer wake per open Caretaker question (idempotent across restarts).
+    """Durably enqueue ONE owner-answer wake per comment on an open Caretaker question.
 
-    Returns True when newly queued, False if this open question already has a pending or sent wake.
+    Allocates and fixes `(seq, key)` BEFORE the first attempt so retries after `ack_timeout`
+    always reuse the exact same idempotency key and never deliver twice.
     """
-    if not state_dir or not caretaker or not repo:
+    if not state_dir or not caretaker or not repo or not comment_id:
         return False
-    qkey = "%s#%d:%d" % (str(repo).strip().lower(), int(number), int(question_since or 0))
+    ckey = "%s#%d:comment:%s" % (str(repo).strip().lower(), int(number), str(comment_id).strip())
     lock_path = os.path.join(str(state_dir), CARETAKER_ANSWER_WAKES_LOCK)
     fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         doc = _caretaker_wakes_load(state_dir)
-        if qkey in doc["sent"] or qkey in doc["pending"]:
+        if ckey in doc["sent"] or ckey in doc["pending"]:
             return False
-        excerpt = _one_line_text(str(body or ""), 1200)
+        rec = find_floor_caretaker_record(state_dir, caretaker)
+        if rec is None:
+            return False
+        excerpt = _one_line_text(str(body or ""))[:1200]
         msg = (
             "[owner-answer] %s#%d (comment %s by @%s): %s"
             % (str(repo), int(number), str(comment_id), str(sender or "owner"), excerpt)
         )
-        doc["pending"][qkey] = {
+        seq = int(rec.get("seq", 1)) + 1
+        key = send_key(rec["session"], seq, msg)
+        rec["seq"] = seq
+        D["save_record"](state_dir, rec)
+        doc["pending"][ckey] = {
             "caretaker": str(caretaker),
             "repo": str(repo),
             "number": int(number),
@@ -4356,8 +4383,11 @@ def record_caretaker_answer_wake(state_dir, *, caretaker, repo, number, question
             "comment_id": str(comment_id),
             "sender": str(sender or "owner"),
             "text": msg,
+            "seq": seq,
+            "key": key,
             "queued_at": int(now),
             "attempts": 0,
+            "next_attempt_at": 0,
         }
         _caretaker_wakes_save(state_dir, doc)
         return True
@@ -4366,63 +4396,93 @@ def record_caretaker_answer_wake(state_dir, *, caretaker, repo, number, question
 
 
 def drain_caretaker_answer_wakes(state_dir, *, engine=None, now=None):
-    """Deliver any pending durable Caretaker owner-answer wakes via Floor `op=message`.
+    """Deliver due pending Caretaker owner-answer wakes via Floor `op=message` OUTSIDE the file lock.
 
-    On failure, keeps the wake in `pending`, logs visibly to stderr + audit, and retries next pass.
-    Never falls back to cos.
+    Uses growing backoff between failed attempts; reuses the fixed `(seq, key)` on every retry;
+    never falls back to cos.
     """
     if not state_dir:
-        return {"delivered": 0, "failed": 0}
+        return {"delivered": 0, "failed": 0, "deferred": 0}
     path = os.path.join(str(state_dir), CARETAKER_ANSWER_WAKES_FILE)
     if not os.path.exists(path):
-        return {"delivered": 0, "failed": 0}
+        return {"delivered": 0, "failed": 0, "deferred": 0}
     now_s = int(time.time() if now is None else now)
     lock_path = os.path.join(str(state_dir), CARETAKER_ANSWER_WAKES_LOCK)
+    due = []
+    deferred = 0
     fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
-    delivered = 0
-    failed = 0
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         doc = _caretaker_wakes_load(state_dir)
-        pending_keys = list(doc["pending"].keys())
-        for qkey in pending_keys:
-            entry = doc["pending"].get(qkey)
+        for ckey, entry in list(doc["pending"].items()):
+            if not isinstance(entry, dict):
+                continue
+            if now_s < int(entry.get("next_attempt_at") or 0):
+                deferred += 1
+                continue
+            due.append((ckey, dict(entry)))
+    finally:
+        os.close(fd)
+
+    if not due:
+        return {"delivered": 0, "failed": 0, "deferred": deferred}
+
+    # Network send + ack wait happens strictly OUTSIDE the file lock
+    outcomes = []
+    for ckey, entry in due:
+        ct = str(entry.get("caretaker") or "")
+        res = wake_floor_caretaker(
+            state_dir, ct, entry.get("text") or "",
+            seq=entry.get("seq"), key=entry.get("key"),
+            engine=engine, sender="owner-answer",
+        )
+        outcomes.append((ckey, entry, res))
+
+    delivered = 0
+    failed = 0
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        doc = _caretaker_wakes_load(state_dir)
+        for ckey, _, res in outcomes:
+            entry = doc["pending"].get(ckey)
             if not isinstance(entry, dict):
                 continue
             ct = str(entry.get("caretaker") or "")
-            res = wake_floor_caretaker(state_dir, ct, entry.get("text") or "", engine=engine, sender="owner-answer")
             if res.get("sent"):
                 entry["delivered_at"] = now_s
-                entry["seq"] = res.get("seq")
-                doc["sent"][qkey] = entry
-                doc["pending"].pop(qkey, None)
+                entry["seq"] = res.get("seq", entry.get("seq"))
+                doc["sent"][ckey] = entry
+                doc["pending"].pop(ckey, None)
                 if len(doc["sent"]) > 500:
                     for old_k in sorted(doc["sent"].keys())[:-500]:
                         doc["sent"].pop(old_k, None)
                 delivered += 1
                 if engine is not None:
                     D["_audit"](engine, "caretaker.answer_wake_delivered", ct, {
-                        "question": qkey, "comment_id": entry.get("comment_id"), "seq": res.get("seq"),
+                        "comment": ckey, "comment_id": entry.get("comment_id"), "seq": entry.get("seq"),
                     })
             else:
-                entry["attempts"] = int(entry.get("attempts") or 0) + 1
+                attempts = int(entry.get("attempts") or 0) + 1
+                delay = min(CARETAKER_WAKE_BACKOFF_MAX_S, CARETAKER_WAKE_BACKOFF_BASE_S * (2 ** (attempts - 1)))
+                entry["attempts"] = attempts
                 entry["last_error"] = scrub(res.get("error") or "unknown", 160)
                 entry["last_attempt_at"] = now_s
+                entry["next_attempt_at"] = now_s + delay
                 failed += 1
                 print(
-                    "caretaker_answer_wake: delivery to %s for %s failed (attempt %d: %s); keeping pending for retry"
-                    % (scrub(ct, 60), scrub(qkey, 80), entry["attempts"], entry["last_error"]),
+                    "caretaker_answer_wake: delivery to %s for %s failed (attempt %d: %s; next retry in %ds)"
+                    % (scrub(ct, 60), scrub(ckey, 80), attempts, entry["last_error"], delay),
                     file=sys.stderr,
                 )
                 if engine is not None:
                     D["_audit"](engine, "caretaker.answer_wake_failed", ct, {
-                        "question": qkey, "attempts": entry["attempts"], "error": entry["last_error"],
+                        "comment": ckey, "attempts": attempts, "error": entry["last_error"], "next_attempt_at": entry["next_attempt_at"],
                     })
-        if pending_keys:
-            _caretaker_wakes_save(state_dir, doc)
+        _caretaker_wakes_save(state_dir, doc)
     finally:
         os.close(fd)
-    return {"delivered": delivered, "failed": failed}
+    return {"delivered": delivered, "failed": failed, "deferred": deferred}
 
 
 def _load_caretaker_health_state(state_dir):
@@ -4445,18 +4505,30 @@ def _save_caretaker_health_state(state_dir, doc):
         pass
 
 
-def caretaker_health_decisions(state_dir, now, *, retired=None, engine=None):
-    """Pass raw Floor Caretaker state/error_code/deadline/read-grace directly to compiled Lean
-    `exec.caretaker_health_step` (zero Python classification) and return `tier='human'` entries."""
+def caretaker_health_decisions(state_dir, now, *, retired=None, engine=None, watch_records=None, watch_read_ok=None):
+    """Pass live in-memory `floor_watch_sync` Caretaker state + error_code + exec_deadline_epoch_s
+    straight to compiled Lean `exec.caretaker_health_step` (zero Python classification).
+
+    Persists `read_failed_since`, `backoff_since`, and first-observed `since` per `(caretaker, action)`
+    across restarts in `caretaker-health-state.json`.
+    """
     if not state_dir:
         return []
-    try:
-        records = D["list_records"](state_dir)
-    except Exception:
-        return []
+    snap = _LAST_WATCH_SYNC.get(str(state_dir))
+    if watch_records is not None:
+        records = list(watch_records)
+        global_read_ok = True if watch_read_ok is None else bool(watch_read_ok)
+    elif isinstance(snap, dict):
+        records = list(snap.get("records") or [])
+        global_read_ok = bool(snap.get("read_ok"))
+    else:
+        try:
+            records = D["list_records"](state_dir)
+        except Exception:
+            return []
+        global_read_ok = True if watch_read_ok is None else bool(watch_read_ok)
     retired_set = set(retired or ())
     now_s = int(now)
-    now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_s))
     hstate = _load_caretaker_health_state(state_dir)
     hstate_changed = False
     out = []
@@ -4468,10 +4540,9 @@ def caretaker_health_decisions(state_dir, now, *, retired=None, engine=None):
         if not name:
             continue
         is_ret = name in retired_set
-        raw_state = str(rec.get("floor_state") or "").strip().lower()
-        raw_error = str(rec.get("floor_error") or "").strip()
-        read_ok = bool(raw_state and raw_state != "unknown")
-        # Persist read_failed_since and backoff_since across restarts
+        raw_state = str(rec.get("floor_state") or "").strip().lower() if global_read_ok else ""
+        raw_error = str(rec.get("floor_error") or "").strip() if global_read_ok else ""
+        read_ok = bool(global_read_ok and raw_state and raw_state != "unknown")
         entry = hstate.get(name) if isinstance(hstate.get(name), dict) else {}
         read_failed_since = int(entry.get("read_failed_since") or 0)
         backoff_since = int(entry.get("backoff_since") or 0)
@@ -4499,7 +4570,7 @@ def caretaker_health_decisions(state_dir, now, *, retired=None, engine=None):
             hstate_changed = True
         grant_deadline = 0
         try:
-            gd = rec.get("grant_deadline") or rec.get("deadline_epoch_s") or 0
+            gd = rec.get("exec_deadline_epoch_s") or rec.get("grant_deadline") or rec.get("deadline_epoch_s") or 0
             grant_deadline = max(0, int(gd))
         except (TypeError, ValueError):
             grant_deadline = 0
@@ -4522,6 +4593,12 @@ def caretaker_health_decisions(state_dir, now, *, retired=None, engine=None):
                 "backoff_grace_seconds": int(CARETAKER_BACKOFF_GRACE_S),
             })
         except Exception as kerr:
+            if entry.get("first_seen_action") != "kernel_unavailable" or not entry.get("first_seen_at"):
+                entry["first_seen_action"] = "kernel_unavailable"
+                entry["first_seen_at"] = now_s
+                hstate[name] = entry
+                hstate_changed = True
+            since_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(entry["first_seen_at"])))
             out.append({
                 "id": "caretaker-health:%s" % name,
                 "title": "Cloud Caretaker %s: cannot tell state" % name,
@@ -4530,13 +4607,27 @@ def caretaker_health_decisions(state_dir, now, *, retired=None, engine=None):
                 "repo": repo,
                 "agent": name,
                 "kind": "caretaker-unknown",
-                "since": now_iso,
+                "since": since_iso,
                 "tier": "human",
             })
             continue
         action = str((dec or {}).get("action") or "")
         if action == "none":
+            if entry.get("first_seen_action") or entry.get("first_seen_at"):
+                entry["first_seen_action"] = ""
+                entry["first_seen_at"] = 0
+                hstate[name] = entry
+                hstate_changed = True
             continue
+        if entry.get("first_seen_action") != action or not entry.get("first_seen_at"):
+            first_ts = read_failed_since if (action == "surface_unknown" and not read_ok and read_failed_since > 0) else (
+                backoff_since if (action == "surface_backoff" and backoff_since > 0) else now_s
+            )
+            entry["first_seen_action"] = action
+            entry["first_seen_at"] = int(first_ts)
+            hstate[name] = entry
+            hstate_changed = True
+        since_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(entry["first_seen_at"])))
         if action == "surface_dead":
             out.append({
                 "id": "caretaker-health:%s" % name,
@@ -4546,7 +4637,7 @@ def caretaker_health_decisions(state_dir, now, *, retired=None, engine=None):
                 "repo": repo,
                 "agent": name,
                 "kind": "caretaker-dead",
-                "since": now_iso,
+                "since": since_iso,
                 "tier": "human",
             })
         elif action == "surface_time_over":
@@ -4558,7 +4649,7 @@ def caretaker_health_decisions(state_dir, now, *, retired=None, engine=None):
                 "repo": repo,
                 "agent": name,
                 "kind": "caretaker-time-over",
-                "since": now_iso,
+                "since": since_iso,
                 "tier": "human",
             })
         elif action == "surface_backoff":
@@ -4570,7 +4661,7 @@ def caretaker_health_decisions(state_dir, now, *, retired=None, engine=None):
                 "repo": repo,
                 "agent": name,
                 "kind": "caretaker-backoff",
-                "since": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(backoff_since or now_s)),
+                "since": since_iso,
                 "tier": "human",
             })
         elif action == "surface_unknown":
@@ -4582,7 +4673,7 @@ def caretaker_health_decisions(state_dir, now, *, retired=None, engine=None):
                 "repo": repo,
                 "agent": name,
                 "kind": "caretaker-unknown",
-                "since": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(read_failed_since or now_s)),
+                "since": since_iso,
                 "tier": "human",
             })
     if hstate_changed:
