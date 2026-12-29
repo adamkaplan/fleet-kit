@@ -72,7 +72,8 @@ class TestCaretakerDirectToOwner(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             state = Path(td)
             cfg = dict(sb.DEFAULTS, awaiting_label="owner:awaiting-user", awaiting_cos_label="owner:awaiting-cos",
-                       github_watch=["acme-org/widget-service"])
+                       github_repos=["acme-org/widget-service"])
+            self._make_caretaker_record(state, "ct-widget-api", floor_state="blocked")
             hub = sb.GitHubHub(cfg, state, sb.AuditLog(state / "audit.jsonl"), now=lambda: 2000.0)
             hub.awaiting_read["acme-org/widget-service"] = None
             hub.note_awaiting_issue(
@@ -102,6 +103,8 @@ class TestCaretakerDirectToOwner(unittest.TestCase):
             self.assertEqual(items[0]["agent"], "ct-widget-api")
             self.assertEqual(items[0]["ask"], 77)
             self.assertIsNone(items[0]["raised_by"])  # non-batch: raised_by stays None
+            # Point 2: blocked Caretaker with open question is healthy (no dead/unknown alarm)
+            self.assertEqual(self.cf.caretaker_health_decisions(state, 2000.0), [])
 
     def test_02_owner_unsigned_answer_wakes_caretaker_once_retries_on_failure_and_ignores_signed_comments(self) -> None:
         sb = self.sb
@@ -128,8 +131,8 @@ class TestCaretakerDirectToOwner(unittest.TestCase):
                     sb.DEFAULTS,
                     awaiting_label="owner:awaiting-user",
                     awaiting_cos_label="owner:awaiting-cos",
-                    github_watch=["acme-org/widget-service"],
-                    gh_users={"acme-org/widget-service": "owner-login"},
+                    github_repos=["acme-org/widget-service"],
+                    gh_users={"acme-org": "owner-login"},
                 )
                 audit = sb.AuditLog(state / "audit.jsonl")
                 hub = sb.GitHubHub(cfg, state, audit, now=lambda: 2000.0)
@@ -237,33 +240,61 @@ class TestCaretakerDirectToOwner(unittest.TestCase):
             self._make_caretaker_record(state, "ct-done", floor_state="done")
             self._make_caretaker_record(state, "ct-retired-dead", floor_state="failed", floor_error="crash")
             self._make_caretaker_record(state, "ct-dead", floor_state="failed", floor_error="oom_killed")
-            self._make_caretaker_record(state, "ct-time-over", floor_state="expired", floor_error="grant_expired_24h")
+            self._make_caretaker_record(state, "ct-time-over", floor_state="failed", floor_error="deadline_exceeded")
+            self._make_caretaker_record(state, "ct-backoff", floor_state="backoff", floor_error="")
             self._make_caretaker_record(state, "ct-unreadable", floor_state="unknown", floor_error="")
+            self._make_caretaker_record(state, "ct-mystery", floor_state="mystery_state", floor_error="")
 
-            decs = cf.caretaker_health_decisions(state, 3000.0, retired={"ct-retired-dead"})
-            by_agent = {d["agent"]: d for d in decs}
+            # First pass at t=3000: read_failed (<10m) and backoff (<30m) are SILENT
+            decs1 = cf.caretaker_health_decisions(state, 3000.0, retired={"ct-retired-dead"})
+            by1 = {d["agent"]: d for d in decs1}
 
-            # active, done, and retired on order -> NO alarm
-            self.assertNotIn("ct-active", by_agent)
-            self.assertNotIn("ct-done", by_agent)
-            self.assertNotIn("ct-retired-dead", by_agent)
+            self.assertNotIn("ct-active", by1)
+            self.assertNotIn("ct-done", by1)
+            self.assertNotIn("ct-retired-dead", by1)
+            self.assertNotIn("ct-unreadable", by1)  # silent for first 10 minutes
+            self.assertNotIn("ct-backoff", by1)     # silent for first 30 minutes
 
             # dead -> 'Caretaker is dead'
-            self.assertEqual(by_agent["ct-dead"]["tier"], "human")
-            self.assertEqual(by_agent["ct-dead"]["kind"], "caretaker-dead")
-            self.assertIn("dead", by_agent["ct-dead"]["headline"].lower())
+            self.assertEqual(by1["ct-dead"]["tier"], "human")
+            self.assertEqual(by1["ct-dead"]["kind"], "caretaker-dead")
+            self.assertIn("dead", by1["ct-dead"]["headline"].lower())
 
-            # time_over -> 'its time is over, renew?' (never 'dead')
-            self.assertEqual(by_agent["ct-time-over"]["tier"], "human")
-            self.assertEqual(by_agent["ct-time-over"]["kind"], "caretaker-time-over")
-            self.assertIn("its time is over, renew?", by_agent["ct-time-over"]["headline"])
-            self.assertNotIn("dead", by_agent["ct-time-over"]["headline"].lower())
+            # failed + deadline_exceeded -> 'its time is over, renew?' (NEVER 'dead')
+            self.assertEqual(by1["ct-time-over"]["tier"], "human")
+            self.assertEqual(by1["ct-time-over"]["kind"], "caretaker-time-over")
+            self.assertIn("its time is over, renew?", by1["ct-time-over"]["headline"])
+            self.assertNotIn("dead", by1["ct-time-over"]["headline"].lower())
 
-            # unreadable -> 'cannot tell' (never 'dead', never silent)
-            self.assertEqual(by_agent["ct-unreadable"]["tier"], "human")
-            self.assertEqual(by_agent["ct-unreadable"]["kind"], "caretaker-unknown")
-            self.assertIn("cannot tell", by_agent["ct-unreadable"]["headline"].lower())
-            self.assertNotIn("dead", by_agent["ct-unreadable"]["headline"].lower())
+            # unknown state word -> immediately 'cannot tell' (NEVER healthy, NEVER dead)
+            self.assertEqual(by1["ct-mystery"]["tier"], "human")
+            self.assertEqual(by1["ct-mystery"]["kind"], "caretaker-unknown")
+            self.assertIn("cannot tell", by1["ct-mystery"]["headline"].lower())
+            self.assertNotIn("dead", by1["ct-mystery"]["headline"].lower())
+
+            # After 10m (t=3600): failed read survives restart (loaded from caretaker-health-state.json) and surfaces 'cannot tell'
+            hdoc = json.loads((state / cf.CARETAKER_HEALTH_STATE_FILE).read_text(encoding="utf-8"))
+            self.assertEqual(hdoc["ct-unreadable"]["read_failed_since"], 3000)
+            decs2 = cf.caretaker_health_decisions(state, 3600.0, retired={"ct-retired-dead"})
+            by2 = {d["agent"]: d for d in decs2}
+            self.assertEqual(by2["ct-unreadable"]["kind"], "caretaker-unknown")
+            self.assertIn("cannot tell", by2["ct-unreadable"]["headline"].lower())
+            self.assertNotIn("ct-backoff", by2)
+
+            # Point 3: two rounds + simulated restart keep exactly one stable id per event (never duplicated)
+            decs2_repeat = cf.caretaker_health_decisions(state, 3660.0, retired={"ct-retired-dead"})
+            self.assertEqual(
+                [d["id"] for d in decs2 if d["agent"] == "ct-unreadable"],
+                [d["id"] for d in decs2_repeat if d["agent"] == "ct-unreadable"],
+            )
+            self.assertEqual(sum(1 for d in decs2_repeat if d["agent"] == "ct-unreadable"), 1)
+
+            # After 30m (t=4800): backoff surfaces 'caretaker-backoff' (never 'dead')
+            decs3 = cf.caretaker_health_decisions(state, 4800.0, retired={"ct-retired-dead"})
+            by3 = {d["agent"]: d for d in decs3}
+            self.assertEqual(by3["ct-backoff"]["kind"], "caretaker-backoff")
+            self.assertIn("backoff over 30m", by3["ct-backoff"]["headline"])
+            self.assertNotIn("dead", by3["ct-backoff"]["headline"].lower())
 
 
 if __name__ == "__main__":

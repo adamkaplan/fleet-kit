@@ -4258,11 +4258,9 @@ def floor_watch_sync(state_dir, records, engine=None):
 
 CARETAKER_ANSWER_WAKES_FILE = "caretaker-answer-wakes.json"
 CARETAKER_ANSWER_WAKES_LOCK = "caretaker-answer-wakes.lock"
-_CARETAKER_TIME_OVER_RE = re.compile(
-    r"grant_expired|grant_exhausted|deadline|24h|budget_exhausted|max_children|time_over", re.I
-)
-_CARETAKER_ACTIVE_STATES = frozenset({"running", "sleeping", "queued", "starting", "waiting", "active", "idle"})
-_CARETAKER_DEAD_STATES = frozenset({"failed", "stopped", "cancelled", "lost"})
+CARETAKER_HEALTH_STATE_FILE = "caretaker-health-state.json"
+CARETAKER_READ_GRACE_S = 600
+CARETAKER_BACKOFF_GRACE_S = 1800
 
 
 def is_floor_caretaker(record):
@@ -4427,26 +4425,29 @@ def drain_caretaker_answer_wakes(state_dir, *, engine=None, now=None):
     return {"delivered": delivered, "failed": failed}
 
 
-def _classify_caretaker_observed_state(record):
-    """Map a Floor Caretaker record's observed state + error into the Lean CaretakerObservedState enum."""
-    raw = str(record.get("floor_state") or "").strip().lower()
-    err = str(record.get("floor_error") or "").strip()
-    if raw in _CARETAKER_ACTIVE_STATES:
-        return "active"
-    if raw == "done":
-        return "done"
-    if raw == "retired":
-        return "retired"
-    if raw == "expired" or (raw in FINISHED_STATES and err and _CARETAKER_TIME_OVER_RE.search(err)):
-        return "time_over"
-    if raw in _CARETAKER_DEAD_STATES:
-        return "dead"
-    return "unreadable"
+def _load_caretaker_health_state(state_dir):
+    path = os.path.join(str(state_dir), CARETAKER_HEALTH_STATE_FILE)
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8") as handle:
+            doc = json.loads(handle.read())
+        return doc if isinstance(doc, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_caretaker_health_state(state_dir, doc):
+    path = os.path.join(str(state_dir), CARETAKER_HEALTH_STATE_FILE)
+    try:
+        _write_private(path, json.dumps(doc, indent=2, sort_keys=True) + "\n")
+    except OSError:
+        pass
 
 
 def caretaker_health_decisions(state_dir, now, *, retired=None, engine=None):
-    """Evaluate every tracked Floor Caretaker through compiled Lean `exec.caretaker_health_step` and
-    return `tier='human'` decision entries directly for the owner (no cos in the middle)."""
+    """Pass raw Floor Caretaker state/error_code/deadline/read-grace directly to compiled Lean
+    `exec.caretaker_health_step` (zero Python classification) and return `tier='human'` entries."""
     if not state_dir:
         return []
     try:
@@ -4454,9 +4455,18 @@ def caretaker_health_decisions(state_dir, now, *, retired=None, engine=None):
     except Exception:
         return []
     retired_set = set(retired or ())
+    now_s = int(now)
+    now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_s))
+    hstate = _load_caretaker_health_state(state_dir)
+    hstate_changed = False
     out = []
-    now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(now)))
-    from fleetkit.exec_client import kernel as _exec_kernel
+    from fleetkit.exec_client.kernel import ExecKernelClient
+    kernel = None
+    kernel_err = None
+    try:
+        kernel = ExecKernelClient()
+    except Exception as err:
+        kernel_err = err
     for rec in records:
         if not is_floor_caretaker(rec):
             continue
@@ -4464,17 +4474,60 @@ def caretaker_health_decisions(state_dir, now, *, retired=None, engine=None):
         if not name:
             continue
         is_ret = name in retired_set
-        observed = _classify_caretaker_observed_state(rec)
+        raw_state = str(rec.get("floor_state") or "").strip().lower()
+        raw_error = str(rec.get("floor_error") or "").strip()
+        read_ok = bool(raw_state and raw_state != "unknown")
+        # Persist read_failed_since and backoff_since across restarts
+        entry = hstate.get(name) if isinstance(hstate.get(name), dict) else {}
+        read_failed_since = int(entry.get("read_failed_since") or 0)
+        backoff_since = int(entry.get("backoff_since") or 0)
+        if not read_ok:
+            if read_failed_since <= 0:
+                read_failed_since = now_s
+                entry["read_failed_since"] = read_failed_since
+                hstate[name] = entry
+                hstate_changed = True
+        elif read_failed_since != 0:
+            read_failed_since = 0
+            entry["read_failed_since"] = 0
+            hstate[name] = entry
+            hstate_changed = True
+        if read_ok and raw_state == "backoff":
+            if backoff_since <= 0:
+                backoff_since = now_s
+                entry["backoff_since"] = backoff_since
+                hstate[name] = entry
+                hstate_changed = True
+        elif backoff_since != 0:
+            backoff_since = 0
+            entry["backoff_since"] = 0
+            hstate[name] = entry
+            hstate_changed = True
+        grant_deadline = 0
+        try:
+            gd = rec.get("grant_deadline") or rec.get("deadline_epoch_s") or 0
+            grant_deadline = max(0, int(gd))
+        except (TypeError, ValueError):
+            grant_deadline = 0
         repo = str(rec.get("repo") or "").strip() or None
         issue = rec.get("issue")
         ask = issue if isinstance(issue, int) and not isinstance(issue, bool) else None
-        fstate = str(rec.get("floor_state") or "unknown").strip() or "unknown"
-        ferr = scrub(rec.get("floor_error") or "", 120)
+        ferr = scrub(raw_error, 120)
         err_part = (", %s" % ferr) if ferr else ""
         try:
-            dec = _exec_kernel.call_kernel("exec.caretaker_health_step", {
+            if kernel is None:
+                raise RuntimeError(str(kernel_err or "kernel_unavailable"))
+            dec = kernel.call("exec.caretaker_health_step", {
                 "retired_on_order": bool(is_ret),
-                "observed": observed,
+                "read_ok": bool(read_ok),
+                "read_failed_since": int(read_failed_since),
+                "state": raw_state,
+                "error_code": raw_error,
+                "now": now_s,
+                "grant_deadline": grant_deadline,
+                "backoff_since": int(backoff_since),
+                "read_grace_seconds": int(CARETAKER_READ_GRACE_S),
+                "backoff_grace_seconds": int(CARETAKER_BACKOFF_GRACE_S),
             })
         except Exception as kerr:
             out.append({
@@ -4496,7 +4549,7 @@ def caretaker_health_decisions(state_dir, now, *, retired=None, engine=None):
             out.append({
                 "id": "caretaker-health:%s" % name,
                 "title": "Cloud Caretaker %s is dead" % name,
-                "headline": "Caretaker is dead (%s%s) for %s — relaunch or retire: fleet-switchboard retire %s --reason dead" % (fstate, err_part, repo or "unknown repo", name),
+                "headline": "Caretaker is dead (%s%s) for %s — relaunch or retire: fleet-switchboard retire %s --reason dead" % (raw_state or "unknown", err_part, repo or "unknown repo", name),
                 "ask": ask,
                 "repo": repo,
                 "agent": name,
@@ -4508,7 +4561,7 @@ def caretaker_health_decisions(state_dir, now, *, retired=None, engine=None):
             out.append({
                 "id": "caretaker-health:%s" % name,
                 "title": "Cloud Caretaker %s: its time is over, renew?" % name,
-                "headline": "Cloud Caretaker %s: its time is over, renew? (%s%s) for %s" % (name, fstate, err_part, repo or "unknown repo"),
+                "headline": "Cloud Caretaker %s: its time is over, renew? (%s%s) for %s" % (name, raw_state or "expired", err_part, repo or "unknown repo"),
                 "ask": ask,
                 "repo": repo,
                 "agent": name,
@@ -4516,18 +4569,32 @@ def caretaker_health_decisions(state_dir, now, *, retired=None, engine=None):
                 "since": now_iso,
                 "tier": "human",
             })
+        elif action == "surface_backoff":
+            out.append({
+                "id": "caretaker-health:%s" % name,
+                "title": "Cloud Caretaker %s in backoff over 30m" % name,
+                "headline": "Cloud Caretaker %s has been in backoff over 30m%s for %s — check Floor before acting" % (name, err_part, repo or "unknown repo"),
+                "ask": ask,
+                "repo": repo,
+                "agent": name,
+                "kind": "caretaker-backoff",
+                "since": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(backoff_since or now_s)),
+                "tier": "human",
+            })
         elif action == "surface_unknown":
             out.append({
                 "id": "caretaker-health:%s" % name,
                 "title": "Cloud Caretaker %s: cannot tell state" % name,
-                "headline": "Cloud Caretaker %s: cannot tell state (Floor state %s%s) for %s — check Floor before acting" % (name, fstate, err_part, repo or "unknown repo"),
+                "headline": "Cloud Caretaker %s: cannot tell state (Floor state %s%s) for %s — check Floor before acting" % (name, raw_state or "unreadable", err_part, repo or "unknown repo"),
                 "ask": ask,
                 "repo": repo,
                 "agent": name,
                 "kind": "caretaker-unknown",
-                "since": now_iso,
+                "since": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(read_failed_since or now_s)),
                 "tier": "human",
             })
+    if hstate_changed:
+        _save_caretaker_health_state(state_dir, hstate)
     return out
 
 
