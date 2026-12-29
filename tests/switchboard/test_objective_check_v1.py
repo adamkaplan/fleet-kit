@@ -1,5 +1,5 @@
 """Tests for `workspec.objective_check.v1` closed contract, queue size cap, confirm-before-coding ordering,
-and linked post-land receipt rendering (`spire-project#648`)."""
+and linked post-land receipt rendering."""
 
 from __future__ import annotations
 
@@ -701,7 +701,7 @@ class TestObjectiveCheckV1(unittest.TestCase):
         self.assertIn(chk_sha, n_wake)
 
     def test_shared_lean_answer_vectors_validate_and_classify(self) -> None:
-        """Read the exact Lean-exported objective-check answer vectors (from spire-floor#331)
+        """Read the exact Lean-exported objective-check answer vectors
         through FleetKit's real `validate_result_receipt` and `classify_objective_check_outcome`."""
         from fleetkit.exec_client import codec, lifecycle
 
