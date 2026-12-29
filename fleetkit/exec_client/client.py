@@ -127,6 +127,10 @@ def translate_role_to_workspec(
     )
     if cc is not None:
         deleg_out["child_ceiling"] = cc
+    role_landing_policy = role["authority"]["landing_policy"]
+    if role_landing_policy == "main_gated" and landing_destination and landing_destination != "refs/heads/main":
+        role_landing_policy = "branch_gated"
+
     spec: dict = {
         "schema": WORKSPEC_SCHEMA,
         "operation_id": operation_id,
@@ -146,7 +150,7 @@ def translate_role_to_workspec(
         "authority": {
             "effect_class": role["authority"]["effect_class"],
             "repo_access": role["authority"]["repo_access"],
-            "landing_policy": role["authority"]["landing_policy"],
+            "landing_policy": role_landing_policy,
             "preview_access": role["authority"]["preview_access"],
             "egress_profile": role["authority"]["egress_profile"],
             "delegation": deleg_out,

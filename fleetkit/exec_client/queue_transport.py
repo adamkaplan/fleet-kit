@@ -867,3 +867,110 @@ class ExecQueueBlobTransport:
         if len(raw) != expected_bytes or hashlib.sha256(raw).hexdigest() != expected_sha256:
             raise CodecError("invalid_brief_digest", "fetched artifact sha256 or byte length mismatch")
         return raw
+
+    def read_objective_check_confirmation(self, coding_work_id: str) -> dict | None:
+        """Read Floor's stored `work/objective-checks/<coding_work_id>.json` confirmation blob, or None on 404."""
+        if not isinstance(coding_work_id, str) or not coding_work_id.startswith("wrk_"):
+            raise CodecError("invalid_work_id", "coding_work_id must start with wrk_")
+        path = f"work/objective-checks/{coding_work_id}.json"
+        url, hdrs, _ = self._with_sas_or_bearer(self._blob_url, path, self._blob_sas_provider)
+        status, raw = self._http_idempotent("GET", url, headers=hdrs, max_response_bytes=65536)
+        if status == 404:
+            return None
+        if status != 200:
+            raise TransportError(
+                "transport_http_error",
+                f"objective check confirmation read failed with HTTP {status}",
+                status_code=status,
+            )
+        parsed = parse_strict_json(raw)
+        if not isinstance(parsed, dict):
+            return None
+        return parsed
+
+    def submit_objective_check(
+        self,
+        check_spec: dict,
+        *,
+        confirm_timeout_s: float = 30.0,
+        poll_interval_s: float = 1.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> dict:
+        """Enqueue `workspec.objective_check.v1` and WAIT for Floor's stored
+        `work/objective-checks/<coding_work_id>.json` (`workspec.objective_check.confirm.v1`)
+        matching BOTH `coding_work_id` and `spec_sha256` before returning `admit`/`idempotent_replay`.
+
+        If Floor refuses, returns a different digest, or stays silent past `confirm_timeout_s`,
+        returns `decision="reject"` so the coding job is NEVER sent (safe to repeat the same launch).
+        """
+        from .codec import validate_objective_check_spec
+
+        validated = validate_objective_check_spec(check_spec)
+        wid = validated["coding_work_id"]
+        want_sha = validated["spec_sha256"]
+        xml_body, _ = _xml_queue_message(validated)
+        url, hdrs, _ = self._with_sas_or_bearer(
+            self._queue_url,
+            "/messages",
+            self._queue_sas_provider,
+        )
+        hdrs["Content-Type"] = "application/xml; charset=utf-8"
+        status, _ = self._http_once("POST", url, headers=hdrs, body=xml_body)
+        if status not in (200, 201, 202, 204):
+            raise TransportError(
+                "transport_http_error",
+                f"objective check queue enqueue failed with HTTP {status}",
+                status_code=status,
+            )
+
+        deadline = float(clock()) + max(0.0, float(confirm_timeout_s))
+        confirm_path = f"work/objective-checks/{wid}.json"
+        while True:
+            doc = self.read_objective_check_confirmation(wid)
+            if isinstance(doc, dict) and doc.get("schema") == "workspec.objective_check.confirm.v1":
+                doc_wid = str(doc.get("coding_work_id") or "")
+                doc_sha = str(doc.get("spec_sha256") or "")
+                doc_dec = str(doc.get("decision") or "")
+                if doc_wid == wid:
+                    if doc_dec == "reject":
+                        if doc_sha == want_sha:
+                            return {
+                                "decision": "reject",
+                                "error_code": str(doc.get("error_code") or "objective_check_rejected"),
+                                "coding_work_id": wid,
+                                "spec_sha256": want_sha,
+                                "confirmed": False,
+                                "confirm_blob": confirm_path,
+                            }
+                        # Stale refusal for a different (older) spec_sha256: keep polling for the new spec.
+                    elif doc_dec in ("admit", "idempotent_replay"):
+                        if doc_sha == want_sha:
+                            return {
+                                "decision": doc_dec,
+                                "coding_work_id": wid,
+                                "spec_sha256": want_sha,
+                                "state": str(doc.get("state") or "registered"),
+                                "confirmed": True,
+                                "confirm_blob": confirm_path,
+                                "status_code": status,
+                            }
+                        return {
+                            "decision": "reject",
+                            "error_code": "objective_check_digest_mismatch",
+                            "coding_work_id": wid,
+                            "spec_sha256": want_sha,
+                            "stored_spec_sha256": doc_sha,
+                            "confirmed": False,
+                            "confirm_blob": confirm_path,
+                        }
+            now_m = float(clock())
+            if now_m >= deadline:
+                return {
+                    "decision": "reject",
+                    "error_code": "objective_check_confirm_timeout",
+                    "coding_work_id": wid,
+                    "spec_sha256": want_sha,
+                    "confirmed": False,
+                    "confirm_blob": confirm_path,
+                }
+            self._sleep_fn(min(max(0.01, float(poll_interval_s)), max(0.0, deadline - now_m)))

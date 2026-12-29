@@ -723,6 +723,75 @@ def objective_check_failure_phrase(rcpt: dict) -> str:
     return "objective check could not run; issue stays open"
 
 
+def classify_objective_check_outcome(rcpt: dict, record: dict | None = None) -> str:
+    """Classify a receipt into the 4 distinct objective-check outcomes (or '' if unrelated):
+    - 'met': verify_verdict done with satisfied proof
+    - 'missed': verify_verdict failed with error_code='objective_failed'
+    - 'could_not_run': verify_verdict that could not run or ended unclear (never treated as a code fault)
+    - 'no_check_given': landed_commit done with satisfied proof and no objective check attached
+    - 'pending': landed_commit done with an objective check registered and awaiting its verdict
+    """
+    if not isinstance(rcpt, dict):
+        return ""
+    proof = rcpt.get("proof")
+    if not isinstance(proof, dict):
+        return ""
+    req = str(proof.get("requirement") or "").strip()
+    state = str(rcpt.get("terminal_state") or "").strip()
+    sat = bool(proof.get("satisfied", False))
+    if req == "verify_verdict":
+        err_c = str(rcpt.get("error_code") or "").strip()
+        is_obj_chk = bool(
+            str(rcpt.get("parent_work_id") or "").strip()
+            or str(rcpt.get("check_spec_sha256") or "").strip()
+            or str((record or {}).get("exec_objective_check_sha256") or "").strip()
+            or err_c in _NEGATIVE_OBJECTIVE_VERDICT_CODES
+            or err_c.startswith("objective_check_")
+        )
+        if not is_obj_chk:
+            return ""
+        if err_c == "objective_check_not_needed":
+            return "not_needed"
+        if state == "done" and sat:
+            return "met"
+        if _is_negative_objective_verdict(rcpt):
+            return "missed"
+        if state in ("failed", "cancelled", "indeterminate", "done"):
+            return "could_not_run"
+        return ""
+    if req == "landed_commit" and state == "done" and sat:
+        chk_sha = str((record or {}).get("exec_objective_check_sha256") or "").strip()
+        return "pending" if chk_sha else "no_check_given"
+    return ""
+
+
+def submit_objective_check_before_coding(
+    submit_check_fn,
+    submit_coding_fn,
+    check_spec: dict,
+    coding_spec: dict,
+) -> tuple[dict, dict]:
+    """Enforce strict ordering (`workspec.objective_check.v1` before `workspec.v1`):
+    1. Validate the closed `workspec.objective_check.v1` message locally (including 32 KiB queue cap)
+       before touching the network.
+    2. Submit the check and require explicit stored confirmation (`decision` in `admit`/`idempotent_replay`).
+    3. Only after confirmation submit the coding job; if confirmation fails, the coding job is NEVER sent.
+    """
+    from fleetkit.exec_client.codec import CodecError, validate_objective_check_spec
+
+    validated = validate_objective_check_spec(check_spec)
+    check_reply = submit_check_fn(validated)
+    decision = str((check_reply or {}).get("decision") or "").strip() if isinstance(check_reply, dict) else ""
+    if decision not in ("admit", "idempotent_replay"):
+        err = str((check_reply or {}).get("error_code") or "not_confirmed").strip() if isinstance(check_reply, dict) else "not_confirmed"
+        raise CodecError(
+            "objective_check_not_confirmed",
+            f"objective check not confirmed (decision={decision or 'none'}, error={err}); coding job not sent",
+        )
+    coding_reply = submit_coding_fn(coding_spec)
+    return check_reply, coding_reply
+
+
 def format_failed_objective_issue_comment(
     rcpt: dict,
     record: dict | None = None,
@@ -827,15 +896,91 @@ def format_exec_result_wake(
             header_parts = [f"Floor worker {worker} follow-up to {resolves_rid} (result_id={rid}; job was {prior_lbl}; change is on the branch as {sha_lbl})"]
         else:
             header_parts = [f"Floor worker {worker} follow-up to {resolves_rid} (result_id={rid}; job was {prior_lbl}; change was not pushed)"]
+    elif err == "objective_check_not_needed":
+        p_wid = _safe_header_token(rcpt.get("parent_work_id") or "", 64)
+        rcpt_sha = _safe_header_token(rcpt.get("check_spec_sha256") or "", 64)
+        rec_sha = _safe_header_token((record or {}).get("exec_objective_check_sha256") or "", 64)
+        header_parts = [f"Floor worker {worker} objective check not needed (result_id={rid})"]
+        if p_wid:
+            header_parts.append(f"not checked, the coding job did not land (for {p_wid})")
+        else:
+            header_parts.append("not checked, the coding job did not land")
+        if rcpt_sha:
+            header_parts.append(f"check_sha256={rcpt_sha}")
+        elif rec_sha:
+            header_parts.append(f"check_sha256={rec_sha} (from local launch record)")
     else:
         header_parts = [f"Floor worker {worker} finished ({state}, result_id={rid})"]
         if is_artifact_rcpt and state == "delivered" and proof.get("requirement") == "artifact_verified" and bool(proof.get("satisfied", False)):
             cand_sha = _safe_header_token(proof.get("candidate_sha256") or "", 64)
             header_parts.append(f"delivered, verified artifact (candidate_sha256={cand_sha})" if cand_sha else "delivered, verified artifact")
         elif state == "done" and proof.get("requirement") == "landed_commit" and bool(proof.get("satisfied", False)):
-            header_parts.append("landed, objective not checked")
+            chk_sha = _safe_header_token((record or {}).get("exec_objective_check_sha256") or "", 64)
+            if chk_sha:
+                header_parts.append(f"landed, objective check pending (check_sha256={chk_sha})")
+            else:
+                header_parts.append("landed, objective not checked (no check given)")
+        elif state == "done" and proof.get("requirement") == "verify_verdict" and bool(proof.get("satisfied", False)):
+            p_wid = _safe_header_token(rcpt.get("parent_work_id") or "", 64)
+            rcpt_sha = _safe_header_token(rcpt.get("check_spec_sha256") or "", 64)
+            rec_sha = _safe_header_token((record or {}).get("exec_objective_check_sha256") or "", 64)
+            # Only render objective-check text when the receipt actually belongs to an objective check
+            # (an ordinary verify-only job without parent_work_id or check digest stays unchanged).
+            if p_wid or rcpt_sha or rec_sha:
+                if p_wid:
+                    header_parts.append(f"landed, objective met (for {p_wid})")
+                elif landed_sha:
+                    header_parts.append("landed, objective met")
+                else:
+                    header_parts.append("objective met")
+                if rcpt_sha:
+                    header_parts.append(f"check_sha256={rcpt_sha}")
+                elif rec_sha:
+                    header_parts.append(f"check_sha256={rec_sha} (from local launch record)")
+                else:
+                    header_parts.append("check_sha256=unknown (local launch record missing)")
+                if not eff_commit:
+                    header_parts.append("commit not named in the answer")
         elif is_failed_objective_check(rcpt):
-            header_parts.append(objective_check_failure_phrase(rcpt))
+            p_wid = _safe_header_token(rcpt.get("parent_work_id") or "", 64)
+            rcpt_sha = _safe_header_token(rcpt.get("check_spec_sha256") or "", 64)
+            rec_sha = _safe_header_token((record or {}).get("exec_objective_check_sha256") or "", 64)
+            is_obj_chk = bool(
+                p_wid
+                or rcpt_sha
+                or rec_sha
+                or err in _NEGATIVE_OBJECTIVE_VERDICT_CODES
+                or err.startswith("objective_check_")
+            )
+            if is_obj_chk:
+                if _is_negative_objective_verdict(rcpt):
+                    if p_wid:
+                        header_parts.append(f"landed, objective missed (objective check did not pass; issue stays open; for {p_wid})")
+                    elif landed_sha:
+                        header_parts.append("landed, objective missed (objective check did not pass; issue stays open)")
+                    else:
+                        header_parts.append("objective missed (objective check did not pass; issue stays open)")
+                    if not eff_commit:
+                        header_parts.append("commit not named in the answer")
+                else:
+                    if landed_sha:
+                        if p_wid:
+                            header_parts.append(f"landed, objective open, check could not run (for {p_wid})")
+                        else:
+                            header_parts.append("landed, objective open, check could not run")
+                    else:
+                        if p_wid:
+                            header_parts.append(f"objective open, check could not run (for {p_wid})")
+                        else:
+                            header_parts.append("objective open, check could not run")
+                if rcpt_sha:
+                    header_parts.append(f"check_sha256={rcpt_sha}")
+                elif rec_sha:
+                    header_parts.append(f"check_sha256={rec_sha} (from local launch record)")
+                else:
+                    header_parts.append("check_sha256=unknown (local launch record missing)")
+            else:
+                header_parts.append(objective_check_failure_phrase(rcpt))
         elif state == "cancelled" and isinstance(record, dict) and record.get("exec_cancel_reason_kind") == "approval_withdrawn":
             w_reason = _safe_header_token(record.get("exec_cancel_reason") or "", 160)
             if w_reason:

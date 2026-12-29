@@ -589,9 +589,10 @@ def check_floor_admission(args, repo, brief, config):
                 if os.path.isfile(_sp):
                     _owner, _ = _exec_supervisor_identity(_ensure_floor_settings())
                     _who = floor_who()
+                    _cid = (_ensure_floor_settings().get("CW_FLOOR_EXEC_CALLER_ID") or _who).strip()
                     _sid = session_key(_who, getattr(args, "name", ""), repo)
                     _ik = launch_key(_who, _sid)
-                    _dk = "direct:%d:%s:%d:%s:%d:%s" % (len(_owner), _owner, len(_who), _who, len(_ik), _ik)
+                    _dk = "direct:%d:%s:%d:%s:%d:%s" % (len(_owner), _owner, len(_cid), _cid, len(_ik), _ik)
                     _prior = SubmissionStore(_sp).get(_dk)
                     if _prior is not None and _prior.get("state") in ("rejected", "indeterminate", "transport_queued", "in_flight"):
                         return   # allow terminal refusal retrieval or read-only pending reconciliation
@@ -1013,8 +1014,9 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
     hard_s = _seconds(getattr(args, "hard", None), 8 * 3600, flag="--hard")
     idle_s = _seconds(getattr(args, "idle", None), 3600, flag="--idle")
     idem_key = launch_key(who, session_id)
+    exec_caller_id = (env_of().get("CW_FLOOR_EXEC_CALLER_ID") or who).strip()
     # 3-part Lean-aligned domain key: direct:<len>:<owner>:<len>:<caller_id>:<len>:<idempotency_key>
-    domain_key = "direct:%d:%s:%d:%s:%d:%s" % (len(owner), owner, len(who), who, len(idem_key), idem_key)
+    domain_key = "direct:%d:%s:%d:%s:%d:%s" % (len(owner), owner, len(exec_caller_id), exec_caller_id, len(idem_key), idem_key)
     caller_fp = _raw_caller_fingerprint(
         repo, branch, base, role_name, brief, preview, hard_s,
         issue=getattr(args, "issue", None), reports_to=getattr(args, "reports_to", None) or "",
@@ -1200,7 +1202,7 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
         client = ExecHttpClient(transport=exec_transport, store=store)
         cur = store.get(domain_key)
 
-    from fleetkit.exec_client.codec import canonical_spec_sha256
+    from fleetkit.exec_client.codec import canonical_spec_sha256, compute_work_id
     commission_fn = None
     refusal_meta = None
     prepared_admission = None
@@ -1381,7 +1383,11 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
                 spec = _build_spec(int(stamp) + hard_s)
             except (CodecError, FloorError, OSError) as err:
                 raise D["Refusal"]("refused: could not prepare candidate launch spec (%s); nothing was sent" % scrub(err, 120)) from None
+            _coding_wid = compute_work_id(domain_key)
+            _chk_spec, _ = _prepare_launch_objective_check(args, _coding_wid, supervisor_id=supervisor_id)
             brief_obj = spec.get("brief") if isinstance(spec.get("brief"), dict) else {}
+            auth_obj = spec.get("authority") if isinstance(spec.get("authority"), dict) else {}
+            tgt_obj = spec.get("target") if isinstance(spec.get("target"), dict) else {}
             print(_json({
                 "check_only": True,
                 "approval_checked": False,
@@ -1390,9 +1396,16 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
                 "error_code": "",
                 "mandate_id": "",
                 "grant_version": 0,
+                "coding_work_id": _coding_wid,
                 "brief_sha256": str(brief_obj.get("sha256") or ""),
                 "brief_bytes": int(brief_obj.get("bytes") or 0),
                 "plan_rev": "",
+                "landing_policy": str(auth_obj.get("landing_policy") or ""),
+                "landing_destination": str(tgt_obj.get("landing_destination") or ""),
+                "objective_check_sha256": str((_chk_spec or {}).get("spec_sha256") or ""),
+                "objective_check_supervisor_id": str((_chk_spec or {}).get("supervisor_id") or ""),
+                "floor_ceiling_checked": False,
+                "floor_ceiling_note": "Floor's own permission limits are only checked by Floor",
             }))
             return D["H"]["EXIT_OK"]
         _pre_issue = getattr(args, "issue", None)
@@ -1417,6 +1430,10 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
         except (CodecError, FloorError, OSError) as err:
             raise D["Refusal"]("refused: could not prepare cached launch spec (%s); nothing was sent" % scrub(err, 120)) from None
 
+    obj_check_spec, obj_check_red_ev = _prepare_launch_objective_check(args, compute_work_id(domain_key), supervisor_id=supervisor_id)
+    if obj_check_spec is not None and not hasattr(exec_transport, "submit_objective_check"):
+        raise D["Refusal"]("refused: --objective-check-cmd requires workspec queue transport (submit_objective_check unavailable); nothing was sent")
+
     try:
         cur = store.get(domain_key)
         if cur is not None and cur.get("state") in ("indeterminate", "transport_queued", "in_flight"):
@@ -1434,12 +1451,27 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
             if isinstance(confirmed_sha, str) and len(confirmed_sha) == 64:
                 spec_sha256 = confirmed_sha
         else:
-            submitted = client.submit(
-                spec, domain_key,
-                commission_check=commission_fn,
-                refusal_meta=refusal_meta,
-                prepared=prepared_admission,
-            )
+            if obj_check_spec is not None:
+                from fleetkit.exec_client.lifecycle import submit_objective_check_before_coding
+
+                _chk_reply, submitted = submit_objective_check_before_coding(
+                    exec_transport.submit_objective_check,
+                    lambda _s: client.submit(
+                        _s, domain_key,
+                        commission_check=commission_fn,
+                        refusal_meta=refusal_meta,
+                        prepared=prepared_admission,
+                    ),
+                    obj_check_spec,
+                    spec,
+                )
+            else:
+                submitted = client.submit(
+                    spec, domain_key,
+                    commission_check=commission_fn,
+                    refusal_meta=refusal_meta,
+                    prepared=prepared_admission,
+                )
             dec = submitted["decision"]
             next_state = dec.get("next_state")
             err_code = dec.get("error_code") or ""
@@ -1470,11 +1502,35 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
 
     spec_label = str(spec.get("client_label") or "")
     rec_env = (env_of().get("CW_FLOOR_ENVIRONMENT") or "production").strip() or "production"
+    obj_check_meta = (
+        {
+            "exec_objective_check_status": "registered",
+            "exec_objective_check_sha256": str(obj_check_spec["spec_sha256"]),
+            "exec_objective_check_red_evidence": obj_check_red_ev,
+            "exec_objective_check_red_evidence_note": "given by the requester, not verified",
+        }
+        if obj_check_spec is not None
+        else {"exec_objective_check_status": "no_check_given"}
+    )
+    if obj_check_spec is None:
+        print(
+            "%s: notice: objective_check=no_check_given (landing will NOT be automatically checked; "
+            "pass --objective-check-cmd and --objective-check-red-evidence to attach one)" % (D["H"]["PROG"],),
+            file=sys.stderr,
+        )
+    else:
+        print(
+            "%s: objective_check=registered (spec_sha256=%s, coding_work_id=%s, "
+            "red_evidence=%s [given by the requester, not verified])"
+            % (D["H"]["PROG"], obj_check_spec["spec_sha256"], obj_check_spec["coding_work_id"], scrub(obj_check_red_ev, 120)),
+            file=sys.stderr,
+        )
     record = {"worker": name, "backend": "floor", "exec_transport": exec_mode, "exec_role": role_name,
               "exec_owner": owner, "exec_supervisor_id": supervisor_id, "exec_environment": rec_env,
               "exec_idempotency_key": idem_key, "exec_spec_sha256": spec_sha256,
               "exec_deadline_epoch_s": int(spec["limits"]["deadline_epoch_s"]), "exec_domain_key": domain_key,
               **({"exec_client_label": spec_label} if spec_label else {}),
+              **obj_check_meta,
               **mandate_meta,
               "session": session_id, "work_id": work_id, "runtime_id": "floor/" + session_id, "url": ENDPOINT_URL,
               "seq": 1, "repo": repo, "branch": branch, "base": base, "agent": args.agent, "priority_class": pclass,
@@ -1499,6 +1555,78 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
     D["_registry_note"](engine, "upsert", state, name, {"session": session_id, "repo": repo, "role": getattr(args, "role", None), "kind": "cloud", "run_id": work_id, "state": "working"}, address=ENDPOINT_URL)
     print(_json(D["cloud_launch_again"]._launch_line(record)))
     return D["H"]["EXIT_OK"]
+
+_PLACEHOLDER_RED_EVIDENCE = frozenset({
+    "tbd", "todo", "none", "n/a", "na", "placeholder", "fake", "test", "xxx", "...", "null", "unknown", "pending",
+})
+
+
+def _prepare_launch_objective_check(args, coding_work_id, supervisor_id=None):
+    """Parse and strictly validate optional `--objective-check-*` launch flags BEFORE anything is sent.
+
+    Enforces:
+    - `--objective-check-file` and `--objective-check-red-evidence` require `--objective-check-cmd`.
+    - `--objective-check-cmd` requires a non-placeholder `--objective-check-red-evidence`
+      (recorded as given by the requester, not verified).
+    - Builds and validates the closed `workspec.objective_check.v1` payload (including 32 KiB queue cap).
+    """
+    from fleetkit.exec_client.codec import build_objective_check_spec
+
+    cmd = getattr(args, "objective_check_cmd", None)
+    raw_files = getattr(args, "objective_check_files", None) or []
+    red_ev = str(getattr(args, "objective_check_red_evidence", None) or "").strip()
+    timeout_s = getattr(args, "objective_check_timeout", 300)
+    if timeout_s is None:
+        timeout_s = 300
+
+    if not cmd:
+        if raw_files or red_ev:
+            raise D["Refusal"]("refused: --objective-check-file and --objective-check-red-evidence require --objective-check-cmd; nothing was sent")
+        return None, ""
+    cmd_s = str(cmd).strip()
+    if not cmd_s:
+        raise D["Refusal"]("refused: --objective-check-cmd must not be empty; nothing was sent")
+    try:
+        _bn = subprocess.run(["bash", "-n"], input=cmd_s + "\n", text=True, capture_output=True, timeout=5, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise D["Refusal"]("refused: could not syntax-check --objective-check-cmd with bash -n (%s); nothing was sent" % scrub(exc, 80)) from None
+    if _bn.returncode != 0:
+        _err_line = ((_bn.stderr or _bn.stdout or "").strip().splitlines() or ["syntax error"])[0]
+        raise D["Refusal"]("refused: --objective-check-cmd failed bash -n syntax check (%s); nothing was sent" % scrub(_err_line, 160))
+    red_norm = red_ev.lower().strip("<>[]()\"' ")
+    if not red_ev or len(red_norm) < 4 or red_norm in _PLACEHOLDER_RED_EVIDENCE or red_ev.startswith("<") and red_ev.endswith(">"):
+        raise D["Refusal"](
+            "refused: --objective-check-cmd requires a concrete non-placeholder --objective-check-red-evidence "
+            "(given by the requester, not verified) proving the check was red once before coding; nothing was sent"
+        )
+
+    check_files = []
+    for item in raw_files:
+        if not isinstance(item, str) or "=" not in item:
+            raise D["Refusal"]("refused: --objective-check-file must be RELPATH=LOCALPATH, got %r; nothing was sent" % (item,))
+        rel_p, local_p = item.split("=", 1)
+        rel_p, local_p = rel_p.strip(), local_p.strip()
+        if not rel_p or not local_p:
+            raise D["Refusal"]("refused: --objective-check-file must be RELPATH=LOCALPATH; nothing was sent")
+        try:
+            with open(local_p, "rb") as _fh:
+                raw_bytes = _fh.read()
+        except OSError as exc:
+            raise D["Refusal"]("refused: could not read --objective-check-file %s (%s); nothing was sent" % (scrub(local_p, 80), scrub(exc, 80))) from None
+        check_files.append((rel_p, raw_bytes))
+
+    try:
+        spec = build_objective_check_spec(
+            coding_work_id,
+            cmd_s,
+            timeout_seconds=int(timeout_s),
+            check_files=check_files,
+            supervisor_id=supervisor_id,
+        )
+    except (CodecError, ValueError, TypeError) as err:
+        raise D["Refusal"]("refused: invalid objective check spec (%s); nothing was sent" % scrub(err, 120)) from None
+    return spec, red_ev
+
 
 def launch_floor(args, runner, now, reserve, repo, branch, inner):
     """The Floor half of `launch --cloud`: everything is checked before the one submit, and the record is written only after Floor accepted it."""
@@ -4871,6 +4999,8 @@ class ExecSupervisorRunner:
             if not disp:
                 return ""
             record = runner_self._lookup_record_for_work(rcpt.get("work_id"), idempotency_key=rcpt.get("idempotency_key"))
+            if record is None and str(rcpt.get("parent_work_id") or "").strip():
+                record = runner_self._lookup_record_for_work(str(rcpt.get("parent_work_id") or "").strip())
             raw_boss = (record or {}).get("reports_to")
             reports_to = raw_boss.strip() if isinstance(raw_boss, str) and raw_boss.strip() else ""
             if reports_to == runner_self.supervisor_id:
