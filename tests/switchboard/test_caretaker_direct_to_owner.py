@@ -1,0 +1,563 @@
+"""Tests for cloud Caretaker direct-to-owner decision, answer-wake, and health reporting.
+
+Covers all requirements and CoS review points:
+1. Decision labeled `<user>:awaiting-user` signed by a cloud Caretaker appears in the owner's
+   Decisions list (`tier='human'`) under the Caretaker's own name (`agent=ct-widget-api`), without cos.
+2. Owner's unsigned comment on an open awaiting-user question of a Caretaker is intercepted in
+   `GitHubHub._route` BEFORE `route_of`, so even when a running lane owns the issue/charter,
+   the lane gets nothing and the Caretaker gets ONE durable wake PER COMMENT over its own queue.
+3. Save errors keep the comment queued (never dropped, never routed to a lane or cos); undelivered
+   answers surface a visible `tier='human'` decision ("Your answer has not reached ...") with link
+   after 10m and clear automatically on delivery; >1200-char answers carry a truncation note.
+4. `workspec.v1` Caretakers (`exec_transport='queue'`, role=`caretaker` with delegation rights)
+   are read on every `floor_watch_sync` pass (even when >50 other records cap the list), passed
+   raw to compiled Lean `exec.caretaker_health_step`, and stale `at` (>10m) or missing/non-map
+   watch state is treated as unreadable -> silent 10m -> 'cannot tell'.
+5. End-to-end `workspec.v1` launch (`_launch_floor_exec_http(..., exec_mode='queue')` with role
+   `caretaker`) writes the tracked record with `exec_transport='queue'`, `mode='orchestrator'`,
+   `floor_queue_url`, and `exec_deadline_epoch_s`, then real `floor_watch_sync` + owner answer
+   via `hub._route` wakes it over that exact queue.
+6. Runs cleanly with a foreign `tools` package on `sys.path[0]`.
+"""
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO = Path(__file__).resolve().parents[2]
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+
+def _load_switchboard():
+    name = "_sb_ct_direct_test"
+    loader = importlib.machinery.SourceFileLoader(name, str(REPO / "bin" / "fleet-switchboard"))
+    spec = importlib.util.spec_from_loader(name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    loader.exec_module(mod)
+    return mod
+
+
+class TestCaretakerDirectToOwner(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.sb = _load_switchboard()
+        cls.cw = cls.sb.load_module("cloud_worker")
+        cls.cw.bind(vars(cls.sb))
+        cls.cf = cls.cw.cloud_floor
+
+    def setUp(self) -> None:
+        self.cf._LAST_WATCH_SYNC.clear()
+
+    def _make_caretaker_record(self, state: Path, name: str = "ct-widget-api", **overrides) -> dict:
+        # Realistic workspec.v1 Caretaker record on disk (exec_transport="queue", NO floor_state on disk!)
+        rec = {
+            "worker": name,
+            "backend": "floor",
+            "exec_transport": "queue",
+            "exec_role": "caretaker",
+            "mode": "orchestrator",
+            "agent": "caretaker",
+            "work_id": f"wrk_{name}",
+            "session": name,
+            "runtime_id": f"floor/{name}",
+            "url": "https://floor.example.internal",
+            "floor_queue_url": "https://acct.queue.core.windows.net/caretaker-q",
+            "repo": "acme-org/widget-service",
+            "branch": "main",
+            "issue": 24,
+            "seq": 1,
+            "exec_deadline_epoch_s": 9000,
+        }
+        rec.update(overrides)
+        (state / "cloud").mkdir(parents=True, exist_ok=True)
+        self.cw.save_record(state, rec)
+        return rec
+
+    def test_01_caretaker_awaiting_user_decision_and_blocked_state_healthy(self) -> None:
+        sb = self.sb
+        cf = self.cf
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            cfg = dict(sb.DEFAULTS, awaiting_label="owner:awaiting-user", awaiting_cos_label="owner:awaiting-cos",
+                       github_repos=["acme-org/widget-service"])
+            rec = self._make_caretaker_record(state, "ct-widget-api")
+            hub = sb.GitHubHub(cfg, state, sb.AuditLog(state / "audit.jsonl"), now=lambda: 2000.0)
+            hub.awaiting_read["acme-org/widget-service"] = None
+            hub.note_awaiting_issue(
+                "acme-org/widget-service",
+                {
+                    "number": 77,
+                    "title": "Approve spend limit change",
+                    "state": "open",
+                    "labels": [{"name": "owner:awaiting-user"}],
+                    "body": "## Decision required\nIncrease cap?\n\n<!-- fleet-switchboard:from=ct-widget-api -->\n",
+                    "updated_at": "2026-12-29T18:00:00Z",
+                },
+                when=1900.0,
+            )
+            eng = types.SimpleNamespace(
+                config=cfg,
+                hub=hub,
+                state_dir=state,
+                discovery=sb.Discovery(),
+                audit=sb.AuditLog(state / "audit.jsonl"),
+                now=lambda: 2000.0,
+            )
+            items, problems = sb.decisions_from_github(eng, 2000.0)
+            self.assertEqual(problems, [])
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0]["tier"], "human")
+            self.assertEqual(items[0]["agent"], "ct-widget-api")
+            self.assertEqual(items[0]["ask"], 77)
+            self.assertIsNone(items[0]["raised_by"])
+
+            # Blocked workspec.v1 Caretaker observed via real floor_watch_sync is healthy while its question is open
+            class _LiveTransport:
+                def _state(self):
+                    return {"sessions": {"wrk_ct-widget-api": {"state": "blocked", "worker": "ct-widget-api", "repo": "acme-org/widget-service"}}}
+
+            with mock.patch.object(cf, "transport", return_value=_LiveTransport()):
+                cf.floor_watch_sync(state, [dict(rec)], now=2000.0)
+            self.assertEqual(cf.caretaker_health_decisions(state, 2000.0), [])
+
+    def test_02_route_before_lane_owner_own_queue_per_comment_undelivered_10m_save_error_and_truncation(self) -> None:
+        sb = self.sb
+        cf = self.cf
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            state = tmp / "state"
+            state.mkdir()
+            ct_queue = "https://acct.queue.core.windows.net/caretaker-q"
+            self._make_caretaker_record(state, "ct-widget-api", floor_queue_url=ct_queue)
+
+            # Foreign `tools` package at sys.path[0]
+            foreign_site = tmp / "foreign_site"
+            (foreign_site / "tools").mkdir(parents=True)
+            (foreign_site / "tools" / "__init__.py").write_text("FOREIGN = True\n", encoding="utf-8")
+
+            saved_path = list(sys.path)
+            saved_tools = {k: v for k, v in sys.modules.items() if k == "tools" or k.startswith("tools.")}
+            try:
+                for k in list(saved_tools):
+                    sys.modules.pop(k, None)
+                sys.path.insert(0, str(foreign_site))
+
+                cfg = dict(
+                    sb.DEFAULTS,
+                    awaiting_label="owner:awaiting-user",
+                    awaiting_cos_label="owner:awaiting-cos",
+                    github_repos=["acme-org/widget-service"],
+                    gh_users={"acme-org/*": "owner-login"},
+                )
+                audit = sb.AuditLog(state / "audit.jsonl")
+                hub = sb.GitHubHub(cfg, state, audit, now=lambda: 2000.0)
+                hub.note_awaiting_issue(
+                    "acme-org/widget-service",
+                    {
+                        "number": 77,
+                        "title": "Approve spend limit change",
+                        "state": "open",
+                        "labels": [{"name": "owner:awaiting-user"}],
+                        "body": "## Decision required\nIncrease cap?\n\n<!-- fleet-switchboard:from=ct-widget-api -->\n",
+                        "updated_at": "2026-12-29T18:00:00Z",
+                    },
+                    when=1900.0,
+                )
+
+                # Signed comment from owner's shared account NEVER counts as owner's answer
+                signed_item = sb._comment_item(
+                    "acme-org/widget-service",
+                    {"id": 9001, "user": {"login": "owner-login"}, "body": "Agent note\n\n<!-- fleet-switchboard:from=cos -->\n"},
+                    {"number": 77, "user": {"login": "owner-login"}, "body": "<!-- fleet-switchboard:from=ct-widget-api -->"},
+                    2000.0,
+                )
+                self.assertIsNone(signed_item)
+
+                # Two-binding transport: ONLY ct_queue is accepted; main-q would be refused
+                calls: list[tuple[str, str, int, str, str]] = []
+                ack_mode = ["timeout"]
+
+                class _QueueBoundTransport:
+                    def __init__(self, qurl: str):
+                        self.qurl = qurl
+
+                    def for_queue(self, qurl: str):
+                        return _QueueBoundTransport(qurl)
+
+                    def message(self, who, work_id, key, seq, text):
+                        if self.qurl != ct_queue:
+                            raise cf.FloorError("wrong_queue_binding", status=403)
+                        calls.append((self.qurl, work_id, seq, key, text))
+                        return {"id": f"msg_{seq}"}
+
+                c1 = sb._comment_item(
+                    "acme-org/widget-service",
+                    {"id": 9002, "user": {"login": "owner-login"}, "body": "Which cap is this?"},
+                    {"number": 77, "user": {"login": "owner-login"}, "body": "<!-- fleet-switchboard:from=ct-widget-api -->"},
+                    2001.0,
+                )
+                self.assertIsNotNone(c1)
+                discovery = types.SimpleNamespace(agents={"running-lane": {"pane": "p1"}}, problems=[])
+
+                with mock.patch.object(cf, "TRANSPORT", _QueueBoundTransport("https://acct.queue.core.windows.net/main-q")), \
+                     mock.patch.object(cf, "floor_who", return_value="acme-caller"), \
+                     mock.patch.object(cf, "_wait_ack", side_effect=lambda *a, **kw: None if ack_mode[0] == "timeout" else "delivered"), \
+                     mock.patch.object(hub, "route_of", return_value=("running-lane", "issue")) as m_route_of:
+
+                    # Gap 3: if saving fails on first pass, comment STAYS in hub.queue (never dropped, never sent to lane!)
+                    hub.queue[c1.key] = c1
+                    with mock.patch.object(cf, "record_caretaker_answer_wake", side_effect=OSError("disk full")):
+                        hub._route(c1, discovery, 2000.0)
+                    self.assertIn(c1.key, hub.queue)
+                    self.assertEqual(m_route_of.call_count, 0)
+                    self.assertEqual(len(hub._routed_batch), 0)
+
+                    # Gap 2: normal _route intercepts BEFORE route_of even though running-lane owns issue 77!
+                    hub._route(c1, discovery, 2001.0)
+                    self.assertEqual(m_route_of.call_count, 0)
+                    self.assertEqual(len(hub._routed_batch), 0)
+                    self.assertNotIn(c1.key, hub.queue)
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(calls[0][0], ct_queue)
+                    first_seq, first_key = calls[0][2], calls[0][3]
+
+                    # Immediate retry inside 15s backoff window -> deferred (no extra send)
+                    r_early = cf.drain_caretaker_answer_wakes(state, now=2005.0)
+                    self.assertEqual(r_early, {"delivered": 0, "failed": 0, "deferred": 1})
+                    self.assertEqual(len(calls), 1)
+
+                    # Gap 3: still undelivered at t=2601 (10m) -> visible human decision with GitHub link!
+                    self.assertEqual(cf.caretaker_answer_wake_decisions(state, 2500.0), [])
+                    undel = cf.caretaker_answer_wake_decisions(state, 2601.0)
+                    self.assertEqual(len(undel), 1)
+                    self.assertEqual(undel[0]["tier"], "human")
+                    self.assertIn("Your answer has not reached", undel[0]["headline"])
+                    self.assertIn("https://github.com/acme-org/widget-service/issues/77#issuecomment-9002", undel[0]["headline"])
+
+                    # Retry after backoff window -> reuses EXACT SAME (seq, key) and clears undelivered decision!
+                    ack_mode[0] = "ok"
+                    r_ok = cf.drain_caretaker_answer_wakes(state, now=2610.0)
+                    self.assertEqual(r_ok, {"delivered": 1, "failed": 0, "deferred": 0})
+                    self.assertEqual(len(calls), 2)
+                    self.assertEqual((calls[1][2], calls[1][3]), (first_seq, first_key))
+                    self.assertEqual(cf.caretaker_answer_wake_decisions(state, 2615.0), [])
+
+                    # Duplicate replay of comment 9002 -> 0 extra wakes
+                    hub._route(c1, discovery, 2620.0)
+                    self.assertEqual(len(calls), 2)
+
+                    # Second owner comment 9003 (>1200 chars) -> wakes ONCE with truncation notice!
+                    long_body = "Approved: " + ("x" * 1300)
+                    c2 = sb._comment_item(
+                        "acme-org/widget-service",
+                        {"id": 9003, "user": {"login": "owner-login"}, "body": long_body},
+                        {"number": 77, "user": {"login": "owner-login"}, "body": "<!-- fleet-switchboard:from=ct-widget-api -->"},
+                        2630.0,
+                    )
+                    hub._route(c2, discovery, 2630.0)
+                    self.assertEqual(len(calls), 3)
+                    self.assertEqual(calls[2][2], first_seq + 1)
+                    self.assertIn("[truncated", calls[2][4])
+            finally:
+                sys.path[:] = saved_path
+                for k in list(sys.modules):
+                    if k == "tools" or k.startswith("tools."):
+                        sys.modules.pop(k, None)
+                sys.modules.update(saved_tools)
+
+    def test_03_workspec_v1_floor_watch_sync_live_states_stale_at_non_map_and_cap_bypass(self) -> None:
+        """Gaps 1 & 4: workspec.v1 Caretakers (exec_transport='queue') through REAL floor_watch_sync:
+        - NOT skipped by is_exec_http guard
+        - running & sleeping healthy, dead/time-over/past-deadline detected, done/retired silent
+        - Caretaker included on every pass even when input `records` was capped before it (>50 records)
+        - stale `at` (>10m) or non-map `sessions` -> treated as unreadable -> 'cannot tell' after 10m."""
+        cf = self.cf
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            r_run = self._make_caretaker_record(state, "ct-run", exec_deadline_epoch_s=9000)
+            r_slp = self._make_caretaker_record(state, "ct-sleep", exec_deadline_epoch_s=9000)
+            r_dead = self._make_caretaker_record(state, "ct-dead", exec_deadline_epoch_s=9000)
+            r_over = self._make_caretaker_record(state, "ct-over", exec_deadline_epoch_s=9000)
+            r_past = self._make_caretaker_record(state, "ct-past-dl", exec_deadline_epoch_s=2500)
+            r_done = self._make_caretaker_record(state, "ct-done", exec_deadline_epoch_s=9000)
+            r_ret = self._make_caretaker_record(state, "ct-ret", exec_deadline_epoch_s=9000)
+            # Simulate read_records_bounded capping at 50 by omitting r_run and r_dead from the passed list!
+            partial_recs = [dict(r_slp), dict(r_over), dict(r_past), dict(r_done), dict(r_ret)]
+
+            sessions_doc = {
+                "wrk_ct-run": {"state": "running", "worker": "ct-run", "repo": "acme-org/widget-service"},
+                "wrk_ct-sleep": {"state": "sleeping", "worker": "ct-sleep", "repo": "acme-org/widget-service"},
+                "wrk_ct-dead": {"state": "failed", "error": "oom_killed", "worker": "ct-dead", "repo": "acme-org/widget-service"},
+                "wrk_ct-over": {"state": "failed", "error": "deadline_exceeded", "worker": "ct-over", "repo": "acme-org/widget-service"},
+                "wrk_ct-past-dl": {"state": "running", "worker": "ct-past-dl", "repo": "acme-org/widget-service"},
+                "wrk_ct-done": {"state": "done", "worker": "ct-done", "repo": "acme-org/widget-service"},
+                "wrk_ct-ret": {"state": "failed", "error": "crash", "worker": "ct-ret", "repo": "acme-org/widget-service"},
+            }
+
+            class _LiveTr:
+                def _state(self):
+                    return {"sessions": sessions_doc}
+
+            with mock.patch.object(cf, "transport", return_value=_LiveTr()):
+                cf.floor_watch_sync(state, partial_recs, now=3000.0)
+
+            decs1 = cf.caretaker_health_decisions(state, 3000.0, retired={"ct-ret"})
+            by1 = {d["agent"]: d for d in decs1}
+            self.assertNotIn("ct-run", by1)
+            self.assertNotIn("ct-sleep", by1)
+            self.assertNotIn("ct-done", by1)
+            self.assertNotIn("ct-ret", by1)
+            # Even though ct-dead was omitted from partial_recs, floor_watch_sync read it from disk and caught it!
+            self.assertEqual(by1["ct-dead"]["kind"], "caretaker-dead")
+            self.assertEqual(by1["ct-over"]["kind"], "caretaker-time-over")
+            self.assertEqual(by1["ct-past-dl"]["kind"], "caretaker-time-over")
+            dead_since_1 = by1["ct-dead"]["since"]
+
+            # Fresh watch at t=3500: running & sleeping STILL healthy, dead `since` stays fixed
+            with mock.patch.object(cf, "transport", return_value=_LiveTr()):
+                cf.floor_watch_sync(state, [dict(r_slp)], now=3500.0)
+            decs2 = cf.caretaker_health_decisions(state, 3550.0, retired={"ct-ret"})
+            by2 = {d["agent"]: d for d in decs2}
+            self.assertNotIn("ct-run", by2)
+            self.assertNotIn("ct-sleep", by2)
+            self.assertEqual(by2["ct-dead"]["since"], dead_since_1)
+
+            # Gap 4: watch stops updating -> at t=4101 (>10m after at=3500), stale state counts as NOT readable (starts 10m grace),
+            # then at t=4701 -> 'cannot tell'!
+            self.assertEqual(cf.caretaker_health_decisions(state, 4101.0, retired={"ct-ret"}), [])
+            decs_stale = cf.caretaker_health_decisions(state, 4701.0, retired={"ct-ret"})
+            by_stale = {d["agent"]: d for d in decs_stale}
+            self.assertEqual(by_stale["ct-run"]["kind"], "caretaker-unknown")
+            self.assertIn("cannot tell", by_stale["ct-run"]["headline"].lower())
+            self.assertNotIn("ct-ret", by_stale)
+
+            # Gap 4: non-map `sessions` also records read_ok=False (never leaves stale good state)
+            class _NonMapTr:
+                def _state(self):
+                    return {"sessions": None}
+
+            with mock.patch.object(cf, "transport", return_value=_NonMapTr()):
+                cf.floor_watch_sync(state, [dict(r_run)], now=5000.0)
+            self.assertFalse(cf._LAST_WATCH_SYNC[str(state)]["read_ok"])
+
+    def test_04_service_restart_between_question_and_answer_delivers_exactly_one_wake(self) -> None:
+        sb = self.sb
+        cf = self.cf
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            ct_queue = "https://acct.queue.core.windows.net/caretaker-q"
+            self._make_caretaker_record(state, "ct-widget-api", floor_queue_url=ct_queue)
+            cfg = dict(
+                sb.DEFAULTS,
+                awaiting_label="owner:awaiting-user",
+                awaiting_cos_label="owner:awaiting-cos",
+                github_repos=["acme-org/widget-service"],
+                gh_users={"acme-org/*": "owner-login"},
+            )
+            issue_payload = {
+                "number": 88,
+                "title": "Decision across restart",
+                "state": "open",
+                "labels": [{"name": "owner:awaiting-user"}],
+                "body": "## Decision required\nProceed?\n\n<!-- fleet-switchboard:from=ct-widget-api -->\n",
+                "updated_at": "2026-12-29T18:30:00Z",
+            }
+            hub1 = sb.GitHubHub(cfg, state, sb.AuditLog(state / "audit.jsonl"), now=lambda: 2000.0)
+            hub1.note_awaiting_issue("acme-org/widget-service", issue_payload, when=2000.0)
+            del hub1
+
+            # Service restarts between question and answer
+            hub2 = sb.GitHubHub(cfg, state, sb.AuditLog(state / "audit.jsonl"), now=lambda: 2100.0)
+            hub2.note_awaiting_issue("acme-org/widget-service", issue_payload, when=2100.0)
+
+            calls: list[tuple[str, str, int, str]] = []
+
+            class _QTr:
+                def for_queue(self, qurl):
+                    return self
+
+                def message(self, who, work_id, key, seq, text):
+                    calls.append((who, work_id, seq, text))
+                    return {"id": f"msg_{seq}", "ack": "delivered"}
+
+            ans = sb._comment_item(
+                "acme-org/widget-service",
+                {"id": 9101, "user": {"login": "owner-login"}, "body": "Yes, proceed."},
+                {"number": 88, "user": {"login": "owner-login"}, "body": issue_payload["body"]},
+                2105.0,
+            )
+            discovery = types.SimpleNamespace(agents={}, problems=[])
+            with mock.patch.object(cf, "TRANSPORT", _QTr()), \
+                 mock.patch.object(cf, "floor_who", return_value="acme-caller"), \
+                 mock.patch.object(cf, "_wait_ack", return_value="delivered"):
+                hub2._route(ans, discovery, 2105.0)
+                self.assertEqual(len(calls), 1)
+
+                # Another restart + duplicate replay of comment 9101 -> still strictly 1 wake
+                hub3 = sb.GitHubHub(cfg, state, sb.AuditLog(state / "audit.jsonl"), now=lambda: 2200.0)
+                hub3.note_awaiting_issue("acme-org/widget-service", issue_payload, when=2200.0)
+                hub3._route(ans, discovery, 2205.0)
+                self.assertEqual(len(calls), 1)
+
+    def test_05_real_workspec_v1_caretaker_launch_to_watch_sync_to_wake(self) -> None:
+        """Gap 1: REAL `workspec.v1` Caretaker launch (`_launch_floor_exec_http(..., exec_mode='queue')`
+        with catalog role `caretaker` having delegation/worker rights) writes tracked record on disk
+        with `exec_transport='queue'`, `mode='orchestrator'`, `floor_queue_url`, and `exec_deadline_epoch_s`,
+        then real `floor_watch_sync` + `caretaker_health_decisions` + owner answer via `hub._route` wakes
+        it over `ct_queue`."""
+        sb = self.sb
+        cf = self.cf
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            ct_queue = "https://acct.queue.core.windows.net/caretaker-q"
+            sent_msgs: list[tuple[str, str, int, str]] = []
+            submitted_specs: list[dict] = []
+
+            class _FakeExecTransport:
+                def prepare_admission(self, spec):
+                    return {"spec": spec}
+
+                def submit_admission(self, spec, prepared=None):
+                    submitted_specs.append(spec)
+                    return {
+                        "outcome": "admitted",
+                        "work_id": "wrk_ct_workspec_v1",
+                    }
+
+            class _WatchAndWakeTransport:
+                def __init__(self, qurl: str):
+                    self.qurl = qurl
+
+                def for_queue(self, qurl: str):
+                    return _WatchAndWakeTransport(qurl)
+
+                def _state(self):
+                    return {"sessions": {"wrk_ct_workspec_v1": {"state": "sleeping", "worker": "ct-24-widget", "repo": "acme-org/widget-service"}}}
+
+                def message(self, who, work_id, key, seq, text):
+                    if self.qurl != ct_queue:
+                        raise cf.FloorError("wrong_queue_binding", status=403)
+                    sent_msgs.append((self.qurl, work_id, seq, text))
+                    return {"id": f"msg_{seq}", "ack": "delivered"}
+
+            cfg = dict(
+                sb.DEFAULTS,
+                awaiting_label="owner:awaiting-user",
+                awaiting_cos_label="owner:awaiting-cos",
+                github_repos=["acme-org/widget-service"],
+                gh_users={"acme-org/*": "owner-login"},
+            )
+            audit = sb.AuditLog(state / "audit.jsonl")
+            eng = types.SimpleNamespace(
+                actor="cli",
+                config=cfg,
+                state_dir=state,
+                audit=audit,
+                now=lambda: 2000.0,
+                intents=None,
+            )
+            args = types.SimpleNamespace(
+                name="ct-24-widget",
+                role="caretaker",
+                agent="caretaker",
+                issue=24,
+                base="main",
+                preview=False,
+                idle=None,
+                hard=None,
+                reports_to=None,
+                shape=None,
+                charter=None,
+                pr_label=None,
+                priority_class="production",
+                objective_check_cmd=None,
+                objective_check_files=None,
+                objective_check_timeout=None,
+                objective_check_red_evidence=None,
+                mandate_id=None,
+                grant_version=None,
+                mandate_repo=None,
+            )
+            env_map = {
+                "CW_FLOOR_EXEC_QUEUE": "1",
+                "CW_FLOOR_QUEUE_URL": ct_queue,
+                "CW_FLOOR_EXEC_OWNER": "acme-owner",
+                "CW_FLOOR_EXEC_CALLER_ID": "caller-caretaker-q",
+                "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-laptop-main",
+                "CW_FLOOR_ENVIRONMENT": "production",
+            }
+            with mock.patch.object(cf, "env_of", return_value=env_map), \
+                 mock.patch.object(cf, "_exec_supervisor_identity", return_value=("acme-owner", "sup-laptop-main")), \
+                 mock.patch.object(cf, "_verify_exec_kernel", return_value=None), \
+                 mock.patch("fleetkit.exec_client.floor_adapter.build_exec_transport", return_value=_FakeExecTransport()), \
+                 mock.patch.object(cf, "TRANSPORT", _WatchAndWakeTransport("https://acct.queue.core.windows.net/main-q")), \
+                 mock.patch.object(cf, "floor_who", return_value="acme-caller"), \
+                 mock.patch.object(cf, "_wait_ack", return_value="delivered"):
+                rc = cf._launch_floor_exec_http(
+                    args,
+                    eng,
+                    state,
+                    cfg,
+                    lambda: 2000.0,
+                    "acme-org/widget-service",
+                    "main",
+                    "main",
+                    "acme-caller",
+                    "ses_ct_24",
+                    None,
+                    "Watch acme-org/widget-service and delegate worker jobs.",
+                    "production",
+                    exec_mode="queue",
+                )
+                self.assertEqual(rc, 0)
+                self.assertEqual(len(submitted_specs), 1)
+                self.assertTrue(submitted_specs[0]["authority"]["delegation"]["allowed"])
+
+                rec = self.cw.load_record(state, "ct-24-widget")
+                self.assertIsNotNone(rec)
+                self.assertEqual(rec["exec_transport"], "queue")
+                self.assertEqual(rec["exec_role"], "caretaker")
+                self.assertTrue(cf.is_floor_caretaker(rec))
+                self.assertEqual(rec["floor_queue_url"], ct_queue)
+                self.assertGreater(rec["exec_deadline_epoch_s"], 2000)
+
+                # Real floor_watch_sync reads the workspec.v1 Caretaker (NOT skipped!) -> healthy
+                cf.floor_watch_sync(state, [dict(rec)], now=2010.0)
+                self.assertEqual(cf.caretaker_health_decisions(state, 2010.0), [])
+
+                # Owner answers an open question -> hub._route wakes workspec.v1 Caretaker over ct_queue
+                hub = sb.GitHubHub(cfg, state, audit, now=lambda: 2020.0)
+                hub.note_awaiting_issue(
+                    "acme-org/widget-service",
+                    {
+                        "number": 99,
+                        "title": "Approve action",
+                        "state": "open",
+                        "labels": [{"name": "owner:awaiting-user"}],
+                        "body": "## Decision required\nOK?\n\n<!-- fleet-switchboard:from=ct-24-widget -->\n",
+                        "updated_at": "2026-12-29T18:30:00Z",
+                    },
+                    when=2015.0,
+                )
+                ans = sb._comment_item(
+                    "acme-org/widget-service",
+                    {"id": 9201, "user": {"login": "owner-login"}, "body": "Approved."},
+                    {"number": 99, "user": {"login": "owner-login"}, "body": "<!-- fleet-switchboard:from=ct-24-widget -->"},
+                    2020.0,
+                )
+                hub._route(ans, types.SimpleNamespace(agents={}, problems=[]), 2020.0)
+                self.assertEqual(len(sent_msgs), 1)
+                self.assertEqual(sent_msgs[0][0], ct_queue)
+                self.assertEqual(sent_msgs[0][1], "wrk_ct_workspec_v1")
+
+
+if __name__ == "__main__":
+    unittest.main()

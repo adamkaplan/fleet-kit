@@ -288,3 +288,16 @@ def decide_bounded_wait(params: dict, binary: str | None = None, expected_sha256
     ):
         raise KernelError("invalid exec.bounded_wait_step response shape")
     return dict(res)
+
+
+def decide_caretaker_health(params: dict, binary: str | None = None, expected_sha256: str | None = None) -> dict:
+    """Call compiled Lean `exec.caretaker_health_step` and validate the response shape strictly."""
+    res = _call_serialized("exec.caretaker_health_step", params, binary=binary, expected_sha256=expected_sha256)
+    if set(res.keys()) != {"action", "reason"}:
+        raise KernelError("unexpected keys in exec.caretaker_health_step response")
+    if (
+        res.get("action") not in ("none", "surface_dead", "surface_time_over", "surface_backoff", "surface_unknown")
+        or not isinstance(res.get("reason"), str)
+    ):
+        raise KernelError("invalid exec.caretaker_health_step response shape")
+    return dict(res)

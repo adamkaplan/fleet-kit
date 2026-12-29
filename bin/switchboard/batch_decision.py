@@ -59,7 +59,7 @@ def decisions_from_github(engine, now):
     for record in records:
         numbers = [record["number"]] + ([record["parent"]] if record.get("parent") else [])
         items.append({"kind": "issue", "title": record["title"] or "issue #%d" % record["number"],
-                      "ask": record["number"], "agent": pick_owner(agents, numbers, record["repo"], view=registry_charter_view(engine)),
+                      "ask": record["number"], "agent": pick_owner(agents, numbers, record["repo"], view=registry_charter_view(engine)) or record.get("signer"),
                       "since": record["since"], "seed": "issue:%s#%d" % (record["repo"], record["number"]),
                       "bare": True, "repo": record["repo"], "tier": record.get("tier") or "human",
                       "rows": record.get("rows") or [], "raised_by": record.get("raised_by"),
