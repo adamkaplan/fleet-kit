@@ -374,6 +374,130 @@ class TestCaretakerDirectToOwner(unittest.TestCase):
                 hub3._chief_route(ans, {}, 2205.0)
                 self.assertEqual(len(calls), 1)
 
+    def test_05_launch_floor_writes_caretaker_record_with_queue_and_deadline_end_to_end_to_wake(self) -> None:
+        """CoS point 3: real `cloud_floor.launch_floor` writes the tracked Caretaker record on disk
+        with `mode=orchestrator`, `floor_queue_url`, and `exec_deadline_epoch_s`, then real
+        `floor_watch_sync` + owner answer wakes it over that exact queue."""
+        sb = self.sb
+        cf = self.cf
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            ct_queue = "https://acct.queue.core.windows.net/caretaker-q"
+            brief_file = state / "brief.md"
+            brief_file.write_text("Watch acme-org/widget-service and raise decisions to owner.\n", encoding="utf-8")
+
+            sent_msgs: list[tuple[str, str, int, str]] = []
+
+            class _LaunchAndWakeTransport:
+                def __init__(self, qurl: str):
+                    self.qurl = qurl
+
+                def for_queue(self, qurl: str):
+                    return _LaunchAndWakeTransport(qurl)
+
+                def submit(self, who, key, payload):
+                    return {"id": "sub_1", "work_id": "wrk_ct_launched", "session_id": "ct-24-widget"}
+
+                def _state(self):
+                    return {"sessions": {"wrk_ct_launched": {"state": "sleeping", "worker": "ct-24-widget", "repo": "acme-org/widget-service"}}}
+
+                def message(self, who, work_id, key, seq, text):
+                    if self.qurl != ct_queue:
+                        raise cf.FloorError("wrong_queue_binding", status=403)
+                    sent_msgs.append((self.qurl, work_id, seq, text))
+                    return {"id": f"msg_{seq}", "ack": "delivered"}
+
+            cfg = dict(
+                sb.DEFAULTS,
+                awaiting_label="owner:awaiting-user",
+                awaiting_cos_label="owner:awaiting-cos",
+                github_repos=["acme-org/widget-service"],
+                gh_users={"acme-org/*": "owner-login"},
+            )
+            audit = sb.AuditLog(state / "audit.jsonl")
+            eng = types.SimpleNamespace(
+                config=cfg,
+                state_dir=state,
+                audit=audit,
+                now=lambda: 2000.0,
+                intents=None,
+            )
+            args = types.SimpleNamespace(
+                name="ct-24-widget",
+                agent="caretaker",
+                issue=24,
+                base="main",
+                brief_file=str(brief_file),
+                brief_from_issue=False,
+                check=False,
+                preview=False,
+                idle=None,
+                hard=None,
+                reports_to=None,
+                shape=None,
+                charter=None,
+                role=None,
+                pr_label=None,
+                priority_class="production",
+                mandate_id=None,
+                grant_version=None,
+                mandate_repo=None,
+            )
+
+            env_patch = {
+                "CW_FLOOR_QUEUE_URL": ct_queue,
+                "CW_FLOOR_EXEC_HTTP": "",
+                "CW_FLOOR_EXEC_QUEUE": "",
+            }
+            with mock.patch.dict(cf.os.environ, env_patch, clear=False), \
+                 mock.patch.object(cf, "env_of", return_value=dict(cf.os.environ, **env_patch)), \
+                 mock.patch.object(cf, "TRANSPORT", _LaunchAndWakeTransport("https://acct.queue.core.windows.net/main-q")), \
+                 mock.patch.object(cf, "floor_who", return_value="acme-caller"), \
+                 mock.patch.object(cf, "_wait_ack", return_value="delivered"), \
+                 mock.patch.object(cf, "submit_work", return_value={"work_id": "wrk_ct_launched", "session_id": "ct-24-widget"}), \
+                 mock.patch.object(cf, "check_floor_admission", return_value=None), \
+                 mock.patch.object(cf, "check_priority_tier", return_value="production"), \
+                 mock.patch.dict(cf.D, {"check_allowed": lambda repo: None, "_registry_note": lambda *a, **kw: None}), \
+                 mock.patch.dict(cf.D["H"], {"build_engine": lambda runner, now, actor: (eng, state, cfg), "uses_spire_land": lambda c, r: False}):
+                rc = cf.launch_floor(args, None, lambda: 2000.0, lambda s: None, "acme-org/widget-service", "main", None)
+                self.assertEqual(rc, 0)
+
+                rec = self.cw.load_record(state, "ct-24-widget")
+                self.assertIsNotNone(rec)
+                self.assertTrue(cf.is_floor_caretaker(rec))
+                self.assertEqual(rec["floor_queue_url"], ct_queue)
+                self.assertGreater(rec["exec_deadline_epoch_s"], 2000)
+
+                # Real floor_watch_sync + Lean health check -> healthy
+                cf.floor_watch_sync(state, [dict(rec)])
+                self.assertEqual(cf.caretaker_health_decisions(state, 2010.0), [])
+
+                # Owner answers an open question -> wakes launched Caretaker over ct_queue
+                hub = sb.GitHubHub(cfg, state, audit, now=lambda: 2020.0)
+                hub.note_awaiting_issue(
+                    "acme-org/widget-service",
+                    {
+                        "number": 99,
+                        "title": "Approve action",
+                        "state": "open",
+                        "labels": [{"name": "owner:awaiting-user"}],
+                        "body": "## Decision required\nOK?\n\n<!-- fleet-switchboard:from=ct-24-widget -->\n",
+                        "updated_at": "2026-12-29T18:30:00Z",
+                    },
+                    when=2015.0,
+                )
+                ans = sb._comment_item(
+                    "acme-org/widget-service",
+                    {"id": 9201, "user": {"login": "owner-login"}, "body": "Approved."},
+                    {"number": 99, "user": {"login": "owner-login"}, "body": "<!-- fleet-switchboard:from=ct-24-widget -->"},
+                    2020.0,
+                )
+                _, _, dropped = hub._chief_route(ans, {}, 2020.0)
+                self.assertTrue(dropped)
+                self.assertEqual(len(sent_msgs), 1)
+                self.assertEqual(sent_msgs[0][0], ct_queue)
+                self.assertEqual(sent_msgs[0][1], "wrk_ct_launched")
+
 
 if __name__ == "__main__":
     unittest.main()

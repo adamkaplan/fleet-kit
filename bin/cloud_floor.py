@@ -1096,10 +1096,13 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
             rec_deadline = int((cached_spec or {}).get("limits", {}).get("deadline_epoch_s") or (int(stamp) + hard_s))
             rec_label = str((cached_spec or {}).get("client_label") or "")
             rec_env = (env_of().get("CW_FLOOR_ENVIRONMENT") or "production").strip() or "production"
+            _rec_queue_url = (env_of().get("CW_FLOOR_EXEC_QUEUE_URL") or env_of().get("CW_FLOOR_QUEUE_URL") or "").strip()
             record = {"worker": name, "backend": "floor", "exec_transport": exec_mode, "exec_role": role_name,
                       "exec_owner": owner, "exec_supervisor_id": supervisor_id, "exec_environment": rec_env,
                       "exec_idempotency_key": idem_key, "exec_spec_sha256": reconcile_sha,
                       "exec_deadline_epoch_s": rec_deadline, "exec_domain_key": domain_key,
+                      **({"floor_queue_url": _rec_queue_url} if _rec_queue_url else {}),
+                      **({"mode": "orchestrator"} if (args.agent in NOT_AUTHORS or role_name in NOT_AUTHORS) else {}),
                       **({"exec_client_label": rec_label} if rec_label else {}),
                       "session": session_id, "work_id": work_id, "runtime_id": "floor/" + session_id, "url": ENDPOINT_URL,
                       "seq": 1, "repo": repo, "branch": branch, "base": base, "agent": args.agent, "priority_class": pclass,
@@ -1558,7 +1561,7 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
               "exec_idempotency_key": idem_key, "exec_spec_sha256": spec_sha256,
               "exec_deadline_epoch_s": int(spec["limits"]["deadline_epoch_s"]), "exec_domain_key": domain_key,
               **({"floor_queue_url": _rec_queue_url} if _rec_queue_url else {}),
-              **({"mode": "orchestrator"} if args.agent in NOT_AUTHORS else {}),
+              **({"mode": "orchestrator"} if (args.agent in NOT_AUTHORS or role_name in NOT_AUTHORS) else {}),
               **({"exec_client_label": spec_label} if spec_label else {}),
               **obj_check_meta,
               **mandate_meta,
@@ -1769,8 +1772,11 @@ def launch_floor(args, runner, now, reserve, repo, branch, inner):
         print(_json(D["cloud_launch_again"]._launch_line(existing, existing=True)))
         return D["H"]["EXIT_OK"]
     stamp = now()
+    _legacy_queue_url = (env_of().get("CW_FLOOR_QUEUE_URL") or "").strip()
     record = {"worker": name, "backend": "floor", "session": session_id, "work_id": work_id, "runtime_id": "floor/" + session_id, "url": ENDPOINT_URL,
               "seq": 1, "repo": repo, "branch": branch, "base": base, "agent": args.agent, **({"mode": mode} if mode else {}), "priority_class": pclass, **({"preview": True} if preview else {}),
+              **({"floor_queue_url": _legacy_queue_url} if _legacy_queue_url else {}),
+              "exec_deadline_epoch_s": int(stamp) + int(legacy_hard_s),
               "idle_deadline": _stamp(legacy_idle_s, stamp), "hard_deadline": _stamp(legacy_hard_s, stamp),
               "started_at": int(stamp), "summary": brief_summary(brief, name),
               **({"stopped_audited": True} if mode in AGENT_MODES else {})}
@@ -4277,7 +4283,14 @@ CARETAKER_WAKE_BACKOFF_MAX_S = 300
 
 def is_floor_caretaker(record):
     """True when `record` is a tracked Floor Caretaker / orchestrator record."""
-    return isinstance(record, dict) and is_floor(record) and _not_author(record.get("mode"), record.get("agent"))
+    return (
+        isinstance(record, dict)
+        and is_floor(record)
+        and (
+            _not_author(record.get("mode"), record.get("agent"))
+            or str(record.get("exec_role") or "").strip().lower() in NOT_AUTHORS
+        )
+    )
 
 
 def find_floor_caretaker_record(state_dir, name):
@@ -4522,11 +4535,7 @@ def caretaker_health_decisions(state_dir, now, *, retired=None, engine=None, wat
         records = list(snap.get("records") or [])
         global_read_ok = bool(snap.get("read_ok"))
     else:
-        try:
-            records = D["list_records"](state_dir)
-        except Exception:
-            return []
-        global_read_ok = True if watch_read_ok is None else bool(watch_read_ok)
+        return []
     retired_set = set(retired or ())
     now_s = int(now)
     hstate = _load_caretaker_health_state(state_dir)
