@@ -64,7 +64,7 @@ class TestCaretakerDirectToOwner(unittest.TestCase):
         }
         rec.update(overrides)
         (state / "cloud").mkdir(parents=True, exist_ok=True)
-        (state / "cloud" / f"{name}.json").write_text(json.dumps(rec), encoding="utf-8")
+        self.cw.save_record(state, rec)
         return rec
 
     def test_01_caretaker_awaiting_user_decision_appears_under_own_name_without_cos(self) -> None:
