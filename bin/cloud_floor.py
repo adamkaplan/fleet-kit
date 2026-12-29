@@ -9,6 +9,7 @@ import fcntl
 import hashlib
 import hmac
 import html
+import importlib.util
 import json
 import os
 import time
@@ -22,6 +23,28 @@ import types
 import urllib.error
 import urllib.parse
 import urllib.request
+
+
+def _load_local_owed_items():
+    """Load FleetKit's own tools/owed_items.py by file path (immune to any foreign `tools` package on sys.path)."""
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "tools", "owed_items.py")
+    existing = sys.modules.get("owed_items")
+    if existing is not None and os.path.realpath(getattr(existing, "__file__", "") or "") == path:
+        return existing
+    spec = importlib.util.spec_from_file_location("owed_items", path)
+    if spec is None or spec.loader is None:
+        raise ImportError("cannot load local tools/owed_items.py from %s" % path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["owed_items"] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except BaseException:
+        sys.modules.pop("owed_items", None)
+        raise
+    return mod
+
+
+_OWED_ITEMS = _load_local_owed_items()
 D: object   # set by the loader before this file runs
 TRANSPORT = None   # a test seam: an object with submit, message, cancel, observe and result
 ENDPOINT_URL = "https://floor.example.internal"   # the placeholder the record carries: the real URL stays in the private settings
@@ -5297,7 +5320,7 @@ class ExecSupervisorRunner:
                         no_progress_reason[0] = "recipient_unreachable"
                         return ""
                     if has_req and primary_target and primary_target != cos_target:
-                        from tools import owed_items as _owed
+                        _owed = _OWED_ITEMS
                         _owed_key = "job:%s:%s" % (str((record or {}).get("worker") or rcpt.get("work_id") or "worker"), rid)
                         try:
                             _owed.record_owed_item(
@@ -5319,7 +5342,7 @@ class ExecSupervisorRunner:
                             return ""
                     primary_target = cos_target
             else:
-                from tools import owed_items as _owed
+                _owed = _OWED_ITEMS
                 owed_key = "job:%s:%s" % (str((record or {}).get("worker") or rcpt.get("work_id") or "worker"), rid)
                 owed_post = reports_to or primary_target
 
