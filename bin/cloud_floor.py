@@ -4394,7 +4394,7 @@ def record_caretaker_answer_wake(state_dir, *, caretaker, repo, number, question
         rec = find_floor_caretaker_record(state_dir, caretaker)
         if rec is None:
             return False
-        raw_excerpt = _one_line_text(str(body or ""))
+        raw_excerpt = " ".join(str(body or "").split())
         if len(raw_excerpt) > 1200:
             excerpt = raw_excerpt[:1200] + " [truncated — see GitHub comment for full text]"
         else:

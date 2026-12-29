@@ -422,13 +422,14 @@ class TestCaretakerDirectToOwner(unittest.TestCase):
             submitted_specs: list[dict] = []
 
             class _FakeExecTransport:
-                def submit_admission(self, spec):
+                def prepare_admission(self, spec):
+                    return {"spec": spec}
+
+                def submit_admission(self, spec, prepared=None):
                     submitted_specs.append(spec)
                     return {
-                        "status": "admitted",
+                        "outcome": "admitted",
                         "work_id": "wrk_ct_workspec_v1",
-                        "spec_sha256": spec.get("spec_sha256") or "",
-                        "idempotency_key": spec.get("idempotency_key") or "",
                     }
 
             class _WatchAndWakeTransport:
