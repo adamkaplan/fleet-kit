@@ -9159,7 +9159,7 @@ def publish_decisions(engine):
     try:
         cf = load_module("cloud_worker").bind(globals()).cloud_floor
         cf.drain_caretaker_answer_wakes(state, engine=engine, now=now)
-        decisions = list(decisions) + cf.caretaker_health_decisions(state, now, retired=read_retired(state), engine=engine)
+        decisions = list(decisions) + cf.caretaker_health_decisions(state, now, retired=read_retired(state), engine=engine) + cf.caretaker_answer_wake_decisions(state, now)
     except Exception as err:
         engine._note("caretaker_health.error", None, {"error": _one_line("%s: %s" % (type(err).__name__, err), 200)})
     apply_notice_effects(engine)
@@ -12125,9 +12125,55 @@ class GitHubHub:
             fact.look_back = self.lookback
         return found
 
+    def _caretaker_answer_route(self, item, now):
+        """Route an unsigned comment by the repo's owner account on an open awaiting-user question
+        of a tracked Floor Caretaker directly to Floor `op=message` BEFORE `route_of` (so a running
+        lane on the same charter/issue never steals the owner's answer).
+
+        Returns True when handled (or kept queued on save error so it retries next pass without
+        falling through to a lane or cos), False when this comment is not a Caretaker answer."""
+        if not item.key.startswith("github.comment:") or not item.numbers or self.state_dir is None:
+            return False
+        account = self.accounts.account_for(item.repo)
+        account = str(account).lower() if account else None
+        sender = str(item.sender or "").lower()
+        if not account or sender != account or signed_by_fleet(item.excerpt):
+            return False
+        with self.lock:
+            aw = self.awaiting.get(self.awaiting_key(item.repo, item.numbers[0]))
+        ct_name = (aw or {}).get("signer") if isinstance(aw, dict) and aw.get("tier") == "human" else None
+        if not ct_name:
+            return False
+        try:
+            cf = load_module("cloud_worker").bind(globals()).cloud_floor
+            if cf.find_floor_caretaker_record(self.state_dir, ct_name) is None:
+                return False
+            cid = item.key.split(":", 1)[1] if ":" in item.key else item.key
+            cf.record_caretaker_answer_wake(
+                self.state_dir,
+                caretaker=ct_name,
+                repo=item.repo,
+                number=item.numbers[0],
+                question_since=aw.get("since") or 0,
+                comment_id=cid,
+                sender=item.sender,
+                body=item.excerpt,
+                now=now,
+            )
+            cf.drain_caretaker_answer_wakes(self.state_dir, engine=self.engine, now=now)
+            with self.lock:
+                self.queue.pop(item.key, None)
+            return True
+        except Exception as err:
+            # Keep the comment in self.queue so the next pass retries; never drop and never fall back to a lane or cos.
+            self._audit("caretaker.answer_wake_error", item.repo, {"caretaker": ct_name, "key": item.key, "error": _one_line("%s: %s" % (type(err).__name__, err), 200)})
+            return True
+
     def _route(self, item, discovery, now):
         if discovery is None or discovery.problems:
             return  # the fleet cannot be read: keep it, ask again next pass
+        if item.key.startswith("github.comment:") and self._caretaker_answer_route(item, now):
+            return
         try:
             owner, routed_by = self.route_of(item, discovery.agents, now)
         except GitHubUnavailable:
@@ -12205,34 +12251,6 @@ class GitHubHub:
         account = self.accounts.account_for(item.repo)
         account = str(account).lower() if account else None
         sender = str(item.sender or "").lower()
-        # Direct owner answer on an open awaiting-user question of a tracked Floor Caretaker:
-        # strictly unsigned comment by the owner's account; durable once-per-question wake via Floor op=message, never cos.
-        if account and sender == account and item.numbers and not signed_by_fleet(item.excerpt):
-            with self.lock:
-                aw = self.awaiting.get(self.awaiting_key(item.repo, item.numbers[0]))
-            ct_name = (aw or {}).get("signer") if isinstance(aw, dict) and aw.get("tier") == "human" else None
-            if ct_name and self.state_dir is not None:
-                try:
-                    cf = load_module("cloud_worker").bind(globals()).cloud_floor
-                    if cf.find_floor_caretaker_record(self.state_dir, ct_name) is not None:
-                        cid = item.key.split(":", 1)[1] if ":" in item.key else item.key
-                        cf.record_caretaker_answer_wake(
-                            self.state_dir,
-                            caretaker=ct_name,
-                            repo=item.repo,
-                            number=item.numbers[0],
-                            question_since=aw.get("since") or 0,
-                            comment_id=cid,
-                            sender=item.sender,
-                            body=item.excerpt,
-                            now=now,
-                        )
-                        cf.drain_caretaker_answer_wakes(self.state_dir, engine=self.engine, now=now)
-                        with self.lock:
-                            self.queue.pop(item.key, None)
-                        return None, None, True
-                except Exception as err:
-                    self._audit("caretaker.answer_wake_error", item.repo, {"caretaker": ct_name, "key": item.key, "error": _one_line("%s: %s" % (type(err).__name__, err), 200)})
         if (account and sender == account) or (not account and self._fleet_login(item.sender)):
             return None, None, False   # the Chief of Staff's own comment (its account here, else any fleet login): never routed
         why = None

@@ -4131,8 +4131,19 @@ def _match_floor_session(record, sessions, claimed=()):
         return None, None, "ambiguous"
     return key, row, "matched"
 
-def floor_watch_sync(state_dir, records, engine=None):
+def floor_watch_sync(state_dir, records, engine=None, now=None):
     """Read the Floor controller's sessions (the source of truth for backend=floor): audit `cloud.stopped` once for a finished session and add a virtual record for a session no local file holds. Never raises: an offline pass is not broken by it."""
+    now_s = int(time.time() if now is None else now)
+    # Ensure every tracked Floor Caretaker record is included on every pass, even if read_records_bounded capped at 50.
+    seen_workers = {str(r.get("worker") or "") for r in records if isinstance(r, dict)}
+    try:
+        for disk_rec in D["list_records"](state_dir):
+            wname = str(disk_rec.get("worker") or "") if isinstance(disk_rec, dict) else ""
+            if is_floor_caretaker(disk_rec) and wname and wname not in seen_workers:
+                records.append(disk_rec)
+                seen_workers.add(wname)
+    except Exception:
+        pass
     list_truncated = False
     try:
         held = transport()
@@ -4140,11 +4151,12 @@ def floor_watch_sync(state_dir, records, engine=None):
         if sessions is None and not hasattr(held, "_state"):
             sessions = D["H"]["floor_live_sessions"]()   # no session map (HTTP): the controller's session list ({} on an error); each record is also observed below
         if not isinstance(sessions, dict):
+            _LAST_WATCH_SYNC[str(state_dir)] = {"records": list(records), "read_ok": False, "at": now_s}
             return records
         list_truncated = bool(getattr(sessions, "truncated", False))
         sessions = {k: v for k, v in sessions.items() if isinstance(v, dict)}
     except Exception as err:
-        _LAST_WATCH_SYNC[str(state_dir)] = {"records": list(records), "read_ok": False, "at": int(time.time())}
+        _LAST_WATCH_SYNC[str(state_dir)] = {"records": list(records), "read_ok": False, "at": now_s}
         if isinstance(err, _stayed_name("Refusal")):
             env = env_of()
             if not any((env.get(k) or "").strip() for k in ("CW_FLOOR_URL", "CW_FLOOR_QUEUE_URL", "CW_FLOOR_BLOB_URL", "CW_FLOOR_TRANSPORT")):
@@ -4171,7 +4183,8 @@ def floor_watch_sync(state_dir, records, engine=None):
         for kid in (record.get("work_id"), record.get("session")):
             if kid:
                 known.add(kid)
-        if is_exec_http(record):
+        is_exec = is_exec_http(record)
+        if is_exec and not is_floor_caretaker(record):
             continue
         worker_label = scrub(record.get("worker"), 40)
         log_key = (sdir_key, str(record.get("worker") or record.get("session") or ""))
@@ -4220,6 +4233,8 @@ def floor_watch_sync(state_dir, records, engine=None):
             if _not_author(record.get("mode"), record.get("agent")): record["stopped_audited"] = True
             live_rows.append(_live_row(record, found, s_state))
             continue
+        if is_exec:
+            continue   # workspec.v1 terminal receipts are owned by exec_supervisor_tick; only live state is read here
         if getattr(engine, "audit", None) and not record.get("stopped_audited"):
             try:
                 engine.audit.append(engine.actor, "cloud.stopped", record["worker"], {"exit": 0 if s_state != "failed" else 1, "reason": s_state, "runtime_id": record.get("runtime_id"), "backend": "floor"})
@@ -4267,7 +4282,7 @@ def floor_watch_sync(state_dir, records, engine=None):
             elif not _not_author(found.get("mode"), found.get("agent")):
                 live_rows.append(_live_row(records[-1], found, v_state))
     _write_floor_live(state_dir, {"sessions": live_rows})
-    _LAST_WATCH_SYNC[str(state_dir)] = {"records": list(records), "read_ok": True, "at": int(time.time())}
+    _LAST_WATCH_SYNC[str(state_dir)] = {"records": list(records), "read_ok": True, "at": now_s}
     return records
 
 
@@ -4379,7 +4394,11 @@ def record_caretaker_answer_wake(state_dir, *, caretaker, repo, number, question
         rec = find_floor_caretaker_record(state_dir, caretaker)
         if rec is None:
             return False
-        excerpt = _one_line_text(str(body or ""))[:1200]
+        raw_excerpt = _one_line_text(str(body or ""))
+        if len(raw_excerpt) > 1200:
+            excerpt = raw_excerpt[:1200] + " [truncated — see GitHub comment for full text]"
+        else:
+            excerpt = raw_excerpt
         msg = (
             "[owner-answer] %s#%d (comment %s by @%s): %s"
             % (str(repo), int(number), str(comment_id), str(sender or "owner"), excerpt)
@@ -4518,26 +4537,85 @@ def _save_caretaker_health_state(state_dir, doc):
         pass
 
 
+def caretaker_answer_wake_decisions(state_dir, now):
+    """Surface any pending Caretaker owner-answer wake undelivered for >= 10 minutes as a
+    visible `tier='human'` decision entry (with GitHub comment link); disappears automatically
+    once delivered. Also surfaces if the wake store file itself is unreadable."""
+    if not state_dir:
+        return []
+    path = os.path.join(str(state_dir), CARETAKER_ANSWER_WAKES_FILE)
+    if not os.path.exists(path):
+        return []
+    now_s = int(now)
+    try:
+        doc = _caretaker_wakes_load(state_dir)
+    except Exception as err:
+        return [{
+            "id": "caretaker-answer-wakes:corrupt",
+            "title": "Caretaker answer queue is unreadable",
+            "headline": "Caretaker owner-answer queue (%s) could not be read (%s) — check state directory before acting" % (CARETAKER_ANSWER_WAKES_FILE, scrub(err, 100)),
+            "ask": None,
+            "repo": None,
+            "agent": "switchboard",
+            "kind": "caretaker-answer-undelivered",
+            "since": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_s)),
+            "tier": "human",
+        }]
+    out = []
+    for ckey, entry in sorted((doc.get("pending") or {}).items()):
+        if not isinstance(entry, dict):
+            continue
+        queued_at = int(entry.get("queued_at") or now_s)
+        if now_s - queued_at < CARETAKER_READ_GRACE_S:
+            continue
+        ct = str(entry.get("caretaker") or "caretaker")
+        repo = str(entry.get("repo") or "").strip() or None
+        num = entry.get("number")
+        ask = num if isinstance(num, int) and not isinstance(num, bool) else None
+        cid = str(entry.get("comment_id") or "").strip()
+        err = scrub(entry.get("last_error") or "delivery pending", 100)
+        link = ("https://github.com/%s/issues/%d#issuecomment-%s" % (repo, ask, cid)) if (repo and ask and cid) else (repo or "")
+        out.append({
+            "id": "caretaker-answer-undelivered:%s" % ckey,
+            "title": "Your answer has not reached %s" % ct,
+            "headline": "Your answer has not reached Caretaker %s (%s) — %s" % (ct, err, link),
+            "ask": ask,
+            "repo": repo,
+            "agent": ct,
+            "kind": "caretaker-answer-undelivered",
+            "since": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(queued_at)),
+            "tier": "human",
+        })
+    return out
+
+
 def caretaker_health_decisions(state_dir, now, *, retired=None, engine=None, watch_records=None, watch_read_ok=None):
     """Pass live in-memory `floor_watch_sync` Caretaker state + error_code + exec_deadline_epoch_s
     straight to compiled Lean `exec.caretaker_health_step` (zero Python classification).
 
+    Treats missing watch state OR state older than 10m (`now - at > 600`) as not readable.
     Persists `read_failed_since`, `backoff_since`, and first-observed `since` per `(caretaker, action)`
     across restarts in `caretaker-health-state.json`.
     """
     if not state_dir:
         return []
+    now_s = int(now)
     snap = _LAST_WATCH_SYNC.get(str(state_dir))
     if watch_records is not None:
         records = list(watch_records)
         global_read_ok = True if watch_read_ok is None else bool(watch_read_ok)
     elif isinstance(snap, dict):
         records = list(snap.get("records") or [])
-        global_read_ok = bool(snap.get("read_ok"))
+        snap_at = int(snap.get("at") or 0)
+        stale = (snap_at <= 0) or ((now_s - snap_at) > CARETAKER_READ_GRACE_S)
+        global_read_ok = bool(snap.get("read_ok")) and not stale
     else:
-        return []
+        try:
+            records = D["list_records"](state_dir)
+        except Exception:
+            return []
+        global_read_ok = False
     retired_set = set(retired or ())
-    now_s = int(now)
     hstate = _load_caretaker_health_state(state_dir)
     hstate_changed = False
     out = []

@@ -3,22 +3,26 @@
 Covers all requirements and CoS review points:
 1. Decision labeled `<user>:awaiting-user` signed by a cloud Caretaker appears in the owner's
    Decisions list (`tier='human'`) under the Caretaker's own name (`agent=ct-widget-api`), without cos.
-2. Only an UNSIGNED comment by the owner's account on an open awaiting-user question of that Caretaker
-   triggers ONE durable wake PER COMMENT (so clarification + follow-up answer both wake, while
-   duplicate webhooks / restarts never double-wake; signed agent comments never count).
-3. Wake is sent over the Caretaker's OWN queue (`floor_queue_url`), with fixed `(seq, key)` across
-   `ack_timeout` retries, sent outside the file lock with growing backoff, never falling back to cos.
-4. Caretaker health uses the live in-memory `floor_watch_sync` result (never stale disk state),
-   passes raw Floor values straight to compiled Lean `exec.caretaker_health_step` (including
-   `exec_deadline_epoch_s`), handles total Floor read failure (silent 10m -> 'cannot tell'),
-   backoff (>30m), `blocked` with open question, and preserves first-observed `since` across passes.
-5. Runs cleanly with a foreign `tools` package on `sys.path[0]`.
+2. Owner's unsigned comment on an open awaiting-user question of a Caretaker is intercepted in
+   `GitHubHub._route` BEFORE `route_of`, so even when a running lane owns the issue/charter,
+   the lane gets nothing and the Caretaker gets ONE durable wake PER COMMENT over its own queue.
+3. Save errors keep the comment queued (never dropped, never routed to a lane or cos); undelivered
+   answers surface a visible `tier='human'` decision ("Your answer has not reached ...") with link
+   after 10m and clear automatically on delivery; >1200-char answers carry a truncation note.
+4. `workspec.v1` Caretakers (`exec_transport='queue'`, role=`caretaker` with delegation rights)
+   are read on every `floor_watch_sync` pass (even when >50 other records cap the list), passed
+   raw to compiled Lean `exec.caretaker_health_step`, and stale `at` (>10m) or missing/non-map
+   watch state is treated as unreadable -> silent 10m -> 'cannot tell'.
+5. End-to-end `workspec.v1` launch (`_launch_floor_exec_http(..., exec_mode='queue')` with role
+   `caretaker`) writes the tracked record with `exec_transport='queue'`, `mode='orchestrator'`,
+   `floor_queue_url`, and `exec_deadline_epoch_s`, then real `floor_watch_sync` + owner answer
+   via `hub._route` wakes it over that exact queue.
+6. Runs cleanly with a foreign `tools` package on `sys.path[0]`.
 """
 from __future__ import annotations
 
 import importlib.machinery
 import importlib.util
-import json
 import sys
 import tempfile
 import types
@@ -53,10 +57,12 @@ class TestCaretakerDirectToOwner(unittest.TestCase):
         self.cf._LAST_WATCH_SYNC.clear()
 
     def _make_caretaker_record(self, state: Path, name: str = "ct-widget-api", **overrides) -> dict:
-        # Note: deliberately NO floor_state on disk by default (just like real production launch records!)
+        # Realistic workspec.v1 Caretaker record on disk (exec_transport="queue", NO floor_state on disk!)
         rec = {
             "worker": name,
             "backend": "floor",
+            "exec_transport": "queue",
+            "exec_role": "caretaker",
             "mode": "orchestrator",
             "agent": "caretaker",
             "work_id": f"wrk_{name}",
@@ -113,16 +119,16 @@ class TestCaretakerDirectToOwner(unittest.TestCase):
             self.assertEqual(items[0]["ask"], 77)
             self.assertIsNone(items[0]["raised_by"])
 
-            # Blocked Caretaker observed via real floor_watch_sync is healthy while its question is open
+            # Blocked workspec.v1 Caretaker observed via real floor_watch_sync is healthy while its question is open
             class _LiveTransport:
                 def _state(self):
                     return {"sessions": {"wrk_ct-widget-api": {"state": "blocked", "worker": "ct-widget-api", "repo": "acme-org/widget-service"}}}
 
             with mock.patch.object(cf, "transport", return_value=_LiveTransport()):
-                cf.floor_watch_sync(state, [dict(rec)])
+                cf.floor_watch_sync(state, [dict(rec)], now=2000.0)
             self.assertEqual(cf.caretaker_health_decisions(state, 2000.0), [])
 
-    def test_02_owner_answer_per_comment_own_queue_stable_seq_key_backoff_and_foreign_tools(self) -> None:
+    def test_02_route_before_lane_owner_own_queue_per_comment_undelivered_10m_save_error_and_truncation(self) -> None:
         sb = self.sb
         cf = self.cf
         with tempfile.TemporaryDirectory() as td:
@@ -199,14 +205,26 @@ class TestCaretakerDirectToOwner(unittest.TestCase):
                     2001.0,
                 )
                 self.assertIsNotNone(c1)
+                discovery = types.SimpleNamespace(agents={"running-lane": {"pane": "p1"}}, problems=[])
 
                 with mock.patch.object(cf, "TRANSPORT", _QueueBoundTransport("https://acct.queue.core.windows.net/main-q")), \
                      mock.patch.object(cf, "floor_who", return_value="acme-caller"), \
-                     mock.patch.object(cf, "_wait_ack", side_effect=lambda *a, **kw: None if ack_mode[0] == "timeout" else "delivered"):
-                    # First attempt hits ack_timeout -> stays pending, backoff scheduled, NEVER routes to cos
-                    owner, routed_by, dropped = hub._chief_route(c1, {}, 2001.0)
-                    self.assertIsNone(owner)
-                    self.assertTrue(dropped)
+                     mock.patch.object(cf, "_wait_ack", side_effect=lambda *a, **kw: None if ack_mode[0] == "timeout" else "delivered"), \
+                     mock.patch.object(hub, "route_of", return_value=("running-lane", "issue")) as m_route_of:
+
+                    # Gap 3: if saving fails on first pass, comment STAYS in hub.queue (never dropped, never sent to lane!)
+                    hub.queue[c1.key] = c1
+                    with mock.patch.object(cf, "record_caretaker_answer_wake", side_effect=OSError("disk full")):
+                        hub._route(c1, discovery, 2000.0)
+                    self.assertIn(c1.key, hub.queue)
+                    self.assertEqual(m_route_of.call_count, 0)
+                    self.assertEqual(len(hub._routed_batch), 0)
+
+                    # Gap 2: normal _route intercepts BEFORE route_of even though running-lane owns issue 77!
+                    hub._route(c1, discovery, 2001.0)
+                    self.assertEqual(m_route_of.call_count, 0)
+                    self.assertEqual(len(hub._routed_batch), 0)
+                    self.assertNotIn(c1.key, hub.queue)
                     self.assertEqual(len(calls), 1)
                     self.assertEqual(calls[0][0], ct_queue)
                     first_seq, first_key = calls[0][2], calls[0][3]
@@ -216,28 +234,38 @@ class TestCaretakerDirectToOwner(unittest.TestCase):
                     self.assertEqual(r_early, {"delivered": 0, "failed": 0, "deferred": 1})
                     self.assertEqual(len(calls), 1)
 
-                    # Retry after backoff window -> reuses EXACT SAME (seq, key)!
+                    # Gap 3: still undelivered at t=2601 (10m) -> visible human decision with GitHub link!
+                    self.assertEqual(cf.caretaker_answer_wake_decisions(state, 2500.0), [])
+                    undel = cf.caretaker_answer_wake_decisions(state, 2601.0)
+                    self.assertEqual(len(undel), 1)
+                    self.assertEqual(undel[0]["tier"], "human")
+                    self.assertIn("Your answer has not reached", undel[0]["headline"])
+                    self.assertIn("https://github.com/acme-org/widget-service/issues/77#issuecomment-9002", undel[0]["headline"])
+
+                    # Retry after backoff window -> reuses EXACT SAME (seq, key) and clears undelivered decision!
                     ack_mode[0] = "ok"
-                    r_ok = cf.drain_caretaker_answer_wakes(state, now=2020.0)
+                    r_ok = cf.drain_caretaker_answer_wakes(state, now=2610.0)
                     self.assertEqual(r_ok, {"delivered": 1, "failed": 0, "deferred": 0})
                     self.assertEqual(len(calls), 2)
                     self.assertEqual((calls[1][2], calls[1][3]), (first_seq, first_key))
+                    self.assertEqual(cf.caretaker_answer_wake_decisions(state, 2615.0), [])
 
                     # Duplicate replay of comment 9002 -> 0 extra wakes
-                    hub._chief_route(c1, {}, 2025.0)
+                    hub._route(c1, discovery, 2620.0)
                     self.assertEqual(len(calls), 2)
 
-                    # Point 4: second owner comment 9003 (real answer after clarification) DOES wake ONCE!
+                    # Second owner comment 9003 (>1200 chars) -> wakes ONCE with truncation notice!
+                    long_body = "Approved: " + ("x" * 1300)
                     c2 = sb._comment_item(
                         "acme-org/widget-service",
-                        {"id": 9003, "user": {"login": "owner-login"}, "body": "Yes, approved for 24h."},
+                        {"id": 9003, "user": {"login": "owner-login"}, "body": long_body},
                         {"number": 77, "user": {"login": "owner-login"}, "body": "<!-- fleet-switchboard:from=ct-widget-api -->"},
-                        2030.0,
+                        2630.0,
                     )
-                    hub._chief_route(c2, {}, 2030.0)
+                    hub._route(c2, discovery, 2630.0)
                     self.assertEqual(len(calls), 3)
                     self.assertEqual(calls[2][2], first_seq + 1)
-                    self.assertIn("Yes, approved for 24h.", calls[2][4])
+                    self.assertIn("[truncated", calls[2][4])
             finally:
                 sys.path[:] = saved_path
                 for k in list(sys.modules):
@@ -245,12 +273,12 @@ class TestCaretakerDirectToOwner(unittest.TestCase):
                         sys.modules.pop(k, None)
                 sys.modules.update(saved_tools)
 
-    def test_03_real_floor_watch_sync_live_states_total_read_failure_deadline_and_stable_since(self) -> None:
-        """Point 1, 6, 8: through REAL floor_watch_sync (no hand-written floor_state on disk!):
-        - running & sleeping stay healthy past 10m (NOT 'cannot tell')
-        - failed+oom -> dead; failed+deadline_exceeded -> time over; running past exec_deadline_epoch_s -> time over
-        - total Floor read failure -> silent 10m, then 'cannot tell' (stale prior state never counts as current)
-        - stable `since` across passes."""
+    def test_03_workspec_v1_floor_watch_sync_live_states_stale_at_non_map_and_cap_bypass(self) -> None:
+        """Gaps 1 & 4: workspec.v1 Caretakers (exec_transport='queue') through REAL floor_watch_sync:
+        - NOT skipped by is_exec_http guard
+        - running & sleeping healthy, dead/time-over/past-deadline detected, done/retired silent
+        - Caretaker included on every pass even when input `records` was capped before it (>50 records)
+        - stale `at` (>10m) or non-map `sessions` -> treated as unreadable -> 'cannot tell' after 10m."""
         cf = self.cf
         with tempfile.TemporaryDirectory() as td:
             state = Path(td)
@@ -261,7 +289,8 @@ class TestCaretakerDirectToOwner(unittest.TestCase):
             r_past = self._make_caretaker_record(state, "ct-past-dl", exec_deadline_epoch_s=2500)
             r_done = self._make_caretaker_record(state, "ct-done", exec_deadline_epoch_s=9000)
             r_ret = self._make_caretaker_record(state, "ct-ret", exec_deadline_epoch_s=9000)
-            base_recs = [r_run, r_slp, r_dead, r_over, r_past, r_done, r_ret]
+            # Simulate read_records_bounded capping at 50 by omitting r_run and r_dead from the passed list!
+            partial_recs = [dict(r_slp), dict(r_over), dict(r_past), dict(r_done), dict(r_ret)]
 
             sessions_doc = {
                 "wrk_ct-run": {"state": "running", "worker": "ct-run", "repo": "acme-org/widget-service"},
@@ -278,7 +307,7 @@ class TestCaretakerDirectToOwner(unittest.TestCase):
                     return {"sessions": sessions_doc}
 
             with mock.patch.object(cf, "transport", return_value=_LiveTr()):
-                cf.floor_watch_sync(state, [dict(r) for r in base_recs])
+                cf.floor_watch_sync(state, partial_recs, now=3000.0)
 
             decs1 = cf.caretaker_health_decisions(state, 3000.0, retired={"ct-ret"})
             by1 = {d["agent"]: d for d in decs1}
@@ -286,34 +315,38 @@ class TestCaretakerDirectToOwner(unittest.TestCase):
             self.assertNotIn("ct-sleep", by1)
             self.assertNotIn("ct-done", by1)
             self.assertNotIn("ct-ret", by1)
+            # Even though ct-dead was omitted from partial_recs, floor_watch_sync read it from disk and caught it!
             self.assertEqual(by1["ct-dead"]["kind"], "caretaker-dead")
             self.assertEqual(by1["ct-over"]["kind"], "caretaker-time-over")
             self.assertEqual(by1["ct-past-dl"]["kind"], "caretaker-time-over")
             dead_since_1 = by1["ct-dead"]["since"]
 
-            # 20 minutes later (t=4200): running & sleeping STILL healthy (NOT 'cannot tell'), and dead `since` stays fixed!
-            decs2 = cf.caretaker_health_decisions(state, 4200.0, retired={"ct-ret"})
+            # Fresh watch at t=3500: running & sleeping STILL healthy, dead `since` stays fixed
+            with mock.patch.object(cf, "transport", return_value=_LiveTr()):
+                cf.floor_watch_sync(state, [dict(r_slp)], now=3500.0)
+            decs2 = cf.caretaker_health_decisions(state, 3550.0, retired={"ct-ret"})
             by2 = {d["agent"]: d for d in decs2}
             self.assertNotIn("ct-run", by2)
             self.assertNotIn("ct-sleep", by2)
             self.assertEqual(by2["ct-dead"]["since"], dead_since_1)
 
-            # Total Floor read failure via real floor_watch_sync -> silent at t=5000, 'cannot tell' at t=5600
-            class _FailTr:
+            # Gap 4: watch stops updating -> at t=4101 (>10m after at=3500), stale state counts as NOT readable (starts 10m grace),
+            # then at t=4701 -> 'cannot tell'!
+            self.assertEqual(cf.caretaker_health_decisions(state, 4101.0, retired={"ct-ret"}), [])
+            decs_stale = cf.caretaker_health_decisions(state, 4701.0, retired={"ct-ret"})
+            by_stale = {d["agent"]: d for d in decs_stale}
+            self.assertEqual(by_stale["ct-run"]["kind"], "caretaker-unknown")
+            self.assertIn("cannot tell", by_stale["ct-run"]["headline"].lower())
+            self.assertNotIn("ct-ret", by_stale)
+
+            # Gap 4: non-map `sessions` also records read_ok=False (never leaves stale good state)
+            class _NonMapTr:
                 def _state(self):
-                    raise cf.FloorError("network_down", status=503)
+                    return {"sessions": None}
 
-            with mock.patch.object(cf, "transport", return_value=_FailTr()):
-                cf.floor_watch_sync(state, [dict(r) for r in base_recs])
-
-            decs_fail_0 = cf.caretaker_health_decisions(state, 5000.0, retired={"ct-ret"})
-            self.assertEqual(decs_fail_0, [])  # silent for first 10 minutes!
-
-            decs_fail_10m = cf.caretaker_health_decisions(state, 5600.0, retired={"ct-ret"})
-            by_fail = {d["agent"]: d for d in decs_fail_10m}
-            self.assertEqual(by_fail["ct-run"]["kind"], "caretaker-unknown")
-            self.assertIn("cannot tell", by_fail["ct-run"]["headline"].lower())
-            self.assertNotIn("ct-ret", by_fail)
+            with mock.patch.object(cf, "transport", return_value=_NonMapTr()):
+                cf.floor_watch_sync(state, [dict(r_run)], now=5000.0)
+            self.assertFalse(cf._LAST_WATCH_SYNC[str(state)]["read_ok"])
 
     def test_04_service_restart_between_question_and_answer_delivers_exactly_one_wake(self) -> None:
         sb = self.sb
@@ -361,45 +394,52 @@ class TestCaretakerDirectToOwner(unittest.TestCase):
                 {"number": 88, "user": {"login": "owner-login"}, "body": issue_payload["body"]},
                 2105.0,
             )
+            discovery = types.SimpleNamespace(agents={}, problems=[])
             with mock.patch.object(cf, "TRANSPORT", _QTr()), \
                  mock.patch.object(cf, "floor_who", return_value="acme-caller"), \
                  mock.patch.object(cf, "_wait_ack", return_value="delivered"):
-                _, _, dropped = hub2._chief_route(ans, {}, 2105.0)
-                self.assertTrue(dropped)
+                hub2._route(ans, discovery, 2105.0)
                 self.assertEqual(len(calls), 1)
 
                 # Another restart + duplicate replay of comment 9101 -> still strictly 1 wake
                 hub3 = sb.GitHubHub(cfg, state, sb.AuditLog(state / "audit.jsonl"), now=lambda: 2200.0)
                 hub3.note_awaiting_issue("acme-org/widget-service", issue_payload, when=2200.0)
-                hub3._chief_route(ans, {}, 2205.0)
+                hub3._route(ans, discovery, 2205.0)
                 self.assertEqual(len(calls), 1)
 
-    def test_05_launch_floor_writes_caretaker_record_with_queue_and_deadline_end_to_end_to_wake(self) -> None:
-        """CoS point 3: real `cloud_floor.launch_floor` writes the tracked Caretaker record on disk
-        with `mode=orchestrator`, `floor_queue_url`, and `exec_deadline_epoch_s`, then real
-        `floor_watch_sync` + owner answer wakes it over that exact queue."""
+    def test_05_real_workspec_v1_caretaker_launch_to_watch_sync_to_wake(self) -> None:
+        """Gap 1: REAL `workspec.v1` Caretaker launch (`_launch_floor_exec_http(..., exec_mode='queue')`
+        with catalog role `caretaker` having delegation/worker rights) writes tracked record on disk
+        with `exec_transport='queue'`, `mode='orchestrator'`, `floor_queue_url`, and `exec_deadline_epoch_s`,
+        then real `floor_watch_sync` + `caretaker_health_decisions` + owner answer via `hub._route` wakes
+        it over `ct_queue`."""
         sb = self.sb
         cf = self.cf
         with tempfile.TemporaryDirectory() as td:
             state = Path(td)
             ct_queue = "https://acct.queue.core.windows.net/caretaker-q"
-            brief_file = state / "brief.md"
-            brief_file.write_text("Watch acme-org/widget-service and raise decisions to owner.\n", encoding="utf-8")
-
             sent_msgs: list[tuple[str, str, int, str]] = []
+            submitted_specs: list[dict] = []
 
-            class _LaunchAndWakeTransport:
+            class _FakeExecTransport:
+                def submit_admission(self, spec):
+                    submitted_specs.append(spec)
+                    return {
+                        "status": "admitted",
+                        "work_id": "wrk_ct_workspec_v1",
+                        "spec_sha256": spec.get("spec_sha256") or "",
+                        "idempotency_key": spec.get("idempotency_key") or "",
+                    }
+
+            class _WatchAndWakeTransport:
                 def __init__(self, qurl: str):
                     self.qurl = qurl
 
                 def for_queue(self, qurl: str):
-                    return _LaunchAndWakeTransport(qurl)
-
-                def submit(self, who, key, payload):
-                    return {"id": "sub_1", "work_id": "wrk_ct_launched", "session_id": "ct-24-widget"}
+                    return _WatchAndWakeTransport(qurl)
 
                 def _state(self):
-                    return {"sessions": {"wrk_ct_launched": {"state": "sleeping", "worker": "ct-24-widget", "repo": "acme-org/widget-service"}}}
+                    return {"sessions": {"wrk_ct_workspec_v1": {"state": "sleeping", "worker": "ct-24-widget", "repo": "acme-org/widget-service"}}}
 
                 def message(self, who, work_id, key, seq, text):
                     if self.qurl != ct_queue:
@@ -425,56 +465,74 @@ class TestCaretakerDirectToOwner(unittest.TestCase):
             )
             args = types.SimpleNamespace(
                 name="ct-24-widget",
+                role="caretaker",
                 agent="caretaker",
                 issue=24,
                 base="main",
-                brief_file=str(brief_file),
-                brief_from_issue=False,
-                check=False,
                 preview=False,
                 idle=None,
                 hard=None,
                 reports_to=None,
                 shape=None,
                 charter=None,
-                role=None,
                 pr_label=None,
                 priority_class="production",
+                objective_check_cmd=None,
+                objective_check_files=None,
+                objective_check_timeout=None,
+                objective_check_red_evidence=None,
                 mandate_id=None,
                 grant_version=None,
                 mandate_repo=None,
             )
-
-            env_patch = {
+            env_map = {
+                "CW_FLOOR_EXEC_QUEUE": "1",
                 "CW_FLOOR_QUEUE_URL": ct_queue,
-                "CW_FLOOR_EXEC_HTTP": "",
-                "CW_FLOOR_EXEC_QUEUE": "",
+                "CW_FLOOR_EXEC_OWNER": "acme-owner",
+                "CW_FLOOR_EXEC_CALLER_ID": "caller-caretaker-q",
+                "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-laptop-main",
+                "CW_FLOOR_ENVIRONMENT": "production",
             }
-            with mock.patch.dict(cf.os.environ, env_patch, clear=False), \
-                 mock.patch.object(cf, "env_of", return_value=dict(cf.os.environ, **env_patch)), \
-                 mock.patch.object(cf, "TRANSPORT", _LaunchAndWakeTransport("https://acct.queue.core.windows.net/main-q")), \
+            with mock.patch.object(cf, "env_of", return_value=env_map), \
+                 mock.patch.object(cf, "_exec_supervisor_identity", return_value=("acme-owner", "sup-laptop-main")), \
+                 mock.patch.object(cf, "_verify_exec_kernel", return_value=None), \
+                 mock.patch("fleetkit.exec_client.floor_adapter.build_exec_transport", return_value=_FakeExecTransport()), \
+                 mock.patch.object(cf, "TRANSPORT", _WatchAndWakeTransport("https://acct.queue.core.windows.net/main-q")), \
                  mock.patch.object(cf, "floor_who", return_value="acme-caller"), \
-                 mock.patch.object(cf, "_wait_ack", return_value="delivered"), \
-                 mock.patch.object(cf, "submit_work", return_value={"work_id": "wrk_ct_launched", "session_id": "ct-24-widget"}), \
-                 mock.patch.object(cf, "check_floor_admission", return_value=None), \
-                 mock.patch.object(cf, "check_priority_tier", return_value="production"), \
-                 mock.patch.object(self.cw, "check_allowed", return_value=None), \
-                 mock.patch.object(self.cw, "_registry_note", return_value=None), \
-                 mock.patch.dict(cf.D["H"], {"build_engine": lambda runner, now, actor: (eng, state, cfg), "uses_spire_land": lambda c, r: False}):
-                rc = cf.launch_floor(args, None, lambda: 2000.0, lambda s: None, "acme-org/widget-service", "main", None)
+                 mock.patch.object(cf, "_wait_ack", return_value="delivered"):
+                rc = cf._launch_floor_exec_http(
+                    args,
+                    eng,
+                    state,
+                    cfg,
+                    lambda: 2000.0,
+                    "acme-org/widget-service",
+                    "main",
+                    "main",
+                    "acme-caller",
+                    "ses_ct_24",
+                    None,
+                    "Watch acme-org/widget-service and delegate worker jobs.",
+                    "production",
+                    exec_mode="queue",
+                )
                 self.assertEqual(rc, 0)
+                self.assertEqual(len(submitted_specs), 1)
+                self.assertTrue(submitted_specs[0]["authority"]["delegation"]["allowed"])
 
                 rec = self.cw.load_record(state, "ct-24-widget")
                 self.assertIsNotNone(rec)
+                self.assertEqual(rec["exec_transport"], "queue")
+                self.assertEqual(rec["exec_role"], "caretaker")
                 self.assertTrue(cf.is_floor_caretaker(rec))
                 self.assertEqual(rec["floor_queue_url"], ct_queue)
                 self.assertGreater(rec["exec_deadline_epoch_s"], 2000)
 
-                # Real floor_watch_sync + Lean health check -> healthy
-                cf.floor_watch_sync(state, [dict(rec)])
+                # Real floor_watch_sync reads the workspec.v1 Caretaker (NOT skipped!) -> healthy
+                cf.floor_watch_sync(state, [dict(rec)], now=2010.0)
                 self.assertEqual(cf.caretaker_health_decisions(state, 2010.0), [])
 
-                # Owner answers an open question -> wakes launched Caretaker over ct_queue
+                # Owner answers an open question -> hub._route wakes workspec.v1 Caretaker over ct_queue
                 hub = sb.GitHubHub(cfg, state, audit, now=lambda: 2020.0)
                 hub.note_awaiting_issue(
                     "acme-org/widget-service",
@@ -494,11 +552,10 @@ class TestCaretakerDirectToOwner(unittest.TestCase):
                     {"number": 99, "user": {"login": "owner-login"}, "body": "<!-- fleet-switchboard:from=ct-24-widget -->"},
                     2020.0,
                 )
-                _, _, dropped = hub._chief_route(ans, {}, 2020.0)
-                self.assertTrue(dropped)
+                hub._route(ans, types.SimpleNamespace(agents={}, problems=[]), 2020.0)
                 self.assertEqual(len(sent_msgs), 1)
                 self.assertEqual(sent_msgs[0][0], ct_queue)
-                self.assertEqual(sent_msgs[0][1], "wrk_ct_launched")
+                self.assertEqual(sent_msgs[0][1], "wrk_ct_workspec_v1")
 
 
 if __name__ == "__main__":
