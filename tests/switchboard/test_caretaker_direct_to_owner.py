@@ -132,7 +132,7 @@ class TestCaretakerDirectToOwner(unittest.TestCase):
                     awaiting_label="owner:awaiting-user",
                     awaiting_cos_label="owner:awaiting-cos",
                     github_repos=["acme-org/widget-service"],
-                    gh_users={"acme-org": "owner-login"},
+                    gh_users={"acme-org/*": "owner-login"},
                 )
                 audit = sb.AuditLog(state / "audit.jsonl")
                 hub = sb.GitHubHub(cfg, state, audit, now=lambda: 2000.0)
@@ -295,6 +295,64 @@ class TestCaretakerDirectToOwner(unittest.TestCase):
             self.assertEqual(by3["ct-backoff"]["kind"], "caretaker-backoff")
             self.assertIn("backoff over 30m", by3["ct-backoff"]["headline"])
             self.assertNotIn("dead", by3["ct-backoff"]["headline"].lower())
+
+    def test_04_service_restart_between_question_and_answer_delivers_exactly_one_wake(self) -> None:
+        """CoS 18:46Z: service restarts between question raised and owner's answer -> brand-new GitHubHub
+        re-reads open awaiting-user issue on startup, owner answers, exactly ONE wake is delivered."""
+        sb = self.sb
+        cf = self.cf
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            self._make_caretaker_record(state, "ct-widget-api", floor_state="sleeping")
+            cfg = dict(
+                sb.DEFAULTS,
+                awaiting_label="owner:awaiting-user",
+                awaiting_cos_label="owner:awaiting-cos",
+                github_repos=["acme-org/widget-service"],
+                gh_users={"acme-org/*": "owner-login"},
+            )
+            issue_payload = {
+                "number": 88,
+                "title": "Decision across restart",
+                "state": "open",
+                "labels": [{"name": "owner:awaiting-user"}],
+                "body": "## Decision required\nProceed?\n\n<!-- fleet-switchboard:from=ct-widget-api -->\n",
+                "updated_at": "2026-12-29T18:30:00Z",
+            }
+            # Service instance 1 sees the question
+            hub1 = sb.GitHubHub(cfg, state, sb.AuditLog(state / "audit.jsonl"), now=lambda: 2000.0)
+            hub1.note_awaiting_issue("acme-org/widget-service", issue_payload, when=2000.0)
+            del hub1
+
+            # Service restarts: brand-new GitHubHub instance re-ingests open awaiting-user issue
+            hub2 = sb.GitHubHub(cfg, state, sb.AuditLog(state / "audit.jsonl"), now=lambda: 2100.0)
+            hub2.note_awaiting_issue("acme-org/widget-service", issue_payload, when=2100.0)
+
+            calls: list[tuple[str, str, int, str]] = []
+
+            class _FakeTransport:
+                def message(self, who, work_id, key, seq, text):
+                    calls.append((who, work_id, seq, text))
+                    return {"id": f"msg_{seq}", "ack": "delivered"}
+
+            ans = sb._comment_item(
+                "acme-org/widget-service",
+                {"id": 9101, "user": {"login": "owner-login"}, "body": "Yes, proceed."},
+                {"number": 88, "user": {"login": "owner-login"}, "body": issue_payload["body"]},
+                2105.0,
+            )
+            with mock.patch.object(cf, "transport", return_value=_FakeTransport()), \
+                 mock.patch.object(cf, "floor_who", return_value="acme-caller"), \
+                 mock.patch.object(cf, "_wait_ack", return_value="delivered"):
+                owner, routed_by, dropped = hub2._chief_route(ans, {}, 2105.0)
+                self.assertTrue(dropped)
+                self.assertEqual(len(calls), 1)
+
+                # Another restart + replay of the same answer -> STILL exactly 1 wake total!
+                hub3 = sb.GitHubHub(cfg, state, sb.AuditLog(state / "audit.jsonl"), now=lambda: 2200.0)
+                hub3.note_awaiting_issue("acme-org/widget-service", issue_payload, when=2200.0)
+                hub3._chief_route(ans, {}, 2205.0)
+                self.assertEqual(len(calls), 1)
 
 
 if __name__ == "__main__":

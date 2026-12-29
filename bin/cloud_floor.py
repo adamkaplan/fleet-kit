@@ -4460,13 +4460,7 @@ def caretaker_health_decisions(state_dir, now, *, retired=None, engine=None):
     hstate = _load_caretaker_health_state(state_dir)
     hstate_changed = False
     out = []
-    from fleetkit.exec_client.kernel import ExecKernelClient
-    kernel = None
-    kernel_err = None
-    try:
-        kernel = ExecKernelClient()
-    except Exception as err:
-        kernel_err = err
+    from fleetkit.exec_client import kernel as _exec_kernel
     for rec in records:
         if not is_floor_caretaker(rec):
             continue
@@ -4515,9 +4509,7 @@ def caretaker_health_decisions(state_dir, now, *, retired=None, engine=None):
         ferr = scrub(raw_error, 120)
         err_part = (", %s" % ferr) if ferr else ""
         try:
-            if kernel is None:
-                raise RuntimeError(str(kernel_err or "kernel_unavailable"))
-            dec = kernel.call("exec.caretaker_health_step", {
+            dec = _exec_kernel.decide_caretaker_health({
                 "retired_on_order": bool(is_ret),
                 "read_ok": bool(read_ok),
                 "read_failed_since": int(read_failed_since),
