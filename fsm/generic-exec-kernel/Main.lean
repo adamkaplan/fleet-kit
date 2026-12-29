@@ -700,28 +700,35 @@ private def handleBoundedWaitStep (p : Json) : Except String Json := do
     ("next_check_at", Json.num dec.nextCheckAt)
   ])
 
-private def parseCaretakerObservedState : String → Except String CaretakerObservedState
-  | "active"     => pure .active
-  | "done"       => pure .done
-  | "retired"    => pure .retired
-  | "time_over"  => pure .timeOver
-  | "dead"       => pure .dead
-  | "unreadable" => pure .unreadable
-  | other        => throw s!"invalid observed state: {other}"
-
 private def caretakerHealthActionStr : CaretakerHealthAction → String
   | .none            => "none"
   | .surfaceDead     => "surface_dead"
   | .surfaceTimeOver => "surface_time_over"
+  | .surfaceBackoff  => "surface_backoff"
   | .surfaceUnknown  => "surface_unknown"
 
 private def handleCaretakerHealthStep (p : Json) : Except String Json := do
   let retiredOnOrder ← p.getObjValAs? Bool "retired_on_order"
-  let obsStr ← p.getObjValAs? String "observed"
-  let observed ← parseCaretakerObservedState obsStr
+  let readOk ← p.getObjValAs? Bool "read_ok"
+  let readFailedSince ← p.getObjValAs? Nat "read_failed_since"
+  let state ← p.getObjValAs? String "state"
+  let errorCode ← p.getObjValAs? String "error_code"
+  let now ← p.getObjValAs? Nat "now"
+  let grantDeadline ← p.getObjValAs? Nat "grant_deadline"
+  let backoffSince ← p.getObjValAs? Nat "backoff_since"
+  let readGraceSeconds ← p.getObjValAs? Nat "read_grace_seconds"
+  let backoffGraceSeconds ← p.getObjValAs? Nat "backoff_grace_seconds"
   let dec := decideCaretakerHealth {
     retiredOnOrder := retiredOnOrder
-    observed := observed
+    readOk := readOk
+    readFailedSince := readFailedSince
+    state := state
+    errorCode := errorCode
+    now := now
+    grantDeadline := grantDeadline
+    backoffSince := backoffSince
+    readGraceSeconds := readGraceSeconds
+    backoffGraceSeconds := backoffGraceSeconds
   }
   pure (Json.mkObj [
     ("action", Json.str (caretakerHealthActionStr dec.action)),
