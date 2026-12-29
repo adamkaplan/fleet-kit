@@ -147,7 +147,7 @@ class TestObjectiveCheckV1(unittest.TestCase):
         }
         self.assertTrue(is_failed_objective_check(r_fail))
         w_fail = format_exec_result_wake(r_fail, {"worker": "w-chk"})
-        self.assertIn("landed, objective open", w_fail)
+        self.assertIn("landed, objective missed", w_fail)
         self.assertIn("objective check did not pass; issue stays open", w_fail)
         self.assertNotIn("objective met", w_fail)
 
@@ -155,16 +155,14 @@ class TestObjectiveCheckV1(unittest.TestCase):
         r_norun = dict(r_fail, error_code="execution_failed", result_id=compute_result_id(check_wid, 4, "failed", "d" * 64))
         self.assertTrue(is_failed_objective_check(r_norun))
         w_norun = format_exec_result_wake(r_norun, {"worker": "w-chk"})
-        self.assertIn("landed, objective open", w_norun)
-        self.assertIn("objective check could not run; issue stays open", w_norun)
+        self.assertIn("objective open, check could not run", w_norun)
         self.assertNotIn("objective met", w_norun)
 
         # 5) Linked check unclear (indeterminate) -> "landed, objective open (objective check unclear; ...)", NEVER met
         r_unc = dict(r_fail, terminal_state="indeterminate", error_code="", result_id=compute_result_id(check_wid, 5, "indeterminate", "e" * 64))
         self.assertTrue(is_failed_objective_check(r_unc))
         w_unc = format_exec_result_wake(r_unc, {"worker": "w-chk"})
-        self.assertIn("landed, objective open", w_unc)
-        self.assertIn("objective check unclear; issue stays open", w_unc)
+        self.assertIn("objective open, check could not run", w_unc)
         self.assertNotIn("objective met", w_unc)
 
     def test_four_distinct_outcomes_with_digest_and_landed_commit(self) -> None:
@@ -221,7 +219,7 @@ class TestObjectiveCheckV1(unittest.TestCase):
         r_miss = dict(r_met, terminal_state="failed", error_code="objective_failed", proof={"requirement": "verify_verdict", "satisfied": False, "evidence_sha256": "d" * 64, "landed_sha": ""})
         self.assertEqual(classify_objective_check_outcome(r_miss, rec_with_chk), "missed")
         w_miss = format_exec_result_wake(r_miss, rec_with_chk)
-        self.assertIn("missed; not repaired automatically", w_miss)
+        self.assertIn("objective missed (objective check did not pass; issue stays open", w_miss)
         self.assertIn(f"check_sha256={chk_sha}", w_miss)
         self.assertIn(f"commit={landed_sha}", w_miss)
 
@@ -230,7 +228,7 @@ class TestObjectiveCheckV1(unittest.TestCase):
             r_cnr = dict(r_miss, error_code=ec)
             self.assertEqual(classify_objective_check_outcome(r_cnr, rec_with_chk), "could_not_run")
             w_cnr = format_exec_result_wake(r_cnr, rec_with_chk)
-            self.assertIn("not a fault in the code", w_cnr)
+            self.assertIn("objective open, check could not run", w_cnr)
             self.assertIn(f"check_sha256={chk_sha}", w_cnr)
             self.assertIn(f"commit={landed_sha}", w_cnr)
 
@@ -719,6 +717,15 @@ class TestObjectiveCheckV1(unittest.TestCase):
             "closed_not_needed": "not_needed",
             "expired_orphan": "could_not_run",
         }
+        expected_headers = {
+            "met": "Floor worker wrk_vec_01:objective_check finished (done, result_id=res_c251b6860f76ee2b351f3d83); landed, objective met (for wrk_vec_01); check_sha256=unknown (local launch record missing); commit=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "open_failed": "Floor worker wrk_vec_02:objective_check finished (failed, result_id=res_86471a6208bb09116c026a4e); landed, objective missed (objective check did not pass; issue stays open; for wrk_vec_02); commit not named in the answer; check_sha256=unknown (local launch record missing); error=objective_failed",
+            "open_could_not_run": "Floor worker wrk_vec_03:objective_check finished (failed, result_id=res_2665f524b35d33ce25ce9437); objective open, check could not run (for wrk_vec_03); check_sha256=unknown (local launch record missing); error=objective_check_could_not_run",
+            "open_unauthorized_same_owner": "Floor worker wrk_vec_04:objective_check finished (failed, result_id=res_a87df33f755c651aadc05185); objective open, check could not run (for wrk_vec_04); check_sha256=unknown (local launch record missing); error=unauthorized_origin",
+            "open_unclear": "Floor worker wrk_vec_05:objective_check finished (failed, result_id=res_ba6a287f4e631c7611fec26f); objective open, check could not run (for wrk_vec_05); check_sha256=unknown (local launch record missing); error=coding_outcome_unclear",
+            "closed_not_needed": "Floor worker wrk_vec_06:objective_check objective check not needed (result_id=res_4d97825cf7e534fe6117d693); not checked, the coding job did not land (for wrk_vec_06); error=objective_check_not_needed",
+            "expired_orphan": "Floor worker wrk_vec_07:objective_check finished (failed, result_id=res_660b5aa811a61ca23efb15f9); objective open, check could not run (for wrk_vec_07); check_sha256=unknown (local launch record missing); error=objective_check_expired",
+        }
         for vec in vectors:
             rcpt = vec["receipt"]
             codec.validate_result_receipt(rcpt)
@@ -728,20 +735,43 @@ class TestObjectiveCheckV1(unittest.TestCase):
                 expected_outcomes[kind],
                 f"mismatch for vector kind={kind}",
             )
-            wake = lifecycle.format_exec_result_wake(rcpt)
-            header = wake.splitlines()[0]
-            has_commit = bool(
-                (rcpt.get("proof") or {}).get("landed_sha") or rcpt.get("resolved_rev")
-            )
-            if has_commit:
-                want_sha = (rcpt.get("proof") or {}).get("landed_sha") or rcpt.get("resolved_rev")
-                self.assertIn(f"commit={want_sha}", header, f"commit missing for kind={kind}: {header}")
-            else:
-                self.assertNotIn(
-                    "landed, objective",
-                    header.lower(),
-                    f"vector kind={kind} has no commit but header claimed landed: {header}",
-                )
+            header = lifecycle.format_exec_result_wake(rcpt).splitlines()[0]
+            self.assertEqual(header, expected_headers[kind], f"header mismatch for kind={kind}")
+
+        # Plain verify-only (passed and failed): exact unchanged header lines, no "landed" or "objective" text
+        p_wid = "wrk_" + "5" * 24
+        r_plain_done = {
+            "schema": "workspec.result.v1",
+            "work_id": p_wid,
+            "parent_work_id": "",
+            "result_id": codec.compute_result_id(p_wid, 1, "done", ""),
+            "terminal_state": "done",
+            "resolved_rev": "e" * 40,
+            "proof": {"requirement": "verify_verdict", "satisfied": True, "evidence_sha256": "", "landed_sha": ""},
+            "error_code": "",
+            "summary": "verify output",
+            "artifacts": [],
+        }
+        self.assertEqual(
+            lifecycle.format_exec_result_wake(r_plain_done).splitlines()[0],
+            f"Floor worker {p_wid} finished (done, result_id={r_plain_done['result_id']}); commit={'e' * 40}",
+        )
+        r_plain_fail = {
+            "schema": "workspec.result.v1",
+            "work_id": p_wid,
+            "parent_work_id": "",
+            "result_id": codec.compute_result_id(p_wid, 1, "failed", ""),
+            "terminal_state": "failed",
+            "resolved_rev": "e" * 40,
+            "proof": {"requirement": "verify_verdict", "satisfied": False, "evidence_sha256": "", "landed_sha": ""},
+            "error_code": "check_failed",
+            "summary": "verify output",
+            "artifacts": [],
+        }
+        self.assertEqual(
+            lifecycle.format_exec_result_wake(r_plain_fail).splitlines()[0],
+            f"Floor worker {p_wid} finished (failed, result_id={r_plain_fail['result_id']}); commit={'e' * 40}; error=check_failed",
+        )
 
     def test_bash_n_timeout_refuses_cleanly(self) -> None:
         """Point 4: subprocess.TimeoutExpired during bash -n must refuse cleanly (nothing sent)."""

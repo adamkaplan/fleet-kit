@@ -924,15 +924,13 @@ def format_exec_result_wake(
             p_wid = _safe_header_token(rcpt.get("parent_work_id") or "", 64)
             rcpt_sha = _safe_header_token(rcpt.get("check_spec_sha256") or "", 64)
             rec_sha = _safe_header_token((record or {}).get("exec_objective_check_sha256") or "", 64)
-            rec_landed = _safe_header_token((record or {}).get("exec_landed_sha") or (record or {}).get("landed_sha") or "", 64)
-            proven_landed = eff_commit or rec_landed
             # Only render objective-check text when the receipt actually belongs to an objective check
             # (an ordinary verify-only job without parent_work_id or check digest stays unchanged).
             if p_wid or rcpt_sha or rec_sha:
-                if p_wid and proven_landed:
+                if p_wid:
                     header_parts.append(f"landed, objective met (for {p_wid})")
-                elif p_wid:
-                    header_parts.append(f"objective met (for {p_wid})")
+                elif landed_sha:
+                    header_parts.append("landed, objective met")
                 else:
                     header_parts.append("objective met")
                 if rcpt_sha:
@@ -941,29 +939,46 @@ def format_exec_result_wake(
                     header_parts.append(f"check_sha256={rec_sha} (from local launch record)")
                 else:
                     header_parts.append("check_sha256=unknown (local launch record missing)")
+                if not eff_commit:
+                    header_parts.append("commit not named in the answer")
         elif is_failed_objective_check(rcpt):
             p_wid = _safe_header_token(rcpt.get("parent_work_id") or "", 64)
             rcpt_sha = _safe_header_token(rcpt.get("check_spec_sha256") or "", 64)
             rec_sha = _safe_header_token((record or {}).get("exec_objective_check_sha256") or "", 64)
-            rec_landed = _safe_header_token((record or {}).get("exec_landed_sha") or (record or {}).get("landed_sha") or "", 64)
-            proven_landed = eff_commit or rec_landed
-            phrase = objective_check_failure_phrase(rcpt)
-            if proven_landed:
-                if p_wid:
-                    header_parts.append(f"landed, objective open ({phrase}; for {p_wid})")
+            is_obj_chk = bool(
+                p_wid
+                or rcpt_sha
+                or rec_sha
+                or err in _NEGATIVE_OBJECTIVE_VERDICT_CODES
+                or err.startswith("objective_check_")
+            )
+            if is_obj_chk:
+                if _is_negative_objective_verdict(rcpt):
+                    if p_wid:
+                        header_parts.append(f"landed, objective missed (objective check did not pass; issue stays open; for {p_wid})")
+                    elif landed_sha:
+                        header_parts.append("landed, objective missed (objective check did not pass; issue stays open)")
+                    else:
+                        header_parts.append("objective missed (objective check did not pass; issue stays open)")
+                    if not eff_commit:
+                        header_parts.append("commit not named in the answer")
                 else:
-                    header_parts.append(f"landed, objective open ({phrase})")
-            else:
-                if p_wid:
-                    header_parts.append(f"not checked ({phrase}; for {p_wid})")
+                    if landed_sha:
+                        if p_wid:
+                            header_parts.append(f"landed, objective open, check could not run (for {p_wid})")
+                        else:
+                            header_parts.append("landed, objective open, check could not run")
+                    else:
+                        if p_wid:
+                            header_parts.append(f"objective open, check could not run (for {p_wid})")
+                        else:
+                            header_parts.append("objective open, check could not run")
+                if rcpt_sha:
+                    header_parts.append(f"check_sha256={rcpt_sha}")
+                elif rec_sha:
+                    header_parts.append(f"check_sha256={rec_sha} (from local launch record)")
                 else:
-                    header_parts.append(f"not checked ({phrase})")
-            if rcpt_sha:
-                header_parts.append(f"check_sha256={rcpt_sha}")
-            elif rec_sha:
-                header_parts.append(f"check_sha256={rec_sha} (from local launch record)")
-            else:
-                header_parts.append("check_sha256=unknown (local launch record missing)")
+                    header_parts.append("check_sha256=unknown (local launch record missing)")
         elif state == "cancelled" and isinstance(record, dict) and record.get("exec_cancel_reason_kind") == "approval_withdrawn":
             w_reason = _safe_header_token(record.get("exec_cancel_reason") or "", 160)
             if w_reason:
