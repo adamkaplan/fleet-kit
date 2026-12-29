@@ -173,7 +173,7 @@ class TestCloudFloorLocalOwedImport(unittest.TestCase):
                     "supervisor_generation": 1,
                     "origin": "direct",
                     "parent_work_id": wid,
-                    "client_label": "coder",
+                    "client_label": "objective_check.v1",
                     "consumed": True,
                     "acked": False,
                     "ack_disposition": "",
@@ -182,7 +182,7 @@ class TestCloudFloorLocalOwedImport(unittest.TestCase):
                     "error_code": "",
                     "summary": f"objective met on landed commit {landed[:8]}",
                     "resolved_rev": landed,
-                    "proof": {"requirement": "objective_check", "satisfied": True, "evidence_sha256": "5" * 64, "landed_sha": landed},
+                    "proof": {"requirement": "verify_verdict", "satisfied": True, "evidence_sha256": "5" * 64, "landed_sha": ""},
                     "artifacts": [],
                 }
 
