@@ -1555,7 +1555,7 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
             % (D["H"]["PROG"], obj_check_spec["spec_sha256"], obj_check_spec["coding_work_id"], scrub(obj_check_red_ev, 120)),
             file=sys.stderr,
         )
-    _rec_queue_url = (env.get("CW_FLOOR_EXEC_QUEUE_URL") or env.get("CW_FLOOR_QUEUE_URL") or "").strip()
+    _rec_queue_url = (env_of().get("CW_FLOOR_EXEC_QUEUE_URL") or env_of().get("CW_FLOOR_QUEUE_URL") or "").strip()
     record = {"worker": name, "backend": "floor", "exec_transport": exec_mode, "exec_role": role_name,
               "exec_owner": owner, "exec_supervisor_id": supervisor_id, "exec_environment": rec_env,
               "exec_idempotency_key": idem_key, "exec_spec_sha256": spec_sha256,
