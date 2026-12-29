@@ -51,9 +51,12 @@ class TestCaretakerDirectToOwner(unittest.TestCase):
             "backend": "floor",
             "mode": "orchestrator",
             "agent": "caretaker",
-            "work_id": "wrk_ct_widget_01",
-            "session": "ct-widget-api",
+            "work_id": f"wrk_{name}",
+            "session": name,
+            "runtime_id": f"floor/{name}",
+            "url": "https://floor.example.internal",
             "repo": "acme-org/widget-service",
+            "branch": "main",
             "issue": 24,
             "seq": 1,
             "floor_state": "sleeping",
@@ -72,7 +75,7 @@ class TestCaretakerDirectToOwner(unittest.TestCase):
                        github_watch=["acme-org/widget-service"])
             hub = sb.GitHubHub(cfg, state, sb.AuditLog(state / "audit.jsonl"), now=lambda: 2000.0)
             hub.awaiting_read["acme-org/widget-service"] = None
-            hub.note_awaiting(
+            hub.note_awaiting_issue(
                 "acme-org/widget-service",
                 {
                     "number": 77,
@@ -130,7 +133,7 @@ class TestCaretakerDirectToOwner(unittest.TestCase):
                 )
                 audit = sb.AuditLog(state / "audit.jsonl")
                 hub = sb.GitHubHub(cfg, state, audit, now=lambda: 2000.0)
-                hub.note_awaiting(
+                hub.note_awaiting_issue(
                     "acme-org/widget-service",
                     {
                         "number": 77,
@@ -199,7 +202,7 @@ class TestCaretakerDirectToOwner(unittest.TestCase):
                     res = cf.drain_caretaker_answer_wakes(state, now=2010.0)
                     self.assertEqual(res, {"delivered": 1, "failed": 0})
                     self.assertEqual(len(calls), 2)
-                    self.assertEqual(calls[-1][1], "wrk_ct_widget_01")
+                    self.assertEqual(calls[-1][1], "wrk_ct-widget-api")
                     self.assertIn("Yes, approved for 24h.", calls[-1][3])
 
                     wdoc2 = json.loads((state / cf.CARETAKER_ANSWER_WAKES_FILE).read_text(encoding="utf-8"))
