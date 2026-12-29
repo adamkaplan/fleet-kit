@@ -457,7 +457,8 @@ class TestCaretakerDirectToOwner(unittest.TestCase):
                  mock.patch.object(cf, "submit_work", return_value={"work_id": "wrk_ct_launched", "session_id": "ct-24-widget"}), \
                  mock.patch.object(cf, "check_floor_admission", return_value=None), \
                  mock.patch.object(cf, "check_priority_tier", return_value="production"), \
-                 mock.patch.dict(cf.D, {"check_allowed": lambda repo: None, "_registry_note": lambda *a, **kw: None}), \
+                 mock.patch.object(self.cw, "check_allowed", return_value=None), \
+                 mock.patch.object(self.cw, "_registry_note", return_value=None), \
                  mock.patch.dict(cf.D["H"], {"build_engine": lambda runner, now, actor: (eng, state, cfg), "uses_spire_land": lambda c, r: False}):
                 rc = cf.launch_floor(args, None, lambda: 2000.0, lambda s: None, "acme-org/widget-service", "main", None)
                 self.assertEqual(rc, 0)
