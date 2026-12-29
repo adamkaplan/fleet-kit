@@ -4255,6 +4255,282 @@ def floor_watch_sync(state_dir, records, engine=None):
     _write_floor_live(state_dir, {"sessions": live_rows})
     return records
 
+
+CARETAKER_ANSWER_WAKES_FILE = "caretaker-answer-wakes.json"
+CARETAKER_ANSWER_WAKES_LOCK = "caretaker-answer-wakes.lock"
+_CARETAKER_TIME_OVER_RE = re.compile(
+    r"grant_expired|grant_exhausted|deadline|24h|budget_exhausted|max_children|time_over", re.I
+)
+_CARETAKER_ACTIVE_STATES = frozenset({"running", "sleeping", "queued", "starting", "waiting", "active", "idle"})
+_CARETAKER_DEAD_STATES = frozenset({"failed", "stopped", "cancelled", "lost"})
+
+
+def is_floor_caretaker(record):
+    """True when `record` is a tracked Floor Caretaker / orchestrator record."""
+    return isinstance(record, dict) and is_floor(record) and _not_author(record.get("mode"), record.get("agent"))
+
+
+def find_floor_caretaker_record(state_dir, name):
+    """Return the tracked Floor Caretaker record for `name`, or None."""
+    if not state_dir or not isinstance(name, str) or not name.strip():
+        return None
+    target = name.strip()
+    try:
+        records = D["list_records"](state_dir)
+    except Exception:
+        return None
+    for rec in records:
+        if is_floor_caretaker(rec) and str(rec.get("worker") or "").strip() == target:
+            return rec
+    return None
+
+
+def wake_floor_caretaker(state_dir, name, text, *, engine=None, sender="switchboard"):
+    """Send one Floor `op=message` wake directly to a tracked cloud Caretaker (never falls back to cos)."""
+    rec = find_floor_caretaker_record(state_dir, name)
+    if rec is None:
+        return {"sent": False, "error": "caretaker_record_not_found"}
+    clean_text = str(text or "").strip()
+    if not clean_text:
+        return {"sent": False, "error": "empty_wake_text"}
+    if len(clean_text) > D["MESSAGE_MAX"]:
+        clean_text = clean_text[: D["MESSAGE_MAX"]]
+    try:
+        who, session_id = floor_who(), rec["session"]
+        seq = int(rec.get("seq", 1)) + 1
+        held, key = transport(), send_key(session_id, seq, clean_text)
+        receipt = _call(held.message, who, rec["work_id"], key, seq, clean_text)
+        rec["seq"] = seq
+        D["save_record"](state_dir, rec)
+        ack = _wait_ack(held, key, receipt)
+        if engine is not None:
+            D["_audit"](engine, "cloud.caretaker_wake", name, {"from": sender, "chars": len(clean_text), "backend": "floor", "seq": seq, "ack": scrub(ack, 80)})
+        if ack is None:
+            return {"sent": False, "error": "ack_timeout", "seq": seq}
+        if str(ack).startswith(("refused", "rejected")):
+            return {"sent": False, "error": scrub(str(ack), 120), "seq": seq}
+        return {"sent": True, "seq": seq, "ack": ack}
+    except Exception as err:
+        return {"sent": False, "error": "%s: %s" % (type(err).__name__, scrub(err, 160))}
+
+
+def _caretaker_wakes_load(state_dir):
+    path = os.path.join(str(state_dir), CARETAKER_ANSWER_WAKES_FILE)
+    if not os.path.exists(path):
+        return {"pending": {}, "sent": {}}
+    with open(path, encoding="utf-8") as handle:
+        doc = json.loads(handle.read())
+    if not isinstance(doc, dict) or not isinstance(doc.get("pending"), dict) or not isinstance(doc.get("sent"), dict):
+        raise FloorError("corrupt %s" % CARETAKER_ANSWER_WAKES_FILE)
+    return doc
+
+
+def _caretaker_wakes_save(state_dir, doc):
+    path = os.path.join(str(state_dir), CARETAKER_ANSWER_WAKES_FILE)
+    _write_private(path, json.dumps(doc, indent=2, sort_keys=True) + "\n")
+
+
+def record_caretaker_answer_wake(state_dir, *, caretaker, repo, number, question_since, comment_id, sender, body, now):
+    """Durably enqueue ONE owner-answer wake per open Caretaker question (idempotent across restarts).
+
+    Returns True when newly queued, False if this open question already has a pending or sent wake.
+    """
+    if not state_dir or not caretaker or not repo:
+        return False
+    qkey = "%s#%d:%d" % (str(repo).strip().lower(), int(number), int(question_since or 0))
+    lock_path = os.path.join(str(state_dir), CARETAKER_ANSWER_WAKES_LOCK)
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        doc = _caretaker_wakes_load(state_dir)
+        if qkey in doc["sent"] or qkey in doc["pending"]:
+            return False
+        excerpt = _one_line_text(str(body or ""), 1200)
+        msg = (
+            "[owner-answer] %s#%d (comment %s by @%s): %s"
+            % (str(repo), int(number), str(comment_id), str(sender or "owner"), excerpt)
+        )
+        doc["pending"][qkey] = {
+            "caretaker": str(caretaker),
+            "repo": str(repo),
+            "number": int(number),
+            "question_since": int(question_since or 0),
+            "comment_id": str(comment_id),
+            "sender": str(sender or "owner"),
+            "text": msg,
+            "queued_at": int(now),
+            "attempts": 0,
+        }
+        _caretaker_wakes_save(state_dir, doc)
+        return True
+    finally:
+        os.close(fd)
+
+
+def drain_caretaker_answer_wakes(state_dir, *, engine=None, now=None):
+    """Deliver any pending durable Caretaker owner-answer wakes via Floor `op=message`.
+
+    On failure, keeps the wake in `pending`, logs visibly to stderr + audit, and retries next pass.
+    Never falls back to cos.
+    """
+    if not state_dir:
+        return {"delivered": 0, "failed": 0}
+    path = os.path.join(str(state_dir), CARETAKER_ANSWER_WAKES_FILE)
+    if not os.path.exists(path):
+        return {"delivered": 0, "failed": 0}
+    now_s = int(time.time() if now is None else now)
+    lock_path = os.path.join(str(state_dir), CARETAKER_ANSWER_WAKES_LOCK)
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    delivered = 0
+    failed = 0
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        doc = _caretaker_wakes_load(state_dir)
+        pending_keys = list(doc["pending"].keys())
+        for qkey in pending_keys:
+            entry = doc["pending"].get(qkey)
+            if not isinstance(entry, dict):
+                continue
+            ct = str(entry.get("caretaker") or "")
+            res = wake_floor_caretaker(state_dir, ct, entry.get("text") or "", engine=engine, sender="owner-answer")
+            if res.get("sent"):
+                entry["delivered_at"] = now_s
+                entry["seq"] = res.get("seq")
+                doc["sent"][qkey] = entry
+                doc["pending"].pop(qkey, None)
+                if len(doc["sent"]) > 500:
+                    for old_k in sorted(doc["sent"].keys())[:-500]:
+                        doc["sent"].pop(old_k, None)
+                delivered += 1
+                if engine is not None:
+                    D["_audit"](engine, "caretaker.answer_wake_delivered", ct, {
+                        "question": qkey, "comment_id": entry.get("comment_id"), "seq": res.get("seq"),
+                    })
+            else:
+                entry["attempts"] = int(entry.get("attempts") or 0) + 1
+                entry["last_error"] = scrub(res.get("error") or "unknown", 160)
+                entry["last_attempt_at"] = now_s
+                failed += 1
+                print(
+                    "caretaker_answer_wake: delivery to %s for %s failed (attempt %d: %s); keeping pending for retry"
+                    % (scrub(ct, 60), scrub(qkey, 80), entry["attempts"], entry["last_error"]),
+                    file=sys.stderr,
+                )
+                if engine is not None:
+                    D["_audit"](engine, "caretaker.answer_wake_failed", ct, {
+                        "question": qkey, "attempts": entry["attempts"], "error": entry["last_error"],
+                    })
+        if pending_keys:
+            _caretaker_wakes_save(state_dir, doc)
+    finally:
+        os.close(fd)
+    return {"delivered": delivered, "failed": failed}
+
+
+def _classify_caretaker_observed_state(record):
+    """Map a Floor Caretaker record's observed state + error into the Lean CaretakerObservedState enum."""
+    raw = str(record.get("floor_state") or "").strip().lower()
+    err = str(record.get("floor_error") or "").strip()
+    if raw in _CARETAKER_ACTIVE_STATES:
+        return "active"
+    if raw == "done":
+        return "done"
+    if raw == "retired":
+        return "retired"
+    if raw == "expired" or (raw in FINISHED_STATES and err and _CARETAKER_TIME_OVER_RE.search(err)):
+        return "time_over"
+    if raw in _CARETAKER_DEAD_STATES:
+        return "dead"
+    return "unreadable"
+
+
+def caretaker_health_decisions(state_dir, now, *, retired=None, engine=None):
+    """Evaluate every tracked Floor Caretaker through compiled Lean `exec.caretaker_health_step` and
+    return `tier='human'` decision entries directly for the owner (no cos in the middle)."""
+    if not state_dir:
+        return []
+    try:
+        records = D["list_records"](state_dir)
+    except Exception:
+        return []
+    retired_set = set(retired or ())
+    out = []
+    now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(now)))
+    from fleetkit.exec_client import kernel as _exec_kernel
+    for rec in records:
+        if not is_floor_caretaker(rec):
+            continue
+        name = str(rec.get("worker") or "").strip()
+        if not name:
+            continue
+        is_ret = name in retired_set
+        observed = _classify_caretaker_observed_state(rec)
+        repo = str(rec.get("repo") or "").strip() or None
+        issue = rec.get("issue")
+        ask = issue if isinstance(issue, int) and not isinstance(issue, bool) else None
+        fstate = str(rec.get("floor_state") or "unknown").strip() or "unknown"
+        ferr = scrub(rec.get("floor_error") or "", 120)
+        err_part = (", %s" % ferr) if ferr else ""
+        try:
+            dec = _exec_kernel.call_kernel("exec.caretaker_health_step", {
+                "retired_on_order": bool(is_ret),
+                "observed": observed,
+            })
+        except Exception as kerr:
+            out.append({
+                "id": "caretaker-health:%s" % name,
+                "title": "Cloud Caretaker %s: cannot tell state" % name,
+                "headline": "Cloud Caretaker %s: cannot tell state (Lean kernel unavailable: %s) for %s" % (name, scrub(kerr, 100), repo or "unknown repo"),
+                "ask": ask,
+                "repo": repo,
+                "agent": name,
+                "kind": "caretaker-unknown",
+                "since": now_iso,
+                "tier": "human",
+            })
+            continue
+        action = str((dec or {}).get("action") or "")
+        if action == "none":
+            continue
+        if action == "surface_dead":
+            out.append({
+                "id": "caretaker-health:%s" % name,
+                "title": "Cloud Caretaker %s is dead" % name,
+                "headline": "Caretaker is dead (%s%s) for %s — relaunch or retire: fleet-switchboard retire %s --reason dead" % (fstate, err_part, repo or "unknown repo", name),
+                "ask": ask,
+                "repo": repo,
+                "agent": name,
+                "kind": "caretaker-dead",
+                "since": now_iso,
+                "tier": "human",
+            })
+        elif action == "surface_time_over":
+            out.append({
+                "id": "caretaker-health:%s" % name,
+                "title": "Cloud Caretaker %s: its time is over, renew?" % name,
+                "headline": "Cloud Caretaker %s: its time is over, renew? (%s%s) for %s" % (name, fstate, err_part, repo or "unknown repo"),
+                "ask": ask,
+                "repo": repo,
+                "agent": name,
+                "kind": "caretaker-time-over",
+                "since": now_iso,
+                "tier": "human",
+            })
+        elif action == "surface_unknown":
+            out.append({
+                "id": "caretaker-health:%s" % name,
+                "title": "Cloud Caretaker %s: cannot tell state" % name,
+                "headline": "Cloud Caretaker %s: cannot tell state (Floor state %s%s) for %s — check Floor before acting" % (name, fstate, err_part, repo or "unknown repo"),
+                "ask": ask,
+                "repo": repo,
+                "agent": name,
+                "kind": "caretaker-unknown",
+                "since": now_iso,
+                "tier": "human",
+            })
+    return out
+
+
 _EXEC_OUTCOME_DISPOSITION = {
     "done": "accepted",
     "delivered": "accepted",
