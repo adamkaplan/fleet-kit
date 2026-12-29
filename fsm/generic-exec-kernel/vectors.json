@@ -3981,6 +3981,102 @@
         "action": "silent",
         "next_check_at": 173800
       }
+    },
+    {
+      "name": "caretaker_health_active_no_alarm",
+      "method": "exec.caretaker_health_step",
+      "params": {
+        "retired_on_order": false,
+        "observed": "active"
+      },
+      "expected": {
+        "action": "none",
+        "reason": "caretaker_active"
+      }
+    },
+    {
+      "name": "caretaker_health_done_no_alarm",
+      "method": "exec.caretaker_health_step",
+      "params": {
+        "retired_on_order": false,
+        "observed": "done"
+      },
+      "expected": {
+        "action": "none",
+        "reason": "caretaker_done"
+      }
+    },
+    {
+      "name": "caretaker_health_retired_observed_no_alarm",
+      "method": "exec.caretaker_health_step",
+      "params": {
+        "retired_on_order": false,
+        "observed": "retired"
+      },
+      "expected": {
+        "action": "none",
+        "reason": "retired_on_order"
+      }
+    },
+    {
+      "name": "caretaker_health_retired_on_order_overrides_dead",
+      "method": "exec.caretaker_health_step",
+      "params": {
+        "retired_on_order": true,
+        "observed": "dead"
+      },
+      "expected": {
+        "action": "none",
+        "reason": "retired_on_order"
+      }
+    },
+    {
+      "name": "caretaker_health_retired_on_order_overrides_unreadable",
+      "method": "exec.caretaker_health_step",
+      "params": {
+        "retired_on_order": true,
+        "observed": "unreadable"
+      },
+      "expected": {
+        "action": "none",
+        "reason": "retired_on_order"
+      }
+    },
+    {
+      "name": "caretaker_health_dead_surfaces_dead",
+      "method": "exec.caretaker_health_step",
+      "params": {
+        "retired_on_order": false,
+        "observed": "dead"
+      },
+      "expected": {
+        "action": "surface_dead",
+        "reason": "caretaker_dead"
+      }
+    },
+    {
+      "name": "caretaker_health_time_over_surfaces_time_over",
+      "method": "exec.caretaker_health_step",
+      "params": {
+        "retired_on_order": false,
+        "observed": "time_over"
+      },
+      "expected": {
+        "action": "surface_time_over",
+        "reason": "caretaker_time_over"
+      }
+    },
+    {
+      "name": "caretaker_health_unreadable_surfaces_unknown_never_dead",
+      "method": "exec.caretaker_health_step",
+      "params": {
+        "retired_on_order": false,
+        "observed": "unreadable"
+      },
+      "expected": {
+        "action": "surface_unknown",
+        "reason": "caretaker_state_unreadable"
+      }
     }
   ]
 }

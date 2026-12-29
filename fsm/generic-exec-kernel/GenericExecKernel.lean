@@ -1606,4 +1606,86 @@ theorem bounded_wait_at_most_once_per_period (inp : BoundedWaitInput)
   have hNot : ¬ (inp.now >= inp.lastCheckWakeAt + inp.periodSeconds) := by omega
   simp [hWoken, hNot]
 
+/-- Observed lifecycle state of a cloud Caretaker. -/
+inductive CaretakerObservedState where
+  | active       -- running, sleeping, queued, starting
+  | done         -- finished cleanly
+  | retired      -- retired on order
+  | timeOver     -- expired, grant used up, or 24h over
+  | dead         -- failed, stopped, lost, cancelled
+  | unreadable   -- state could not be read / unknown
+  deriving DecidableEq, Repr
+
+/-- Owner-facing decision for a cloud Caretaker's health. -/
+inductive CaretakerHealthAction where
+  | none              -- healthy, done, or retired on order: no alarm
+  | surfaceDead       -- failed/stopped/lost: "Caretaker is dead"
+  | surfaceTimeOver   -- grant used up / 24h over: "its time is over, renew?"
+  | surfaceUnknown    -- unreadable state: "cannot tell" (never "dead", never silent)
+  deriving DecidableEq, Repr
+
+structure CaretakerHealthInput where
+  retiredOnOrder : Bool
+  observed       : CaretakerObservedState
+  deriving DecidableEq, Repr
+
+structure CaretakerHealthDecision where
+  action : CaretakerHealthAction
+  reason : String
+  deriving DecidableEq, Repr
+
+def decideCaretakerHealth (inp : CaretakerHealthInput) : CaretakerHealthDecision :=
+  if inp.retiredOnOrder then
+    { action := .none, reason := "retired_on_order" }
+  else
+    match inp.observed with
+    | .active     => { action := .none,            reason := "caretaker_active" }
+    | .done       => { action := .none,            reason := "caretaker_done" }
+    | .retired    => { action := .none,            reason := "retired_on_order" }
+    | .timeOver   => { action := .surfaceTimeOver, reason := "caretaker_time_over" }
+    | .dead       => { action := .surfaceDead,     reason := "caretaker_dead" }
+    | .unreadable => { action := .surfaceUnknown,  reason := "caretaker_state_unreadable" }
+
+theorem caretaker_retired_never_alarms (inp : CaretakerHealthInput)
+    (hRet : inp.retiredOnOrder = true) :
+    (decideCaretakerHealth inp).action = .none := by
+  unfold decideCaretakerHealth
+  simp [hRet]
+
+theorem caretaker_done_never_alarms (inp : CaretakerHealthInput)
+    (hNotRet : inp.retiredOnOrder = false)
+    (hDone : inp.observed = .done) :
+    (decideCaretakerHealth inp).action = .none := by
+  unfold decideCaretakerHealth
+  simp [hNotRet, hDone]
+
+theorem caretaker_dead_surfaces_dead (inp : CaretakerHealthInput)
+    (hNotRet : inp.retiredOnOrder = false)
+    (hDead : inp.observed = .dead) :
+    (decideCaretakerHealth inp).action = .surfaceDead := by
+  unfold decideCaretakerHealth
+  simp [hNotRet, hDead]
+
+theorem caretaker_time_over_surfaces_time_over (inp : CaretakerHealthInput)
+    (hNotRet : inp.retiredOnOrder = false)
+    (hOver : inp.observed = .timeOver) :
+    (decideCaretakerHealth inp).action = .surfaceTimeOver := by
+  unfold decideCaretakerHealth
+  simp [hNotRet, hOver]
+
+theorem caretaker_unreadable_never_dead_and_never_silent (inp : CaretakerHealthInput)
+    (hNotRet : inp.retiredOnOrder = false)
+    (hUnr : inp.observed = .unreadable) :
+    (decideCaretakerHealth inp).action = .surfaceUnknown ∧
+    (decideCaretakerHealth inp).action ≠ .surfaceDead ∧
+    (decideCaretakerHealth inp).action ≠ .none := by
+  unfold decideCaretakerHealth
+  simp [hNotRet, hUnr]
+
+theorem caretaker_time_over_never_dead (inp : CaretakerHealthInput)
+    (hOver : (decideCaretakerHealth inp).action = .surfaceTimeOver) :
+    (decideCaretakerHealth inp).action ≠ .surfaceDead := by
+  rw [hOver]
+  decide
+
 end GenericExecKernel

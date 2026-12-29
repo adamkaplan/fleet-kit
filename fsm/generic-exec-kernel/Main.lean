@@ -700,6 +700,34 @@ private def handleBoundedWaitStep (p : Json) : Except String Json := do
     ("next_check_at", Json.num dec.nextCheckAt)
   ])
 
+private def parseCaretakerObservedState : String → Except String CaretakerObservedState
+  | "active"     => pure .active
+  | "done"       => pure .done
+  | "retired"    => pure .retired
+  | "time_over"  => pure .timeOver
+  | "dead"       => pure .dead
+  | "unreadable" => pure .unreadable
+  | other        => throw s!"invalid observed state: {other}"
+
+private def caretakerHealthActionStr : CaretakerHealthAction → String
+  | .none            => "none"
+  | .surfaceDead     => "surface_dead"
+  | .surfaceTimeOver => "surface_time_over"
+  | .surfaceUnknown  => "surface_unknown"
+
+private def handleCaretakerHealthStep (p : Json) : Except String Json := do
+  let retiredOnOrder ← p.getObjValAs? Bool "retired_on_order"
+  let obsStr ← p.getObjValAs? String "observed"
+  let observed ← parseCaretakerObservedState obsStr
+  let dec := decideCaretakerHealth {
+    retiredOnOrder := retiredOnOrder
+    observed := observed
+  }
+  pure (Json.mkObj [
+    ("action", Json.str (caretakerHealthActionStr dec.action)),
+    ("reason", Json.str dec.reason)
+  ])
+
 private def dispatchMethod (method : String) (params : Json) : Except String Json :=
   if method == "exec.admit" then handleAdmit params
   else if method == "exec.admission_step" then handleAdmissionStep params
@@ -715,6 +743,7 @@ private def dispatchMethod (method : String) (params : Json) : Except String Jso
   else if method == "exec.mandate_running_action" then handleMandateRunningAction params
   else if method == "exec.owed_duty_step" then handleOwedDutyStep params
   else if method == "exec.bounded_wait_step" then handleBoundedWaitStep params
+  else if method == "exec.caretaker_health_step" then handleCaretakerHealthStep params
   else throw s!"unknown method: {method}"
 
 private def handleLine (line : String) : Json × Bool :=
@@ -735,7 +764,8 @@ private def handleLine (line : String) : Json × Bool :=
                   method == "exec.observe_state" || method == "exec.artifact_read_auth" ||
                   method == "exec.format_summary" || method == "exec.commission_check" ||
                   method == "exec.mandate_commission_check" || method == "exec.mandate_running_action" ||
-                  method == "exec.owed_duty_step" || method == "exec.bounded_wait_step" then
+                  method == "exec.owed_duty_step" || method == "exec.bounded_wait_step" ||
+                  method == "exec.caretaker_health_step" then
             match dispatchMethod method params with
             | .ok r => (okResp id r, false)
             | .error e => (errResp id (-32602) "Invalid params" (some e), false)
