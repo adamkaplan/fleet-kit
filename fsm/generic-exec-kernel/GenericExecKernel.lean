@@ -1606,4 +1606,163 @@ theorem bounded_wait_at_most_once_per_period (inp : BoundedWaitInput)
   have hNot : ¬ (inp.now >= inp.lastCheckWakeAt + inp.periodSeconds) := by omega
   simp [hWoken, hNot]
 
+/-- Owner-facing decision for a cloud Caretaker's health (decided directly from raw Floor values). -/
+inductive CaretakerHealthAction where
+  | none              -- healthy, done, retired on order, or within read/backoff grace: no alarm
+  | surfaceDead       -- failed (non-limit) or cancelled/stopped/lost without order: "Caretaker is dead"
+  | surfaceTimeOver   -- deadline_exceeded, limit used up, expired, or grant deadline passed: "its time is over, renew?"
+  | surfaceBackoff    -- backoff lasting longer than backoffGraceSeconds (30m): "Caretaker in backoff >30m"
+  | surfaceUnknown    -- unknown state word, or failed read past readGraceSeconds (10m): "cannot tell" (never "dead", never healthy)
+  deriving DecidableEq, Repr
+
+structure CaretakerHealthInput where
+  retiredOnOrder      : Bool
+  readOk              : Bool
+  readFailedSince     : Nat     -- epoch s when consecutive read failures started (0 if readOk)
+  state               : String  -- raw state string as Floor reports it
+  errorCode           : String  -- raw error_code as Floor reports it
+  now                 : Nat     -- current epoch s
+  grantDeadline       : Nat     -- grant deadline epoch s (0 if unset)
+  backoffSince        : Nat     -- epoch s when backoff started (0 if not in backoff)
+  readGraceSeconds    : Nat     -- grace window for failed reads (default 600 = 10m)
+  backoffGraceSeconds : Nat     -- grace window for backoff (default 1800 = 30m)
+  deriving DecidableEq, Repr
+
+structure CaretakerHealthDecision where
+  action : CaretakerHealthAction
+  reason : String
+  deriving DecidableEq, Repr
+
+def isCaretakerTimeOrLimitCode (code : String) : Bool :=
+  code == "deadline_exceeded" ||
+  code == "work_deadline_exceeded" ||
+  code == "grant_expired" ||
+  code == "grant_exhausted" ||
+  code == "budget_exhausted" ||
+  code == "max_children_exceeded" ||
+  code == "max_children" ||
+  code == "time_over"
+
+def isCaretakerActiveState (st : String) : Bool :=
+  st == "running" || st == "sleeping" || st == "queued" ||
+  st == "starting" || st == "waiting" || st == "active" ||
+  st == "idle" || st == "blocked"
+
+def decideCaretakerHealth (inp : CaretakerHealthInput) : CaretakerHealthDecision :=
+  if inp.retiredOnOrder then
+    { action := .none, reason := "retired_on_order" }
+  else if !inp.readOk then
+    if inp.readFailedSince > 0 && inp.now >= inp.readFailedSince + inp.readGraceSeconds then
+      { action := .surfaceUnknown, reason := "read_failed_past_grace" }
+    else
+      { action := .none, reason := "read_failed_within_grace" }
+  else
+    let deadlinePassed := inp.grantDeadline > 0 && inp.now >= inp.grantDeadline
+    let timeOrLimit := isCaretakerTimeOrLimitCode inp.errorCode || deadlinePassed
+    if inp.state == "done" then
+      { action := .none, reason := "caretaker_done" }
+    else if inp.state == "retired" then
+      { action := .none, reason := "retired_on_order" }
+    else if inp.state == "expired" then
+      { action := .surfaceTimeOver, reason := "caretaker_expired" }
+    else if inp.state == "failed" then
+      if timeOrLimit then
+        { action := .surfaceTimeOver, reason := "caretaker_time_or_limit_over" }
+      else
+        { action := .surfaceDead, reason := "caretaker_dead" }
+    else if inp.state == "cancelled" || inp.state == "stopped" || inp.state == "lost" then
+      if timeOrLimit then
+        { action := .surfaceTimeOver, reason := "caretaker_time_or_limit_over" }
+      else
+        { action := .surfaceDead, reason := "caretaker_dead" }
+    else if inp.state == "backoff" then
+      if deadlinePassed then
+        { action := .surfaceTimeOver, reason := "caretaker_deadline_passed" }
+      else if inp.backoffSince > 0 && inp.now >= inp.backoffSince + inp.backoffGraceSeconds then
+        { action := .surfaceBackoff, reason := "caretaker_backoff_past_grace" }
+      else
+        { action := .none, reason := "caretaker_backoff_within_grace" }
+    else if isCaretakerActiveState inp.state then
+      if deadlinePassed then
+        { action := .surfaceTimeOver, reason := "caretaker_deadline_passed" }
+      else
+        { action := .none, reason := "caretaker_active" }
+    else
+      { action := .surfaceUnknown, reason := "caretaker_unknown_state" }
+
+theorem caretaker_retired_never_alarms (inp : CaretakerHealthInput)
+    (hRet : inp.retiredOnOrder = true) :
+    (decideCaretakerHealth inp).action = .none := by
+  unfold decideCaretakerHealth
+  simp [hRet]
+
+theorem caretaker_failed_read_silent_within_grace (inp : CaretakerHealthInput)
+    (hNotRet : inp.retiredOnOrder = false)
+    (hReadFail : inp.readOk = false)
+    (hEarly : inp.now < inp.readFailedSince + inp.readGraceSeconds) :
+    (decideCaretakerHealth inp).action = .none := by
+  unfold decideCaretakerHealth
+  have hNot : ¬ (inp.now >= inp.readFailedSince + inp.readGraceSeconds) := by omega
+  simp [hNotRet, hReadFail, hNot]
+
+theorem caretaker_failed_read_surfaces_unknown_after_grace (inp : CaretakerHealthInput)
+    (hNotRet : inp.retiredOnOrder = false)
+    (hReadFail : inp.readOk = false)
+    (hSince : inp.readFailedSince > 0)
+    (hElapsed : inp.now >= inp.readFailedSince + inp.readGraceSeconds) :
+    (decideCaretakerHealth inp).action = .surfaceUnknown ∧
+    (decideCaretakerHealth inp).action ≠ .surfaceDead := by
+  unfold decideCaretakerHealth
+  simp [hNotRet, hReadFail, hSince, hElapsed]
+
+theorem caretaker_failed_deadline_exceeded_surfaces_time_over_never_dead (inp : CaretakerHealthInput)
+    (hNotRet : inp.retiredOnOrder = false)
+    (hReadOk : inp.readOk = true)
+    (hState : inp.state = "failed")
+    (hErr : inp.errorCode = "deadline_exceeded") :
+    (decideCaretakerHealth inp).action = .surfaceTimeOver ∧
+    (decideCaretakerHealth inp).action ≠ .surfaceDead := by
+  unfold decideCaretakerHealth isCaretakerTimeOrLimitCode
+  simp [hNotRet, hReadOk, hState, hErr]
+
+theorem caretaker_failed_other_reason_surfaces_dead (inp : CaretakerHealthInput)
+    (hNotRet : inp.retiredOnOrder = false)
+    (hReadOk : inp.readOk = true)
+    (hState : inp.state = "failed")
+    (hErr : inp.errorCode = "oom_killed")
+    (hNoDl : inp.grantDeadline = 0) :
+    (decideCaretakerHealth inp).action = .surfaceDead := by
+  unfold decideCaretakerHealth isCaretakerTimeOrLimitCode
+  simp [hNotRet, hReadOk, hState, hErr, hNoDl]
+
+theorem caretaker_done_never_alarms (inp : CaretakerHealthInput)
+    (hNotRet : inp.retiredOnOrder = false)
+    (hReadOk : inp.readOk = true)
+    (hState : inp.state = "done") :
+    (decideCaretakerHealth inp).action = .none := by
+  unfold decideCaretakerHealth
+  simp [hNotRet, hReadOk, hState]
+
+theorem caretaker_backoff_surfaces_after_grace_never_dead (inp : CaretakerHealthInput)
+    (hNotRet : inp.retiredOnOrder = false)
+    (hReadOk : inp.readOk = true)
+    (hState : inp.state = "backoff")
+    (hNoDl : inp.grantDeadline = 0)
+    (hSince : inp.backoffSince > 0)
+    (hElapsed : inp.now >= inp.backoffSince + inp.backoffGraceSeconds) :
+    (decideCaretakerHealth inp).action = .surfaceBackoff ∧
+    (decideCaretakerHealth inp).action ≠ .surfaceDead := by
+  unfold decideCaretakerHealth
+  simp [hNotRet, hReadOk, hState, hNoDl, hSince, hElapsed]
+
+theorem caretaker_unknown_state_word_never_healthy_and_never_dead (inp : CaretakerHealthInput)
+    (hNotRet : inp.retiredOnOrder = false)
+    (hReadOk : inp.readOk = true)
+    (hState : inp.state = "mystery_state") :
+    (decideCaretakerHealth inp).action = .surfaceUnknown ∧
+    (decideCaretakerHealth inp).action ≠ .surfaceDead ∧
+    (decideCaretakerHealth inp).action ≠ .none := by
+  unfold decideCaretakerHealth isCaretakerActiveState
+  simp [hNotRet, hReadOk, hState]
+
 end GenericExecKernel

@@ -700,6 +700,41 @@ private def handleBoundedWaitStep (p : Json) : Except String Json := do
     ("next_check_at", Json.num dec.nextCheckAt)
   ])
 
+private def caretakerHealthActionStr : CaretakerHealthAction → String
+  | .none            => "none"
+  | .surfaceDead     => "surface_dead"
+  | .surfaceTimeOver => "surface_time_over"
+  | .surfaceBackoff  => "surface_backoff"
+  | .surfaceUnknown  => "surface_unknown"
+
+private def handleCaretakerHealthStep (p : Json) : Except String Json := do
+  let retiredOnOrder ← p.getObjValAs? Bool "retired_on_order"
+  let readOk ← p.getObjValAs? Bool "read_ok"
+  let readFailedSince ← p.getObjValAs? Nat "read_failed_since"
+  let state ← p.getObjValAs? String "state"
+  let errorCode ← p.getObjValAs? String "error_code"
+  let now ← p.getObjValAs? Nat "now"
+  let grantDeadline ← p.getObjValAs? Nat "grant_deadline"
+  let backoffSince ← p.getObjValAs? Nat "backoff_since"
+  let readGraceSeconds ← p.getObjValAs? Nat "read_grace_seconds"
+  let backoffGraceSeconds ← p.getObjValAs? Nat "backoff_grace_seconds"
+  let dec := decideCaretakerHealth {
+    retiredOnOrder := retiredOnOrder
+    readOk := readOk
+    readFailedSince := readFailedSince
+    state := state
+    errorCode := errorCode
+    now := now
+    grantDeadline := grantDeadline
+    backoffSince := backoffSince
+    readGraceSeconds := readGraceSeconds
+    backoffGraceSeconds := backoffGraceSeconds
+  }
+  pure (Json.mkObj [
+    ("action", Json.str (caretakerHealthActionStr dec.action)),
+    ("reason", Json.str dec.reason)
+  ])
+
 private def dispatchMethod (method : String) (params : Json) : Except String Json :=
   if method == "exec.admit" then handleAdmit params
   else if method == "exec.admission_step" then handleAdmissionStep params
@@ -715,6 +750,7 @@ private def dispatchMethod (method : String) (params : Json) : Except String Jso
   else if method == "exec.mandate_running_action" then handleMandateRunningAction params
   else if method == "exec.owed_duty_step" then handleOwedDutyStep params
   else if method == "exec.bounded_wait_step" then handleBoundedWaitStep params
+  else if method == "exec.caretaker_health_step" then handleCaretakerHealthStep params
   else throw s!"unknown method: {method}"
 
 private def handleLine (line : String) : Json × Bool :=
@@ -735,7 +771,8 @@ private def handleLine (line : String) : Json × Bool :=
                   method == "exec.observe_state" || method == "exec.artifact_read_auth" ||
                   method == "exec.format_summary" || method == "exec.commission_check" ||
                   method == "exec.mandate_commission_check" || method == "exec.mandate_running_action" ||
-                  method == "exec.owed_duty_step" || method == "exec.bounded_wait_step" then
+                  method == "exec.owed_duty_step" || method == "exec.bounded_wait_step" ||
+                  method == "exec.caretaker_health_step" then
             match dispatchMethod method params with
             | .ok r => (okResp id r, false)
             | .error e => (errResp id (-32602) "Invalid params" (some e), false)
