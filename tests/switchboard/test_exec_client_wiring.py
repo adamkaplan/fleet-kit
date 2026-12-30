@@ -291,7 +291,7 @@ class _LocalExecServer:
                                 "preview_access": "none",
                                 "egress_profile": "standard",
                                 "github_api_access": "write",
-                                "delegation": {"allowed": True, "remaining_depth": 2, "remaining_children": 10},
+                                "delegation": {"allowed": True, "remaining_depth": 2, "remaining_children": 20},
                                 "min_proof_requirement": "turn_evidence",
                                 "deadline_epoch_s": now_s + 24 * 3600,
                                 "remaining_timeout_seconds": 3600,
