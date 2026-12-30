@@ -1633,7 +1633,7 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
                 "production",
                 {
                     "effect_class": "land_gated", "repo_access": "write", "landing_policy": "main_gated",
-                    "preview_access": "none", "egress_profile": "standard", "github_api_access": "none",
+                    "preview_access": "none", "egress_profile": "standard", "github_api_access": "write",
                     "delegation": {"allowed": True, "remaining_depth": 1, "remaining_children": 20},
                     "min_proof_requirement": "turn_evidence",
                     "deadline_epoch_s": 1893456000, "remaining_timeout_seconds": 1800,
@@ -1642,6 +1642,7 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
             ),
         ):
             auth_origin = {
+                "origin": "direct",
                 "owner": f"acme-{env_label}-caretaker",
                 "caller_id": f"caller-{env_label}-caretaker",
                 "supervisor_id": f"sup-{env_label}-caretaker",
