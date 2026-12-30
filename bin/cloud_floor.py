@@ -4776,6 +4776,7 @@ def _caretaker_env_from_record(rec, base_source=None):
     rec_env = str(rec.get("exec_environment") or "").strip()
     rec_q = str(rec.get("floor_queue_url") or "").strip()
     rec_b = str(rec.get("floor_blob_url") or "").strip()
+    rec_mode = str(rec.get("exec_transport") or "").strip().lower()
     if rec_owner:
         env["CW_FLOOR_EXEC_OWNER"] = rec_owner
     if rec_sup:
@@ -4788,6 +4789,10 @@ def _caretaker_env_from_record(rec, base_source=None):
     if rec_b:
         env["CW_FLOOR_EXEC_BLOB_URL"] = rec_b
         env["CW_FLOOR_BLOB_URL"] = rec_b
+    if rec_mode == "queue" and not (env.get("CW_FLOOR_EXEC_QUEUE") or "").strip():
+        env["CW_FLOOR_EXEC_QUEUE"] = "1"
+    elif rec_mode == "http" and not (env.get("CW_FLOOR_EXEC_HTTP") or "").strip():
+        env["CW_FLOOR_EXEC_HTTP"] = "1"
     return env
 
 
@@ -4848,12 +4853,9 @@ def notify_caretaker_undelivered_once(state_dir, rec, item_key, reason, *, engin
     print(msg, file=sys.stderr)
     if engine is not None and hasattr(engine, "send"):
         try:
-            engine.send(target, msg, issue=number if isinstance(number, int) else None, repo=repo or None)
+            engine.send("switchboard", target, msg)
         except Exception:
-            try:
-                engine.send("switchboard", target, msg)
-            except Exception:
-                pass
+            pass
 
 
 def confirm_caretaker_work_id(state_dir, rec, *, exec_transport=None):
@@ -4876,9 +4878,8 @@ def confirm_caretaker_work_id(state_dir, rec, *, exec_transport=None):
     if tr is None:
         try:
             rec_source = _caretaker_env_from_record(rec)
-            _, sup_id = _exec_supervisor_identity(rec_source)
             from fleetkit.exec_client import build_exec_transport
-            tr = build_exec_transport(rec_source, supervisor_id=sup_id)
+            tr = build_exec_transport(env=rec_source)
         except Exception as err:
             _log_caretaker_lookup_error(worker, err)
             return ""
@@ -7769,12 +7770,27 @@ def _read_floor_settings_copy():
 
 
 def _caretaker_runner_envs(state_dir, base_source):
-    """Discover extra `(key, ct_env, lock_name)` identities for live Floor Caretaker records
+    """Discover extra `(key, ct_env, lock_name)` identities for Floor Caretaker records
     belonging to the same environment as `base_source` (e.g. `production` service handles
-    `production` Caretakers like `sup-prod-caretaker`, while ignoring `staging` records)."""
+    `production` Caretakers like `sup-prod-caretaker`, while ignoring `staging` records).
+    Includes cancelled Caretakers until their terminal receipt is delivered in exec-delivered-results.json."""
     records_dir = os.path.join(str(state_dir), "cloud")
     if not os.path.isdir(records_dir):
         return []
+    delivered_wids = set()
+    delivered_idems = set()
+    jpath = os.path.join(str(state_dir), "exec-delivered-results.json")
+    jdoc = _read_safe_json_obj(jpath, max_bytes=4 * 1024 * 1024) if os.path.exists(jpath) else None
+    if isinstance(jdoc, dict) and isinstance(jdoc.get("delivered"), dict):
+        for ent in jdoc["delivered"].values():
+            if not isinstance(ent, dict):
+                continue
+            w = str(ent.get("work_id") or "").strip()
+            ik = str(ent.get("idempotency_key") or "").strip()
+            if w:
+                delivered_wids.add(w)
+            if ik:
+                delivered_idems.add(ik)
     prim_owner, prim_sup = _exec_supervisor_identity(base_source)
     base_env = (str(base_source.get("CW_FLOOR_ENVIRONMENT") or "") if isinstance(base_source, dict) else "").strip() or "production"
     seen = set()
@@ -7785,8 +7801,12 @@ def _caretaker_runner_envs(state_dir, base_source):
         rec = _read_safe_json_obj(os.path.join(records_dir, fname), max_bytes=65536)
         if not isinstance(rec, dict) or not is_floor_caretaker(rec) or not is_exec_http(rec):
             continue
-        if str(rec.get("exec_cancel_state") or "") in ("cancelled", "terminal_preserved"):
-            continue
+        cstate = str(rec.get("exec_cancel_state") or "")
+        if cstate in ("cancelled", "terminal_preserved"):
+            rwid = str(rec.get("work_id") or "").strip()
+            rik = str(rec.get("exec_idempotency_key") or "").strip()
+            if (rwid and rwid in delivered_wids) or (rik and rik in delivered_idems):
+                continue
         rec_owner = str(rec.get("exec_owner") or "").strip()
         rec_sup = str(rec.get("exec_supervisor_id") or "").strip()
         rec_env = str(rec.get("exec_environment") or "").strip()
@@ -7823,6 +7843,8 @@ def exec_supervisor_tick(state_dir, engine=None, env=None):
             ct_runner = ExecSupervisorRunner(state_dir, env=ct_env, lock_name=lock_name)
             try:
                 ct_runner.tick(engine=None, env=ct_env)
+            except Exception as _ct_err:
+                print("exec_supervisor: caretaker identity tick failed (%s)" % scrub(str(_ct_err), 120), file=sys.stderr)
             finally:
                 ct_runner.close()
         return res
@@ -7850,7 +7872,10 @@ def exec_supervisor_tick(state_dir, engine=None, env=None):
         if ct_runner is None:
             ct_runner = ExecSupervisorRunner(state_dir, env=ct_env, lock_name=lock_name)
             ct_cache[ident] = ct_runner
-        ct_runner.tick(engine=engine, env=ct_env)
+        try:
+            ct_runner.tick(engine=engine, env=ct_env)
+        except Exception as _ct_err:
+            print("exec_supervisor: caretaker identity tick failed (%s)" % scrub(str(_ct_err), 120), file=sys.stderr)
     return res
 
 def drain_check(state, expected_workers):
