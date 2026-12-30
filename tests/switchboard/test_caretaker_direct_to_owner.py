@@ -849,15 +849,16 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
                 hub_t.last_incomplete = True
                 hub_t.last_failed_primary = False
                 return [], []
+            watch = types.SimpleNamespace(repo="acme-org/widget-service")
             with mock.patch.object(hub_t, "catch_up_items", side_effect=_stopped_items), \
                  mock.patch.object(hub_t, "read_awaiting", side_effect=lambda r, n: aw_calls.append(n) or None):
-                hub_t.catch_up("acme-org/widget-service")
+                hub_t.catch_up(watch, clock[0])
                 self.assertEqual(len(aw_calls), 1)
                 clock[0] = 5020.0   # 20s later (< 60s): MUST NOT call read_awaiting again!
-                hub_t.catch_up("acme-org/widget-service")
+                hub_t.catch_up(watch, clock[0])
                 self.assertEqual(len(aw_calls), 1)
                 clock[0] = 5065.0   # 65s later (>= 60s): allowed to refresh once
-                hub_t.catch_up("acme-org/widget-service")
+                hub_t.catch_up(watch, clock[0])
                 self.assertEqual(len(aw_calls), 2)
 
 
