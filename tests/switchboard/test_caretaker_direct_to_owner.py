@@ -2212,6 +2212,97 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
             saved = json.loads((state / "cloud" / "ct-direct-sig.json").read_text(encoding="utf-8"))
             self.assertEqual(saved["work_id"], "wrk_direct_sig_ok")
 
+    def test_14_queue_launch_surfaces_async_workspec_rejected_refusal(self) -> None:
+        """RED on 8d6997ed7 (exits 0 silently): when Floor asynchronously rejects/quarantines a queued
+        workspec.v1 launch (lookup_status='rejected', error_code='workspec_rejected'), launch_floor
+        MUST raise CloudError containing 'workspec_rejected' and leave NO cloud worker record on disk."""
+        import subprocess
+        import fleetkit.exec_client.floor_adapter as ec_fa
+        from fleetkit.exec_client.codec import validate_lookup_response
+
+        sb = self.sb
+        cf = self.cf
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            (state / "cloud").mkdir()
+
+            class _RejectingQueueTr:
+                def prepare_admission(self, spec):
+                    return {"spec": spec}
+
+                def submit_admission(self, spec, prepared=None):
+                    return {"outcome": "queued", "work_id": ""}
+
+                def lookup_by_idempotency_key(self, idem_key):
+                    return validate_lookup_response({
+                        "schema": "workspec.lookup.v1",
+                        "lookup_status": "rejected",
+                        "idempotency_key": idem_key,
+                        "work_id": "",
+                        "state": "rejected",
+                        "spec_sha256": "",
+                        "first_operation_id": "",
+                        "last_operation_id": "",
+                        "resolved_rev": "",
+                        "result_id": "",
+                        "error_code": "workspec_rejected",
+                    })
+
+            bf = state / "brief.md"
+            bf.write_text("Brief text for caretaker launch.\n", encoding="utf-8")
+            cfg = dict(sb.DEFAULTS, awaiting_label="owner:awaiting-user", awaiting_cos_label="owner:awaiting-cos",
+                       github_repos=["acme-org/widget-service"], gh_users={"acme-org/*": "owner-login"})
+            fake_eng = types.SimpleNamespace(
+                state_dir=state, config=cfg, accounts=None, audit=sb.AuditLog(state / "audit.jsonl"),
+                intents=None, discovery=None, actor="cli", _note=lambda *a, **kw: None,
+            )
+            args = types.SimpleNamespace(
+                name="ct-rej-launch", agent="caretaker", role="caretaker",
+                repo="acme-org/widget-service", branch="main", base="main", issue=366,
+                brief_file=str(bf), brief_from_issue=False, snapshot_issue=False, check=False,
+                reports_to="cos", shape=None, idle="60m", hard="8h", cloud=True,
+                persistent=False, no_wait=True, no_commit=False, stack=False,
+                pr_label=None, child_landing_destinations=None, child_delegatable_roles=None,
+                mandate_id=None, mandate_version=None, mandate_repo=None,
+                objective_check_cmd=None, objective_check_files=None,
+                objective_check_timeout=300, objective_check_red_evidence=None,
+                read_repo=None, model=None, reasoning=None,
+            )
+            fake_env = {
+                "CW_REMOTE_BACKEND": "floor",
+                "CW_FLOOR_EXEC_QUEUE": "1",
+                "CW_FLOOR_TRANSPORT": "queue",
+                "CW_FLOOR_EXEC_QUEUE_URL": "https://acct1.queue.core.windows.net/cmd-ct",
+                "CW_FLOOR_EXEC_BLOB_URL": "https://acct1.blob.core.windows.net/floor-ct",
+                "CW_FLOOR_EXEC_ARTIFACTS_BLOB_URL": "https://acct1.blob.core.windows.net/artifacts-ct",
+                "CW_FLOOR_EXEC_OWNER": "acme-owner",
+                "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-1",
+                "CW_FLOOR_ENVIRONMENT": "production",
+                "CW_FLOOR_CALLER": "fleet",
+                "CW_ALLOWED_REPOS": "acme-org/widget-service",
+                "CW_FLOOR_REPOS": "acme-org/widget-service",
+                "CW_FLOOR_LAUNCH_CONFIRM_S": "0",
+                "FLEET_EXEC_KERNEL_BIN": str(REPO / "fsm" / "generic-exec-kernel" / ".lake" / "build" / "bin" / "fleet-generic-exec-kernel"),
+                "FLEET_EXEC_KERNEL_REQUIRE_PIN": "0",
+            }
+            strict_build = mock.create_autospec(ec_fa.build_exec_transport, return_value=_RejectingQueueTr())
+            with mock.patch.dict(cf.D["H"], {"build_engine": lambda *a, **kw: (fake_eng, state, cfg)}), \
+                 mock.patch.object(cf, "env_of", return_value=fake_env), \
+                 mock.patch.object(cf, "_read_floor_settings_copy", return_value=fake_env), \
+                 mock.patch.object(cf, "_exec_supervisor_identity", return_value=("acme-owner", "sup-1")), \
+                 mock.patch.object(cf, "_verify_exec_kernel", return_value=None), \
+                 mock.patch.object(cf, "check_floor_admission", return_value=None), \
+                 mock.patch.object(cf, "check_priority_tier", return_value="production"), \
+                 mock.patch.object(ec_fa, "build_exec_transport", strict_build), \
+                 mock.patch.object(self.cw, "check_allowed", return_value=None), \
+                 mock.patch.object(self.cw, "_audit", return_value=None), \
+                 mock.patch.object(self.cw, "_registry_note", return_value=None), \
+                 mock.patch.object(cf, "switchboard_authority", return_value="local"):
+                with self.assertRaises(cf.D["CloudError"]) as ctx:
+                    cf.launch_floor(args, subprocess.run, lambda: 4000.0, lambda s: None, "acme-org/widget-service", "main", None)
+            self.assertIn("workspec_rejected", str(ctx.exception))
+            self.assertFalse((state / "cloud" / "ct-rej-launch.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
