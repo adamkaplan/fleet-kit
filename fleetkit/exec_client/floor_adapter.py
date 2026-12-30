@@ -177,6 +177,7 @@ def translate_floor_workspec(
     landing_destination: str = "",
     child_landing_destinations: list[str] | tuple[str, ...] | None = None,
     child_delegatable_roles: list[str] | tuple[str, ...] | None = None,
+    max_children: int | str | None = None,
     transport_kind: str = "http",
     env=None,
     now=None,
@@ -194,6 +195,7 @@ def translate_floor_workspec(
     ref_base = base or "main"
     eff_child_dests = child_landing_destinations if child_landing_destinations is not None else getattr(args, "child_landing_destinations", None)
     eff_child_roles = child_delegatable_roles if child_delegatable_roles is not None else getattr(args, "child_delegatable_roles", None)
+    eff_max_children = max_children if max_children is not None else getattr(args, "max_children", None)
     spec = translate_role_to_workspec(
         role_name=str(role_name),
         operation_id=op_id,
@@ -208,6 +210,7 @@ def translate_floor_workspec(
         correlation_id=("issue-" + str(args.issue)) if getattr(args, "issue", None) is not None else None,
         child_landing_destinations=eff_child_dests,
         child_delegatable_roles=eff_child_roles,
+        max_children=eff_max_children,
         catalog_path=cat_path,
     )
     if transport_kind in ("http", "child_file"):
