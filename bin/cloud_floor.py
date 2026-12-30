@@ -5,6 +5,7 @@ decides by the RECORD (`backend` is `floor` or a pod), never by the setting of t
 live in cloud.env or the environment. The transport has six calls (submit, message, act, cancel, observe, result); commands are idempotent by key.
 """
 import base64
+import datetime
 import fcntl
 import hashlib
 import hmac
@@ -50,6 +51,7 @@ TRANSPORT = None   # a test seam: an object with submit, message, cancel, observ
 ENDPOINT_URL = "https://floor.example.internal"   # the placeholder the record carries: the real URL stays in the private settings
 TIMEOUT_SECONDS = 30
 RESPONSE_MAX = 1 << 20
+STATE_RESPONSE_MAX = 8 << 20   # published Floor state.json holds historical sessions+acks (~2 MiB in prod)
 PAYLOAD_LIMIT = 60 * 1024   # a queue message whose base64 text is longer than this carries its brief or text in a payload blob
 TOKEN_MAX = 512
 CALLER_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
@@ -203,13 +205,13 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None
 
-def _request(method, url, data=None, headers=(), missing_ok=False):
-    """(status, body bytes) of one request: no redirect followed, 30 s, the answer cut at 1 MiB. An HTTP error is a FloorError (a 503 that names `art-...` is an UnavailableArtifactError); a 404 is returned as (404, b"") when `missing_ok`."""
+def _request(method, url, data=None, headers=(), missing_ok=False, max_bytes=RESPONSE_MAX):
+    """(status, body bytes) of one request: no redirect followed, 30 s, the answer cut at `max_bytes`. An HTTP error is a FloorError (a 503 that names `art-...` is an UnavailableArtifactError); a 404 is returned as (404, b"") when `missing_ok`."""
     request = urllib.request.Request(url, data=data, method=method)
     for key, value in headers: request.add_header(key, value)
     try:
         with urllib.request.build_opener(_NoRedirect).open(request, timeout=TIMEOUT_SECONDS) as answer:
-            status, raw = answer.status, answer.read(RESPONSE_MAX + 1)
+            status, raw = answer.status, answer.read(max_bytes + 1)
     except urllib.error.HTTPError as err:
         if err.code == 404 and missing_ok: return 404, b""
         raw = err.read(RESPONSE_MAX + 1) if err.fp else b""
@@ -219,7 +221,7 @@ def _request(method, url, data=None, headers=(), missing_ok=False):
         raise FloorError("Floor answered HTTP %d" % err.code, err.code) from None
     except (urllib.error.URLError, OSError, ValueError) as err:
         raise FloorError("Floor could not be reached (%s)" % scrub(type(err).__name__, 60)) from None
-    if len(raw) > RESPONSE_MAX: raise FloorError("Floor's answer is larger than %d bytes" % RESPONSE_MAX)
+    if len(raw) > max_bytes: raise FloorError("Floor's answer is larger than %d bytes" % max_bytes)
     return status, raw
 
 def _parse(raw):
@@ -268,13 +270,96 @@ class HttpTransport:
 def rfc3339(moment=None):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() if moment is None else moment))
 
+_STORAGE_TOKEN_PROVIDER = None
+_AZURE_QUEUE_HOST_RE = re.compile(r"^[a-z0-9]{3,24}\.queue\.core\.windows\.net$")
+_AZURE_BLOB_HOST_RE = re.compile(r"^[a-z0-9]{3,24}\.blob\.core\.windows\.net$")
+FLOOR_WATCH_HEALTH_FILE = "floor-watch-health.json"
+FLOOR_WATCH_UNREADABLE_GRACE_S = 900   # 15 minutes
+
+
+def _launchd_safe_runner(argv, **kwargs):
+    env = dict(kwargs.get("env") or os.environ)
+    cur = env.get("PATH") or ""
+    extra = [p for p in ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin") if p not in cur.split(":")]
+    if extra:
+        env["PATH"] = (cur + ":" if cur else "") + ":".join(extra)
+    kwargs["env"] = env
+    return subprocess.run(argv, **kwargs)
+
+
+def _storage_token_provider(env=None):
+    global _STORAGE_TOKEN_PROVIDER
+    if _STORAGE_TOKEN_PROVIDER is None:
+        from fleetkit.exec_client.queue_transport import default_azure_storage_token_provider
+        cfg_dir = ((env or env_of()).get("CW_AZURE_CONFIG_DIR") or "").strip() or None
+        _STORAGE_TOKEN_PROVIDER = default_azure_storage_token_provider(
+            azure_config_dir=cfg_dir,
+            runner=_launchd_safe_runner,
+        )
+    return _STORAGE_TOKEN_PROVIDER
+
+
+def _storage_account_of(url, kind):
+    """Validate Azure Queue/Blob URL (`https`, port 443, `*.queue|blob.core.windows.net`, no query/fragment/creds)
+    and return the lowercase storage account name, or raise Refusal."""
+    try:
+        parts = urllib.parse.urlsplit(str(url or "").strip())
+        port = parts.port
+    except ValueError:
+        raise D["Refusal"]("Floor %s URL is not a valid URL; nothing was sent" % kind) from None
+    if parts.scheme != "https" or port not in (None, 443) or parts.username or parts.password or parts.query or parts.fragment:
+        raise D["Refusal"]("Floor %s URL must be https port 443 with no query, fragment or credentials; nothing was sent" % kind)
+    host = (parts.hostname or "").lower()
+    rx = _AZURE_QUEUE_HOST_RE if kind == "queue" else _AZURE_BLOB_HOST_RE
+    if not rx.fullmatch(host):
+        raise D["Refusal"]("Floor %s host is not a pinned Azure %s endpoint; nothing was sent" % (kind, kind))
+    return host.split(".", 1)[0]
+
+
+def _sas_expired(sas, now=None):
+    if not sas:
+        return True
+    try:
+        se_vals = urllib.parse.parse_qs(sas.lstrip("?")).get("se") or []
+        if not se_vals:
+            return False
+        se = se_vals[0].strip()
+        if se.endswith("Z"):
+            se = se[:-1] + "+00:00"
+        exp = datetime.datetime.fromisoformat(se).timestamp()
+        return (time.time() if now is None else float(now)) >= exp
+    except (ValueError, TypeError):
+        return False
+
+
 class QueueBlobTransport:
-    """Floor's Queue + Blob v1 wire format. A command is JSON, base64 inside a <QueueMessage> POSTed to <queue>/messages; the state is published by Floor as state.json and msg/<session>.json under the blob URL. The work id is the session id. A command is never acknowledged on the call: `cancel` reads the published state and says `reserved` until the session is `retired`; a submit or a send is applied once by Floor (it acks a repeated cmd_id `duplicate`)."""
-    def __init__(self, queue_url, queue_sas, blob_url, blob_sas):
+    """Floor's Queue + Blob v1 wire format. Supports SAS auth (legacy, unchanged when valid) and Azure AD Bearer auth (`token_provider`, with single 403 retry via `fallback_token_provider`, never looping)."""
+    def __init__(self, queue_url, queue_sas, blob_url, blob_sas, *, token_provider=None, fallback_token_provider=None):
         self.queue, self.queue_sas, self.blob, self.blob_sas = queue_url.rstrip("/"), (queue_sas or "").lstrip("?"), blob_url.rstrip("/"), (blob_sas or "").lstrip("?")
+        self.token_provider = token_provider
+        self.fallback_token_provider = fallback_token_provider
+        self._fallback_tried = False
     @staticmethod
     def _url(base, path, sas):
         return base + path + ("?" + sas if sas else "")
+    def _bearer_headers(self, provider):
+        try:
+            tok = str(provider())
+        except Exception as err:
+            raise FloorError("Azure storage sign-in unavailable (%s)" % scrub(type(err).__name__, 40)) from None
+        return [("Authorization", "Bearer " + tok), ("x-ms-version", "2020-10-02")]
+    def _call_storage(self, method, base, path, sas, data, headers, missing_ok=False, max_bytes=RESPONSE_MAX):
+        if self.token_provider is not None:
+            return _request(method, self._url(base, path, ""), data, list(headers) + self._bearer_headers(self.token_provider), missing_ok=missing_ok, max_bytes=max_bytes)
+        try:
+            return _request(method, self._url(base, path, sas), data, list(headers), missing_ok=missing_ok, max_bytes=max_bytes)
+        except FloorError as err:
+            if err.status == 403 and self.fallback_token_provider is not None and not self._fallback_tried:
+                self._fallback_tried = True
+                res = _request(method, self._url(base, path, ""), data, list(headers) + self._bearer_headers(self.fallback_token_provider), missing_ok=missing_ok, max_bytes=max_bytes)
+                self.token_provider = self.fallback_token_provider
+                return res
+            raise
     def _enqueue(self, command, payload=None):
         """Send `command` (a dict); `payload` holds the large fields (brief or text), which go in the message or, when it would be over 60 KiB, in a blob."""
         full = dict(command, **(payload or {}))
@@ -282,21 +367,21 @@ class QueueBlobTransport:
         if payload and len(text) > PAYLOAD_LIMIT:
             path = "payload/%s.json" % command["cmd_id"]
             blob = json.dumps(dict({"env": {}}, **payload), sort_keys=True).encode("utf-8")
-            _request("PUT", self._url(self.blob, "/" + path, self.blob_sas), blob, [("x-ms-blob-type", "BlockBlob"), ("Content-Type", "application/json")])
+            self._call_storage("PUT", self.blob, "/" + path, self.blob_sas, blob, [("x-ms-blob-type", "BlockBlob"), ("Content-Type", "application/json")])
             text = base64.b64encode(json.dumps(dict(command, payload=path), sort_keys=True).encode("utf-8")).decode("ascii")
         body = ("<QueueMessage><MessageText>%s</MessageText></QueueMessage>" % text).encode("ascii")
-        _request("POST", self._url(self.queue, "/messages", self.queue_sas), body, [("Content-Type", "application/xml")])
+        self._call_storage("POST", self.queue, "/messages", self.queue_sas, body, [("Content-Type", "application/xml")])
     def _command(self, op, cmd_id, session_id, seq, **more):
         return dict({"v": 1, "cmd_id": cmd_id, "op": op, "session_id": session_id, "seq": int(seq), "at": rfc3339()}, **more)
     def _state(self):
-        state = _parse(_request("GET", self._url(self.blob, "/state.json", self.blob_sas), None, [("Accept", "application/json")])[1])
+        state = _parse(self._call_storage("GET", self.blob, "/state.json", self.blob_sas, None, [("Accept", "application/json")], max_bytes=STATE_RESPONSE_MAX)[1])
         sessions, acks = state.get("sessions"), state.get("acks")
         if state.get("v") != 1 or not isinstance(sessions, dict): raise FloorError("the published state is not v1")
         state["floor_seq"] = state.get("seq", state.get("state_seq"))
         state["acks"] = acks if isinstance(acks, dict) else {}
         return state
     def _blob(self, session_id):
-        status, raw = _request("GET", self._url(self.blob, "/msg/%s.json" % urllib.parse.quote(session_id, safe=""), self.blob_sas), None, [("Accept", "application/json")], missing_ok=True)
+        status, raw = self._call_storage("GET", self.blob, "/msg/%s.json" % urllib.parse.quote(session_id, safe=""), self.blob_sas, None, [("Accept", "application/json")], missing_ok=True)
         return {} if status == 404 else _parse(raw)
     def submit(self, caller, cmd_id, session_id=None, repo=None, ref=None, brief="", mode=None, env=None, priority_class=None, preview=False, project_id=None, reports_to=None, **ignored):
         pid = floor_project_id(project_id=project_id)
@@ -362,17 +447,19 @@ def _base_problem(value):
     if parts.query or parts.fragment: return "it must not carry a query or fragment (the SAS is a separate setting)"
     return D["endpoint_problem"]("%s://%s" % (parts.scheme, parts.netloc))
 
-def transport(queue_url=None):
-    """The transport: the test seam, else an HTTP/queue client (optionally targeting `queue_url` for a Caretaker's own queue)."""
+def transport(queue_url=None, blob_url=None):
+    """The transport: the test seam, else an HTTP/queue client (optionally targeting `queue_url` / `blob_url` for a Caretaker's own queue)."""
     if TRANSPORT is not None:
         if queue_url and callable(getattr(TRANSPORT, "for_queue", None)):
             return TRANSPORT.for_queue(queue_url)
         return TRANSPORT
     D["use_settings"]()
     env = env_of()
-    queue = (str(queue_url or "").strip()) or (env.get("CW_FLOOR_QUEUE_URL") or "").strip()
-    blob = (env.get("CW_FLOOR_BLOB_URL") or "").strip()
-    mode = "queue" if queue_url else ((env.get("CW_FLOOR_TRANSPORT") or "").strip().lower() or ("queue" if queue and blob else "http"))
+    default_q = (env.get("CW_FLOOR_QUEUE_URL") or "").strip()
+    default_b = (env.get("CW_FLOOR_BLOB_URL") or "").strip()
+    queue = (str(queue_url or "").strip()) or default_q
+    blob = (str(blob_url or "").strip()) or default_b
+    mode = "queue" if (queue_url or blob_url) else ((env.get("CW_FLOOR_TRANSPORT") or "").strip().lower() or ("queue" if queue and blob else "http"))
     if mode not in ("queue", "http"): raise D["Refusal"]("CW_FLOOR_TRANSPORT is not queue or http; nothing was created")
     if mode == "queue":
         if not queue or not blob:
@@ -380,7 +467,40 @@ def transport(queue_url=None):
         for value in (queue, blob):
             problem = _base_problem(value)
             if problem: raise D["Refusal"]("a Floor queue or blob URL is refused: %s; nothing was created" % problem)
-        return QueueBlobTransport(queue, _sas("CW_FLOOR_QUEUE_SAS", "CW_FLOOR_QUEUE_SAS_FILE"), blob, _sas("CW_FLOOR_BLOB_SAS", "CW_FLOOR_BLOB_SAS_FILE"))
+        q_sas = _sas("CW_FLOOR_QUEUE_SAS", "CW_FLOOR_QUEUE_SAS_FILE")
+        b_sas = _sas("CW_FLOOR_BLOB_SAS", "CW_FLOOR_BLOB_SAS_FILE")
+        custom_target = bool((queue_url and queue != default_q) or (blob_url and blob != default_b))
+        use_aad = custom_target or (not q_sas) or (not b_sas) or _sas_expired(q_sas) or _sas_expired(b_sas)
+        if use_aad or custom_target:
+            # Pin both queue and blob URLs to Azure Storage HTTPS:443 AND the configured storage account (never a foreign host/account).
+            q_acct = _storage_account_of(queue, "queue")
+            b_acct = _storage_account_of(blob, "blob")
+            cfg_acct = None
+            if default_q:
+                try:
+                    cfg_acct = _storage_account_of(default_q, "queue")
+                except Exception:
+                    cfg_acct = None
+            if cfg_acct is None and default_b:
+                try:
+                    cfg_acct = _storage_account_of(default_b, "blob")
+                except Exception:
+                    cfg_acct = None
+            if custom_target and cfg_acct is None:
+                raise D["Refusal"]("Floor custom queue/blob URL requires a configured storage account; nothing was sent")
+            if cfg_acct is not None and (q_acct != cfg_acct or b_acct != cfg_acct):
+                raise D["Refusal"]("Floor queue/blob URL must match the configured storage account; nothing was sent")
+            if q_acct != b_acct:
+                raise D["Refusal"]("Floor queue and blob URLs must belong to the same storage account; nothing was sent")
+            return QueueBlobTransport(queue, "", blob, "", token_provider=_storage_token_provider(env))
+        # Valid SAS on configured default URLs: unchanged, with single-retry Entra fallback only on 403.
+        fallback_tp = None
+        try:
+            if _storage_account_of(queue, "queue") == _storage_account_of(blob, "blob"):
+                fallback_tp = _storage_token_provider(env)
+        except Exception:
+            fallback_tp = None
+        return QueueBlobTransport(queue, q_sas, blob, b_sas, fallback_token_provider=fallback_tp)
     url = (env.get("CW_FLOOR_URL") or "").strip()
     if not url: raise D["Refusal"]("a repository routes to Floor but CW_FLOOR_URL is not set in the private settings; nothing was created")
     problem = D["endpoint_problem"](url)
@@ -1097,11 +1217,13 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
             rec_label = str((cached_spec or {}).get("client_label") or "")
             rec_env = (env_of().get("CW_FLOOR_ENVIRONMENT") or "production").strip() or "production"
             _rec_queue_url = (env_of().get("CW_FLOOR_EXEC_QUEUE_URL") or env_of().get("CW_FLOOR_QUEUE_URL") or "").strip()
+            _rec_blob_url = (env_of().get("CW_FLOOR_EXEC_BLOB_URL") or "").strip()
             record = {"worker": name, "backend": "floor", "exec_transport": exec_mode, "exec_role": role_name,
                       "exec_owner": owner, "exec_supervisor_id": supervisor_id, "exec_environment": rec_env,
                       "exec_idempotency_key": idem_key, "exec_spec_sha256": reconcile_sha,
                       "exec_deadline_epoch_s": rec_deadline, "exec_domain_key": domain_key,
                       **({"floor_queue_url": _rec_queue_url} if _rec_queue_url else {}),
+                      **({"floor_blob_url": _rec_blob_url} if _rec_blob_url else {}),
                       **({"mode": "orchestrator"} if (args.agent in NOT_AUTHORS or role_name in NOT_AUTHORS) else {}),
                       **({"exec_client_label": rec_label} if rec_label else {}),
                       "session": session_id, "work_id": work_id, "runtime_id": "floor/" + session_id, "url": ENDPOINT_URL,
@@ -1556,11 +1678,13 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
             file=sys.stderr,
         )
     _rec_queue_url = (env_of().get("CW_FLOOR_EXEC_QUEUE_URL") or env_of().get("CW_FLOOR_QUEUE_URL") or "").strip()
+    _rec_blob_url = (env_of().get("CW_FLOOR_EXEC_BLOB_URL") or "").strip()
     record = {"worker": name, "backend": "floor", "exec_transport": exec_mode, "exec_role": role_name,
               "exec_owner": owner, "exec_supervisor_id": supervisor_id, "exec_environment": rec_env,
               "exec_idempotency_key": idem_key, "exec_spec_sha256": spec_sha256,
               "exec_deadline_epoch_s": int(spec["limits"]["deadline_epoch_s"]), "exec_domain_key": domain_key,
               **({"floor_queue_url": _rec_queue_url} if _rec_queue_url else {}),
+              **({"floor_blob_url": _rec_blob_url} if _rec_blob_url else {}),
               **({"mode": "orchestrator"} if (args.agent in NOT_AUTHORS or role_name in NOT_AUTHORS) else {}),
               **({"exec_client_label": spec_label} if spec_label else {}),
               **obj_check_meta,
@@ -4131,6 +4255,85 @@ def _match_floor_session(record, sessions, claimed=()):
         return None, None, "ambiguous"
     return key, row, "matched"
 
+def _floor_watch_health_load(state_dir):
+    path = os.path.join(str(state_dir), FLOOR_WATCH_HEALTH_FILE)
+    if not os.path.exists(path):
+        return {"failed_since": 0, "alerted": False, "last_error": ""}
+    try:
+        with open(path, encoding="utf-8") as handle:
+            doc = json.loads(handle.read())
+        return doc if isinstance(doc, dict) else {"failed_since": 0, "alerted": False, "last_error": ""}
+    except (OSError, ValueError):
+        return {"failed_since": 0, "alerted": False, "last_error": ""}
+
+
+def _floor_watch_health_save(state_dir, doc):
+    path = os.path.join(str(state_dir), FLOOR_WATCH_HEALTH_FILE)
+    try:
+        _write_private(path, json.dumps(doc, indent=2, sort_keys=True) + "\n")
+    except OSError:
+        pass
+
+
+def _note_floor_watch_result(state_dir, ok, now_s, error="", engine=None):
+    """Track consecutive Floor-state read failures across restarts:
+    - Unreadable for >= 15m (900s): `floor_watch_health_decisions` surfaces ONE human entry.
+    - Readable again after alerting: emits ONE recovery notice + clears state (no repetition)."""
+    if not state_dir:
+        return
+    doc = _floor_watch_health_load(state_dir)
+    if ok:
+        was_alerted = bool(doc.get("alerted"))
+        if doc.get("failed_since") or was_alerted or doc.get("last_error"):
+            doc["failed_since"] = 0
+            doc["alerted"] = False
+            doc["last_error"] = ""
+            doc["recovered_at"] = int(now_s)
+            _floor_watch_health_save(state_dir, doc)
+            if was_alerted:
+                print("floor_watch_sync: Floor state is readable again", file=sys.stderr)
+                if engine is not None:
+                    D["_audit"](engine, "floor_watch.recovered", "floor-watch", {"at": int(now_s)})
+    else:
+        changed = False
+        if not int(doc.get("failed_since") or 0):
+            doc["failed_since"] = int(now_s)
+            changed = True
+        clean_err = scrub(error, 120)
+        if clean_err != doc.get("last_error"):
+            doc["last_error"] = clean_err
+            changed = True
+        if not doc.get("alerted") and (int(now_s) - int(doc["failed_since"])) >= FLOOR_WATCH_UNREADABLE_GRACE_S:
+            doc["alerted"] = True
+            changed = True
+            if engine is not None:
+                D["_audit"](engine, "floor_watch.unreadable_15m", "floor-watch", {"failed_since": int(doc["failed_since"]), "error": clean_err})
+        if changed:
+            _floor_watch_health_save(state_dir, doc)
+
+
+def floor_watch_health_decisions(state_dir, now):
+    """Return ONE `tier='human'` heads-up when Floor state has been unreadable for >= 15m; clears automatically when readable."""
+    if not state_dir:
+        return []
+    doc = _floor_watch_health_load(state_dir)
+    failed_since = int(doc.get("failed_since") or 0)
+    if failed_since <= 0 or (int(now) - failed_since) < FLOOR_WATCH_UNREADABLE_GRACE_S:
+        return []
+    err = scrub(doc.get("last_error") or "FloorError", 120)
+    return [{
+        "id": "floor-watch:unreadable",
+        "title": "Floor state unreadable for over 15m",
+        "headline": "Floor state could not be read for over 15m (%s) — Caretaker health and answer wakes may be blocked; check Azure sign-in / Floor storage" % err,
+        "ask": None,
+        "repo": None,
+        "agent": "switchboard",
+        "kind": "floor-watch-unreadable",
+        "since": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(failed_since)),
+        "tier": "human",
+    }]
+
+
 def floor_watch_sync(state_dir, records, engine=None, now=None):
     """Read the Floor controller's sessions (the source of truth for backend=floor): audit `cloud.stopped` once for a finished session and add a virtual record for a session no local file holds. Never raises: an offline pass is not broken by it."""
     now_s = int(time.time() if now is None else now)
@@ -4152,6 +4355,7 @@ def floor_watch_sync(state_dir, records, engine=None, now=None):
             sessions = D["H"]["floor_live_sessions"]()   # no session map (HTTP): the controller's session list ({} on an error); each record is also observed below
         if not isinstance(sessions, dict):
             _LAST_WATCH_SYNC[str(state_dir)] = {"records": list(records), "read_ok": False, "at": now_s}
+            _note_floor_watch_result(state_dir, False, now_s, "sessions_not_dict", engine=engine)
             return records
         list_truncated = bool(getattr(sessions, "truncated", False))
         sessions = {k: v for k, v in sessions.items() if isinstance(v, dict)}
@@ -4161,10 +4365,27 @@ def floor_watch_sync(state_dir, records, engine=None, now=None):
             env = env_of()
             if not any((env.get(k) or "").strip() for k in ("CW_FLOOR_URL", "CW_FLOOR_QUEUE_URL", "CW_FLOOR_BLOB_URL", "CW_FLOOR_TRANSPORT")):
                 return records   # no Floor is configured: nothing to read, and nothing to say
+            _note_floor_watch_result(state_dir, False, now_s, _one_line_text(err), engine=engine)
             print("floor_watch_sync: the Floor state could not be read (%s)" % _one_line_text(err), file=sys.stderr)
             return records
+        _note_floor_watch_result(state_dir, False, now_s, type(err).__name__, engine=engine)
         print("floor_watch_sync: the Floor state could not be read (%s)" % type(err).__name__, file=sys.stderr)
         return records
+    _note_floor_watch_result(state_dir, True, now_s, engine=engine)
+    # Read any Caretaker's explicit `floor_blob_url` into a separate map so prod and staging sessions never mix.
+    custom_blob_sessions = {}
+    default_blob = (env_of().get("CW_FLOOR_BLOB_URL") or "").strip().rstrip("/")
+    for rec in records:
+        if not isinstance(rec, dict) or not is_floor_caretaker(rec):
+            continue
+        cb = str(rec.get("floor_blob_url") or "").strip().rstrip("/")
+        if cb and cb != default_blob and cb not in custom_blob_sessions:
+            try:
+                ct_held = transport(blob_url=cb)
+                ct_s = ct_held._state().get("sessions") if hasattr(ct_held, "_state") else None
+                custom_blob_sessions[cb] = {k: v for k, v in ct_s.items() if isinstance(v, dict)} if isinstance(ct_s, dict) else None
+            except Exception:
+                custom_blob_sessions[cb] = None
     wakes_path = os.path.join(str(state_dir), "floor-terminal-wakes.json")
     woken = {}
     try:
@@ -4188,7 +4409,15 @@ def floor_watch_sync(state_dir, records, engine=None, now=None):
             continue
         worker_label = scrub(record.get("worker"), 40)
         log_key = (sdir_key, str(record.get("worker") or record.get("session") or ""))
-        matched_key, found, match_status = _match_floor_session(record, sessions, claimed=claimed)
+        rec_cb = str(record.get("floor_blob_url") or "").strip().rstrip("/")
+        if rec_cb and rec_cb != default_blob:
+            rec_sessions = custom_blob_sessions.get(rec_cb)
+            if not isinstance(rec_sessions, dict):
+                record["floor_state"] = "unknown"
+                continue
+        else:
+            rec_sessions = sessions
+        matched_key, found, match_status = _match_floor_session(record, rec_sessions, claimed=claimed)
         if match_status == "ambiguous":
             record["floor_state"] = "unknown"
             _log_watch_once(log_key, "ambiguous", "floor_watch_sync: the Floor session of %s is ambiguous; state is unknown" % worker_label)
@@ -4342,7 +4571,8 @@ def wake_floor_caretaker(state_dir, name, text, *, seq=None, key=None, engine=No
         use_seq = int(seq) if seq is not None else int(rec.get("seq", 1)) + 1
         use_key = str(key) if key else send_key(session_id, use_seq, clean_text)
         queue_url = str(rec.get("floor_queue_url") or rec.get("exec_queue_url") or "").strip() or None
-        held = transport(queue_url=queue_url)
+        blob_url = str(rec.get("floor_blob_url") or "").strip() or None
+        held = transport(queue_url=queue_url, blob_url=blob_url)
         receipt = _call(held.message, who, rec["work_id"], use_key, use_seq, clean_text)
         if int(rec.get("seq", 0)) < use_seq:
             rec["seq"] = use_seq
