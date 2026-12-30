@@ -1652,6 +1652,16 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
                 "allowed_landing_destinations": ["refs/heads/widget-land-test"],
                 "grant_ceiling": binding_ceiling,
             }
+            spec = translate_role_to_workspec(
+                role_name="caretaker",
+                operation_id="op-ct-ceiling-check",
+                idempotency_key="c-ct-ceiling-0001",
+                repo="acme-org/widget-service",
+                ref="main",
+                brief_text="Snapshot brief for ordinary issue.",
+                deadline_epoch_s=1893456000 - 100,
+                supervisor_delivery_target=f"sup-{env_label}-caretaker",
+            )
             dec = admit_workspec(spec, auth_origin)
             self.assertEqual(
                 dec["decision"], "admit",
