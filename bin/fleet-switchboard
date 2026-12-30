@@ -12170,10 +12170,10 @@ class GitHubHub:
             return True
 
     def _route(self, item, discovery, now):
-        if discovery is None or discovery.problems:
-            return  # the fleet cannot be read: keep it, ask again next pass
         if item.key.startswith("github.comment:") and self._caretaker_answer_route(item, now):
             return
+        if discovery is None or discovery.problems:
+            return  # the fleet cannot be read: keep it, ask again next pass
         try:
             owner, routed_by = self.route_of(item, discovery.agents, now)
         except GitHubUnavailable:
@@ -13069,7 +13069,7 @@ class GitHubHub:
         incomplete = self.last_incomplete
         primary_failed = self.last_failed_primary   # a primary read that did not answer (a budget stop is not a failure)
         stopped_by_time = incomplete and not primary_failed
-        problem = None if stopped_by_time else self.read_awaiting(repo, now)  # PR 14: current state, not events: read on a fresh start too (once the window is read: not again on every resume)
+        problem = self.read_awaiting(repo, now)  # current state, not events: read even if historical catch-up stopped by budget so open awaiting-user questions are known immediately
         if problem:
             errors.append(problem)
         if cursor is not None and stopped_by_time:   # #494: stopped by the budget part way: the marker stays, the cursor keeps what was read, the rest is read next time

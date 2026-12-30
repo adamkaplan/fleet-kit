@@ -740,6 +740,80 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
                 self.assertEqual(log_text.count("floor_watch.unreadable_15m"), 1)
                 self.assertEqual(log_text.count("floor_watch.recovered"), 1)
 
+    def test_03_facts_routes_caretaker_answer_with_herdr_unreachable_and_two_daemons_share_cmd_id(self) -> None:
+        """RED on main 9031636d6: through REAL hub.facts() when herdr is unreachable (discovery.problems non-empty),
+        owner's unsigned answer STILL wakes the Caretaker (never stuck behind discovery.problems), AND two
+        separate daemons with different local `seq` produce the exact same `cmd_id` so Floor deduplicates to 1 wake."""
+        sb = self.sb
+        cf = self.cf
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            s1, s2 = tmp / "daemon1", tmp / "daemon2"
+            s1.mkdir(); s2.mkdir()
+            (s1 / "cloud").mkdir(); (s2 / "cloud").mkdir()
+            ct_queue = "https://acct1.queue.core.windows.net/ct-stg-q"
+            base_rec = {
+                "worker": "ct-stg-r4", "backend": "floor", "exec_transport": "queue", "exec_role": "caretaker",
+                "mode": "orchestrator", "agent": "caretaker", "work_id": "wrk_ct_r4_real", "session": "ct-stg-r4",
+                "runtime_id": "floor/ct-stg-r4", "url": "https://floor.example.internal",
+                "floor_queue_url": ct_queue, "repo": "acme-org/widget-service", "issue": 660, "exec_deadline_epoch_s": 9000,
+            }
+            self.cw.save_record(s1, dict(base_rec, seq=1))
+            self.cw.save_record(s2, dict(base_rec, seq=7))   # different local seq on second daemon!
+
+            cfg = dict(
+                sb.DEFAULTS,
+                awaiting_label="owner:awaiting-user",
+                awaiting_cos_label="owner:awaiting-cos",
+                github_repos=["acme-org/widget-service"],
+                gh_users={"acme-org/*": "owner-login"},
+            )
+            issue_payload = {
+                "number": 660, "title": "[STAGING TEST] CT-R4", "state": "open",
+                "labels": [{"name": "owner:awaiting-user"}],
+                "body": "## Decision required\nOption A or B?\n\n<!-- fleet-switchboard:from=ct-stg-r4 -->\n",
+                "updated_at": "2026-12-30T00:45:00Z",
+            }
+            ans = sb._comment_item(
+                "acme-org/widget-service",
+                {"id": 99660, "user": {"login": "owner-login"}, "body": "Option A"},
+                {"number": 660, "user": {"login": "owner-login"}, "body": issue_payload["body"]},
+                2000.0,
+            )
+            self.assertIsNotNone(ans)
+
+            sent_keys: list[tuple[str, str, int]] = []
+
+            class _DedupTransport:
+                def for_queue(self, qurl):
+                    return self
+
+                def message(self, who, work_id, key, seq, text):
+                    sent_keys.append((work_id, key, seq))
+                    return {"id": key, "ack": "delivered"}
+
+            def _run_hub(state_dir):
+                hub = sb.GitHubHub(cfg, state_dir, sb.AuditLog(state_dir / "audit.jsonl"), now=lambda: 2005.0)
+                hub.discover = lambda: sb.Discovery(problems=["herdr unreachable"])
+                hub.note_awaiting_issue("acme-org/widget-service", issue_payload, when=1990.0)
+                hub.queue[ans.key] = ans
+                hub.facts()
+                return hub
+
+            with mock.patch.object(cf, "TRANSPORT", _DedupTransport()), \
+                 mock.patch.object(cf, "floor_who", return_value="acme-caller"), \
+                 mock.patch.object(cf, "_wait_ack", return_value="delivered"):
+                hub1 = _run_hub(s1)
+                self.assertNotIn(ans.key, hub1.queue)
+                self.assertEqual(len(sent_keys), 1)
+
+                hub2 = _run_hub(s2)
+                self.assertNotIn(ans.key, hub2.queue)
+                self.assertEqual(len(sent_keys), 2)
+                # Different local seq (2 vs 8), IDENTICAL cmd_id -> Floor deduplicates to strictly 1 wake!
+                self.assertNotEqual(sent_keys[0][2], sent_keys[1][2])
+                self.assertEqual(sent_keys[0][1], sent_keys[1][1])
+
 
 if __name__ == "__main__":
     unittest.main()
