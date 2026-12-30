@@ -2448,5 +2448,48 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
         self.assertEqual([str(c["id"]) for c in coms], ["9001"])
 
 
+    def test_16_session_retired_stops_caretaker_wake_retries(self) -> None:
+        """RED on 3c12b8d72: when Floor answers 'refused: session retired' on op=message,
+        drain_caretaker_answer_wakes MUST stop retrying, clear the pending wake, and emit one
+        undelivered notice (same rule as 'work cancelled' and 'caretaker_record_not_found')."""
+        import json
+        cf = self.cf
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            (state / "cloud").mkdir()
+            self.cw.save_record(state, {
+                "worker": "ct-retired-24", "backend": "floor", "exec_transport": "queue",
+                "exec_role": "caretaker", "agent": "caretaker", "mode": "orchestrator",
+                "exec_owner": "acme-owner", "exec_supervisor_id": "sup-1", "exec_environment": "production",
+                "work_id": "wrk_retired_24", "session": "ct-retired-24", "runtime_id": "floor/ct-retired-24",
+                "repo": "acme-org/widget-service", "issue": 24, "seq": 1, "started_at": 6000,
+                "url": "https://floor.example.internal",
+                "floor_queue_url": "https://acct1.queue.core.windows.net/cmd-ct",
+                "floor_blob_url": "https://acct1.blob.core.windows.net/floor-ct",
+            })
+            cf.record_caretaker_answer_wake(
+                state, caretaker="ct-retired-24", repo="acme-org/widget-service",
+                number=24, comment_id="9924", sender="owner-login", body="ping",
+                question_since=6005, now=6010,
+            )
+            calls = [0]
+
+            class _RetTr:
+                def for_queue(self, q): return self
+                def message(self, who, wid, key, seq, text):
+                    calls[0] += 1
+                    raise cf.FloorError("refused: session retired")
+
+            with mock.patch.object(cf, "TRANSPORT", _RetTr()), \
+                 mock.patch.object(cf, "floor_who", return_value="acme-caller"):
+                cf.drain_caretaker_answer_wakes(state, engine=None, now=6010)
+                doc = json.loads((state / cf.CARETAKER_ANSWER_WAKES_FILE).read_text(encoding="utf-8"))
+                self.assertEqual(doc["pending"], {})
+                self.assertEqual(calls[0], 1)
+                # Subsequent drain ticks MUST NOT retry
+                cf.drain_caretaker_answer_wakes(state, engine=None, now=7000)
+                self.assertEqual(calls[0], 1)
+
+
 if __name__ == "__main__":
     unittest.main()
