@@ -56,10 +56,10 @@
         "landing_policy": "none",
         "preview_access": "none",
         "egress_profile": "standard",
-        "github_api_access": "write",
+        "github_api_access": "none",
         "delegation": {
           "allowed": true,
-          "max_depth": 2,
+          "max_depth": 1,
           "max_children": 10,
           "delegatable_roles": [
             "coder",
@@ -71,7 +71,7 @@
       "proof_requirement": "turn_evidence",
       "require_task_output": false,
       "default_limits": {
-        "timeout_seconds": 3600,
+        "timeout_seconds": 1800,
         "max_seats": 1,
         "max_brief_bytes": 65536
       }
