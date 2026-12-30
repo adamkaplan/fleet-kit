@@ -2304,11 +2304,34 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
             self.assertFalse((state / "cloud" / "ct-rej-launch.json").exists())
 
     def test_15_stale_issue_event_not_newer_than_snapshot_is_dropped(self) -> None:
-        """RED on 3c12b8d72: an issue body-edit event queued before or at the Caretaker's snapshot time
-        (item.when <= rec['started_at']) MUST be dropped (0 wakes sent), while a strictly newer edit
-        (item.when > rec['started_at']) delivers once."""
+        """RED on cd42e797 and 3c12b8d72: compare GitHub's own updated_at (stored at snapshot
+        launch) and comment IDs, tested through real _fetch_github_issue_snapshot, _issue_item,
+        and _comment_item:
+        (1) old issue text arriving AFTER started_at is dropped;
+        (2) real edit newer than snapshot arriving BEFORE started_at is sent;
+        (3) equal updated_at compares text (same text dropped, different text sent);
+        (4) snapshot comment ID dropped, new comment ID sent;
+        (5) old record without issue_snapshot_updated_at / issue_snapshot_comment_ids behaves as today."""
         sb = self.sb
         cf = self.cf
+        snap_body = "Snapshot v2 body text"
+        snap_sha = hashlib.sha256(snap_body.encode("utf-8")).hexdigest()
+
+        # Verify _fetch_github_issue_snapshot(..., return_updated_at=True) returns updated_at from same response
+        def _fake_gh_run(cmd, **_kw):
+            url = cmd[-1]
+            if url.endswith("/comments?per_page=100"):
+                out = json.dumps([{"id": 9001, "user": {"login": "owner-login"}, "created_at": "2026-12-30T14:14:00Z", "updated_at": "2026-12-30T14:14:00Z", "body": "initial comment"}])
+            else:
+                out = json.dumps({"title": "Snap Title", "body": snap_body, "updated_at": "2026-12-30T14:15:00Z"})
+            return types.SimpleNamespace(returncode=0, stdout=out, stderr="")
+
+        t, b, coms, upd = cf._fetch_github_issue_snapshot("acme-org/widget-service", 384, runner=_fake_gh_run, return_updated_at=True)
+        self.assertEqual(t, "Snap Title")
+        self.assertEqual(b, snap_body)
+        self.assertEqual(upd, "2026-12-30T14:15:00Z")
+        self.assertEqual([str(c["id"]) for c in coms], ["9001"])
+
         with tempfile.TemporaryDirectory() as td:
             state = Path(td)
             (state / "cloud").mkdir()
@@ -2319,34 +2342,36 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
                 "work_id": "wrk_384_snap", "session": "ct-384-snap", "runtime_id": "floor/ct-384-snap",
                 "repo": "acme-org/widget-service", "issue": 384, "seq": 1, "started_at": 6000,
                 "issue_repo": "acme-org/widget-service", "post_results_to_issue": True,
+                "issue_body_sha": snap_sha,
+                "issue_snapshot_updated_at": "2026-12-30T14:15:00Z",
+                "issue_snapshot_comment_ids": ["9001"],
                 "url": "https://floor.example.internal",
                 "floor_queue_url": "https://acct1.queue.core.windows.net/cmd-ct",
                 "floor_blob_url": "https://acct1.blob.core.windows.net/floor-ct",
             })
             cfg = dict(sb.DEFAULTS, awaiting_label="owner:awaiting-user", awaiting_cos_label="owner:awaiting-cos",
                        github_repos=["acme-org/widget-service"], gh_users={"acme-org/*": "owner-login"})
-            hub = sb.GitHubHub(cfg, state, sb.AuditLog(state / "audit.jsonl"), now=lambda: 6010.0)
+            hub = sb.GitHubHub(cfg, state, sb.AuditLog(state / "audit.jsonl"), now=lambda: 6050.0)
             broken = sb.Discovery(); broken.problems.append("herdr unreachable")
             hub.engine = types.SimpleNamespace(
                 discovery=broken, actor="daemon", audit=hub.audit, state_dir=state, config=cfg, _note=lambda *a, **kw: None,
             )
             hub.discover = lambda: broken
 
-            stale_before = sb.GitHubItem(
-                "github.issue:384", "issue", "issue #384 edited", "acme-org/widget-service",
-                [384], [], "owner-login", 5990.0, numbers=(384,),
-            )
-            stale_before.excerpt = stale_before.full_body = "OLD pre-edit text"
-            stale_equal = sb.GitHubItem(
-                "github.issue:384:eq", "issue", "issue #384 edited", "acme-org/widget-service",
-                [384], [], "owner-login", 6000.0, numbers=(384,),
-            )
-            stale_equal.excerpt = stale_equal.full_body = "AT-snapshot text"
-            newer_edit = sb.GitHubItem(
-                "github.issue:384:new", "issue", "issue #384 edited", "acme-org/widget-service",
-                [384], [], "owner-login", 6005.0, numbers=(384,),
-            )
-            newer_edit.excerpt = newer_edit.full_body = "NEW post-snapshot edit"
+            def _mk_issue(updated_at, body, recv_now):
+                it = sb._issue_item("acme-org/widget-service", {
+                    "id": 38400, "number": 384, "title": "Snap Title", "body": body,
+                    "updated_at": updated_at, "user": {"login": "owner-login"},
+                }, recv_now, what="edited")
+                self.assertIsNotNone(it)
+                return it
+
+            def _mk_comment(cid, body, recv_now):
+                it = sb._comment_item("acme-org/widget-service", {
+                    "id": cid, "body": body, "user": {"login": "owner-login"},
+                }, {"number": 384, "user": {"login": "owner-login"}, "body": snap_body}, recv_now)
+                self.assertIsNotNone(it)
+                return it
 
             wakes_sent: list[tuple[str, str]] = []
 
@@ -2359,17 +2384,67 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
             with mock.patch.object(cf, "TRANSPORT", _WakeTr()), \
                  mock.patch.object(cf, "floor_who", return_value="acme-caller"), \
                  mock.patch.object(cf, "_wait_ack", return_value="delivered"):
-                hub.enqueue([stale_before, stale_equal])
+                # (1) Old text received AFTER started_at (6050 > 6000) -> MUST be dropped
+                old_late = _mk_issue("2026-12-30T14:10:00Z", "OLD v1 pre-snapshot text", 6050.0)
+                hub.enqueue([old_late])
                 hub.facts()
                 self.assertEqual(len(wakes_sent), 0)
-                self.assertNotIn(stale_before.key, hub.queue)
-                self.assertNotIn(stale_equal.key, hub.queue)
+                self.assertNotIn(old_late.key, hub.queue)
 
-                hub.enqueue([newer_edit])
+                # (2) Real edit newer than snapshot received BEFORE started_at (5995 < 6000) -> MUST be sent
+                real_early = _mk_issue("2026-12-30T14:16:00Z", "REAL post-snapshot edit", 5995.0)
+                hub.enqueue([real_early])
                 hub.facts()
                 self.assertEqual(len(wakes_sent), 1)
-                self.assertIn("NEW post-snapshot edit", wakes_sent[0][1])
-                self.assertNotIn(newer_edit.key, hub.queue)
+                self.assertIn("REAL post-snapshot edit", wakes_sent[0][1])
+
+                # (3) Equal updated_at: same text -> dropped; different text -> sent
+                eq_same = _mk_issue("2026-12-30T14:15:00Z", snap_body, 6060.0)
+                hub.enqueue([eq_same])
+                hub.facts()
+                self.assertEqual(len(wakes_sent), 1)
+                self.assertNotIn(eq_same.key, hub.queue)
+
+                eq_diff = _mk_issue("2026-12-30T14:15:00Z", "Same-second different body", 6061.0)
+                hub.enqueue([eq_diff])
+                hub.facts()
+                self.assertEqual(len(wakes_sent), 2)
+                self.assertIn("Same-second different body", wakes_sent[1][1])
+
+                # (4) Comments by ID: snapshot comment 9001 dropped, new comment 9002 sent
+                old_com = _mk_comment(9001, "initial comment", 6062.0)
+                new_com = _mk_comment(9002, "brand new comment", 6063.0)
+                hub.enqueue([old_com, new_com])
+                hub.facts()
+                self.assertEqual(len(wakes_sent), 3)
+                self.assertIn("brand new comment", wakes_sent[2][1])
+                self.assertNotIn(old_com.key, hub.queue)
+
+                # (5) Legacy record without issue_snapshot_updated_at / issue_snapshot_comment_ids behaves as today
+                self.cw.save_record(state, {
+                    "worker": "ct-385-legacy", "backend": "floor", "exec_transport": "queue",
+                    "exec_role": "caretaker", "agent": "caretaker", "mode": "orchestrator",
+                    "exec_owner": "acme-owner", "exec_supervisor_id": "sup-1", "exec_environment": "production",
+                    "work_id": "wrk_385_legacy", "session": "ct-385-legacy", "runtime_id": "floor/ct-385-legacy",
+                    "repo": "acme-org/widget-service", "issue": 385, "seq": 1, "started_at": 6000,
+                    "issue_repo": "acme-org/widget-service", "post_results_to_issue": True,
+                    "issue_body_sha": snap_sha,
+                    "url": "https://floor.example.internal",
+                    "floor_queue_url": "https://acct1.queue.core.windows.net/cmd-ct",
+                    "floor_blob_url": "https://acct1.blob.core.windows.net/floor-ct",
+                })
+                leg_same = sb._issue_item("acme-org/widget-service", {
+                    "id": 38500, "number": 385, "title": "Legacy", "body": snap_body,
+                    "updated_at": "2026-12-30T14:10:00Z", "user": {"login": "owner-login"},
+                }, 6070.0, what="edited")
+                leg_diff = sb._issue_item("acme-org/widget-service", {
+                    "id": 38500, "number": 385, "title": "Legacy", "body": "Legacy updated body",
+                    "updated_at": "2026-12-30T14:11:00Z", "user": {"login": "owner-login"},
+                }, 6071.0, what="edited")
+                hub.enqueue([leg_same, leg_diff])
+                hub.facts()
+                self.assertEqual(len(wakes_sent), 4)
+                self.assertIn("Legacy updated body", wakes_sent[3][1])
 
 
 if __name__ == "__main__":
