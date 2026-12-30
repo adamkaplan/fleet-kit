@@ -1614,7 +1614,7 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
         self.assertEqual(spec["limits"]["timeout_seconds"], 1800)
         cc = spec["authority"]["delegation"]["child_ceiling"]
         self.assertEqual(cc["github_api_access"], "none")
-        self.assertEqual(cc["effect_class"], "land_gated")
+        self.assertEqual(cc["effect_class"], "workspace_write")
         self.assertEqual(cc["repo_access"], "write")
 
         for env_label, binding_ceiling in (
