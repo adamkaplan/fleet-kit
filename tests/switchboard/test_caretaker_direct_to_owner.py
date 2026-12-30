@@ -853,7 +853,7 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
                 hub_t.last_incomplete = True
                 hub_t.last_failed_primary = False
                 return [], []
-            watch = types.SimpleNamespace(repo="acme-org/widget-service")
+            watch = sb.Watch("acme-org/widget-service")
             with mock.patch.object(hub_t, "catch_up_items", side_effect=_stopped_items), \
                  mock.patch.object(hub_t, "read_awaiting", side_effect=lambda r, n: aw_calls.append(n) or None):
                 hub_t.catch_up(watch, clock[0])
