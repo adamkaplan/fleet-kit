@@ -1005,6 +1005,134 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
                 self.assertEqual(sent_wakes[0][1], "wrk_e2e_r4")
                 self.assertIn("Option A", sent_wakes[0][3])
 
+    def test_05_drain_real_queue_blob_transport_missing_v_and_ack_error_surface(self) -> None:
+        """RED on e78e7d4b8: through REAL drain_caretaker_answer_wakes -> wake_floor_caretaker ->
+        REAL QueueBlobTransport -> REAL _wait_ack (only HTTP `_request` mocked to answer like Azure):
+        (A) state.json without `v` (only sessions/acks/seq/written_at) is accepted and delivers the wake;
+        (B) 403 on state.json is surfaced in `last_error` with HTTP status and zero URL/token/SAS leak;
+        (C) unknown v=2 is still rejected and surfaced in `last_error` instead of bare `ack_timeout`."""
+        import json
+        cf = self.cf
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            (state / "cloud").mkdir()
+            ct_queue = "https://acct1.queue.core.windows.net/cmd-caretaker-stg"
+            ct_blob = "https://acct1.blob.core.windows.net/floor-fleet-stg"
+            self.cw.save_record(state, {
+                "worker": "ct-stg-ack", "backend": "floor", "exec_transport": "queue", "exec_role": "caretaker",
+                "mode": "orchestrator", "agent": "caretaker", "work_id": "wrk_stg_ack", "session": "ct-stg-ack",
+                "runtime_id": "floor/ct-stg-ack", "url": "https://floor.example.internal",
+                "floor_queue_url": ct_queue, "floor_blob_url": ct_blob,
+                "repo": "acme-org/widget-service", "issue": 660, "seq": 1, "exec_deadline_epoch_s": 9000,
+            })
+            fake_env = {
+                "CW_FLOOR_QUEUE_URL": "https://acct1.queue.core.windows.net/cmd-fleet-prod",
+                "CW_FLOOR_BLOB_URL": "https://acct1.blob.core.windows.net/floor-fleet-prod",
+                "CW_FLOOR_CALLER": "fleet",
+            }
+            orig_wait_ack = cf._wait_ack
+
+            def _fast_wait_ack(held, cmd_id, initial=None, **kw):
+                return orig_wait_ack(held, cmd_id, initial=initial, sleep_fn=lambda _: None, timeout=0.02, **kw)
+
+            # Case A: Azure returns state.json WITHOUT "v" (only sessions, acks, seq, written_at)
+            ckey_a = "acme-org/widget-service#660:comment:99001"
+            expected_cmd_a = cf.send_key("wrk_stg_ack", 0, ckey_a)
+            posted_msgs: list[str] = []
+
+            def _azure_no_v(method, url, body=None, headers=None, **kw):
+                if method == "POST" and "/messages" in url:
+                    posted_msgs.append(url)
+                    return 201, b""
+                if method == "GET" and url.endswith("/state.json"):
+                    payload = {
+                        "seq": 42100,
+                        "written_at": "2026-12-30T02:15:53Z",
+                        "sessions": {"wrk_stg_ack": {"state": "idle"}},
+                        "acks": {expected_cmd_a: "delivered-into-turn 31"},
+                    }
+                    return 200, json.dumps(payload).encode("utf-8")
+                raise AssertionError(f"unexpected request {method} {url}")
+
+            with mock.patch.object(cf, "TRANSPORT", None), \
+                 mock.patch.object(self.cw, "use_settings", lambda: None), \
+                 mock.patch.object(cf, "env_of", return_value=fake_env), \
+                 mock.patch.object(cf, "_storage_token_provider", return_value=lambda: "aad-tok-1"), \
+                 mock.patch.object(cf, "_request", side_effect=_azure_no_v), \
+                 mock.patch.object(cf, "_wait_ack", side_effect=_fast_wait_ack):
+                cf.record_caretaker_answer_wake(
+                    state, caretaker="ct-stg-ack", repo="acme-org/widget-service", number=660,
+                    question_since=1000, comment_id="99001", sender="owner-login", body="Option B", now=2000,
+                )
+                res_a = cf.drain_caretaker_answer_wakes(state, now=2001)
+                self.assertEqual(res_a["delivered"], 1)
+                self.assertEqual(res_a["failed"], 0)
+                self.assertEqual(len(posted_msgs), 1)
+                doc_a = json.loads((state / cf.CARETAKER_ANSWER_WAKES_FILE).read_text(encoding="utf-8"))
+                self.assertEqual(doc_a["pending"], {})
+                self.assertIn(ckey_a, doc_a["sent"])
+
+            # Case B: Azure returns 403 with URL/SAS/Bearer in error -> surfaced with HTTP 403 and zero secret leak
+            def _azure_403(method, url, body=None, headers=None, **kw):
+                if method == "POST" and "/messages" in url:
+                    return 201, b""
+                if method == "GET" and url.endswith("/state.json"):
+                    raise cf.FloorError(
+                        "GET https://acct1.blob.core.windows.net/floor-fleet-stg/state.json?sig=SECRET_SAS_99 "
+                        "Bearer SECRET_AAD_88 AuthorizationPermissionMismatch",
+                        403,
+                    )
+                raise AssertionError(f"unexpected request {method} {url}")
+
+            ckey_b = "acme-org/widget-service#660:comment:99002"
+            with mock.patch.object(cf, "TRANSPORT", None), \
+                 mock.patch.object(self.cw, "use_settings", lambda: None), \
+                 mock.patch.object(cf, "env_of", return_value=fake_env), \
+                 mock.patch.object(cf, "_storage_token_provider", return_value=lambda: "aad-tok-1"), \
+                 mock.patch.object(cf, "_request", side_effect=_azure_403), \
+                 mock.patch.object(cf, "_wait_ack", side_effect=_fast_wait_ack):
+                cf.record_caretaker_answer_wake(
+                    state, caretaker="ct-stg-ack", repo="acme-org/widget-service", number=660,
+                    question_since=1000, comment_id="99002", sender="owner-login", body="Option C", now=2010,
+                )
+                res_b = cf.drain_caretaker_answer_wakes(state, now=2011)
+                self.assertEqual(res_b["delivered"], 0)
+                self.assertEqual(res_b["failed"], 1)
+                doc_b = json.loads((state / cf.CARETAKER_ANSWER_WAKES_FILE).read_text(encoding="utf-8"))
+                err_b = doc_b["pending"][ckey_b]["last_error"]
+                self.assertIn("ack_timeout", err_b)
+                self.assertIn("HTTP 403", err_b)
+                self.assertNotIn("https://", err_b)
+                self.assertNotIn("acct1.blob", err_b)
+                self.assertNotIn("SECRET_SAS_99", err_b)
+                self.assertNotIn("SECRET_AAD_88", err_b)
+
+            # Case C: unknown v=2 is still rejected and surfaced in last_error
+            def _azure_v2(method, url, body=None, headers=None, **kw):
+                if method == "POST" and "/messages" in url:
+                    return 201, b""
+                if method == "GET" and url.endswith("/state.json"):
+                    return 200, json.dumps({"v": 2, "sessions": {}, "acks": {}}).encode("utf-8")
+                raise AssertionError(f"unexpected request {method} {url}")
+
+            ckey_c = "acme-org/widget-service#660:comment:99003"
+            with mock.patch.object(cf, "TRANSPORT", None), \
+                 mock.patch.object(self.cw, "use_settings", lambda: None), \
+                 mock.patch.object(cf, "env_of", return_value=fake_env), \
+                 mock.patch.object(cf, "_storage_token_provider", return_value=lambda: "aad-tok-1"), \
+                 mock.patch.object(cf, "_request", side_effect=_azure_v2), \
+                 mock.patch.object(cf, "_wait_ack", side_effect=_fast_wait_ack):
+                cf.record_caretaker_answer_wake(
+                    state, caretaker="ct-stg-ack", repo="acme-org/widget-service", number=660,
+                    question_since=1000, comment_id="99003", sender="owner-login", body="Option D", now=2020,
+                )
+                res_c = cf.drain_caretaker_answer_wakes(state, now=2021)
+                self.assertEqual(res_c["failed"], 1)
+                doc_c = json.loads((state / cf.CARETAKER_ANSWER_WAKES_FILE).read_text(encoding="utf-8"))
+                err_c = doc_c["pending"][ckey_c]["last_error"]
+                self.assertIn("ack_timeout", err_c)
+                self.assertIn("v=2", err_c)
+
 
 if __name__ == "__main__":
     unittest.main()

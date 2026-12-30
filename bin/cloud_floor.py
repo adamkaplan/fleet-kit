@@ -376,7 +376,9 @@ class QueueBlobTransport:
     def _state(self):
         state = _parse(self._call_storage("GET", self.blob, "/state.json", self.blob_sas, None, [("Accept", "application/json")], max_bytes=STATE_RESPONSE_MAX)[1])
         sessions, acks = state.get("sessions"), state.get("acks")
-        if state.get("v") != 1 or not isinstance(sessions, dict): raise FloorError("the published state is not v1")
+        v = state.get("v")
+        if (v is not None and v != 1) or not isinstance(sessions, dict):
+            raise FloorError("the published state is not v1 (v=%r)" % (v,))
         state["floor_seq"] = state.get("seq", state.get("state_seq"))
         state["acks"] = acks if isinstance(acks, dict) else {}
         return state
@@ -807,17 +809,37 @@ def cancel_key(session_id, seq):
 def act_key(session_id, op, seq):
     return "c-" + _hash(session_id, op, seq)
 
-def _wait_ack(held, cmd_id, initial=None, sleep_fn=time.sleep, timeout=15.0):
+def _safe_floor_error(err, limit=120):
+    """Short, credential-safe summary of a Floor/storage error: includes HTTP status if present, never URLs, query strings, or tokens."""
+    status = getattr(err, "status", None)
+    msg = str(err or "")
+    msg = re.sub(r"https?://\S+", "<url>", msg)
+    msg = re.sub(r"\?\S+", "", msg)
+    msg = re.sub(r"(?i)bearer\s+\S+", "Bearer <redacted>", msg)
+    msg = re.sub(r"(?i)(sig|sv|se|sp|skt|ske|skoid|sktid)=[^&\s]+", r"\1=<redacted>", msg)
+    msg = scrub(msg, limit)
+    if isinstance(status, int) and status > 0:
+        prefix = "HTTP %d" % status
+        return "%s: %s" % (prefix, msg) if msg and prefix not in msg else prefix
+    return msg or type(err).__name__
+
+
+def _wait_ack(held, cmd_id, initial=None, sleep_fn=time.sleep, timeout=15.0, last_error=None):
     if isinstance(initial, dict) and isinstance(initial.get("ack"), str): return initial["ack"]
     if not hasattr(held, "_state"): return None   # no ack and no state to read: nothing shows Floor applied it
     deadline = time.time() + timeout
+    seen_err = None
     while True:
         try:
             ack = held._state()["acks"].get(cmd_id)
             if isinstance(ack, str): return ack
-        except FloorError:
-            pass
-        if time.time() >= deadline: return None
+            seen_err = None
+        except FloorError as err:
+            seen_err = _safe_floor_error(err)
+        if time.time() >= deadline:
+            if seen_err and isinstance(last_error, list):
+                last_error.append(seen_err)
+            return None
         sleep_fn(0.5)
 
 def submit_work(who, cmd_id, **fields):
@@ -4368,8 +4390,9 @@ def floor_watch_sync(state_dir, records, engine=None, now=None):
             _note_floor_watch_result(state_dir, False, now_s, _one_line_text(err), engine=engine)
             print("floor_watch_sync: the Floor state could not be read (%s)" % _one_line_text(err), file=sys.stderr)
             return records
-        _note_floor_watch_result(state_dir, False, now_s, type(err).__name__, engine=engine)
-        print("floor_watch_sync: the Floor state could not be read (%s)" % type(err).__name__, file=sys.stderr)
+        safe_err = _safe_floor_error(err)
+        _note_floor_watch_result(state_dir, False, now_s, safe_err, engine=engine)
+        print("%s floor_watch_sync: the Floor state could not be read (%s)" % (rfc3339(now_s), safe_err), file=sys.stderr)
         return records
     _note_floor_watch_result(state_dir, True, now_s, engine=engine)
     # Read any Caretaker's explicit `floor_blob_url` into a separate map so prod and staging sessions never mix.
@@ -4577,11 +4600,13 @@ def wake_floor_caretaker(state_dir, name, text, *, seq=None, key=None, engine=No
         if int(rec.get("seq", 0)) < use_seq:
             rec["seq"] = use_seq
             D["save_record"](state_dir, rec)
-        ack = _wait_ack(held, use_key, receipt)
+        ack_err = []
+        ack = _wait_ack(held, use_key, receipt, last_error=ack_err)
         if engine is not None:
             D["_audit"](engine, "cloud.caretaker_wake", name, {"from": sender, "chars": len(clean_text), "backend": "floor", "seq": use_seq, "ack": scrub(ack, 80)})
         if ack is None:
-            return {"sent": False, "error": "ack_timeout", "seq": use_seq, "key": use_key}
+            err_detail = "ack_timeout (%s)" % ack_err[-1] if ack_err else "ack_timeout"
+            return {"sent": False, "error": err_detail, "seq": use_seq, "key": use_key}
         if str(ack).startswith(("refused", "rejected")):
             return {"sent": False, "error": scrub(str(ack), 120), "seq": use_seq, "key": use_key}
         return {"sent": True, "seq": use_seq, "key": use_key, "ack": ack}
