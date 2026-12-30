@@ -1901,9 +1901,13 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
                 self.assertEqual(err_out.count("caretaker_work_id_lookup: recovered for ct-err"), 1)
 
                 # (f) Terminal/missing-record Caretaker pending wakes end once with ONE note; transient keeps retrying
+                self.cw.save_record(state, dict(base_rec, worker="ct-missing-99", agent="caretaker", exec_role="caretaker",
+                                                mode="orchestrator", session="ct-missing-99", runtime_id="floor/ct-missing-99",
+                                                issue=371, exec_idempotency_key="idem-ct-missing-99", reports_to="cos"))
                 cf.record_caretaker_answer_wake(state, caretaker="ct-missing-99", repo="acme-org/widget-service",
                                                 number=371, question_since=1, comment_id="8001", sender="owner-login",
                                                 body="hi", now=5000)
+                (state / "cloud" / "ct-missing-99.json").unlink()
                 cf.record_caretaker_answer_wake(state, caretaker="ct-acc", repo="acme-org/widget-service",
                                                 number=366, question_since=1, comment_id="8002", sender="owner-login",
                                                 body="hi2", now=5000)
@@ -1943,7 +1947,7 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
         - sup-laptop-main main mailbox seq=1 is fetched, acked once, and delivered unaffected;
         - staging Caretaker record is completely ignored."""
         import json
-        from fleetkit.exec_client.codec import validate_lookup_response
+        from fleetkit.exec_client.codec import compute_result_id, validate_lookup_response
 
         sb = self.sb
         cf = self.cf
@@ -2015,16 +2019,18 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
             posted_comments: list[str] = []
             cos_messages: list[str] = []
 
-            def _mk_rcpt(owner, sup, seq, wid, rid, summary, tstate="done"):
+            def _mk_rcpt(owner, sup, seq, wid, _rid_hint, summary, tstate="done"):
+                ev_sha = "e" * 64
+                rid = compute_result_id(wid, seq, tstate, ev_sha)
                 return {
                     "schema": "workspec.result.v1",
                     "result_id": rid, "work_id": wid, "owner": owner, "supervisor_id": sup,
                     "supervisor_generation": 1, "seq": seq, "terminal_state": tstate,
                     "resolved_rev": "d" * 40, "summary": summary, "error_code": "",
-                    "client_label": "", "idempotency_key": f"idem-{rid}", "operation_id": f"op-{rid}",
+                    "client_label": "", "idempotency_key": f"idem-{_rid_hint}", "operation_id": f"op-{_rid_hint}",
                     "origin": "direct", "parent_work_id": "", "consumed": False,
                     "artifacts": [], "proof": {"requirement": "turn_evidence", "satisfied": True,
-                                               "evidence_sha256": "e" * 64, "landed_sha": ""},
+                                               "evidence_sha256": ev_sha, "landed_sha": ""},
                 }
 
             class _FakeMultiTr:
