@@ -12065,15 +12065,46 @@ class GitHubHub:
         github_facts.toasts = self.toasts
         return github_facts
 
+    def _caretaker_watched_repos(self):
+        """Repos of tracked, non-retired, non-finished Floor Caretaker records (excluding excluded_repos).
+        Always consulted by `reconcile`, even when local `herdr` discovery has problems."""
+        if self.state_dir is None:
+            return set()
+        found = set()
+        try:
+            cw = load_module("cloud_worker").bind(globals())
+            cf = cw.cloud_floor
+            retired = read_retired(self.state_dir)
+            finished = getattr(cf, "FINISHED_STATES", ("done", "failed", "retired", "cancelled"))
+            for rec in cw.list_records(self.state_dir):
+                if not cf.is_floor_caretaker(rec):
+                    continue
+                wname = str(rec.get("worker") or "").strip()
+                if not wname or wname in retired:
+                    continue
+                fstate = str(rec.get("floor_state") or "").strip().lower()
+                if fstate and fstate in finished:
+                    continue
+                repo = str(rec.get("repo") or "").strip()
+                if repo and "/" in repo:
+                    found.add(repo)
+        except Exception:
+            return set()
+        return set(load_module("repo_exclusion").without_excluded(self.config, found))
+
     def reconcile(self, discovery):
-        """PR 15: make the watches the derived set (`watched_repos`): start one for a repo that joined, stop
-        one that nobody names any more. A fleet that cannot be read changes nothing."""
-        if discovery is None or discovery.problems:
-            return
-        wanted = set(watched_repos(self.config, discovered_fleets(discovery)))
+        """PR 15: make the watches the derived set (`watched_repos` | live Floor Caretaker repos): start one for a repo
+        that joined, stop one that nobody names any more. When local discovery is incomplete, Caretaker repos still join
+        and nothing leaves."""
+        ct_repos = self._caretaker_watched_repos()
+        incomplete = discovery is None or bool(discovery.problems)
+        if incomplete:
+            wanted = set(self.watches) | ct_repos
+        else:
+            wanted = set(watched_repos(self.config, discovered_fleets(discovery))) | ct_repos
         with self.lock:
             joined = sorted(wanted - set(self.watches))
-            left = sorted(set(self.watches) - wanted)
+            left = [] if incomplete else sorted(set(self.watches) - wanted)
             for repo in joined:
                 self.watches[repo] = Watch(repo)
             gone = [(repo, self.watches.pop(repo)) for repo in left]

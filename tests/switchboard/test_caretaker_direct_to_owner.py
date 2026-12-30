@@ -865,6 +865,146 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
                 hub_t.catch_up(watch, clock[0])
                 self.assertEqual(len(aw_calls), 2)
 
+    def test_04_full_pipeline_from_record_on_disk_and_mocked_github_to_caretaker_queue_without_hand_seeding(self) -> None:
+        """RED on e82086a7: ZERO note_awaiting_issue by hand, ZERO hub.queue by hand, repo NOT in config.github_repos,
+        incomplete discovery (herdr unreachable). Record on disk + mocked GitHub REST -> fact_source() + tick() ->
+        repo joins watches (and existing watch does not leave), read_awaiting learns issue #660 + signer,
+        catch_up ingests owner's unsigned comment, fact_source() sends EXACTLY ONE wake to Caretaker's own queue."""
+        sb = self.sb
+        cf = self.cf
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            (state / "cloud").mkdir()
+            ct_queue = "https://acct1.queue.core.windows.net/ct-stg-q"
+            self.cw.save_record(state, {
+                "worker": "ct-e2e-r4", "backend": "floor", "exec_transport": "queue", "exec_role": "caretaker",
+                "mode": "orchestrator", "agent": "caretaker", "work_id": "wrk_e2e_r4", "session": "ct-e2e-r4",
+                "runtime_id": "floor/ct-e2e-r4", "url": "https://floor.example.internal",
+                "floor_queue_url": ct_queue, "floor_blob_url": "https://acct1.blob.core.windows.net/floor-stg",
+                "repo": "acme-org/widget-service", "issue": 660, "seq": 1, "exec_deadline_epoch_s": 9000,
+            })
+            # Finished and excluded Caretaker repos must NOT join watches
+            self.cw.save_record(state, {
+                "worker": "ct-done-r4", "backend": "floor", "exec_transport": "queue", "exec_role": "caretaker",
+                "mode": "orchestrator", "agent": "caretaker", "work_id": "wrk_done_r4", "session": "ct-done-r4",
+                "runtime_id": "floor/ct-done-r4", "url": "https://floor.example.internal",
+                "floor_queue_url": ct_queue, "floor_state": "done",
+                "repo": "acme-org/finished-service", "issue": 661, "seq": 1, "exec_deadline_epoch_s": 9000,
+            })
+            self.cw.save_record(state, {
+                "worker": "ct-excl-r4", "backend": "floor", "exec_transport": "queue", "exec_role": "caretaker",
+                "mode": "orchestrator", "agent": "caretaker", "work_id": "wrk_excl_r4", "session": "ct-excl-r4",
+                "runtime_id": "floor/ct-excl-r4", "url": "https://floor.example.internal",
+                "floor_queue_url": ct_queue,
+                "repo": "acme-org/excluded-service", "issue": 662, "seq": 1, "exec_deadline_epoch_s": 9000,
+            })
+            # Repo is NOT in config["github_repos"]!
+            cfg = dict(
+                sb.DEFAULTS,
+                awaiting_label="owner:awaiting-user",
+                awaiting_cos_label="owner:awaiting-cos",
+                github_repos=[],
+                excluded_repos=["acme-org/excluded-service"],
+                gh_users={"acme-org/*": "owner-login"},
+            )
+            clock = [200000.0]
+            hub = sb.GitHubHub(cfg, state, sb.AuditLog(state / "audit.jsonl"), now=lambda: clock[0])
+            hub.autostart = False
+            # Stale read marker (>24h old, like a repo not watched for weeks) clamps to lookback and runs catch_up_items
+            hub.markers["acme-org/widget-service"] = 1000.0
+            broken = sb.Discovery()
+            broken.problems.append("herdr unreachable")
+            hub.engine = types.SimpleNamespace(
+                discovery=broken, actor="daemon", audit=hub.audit,
+                state_dir=state, config=cfg, _note=lambda *a, **kw: None,
+            )
+            hub.discover = lambda: broken
+            # Pre-existing watch must NOT leave when discovery is incomplete
+            hub.watches["acme-org/keep-me"] = sb.Watch("acme-org/keep-me")
+
+            issue_doc = {
+                "number": 660,
+                "title": "[STAGING TEST] CT-R4",
+                "state": "open",
+                "labels": [{"name": "owner:awaiting-user"}],
+                "user": {"login": "owner-login"},
+                "body": "## Decision required\nOption A or B?\n\n<!-- fleet-switchboard:from=ct-e2e-r4 -->\n",
+                "updated_at": sb.iso(clock[0] - 60),
+            }
+            comment_doc = {
+                "id": 99660,
+                "issue_url": "https://api.github.com/repos/acme-org/widget-service/issues/660",
+                "user": {"login": "owner-login"},
+                "body": "Option A",
+                "created_at": sb.iso(clock[0] - 10),
+                "updated_at": sb.iso(clock[0] - 10),
+            }
+            signed_doc = {
+                "id": 99659,
+                "issue_url": "https://api.github.com/repos/acme-org/widget-service/issues/660",
+                "user": {"login": "owner-login"},
+                "body": "Probe comment\n\n<!-- fleet-switchboard:from=probe -->",
+                "created_at": sb.iso(clock[0] - 20),
+                "updated_at": sb.iso(clock[0] - 20),
+            }
+
+            def _fake_read_pages(path, *a, **kw):
+                if "labels=owner%3Aawaiting-user" in path:
+                    return [issue_doc], False
+                if "labels=owner%3Aawaiting-cos" in path:
+                    return [], False
+                if "/issues/comments" in path:
+                    return [signed_doc, comment_doc], False
+                return [], False
+
+            def _fake_read_one(repo, sub, *a, **kw):
+                if sub == "issues/660":
+                    return issue_doc
+                return None
+
+            sent_wakes: list[tuple[str, str, str, str]] = []
+
+            class _OwnQueueTr:
+                def __init__(self, qurl):
+                    self.qurl = qurl
+
+                def for_queue(self, qurl):
+                    return _OwnQueueTr(qurl)
+
+                def message(self, who, work_id, key, seq, text):
+                    if self.qurl != ct_queue:
+                        raise cf.FloorError("wrong_queue", 403)
+                    sent_wakes.append((self.qurl, work_id, key, text))
+                    return {"id": key, "ack": "delivered"}
+
+            with mock.patch.object(hub, "_start", side_effect=lambda w, n: setattr(w, "catchup_at", n)), \
+                 mock.patch.object(hub, "read_pages", side_effect=_fake_read_pages), \
+                 mock.patch.object(hub, "_read_one", side_effect=_fake_read_one), \
+                 mock.patch.object(cf, "TRANSPORT", _OwnQueueTr("https://acct1.queue.core.windows.net/main-q")), \
+                 mock.patch.object(cf, "floor_who", return_value="acme-caller"), \
+                 mock.patch.object(cf, "_wait_ack", return_value="delivered"):
+                fact_fn = hub.fact_source()
+                # Step 1: fact_source() reconciles watches even with discovery.problems non-empty
+                fact_fn()
+                self.assertIn("acme-org/widget-service", hub.watches)
+                self.assertIn("acme-org/keep-me", hub.watches)
+                self.assertNotIn("acme-org/finished-service", hub.watches)
+                self.assertNotIn("acme-org/excluded-service", hub.watches)
+
+                # Step 2: tick() runs catch_up -> read_awaiting learns #660 + signer AND ingests comment 99660 (signed 99659 ignored)
+                hub.tick()
+                w = hub.watches["acme-org/widget-service"]
+                self.assertIsNone(w.last_error, f"watch.last_error={w.last_error!r} catch_up_error={w.catch_up_error!r} last_catch_up={w.last_catch_up!r}")
+                self.assertIsNone(w.catch_up_error, f"catch_up_error={w.catch_up_error!r}")
+                self.assertEqual(hub.awaiting[hub.awaiting_key("acme-org/widget-service", 660)]["signer"], "ct-e2e-r4")
+
+                # Step 3: fact_source() routes comment 99660 -> EXACTLY ONE wake to Caretaker's own queue!
+                fact_fn()
+                self.assertEqual(len(sent_wakes), 1)
+                self.assertEqual(sent_wakes[0][0], ct_queue)
+                self.assertEqual(sent_wakes[0][1], "wrk_e2e_r4")
+                self.assertIn("Option A", sent_wakes[0][3])
+
 
 if __name__ == "__main__":
     unittest.main()
