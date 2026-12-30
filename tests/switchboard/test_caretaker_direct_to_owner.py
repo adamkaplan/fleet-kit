@@ -1903,7 +1903,7 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
                 # (f) Terminal/missing-record Caretaker pending wakes end once with ONE note; transient keeps retrying
                 self.cw.save_record(state, dict(base_rec, worker="ct-missing-99", agent="caretaker", exec_role="caretaker",
                                                 mode="orchestrator", session="ct-missing-99", runtime_id="floor/ct-missing-99",
-                                                issue=371, exec_idempotency_key="idem-ct-missing-99", reports_to="cos"))
+                                                work_id="wrk_missing_99", issue=371, exec_idempotency_key="idem-ct-missing-99", reports_to="cos"))
                 cf.record_caretaker_answer_wake(state, caretaker="ct-missing-99", repo="acme-org/widget-service",
                                                 number=371, question_since=1, comment_id="8001", sender="owner-login",
                                                 body="hi", now=5000)
@@ -2089,13 +2089,17 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
                         })
                     raise AssertionError(f"unexpected lookup {idem_key} on {self.sup}")
 
+            tr_by_sup: dict[str, _FakeMultiTr] = {}
+
             def _build_tr(*, token_provider=None, auth_scheme="bearer", env=None, **kw):
                 src = env or {}
                 owner = str(src.get("CW_FLOOR_EXEC_OWNER") or "")
                 sup = str(src.get("CW_FLOOR_EXEC_SUPERVISOR_ID") or "")
                 blob_url = str(src.get("CW_FLOOR_EXEC_BLOB_URL") or "")
                 transports_built.append((sup, blob_url))
-                return _FakeMultiTr(owner, sup, blob_url)
+                if sup not in tr_by_sup:
+                    tr_by_sup[sup] = _FakeMultiTr(owner, sup, blob_url)
+                return tr_by_sup[sup]
 
             def _gh(argv, input=None, **kw):
                 cmd = " ".join(argv)
@@ -2108,13 +2112,14 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
 
             class _FakeEng:
                 def __init__(self):
+                    self.actor = "daemon"
                     self.audit = sb.AuditLog(state / "audit.jsonl")
                     self.config = {"gh": "gh", "awaiting_label": None}
                     self.accounts = None
 
                 def send(self, sender, recipient, text, **kw):
                     cos_messages.append(str(text))
-                    return {"delivered": True}
+                    return {"sent": True}
 
             eng = _FakeEng()
             import fleetkit.exec_client.floor_adapter as ec_fa
