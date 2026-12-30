@@ -4634,7 +4634,9 @@ def record_caretaker_answer_wake(state_dir, *, caretaker, repo, number, question
             % (str(repo), int(number), str(comment_id), str(sender or "owner"), excerpt)
         )
         seq = int(rec.get("seq", 1)) + 1
-        key = send_key(rec["session"], seq, msg)
+        # Deterministic cmd_id on (work_id, repo#number:comment:<id>) independent of local `seq`,
+        # so even two daemons with different local `seq` produce the exact same cmd_id and Floor deduplicates to 1 wake.
+        key = send_key(rec["work_id"], 0, ckey)
         rec["seq"] = seq
         D["save_record"](state_dir, rec)
         doc["pending"][ckey] = {
