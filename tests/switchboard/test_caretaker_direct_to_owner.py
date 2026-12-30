@@ -418,6 +418,7 @@ class TestCaretakerDirectToOwner(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             state = Path(td)
             ct_queue = "https://acct.queue.core.windows.net/caretaker-q"
+            ct_blob = "https://acct.blob.core.windows.net/floor-stg"
             sent_msgs: list[tuple[str, str, int, str]] = []
             submitted_specs: list[dict] = []
 
@@ -489,6 +490,7 @@ class TestCaretakerDirectToOwner(unittest.TestCase):
             env_map = {
                 "CW_FLOOR_EXEC_QUEUE": "1",
                 "CW_FLOOR_QUEUE_URL": ct_queue,
+                "CW_FLOOR_EXEC_BLOB_URL": ct_blob,
                 "CW_FLOOR_EXEC_OWNER": "acme-owner",
                 "CW_FLOOR_EXEC_CALLER_ID": "caller-caretaker-q",
                 "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-laptop-main",
@@ -527,6 +529,7 @@ class TestCaretakerDirectToOwner(unittest.TestCase):
                 self.assertEqual(rec["exec_role"], "caretaker")
                 self.assertTrue(cf.is_floor_caretaker(rec))
                 self.assertEqual(rec["floor_queue_url"], ct_queue)
+                self.assertEqual(rec["floor_blob_url"], ct_blob)
                 self.assertGreater(rec["exec_deadline_epoch_s"], 2000)
 
                 # Real floor_watch_sync reads the workspec.v1 Caretaker (NOT skipped!) -> healthy
@@ -672,6 +675,10 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
                 cf.transport(queue_url="https://otheracct.queue.core.windows.net/ct-q")
             with self.assertRaises(self.cw.Refusal):
                 cf.transport(blob_url="https://otheracct.blob.core.windows.net/floor-stg")
+            # Custom target with NO configured storage account MUST be refused
+            with mock.patch.object(cf, "env_of", return_value={"CW_FLOOR_TRANSPORT": "queue", "CW_FLOOR_QUEUE_URL": "", "CW_FLOOR_BLOB_URL": ""}):
+                with self.assertRaises(self.cw.Refusal):
+                    cf.transport(queue_url="https://acct1.queue.core.windows.net/ct-stg-q", blob_url="https://acct1.blob.core.windows.net/floor-stg")
 
             # Staging Caretaker record writes ONLY to ct-stg-q and reads ONLY floor-stg (no mixing with prod)
             posted_urls: list[str] = []

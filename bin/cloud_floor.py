@@ -484,6 +484,8 @@ def transport(queue_url=None, blob_url=None):
                     cfg_acct = _storage_account_of(default_b, "blob")
                 except Exception:
                     cfg_acct = None
+            if custom_target and cfg_acct is None:
+                raise D["Refusal"]("Floor custom queue/blob URL requires a configured storage account; nothing was sent")
             if cfg_acct is not None and (q_acct != cfg_acct or b_acct != cfg_acct):
                 raise D["Refusal"]("Floor queue/blob URL must match the configured storage account; nothing was sent")
             if q_acct != b_acct:
@@ -1213,11 +1215,13 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
             rec_label = str((cached_spec or {}).get("client_label") or "")
             rec_env = (env_of().get("CW_FLOOR_ENVIRONMENT") or "production").strip() or "production"
             _rec_queue_url = (env_of().get("CW_FLOOR_EXEC_QUEUE_URL") or env_of().get("CW_FLOOR_QUEUE_URL") or "").strip()
+            _rec_blob_url = (env_of().get("CW_FLOOR_EXEC_BLOB_URL") or "").strip()
             record = {"worker": name, "backend": "floor", "exec_transport": exec_mode, "exec_role": role_name,
                       "exec_owner": owner, "exec_supervisor_id": supervisor_id, "exec_environment": rec_env,
                       "exec_idempotency_key": idem_key, "exec_spec_sha256": reconcile_sha,
                       "exec_deadline_epoch_s": rec_deadline, "exec_domain_key": domain_key,
                       **({"floor_queue_url": _rec_queue_url} if _rec_queue_url else {}),
+                      **({"floor_blob_url": _rec_blob_url} if _rec_blob_url else {}),
                       **({"mode": "orchestrator"} if (args.agent in NOT_AUTHORS or role_name in NOT_AUTHORS) else {}),
                       **({"exec_client_label": rec_label} if rec_label else {}),
                       "session": session_id, "work_id": work_id, "runtime_id": "floor/" + session_id, "url": ENDPOINT_URL,
@@ -1672,11 +1676,13 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
             file=sys.stderr,
         )
     _rec_queue_url = (env_of().get("CW_FLOOR_EXEC_QUEUE_URL") or env_of().get("CW_FLOOR_QUEUE_URL") or "").strip()
+    _rec_blob_url = (env_of().get("CW_FLOOR_EXEC_BLOB_URL") or "").strip()
     record = {"worker": name, "backend": "floor", "exec_transport": exec_mode, "exec_role": role_name,
               "exec_owner": owner, "exec_supervisor_id": supervisor_id, "exec_environment": rec_env,
               "exec_idempotency_key": idem_key, "exec_spec_sha256": spec_sha256,
               "exec_deadline_epoch_s": int(spec["limits"]["deadline_epoch_s"]), "exec_domain_key": domain_key,
               **({"floor_queue_url": _rec_queue_url} if _rec_queue_url else {}),
+              **({"floor_blob_url": _rec_blob_url} if _rec_blob_url else {}),
               **({"mode": "orchestrator"} if (args.agent in NOT_AUTHORS or role_name in NOT_AUTHORS) else {}),
               **({"exec_client_label": spec_label} if spec_label else {}),
               **obj_check_meta,
