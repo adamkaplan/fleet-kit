@@ -12302,16 +12302,6 @@ class GitHubHub:
                             self.queue.pop(item.key, None)
                         return True
                     return False
-                # On an open awaiting-user question, a cos-signed comment is NEVER an owner answer.
-                if signer == "cos":
-                    with self.lock:
-                        in_awaiting = self.awaiting_key(item.repo, item.numbers[0]) in self.awaiting
-                    if in_awaiting:
-                        if ct_only:
-                            with self.lock:
-                                self.queue.pop(item.key, None)
-                            return True
-                        return False
                 cid = item.key.split(":", 1)[1] if ":" in item.key else item.key
                 cf.record_caretaker_issue_update_wake(
                     self.state_dir,
@@ -12331,17 +12321,19 @@ class GitHubHub:
                 if not body_text.strip():
                     return False
                 body_sha = getattr(item, "body_sha", "") or hashlib.sha256(body_text.encode("utf-8")).hexdigest()
-                cf.record_caretaker_issue_update_wake(
+                enqueued = cf.record_caretaker_issue_update_wake(
                     self.state_dir,
                     caretaker=ct_name,
                     repo=item.repo,
                     number=item.numbers[0],
                     event_kind="body",
                     dedup_id=body_sha,
-                    sender=item.sender or "owner",
+                    sender="editor unknown",
                     body=body_text,
                     now=now,
                 )
+                if not enqueued:
+                    return False
             cf.drain_caretaker_answer_wakes(self.state_dir, engine=self.engine, now=now)
             with self.lock:
                 self.queue.pop(item.key, None)

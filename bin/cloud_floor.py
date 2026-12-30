@@ -1958,6 +1958,7 @@ def launch_floor(args, runner, now, reserve, repo, branch, inner):
     if labels: record["pr_labels"] = labels
     if snapshot_meta is not None:
         record["issue_body_sha"] = hashlib.sha256(snapshot_meta[2].encode("utf-8")).hexdigest()
+        record["post_results_to_issue"] = True
     try:
         D["save_record"](state, record)
         if snapshot_meta is not None:
@@ -2522,7 +2523,11 @@ def _fetch_github_issue_snapshot(issue_repo, issue_number, *, gh_bin="gh", timeo
 
 def _fetch_github_issue_and_comments(issue_repo, issue_number, *, gh_bin="gh", timeout_s=_GH_MANDATE_READ_TIMEOUT_S, runner=None, gh_env=None):
     """Read an issue body and its comments via the existing authenticated `gh` CLI (zero new secrets).
-    Fails closed (returns (None, None)) on any non-zero exit, timeout, or malformed JSON."""
+    Fails closed (returns (None, None)) on any non-zero exit, timeout, or malformed JSON.
+
+    NOTE: All fleet agents post from one GitHub account, so an approval or assessment comment
+    does NOT cryptographically prove which human or agent wrote it; do not claim owner
+    approval proof from GitHub comment authorship alone."""
     _, body, norm = _fetch_github_issue_snapshot(
         issue_repo, issue_number, gh_bin=gh_bin, timeout_s=timeout_s, runner=runner, gh_env=gh_env,
     )
@@ -5104,9 +5109,44 @@ def extract_caretaker_issue_posts(receipt):
 
 
 def _sanitize_agent_issue_text(text):
-    """Neutralize every HTML comment opener (`<!--`) in untrusted agent output so agent text can NEVER
-    inject a `<!-- fleet-switchboard:from=cos -->` signature or a forged `caretaker-post` marker."""
-    return str(text or "").replace("<!--", "&lt;!--")
+    """Scrub signed/SAS artifact links and neutralize every HTML comment opener (`<!--`) in untrusted
+    agent output so agent text can NEVER leak a SAS URL or inject a fleet signature / post marker."""
+    raw = str(text or "")
+    try:
+        scrubber = D["scrub_signed_links"]
+        if callable(scrubber):
+            raw = scrubber(raw)
+    except Exception:
+        pass
+    # Defense-in-depth: also strip any query string carrying Azure SAS parameters (sig=/sv=/se=/sp=).
+    raw = re.sub(r"(https?://[^\s?]+)\?[^\s]*(?:sig|sv|se|sp|skt|ske)=[^\s]*", r"\1?<redacted-sas>", raw, flags=re.IGNORECASE)
+    return raw.replace("<!--", "&lt;!--")
+
+
+def _parse_paginated_json_arrays(raw_text):
+    """Parse `gh api --paginate` stdout (one or more concatenated JSON arrays `[...][...]`) into a flat
+    list of dicts. Raises ValueError on empty/malformed/non-list output so callers fail closed."""
+    text = str(raw_text or "").strip()
+    if not text:
+        raise ValueError("empty comment response")
+    dec = json.JSONDecoder()
+    idx = 0
+    n = len(text)
+    out = []
+    while idx < n:
+        while idx < n and text[idx].isspace():
+            idx += 1
+        if idx >= n:
+            break
+        obj, end = dec.raw_decode(text, idx)
+        if not isinstance(obj, list):
+            raise ValueError("expected JSON array page")
+        for item in obj:
+            if not isinstance(item, dict):
+                raise ValueError("expected JSON object in comment page")
+            out.append(item)
+        idx = end
+    return out
 
 
 def post_caretaker_result_to_issue(
@@ -5173,18 +5213,17 @@ def post_caretaker_result_to_issue(
     if getattr(list_res, "returncode", 1) != 0:
         return {"posted": False, "error": "gh_list_failed: %s" % scrub(getattr(list_res, "stderr", "") or "exit", 120), "key": pkey}
     existing_raw = getattr(list_res, "stdout", "") or ""
-    already_on_gh = False
     try:
-        parsed_comments = json.loads(existing_raw) if existing_raw.strip() else []
-    except ValueError:
-        parsed_comments = []
-    if isinstance(parsed_comments, list):
-        for cm in parsed_comments:
-            cbody = (cm.get("body") or "") if isinstance(cm, dict) else ""
-            clines = [ln.strip() for ln in cbody.splitlines() if ln.strip()]
-            if len(clines) >= 2 and clines[-2] == marker and last_line_fleet_signer(cbody) == worker_s:
-                already_on_gh = True
-                break
+        parsed_comments = _parse_paginated_json_arrays(existing_raw)
+    except ValueError as err:
+        return {"posted": False, "error": "gh_list_unreadable: %s" % scrub(err, 120), "key": pkey}
+    already_on_gh = False
+    for cm in parsed_comments:
+        cbody = (cm.get("body") or "") if isinstance(cm, dict) else ""
+        clines = [ln.strip() for ln in cbody.splitlines() if ln.strip()]
+        if len(clines) >= 2 and clines[-2] == marker and last_line_fleet_signer(cbody) == worker_s:
+            already_on_gh = True
+            break
 
     if not already_on_gh:
         post_res = run(
@@ -5196,7 +5235,7 @@ def post_caretaker_result_to_issue(
             return {"posted": False, "error": "gh_post_failed: %s" % scrub(getattr(post_res, "stderr", "") or "exit", 120), "key": pkey}
 
     label_applied = False
-    if kind_s == "question" and awaiting_label_name:
+    if kind_s == "question" and awaiting_label_name and not already_on_gh:
         lbl_res = run(
             [gh, "api", "repos/%s/issues/%d/labels" % (repo_s, num_i), "--method", "POST", "--input", "-"],
             input=json.dumps({"labels": [str(awaiting_label_name)]}),
@@ -5255,7 +5294,7 @@ def _post_caretaker_delivered_receipts(state_dir, journal_doc, *, engine=None, t
     ct_by_wid = {}
     ct_by_worker = {}
     for rec in records:
-        if not is_floor_caretaker(rec):
+        if not is_floor_caretaker(rec) or rec.get("post_results_to_issue") is not True:
             continue
         wid = str(rec.get("work_id") or "").strip()
         wname = str(rec.get("worker") or "").strip()
