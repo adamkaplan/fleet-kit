@@ -2275,7 +2275,7 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
             "origin": "delegated", "now_epoch_s": 1893450000,
             "owner": "acme-prod-caretaker", "caller_id": "caller-prod-caretaker",
             "supervisor_id": "sup-prod-caretaker", "supervisor_generation": 1,
-            "parent_work_id": parent_dec["work_id"],
+            "parent_work_id": parent_dec["work_id"], "parent_state": "running",
             "allowed_supervisors": ["sup-prod-caretaker"],
             "allowed_repos": ["acme-org/widget-service"],
             "allowed_landing_destinations": list(parent_cc["allowed_landing_destinations"]),
