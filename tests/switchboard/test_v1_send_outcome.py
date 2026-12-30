@@ -73,7 +73,7 @@ class TestV1SendOutcome(unittest.TestCase):
             with mock.patch.object(srv, "STATE_DIR", state_dir), \
                  mock.patch.object(srv, "refresh_decisions", lambda *a, **kw: None), \
                  mock.patch.object(srv, "log_line", lambda *a, **kw: None), \
-                 mock.patch.dict(srv.RUNTIME, {"engine": real_eng, "sb_mod": sb, "cf_mod": cf}):
+                 mock.patch.dict(srv.ENGINE_REF, {"engine": real_eng, "sb_mod": sb, "cf_mod": cf}):
                 code, ans = cf.handle_switchboard_v1(
                     "POST", "/v1/send", self._auth_header("cos"),
                     json.dumps({"to": "missing-authority", "text": "alert: check required"}).encode("utf-8"),
@@ -89,7 +89,7 @@ class TestV1SendOutcome(unittest.TestCase):
                 # (2) Durably held receiver -> sent=False, held=True, action='hold'
                 fake_held_eng = mock.MagicMock()
                 fake_held_eng.send.return_value = {"sent": False, "held": True, "action": "hold", "reason": "recipient blocked"}
-                with mock.patch.dict(srv.RUNTIME, {"engine": fake_held_eng}):
+                with mock.patch.dict(srv.ENGINE_REF, {"engine": fake_held_eng}):
                     code_h, ans_h = cf.handle_switchboard_v1(
                         "POST", "/v1/send", self._auth_header("cos"),
                         json.dumps({"to": "widget-authority", "text": "ping while blocked"}).encode("utf-8"),
@@ -105,7 +105,7 @@ class TestV1SendOutcome(unittest.TestCase):
                 # (3) Delivered receiver -> sent=True, held=False, action='wake'
                 fake_ok_eng = mock.MagicMock()
                 fake_ok_eng.send.return_value = {"sent": True, "action": "wake", "reason": "delivered"}
-                with mock.patch.dict(srv.RUNTIME, {"engine": fake_ok_eng}):
+                with mock.patch.dict(srv.ENGINE_REF, {"engine": fake_ok_eng}):
                     code_ok, ans_ok = cf.handle_switchboard_v1(
                         "POST", "/v1/send", self._auth_header("cos"),
                         json.dumps({"to": "widget-authority", "text": "ping delivered"}).encode("utf-8"),
