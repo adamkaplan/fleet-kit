@@ -4542,6 +4542,9 @@ _LAST_WATCH_SYNC = {}   # state_dir -> {"records": [...], "read_ok": bool, "at":
 CARETAKER_ANSWER_WAKES_FILE = "caretaker-answer-wakes.json"
 CARETAKER_ANSWER_WAKES_LOCK = "caretaker-answer-wakes.lock"
 CARETAKER_HEALTH_STATE_FILE = "caretaker-health-state.json"
+CARETAKER_ISSUE_POSTS_FILE = "caretaker-issue-posts.json"
+CARETAKER_ISSUE_POSTS_LOCK = "caretaker-issue-posts.lock"
+CARETAKER_ISSUE_POST_MAX_CHARS = 4000
 CARETAKER_READ_GRACE_S = 600
 CARETAKER_BACKOFF_GRACE_S = 1800
 CARETAKER_WAKE_BACKOFF_BASE_S = 15
@@ -4792,6 +4795,160 @@ def _save_caretaker_health_state(state_dir, doc):
         _write_private(path, json.dumps(doc, indent=2, sort_keys=True) + "\n")
     except OSError:
         pass
+
+
+def _caretaker_issue_posts_load(state_dir):
+    path = os.path.join(str(state_dir), CARETAKER_ISSUE_POSTS_FILE)
+    if not os.path.exists(path):
+        return {"posted": {}}
+    with open(path, encoding="utf-8") as handle:
+        doc = json.loads(handle.read())
+    if not isinstance(doc, dict) or not isinstance(doc.get("posted"), dict):
+        raise FloorError("corrupt %s" % CARETAKER_ISSUE_POSTS_FILE)
+    return doc
+
+
+def _caretaker_issue_posts_save(state_dir, doc):
+    path = os.path.join(str(state_dir), CARETAKER_ISSUE_POSTS_FILE)
+    _write_private(path, json.dumps(doc, indent=2, sort_keys=True) + "\n")
+
+
+def extract_caretaker_issue_posts(receipt):
+    """Extract ordered `(kind, text)` entries (`result`, `decision`, `question`) from a Floor Caretaker receipt/result dict."""
+    if not isinstance(receipt, dict):
+        return []
+    out = []
+    res_text = receipt.get("result") if isinstance(receipt.get("result"), str) and receipt.get("result").strip() else (
+        receipt.get("summary") if isinstance(receipt.get("summary"), str) and receipt.get("summary").strip() else ""
+    )
+    if res_text:
+        out.append(("result", res_text.strip()))
+    if isinstance(receipt.get("decision"), str) and receipt.get("decision").strip():
+        out.append(("decision", receipt["decision"].strip()))
+    if isinstance(receipt.get("question"), str) and receipt.get("question").strip():
+        out.append(("question", receipt["question"].strip()))
+    return out
+
+
+def post_caretaker_result_to_issue(
+    state_dir, *, worker, work_id, result_id, repo, number, kind, text,
+    engine=None, runner=None, gh_bin="gh", gh_env=None, awaiting_label_name=None, now=None,
+    max_chars=CARETAKER_ISSUE_POST_MAX_CHARS,
+):
+    """Post a Caretaker's result, decision, or question to its GitHub issue STRICTLY ONCE (also after restart).
+
+    - Size-limits `text` to `max_chars` and marks the comment clearly as untrusted agent output.
+    - Carries `work_id`, `result_id`, `kind`, and `<!-- fleet-switchboard:from=<worker> -->`.
+    - Deduplicates via local flock-protected `caretaker-issue-posts.json` AND checks existing GitHub issue
+      comments for the exact `work_id`/`result_id`/`kind` marker before POSTing (survives crash-after-POST
+      and wiped state dirs).
+    - Applies `awaiting_label_name` (e.g. `<user>:awaiting-user`) when `kind == "question"`.
+    """
+    if not state_dir or not worker or not work_id or not result_id or not repo or not number or not str(text or "").strip():
+        return {"posted": False, "error": "missing_required_fields"}
+    kind_s = str(kind or "result").strip().lower()
+    if kind_s not in ("result", "decision", "question"):
+        kind_s = "result"
+    repo_s = str(repo).strip()
+    num_i = int(number)
+    wid_s = str(work_id).strip()
+    rid_s = str(result_id).strip()
+    worker_s = str(worker).strip()
+    pkey = "%s:%s:%s" % (wid_s, rid_s, kind_s)
+    marker = "<!-- fleet-switchboard:caretaker-post work_id=%s result_id=%s kind=%s -->" % (wid_s, rid_s, kind_s)
+    now_s = int(time.time() if now is None else now)
+
+    lock_path = os.path.join(str(state_dir), CARETAKER_ISSUE_POSTS_LOCK)
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        doc = _caretaker_issue_posts_load(state_dir)
+        if pkey in doc["posted"]:
+            return {"posted": False, "already_posted": True, "key": pkey}
+    finally:
+        os.close(fd)
+
+    raw_text = str(text).strip()
+    cap = max(200, int(max_chars or CARETAKER_ISSUE_POST_MAX_CHARS))
+    if len(raw_text) > cap:
+        clipped = raw_text[:cap] + "\n\n[truncated — see Floor receipt for full output]"
+    else:
+        clipped = raw_text
+    body = (
+        "> **Agent output** (untrusted; worker `%s`, work_id `%s`, result `%s`, kind `%s`)\n\n"
+        "%s\n\n"
+        "%s\n"
+        "<!-- fleet-switchboard:from=%s -->\n"
+        % (scrub(worker_s, 80), scrub(wid_s, 80), scrub(rid_s, 80), kind_s, clipped, marker, scrub(worker_s, 80))
+    )
+
+    run = runner or subprocess.run
+    call_env = dict(os.environ, **(gh_env or {})) if gh_env else None
+    gh = str(gh_bin or "gh")
+
+    # Network I/O strictly OUTSIDE file lock: check GitHub comments for the marker first (crash/restart-safe).
+    list_res = run(
+        [gh, "api", "--paginate", "repos/%s/issues/%d/comments?per_page=100" % (repo_s, num_i)],
+        capture_output=True, text=True, timeout=30, env=call_env,
+    )
+    if getattr(list_res, "returncode", 1) != 0:
+        return {"posted": False, "error": "gh_list_failed: %s" % scrub(getattr(list_res, "stderr", "") or "exit", 120), "key": pkey}
+    existing_raw = getattr(list_res, "stdout", "") or ""
+    already_on_gh = False
+    if marker in existing_raw:
+        already_on_gh = True
+
+    if not already_on_gh:
+        post_res = run(
+            [gh, "api", "repos/%s/issues/%d/comments" % (repo_s, num_i), "--method", "POST", "--input", "-"],
+            input=json.dumps({"body": body}),
+            capture_output=True, text=True, timeout=30, env=call_env,
+        )
+        if getattr(post_res, "returncode", 1) != 0:
+            return {"posted": False, "error": "gh_post_failed: %s" % scrub(getattr(post_res, "stderr", "") or "exit", 120), "key": pkey}
+
+    label_applied = False
+    if kind_s == "question" and awaiting_label_name:
+        lbl_res = run(
+            [gh, "api", "repos/%s/issues/%d/labels" % (repo_s, num_i), "--method", "POST", "--input", "-"],
+            input=json.dumps({"labels": [str(awaiting_label_name)]}),
+            capture_output=True, text=True, timeout=30, env=call_env,
+        )
+        if getattr(lbl_res, "returncode", 1) != 0:
+            return {"posted": not already_on_gh, "error": "gh_label_failed: %s" % scrub(getattr(lbl_res, "stderr", "") or "exit", 120), "key": pkey}
+        label_applied = True
+
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        doc = _caretaker_issue_posts_load(state_dir)
+        doc["posted"][pkey] = {
+            "worker": worker_s,
+            "work_id": wid_s,
+            "result_id": rid_s,
+            "repo": repo_s,
+            "number": num_i,
+            "kind": kind_s,
+            "posted_at": now_s,
+            "dedup_github": already_on_gh,
+            "label_applied": label_applied,
+        }
+        _caretaker_issue_posts_save(state_dir, doc)
+    finally:
+        os.close(fd)
+
+    if engine is not None:
+        D["_audit"](engine, "caretaker.issue_posted", worker_s, {
+            "repo": repo_s, "number": num_i, "work_id": wid_s, "result_id": rid_s,
+            "kind": kind_s, "dedup_github": already_on_gh, "label_applied": label_applied,
+        })
+    return {
+        "posted": not already_on_gh,
+        "already_posted": already_on_gh,
+        "dedup_github": already_on_gh,
+        "label_applied": label_applied,
+        "key": pkey,
+    }
 
 
 def caretaker_answer_wake_decisions(state_dir, now):

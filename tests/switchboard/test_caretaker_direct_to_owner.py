@@ -1133,6 +1133,85 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
                 self.assertIn("ack_timeout", err_c)
                 self.assertIn("v=2", err_c)
 
+    def test_06_caretaker_result_and_question_posted_once_restart_safe_and_sized(self) -> None:
+        """PR 2 (OUT): post_caretaker_result_to_issue posts Caretaker result and question once with work_id,
+        marks output as untrusted agent output, size-limits oversized text, applies awaiting-user label for
+        questions, and deduplicates both via local ledger and via GitHub comment marker after restart/state wipe."""
+        import json
+        cf = self.cf
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            gh_comments: list[dict] = []
+            gh_labels: list[str] = []
+            gh_calls: list[list[str]] = []
+
+            def _fake_runner(argv, input=None, **kw):
+                gh_calls.append(list(argv))
+                if any("issues/247/comments?per_page=100" in a for a in argv):
+                    return types.SimpleNamespace(returncode=0, stdout=json.dumps(gh_comments), stderr="")
+                if any("issues/247/comments" in a for a in argv) and "--method" in argv:
+                    body = json.loads(input)["body"]
+                    gh_comments.append({"id": 500 + len(gh_comments), "body": body})
+                    return types.SimpleNamespace(returncode=0, stdout="{}", stderr="")
+                if any("issues/247/labels" in a for a in argv) and "--method" in argv:
+                    gh_labels.extend(json.loads(input)["labels"])
+                    return types.SimpleNamespace(returncode=0, stdout="{}", stderr="")
+                raise AssertionError(f"unexpected gh call: {argv}")
+
+            # 1. Oversized result -> truncated, marked as agent output, work_id present, no awaiting-user label
+            big_text = "R" * 5000
+            r1 = cf.post_caretaker_result_to_issue(
+                state, worker="ct-widget-247", work_id="wrk_out_247", result_id="res_1",
+                repo="acme-org/widget-service", number=247, kind="result", text=big_text,
+                runner=_fake_runner, awaiting_label_name="owner:awaiting-user", now=4000,
+            )
+            self.assertTrue(r1["posted"])
+            self.assertEqual(len(gh_comments), 1)
+            self.assertEqual(gh_labels, [])
+            posted_body = gh_comments[0]["body"]
+            self.assertIn("**Agent output** (untrusted;", posted_body)
+            self.assertIn("work_id `wrk_out_247`", posted_body)
+            self.assertIn("[truncated — see Floor receipt for full output]", posted_body)
+            self.assertIn("<!-- fleet-switchboard:from=ct-widget-247 -->", posted_body)
+            self.assertLess(len(posted_body), 4500)
+
+            # 2. Repeat call -> 0 GitHub calls (local flock ledger dedup)
+            calls_before = len(gh_calls)
+            r2 = cf.post_caretaker_result_to_issue(
+                state, worker="ct-widget-247", work_id="wrk_out_247", result_id="res_1",
+                repo="acme-org/widget-service", number=247, kind="result", text=big_text,
+                runner=_fake_runner, awaiting_label_name="owner:awaiting-user", now=4001,
+            )
+            self.assertFalse(r2["posted"])
+            self.assertTrue(r2["already_posted"])
+            self.assertEqual(len(gh_calls), calls_before)
+
+            # 3. Simulated crash-after-POST / fresh state dir -> GitHub marker check prevents duplicate POST
+            (state / cf.CARETAKER_ISSUE_POSTS_FILE).unlink()
+            r3 = cf.post_caretaker_result_to_issue(
+                state, worker="ct-widget-247", work_id="wrk_out_247", result_id="res_1",
+                repo="acme-org/widget-service", number=247, kind="result", text=big_text,
+                runner=_fake_runner, awaiting_label_name="owner:awaiting-user", now=4002,
+            )
+            self.assertFalse(r3["posted"])
+            self.assertTrue(r3["dedup_github"])
+            self.assertEqual(len(gh_comments), 1)
+
+            # 4. Question post -> posted once with work_id + applies owner:awaiting-user label
+            posts = cf.extract_caretaker_issue_posts({"summary": "Done", "question": "Option A or Option B?"})
+            self.assertEqual([k for k, _ in posts], ["result", "question"])
+            q1 = cf.post_caretaker_result_to_issue(
+                state, worker="ct-widget-247", work_id="wrk_out_247", result_id="res_2",
+                repo="acme-org/widget-service", number=247, kind="question", text="Option A or Option B?",
+                runner=_fake_runner, awaiting_label_name="owner:awaiting-user", now=4010,
+            )
+            self.assertTrue(q1["posted"])
+            self.assertTrue(q1["label_applied"])
+            self.assertEqual(len(gh_comments), 2)
+            self.assertEqual(gh_labels, ["owner:awaiting-user"])
+            self.assertIn("Option A or Option B?", gh_comments[1]["body"])
+            self.assertIn("work_id `wrk_out_247`", gh_comments[1]["body"])
+
 
 if __name__ == "__main__":
     unittest.main()
