@@ -1592,6 +1592,83 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
                 self.assertEqual(sent[0][0], "wrk_admitted_366")
                 self.assertNotIn(c_item.key, hub.queue)
 
+    def test_08_caretaker_catalog_spec_admitted_against_real_staging_and_prod_ceilings(self) -> None:
+        """RED on 923be3214 with exact `delegation_forbidden`: the workspec that launch builds from
+        agents/role-catalog.json for role `caretaker` (with default limits, no --hard override) must be
+        admitted by the compiled Lean kernel against BOTH real staging and production binding ceilings
+        (remaining_depth=1, remaining_timeout_seconds=1800, github_api_access='none'), and child_ceiling
+        must require no more GitHub access than the parent ('none') while permitting proposer/assessor/coder."""
+        from fleetkit.exec_client.client import admit_workspec, translate_role_to_workspec
+
+        spec = translate_role_to_workspec(
+            role_name="caretaker",
+            operation_id="op-ct-ceiling-check",
+            idempotency_key="c-ct-ceiling-0001",
+            repo="acme-org/widget-service",
+            ref="main",
+            brief_text="Snapshot brief for ordinary issue.",
+            deadline_epoch_s=1893456000 - 100,
+        )
+        self.assertEqual(spec["authority"]["github_api_access"], "none")
+        self.assertEqual(spec["authority"]["delegation"]["max_depth"], 1)
+        self.assertEqual(spec["limits"]["timeout_seconds"], 1800)
+        cc = spec["authority"]["delegation"]["child_ceiling"]
+        self.assertEqual(cc["github_api_access"], "none")
+        self.assertEqual(cc["effect_class"], "workspace_write")
+        self.assertEqual(cc["repo_access"], "write")
+
+        for env_label, binding_ceiling in (
+            (
+                "staging",
+                {
+                    "effect_class": "land_gated", "repo_access": "write", "landing_policy": "branch_gated",
+                    "preview_access": "none", "egress_profile": "standard", "github_api_access": "write",
+                    "delegation": {"allowed": True, "remaining_depth": 1, "remaining_children": 20},
+                    "min_proof_requirement": "turn_evidence",
+                    "deadline_epoch_s": 1893456000, "remaining_timeout_seconds": 1800,
+                    "remaining_seats": 2, "max_inflight": 2, "current_inflight": 0, "max_brief_bytes": 65536,
+                },
+            ),
+            (
+                "production",
+                {
+                    "effect_class": "land_gated", "repo_access": "write", "landing_policy": "main_gated",
+                    "preview_access": "none", "egress_profile": "standard", "github_api_access": "write",
+                    "delegation": {"allowed": True, "remaining_depth": 1, "remaining_children": 20},
+                    "min_proof_requirement": "turn_evidence",
+                    "deadline_epoch_s": 1893456000, "remaining_timeout_seconds": 1800,
+                    "remaining_seats": 2, "max_inflight": 2, "current_inflight": 0, "max_brief_bytes": 65536,
+                },
+            ),
+        ):
+            auth_origin = {
+                "origin": "direct",
+                "now_epoch_s": 1893450000,
+                "owner": f"acme-{env_label}-caretaker",
+                "caller_id": f"caller-{env_label}-caretaker",
+                "supervisor_id": f"sup-{env_label}-caretaker",
+                "supervisor_generation": 1,
+                "allowed_supervisors": [f"sup-{env_label}-caretaker"],
+                "allowed_repos": ["acme-org/widget-service"],
+                "allowed_landing_destinations": ["refs/heads/widget-land-test"],
+                "grant_ceiling": binding_ceiling,
+            }
+            spec = translate_role_to_workspec(
+                role_name="caretaker",
+                operation_id="op-ct-ceiling-check",
+                idempotency_key="c-ct-ceiling-0001",
+                repo="acme-org/widget-service",
+                ref="main",
+                brief_text="Snapshot brief for ordinary issue.",
+                deadline_epoch_s=1893456000 - 100,
+                supervisor_delivery_target=f"sup-{env_label}-caretaker",
+            )
+            dec = admit_workspec(spec, auth_origin)
+            self.assertEqual(
+                dec["decision"], "admit",
+                f"{env_label} binding rejected caretaker catalog spec: error_code={dec.get('error_code')!r}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
