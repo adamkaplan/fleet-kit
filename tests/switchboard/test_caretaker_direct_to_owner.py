@@ -2230,6 +2230,7 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
             ref="main",
             brief_text="Snapshot brief for ordinary issue.",
             deadline_epoch_s=deadline,
+            supervisor_delivery_target="sup-prod-caretaker",
             child_landing_destinations=["refs/heads/main"],
         )
         prod_ceiling = {
@@ -2244,9 +2245,13 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
         parent_dec = admit_workspec(
             parent_spec,
             {
-                "origin": "direct", "owner": "acme-prod-caretaker", "caller_id": "caller-prod-caretaker",
-                "supervisor_id": "sup-prod-caretaker", "parent_work_id": "",
-                "allowed_repos": ["acme-org/widget-service"], "ceiling": prod_ceiling,
+                "origin": "direct", "now_epoch_s": 1893450000,
+                "owner": "acme-prod-caretaker", "caller_id": "caller-prod-caretaker",
+                "supervisor_id": "sup-prod-caretaker", "supervisor_generation": 1,
+                "allowed_supervisors": ["sup-prod-caretaker"],
+                "allowed_repos": ["acme-org/widget-service"],
+                "allowed_landing_destinations": ["refs/heads/main"],
+                "grant_ceiling": prod_ceiling,
             },
         )
         self.assertEqual(parent_dec["decision"], "admit", f"parent rejected: {parent_dec}")
@@ -2267,9 +2272,14 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
             "remaining_seats": 1, "max_inflight": 2, "current_inflight": 1, "max_brief_bytes": 65536,
         }
         delegated_origin = {
-            "origin": "delegated", "owner": "acme-prod-caretaker", "caller_id": "caller-prod-caretaker",
-            "supervisor_id": "sup-prod-caretaker", "parent_work_id": "wrk_parent_ct_1",
-            "allowed_repos": ["acme-org/widget-service"], "ceiling": delegated_ceiling,
+            "origin": "delegated", "now_epoch_s": 1893450000,
+            "owner": "acme-prod-caretaker", "caller_id": "caller-prod-caretaker",
+            "supervisor_id": "sup-prod-caretaker", "supervisor_generation": 1,
+            "parent_work_id": parent_dec["work_id"],
+            "allowed_supervisors": ["sup-prod-caretaker"],
+            "allowed_repos": ["acme-org/widget-service"],
+            "allowed_landing_destinations": list(parent_cc["allowed_landing_destinations"]),
+            "grant_ceiling": delegated_ceiling,
         }
 
         def _child_spec(op_id, idem, *, effect, repo_access, lp, dest, proof, brief):
