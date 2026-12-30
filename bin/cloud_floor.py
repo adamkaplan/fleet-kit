@@ -1162,7 +1162,7 @@ def _resolve_launch_mandate_optin(args, env=None):
     return True, mid, int(ver_val), mrepo
 
 
-def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base, who, session_id, existing, brief, pclass, exec_mode="http", mandate_optin=None, check_only=False, prefetched_raw_facts=None):
+def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base, who, session_id, existing, brief, pclass, exec_mode="http", mandate_optin=None, check_only=False, prefetched_raw_facts=None, snapshot_meta=None):
     """Opt-in generic execution launch (`CW_FLOOR_EXEC_HTTP=1` or `CW_FLOOR_EXEC_QUEUE=1`): check existing, verify kernel, translate role, submit/reconcile durably, write cloud record."""
     from fleetkit.core.kernel_client import KernelError
     from fleetkit.exec_client import CodecError, ExecHttpClient, RoleCatalogError, SubmissionStore, TransportError, resolve_role
@@ -1725,8 +1725,15 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
         record["issue_repo"] = _ask_repo
     labels = D["cloud_pr_labels"].labels_of(args)
     if labels: record["pr_labels"] = labels
+    if snapshot_meta is not None:
+        record["issue_body_sha"] = hashlib.sha256(snapshot_meta[2].encode("utf-8")).hexdigest()
+        record["post_results_to_issue"] = True
+        if snapshot_meta[0]:
+            record["issue_repo"] = str(snapshot_meta[0]).strip()
     try:
         D["save_record"](state, record)
+        if snapshot_meta is not None:
+            record_caretaker_initial_body_sha(state, name, snapshot_meta[0], snapshot_meta[1], snapshot_meta[2], now=stamp)
         if switchboard_authority() == "cluster": call_switchboard_v1("/v1/cloud-record", {"worker": record["worker"], "record": record})
     except (D["CloudError"], FloorError, OSError) as err:
         raise LaunchError("Floor accepted the work %s but its record could not be stored (%s); launch again to finish: the same work is returned" % (work_id, scrub(err, 80))) from None
@@ -1908,7 +1915,7 @@ def launch_floor(args, runner, now, reserve, repo, branch, inner):
         if exec_mode == "legacy":
             exec_mode = str(existing.get("exec_transport") or "queue")
     if exec_mode in ("http", "queue"):
-        return _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base, who, session_id, existing, brief, pclass, exec_mode=exec_mode, mandate_optin=mandate_optin, check_only=check_only, prefetched_raw_facts=prefetched_raw_facts)
+        return _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base, who, session_id, existing, brief, pclass, exec_mode=exec_mode, mandate_optin=mandate_optin, check_only=check_only, prefetched_raw_facts=prefetched_raw_facts, snapshot_meta=snapshot_meta)
     if check_only:
         raise D["Refusal"]("refused: --check requires workspec queue/http mode or --mandate-id; nothing was sent")
     if existing is not None and is_exec_http(existing):
@@ -4814,7 +4821,7 @@ def record_caretaker_issue_update_wake(state_dir, *, caretaker, repo, number, ev
         if ckey in doc["sent"] or ckey in doc["pending"]:
             return False
         rec = find_floor_caretaker_record(state_dir, caretaker)
-        if rec is None:
+        if rec is None or not str(rec.get("work_id") or "").strip():
             return False
         if kind == "body" and str(rec.get("issue_body_sha") or "").strip() == dedup_s:
             return False
@@ -4865,6 +4872,8 @@ def wake_floor_caretaker(state_dir, name, text, *, seq=None, key=None, engine=No
     rec = find_floor_caretaker_record(state_dir, name)
     if rec is None:
         return {"sent": False, "error": "caretaker_record_not_found"}
+    if not str(rec.get("work_id") or "").strip():
+        return {"sent": False, "error": "missing_work_id"}
     clean_text = str(text or "").strip()
     if not clean_text:
         return {"sent": False, "error": "empty_wake_text"}
@@ -4928,7 +4937,7 @@ def record_caretaker_answer_wake(state_dir, *, caretaker, repo, number, question
         if ckey in doc["sent"] or ckey in doc["pending"]:
             return False
         rec = find_floor_caretaker_record(state_dir, caretaker)
-        if rec is None:
+        if rec is None or not str(rec.get("work_id") or "").strip():
             return False
         raw_excerpt = " ".join(str(body or "").split())
         if len(raw_excerpt) > 1200:
