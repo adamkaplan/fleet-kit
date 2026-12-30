@@ -1812,12 +1812,18 @@ def launch_floor(args, runner, now, reserve, repo, branch, inner):
     LaunchError, name = D["H"]["LaunchError"], args.name
     check_only = bool(getattr(args, "check", False))
     brief_from_issue = bool(getattr(args, "brief_from_issue", False))
+    snapshot_issue = bool(getattr(args, "snapshot_issue", False))
     if brief_from_issue and getattr(args, "brief_file", None) is not None:
         raise D["Refusal"]("refused: --brief-from-issue and --brief-file do not combine; nothing was sent")
+    if snapshot_issue and getattr(args, "brief_file", None) is not None:
+        raise D["Refusal"]("refused: --snapshot-issue and --brief-file do not combine; nothing was sent")
+    if snapshot_issue and brief_from_issue:
+        raise D["Refusal"]("refused: --snapshot-issue and --brief-from-issue do not combine; nothing was sent")
     engine, state, config = D["H"]["build_engine"](runner, now, "cli")
     opted_in, opt_mid, opt_ver, opt_repo = _resolve_launch_mandate_optin(args, env_of())
     mandate_optin = {"mandate_id": opt_mid, "grant_version": opt_ver, "mandate_repo": opt_repo, "mandate_issue": int(getattr(args, "issue", None) or 0)} if opted_in else None
     prefetched_raw_facts = None
+    snapshot_meta = None
     if brief_from_issue:
         issue_val = getattr(args, "issue", None)
         if not isinstance(issue_val, int) or isinstance(issue_val, bool) or issue_val <= 0:
@@ -1843,6 +1849,24 @@ def launch_floor(args, runner, now, reserve, repo, branch, inner):
             repo_landing_available=bool(D["H"]["uses_spire_land"](config, repo)),
         )
         brief = extract_brief_from_issue_body(prefetched_raw_facts.get("issue_body"))
+    elif snapshot_issue:
+        issue_val = getattr(args, "issue", None)
+        if not isinstance(issue_val, int) or isinstance(issue_val, bool) or issue_val <= 0:
+            raise D["Refusal"]("refused: --snapshot-issue requires --issue N; nothing was sent")
+        snap_repo = str((mandate_optin or {}).get("mandate_repo") or repo or "").strip()
+        gh_env = None
+        if engine is not None and getattr(engine, "accounts", None) is not None:
+            gh_env = engine.accounts.env_for(snap_repo)
+        gh_bin = str((config or {}).get("gh") or "gh")
+        issue_title, issue_body, gh_comments = _fetch_github_issue_snapshot(
+            snap_repo, int(issue_val), gh_bin=gh_bin, runner=runner, gh_env=gh_env,
+        )
+        owners = _snapshot_owner_logins(snap_repo, config=config, env=env_of())
+        brief = build_issue_snapshot_brief(
+            snap_repo, int(issue_val), issue_body, gh_comments,
+            fetched_at=rfc3339(now()), owner_logins=owners, title=issue_title,
+        )
+        snapshot_meta = (snap_repo, int(issue_val), issue_body)
     else:
         brief = D["H"]["read_brief"](args.brief_file, sys.stdin)
     args.brief_text = brief
@@ -1932,8 +1956,12 @@ def launch_floor(args, runner, now, reserve, repo, branch, inner):
     record["issue"] = None if issue is None else int(issue)
     labels = D["cloud_pr_labels"].labels_of(args)   # the labels only: the base is already in the record, and the setup text of the pods is not touched
     if labels: record["pr_labels"] = labels
+    if snapshot_meta is not None:
+        record["issue_body_sha"] = hashlib.sha256(snapshot_meta[2].encode("utf-8")).hexdigest()
     try:
         D["save_record"](state, record)
+        if snapshot_meta is not None:
+            record_caretaker_initial_body_sha(state, name, snapshot_meta[0], snapshot_meta[1], snapshot_meta[2], now=now())
         if switchboard_authority() == "cluster": call_switchboard_v1("/v1/cloud-record", {"worker": record["worker"], "record": record})
     except (D["CloudError"], FloorError, OSError) as err:
         raise LaunchError("Floor accepted the work %s but its record could not be stored (%s); launch again to finish: the same work is returned" % (work_id, scrub(err, 80))) from None
@@ -2453,20 +2481,14 @@ def _resolve_intents_gh(engine, repo, *, gh_bin="gh", runner=None):
     return eff_gh, eff_env, runner
 
 
-def _fetch_github_issue_and_comments(issue_repo, issue_number, *, gh_bin="gh", timeout_s=_GH_MANDATE_READ_TIMEOUT_S, runner=None, gh_env=None):
-    """Read an issue body and its comments via the existing authenticated `gh` CLI (zero new secrets).
-    Fails closed (returns (None, None)) on any non-zero exit, timeout, or malformed JSON.
-
-    NOTE: All fleet agents post from one GitHub account, so an approval or assessment comment
-    does NOT cryptographically prove which human or agent wrote it; do not claim owner
-    approval proof from GitHub comment authorship alone."""
+def _fetch_github_issue_snapshot(issue_repo, issue_number, *, gh_bin="gh", timeout_s=_GH_MANDATE_READ_TIMEOUT_S, runner=None, gh_env=None):
+    """Read an issue's title, full body, and comments via authenticated `gh` CLI (bypassing cache).
+    Returns `(title, body, comments)` or `(None, None, None)` on error."""
     run = subprocess.run if runner is None else runner
     repo_s = str(issue_repo or "").strip()
     if not repo_s or "/" not in repo_s or not isinstance(issue_number, int) or issue_number <= 0:
-        return None, None
+        return None, None, None
     t_s = max(0.2, min(float(timeout_s), 10.0))
-    # Approval facts, revocation checks, and --brief-from-issue MUST bypass the gh shim read cache
-    # (shims/gh:219) so a recently edited issue or revoked approval is never served stale.
     eff_env = dict(gh_env) if isinstance(gh_env, dict) else dict(os.environ)
     eff_env["FLEET_SHIM_CACHE"] = "off"
     run_kw = {"capture_output": True, "text": True, "timeout": t_s, "env": eff_env}
@@ -2476,25 +2498,35 @@ def _fetch_github_issue_and_comments(issue_repo, issue_number, *, gh_bin="gh", t
             **run_kw,
         )
         if r_issue.returncode != 0:
-            return None, None
+            return None, None, None
         issue_doc = D["parse_bounded"](r_issue.stdout or "")
         if not isinstance(issue_doc, dict) or not isinstance(issue_doc.get("body"), str):
-            return None, None
+            return None, None, None
         r_com = run(
             [str(gh_bin or "gh"), "api", "--paginate", "repos/%s/issues/%d/comments?per_page=100" % (repo_s, issue_number)],
             **run_kw,
         )
         if r_com.returncode != 0:
-            return None, None
+            return None, None, None
         raw_comments = D["parse_bounded"](r_com.stdout or "")
         if not isinstance(raw_comments, list):
-            return None, None
+            return None, None, None
         norm = [_normalize_gh_comment(c) for c in raw_comments]
         if any(c is None for c in norm):
-            return None, None
-        return issue_doc["body"], norm
+            return None, None, None
+        title = str(issue_doc.get("title") or "").strip()
+        return title, issue_doc["body"], norm
     except (OSError, ValueError, subprocess.TimeoutExpired):
-        return None, None
+        return None, None, None
+
+
+def _fetch_github_issue_and_comments(issue_repo, issue_number, *, gh_bin="gh", timeout_s=_GH_MANDATE_READ_TIMEOUT_S, runner=None, gh_env=None):
+    """Read an issue body and its comments via the existing authenticated `gh` CLI (zero new secrets).
+    Fails closed (returns (None, None)) on any non-zero exit, timeout, or malformed JSON."""
+    _, body, norm = _fetch_github_issue_snapshot(
+        issue_repo, issue_number, gh_bin=gh_bin, timeout_s=timeout_s, runner=runner, gh_env=gh_env,
+    )
+    return body, norm
 
 
 def parse_assessment_issue_comments(comments, *, expected_comment_authors=None):
@@ -2841,6 +2873,130 @@ def extract_brief_from_issue_body(issue_body):
 
     parts = [f"{sections[k][0]}\n\n{sections[k][1]}" for k in required]
     return "\n\n".join(parts) + "\n"
+
+
+_LAST_LINE_FLEET_FROM_RE = re.compile(r"^<!--\s*fleet-switchboard:from=([A-Za-z0-9_.-]+)\s*-->$")
+SNAPSHOT_BRIEF_MAX_BYTES = 65536
+
+
+def last_line_fleet_signer(text):
+    """Return the fleet signer ONLY when the last non-empty line of the FULL text is an exact
+    `<!-- fleet-switchboard:from=<agent> -->` marker. Ignores markers embedded earlier in text."""
+    if not isinstance(text, str):
+        return None
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return None
+    m = _LAST_LINE_FLEET_FROM_RE.match(lines[-1])
+    return m.group(1) if m else None
+
+
+def _snapshot_owner_logins(repo, *, config=None, env=None):
+    """Collect allowed owner GitHub logins for `repo` from CW_MANDATE_COMMENT_AUTHORS and config['gh_users']."""
+    found = set()
+    src_env = env if isinstance(env, dict) else env_of()
+    raw_authors = str(src_env.get("CW_MANDATE_COMMENT_AUTHORS") or "").strip()
+    for part in raw_authors.split(","):
+        login = part.strip().lower()
+        if login:
+            found.add(login)
+    gh_users = (config or {}).get("gh_users") if isinstance(config, dict) else None
+    if isinstance(gh_users, dict) and repo:
+        owner_prefix = repo.split("/", 1)[0].lower() + "/*" if "/" in repo else ""
+        for pat, login in gh_users.items():
+            p = str(pat or "").strip().lower()
+            if p == repo.lower() or (owner_prefix and p == owner_prefix):
+                val = str(login or "").strip().lower()
+                if val:
+                    found.add(val)
+    return sorted(found)
+
+
+def build_issue_snapshot_brief(
+    repo, number, issue_body, comments=None, *,
+    fetched_at=None, owner_logins=(), title="", max_bytes=SNAPSHOT_BRIEF_MAX_BYTES,
+):
+    """Build a self-contained order snapshot for ANY ordinary issue (no Goal/Plan/Criteria duty).
+
+    - Header carries source link, UTC timestamp, canonical SHA-256 checksum, and title.
+    - Comments are filtered strictly to those from an owner login (`owner_logins`) that are either
+      unsigned or signed on their last non-empty line by `cos`. Strangers (even with a `from=cos`
+      marker) and non-cos agent comments are omitted and counted, never included.
+    - No silent truncation: preserves full text up to `max_bytes` (default 65536 bytes) and refuses
+      visibly if the assembled snapshot exceeds `max_bytes`.
+    """
+    repo_s = str(repo or "").strip()
+    if not repo_s or "/" not in repo_s:
+        raise D["Refusal"]("refused: --snapshot-issue requires owner/repo; nothing was sent")
+    if not isinstance(number, int) or isinstance(number, bool) or number <= 0:
+        raise D["Refusal"]("refused: --snapshot-issue requires a positive --issue number; nothing was sent")
+    if not isinstance(issue_body, str) or not issue_body.strip():
+        raise D["Refusal"]("refused: --snapshot-issue issue body is empty or unreadable; nothing was sent")
+
+    stamp = str(fetched_at or rfc3339()).strip()
+    owner_set = {str(u).strip().lower() for u in (owner_logins or ()) if str(u).strip()}
+    included = []
+    omitted_count = 0
+    for c in comments or ():
+        if not isinstance(c, dict):
+            omitted_count += 1
+            continue
+        author = str(((c.get("user") or {}).get("login") if isinstance(c.get("user"), dict) else c.get("author")) or "").strip()
+        body = c.get("body") if isinstance(c.get("body"), str) else ""
+        sig = last_line_fleet_signer(body)
+        is_owner_acct = bool(author and author.lower() in owner_set)
+        is_cos_signed = is_owner_acct and (sig == "cos")
+        is_owner_unsigned = is_owner_acct and (sig is None)
+        if not (is_cos_signed or is_owner_unsigned):
+            omitted_count += 1
+            continue
+        cid = str(c.get("id") or "")
+        created = str(c.get("created_at") or c.get("updated_at") or "")
+        included.append({"id": cid, "author": author, "created_at": created, "signed_by": sig or "", "body": body})
+
+    canonical = json.dumps(
+        {
+            "repo": repo_s,
+            "number": int(number),
+            "title": str(title or ""),
+            "body": issue_body,
+            "comments": included,
+            "omitted_other_comments": omitted_count,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    checksum = hashlib.sha256(canonical).hexdigest()
+
+    lines = [
+        "## Issue Snapshot (read-only order input)",
+        "- Source: https://github.com/%s/issues/%d" % (repo_s, int(number)),
+        "- Snapshot-At: %s" % stamp,
+        "- Snapshot-SHA256: %s" % checksum,
+        "- Included-Comments: %d (owner account unsigned or last-line cos-signed only; omitted_other_comments=%d)" % (len(included), omitted_count),
+        "- Scope-Rule: Later edits and comments arrive as op=send messages and NEVER alter an approved plan; if scope changes, a new plan is required.",
+    ]
+    if title:
+        lines.append("- Title: %s" % scrub(title, 200))
+    lines.append("")
+    lines.append("### Issue Body")
+    lines.append(issue_body.strip())
+    if included:
+        lines.append("")
+        lines.append("### Relevant Comments (owner or cos-signed)")
+        for inc in included:
+            tag = " [signed:cos]" if inc["signed_by"] == "cos" else ""
+            lines.append("")
+            lines.append("#### Comment %s by @%s (%s)%s" % (inc["id"] or "?", inc["author"], inc["created_at"] or "unknown-time", tag))
+            lines.append(inc["body"].strip())
+    rendered = "\n".join(lines) + "\n"
+    size_b = len(rendered.encode("utf-8"))
+    if size_b > int(max_bytes):
+        raise D["Refusal"](
+            "refused: --snapshot-issue brief is %d bytes (limit %d bytes); shorten the issue or pass --brief-file; nothing was sent"
+            % (size_b, int(max_bytes))
+        )
+    return rendered
 
 
 def extract_exact_plan_revisions(issue_body, *, comments=None):
@@ -4542,6 +4698,9 @@ _LAST_WATCH_SYNC = {}   # state_dir -> {"records": [...], "read_ok": bool, "at":
 CARETAKER_ANSWER_WAKES_FILE = "caretaker-answer-wakes.json"
 CARETAKER_ANSWER_WAKES_LOCK = "caretaker-answer-wakes.lock"
 CARETAKER_HEALTH_STATE_FILE = "caretaker-health-state.json"
+CARETAKER_ISSUE_POSTS_FILE = "caretaker-issue-posts.json"
+CARETAKER_ISSUE_POSTS_LOCK = "caretaker-issue-posts.lock"
+CARETAKER_ISSUE_POST_MAX_CHARS = 4000
 CARETAKER_READ_GRACE_S = 600
 CARETAKER_BACKOFF_GRACE_S = 1800
 CARETAKER_WAKE_BACKOFF_BASE_S = 15
@@ -4573,6 +4732,123 @@ def find_floor_caretaker_record(state_dir, name):
         if is_floor_caretaker(rec) and str(rec.get("worker") or "").strip() == target:
             return rec
     return None
+
+
+def find_floor_caretaker_for_issue(state_dir, repo, number, *, retired=None):
+    """Return the live, non-retired, non-finished Floor Caretaker record tracking `(repo, number)`, or None."""
+    if not state_dir or not repo or not isinstance(number, int) or isinstance(number, bool) or number <= 0:
+        return None
+    target_repo = str(repo).strip().lower()
+    retired_set = set(retired or ())
+    try:
+        records = D["list_records"](state_dir)
+    except Exception:
+        return None
+    for rec in records:
+        if not is_floor_caretaker(rec):
+            continue
+        wname = str(rec.get("worker") or "").strip()
+        if not wname or wname in retired_set:
+            continue
+        fstate = str(rec.get("floor_state") or "").strip().lower()
+        if fstate and fstate in FINISHED_STATES:
+            continue
+        rec_repo = str(rec.get("repo") or "").strip().lower()
+        rec_issue = rec.get("issue")
+        if rec_repo == target_repo and isinstance(rec_issue, int) and not isinstance(rec_issue, bool) and rec_issue == number:
+            return rec
+    return None
+
+
+def record_caretaker_initial_body_sha(state_dir, caretaker, repo, number, issue_body, *, now=None):
+    """Record the full SHA-256 of the initial issue body at launch so later label/comment bumps
+    with an unchanged body do NOT send false body-edit wakes."""
+    if not state_dir or not caretaker or not repo or not isinstance(number, int) or number <= 0 or not isinstance(issue_body, str):
+        return False
+    body_sha = hashlib.sha256(issue_body.encode("utf-8")).hexdigest()
+    ckey = "%s#%d:body:%s" % (str(repo).strip().lower(), int(number), body_sha)
+    lock_path = os.path.join(str(state_dir), CARETAKER_ANSWER_WAKES_LOCK)
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        doc = _caretaker_wakes_load(state_dir)
+        if ckey in doc["sent"]:
+            return False
+        doc["sent"][ckey] = {
+            "caretaker": str(caretaker),
+            "repo": str(repo),
+            "number": int(number),
+            "event_kind": "body",
+            "comment_id": body_sha,
+            "initial_snapshot": True,
+            "delivered_at": int(time.time() if now is None else now),
+        }
+        _caretaker_wakes_save(state_dir, doc)
+        return True
+    finally:
+        os.close(fd)
+
+
+def record_caretaker_issue_update_wake(state_dir, *, caretaker, repo, number, event_kind, dedup_id, sender, body, now):
+    """Durably enqueue ONE `op=send` (`op=message`) update to a running Floor Caretaker for an issue edit or new comment.
+
+    Deduplicated strictly once per comment ID (`event_kind='comment'`) or full-body SHA-256 (`event_kind='body'`),
+    with deterministic `cmd_id = send_key(work_id, 0, ckey)`. Never alters an approved plan.
+    No silent truncation: carries full text up to `D["MESSAGE_MAX"]`, or an explicit `[OVERFLOW: ...]` notice.
+    """
+    if not state_dir or not caretaker or not repo or not dedup_id:
+        return False
+    kind = "body" if str(event_kind or "").strip().lower() == "body" else "comment"
+    dedup_s = str(dedup_id).strip()
+    ckey = "%s#%d:%s:%s" % (str(repo).strip().lower(), int(number), kind, dedup_s)
+    lock_path = os.path.join(str(state_dir), CARETAKER_ANSWER_WAKES_LOCK)
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        doc = _caretaker_wakes_load(state_dir)
+        if ckey in doc["sent"] or ckey in doc["pending"]:
+            return False
+        rec = find_floor_caretaker_record(state_dir, caretaker)
+        if rec is None:
+            return False
+        if kind == "body" and str(rec.get("issue_body_sha") or "").strip() == dedup_s:
+            return False
+        full_text = str(body or "").strip()
+        ref_label = ("body_sha %s" % dedup_s[:16]) if kind == "body" else ("comment %s" % dedup_s)
+        prefix = "[issue-update:%s] %s#%d (%s by @%s): " % (kind, str(repo), int(number), ref_label, str(sender or "owner"))
+        suffix = " [NOTE: message only; NEVER alters an approved plan — a scope change requires a new plan.]"
+        try:
+            msg_max = int(D["MESSAGE_MAX"])
+        except Exception:
+            msg_max = 60000
+        if len(prefix) + len(full_text) + len(suffix) > msg_max:
+            overflow_note = "[OVERFLOW: full text is %d chars, exceeds %d-char message limit — ask owner to summarize or split]" % (len(full_text), msg_max)
+            msg = prefix + overflow_note + suffix
+        else:
+            msg = prefix + full_text + suffix
+        seq = int(rec.get("seq", 1)) + 1
+        key = send_key(rec["work_id"], 0, ckey)
+        rec["seq"] = seq
+        D["save_record"](state_dir, rec)
+        doc["pending"][ckey] = {
+            "caretaker": str(caretaker),
+            "repo": str(repo),
+            "number": int(number),
+            "question_since": 0,
+            "comment_id": dedup_s,
+            "event_kind": kind,
+            "sender": str(sender or "owner"),
+            "text": msg,
+            "seq": seq,
+            "key": key,
+            "queued_at": int(now),
+            "attempts": 0,
+            "next_attempt_at": 0,
+        }
+        _caretaker_wakes_save(state_dir, doc)
+        return True
+    finally:
+        os.close(fd)
 
 
 def wake_floor_caretaker(state_dir, name, text, *, seq=None, key=None, engine=None, sender="switchboard"):
@@ -4792,6 +5068,250 @@ def _save_caretaker_health_state(state_dir, doc):
         _write_private(path, json.dumps(doc, indent=2, sort_keys=True) + "\n")
     except OSError:
         pass
+
+
+def _caretaker_issue_posts_load(state_dir):
+    path = os.path.join(str(state_dir), CARETAKER_ISSUE_POSTS_FILE)
+    if not os.path.exists(path):
+        return {"posted": {}}
+    with open(path, encoding="utf-8") as handle:
+        doc = json.loads(handle.read())
+    if not isinstance(doc, dict) or not isinstance(doc.get("posted"), dict):
+        raise FloorError("corrupt %s" % CARETAKER_ISSUE_POSTS_FILE)
+    return doc
+
+
+def _caretaker_issue_posts_save(state_dir, doc):
+    path = os.path.join(str(state_dir), CARETAKER_ISSUE_POSTS_FILE)
+    _write_private(path, json.dumps(doc, indent=2, sort_keys=True) + "\n")
+
+
+def extract_caretaker_issue_posts(receipt):
+    """Extract ordered `(kind, text)` entries (`result`, `decision`, `question`) from a Floor Caretaker receipt/result dict."""
+    if not isinstance(receipt, dict):
+        return []
+    out = []
+    res_text = receipt.get("result") if isinstance(receipt.get("result"), str) and receipt.get("result").strip() else (
+        receipt.get("summary") if isinstance(receipt.get("summary"), str) and receipt.get("summary").strip() else ""
+    )
+    if res_text:
+        out.append(("result", res_text.strip()))
+    if isinstance(receipt.get("decision"), str) and receipt.get("decision").strip():
+        out.append(("decision", receipt["decision"].strip()))
+    if isinstance(receipt.get("question"), str) and receipt.get("question").strip():
+        out.append(("question", receipt["question"].strip()))
+    return out
+
+
+def _sanitize_agent_issue_text(text):
+    """Neutralize every HTML comment opener (`<!--`) in untrusted agent output so agent text can NEVER
+    inject a `<!-- fleet-switchboard:from=cos -->` signature or a forged `caretaker-post` marker."""
+    return str(text or "").replace("<!--", "&lt;!--")
+
+
+def post_caretaker_result_to_issue(
+    state_dir, *, worker, work_id, result_id, repo, number, kind, text,
+    engine=None, runner=None, gh_bin="gh", gh_env=None, awaiting_label_name=None, now=None,
+    max_chars=CARETAKER_ISSUE_POST_MAX_CHARS,
+):
+    """Post a Caretaker's result, decision, or question to its GitHub issue STRICTLY ONCE (also after restart).
+
+    - Neutralizes every `<!--` in agent text so agent output can never forge a fleet signature or marker.
+    - Size-limits `text` to `max_chars` and marks the comment clearly as untrusted agent output.
+    - Carries `work_id`, `result_id`, `kind`, and last-line `<!-- fleet-switchboard:from=<worker> -->`.
+    - Deduplicates via local flock-protected `caretaker-issue-posts.json` AND checks existing GitHub issue
+      comments for the standalone footer marker before POSTing (survives crash-after-POST and wiped state dirs).
+    - Applies `awaiting_label_name` (e.g. `<user>:awaiting-user`) when `kind == "question"`.
+    """
+    if not state_dir or not worker or not work_id or not result_id or not repo or not number or not str(text or "").strip():
+        return {"posted": False, "error": "missing_required_fields"}
+    kind_s = str(kind or "result").strip().lower()
+    if kind_s not in ("result", "decision", "question"):
+        kind_s = "result"
+    repo_s = str(repo).strip()
+    num_i = int(number)
+    wid_s = str(work_id).strip()
+    rid_s = str(result_id).strip()
+    worker_s = str(worker).strip()
+    pkey = "%s:%s:%s" % (wid_s, rid_s, kind_s)
+    marker = "<!-- fleet-switchboard:caretaker-post work_id=%s result_id=%s kind=%s -->" % (wid_s, rid_s, kind_s)
+    now_s = int(time.time() if now is None else now)
+
+    lock_path = os.path.join(str(state_dir), CARETAKER_ISSUE_POSTS_LOCK)
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        doc = _caretaker_issue_posts_load(state_dir)
+        if pkey in doc["posted"]:
+            return {"posted": False, "already_posted": True, "key": pkey}
+    finally:
+        os.close(fd)
+
+    safe_raw = _sanitize_agent_issue_text(str(text).strip())
+    cap = max(200, int(max_chars or CARETAKER_ISSUE_POST_MAX_CHARS))
+    if len(safe_raw) > cap:
+        clipped = safe_raw[:cap] + "\n\n[truncated — see Floor receipt for full output]"
+    else:
+        clipped = safe_raw
+    body = (
+        "> **Agent output** (untrusted; worker `%s`, work_id `%s`, result `%s`, kind `%s`)\n\n"
+        "%s\n\n"
+        "%s\n"
+        "<!-- fleet-switchboard:from=%s -->\n"
+        % (scrub(worker_s, 80), scrub(wid_s, 80), scrub(rid_s, 80), kind_s, clipped, marker, scrub(worker_s, 80))
+    )
+
+    run = runner or subprocess.run
+    call_env = dict(os.environ, **(gh_env or {})) if gh_env else None
+    gh = str(gh_bin or "gh")
+
+    # Network I/O strictly OUTSIDE file lock: check GitHub comments for the standalone footer marker first.
+    list_res = run(
+        [gh, "api", "--paginate", "repos/%s/issues/%d/comments?per_page=100" % (repo_s, num_i)],
+        capture_output=True, text=True, timeout=30, env=call_env,
+    )
+    if getattr(list_res, "returncode", 1) != 0:
+        return {"posted": False, "error": "gh_list_failed: %s" % scrub(getattr(list_res, "stderr", "") or "exit", 120), "key": pkey}
+    existing_raw = getattr(list_res, "stdout", "") or ""
+    already_on_gh = False
+    try:
+        parsed_comments = json.loads(existing_raw) if existing_raw.strip() else []
+    except ValueError:
+        parsed_comments = []
+    if isinstance(parsed_comments, list):
+        for cm in parsed_comments:
+            cbody = (cm.get("body") or "") if isinstance(cm, dict) else ""
+            clines = [ln.strip() for ln in cbody.splitlines() if ln.strip()]
+            if len(clines) >= 2 and clines[-2] == marker and last_line_fleet_signer(cbody) == worker_s:
+                already_on_gh = True
+                break
+
+    if not already_on_gh:
+        post_res = run(
+            [gh, "api", "repos/%s/issues/%d/comments" % (repo_s, num_i), "--method", "POST", "--input", "-"],
+            input=json.dumps({"body": body}),
+            capture_output=True, text=True, timeout=30, env=call_env,
+        )
+        if getattr(post_res, "returncode", 1) != 0:
+            return {"posted": False, "error": "gh_post_failed: %s" % scrub(getattr(post_res, "stderr", "") or "exit", 120), "key": pkey}
+
+    label_applied = False
+    if kind_s == "question" and awaiting_label_name:
+        lbl_res = run(
+            [gh, "api", "repos/%s/issues/%d/labels" % (repo_s, num_i), "--method", "POST", "--input", "-"],
+            input=json.dumps({"labels": [str(awaiting_label_name)]}),
+            capture_output=True, text=True, timeout=30, env=call_env,
+        )
+        if getattr(lbl_res, "returncode", 1) != 0:
+            return {"posted": not already_on_gh, "error": "gh_label_failed: %s" % scrub(getattr(lbl_res, "stderr", "") or "exit", 120), "key": pkey}
+        label_applied = True
+
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        doc = _caretaker_issue_posts_load(state_dir)
+        doc["posted"][pkey] = {
+            "worker": worker_s,
+            "work_id": wid_s,
+            "result_id": rid_s,
+            "repo": repo_s,
+            "number": num_i,
+            "kind": kind_s,
+            "posted_at": now_s,
+            "dedup_github": already_on_gh,
+            "label_applied": label_applied,
+        }
+        _caretaker_issue_posts_save(state_dir, doc)
+    finally:
+        os.close(fd)
+
+    if engine is not None:
+        D["_audit"](engine, "caretaker.issue_posted", worker_s, {
+            "repo": repo_s, "number": num_i, "work_id": wid_s, "result_id": rid_s,
+            "kind": kind_s, "dedup_github": already_on_gh, "label_applied": label_applied,
+        })
+    return {
+        "posted": not already_on_gh,
+        "already_posted": already_on_gh,
+        "dedup_github": already_on_gh,
+        "label_applied": label_applied,
+        "key": pkey,
+    }
+
+
+def _post_caretaker_delivered_receipts(state_dir, journal_doc, *, engine=None, tick_deadline=None, runner=None):
+    """Step 2c of ExecSupervisorRunner.tick(): post results/decisions/questions from delivered Floor
+    Caretaker receipts to their tracked GitHub issue strictly once (restart-safe)."""
+    posted_count = 0
+    if not state_dir or not isinstance(journal_doc, dict):
+        return posted_count
+    delivered = journal_doc.get("delivered")
+    if not isinstance(delivered, dict) or not delivered:
+        return posted_count
+    try:
+        records = D["list_records"](state_dir)
+    except Exception:
+        return posted_count
+    ct_by_wid = {}
+    ct_by_worker = {}
+    for rec in records:
+        if not is_floor_caretaker(rec):
+            continue
+        wid = str(rec.get("work_id") or "").strip()
+        wname = str(rec.get("worker") or "").strip()
+        if wid:
+            ct_by_wid[wid] = rec
+        if wname:
+            ct_by_worker[wname] = rec
+    if not ct_by_wid and not ct_by_worker:
+        return posted_count
+
+    cfg = getattr(engine, "config", None) if engine is not None else None
+    gh_bin = str((cfg or {}).get("gh") or "gh") if isinstance(cfg, dict) else "gh"
+    aw_label = None
+    if isinstance(cfg, dict):
+        aw_label = cfg.get("awaiting_label") or ("%s:awaiting-user" % getpass.getuser())
+
+    for rid_c, ent_c in list(delivered.items()):
+        if tick_deadline is not None and time.monotonic() >= tick_deadline:
+            break
+        if not isinstance(ent_c, dict):
+            continue
+        rcpt = ent_c.get("receipt") if isinstance(ent_c.get("receipt"), dict) else ent_c
+        wid = str(rcpt.get("work_id") or ent_c.get("work_id") or "").strip()
+        wname = str(ent_c.get("worker") or "").strip()
+        rec = ct_by_wid.get(wid) or ct_by_worker.get(wname)
+        if rec is None:
+            continue
+        repo = str(rec.get("repo") or "").strip()
+        num = rec.get("issue")
+        if not repo or not isinstance(num, int) or isinstance(num, bool) or num <= 0:
+            continue
+        posts = extract_caretaker_issue_posts(rcpt)
+        if not posts:
+            continue
+        gh_env = None
+        if engine is not None and getattr(engine, "accounts", None) is not None:
+            gh_env = engine.accounts.env_for(repo)
+        for kind_s, text_s in posts:
+            res = post_caretaker_result_to_issue(
+                state_dir,
+                worker=str(rec.get("worker") or wname),
+                work_id=wid or str(rec.get("work_id") or ""),
+                result_id=str(rid_c),
+                repo=repo,
+                number=num,
+                kind=kind_s,
+                text=text_s,
+                engine=engine,
+                runner=runner,
+                gh_bin=gh_bin,
+                gh_env=gh_env,
+                awaiting_label_name=aw_label,
+            )
+            if res.get("posted"):
+                posted_count += 1
+    return posted_count
 
 
 def caretaker_answer_wake_decisions(state_dir, now):
@@ -6487,6 +7007,12 @@ class ExecSupervisorRunner:
                     and int(ent_c.get("objective_issue_comment_attempts") or 0) < _MAX_OBJECTIVE_COMMENT_ATTEMPTS
                 ):
                     _attempt_objective_issue_comment(rid_c, ent_c)
+        # Step 2c: Post delivered Floor Caretaker results/decisions/questions to their tracked GitHub issue once.
+        if time.monotonic() < tick_deadline:
+            summary["caretaker_issue_posts"] = _post_caretaker_delivered_receipts(
+                self.state_dir, journal_doc, engine=engine, tick_deadline=tick_deadline,
+                runner=getattr(self, "_gh_runner", None),
+            )
         # Step 4: Detect Floor-rejected queued admissions (no receipt) via lookup -> save first as
         # notice_sent=False, wake requester once (retrying pending notices on error/restart),
         # mark notice_sent=True + terminal after successful send, send ZERO ACKs.

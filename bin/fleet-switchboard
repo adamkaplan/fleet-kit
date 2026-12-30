@@ -11223,6 +11223,44 @@ def _review_comment_item(repo, comment, issue, number, cid, now):
     return item
 
 
+_LAST_LINE_SIGNER_RE = re.compile(r"^<!--\s*fleet-switchboard:from=([A-Za-z0-9_.-]+)\s*-->$")
+
+
+def _last_line_fleet_signer(text):
+    """Return the fleet signer ONLY when the last non-empty line of the FULL text is an exact
+    `<!-- fleet-switchboard:from=<agent> -->` marker. Ignores markers embedded earlier in text."""
+    if not isinstance(text, str):
+        return None
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return None
+    m = _LAST_LINE_SIGNER_RE.match(lines[-1])
+    return m.group(1) if m else None
+
+
+def _caretaker_cos_comment_item(repo, comment, issue, now):
+    """Build a `caretaker_only` GitHubItem for a `cos`-signed comment (last-line signature on FULL body).
+    Returns None for all other comments so normal routing is untouched."""
+    cid = _id(comment)
+    number = _number(issue) or _url_number(comment.get("issue_url"))
+    if cid is None or number is None:
+        return None
+    body = comment.get("body") if isinstance(comment, dict) else None
+    signer = _last_line_fleet_signer(body)
+    if signer != "cos":
+        return None
+    known, lookups = _issue_refs(issue, number)
+    summary = "@%s commented on #%d: %s" % (_login(comment) or "someone", number, _one_line(scrub_signed_links(body or ""), 400))
+    item = GitHubItem("github.comment:%d" % cid, "github.comment", summary, repo, known, lookups, _login(comment), now,
+                      [number], False)
+    item.issue_facts = _issue_facts(issue)
+    item.excerpt = body[:2000] if isinstance(body, str) else ""
+    item.full_body = body if isinstance(body, str) else ""
+    item.signer = signer
+    item.caretaker_only = True
+    return item
+
+
 def _comment_item(repo, comment, issue, now):
     cid = _id(comment)
     number = _number(issue) or _url_number(comment.get("issue_url"))
@@ -11235,7 +11273,7 @@ def _comment_item(repo, comment, issue, now):
     body = comment.get("body") if isinstance(comment, dict) else None
     if isinstance(body, str) and REVIEW_COMMENT_RE.match(body.split("\n", 1)[0][:300]):
         return _review_comment_item(repo, comment, issue, number, cid, now)
-    if signed_by_fleet(body):
+    if _last_line_fleet_signer(body) or signed_by_fleet(body):
         return None
     known, lookups = _issue_refs(issue, number)
     summary = "@%s commented on #%d: %s" % (_login(comment) or "someone", number, _one_line(scrub_signed_links(comment.get("body") or ""), 400))
@@ -11243,6 +11281,8 @@ def _comment_item(repo, comment, issue, now):
                       [number], not _is_bot(comment))
     item.issue_facts = _issue_facts(issue)
     item.excerpt = body[:2000] if isinstance(body, str) else ""
+    item.full_body = body if isinstance(body, str) else ""
+    item.signer = None
     return item
 
 
@@ -11259,8 +11299,18 @@ def _issue_item(repo, issue, now, what=None):
         return None
     known, lookups = _issue_refs(issue, number)
     summary = "issue #%d %s: %s" % (number, what or "updated", _one_line(issue.get("title") or "", 200))
-    return GitHubItem("github.issue:%d:%s" % (iid, updated), "github.issue", summary, repo, known, lookups,
-                      _login(issue), now)
+    item = GitHubItem("github.issue:%d:%s" % (iid, updated), "github.issue", summary, repo, known, lookups,
+                      _login(issue), now, [number])
+    body = issue.get("body") if isinstance(issue, dict) else None
+    if isinstance(body, str):
+        item.full_body = body
+        item.excerpt = body[:4000]
+        item.body_sha = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    else:
+        item.full_body = ""
+        item.excerpt = ""
+        item.body_sha = ""
+    return item
 
 
 def _pr_state(pr):
@@ -11823,6 +11873,10 @@ class GitHubHub:
         except Exception as err:
             self._audit("github.rejected", repo, {"reason": "unreadable %s: %s" % (event, _one_line(str(err)))})
             return 400, "bad payload"
+        if not items and event == "issue_comment" and payload.get("action") == "created" and repo in self._caretaker_watched_repos():
+            cos_item = _caretaker_cos_comment_item(repo, payload.get("comment") or {}, payload.get("issue"), self.now())
+            if cos_item is not None:
+                items = [cos_item]
         self.enqueue(items)
         with self.lock:  # live traffic moves the marker, unless a catch-up still has a gap to close
             watch = self.watches.get(repo)
@@ -12169,7 +12223,11 @@ class GitHubHub:
         account = self.accounts.account_for(item.repo)
         account = str(account).lower() if account else None
         sender = str(item.sender or "").lower()
-        if not account or sender != account or signed_by_fleet(item.excerpt):
+        full_text = getattr(item, "full_body", None)
+        if not isinstance(full_text, str):
+            full_text = item.excerpt
+        signer = getattr(item, "signer", None) or _last_line_fleet_signer(full_text) or signed_by_fleet(full_text)
+        if not account or sender != account or signer:
             return False
         with self.lock:
             aw = self.awaiting.get(self.awaiting_key(item.repo, item.numbers[0]))
@@ -12201,8 +12259,101 @@ class GitHubHub:
             self._audit("caretaker.answer_wake_error", item.repo, {"caretaker": ct_name, "key": item.key, "error": _one_line("%s: %s" % (type(err).__name__, err), 200)})
             return True
 
+    def _caretaker_issue_update_route(self, item, now):
+        """Route later owner-unsigned or owner-account last-line `cos`-signed comments and full-body
+        issue edits on a live Floor Caretaker's tracked issue as `op=send` (`op=message`) wakes,
+        strictly once per comment ID or full-body SHA-256 checksum. Never alters an approved plan."""
+        ct_only = bool(getattr(item, "caretaker_only", False))
+        if not item.numbers or self.state_dir is None:
+            if ct_only:
+                with self.lock:
+                    self.queue.pop(item.key, None)
+                return True
+            return False
+        is_comment = item.key.startswith("github.comment:")
+        is_issue = item.key.startswith("github.issue:")
+        if not (is_comment or is_issue):
+            return False
+        try:
+            cf = load_module("cloud_worker").bind(globals()).cloud_floor
+            rec = cf.find_floor_caretaker_for_issue(
+                self.state_dir, item.repo, item.numbers[0], retired=read_retired(self.state_dir),
+            )
+            if rec is None:
+                if ct_only:
+                    with self.lock:
+                        self.queue.pop(item.key, None)
+                    return True
+                return False
+            ct_name = str(rec.get("worker") or "").strip()
+            if is_comment:
+                account = self.accounts.account_for(item.repo)
+                account = str(account).lower() if account else None
+                sender = str(item.sender or "").lower()
+                full_text = getattr(item, "full_body", None)
+                if not isinstance(full_text, str):
+                    full_text = item.excerpt
+                signer = getattr(item, "signer", None) or _last_line_fleet_signer(full_text)
+                is_owner_acct = bool(account and sender == account)
+                allowed = is_owner_acct and (signer in (None, "cos"))
+                if not allowed:
+                    if ct_only:
+                        with self.lock:
+                            self.queue.pop(item.key, None)
+                        return True
+                    return False
+                # On an open awaiting-user question, a cos-signed comment is NEVER an owner answer.
+                if signer == "cos":
+                    with self.lock:
+                        in_awaiting = self.awaiting_key(item.repo, item.numbers[0]) in self.awaiting
+                    if in_awaiting:
+                        if ct_only:
+                            with self.lock:
+                                self.queue.pop(item.key, None)
+                            return True
+                        return False
+                cid = item.key.split(":", 1)[1] if ":" in item.key else item.key
+                cf.record_caretaker_issue_update_wake(
+                    self.state_dir,
+                    caretaker=ct_name,
+                    repo=item.repo,
+                    number=item.numbers[0],
+                    event_kind="comment",
+                    dedup_id=cid,
+                    sender=("cos" if signer == "cos" else item.sender),
+                    body=full_text,
+                    now=now,
+                )
+            else:
+                body_text = getattr(item, "full_body", None)
+                if not isinstance(body_text, str):
+                    body_text = str(item.excerpt or "")
+                if not body_text.strip():
+                    return False
+                body_sha = getattr(item, "body_sha", "") or hashlib.sha256(body_text.encode("utf-8")).hexdigest()
+                cf.record_caretaker_issue_update_wake(
+                    self.state_dir,
+                    caretaker=ct_name,
+                    repo=item.repo,
+                    number=item.numbers[0],
+                    event_kind="body",
+                    dedup_id=body_sha,
+                    sender=item.sender or "owner",
+                    body=body_text,
+                    now=now,
+                )
+            cf.drain_caretaker_answer_wakes(self.state_dir, engine=self.engine, now=now)
+            with self.lock:
+                self.queue.pop(item.key, None)
+            return True
+        except Exception as err:
+            self._audit("caretaker.issue_update_error", item.repo, {"key": item.key, "error": _one_line("%s: %s" % (type(err).__name__, err), 200)})
+            return True
+
     def _route(self, item, discovery, now):
         if item.key.startswith("github.comment:") and self._caretaker_answer_route(item, now):
+            return
+        if (item.key.startswith("github.comment:") or item.key.startswith("github.issue:")) and self._caretaker_issue_update_route(item, now):
             return
         if discovery is None or discovery.problems:
             return  # the fleet cannot be read: keep it, ask again next pass
@@ -13024,7 +13175,10 @@ class GitHubHub:
             if REVIEW_COMMENT_RE.match((comment.get("body") or "").split("\n", 1)[0][:300] if isinstance(comment.get("body"), str) else ""):
                 review_comments.append((comment, number))
                 continue
-            items.append(_comment_item(repo, comment, None, now))
+            item = _comment_item(repo, comment, None, now)
+            if item is None and repo in self._caretaker_watched_repos():
+                item = _caretaker_cos_comment_item(repo, comment, None, now)
+            items.append(item)
         for issue in read("issues", "issues", base + "issues?state=all&since=%s&per_page=%d" % (since, GITHUB_PAGE_SIZE)) or []:
             if _is_pr(issue) or not fresh(issue):
                 continue
@@ -13089,6 +13243,10 @@ class GitHubHub:
         fresh_start = marker is None and not fault("catch-up-on-fresh-start")
         if not fresh_start:
             floor, slack = now - self.lookback, (2 * self.config["github_poll_seconds"] if polled else GITHUB_MARKER_SLACK)
+            # For Caretaker-watched repos, do not lose comments if the Mac was closed >24h:
+            # honour the last-seen marker (bounded to 30 days) instead of clamping to 24h lookback.
+            if marker is not None and repo in self._caretaker_watched_repos():
+                floor = min(floor, now - 30 * 86400)
             start = floor if marker is None or (fault("full-window-every-time") and not polled) else marker - slack
             if start < floor:
                 start = floor
@@ -14327,6 +14485,9 @@ def _cmd_launch(args, runner, now, socket_call=None):
         return EXIT_USAGE
     if getattr(args, "brief_from_issue", False) and not getattr(args, "cloud", False):
         sys.stderr.write("%s: --brief-from-issue needs --cloud; nothing was sent\n" % PROG)
+        return EXIT_USAGE
+    if getattr(args, "snapshot_issue", False) and not getattr(args, "cloud", False):
+        sys.stderr.write("%s: --snapshot-issue needs --cloud; nothing was sent\n" % PROG)
         return EXIT_USAGE
     if getattr(args, "check", False) and not getattr(args, "cloud", False):
         sys.stderr.write("%s: --check needs --cloud; nothing was sent\n" % PROG)
@@ -24038,6 +24199,7 @@ def add_core_parsers(sub):
                         "reported since the launch (60m, or an ISO time with a zone)")
     launch.add_argument("--brief-file", dest="brief_file", help="The first prompt: a file, or - for stdin")
     launch.add_argument("--brief-from-issue", dest="brief_from_issue", action="store_true", help="With --cloud and --issue: build the brief verbatim from ## Goal, ## Plan, and ## Criteria of the same GitHub issue read used for approval hash verification (refuses missing/duplicate sections)")
+    launch.add_argument("--snapshot-issue", dest="snapshot_issue", action="store_true", help="With --cloud and --issue: build a read-only issue snapshot order (source link, UTC timestamp, SHA-256 checksum, title, full body, and owner/cos-signed comments only; refuses >65536 bytes)")
     launch.add_argument("--check", dest="check", action="store_true", help="With --cloud: read-only commissioning pre-check (validates brief, approval, and compiled Lean decision; never sends or writes state)")
     launch.add_argument("--allow-brief-mismatch", dest="allow_brief_mismatch", metavar="REASON", help="Start although the brief names another issue or a stale PR head than --issue (audited with the reason)")
     launch.add_argument("--memory-ok", dest="memory_ok", metavar="REASON", help="Skip the memory test of a new launch (audited with the reason)")
