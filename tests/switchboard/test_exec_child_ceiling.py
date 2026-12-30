@@ -150,7 +150,7 @@ class TestExecChildCeiling(Base):
         self.assertEqual(spec["authority"]["effect_class"], "artifact_only")
         self.assertEqual(spec["authority"]["repo_access"], "read")
         self.assertEqual(spec["authority"]["landing_policy"], "none")
-        self.assertEqual(spec["authority"]["github_api_access"], "write")
+        self.assertEqual(spec["authority"]["github_api_access"], "none")
 
         # Computed child_ceiling from ["coder", "tester", "policy-auditor"] is tightest union — no larger than needed!
         deleg = spec["authority"]["delegation"]

@@ -1643,6 +1643,7 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
         ):
             auth_origin = {
                 "origin": "direct",
+                "now_epoch_s": 1893450000,
                 "owner": f"acme-{env_label}-caretaker",
                 "caller_id": f"caller-{env_label}-caretaker",
                 "supervisor_id": f"sup-{env_label}-caretaker",
