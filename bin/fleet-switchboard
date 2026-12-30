@@ -12240,7 +12240,16 @@ class GitHubHub:
             if ct_rec is None:
                 return False
             if not str(ct_rec.get("work_id") or "").strip():
-                return True   # Caretaker not yet admitted (work_id pending): keep item queued until work_id arrives
+                if not cf.confirm_caretaker_work_id(self.state_dir, ct_rec):
+                    ended, reason = cf.caretaker_admission_ended(self.state_dir, ct_rec)
+                    if ended:
+                        cf.notify_caretaker_undelivered_once(
+                            self.state_dir, ct_rec, item.key, reason,
+                            engine=self.engine, repo=item.repo, number=item.numbers[0],
+                        )
+                        with self.lock:
+                            self.queue.pop(item.key, None)
+                    return True   # Caretaker not yet admitted (work_id pending): keep item queued until work_id arrives
             cid = item.key.split(":", 1)[1] if ":" in item.key else item.key
             cf.record_caretaker_answer_wake(
                 self.state_dir,
@@ -12290,7 +12299,16 @@ class GitHubHub:
                 return False
             ct_name = str(rec.get("worker") or "").strip()
             if not str(rec.get("work_id") or "").strip():
-                return True   # Caretaker not yet admitted (work_id pending): keep item queued until work_id arrives
+                if not cf.confirm_caretaker_work_id(self.state_dir, rec):
+                    ended, reason = cf.caretaker_admission_ended(self.state_dir, rec)
+                    if ended:
+                        cf.notify_caretaker_undelivered_once(
+                            self.state_dir, rec, item.key, reason,
+                            engine=self.engine, repo=item.repo, number=item.numbers[0],
+                        )
+                        with self.lock:
+                            self.queue.pop(item.key, None)
+                    return True   # Caretaker not yet admitted (work_id pending): keep item queued until work_id arrives
             if is_comment:
                 account = self.accounts.account_for(item.repo)
                 account = str(account).lower() if account else None
