@@ -2508,7 +2508,7 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
             brief="cap test", transport_kind="queue", now=1000,
         )
         self.assertEqual(spec["authority"]["delegation"]["max_children"], 6)
-        self.assertEqual(env_obj["workspec"]["authority"]["delegation"]["max_children"], 6)
+        self.assertEqual(env_obj["spec"]["authority"]["delegation"]["max_children"], 6)
 
         for bad in (0, -1, "0", "-3", 11, "11", "6.5", "abc", "", True, 3.5):
             args_bad = types.SimpleNamespace(**{**vars(args), "max_children": bad})
