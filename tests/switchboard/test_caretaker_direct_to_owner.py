@@ -1669,6 +1669,37 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
                 f"{env_label} binding rejected caretaker catalog spec: error_code={dec.get('error_code')!r}",
             )
 
+    def test_09_default_awaiting_label_none_posts_caretaker_receipt_without_name_error(self) -> None:
+        """RED on b7a3c9528 (NameError: name 'getpass' is not defined): when config['awaiting_label'] is None
+        (the real default on the Mac), _post_caretaker_delivered_receipts MUST derive '<user>:awaiting-user'
+        without raising NameError and post the Caretaker's receipt once."""
+        import json
+        cf = self.cf
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            (state / "cloud").mkdir()
+            self.cw.save_record(state, {
+                "worker": "ct-default-lbl", "backend": "floor", "exec_transport": "queue", "exec_role": "caretaker",
+                "mode": "orchestrator", "agent": "caretaker", "work_id": "wrk_def_lbl", "session": "ct-default-lbl",
+                "runtime_id": "floor/ct-default-lbl", "url": "https://floor.example.internal",
+                "repo": "acme-org/widget-service", "issue": 366, "seq": 1, "post_results_to_issue": True,
+            })
+            posted: list[str] = []
+            def _gh(argv, input=None, **kw):
+                if "comments?per_page=100" in " ".join(argv):
+                    return types.SimpleNamespace(returncode=0, stdout="[]", stderr="")
+                if "--method" in argv and "comments" in " ".join(argv):
+                    posted.append(json.loads(input)["body"])
+                    return types.SimpleNamespace(returncode=0, stdout="{}", stderr="")
+                raise AssertionError(f"unexpected gh call: {argv}")
+            eng = types.SimpleNamespace(config={"gh": "gh", "awaiting_label": None}, accounts=None)
+            jdoc = {"delivered": {"res_1": {"work_id": "wrk_def_lbl", "worker": "ct-default-lbl",
+                                            "receipt": {"work_id": "wrk_def_lbl", "result_id": "res_1", "summary": "BLUE-HERON"}}}}
+            n = cf._post_caretaker_delivered_receipts(state, jdoc, engine=eng, runner=_gh)
+            self.assertEqual(n, 1)
+            self.assertEqual(len(posted), 1)
+            self.assertIn("BLUE-HERON", posted[0])
+
 
 if __name__ == "__main__":
     unittest.main()
