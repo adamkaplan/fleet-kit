@@ -914,7 +914,10 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
             hub.markers["acme-org/widget-service"] = 1000.0
             broken = sb.Discovery()
             broken.problems.append("herdr unreachable")
-            hub.engine = types.SimpleNamespace(discovery=broken, actor="daemon", audit=hub.audit)
+            hub.engine = types.SimpleNamespace(
+                discovery=broken, actor="daemon", audit=hub.audit,
+                state_dir=state, config=cfg, _note=lambda *a, **kw: None,
+            )
             hub.discover = lambda: broken
             # Pre-existing watch must NOT leave when discovery is incomplete
             hub.watches["acme-org/keep-me"] = sb.Watch("acme-org/keep-me")
@@ -990,6 +993,9 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
 
                 # Step 2: tick() runs catch_up -> read_awaiting learns #660 + signer AND ingests comment 99660 (signed 99659 ignored)
                 hub.tick()
+                w = hub.watches["acme-org/widget-service"]
+                self.assertIsNone(w.last_error, f"watch.last_error={w.last_error!r} catch_up_error={w.catch_up_error!r} last_catch_up={w.last_catch_up!r}")
+                self.assertIsNone(w.catch_up_error, f"catch_up_error={w.catch_up_error!r}")
                 self.assertEqual(hub.awaiting[hub.awaiting_key("acme-org/widget-service", 660)]["signer"], "ct-e2e-r4")
 
                 # Step 3: fact_source() routes comment 99660 -> EXACTLY ONE wake to Caretaker's own queue!
