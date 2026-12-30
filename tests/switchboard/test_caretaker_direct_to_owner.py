@@ -2312,7 +2312,7 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
         (3) equal updated_at compares text (same text dropped, different text sent);
         (4) snapshot comment ID dropped, new comment ID sent;
         (5) old record without issue_snapshot_updated_at / issue_snapshot_comment_ids behaves as today."""
-        import hashlib
+        import hashlib, json
         sb = self.sb
         cf = self.cf
         snap_body = "Snapshot v2 body text"
