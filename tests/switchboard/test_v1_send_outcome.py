@@ -58,9 +58,10 @@ class TestV1SendOutcome(unittest.TestCase):
             cfg = dict(sb.DEFAULTS)
             audit = sb.AuditLog(state_dir / "audit.jsonl")
 
-            # (1) Real Engine.send_fact with missing receiver (empty Discovery) -> dropped on hold!
+            # (1) Real Switchboard.send_fact with missing receiver (empty Discovery) -> dropped on hold!
             empty_disc = sb.Discovery()
-            real_eng = sb.Engine(cfg, state_dir, audit, discover=lambda _now=None: empty_disc, now=lambda: 5000.0, actor="daemon")
+            real_eng = sb.Switchboard(cfg, mock.MagicMock(), mock.MagicMock(), audit, now=lambda: 5000.0, actor="daemon", state_dir=state_dir)
+            real_eng.discover = lambda _now=None: empty_disc
 
             v1_state = {
                 "mode": "active",
