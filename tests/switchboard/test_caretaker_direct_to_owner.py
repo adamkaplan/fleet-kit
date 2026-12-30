@@ -908,7 +908,8 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
                 gh_users={"acme-org/*": "owner-login"},
             )
             clock = [200000.0]
-            hub = sb.GitHubHub(cfg, state, sb.AuditLog(state / "audit.jsonl"), now=lambda: clock[0], autostart=False)
+            hub = sb.GitHubHub(cfg, state, sb.AuditLog(state / "audit.jsonl"), now=lambda: clock[0])
+            hub.autostart = False
             # Stale read marker (>24h old, like a repo not watched for weeks) clamps to lookback and runs catch_up_items
             hub.markers["acme-org/widget-service"] = 1000.0
             broken = sb.Discovery()
