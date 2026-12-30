@@ -47,7 +47,7 @@ class TestV1SendOutcome(unittest.TestCase):
         cls.srv = _load_module("_srv_v1_send_out", REPO / "tools" / "in-cluster-switchboard-server")
 
     def _auth_header(self, agent: str = "cos") -> dict[str, str]:
-        return {"X-Switchboard-Auth": self.cf.make_switchboard_auth(agent, "ses_example_1", self.SECRET)}
+        return {"X-Switchboard-Auth": f"agent={agent};session=ses_0123456789abcdef;secret={self.SECRET}"}
 
     def test_v1_send_returns_additive_outcome_for_missing_held_delivered_and_canary(self) -> None:
         sb = self.sb
