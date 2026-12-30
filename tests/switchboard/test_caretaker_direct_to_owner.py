@@ -2383,7 +2383,7 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
             strict_build = mock.create_autospec(ec_fa.build_exec_transport, return_value=_RejectingQueueTr())
             with mock.patch.object(cf, "env_of", return_value=env_map), \
                  mock.patch.object(ec_fa, "build_exec_transport", strict_build):
-                with self.assertRaises(self.sb.CloudError) as ctx:
+                with self.assertRaises(cf.D["CloudError"]) as ctx:
                     cf._launch_floor_exec_http(
                         state, "ct-rej-launch", args, "Brief text",
                         exec_mode="queue",
