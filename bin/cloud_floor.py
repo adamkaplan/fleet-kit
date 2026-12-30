@@ -5385,6 +5385,7 @@ def _post_caretaker_delivered_receipts(state_dir, journal_doc, *, engine=None, t
     gh_bin = str((cfg or {}).get("gh") or "gh") if isinstance(cfg, dict) else "gh"
     aw_label = None
     if isinstance(cfg, dict):
+        import getpass
         aw_label = cfg.get("awaiting_label") or ("%s:awaiting-user" % getpass.getuser())
 
     for rid_c, ent_c in list(delivered.items()):
