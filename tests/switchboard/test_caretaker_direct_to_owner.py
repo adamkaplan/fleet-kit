@@ -2266,7 +2266,7 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
             "preview_access": parent_cc["preview_access"],
             "egress_profile": parent_cc["egress_profile"],
             "github_api_access": parent_cc["github_api_access"],
-            "delegation": {"allowed": False, "remaining_depth": 0, "remaining_children": 0},
+            "delegation": {"allowed": True, "remaining_depth": 1, "remaining_children": 10},
             "min_proof_requirement": "turn_evidence",
             "deadline_epoch_s": deadline, "remaining_timeout_seconds": 1800,
             "remaining_seats": 1, "max_inflight": 2, "current_inflight": 1, "max_brief_bytes": 65536,
