@@ -1477,43 +1477,120 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
             self.assertEqual(stop_labels, ["owner:awaiting-user"])
 
     def test_07_workspec_v1_snapshot_launch_writes_flags_and_empty_work_id_refuses_send(self) -> None:
-        """RED on 89acffd0e: (1) empty work_id on an un-admitted Caretaker record MUST refuse
-        record_caretaker_answer_wake / record_caretaker_issue_update_wake / wake_floor_caretaker
-        so no malformed op=send with session='' is ever queued; (2) _launch_floor_exec_http with
-        snapshot_meta persists post_results_to_issue=True, issue_body_sha, and seeds initial body sha."""
+        """RED on 89acffd0e: (1) real launch_floor(--snapshot-issue) on the workspec.v1 queue path with a
+        stand-in transport writes post_results_to_issue=True, issue_body_sha, and seeds initial body sha;
+        (2) a comment arriving while work_id=='' stays in hub.queue (0 sends, not lost) and delivers once
+        work_id is populated after admission."""
         import hashlib
+        import json
+        import subprocess
+        sb = self.sb
         cf = self.cf
         with tempfile.TemporaryDirectory() as td:
             state = Path(td)
             (state / "cloud").mkdir()
-            self.cw.save_record(state, {
-                "worker": "ct-unadmitted", "backend": "floor", "exec_transport": "queue", "exec_role": "caretaker",
-                "mode": "orchestrator", "agent": "caretaker", "work_id": "", "session": "ct-unadmitted",
-                "runtime_id": "floor/ct-unadmitted", "url": "https://floor.example.internal",
-                "repo": "acme-org/widget-service", "issue": 366, "seq": 1,
-            })
-            self.assertFalse(cf.record_caretaker_answer_wake(
-                state, caretaker="ct-unadmitted", repo="acme-org/widget-service", number=366,
-                question_since=100, comment_id="c1", sender="owner", body="hi", now=1000,
-            ))
-            self.assertFalse(cf.record_caretaker_issue_update_wake(
-                state, caretaker="ct-unadmitted", repo="acme-org/widget-service", number=366,
-                event_kind="comment", dedup_id="c2", sender="cos", body="hi", now=1000,
-            ))
-            res = cf.wake_floor_caretaker(state, "ct-unadmitted", "hello")
-            self.assertFalse(res["sent"])
-            self.assertEqual(res["error"], "missing_work_id")
+            issue_body = "Real snapshot issue body on queue path.\nDone when: verified."
+            args = types.SimpleNamespace(
+                name="ct-366-snap", agent="caretaker", role="caretaker", dir="/work",
+                repo="acme-org/widget-service", branch="main", base="main", issue=366,
+                brief_file=None, brief_from_issue=False, snapshot_issue=True, check=False,
+                reports_to="cos", shape=None, idle="60m", hard="8h", cloud=True,
+                persistent=False, no_wait=False, no_commit=False, stack=False,
+                pr_label=None, child_landing_destinations=None, child_delegatable_roles=None,
+                mandate_id=None, mandate_version=None, mandate_repo=None,
+                objective_check_cmd=None, objective_check_files=None,
+                objective_check_timeout=300, objective_check_red_evidence=None,
+                read_repo=None, model=None, reasoning=None,
+            )
+            cfg = dict(
+                sb.DEFAULTS,
+                awaiting_label="owner:awaiting-user",
+                awaiting_cos_label="owner:awaiting-cos",
+                github_repos=["acme-org/widget-service"],
+                gh_users={"acme-org/*": "owner-login"},
+            )
+            fake_eng = types.SimpleNamespace(
+                state_dir=state, config=cfg, accounts=None, audit=sb.AuditLog(state / "audit.jsonl"),
+                intents=None, discovery=None, actor="cli", _note=lambda *a, **kw: None,
+            )
+            fake_env = {
+                "CW_FLOOR_EXEC_QUEUE": "1",
+                "CW_FLOOR_EXEC_QUEUE_URL": "https://acct1.queue.core.windows.net/cmd-ct-stg",
+                "CW_FLOOR_EXEC_BLOB_URL": "https://acct1.blob.core.windows.net/floor-stg",
+                "CW_FLOOR_EXEC_ARTIFACTS_BLOB_URL": "https://acct1.blob.core.windows.net/artifacts-stg",
+                "CW_FLOOR_EXEC_OWNER": "acme-owner",
+                "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-1",
+                "CW_FLOOR_ENVIRONMENT": "staging",
+                "CW_FLOOR_CALLER": "fleet",
+                "CW_ALLOWED_REPOS": "acme-org/widget-service",
+                "CW_FLOOR_REPOS": "acme-org/widget-service",
+            }
 
-            # Verify _launch_floor_exec_http accepts snapshot_meta and writes post_results_to_issue + issue_body_sha
-            import inspect
-            sig = inspect.signature(cf._launch_floor_exec_http)
-            self.assertIn("snapshot_meta", sig.parameters)
-            # Verify initial_body_sha seeding helper matches full sha256
-            body = "Issue body for snapshot"
-            self.assertTrue(cf.record_caretaker_initial_body_sha(state, "ct-unadmitted", "acme-org/widget-service", 366, body, now=1000))
-            doc = cf._caretaker_wakes_load(state)
-            expected_key = "acme-org/widget-service#366:body:" + hashlib.sha256(body.encode("utf-8")).hexdigest()
-            self.assertIn(expected_key, doc["sent"])
+            class _FakeExecTransport:
+                def prepare_admission(self, spec):
+                    return {"spec": spec}
+
+                def submit_admission(self, spec, prepared=None):
+                    return {"outcome": "queued", "work_id": ""}
+
+            with mock.patch.dict(cf.D["H"], {"build_engine": lambda *a, **kw: (fake_eng, state, cfg)}), \
+                 mock.patch.object(cf, "env_of", return_value=fake_env), \
+                 mock.patch.object(cf, "_read_floor_settings_copy", return_value=fake_env), \
+                 mock.patch.object(cf, "_exec_supervisor_identity", return_value=("acme-owner", "sup-1")), \
+                 mock.patch.object(cf, "_verify_exec_kernel", return_value=None), \
+                 mock.patch.object(cf, "_fetch_github_issue_snapshot", return_value=("Title 366", issue_body, [])), \
+                 mock.patch.object(cf, "check_floor_admission", return_value=None), \
+                 mock.patch.object(cf, "check_priority_tier", return_value="production"), \
+                 mock.patch("fleetkit.exec_client.floor_adapter.build_exec_transport", return_value=_FakeExecTransport()), \
+                 mock.patch.object(self.cw, "check_allowed", return_value=None), \
+                 mock.patch.object(self.cw, "_audit", return_value=None), \
+                 mock.patch.object(self.cw, "_registry_note", return_value=None), \
+                 mock.patch.object(cf, "switchboard_authority", return_value="local"):
+                rc = cf.launch_floor(args, subprocess.run, lambda: 4000.0, lambda s: None, "acme-org/widget-service", "main", None)
+            self.assertEqual(rc, 0)
+            saved = json.loads((state / "cloud" / "ct-366-snap.json").read_text(encoding="utf-8"))
+            self.assertTrue(saved.get("post_results_to_issue"))
+            expected_sha = hashlib.sha256(issue_body.encode("utf-8")).hexdigest()
+            self.assertEqual(saved.get("issue_body_sha"), expected_sha)
+            self.assertEqual(saved.get("issue_repo"), "acme-org/widget-service")
+            wakes_doc = cf._caretaker_wakes_load(state)
+            self.assertIn(f"acme-org/widget-service#366:body:{expected_sha}", wakes_doc["sent"])
+
+            # (2) Comment arriving while work_id=='' stays queued (0 sends, not lost), then delivers once work_id is populated
+            hub = sb.GitHubHub(cfg, state, sb.AuditLog(state / "audit.jsonl"), now=lambda: 4100.0)
+            broken = sb.Discovery()
+            broken.problems.append("herdr unreachable")
+            hub.engine = types.SimpleNamespace(discovery=broken, actor="daemon", audit=hub.audit, state_dir=state, config=cfg, _note=lambda *a, **kw: None)
+            hub.discover = lambda: broken
+            sent: list[tuple[str, str, str]] = []
+
+            class _Tr:
+                def for_queue(self, qurl):
+                    return self
+
+                def message(self, who, work_id, key, seq, text):
+                    sent.append((work_id, key, text))
+                    return {"id": key, "ack": "delivered"}
+
+            c_item = sb._comment_item("acme-org/widget-service", {
+                "id": 9101, "issue_url": "https://api.github.com/repos/acme-org/widget-service/issues/366",
+                "user": {"login": "owner-login"}, "body": "Early update before admission",
+            }, None, 4100.0)
+            hub.enqueue([c_item])
+            with mock.patch.object(cf, "TRANSPORT", _Tr()), \
+                 mock.patch.object(cf, "floor_who", return_value="acme-caller"), \
+                 mock.patch.object(cf, "_wait_ack", return_value="delivered"):
+                hub.facts()
+                self.assertEqual(len(sent), 0)
+                self.assertIn(c_item.key, hub.queue)  # MUST stay queued, NOT lost!
+
+                # Now admission completes and populates work_id on disk
+                saved["work_id"] = "wrk_admitted_366"
+                (state / "cloud" / "ct-366-snap.json").write_text(json.dumps(saved), encoding="utf-8")
+                hub.facts()
+                self.assertEqual(len(sent), 1)
+                self.assertEqual(sent[0][0], "wrk_admitted_366")
+                self.assertNotIn(c_item.key, hub.queue)
 
 
 if __name__ == "__main__":
