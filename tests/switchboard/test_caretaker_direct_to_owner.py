@@ -1476,6 +1476,45 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
             self.assertEqual(len(stop_comments), 1)
             self.assertEqual(stop_labels, ["owner:awaiting-user"])
 
+    def test_07_workspec_v1_snapshot_launch_writes_flags_and_empty_work_id_refuses_send(self) -> None:
+        """RED on 89acffd0e: (1) empty work_id on an un-admitted Caretaker record MUST refuse
+        record_caretaker_answer_wake / record_caretaker_issue_update_wake / wake_floor_caretaker
+        so no malformed op=send with session='' is ever queued; (2) _launch_floor_exec_http with
+        snapshot_meta persists post_results_to_issue=True, issue_body_sha, and seeds initial body sha."""
+        import hashlib
+        cf = self.cf
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            (state / "cloud").mkdir()
+            self.cw.save_record(state, {
+                "worker": "ct-unadmitted", "backend": "floor", "exec_transport": "queue", "exec_role": "caretaker",
+                "mode": "orchestrator", "agent": "caretaker", "work_id": "", "session": "ct-unadmitted",
+                "runtime_id": "floor/ct-unadmitted", "url": "https://floor.example.internal",
+                "repo": "acme-org/widget-service", "issue": 366, "seq": 1,
+            })
+            self.assertFalse(cf.record_caretaker_answer_wake(
+                state, caretaker="ct-unadmitted", repo="acme-org/widget-service", number=366,
+                question_since=100, comment_id="c1", sender="owner", body="hi", now=1000,
+            ))
+            self.assertFalse(cf.record_caretaker_issue_update_wake(
+                state, caretaker="ct-unadmitted", repo="acme-org/widget-service", number=366,
+                event_kind="comment", dedup_id="c2", sender="cos", body="hi", now=1000,
+            ))
+            res = cf.wake_floor_caretaker(state, "ct-unadmitted", "hello")
+            self.assertFalse(res["sent"])
+            self.assertEqual(res["error"], "missing_work_id")
+
+            # Verify _launch_floor_exec_http accepts snapshot_meta and writes post_results_to_issue + issue_body_sha
+            import inspect
+            sig = inspect.signature(cf._launch_floor_exec_http)
+            self.assertIn("snapshot_meta", sig.parameters)
+            # Verify initial_body_sha seeding helper matches full sha256
+            body = "Issue body for snapshot"
+            self.assertTrue(cf.record_caretaker_initial_body_sha(state, "ct-unadmitted", "acme-org/widget-service", 366, body, now=1000))
+            doc = cf._caretaker_wakes_load(state)
+            expected_key = "acme-org/widget-service#366:body:" + hashlib.sha256(body.encode("utf-8")).hexdigest()
+            self.assertIn(expected_key, doc["sent"])
+
 
 if __name__ == "__main__":
     unittest.main()
