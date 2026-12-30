@@ -2494,7 +2494,7 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
         """--max-children may ONLY lower the role catalog value on the submitted WorkSpec;
         refuses 0, negative, higher than catalog, bool, float, non-integer strings, and non-delegating roles."""
         from fleetkit.exec_client.codec import CodecError
-        from fleetkit.exec_client.floor_adapter import build_floor_exec_envelope
+        from fleetkit.exec_client.floor_adapter import translate_floor_workspec
 
         args = types.SimpleNamespace(
             name="ct-cap-6", role="caretaker", agent="caretaker",
@@ -2503,7 +2503,7 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
             child_delegatable_roles=None,
             max_children="6",
         )
-        spec, env_obj = build_floor_exec_envelope(
+        spec, env_obj = translate_floor_workspec(
             args, repo="acme-org/widget-service", branch="main", base="main",
             brief="cap test", transport_kind="queue", now=1000,
         )
@@ -2513,7 +2513,7 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
         for bad in (0, -1, "0", "-3", 11, "11", "6.5", "abc", "", True, 3.5):
             args_bad = types.SimpleNamespace(**{**vars(args), "max_children": bad})
             with self.assertRaises(CodecError, msg=f"expected refusal for max_children={bad!r}"):
-                build_floor_exec_envelope(
+                translate_floor_workspec(
                     args_bad, repo="acme-org/widget-service", branch="main", base="main",
                     brief="cap test", transport_kind="queue", now=1000,
                 )
@@ -2521,7 +2521,7 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
         # Non-delegating role refuses --max-children
         args_coder = types.SimpleNamespace(**{**vars(args), "role": "coder", "agent": "coder", "max_children": "1"})
         with self.assertRaises(CodecError):
-            build_floor_exec_envelope(
+            translate_floor_workspec(
                 args_coder, repo="acme-org/widget-service", branch="main", base="main",
                 brief="cap test", transport_kind="queue", now=1000,
             )
