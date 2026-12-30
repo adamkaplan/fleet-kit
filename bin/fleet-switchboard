@@ -12298,6 +12298,14 @@ class GitHubHub:
                     return True
                 return False
             ct_name = str(rec.get("worker") or "").strip()
+            snap_at = rec.get("started_at")
+            item_ts = getattr(item, "created", None)
+            if isinstance(snap_at, (int, float)) and snap_at > 0 and isinstance(item_ts, (int, float)) and item_ts <= snap_at:
+                if ct_only or is_issue:
+                    with self.lock:
+                        self.queue.pop(item.key, None)
+                    return True
+                return False
             if not str(rec.get("work_id") or "").strip():
                 if not cf.confirm_caretaker_work_id(self.state_dir, rec):
                     ended, reason = cf.caretaker_admission_ended(self.state_dir, rec)

@@ -2303,6 +2303,74 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
             self.assertIn("workspec_rejected", str(ctx.exception))
             self.assertFalse((state / "cloud" / "ct-rej-launch.json").exists())
 
+    def test_15_stale_issue_event_not_newer_than_snapshot_is_dropped(self) -> None:
+        """RED on 3c12b8d72: an issue body-edit event queued before or at the Caretaker's snapshot time
+        (item.when <= rec['started_at']) MUST be dropped (0 wakes sent), while a strictly newer edit
+        (item.when > rec['started_at']) delivers once."""
+        sb = self.sb
+        cf = self.cf
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            (state / "cloud").mkdir()
+            self.cw.save_record(state, {
+                "worker": "ct-384-snap", "backend": "floor", "exec_transport": "queue",
+                "exec_role": "caretaker", "agent": "caretaker", "mode": "orchestrator",
+                "exec_owner": "acme-owner", "exec_supervisor_id": "sup-1", "exec_environment": "production",
+                "work_id": "wrk_384_snap", "session": "ct-384-snap", "runtime_id": "floor/ct-384-snap",
+                "repo": "acme-org/widget-service", "issue": 384, "seq": 1, "started_at": 6000,
+                "issue_repo": "acme-org/widget-service", "post_results_to_issue": True,
+                "url": "https://floor.example.internal",
+                "floor_queue_url": "https://acct1.queue.core.windows.net/cmd-ct",
+                "floor_blob_url": "https://acct1.blob.core.windows.net/floor-ct",
+            })
+            cfg = dict(sb.DEFAULTS, awaiting_label="owner:awaiting-user", awaiting_cos_label="owner:awaiting-cos",
+                       github_repos=["acme-org/widget-service"], gh_users={"acme-org/*": "owner-login"})
+            hub = sb.GitHubHub(cfg, state, sb.AuditLog(state / "audit.jsonl"), now=lambda: 6010.0)
+            broken = sb.Discovery(); broken.problems.append("herdr unreachable")
+            hub.engine = types.SimpleNamespace(
+                discovery=broken, actor="daemon", audit=hub.audit, state_dir=state, config=cfg, _note=lambda *a, **kw: None,
+            )
+            hub.discover = lambda: broken
+
+            stale_before = sb.GitHubItem(
+                "github.issue:384", "issue", "issue #384 edited", "acme-org/widget-service",
+                [384], [], "owner-login", 5990.0, numbers=(384,),
+            )
+            stale_before.excerpt = stale_before.full_body = "OLD pre-edit text"
+            stale_equal = sb.GitHubItem(
+                "github.issue:384:eq", "issue", "issue #384 edited", "acme-org/widget-service",
+                [384], [], "owner-login", 6000.0, numbers=(384,),
+            )
+            stale_equal.excerpt = stale_equal.full_body = "AT-snapshot text"
+            newer_edit = sb.GitHubItem(
+                "github.issue:384:new", "issue", "issue #384 edited", "acme-org/widget-service",
+                [384], [], "owner-login", 6005.0, numbers=(384,),
+            )
+            newer_edit.excerpt = newer_edit.full_body = "NEW post-snapshot edit"
+
+            wakes_sent: list[tuple[str, str]] = []
+
+            class _WakeTr:
+                def for_queue(self, q): return self
+                def message(self, who, wid, key, seq, text):
+                    wakes_sent.append((wid, text))
+                    return {"id": key, "ack": "delivered"}
+
+            with mock.patch.object(cf, "TRANSPORT", _WakeTr()), \
+                 mock.patch.object(cf, "floor_who", return_value="acme-caller"), \
+                 mock.patch.object(cf, "_wait_ack", return_value="delivered"):
+                hub.enqueue([stale_before, stale_equal])
+                hub.facts()
+                self.assertEqual(len(wakes_sent), 0)
+                self.assertNotIn(stale_before.key, hub.queue)
+                self.assertNotIn(stale_equal.key, hub.queue)
+
+                hub.enqueue([newer_edit])
+                hub.facts()
+                self.assertEqual(len(wakes_sent), 1)
+                self.assertIn("NEW post-snapshot edit", wakes_sent[0][1])
+                self.assertNotIn(newer_edit.key, hub.queue)
+
 
 if __name__ == "__main__":
     unittest.main()
