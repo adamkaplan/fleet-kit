@@ -5210,6 +5210,8 @@ def _is_terminal_caretaker_wake_error(err_text):
         "work_completed",
         "work done",
         "work failed",
+        "session retired",
+        "session_retired",
     ):
         if tok in low:
             return True
