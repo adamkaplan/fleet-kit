@@ -1664,6 +1664,38 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
                 raise D["CloudError"]("Floor: submission %s is indeterminate (lost reply; never resent; re-run launch to reconcile)" % idem_key)
             if exec_mode == "queue" and next_state == "transport_queued":
                 work_id = work_id or ""
+                if not work_id and hasattr(exec_transport, "lookup_by_idempotency_key"):
+                    try:
+                        _confirm_s = max(0.0, float((env_of().get("CW_FLOOR_LAUNCH_CONFIRM_S") or "2.0").strip()))
+                    except ValueError:
+                        _confirm_s = 2.0
+                    _confirm_deadline = time.monotonic() + _confirm_s
+                    while True:
+                        try:
+                            _lk = exec_transport.lookup_by_idempotency_key(idem_key)
+                        except Exception:
+                            _lk = None
+                        if isinstance(_lk, dict):
+                            _lstat = str(_lk.get("lookup_status") or "").strip()
+                            if _lstat == "rejected":
+                                _lerr = str(_lk.get("error_code") or "workspec_rejected").strip()
+                                _remove_exec_spec(state, domain_key)
+                                raise D["CloudError"]("Floor: admission rejected (%s)" % scrub(_lerr, 80))
+                            if _lstat == "admitted" and str(_lk.get("work_id") or "").strip():
+                                work_id = str(_lk.get("work_id") or "").strip()
+                                break
+                            if _lstat != "pending_or_unknown":
+                                break
+                        else:
+                            break
+                        if time.monotonic() >= _confirm_deadline:
+                            break
+                        time.sleep(min(0.4, max(0.05, _confirm_deadline - time.monotonic())))
+                    if not work_id:
+                        print(
+                            "%s: notice: launch queued (Floor admission not yet confirmed; daemon will reconcile)" % (D["H"]["PROG"],),
+                            file=sys.stderr,
+                        )
             elif next_state != "admitted" or not work_id:
                 raise D["CloudError"]("Floor: admission rejected (%s)" % scrub(err_code or "rejected", 80))
     except KernelError as err:
@@ -4827,7 +4859,7 @@ def caretaker_admission_ended(state_dir, rec):
     idem_key = str(rec.get("exec_idempotency_key") or "").strip()
     if state_dir and idem_key:
         jpath = os.path.join(str(state_dir), "exec-delivered-results.json")
-        jdoc = _read_safe_json_obj(jpath, max_bytes=1048576) if os.path.exists(jpath) else None
+        jdoc = _read_safe_json_obj(jpath, max_bytes=4 * 1024 * 1024) if os.path.exists(jpath) else None
         delivered = jdoc.get("delivered") if isinstance(jdoc, dict) else None
         if isinstance(delivered, dict):
             rej = delivered.get("rejected:" + idem_key)

@@ -2212,6 +2212,185 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
             saved = json.loads((state / "cloud" / "ct-direct-sig.json").read_text(encoding="utf-8"))
             self.assertEqual(saved["work_id"], "wrk_direct_sig_ok")
 
+    def test_13_caretaker_child_start_proposer_assessor_coder_main_and_other_branch_refused(self) -> None:
+        """Child-start admission proof: builds Caretaker workspec with --child-landing-destination refs/heads/main,
+        verifies compiled Lean admit_workspec admits the parent against real production binding ceiling,
+        then verifies delegated child admission against the parent's granted child_ceiling:
+        (1) proposer -> ADMIT; (2) assessor (with plan checksum) -> ADMIT;
+        (3) coder landing to refs/heads/main -> ADMIT;
+        (4) coder landing to another branch (refs/heads/other-branch) -> REJECT."""
+        from fleetkit.exec_client.client import admit_workspec, translate_role_to_workspec
+
+        deadline = 1893456000 - 100
+        parent_spec = translate_role_to_workspec(
+            role_name="caretaker",
+            operation_id="op-ct-parent-main",
+            idempotency_key="c-ct-parent-main-0001",
+            repo="acme-org/widget-service",
+            ref="main",
+            brief_text="Snapshot brief for ordinary issue.",
+            deadline_epoch_s=deadline,
+            child_landing_destinations=["refs/heads/main"],
+        )
+        prod_ceiling = {
+            "effect_class": "land_gated", "repo_access": "write", "landing_policy": "main_gated",
+            "allowed_landing_destinations": ["refs/heads/main"],
+            "preview_access": "none", "egress_profile": "standard", "github_api_access": "write",
+            "delegation": {"allowed": True, "remaining_depth": 1, "remaining_children": 20},
+            "min_proof_requirement": "turn_evidence",
+            "deadline_epoch_s": 1893456000, "remaining_timeout_seconds": 1800,
+            "remaining_seats": 2, "max_inflight": 2, "current_inflight": 0, "max_brief_bytes": 65536,
+        }
+        parent_dec = admit_workspec(
+            parent_spec,
+            {
+                "origin": "direct", "owner": "acme-prod-caretaker", "caller_id": "caller-prod-caretaker",
+                "supervisor_id": "sup-prod-caretaker", "parent_work_id": "",
+                "allowed_repos": ["acme-org/widget-service"], "ceiling": prod_ceiling,
+            },
+        )
+        self.assertEqual(parent_dec["decision"], "admit", f"parent rejected: {parent_dec}")
+
+        # Derive delegated child_ceiling strictly from the parent's granted delegation!
+        parent_cc = dict(parent_spec["authority"]["delegation"]["child_ceiling"])
+        delegated_ceiling = {
+            "effect_class": parent_cc["effect_class"],
+            "repo_access": parent_cc["repo_access"],
+            "landing_policy": parent_cc["landing_policy"],
+            "allowed_landing_destinations": list(parent_cc["allowed_landing_destinations"]),
+            "preview_access": parent_cc["preview_access"],
+            "egress_profile": parent_cc["egress_profile"],
+            "github_api_access": parent_cc["github_api_access"],
+            "delegation": {"allowed": False, "remaining_depth": 0, "remaining_children": 0},
+            "min_proof_requirement": "turn_evidence",
+            "deadline_epoch_s": deadline, "remaining_timeout_seconds": 1800,
+            "remaining_seats": 1, "max_inflight": 2, "current_inflight": 1, "max_brief_bytes": 65536,
+        }
+        delegated_origin = {
+            "origin": "delegated", "owner": "acme-prod-caretaker", "caller_id": "caller-prod-caretaker",
+            "supervisor_id": "sup-prod-caretaker", "parent_work_id": "wrk_parent_ct_1",
+            "allowed_repos": ["acme-org/widget-service"], "ceiling": delegated_ceiling,
+        }
+
+        def _child_spec(op_id, idem, *, effect, repo_access, lp, dest, proof, brief):
+            return {
+                "schema": "workspec.v1",
+                "operation_id": op_id,
+                "idempotency_key": idem,
+                "target": {"repo": "acme-org/widget-service", "ref": "main", "landing_destination": dest},
+                "brief": {"text": brief},
+                "authority": {
+                    "effect_class": effect,
+                    "repo_access": repo_access,
+                    "landing_policy": lp,
+                    "preview_access": "none",
+                    "egress_profile": "standard",
+                    "github_api_access": "none",
+                    "delegation": {"allowed": False, "max_depth": 0, "max_children": 0, "child_ceiling": None},
+                },
+                "proof": {"requirement": proof},
+                "limits": {"timeout_seconds": 900, "deadline_epoch_s": deadline - 60, "max_brief_bytes": 65536},
+                "delivery": {"supervisor_delivery_target": "sup-prod-caretaker", "correlation_id": "ct-child"},
+            }
+
+        # (1) proposer -> ADMIT
+        d_prop = admit_workspec(
+            _child_spec("op-ch-prop", "c-ch-prop-1", effect="artifact_only", repo_access="read",
+                        lp="none", dest="", proof="turn_evidence", brief="Propose plan for issue #366."),
+            delegated_origin,
+        )
+        self.assertEqual(d_prop["decision"], "admit", f"proposer rejected: {d_prop}")
+
+        # (2) assessor (with plan checksum) -> ADMIT
+        plan_sha = hashlib.sha256(b"approved-plan-body").hexdigest()
+        d_ass = admit_workspec(
+            _child_spec("op-ch-ass", "c-ch-ass-1", effect="artifact_only", repo_access="read",
+                        lp="none", dest="", proof="turn_evidence", brief=f"Assess plan sha256:{plan_sha}."),
+            delegated_origin,
+        )
+        self.assertEqual(d_ass["decision"], "admit", f"assessor rejected: {d_ass}")
+
+        # (3) coder landing to refs/heads/main -> ADMIT
+        d_cod_ok = admit_workspec(
+            _child_spec("op-ch-cod-ok", "c-ch-cod-ok-1", effect="land_gated", repo_access="write",
+                        lp="main_gated", dest="refs/heads/main", proof="landed_commit",
+                        brief="Implement approved plan and land to refs/heads/main."),
+            delegated_origin,
+        )
+        self.assertEqual(d_cod_ok["decision"], "admit", f"coder main rejected: {d_cod_ok}")
+
+        # (4) coder landing to another branch -> REJECT!
+        d_cod_bad = admit_workspec(
+            _child_spec("op-ch-cod-bad", "c-ch-cod-bad-1", effect="land_gated", repo_access="write",
+                        lp="branch_gated", dest="refs/heads/other-branch", proof="landed_commit",
+                        brief="Try landing to unauthorized branch."),
+            delegated_origin,
+        )
+        self.assertEqual(d_cod_bad["decision"], "reject", f"coder other-branch unexpectedly admitted: {d_cod_bad}")
+
+    def test_14_queue_launch_surfaces_async_workspec_rejected_refusal(self) -> None:
+        """RED on 8d6997ed7 (exits 0 silently): when Floor asynchronously rejects/quarantines a queued
+        workspec.v1 launch (lookup_status='rejected', error_code='workspec_rejected'), _launch_floor_exec_http
+        MUST raise CloudError containing 'workspec_rejected' and leave NO cloud worker record on disk."""
+        import fleetkit.exec_client.floor_adapter as ec_fa
+        from fleetkit.exec_client.codec import validate_lookup_response
+
+        cf = self.cf
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            (state / "cloud").mkdir()
+
+            class _RejectingQueueTr:
+                def submit_work(self, spec):
+                    return {"outcome": "queued", "work_id": "", "operation_id": spec["operation_id"], "status_code": 201}
+
+                def lookup_by_idempotency_key(self, idem_key):
+                    return validate_lookup_response({
+                        "schema": "workspec.lookup.v1",
+                        "lookup_status": "rejected",
+                        "idempotency_key": idem_key,
+                        "work_id": "",
+                        "state": "rejected",
+                        "spec_sha256": "",
+                        "first_operation_id": "",
+                        "last_operation_id": "",
+                        "resolved_rev": "",
+                        "result_id": "",
+                        "error_code": "workspec_rejected",
+                    })
+
+            args = types.SimpleNamespace(
+                name="ct-rej-launch", agent="caretaker", role="caretaker", repo="acme-org/widget-service",
+                branch="main", base=None, issue=366, reports_to="cos", hard=None, idle=None,
+                checkpoint=None, overdue=None, shape=None, stack=False, no_wait=True, no_commit=False,
+                pr_label=None, child_landing_destinations=None, child_delegatable_roles=None,
+                mandate_id=None, mandate_version=None, mandate_repo=None,
+                objective_check_cmd=None, objective_check_red_evidence=None,
+                snapshot_issue=False, brief_file=None,
+            )
+            env_map = {
+                "CW_FLOOR_EXEC_QUEUE": "1",
+                "CW_FLOOR_EXEC_OWNER": "acme-owner",
+                "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-1",
+                "CW_FLOOR_EXEC_CALLER_ID": "caller-1",
+                "CW_FLOOR_ENVIRONMENT": "production",
+                "CW_FLOOR_EXEC_QUEUE_URL": "https://acct1.queue.core.windows.net/cmd-ct",
+                "CW_FLOOR_EXEC_BLOB_URL": "https://acct1.blob.core.windows.net/floor-ct",
+                "CW_FLOOR_LAUNCH_CONFIRM_S": "0",
+                "FLEET_EXEC_KERNEL_BIN": str(REPO / "fsm" / "generic-exec-kernel" / ".lake" / "build" / "bin" / "fleet-generic-exec-kernel"),
+                "FLEET_EXEC_KERNEL_REQUIRE_PIN": "0",
+            }
+            strict_build = mock.create_autospec(ec_fa.build_exec_transport, return_value=_RejectingQueueTr())
+            with mock.patch.object(cf, "env_of", return_value=env_map), \
+                 mock.patch.object(ec_fa, "build_exec_transport", strict_build):
+                with self.assertRaises(self.sb.CloudError) as ctx:
+                    cf._launch_floor_exec_http(
+                        state, "ct-rej-launch", args, "Brief text",
+                        exec_mode="queue",
+                    )
+            self.assertIn("workspec_rejected", str(ctx.exception))
+            self.assertFalse((state / "cloud" / "ct-rej-launch.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
