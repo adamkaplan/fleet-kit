@@ -2098,11 +2098,11 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
                     return {"delivered": True}
 
             eng = _FakeEng()
-            import fleetkit.exec_client as ec
+            import fleetkit.exec_client.floor_adapter as ec_fa
             orig_post = cf._post_caretaker_delivered_receipts
-            strict_build = mock.create_autospec(ec.build_exec_transport, side_effect=_build_tr)
+            strict_build = mock.create_autospec(ec_fa.build_exec_transport, side_effect=_build_tr)
             try:
-                with mock.patch.object(ec, "build_exec_transport", strict_build), \
+                with mock.patch.object(ec_fa, "build_exec_transport", strict_build), \
                      mock.patch.object(cf, "_post_caretaker_delivered_receipts",
                                        side_effect=lambda sd, jd, engine=None, **kw: orig_post(sd, jd, engine=engine, runner=_gh)):
                     cf.exec_supervisor_tick(state, engine=eng, env=prod_env)
@@ -2140,7 +2140,7 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
         in settings MUST call build_exec_transport strictly by keyword (env=...) with CW_FLOOR_EXEC_QUEUE='1'
         derived from rec['exec_transport'] and return the confirmed work_id."""
         import json
-        import fleetkit.exec_client as ec
+        import fleetkit.exec_client.floor_adapter as ec_fa
         from fleetkit.exec_client.codec import validate_lookup_response
 
         cf = self.cf
@@ -2175,10 +2175,10 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
                 seen_envs.append(dict(env or {}))
                 return _Tr()
 
-            strict_build = mock.create_autospec(ec.build_exec_transport, side_effect=_fake_build)
+            strict_build = mock.create_autospec(ec_fa.build_exec_transport, side_effect=_fake_build)
             # Mac mode: NO CW_FLOOR_EXEC_QUEUE in _read_floor_settings_copy()
             with mock.patch.object(cf, "_read_floor_settings_copy", return_value={"CW_FLOOR_ENVIRONMENT": "production"}), \
-                 mock.patch.object(ec, "build_exec_transport", strict_build):
+                 mock.patch.object(ec_fa, "build_exec_transport", strict_build):
                 wid = cf.confirm_caretaker_work_id(state, rec)
             self.assertEqual(wid, "wrk_direct_sig_ok")
             self.assertEqual(len(seen_envs), 1)

@@ -4878,7 +4878,7 @@ def confirm_caretaker_work_id(state_dir, rec, *, exec_transport=None):
     if tr is None:
         try:
             rec_source = _caretaker_env_from_record(rec)
-            from fleetkit.exec_client import build_exec_transport
+            from fleetkit.exec_client.floor_adapter import build_exec_transport
             tr = build_exec_transport(env=rec_source)
         except Exception as err:
             _log_caretaker_lookup_error(worker, err)
