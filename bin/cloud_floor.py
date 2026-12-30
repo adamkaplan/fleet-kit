@@ -5177,15 +5177,56 @@ def post_caretaker_result_to_issue(
     marker = "<!-- fleet-switchboard:caretaker-post work_id=%s result_id=%s kind=%s -->" % (wid_s, rid_s, kind_s)
     now_s = int(time.time() if now is None else now)
 
+    wants_label = (kind_s == "question" and bool(awaiting_label_name))
+    run = runner or subprocess.run
+    call_env = dict(os.environ, **(gh_env or {})) if gh_env else None
+    gh = str(gh_bin or "gh")
+
     lock_path = os.path.join(str(state_dir), CARETAKER_ISSUE_POSTS_LOCK)
     fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         doc = _caretaker_issue_posts_load(state_dir)
-        if pkey in doc["posted"]:
+        existing_entry = doc["posted"].get(pkey)
+        had_ledger_entry = isinstance(existing_entry, dict)
+        if had_ledger_entry and existing_entry.get("comment_posted", True) and not existing_entry.get("label_pending", False):
             return {"posted": False, "already_posted": True, "key": pkey}
+        retry_label_only = bool(had_ledger_entry and existing_entry.get("comment_posted") and existing_entry.get("label_pending") and wants_label)
+        if not had_ledger_entry:
+            doc["posted"][pkey] = {
+                "worker": worker_s,
+                "work_id": wid_s,
+                "result_id": rid_s,
+                "repo": repo_s,
+                "number": num_i,
+                "kind": kind_s,
+                "comment_posted": False,
+                "label_pending": wants_label,
+                "label_applied": False,
+                "queued_at": now_s,
+            }
+            _caretaker_issue_posts_save(state_dir, doc)
     finally:
         os.close(fd)
+
+    if retry_label_only:
+        lbl_res = run(
+            [gh, "api", "repos/%s/issues/%d/labels" % (repo_s, num_i), "--method", "POST", "--input", "-"],
+            input=json.dumps({"labels": [str(awaiting_label_name)]}),
+            capture_output=True, text=True, timeout=30, env=call_env,
+        )
+        if getattr(lbl_res, "returncode", 1) != 0:
+            return {"posted": False, "error": "gh_label_failed: %s" % scrub(getattr(lbl_res, "stderr", "") or "exit", 120), "key": pkey}
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            doc = _caretaker_issue_posts_load(state_dir)
+            ent = doc["posted"].setdefault(pkey, {})
+            ent.update({"comment_posted": True, "label_pending": False, "label_applied": True, "posted_at": now_s})
+            _caretaker_issue_posts_save(state_dir, doc)
+        finally:
+            os.close(fd)
+        return {"posted": False, "already_posted": True, "label_applied": True, "key": pkey}
 
     safe_raw = _sanitize_agent_issue_text(str(text).strip())
     cap = max(200, int(max_chars or CARETAKER_ISSUE_POST_MAX_CHARS))
@@ -5201,10 +5242,6 @@ def post_caretaker_result_to_issue(
         % (scrub(worker_s, 80), scrub(wid_s, 80), scrub(rid_s, 80), kind_s, clipped, marker, scrub(worker_s, 80))
     )
 
-    run = runner or subprocess.run
-    call_env = dict(os.environ, **(gh_env or {})) if gh_env else None
-    gh = str(gh_bin or "gh")
-
     # Network I/O strictly OUTSIDE file lock: check GitHub comments for the standalone footer marker first.
     list_res = run(
         [gh, "api", "--paginate", "repos/%s/issues/%d/comments?per_page=100" % (repo_s, num_i)],
@@ -5217,13 +5254,14 @@ def post_caretaker_result_to_issue(
         parsed_comments = _parse_paginated_json_arrays(existing_raw)
     except ValueError as err:
         return {"posted": False, "error": "gh_list_unreadable: %s" % scrub(err, 120), "key": pkey}
-    already_on_gh = False
-    for cm in parsed_comments:
+    found_idx = None
+    for idx_c, cm in enumerate(parsed_comments):
         cbody = (cm.get("body") or "") if isinstance(cm, dict) else ""
         clines = [ln.strip() for ln in cbody.splitlines() if ln.strip()]
         if len(clines) >= 2 and clines[-2] == marker and last_line_fleet_signer(cbody) == worker_s:
-            already_on_gh = True
+            found_idx = idx_c
             break
+    already_on_gh = (found_idx is not None)
 
     if not already_on_gh:
         post_res = run(
@@ -5233,9 +5271,36 @@ def post_caretaker_result_to_issue(
         )
         if getattr(post_res, "returncode", 1) != 0:
             return {"posted": False, "error": "gh_post_failed: %s" % scrub(getattr(post_res, "stderr", "") or "exit", 120), "key": pkey}
+        # Persist comment_posted=True immediately before label call so a crash/failure on label retries ONLY the label.
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            doc = _caretaker_issue_posts_load(state_dir)
+            ent = doc["posted"].setdefault(pkey, {})
+            ent.update({
+                "worker": worker_s, "work_id": wid_s, "result_id": rid_s, "repo": repo_s, "number": num_i,
+                "kind": kind_s, "comment_posted": True, "label_pending": wants_label, "posted_at": now_s,
+            })
+            _caretaker_issue_posts_save(state_dir, doc)
+        finally:
+            os.close(fd)
+
+    need_label = False
+    if wants_label:
+        if not already_on_gh:
+            need_label = True
+        elif had_ledger_entry and existing_entry.get("label_pending"):
+            need_label = True
+        elif not had_ledger_entry:
+            # Ledger was lost but question comment exists on GitHub: apply label ONLY if no unsigned owner reply follows it.
+            has_reply_after = any(
+                isinstance(cm, dict) and last_line_fleet_signer(cm.get("body") or "") is None
+                for cm in parsed_comments[found_idx + 1:]
+            )
+            need_label = not has_reply_after
 
     label_applied = False
-    if kind_s == "question" and awaiting_label_name and not already_on_gh:
+    if need_label:
         lbl_res = run(
             [gh, "api", "repos/%s/issues/%d/labels" % (repo_s, num_i), "--method", "POST", "--input", "-"],
             input=json.dumps({"labels": [str(awaiting_label_name)]}),
@@ -5256,6 +5321,8 @@ def post_caretaker_result_to_issue(
             "repo": repo_s,
             "number": num_i,
             "kind": kind_s,
+            "comment_posted": True,
+            "label_pending": False,
             "posted_at": now_s,
             "dedup_github": already_on_gh,
             "label_applied": label_applied,

@@ -1395,15 +1395,86 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
             self.assertFalse(r_bad["posted"])
             self.assertIn("gh_list_unreadable", r_bad.get("error", ""))
 
-            # Multi-page concatenated `[page1][page2]` with marker on page 2 -> dedup_github=True, 0 duplicate POSTs!
-            def _two_page_gh(argv, input=None, **kw):
+            # Multi-page concatenated `[page1][page2]` with marker on page 2 + owner reply after question -> 0 duplicate POSTs, 0 relabels!
+            def _two_page_answered_gh(argv, input=None, **kw):
                 if any("issues/247/comments?per_page=100" in a for a in argv):
-                    two_pages = json.dumps([{"id": 1, "body": "earlier comment"}]) + "\n" + json.dumps(gh_comments)
+                    answered = list(gh_comments) + [{"id": 999, "user": {"login": "owner-login"}, "body": "Approved."}]
+                    two_pages = json.dumps([{"id": 1, "body": "earlier comment"}]) + "\n" + json.dumps(answered)
                     return types.SimpleNamespace(returncode=0, stdout=two_pages, stderr="")
-                raise AssertionError(f"must not duplicate POST across paginated comments: {argv}")
-            n2 = cf._post_caretaker_delivered_receipts(state, journal_doc, engine=hub.engine, runner=_two_page_gh)
+                raise AssertionError(f"must not duplicate POST or relabel answered question: {argv}")
+            n2 = cf._post_caretaker_delivered_receipts(state, journal_doc, engine=hub.engine, runner=_two_page_answered_gh)
             self.assertEqual(n2, 0)
             self.assertEqual(len(gh_comments), 2)
+
+            # Label retry tests:
+            # (a) label call fails once -> second pass retries ONLY label (1 comment total, 1 label total, never relabels once cleared)
+            q_comments: list[dict] = []
+            q_labels: list[str] = []
+            lbl_attempts = [0]
+
+            def _flaky_label_gh(argv, input=None, **kw):
+                if any("issues/247/comments?per_page=100" in a for a in argv):
+                    return types.SimpleNamespace(returncode=0, stdout=json.dumps(q_comments), stderr="")
+                if any("issues/247/comments" in a for a in argv) and "--method" in argv:
+                    q_comments.append({"id": 700 + len(q_comments), "body": json.loads(input)["body"]})
+                    return types.SimpleNamespace(returncode=0, stdout="{}", stderr="")
+                if any("issues/247/labels" in a for a in argv) and "--method" in argv:
+                    lbl_attempts[0] += 1
+                    if lbl_attempts[0] == 1:
+                        return types.SimpleNamespace(returncode=1, stdout="", stderr="502 transient")
+                    q_labels.extend(json.loads(input)["labels"])
+                    return types.SimpleNamespace(returncode=0, stdout="{}", stderr="")
+                raise AssertionError(f"unexpected gh call: {argv}")
+
+            f1 = cf.post_caretaker_result_to_issue(
+                state, worker="ct-sec-247", work_id="wrk_sec_247", result_id="res_lbl_retry",
+                repo="acme-org/widget-service", number=247, kind="question", text="Retry label?",
+                runner=_flaky_label_gh, awaiting_label_name="owner:awaiting-user",
+            )
+            self.assertIn("gh_label_failed", f1.get("error", ""))
+            self.assertEqual(len(q_comments), 1)
+            self.assertEqual(q_labels, [])
+            f2 = cf.post_caretaker_result_to_issue(
+                state, worker="ct-sec-247", work_id="wrk_sec_247", result_id="res_lbl_retry",
+                repo="acme-org/widget-service", number=247, kind="question", text="Retry label?",
+                runner=_flaky_label_gh, awaiting_label_name="owner:awaiting-user",
+            )
+            self.assertTrue(f2["label_applied"])
+            self.assertEqual(len(q_comments), 1)
+            self.assertEqual(q_labels, ["owner:awaiting-user"])
+            # Pass 3: once cleared, never relabels
+            f3 = cf.post_caretaker_result_to_issue(
+                state, worker="ct-sec-247", work_id="wrk_sec_247", result_id="res_lbl_retry",
+                repo="acme-org/widget-service", number=247, kind="question", text="Retry label?",
+                runner=_flaky_label_gh, awaiting_label_name="owner:awaiting-user",
+            )
+            self.assertTrue(f3["already_posted"])
+            self.assertEqual(len(q_labels), 1)
+
+            # (b) Stop between post and label (ledger has comment_posted=False, label_pending=True while comment is on GH) -> 1 comment, 1 label
+            stop_comments = [dict(q_comments[0], body=q_comments[0]["body"].replace("res_lbl_retry", "res_stop_mid"))]
+            stop_labels: list[str] = []
+            doc_p = cf._caretaker_issue_posts_load(state)
+            doc_p["posted"]["wrk_sec_247:res_stop_mid:question"] = {"comment_posted": False, "label_pending": True}
+            cf._caretaker_issue_posts_save(state, doc_p)
+
+            def _stop_mid_gh(argv, input=None, **kw):
+                if any("issues/247/comments?per_page=100" in a for a in argv):
+                    return types.SimpleNamespace(returncode=0, stdout=json.dumps(stop_comments), stderr="")
+                if any("issues/247/labels" in a for a in argv) and "--method" in argv:
+                    stop_labels.extend(json.loads(input)["labels"])
+                    return types.SimpleNamespace(returncode=0, stdout="{}", stderr="")
+                raise AssertionError(f"must not repost comment: {argv}")
+
+            s_mid = cf.post_caretaker_result_to_issue(
+                state, worker="ct-sec-247", work_id="wrk_sec_247", result_id="res_stop_mid",
+                repo="acme-org/widget-service", number=247, kind="question", text="Retry label?",
+                runner=_stop_mid_gh, awaiting_label_name="owner:awaiting-user",
+            )
+            self.assertTrue(s_mid["dedup_github"])
+            self.assertTrue(s_mid["label_applied"])
+            self.assertEqual(len(stop_comments), 1)
+            self.assertEqual(stop_labels, ["owner:awaiting-user"])
 
 
 if __name__ == "__main__":
