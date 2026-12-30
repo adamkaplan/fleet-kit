@@ -794,7 +794,11 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
 
             def _run_hub(state_dir):
                 hub = sb.GitHubHub(cfg, state_dir, sb.AuditLog(state_dir / "audit.jsonl"), now=lambda: 2005.0)
-                hub.discover = lambda: sb.Discovery(problems=["herdr unreachable"])
+                def _broken_discovery():
+                    d = sb.Discovery()
+                    d.problems.append("herdr unreachable")
+                    return d
+                hub.discover = _broken_discovery
                 hub.note_awaiting_issue("acme-org/widget-service", issue_payload, when=1990.0)
                 hub.queue[ans.key] = ans
                 hub.facts()
