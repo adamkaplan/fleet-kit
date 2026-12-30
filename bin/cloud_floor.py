@@ -4824,9 +4824,6 @@ def caretaker_admission_ended(state_dir, rec):
     """Return `(True, reason)` if a Caretaker's admission is cancelled, terminal, or rejected by Floor."""
     if not isinstance(rec, dict):
         return (True, "caretaker_record_not_found")
-    cstate = str(rec.get("exec_cancel_state") or "").strip()
-    if cstate in ("cancelled", "terminal_preserved"):
-        return (True, "work_%s" % cstate)
     idem_key = str(rec.get("exec_idempotency_key") or "").strip()
     if state_dir and idem_key:
         jpath = os.path.join(str(state_dir), "exec-delivered-results.json")
@@ -4836,6 +4833,9 @@ def caretaker_admission_ended(state_dir, rec):
             rej = delivered.get("rejected:" + idem_key)
             if isinstance(rej, dict):
                 return (True, "admission_rejected:%s" % scrub(str(rej.get("error_code") or "rejected"), 80))
+    cstate = str(rec.get("exec_cancel_state") or "").strip()
+    if cstate in ("cancelled", "terminal_preserved"):
+        return (True, "work_%s" % cstate)
     return (False, "")
 
 
@@ -5266,7 +5266,7 @@ def drain_caretaker_answer_wakes(state_dir, *, engine=None, now=None):
             state_dir, rec, ckey, err_scrub, engine=engine,
             repo=str(entry.get("repo") or ""), number=entry.get("number"),
         )
-    return {"delivered": delivered, "failed": failed, "deferred": deferred, "ended": len(ended_notices)}
+    return {"delivered": delivered, "failed": failed, "deferred": deferred}
 
 
 def _load_caretaker_health_state(state_dir):

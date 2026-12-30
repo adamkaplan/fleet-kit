@@ -1920,8 +1920,7 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
                     return {"sent": False, "error": "ack_timeout"}
 
                 with mock.patch.object(cf, "wake_floor_caretaker", side_effect=_fake_wake):
-                    dres = cf.drain_caretaker_answer_wakes(state, engine=eng, now=5000)
-                self.assertEqual(dres["ended"], 2)
+                    cf.drain_caretaker_answer_wakes(state, engine=eng, now=5000)
                 wdoc = cf._caretaker_wakes_load(state)
                 self.assertNotIn("acme-org/widget-service#371:comment:8001", wdoc["pending"])
                 self.assertNotIn("acme-org/widget-service#366:comment:8002", wdoc["pending"])
@@ -2048,17 +2047,31 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
                             _mk_rcpt(owner, sup, 1, "wrk_prod_ct_can", "res_prod_ct_can", "CANCELLED-FINAL-RECEIPT", tstate="cancelled"),
                         ]
 
-                def register_supervisor(self, reg_id, *, takeover=False):
-                    return {"supervisor_generation": 1, "ack_cursor": self.acked}
+                def register_supervisor(self, *, supervisor_id, registration_id):
+                    return {"registered": True, "decision": "registered", "owner": self.owner,
+                            "supervisor_id": supervisor_id, "active_generation": 1, "error_code": "", "status_code": 200}
 
-                def poll_receipts(self, after_seq, limit=10):
-                    polls_by_sup.setdefault(self.sup, []).append(after_seq)
-                    return [r for r in self.receipts if r["seq"] > after_seq][:limit]
+                def read_ack_cursor(self, supervisor_id):
+                    return {"owner": self.owner, "supervisor_id": supervisor_id, "last_acked_seq": self.acked}
 
-                def ack_receipts(self, generation, ack_seq):
-                    acks_by_sup.setdefault(self.sup, []).append(ack_seq)
-                    self.acked = max(self.acked, ack_seq)
-                    return {"accepted": True, "ack_cursor": self.acked}
+                def fetch_pending_receipts_with_quarantine(self, *, supervisor_id=None, after_seq=None, skip_seqs=None, max_fetch=None):
+                    eff = self.acked if after_seq is None else int(after_seq)
+                    polls_by_sup.setdefault(self.sup, []).append(eff)
+                    skip = set(skip_seqs or ())
+                    rows = [r for r in self.receipts if r["seq"] > eff and r["seq"] not in skip]
+                    if max_fetch is not None:
+                        rows = rows[:int(max_fetch)]
+                    return rows, []
+
+                def fetch_pending_receipts(self, *, supervisor_id=None):
+                    rows, _ = self.fetch_pending_receipts_with_quarantine(supervisor_id=supervisor_id)
+                    return rows
+
+                def ack_receipt(self, *, supervisor_id, supervisor_generation, result_id, work_id, seq, disposition):
+                    acks_by_sup.setdefault(self.sup, []).append(int(seq))
+                    self.acked = max(self.acked, int(seq))
+                    return {"acked": True, "idempotent": False, "decision": "acked",
+                            "new_cursor": self.acked, "error_code": "", "status_code": 200}
 
                 def lookup_by_idempotency_key(self, idem_key):
                     if self.sup == "sup-prod-caretaker" and idem_key == "idem-ct-prod-366":
