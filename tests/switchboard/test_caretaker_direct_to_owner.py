@@ -2509,8 +2509,26 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
         )
         self.assertEqual(spec["authority"]["delegation"]["max_children"], 6)
         self.assertEqual(env_obj["spec"]["authority"]["delegation"]["max_children"], 6)
+        self.assertEqual(spec["authority"]["delegation"]["max_depth"], 1)
 
-        for bad in (0, -1, "0", "-3", 11, "11", "6.5", "abc", "", True, 3.5):
+        # 18 passes (<= catalog ceiling 20), default is 20, 21 is refused
+        args_18 = types.SimpleNamespace(**{**vars(args), "max_children": "18"})
+        spec_18, _ = translate_floor_workspec(
+            args_18, repo="acme-org/widget-service", branch="main", base="main",
+            brief="cap test", transport_kind="queue", now=1000,
+        )
+        self.assertEqual(spec_18["authority"]["delegation"]["max_children"], 18)
+        self.assertEqual(spec_18["authority"]["delegation"]["max_depth"], 1)
+
+        args_default = types.SimpleNamespace(**{**vars(args), "max_children": None})
+        spec_def, _ = translate_floor_workspec(
+            args_default, repo="acme-org/widget-service", branch="main", base="main",
+            brief="cap test", transport_kind="queue", now=1000,
+        )
+        self.assertEqual(spec_def["authority"]["delegation"]["max_children"], 20)
+        self.assertEqual(spec_def["authority"]["delegation"]["max_depth"], 1)
+
+        for bad in (0, -1, "0", "-3", 21, "21", "6.5", "abc", "", True, 3.5):
             args_bad = types.SimpleNamespace(**{**vars(args), "max_children": bad})
             with self.assertRaises(CodecError, msg=f"expected refusal for max_children={bad!r}"):
                 translate_floor_workspec(

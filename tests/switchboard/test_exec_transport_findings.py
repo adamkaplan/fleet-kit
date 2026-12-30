@@ -665,7 +665,7 @@ class TestExecTransportFindings(Base):
             "landing_policy": "main_gated",
             "preview_access": "none",
             "egress_profile": "standard",
-            "delegation": {"allowed": True, "remaining_depth": 2, "remaining_children": 10},
+            "delegation": {"allowed": True, "remaining_depth": 2, "remaining_children": 20},
             "min_proof_requirement": "turn_evidence",
             "deadline_epoch_s": 1797880000,
             "remaining_timeout_seconds": 3600,

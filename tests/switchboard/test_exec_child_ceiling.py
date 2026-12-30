@@ -51,7 +51,7 @@ def _auth_origin(origin="direct", *, ceiling_override=None, allowed_landing_dest
         "preview_access": "none",
         "egress_profile": "standard",
         "github_api_access": "write",
-        "delegation": {"allowed": True, "remaining_depth": 2, "remaining_children": 10},
+        "delegation": {"allowed": True, "remaining_depth": 2, "remaining_children": 20},
         "min_proof_requirement": "turn_evidence",
         "deadline_epoch_s": 1797900000,
         "remaining_timeout_seconds": 3600,

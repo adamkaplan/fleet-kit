@@ -60,7 +60,7 @@
         "delegation": {
           "allowed": true,
           "max_depth": 1,
-          "max_children": 10,
+          "max_children": 20,
           "delegatable_roles": [
             "coder",
             "tester",
