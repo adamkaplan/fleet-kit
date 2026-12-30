@@ -3579,10 +3579,20 @@ def handle_switchboard_v1(method, path, headers, body_bytes, expected_secret, st
                     print("switchboard_v1: dedup_key_conflict for %s (sender=%s)" % (scrub(dedup_full_key, 80), scrub(sender, 40)), file=sys.stderr)
                     return 409, {"error": "dedup_key_conflict", "message": "dedup_key reused with different recipient or text"}
         state.pop("_v1_action_failed", None)
+        state.pop("_v1_send_outcome", None)
         _emit_action()
         failed_act = state.pop("_v1_action_failed", False)
+        send_outcome = state.pop("_v1_send_outcome", None)
         if dedup_full_key is not None and failed_act:
             return 502, {"error": "send_failed"}
+        outcome_extra = {}
+        if isinstance(send_outcome, dict):
+            outcome_extra["sent"] = bool(send_outcome.get("sent"))
+            outcome_extra["held"] = bool(send_outcome.get("held"))
+            if "action" in send_outcome:
+                outcome_extra["action"] = str(send_outcome.get("action") or "")
+            if "reason" in send_outcome:
+                outcome_extra["reason"] = scrub(str(send_outcome.get("reason") or ""), 240)
         message = {"from": sender, "session": auth["session"], "to": to, "text": text, "issue": body.get("issue"), "repo": body.get("repo")}
         if dedup_full_key is not None:
             message["_dedup_key"] = dedup_full_key
@@ -3599,9 +3609,9 @@ def handle_switchboard_v1(method, path, headers, body_bytes, expected_secret, st
             target["seq"] = seq
             if dedup_full_key is not None:
                 _v1_record_send_dedup(state, dedup_full_key, to, text_sha)
-            return 200, {"queued": "floor"}
+            return 200, {"queued": "floor", **outcome_extra}
         state["pane_outbox"].append(dict(message, id=len(state["pane_outbox"]) + 1 + len(state.get("acked", []))))
-        return 200, {"queued": "pane"}
+        return 200, {"queued": "pane", **outcome_extra}
     if route == ("POST", "/v1/report"):
         if callable(state.get("on_v1_report")): return state["on_v1_report"](auth, body, headers or {}, state)
         status = body.get("state") or body.get("status")
