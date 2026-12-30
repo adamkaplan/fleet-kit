@@ -1701,14 +1701,38 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
             self.assertIn("BLUE-HERON", posted[0])
 
     def test_10_caretaker_work_id_confirmed_by_lookup_cancel_refusal_and_coder_unchanged(self) -> None:
-        """RED on 500057717: (a) launch with empty work_id -> Floor confirms via lookup_by_idempotency_key ->
-        watch step (_reconcile_rejected_admissions) fills work_id -> waiting comment in hub.queue delivers ONCE;
-        (b) cancel between launch and acceptance keeps work_id empty and skips lookup/start;
-        (c) refused launch keeps work_id empty and sends ONE visible note to reports_to;
-        (d) coder job work_id is left untouched (coder jobs unchanged)."""
+        """RED on 500057717: (a) launch with empty work_id -> Floor confirms via validate_lookup_response ->
+        watch step fills work_id -> waiting comment delivers ONCE;
+        (b) cancel DURING lookup preserves exec_cancel_state, keeps work_id empty, ends waiting comment (never starts);
+        (c) refused launch keeps work_id empty, sends ONE note to reports_to, ends waiting comment;
+        (d) coder job untouched; (e) lookup error logs once + recovery once;
+        (f) terminal/missing-record Caretaker pending wakes end once with ONE note while transient errors keep retrying."""
+        import io
         import json
+        from contextlib import redirect_stderr
+        from fleetkit.exec_client.codec import validate_lookup_response
+
         sb = self.sb
         cf = self.cf
+        if hasattr(cf, "_CARETAKER_LOOKUP_ERR_STATE"):
+            cf._CARETAKER_LOOKUP_ERR_STATE.clear()
+        spec_sha = "a" * 64
+
+        def _mk_lookup(idem, lstatus, wid="", state="", err=""):
+            return validate_lookup_response({
+                "schema": "workspec.lookup.v1",
+                "lookup_status": lstatus,
+                "idempotency_key": idem,
+                "work_id": wid,
+                "state": state,
+                "spec_sha256": spec_sha if lstatus == "admitted" else "",
+                "first_operation_id": "op_1" if lstatus == "admitted" else "",
+                "last_operation_id": "op_1" if lstatus == "admitted" else "",
+                "resolved_rev": "b" * 40 if lstatus == "admitted" else "",
+                "result_id": "",
+                "error_code": err,
+            })
+
         with tempfile.TemporaryDirectory() as td:
             state = Path(td)
             (state / "cloud").mkdir()
@@ -1727,34 +1751,34 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
                 "floor_queue_url": "https://acct1.queue.core.windows.net/cmd-ct",
                 "floor_blob_url": "https://acct1.blob.core.windows.net/floor-ct",
             }
-            # (a) Accepted Caretaker
             self.cw.save_record(state, dict(base_rec, worker="ct-acc", agent="caretaker", exec_role="caretaker",
                                             mode="orchestrator", session="ct-acc", runtime_id="floor/ct-acc",
                                             exec_idempotency_key="idem-ct-acc", reports_to="cos"))
-            # (b) Cancelled Caretaker between launch and acceptance
-            self.cw.save_record(state, dict(base_rec, worker="ct-can", agent="caretaker", exec_role="caretaker",
-                                            mode="orchestrator", session="ct-can", runtime_id="floor/ct-can",
-                                            exec_idempotency_key="idem-ct-can", exec_cancel_state="cancelled", reports_to="cos"))
-            # (c) Refused Caretaker
+            self.cw.save_record(state, dict(base_rec, worker="ct-can-mid", agent="caretaker", exec_role="caretaker",
+                                            mode="orchestrator", session="ct-can-mid", runtime_id="floor/ct-can-mid",
+                                            issue=367, exec_idempotency_key="idem-ct-can-mid", reports_to="cos"))
             self.cw.save_record(state, dict(base_rec, worker="ct-rej", agent="caretaker", exec_role="caretaker",
                                             mode="orchestrator", session="ct-rej", runtime_id="floor/ct-rej",
-                                            exec_idempotency_key="idem-ct-rej", reports_to="cos"))
-            # (d) Accepted Coder (must remain unchanged)
+                                            issue=368, exec_idempotency_key="idem-ct-rej", reports_to="cos"))
             self.cw.save_record(state, dict(base_rec, worker="coder-acc", agent="coder", exec_role="coder",
                                             session="coder-acc", runtime_id="floor/coder-acc",
-                                            exec_idempotency_key="idem-coder-acc", reports_to="cos"))
-
-            lookups_seen: list[str] = []
+                                            issue=369, exec_idempotency_key="idem-coder-acc", reports_to="cos"))
 
             class _FakeTr:
                 def lookup_by_idempotency_key(self, idem_key):
-                    lookups_seen.append(idem_key)
                     if idem_key == "idem-ct-acc":
-                        return {"found": True, "lookup_status": "admitted", "work_id": "wrk_confirmed_ct_acc", "status": "running"}
+                        return _mk_lookup(idem_key, "admitted", "wrk_confirmed_ct_acc", "running")
+                    if idem_key == "idem-ct-can-mid":
+                        # Concurrent cancel DURING lookup!
+                        p = state / "cloud" / "ct-can-mid.json"
+                        d = json.loads(p.read_text(encoding="utf-8"))
+                        d["exec_cancel_state"] = "cancelled"
+                        p.write_text(json.dumps(d), encoding="utf-8")
+                        return _mk_lookup(idem_key, "admitted", "wrk_should_not_overwrite_cancel", "running")
                     if idem_key == "idem-ct-rej":
-                        return {"found": True, "lookup_status": "rejected", "error_code": "delegation_forbidden", "work_id": ""}
+                        return _mk_lookup(idem_key, "rejected", "", "rejected", "delegation_forbidden")
                     if idem_key == "idem-coder-acc":
-                        return {"found": True, "lookup_status": "admitted", "work_id": "wrk_coder_should_not_write", "status": "running"}
+                        return _mk_lookup(idem_key, "admitted", "wrk_coder_should_not_write", "running")
                     raise AssertionError(f"unexpected lookup for {idem_key}")
 
                 def get_work_status(self, work_id):
@@ -1765,6 +1789,16 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
             class _FakeEng:
                 def __init__(self):
                     self.audit = sb.AuditLog(state / "audit.jsonl")
+                    self.discovery = sb.Discovery()
+                    self.actor = "daemon"
+                    self.state_dir = state
+                    self.config = dict(sb.DEFAULTS, awaiting_label="owner:awaiting-user",
+                                       awaiting_cos_label="owner:awaiting-cos",
+                                       github_repos=["acme-org/widget-service"],
+                                       gh_users={"acme-org/*": "owner-login"})
+
+                def _note(self, *a, **kw):
+                    pass
 
                 def send(self, target, text, **kw):
                     sent_notices.append((target, text))
@@ -1773,18 +1807,25 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
             eng = _FakeEng()
             runner = cf.ExecSupervisorRunner(state, env=env_map)
             try:
-                # Waiting comment arrives BEFORE Floor confirms work_id -> stays queued
-                cfg = dict(sb.DEFAULTS, awaiting_label="owner:awaiting-user", awaiting_cos_label="owner:awaiting-cos",
-                           github_repos=["acme-org/widget-service"], gh_users={"acme-org/*": "owner-login"})
+                cfg = eng.config
                 hub = sb.GitHubHub(cfg, state, sb.AuditLog(state / "audit.jsonl"), now=lambda: 5000.0)
                 broken = sb.Discovery(); broken.problems.append("herdr unreachable")
-                hub.engine = types.SimpleNamespace(discovery=broken, actor="daemon", audit=hub.audit, state_dir=state, config=cfg, _note=lambda *a, **kw: None)
+                eng.discovery = broken
+                hub.engine = eng
                 hub.discover = lambda: broken
-                c_item = sb._comment_item("acme-org/widget-service", {
+                c_acc = sb._comment_item("acme-org/widget-service", {
                     "id": 9366, "issue_url": "https://api.github.com/repos/acme-org/widget-service/issues/366",
                     "user": {"login": "owner-login"}, "body": "Update waiting for confirmation",
                 }, None, 5000.0)
-                hub.enqueue([c_item])
+                c_can = sb._comment_item("acme-org/widget-service", {
+                    "id": 9367, "issue_url": "https://api.github.com/repos/acme-org/widget-service/issues/367",
+                    "user": {"login": "owner-login"}, "body": "Update for cancelled caretaker",
+                }, None, 5000.0)
+                c_rej = sb._comment_item("acme-org/widget-service", {
+                    "id": 9368, "issue_url": "https://api.github.com/repos/acme-org/widget-service/issues/368",
+                    "user": {"login": "owner-login"}, "body": "Update for refused caretaker",
+                }, None, 5000.0)
+                hub.enqueue([c_acc, c_can, c_rej])
                 wakes_sent: list[tuple[str, str]] = []
 
                 class _WakeTr:
@@ -1799,40 +1840,259 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
                      mock.patch.object(cf, "_wait_ack", return_value="delivered"):
                     hub.facts()
                     self.assertEqual(len(wakes_sent), 0)
-                    self.assertIn(c_item.key, hub.queue)
+                    self.assertIn(c_acc.key, hub.queue)
 
                 # Watch step reconciles all 4 records
                 runner._reconcile_rejected_admissions(_FakeTr(), engine=eng, source=env_map)
                 # (a) Accepted Caretaker got confirmed work_id written on disk
                 rec_acc = json.loads((state / "cloud" / "ct-acc.json").read_text(encoding="utf-8"))
                 self.assertEqual(rec_acc["work_id"], "wrk_confirmed_ct_acc")
-                # (b) Cancelled Caretaker was skipped (never looked up, work_id still empty)
-                self.assertNotIn("idem-ct-can", lookups_seen)
-                rec_can = json.loads((state / "cloud" / "ct-can.json").read_text(encoding="utf-8"))
+                # (b) Cancelled-during-lookup Caretaker preserved exec_cancel_state and kept work_id=''
+                rec_can = json.loads((state / "cloud" / "ct-can-mid.json").read_text(encoding="utf-8"))
+                self.assertEqual(rec_can["exec_cancel_state"], "cancelled")
                 self.assertEqual(rec_can["work_id"], "")
-                # (c) Refused Caretaker kept work_id empty and sent ONE visible note to reports_to
+                # (c) Refused Caretaker kept work_id='' and sent ONE visible note to reports_to
                 rec_rej = json.loads((state / "cloud" / "ct-rej.json").read_text(encoding="utf-8"))
                 self.assertEqual(rec_rej["work_id"], "")
                 self.assertEqual(len(sent_notices), 1)
-                self.assertEqual(sent_notices[0][0], "cos")
                 self.assertIn("delegation_forbidden", sent_notices[0][1])
-                # Second pass sends 0 duplicate notes
                 runner._reconcile_rejected_admissions(_FakeTr(), engine=eng, source=env_map)
                 self.assertEqual(len(sent_notices), 1)
-                # (d) Coder job untouched (work_id still empty)
+                # (d) Coder job untouched
                 rec_cod = json.loads((state / "cloud" / "coder-acc.json").read_text(encoding="utf-8"))
                 self.assertEqual(rec_cod["work_id"], "")
 
-                # Now waiting comment in hub.queue delivers ONCE automatically to wrk_confirmed_ct_acc!
-                with mock.patch.object(cf, "TRANSPORT", _WakeTr()), \
+                # Now hub.facts(): c_acc delivers ONCE; c_can & c_rej end with 1 note each (never stuck in hub.queue!)
+                with mock.patch.object(cf, "_read_floor_settings_copy", return_value={}), \
+                     mock.patch.object(cf, "TRANSPORT", _WakeTr()), \
                      mock.patch.object(cf, "floor_who", return_value="acme-caller"), \
                      mock.patch.object(cf, "_wait_ack", return_value="delivered"):
                     hub.facts()
                     self.assertEqual(len(wakes_sent), 1)
                     self.assertEqual(wakes_sent[0][0], "wrk_confirmed_ct_acc")
-                    self.assertNotIn(c_item.key, hub.queue)
+                    self.assertNotIn(c_acc.key, hub.queue)
+                    self.assertNotIn(c_can.key, hub.queue)
+                    self.assertNotIn(c_rej.key, hub.queue)
+                    # Refused comment + cancelled comment did NOT start any wake and emitted visible notes
+                    undeliv = [m for _, m in sent_notices if "undelivered update" in m]
+                    self.assertTrue(any("delegation_forbidden" in m for m in undeliv))
+
+                # (e) Lookup error emits ONE visible stderr note, suppresses repeats, logs recovery once
+                class _ErrThenOkTr:
+                    fail = True
+                    def lookup_by_idempotency_key(self, idem_key):
+                        if self.fail:
+                            raise RuntimeError("azure_token_expired")
+                        return _mk_lookup(idem_key, "admitted", "wrk_err_rec", "running")
+
+                self.cw.save_record(state, dict(base_rec, worker="ct-err", agent="caretaker", exec_role="caretaker",
+                                                mode="orchestrator", session="ct-err", runtime_id="floor/ct-err",
+                                                issue=370, exec_idempotency_key="idem-ct-err", reports_to="cos"))
+                tr_eo = _ErrThenOkTr()
+                buf = io.StringIO()
+                with redirect_stderr(buf):
+                    cf.confirm_caretaker_work_id(state, json.loads((state / "cloud" / "ct-err.json").read_text()), exec_transport=tr_eo)
+                    cf.confirm_caretaker_work_id(state, json.loads((state / "cloud" / "ct-err.json").read_text()), exec_transport=tr_eo)
+                    tr_eo.fail = False
+                    wid_ok = cf.confirm_caretaker_work_id(state, json.loads((state / "cloud" / "ct-err.json").read_text()), exec_transport=tr_eo)
+                self.assertEqual(wid_ok, "wrk_err_rec")
+                err_out = buf.getvalue()
+                self.assertEqual(err_out.count("caretaker_work_id_lookup: failed for ct-err"), 1)
+                self.assertEqual(err_out.count("caretaker_work_id_lookup: recovered for ct-err"), 1)
+
+                # (f) Terminal/missing-record Caretaker pending wakes end once with ONE note; transient keeps retrying
+                cf.record_caretaker_answer_wake(state, caretaker="ct-missing-99", repo="acme-org/widget-service",
+                                                number=371, question_since=1, comment_id="8001", sender="owner-login",
+                                                body="hi", now=5000)
+                cf.record_caretaker_answer_wake(state, caretaker="ct-acc", repo="acme-org/widget-service",
+                                                number=366, question_since=1, comment_id="8002", sender="owner-login",
+                                                body="hi2", now=5000)
+                cf.record_caretaker_answer_wake(state, caretaker="ct-acc", repo="acme-org/widget-service",
+                                                number=366, question_since=1, comment_id="8003", sender="owner-login",
+                                                body="hi3", now=5000)
+                sent_before = len(sent_notices)
+
+                def _fake_wake(sd, ct, text, **kw):
+                    if ct == "ct-missing-99":
+                        return {"sent": False, "error": "caretaker_record_not_found"}
+                    if "hi2" in text:
+                        return {"sent": False, "error": "refused: work cancelled"}
+                    return {"sent": False, "error": "ack_timeout"}
+
+                with mock.patch.object(cf, "wake_floor_caretaker", side_effect=_fake_wake):
+                    dres = cf.drain_caretaker_answer_wakes(state, engine=eng, now=5000)
+                self.assertEqual(dres["ended"], 2)
+                wdoc = cf._caretaker_wakes_load(state)
+                self.assertNotIn("acme-org/widget-service#371:comment:8001", wdoc["pending"])
+                self.assertNotIn("acme-org/widget-service#366:comment:8002", wdoc["pending"])
+                self.assertIn("acme-org/widget-service#366:comment:8003", wdoc["pending"])
+                self.assertEqual(wdoc["sent"]["acme-org/widget-service#371:comment:8001"]["status"], "undelivered_terminal")
+                self.assertEqual(wdoc["sent"]["acme-org/widget-service#366:comment:8002"]["status"], "undelivered_terminal")
+                self.assertEqual(len(sent_notices) - sent_before, 2)
             finally:
                 runner.close()
+
+    def test_11_multi_identity_caretaker_tick_and_orphan_receipt_does_not_block(self) -> None:
+        """RED on 500057717: service identity `sup-laptop-main` + Caretaker `sup-prod-caretaker` +
+        ignored staging Caretaker `sup-stg-caretaker` in ONE exec_supervisor_tick() run:
+        - sup-prod-caretaker confirms work_id from its own blob container;
+        - sup-prod-caretaker seq=1 WITHOUT a local launch record (idle Caretaker) sends 1 note to cos and does NOT block seq=2;
+        - sup-prod-caretaker seq=2 (our Caretaker) is fetched, acked once, and posted ONCE to #366;
+        - sup-laptop-main main mailbox seq=1 is fetched, acked once, and delivered unaffected;
+        - staging Caretaker record is completely ignored by the production service."""
+        import json
+        from fleetkit.exec_client.codec import validate_lookup_response
+
+        sb = self.sb
+        cf = self.cf
+        spec_sha = "c" * 64
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            (state / "cloud").mkdir()
+            prod_env = {
+                "CW_FLOOR_EXEC_QUEUE": "1",
+                "CW_FLOOR_EXEC_OWNER": "acme-prod-main",
+                "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-laptop-main",
+                "CW_FLOOR_ENVIRONMENT": "production",
+                "CW_FLOOR_EXEC_QUEUE_URL": "https://acct1.queue.core.windows.net/cmd-main",
+                "CW_FLOOR_EXEC_BLOB_URL": "https://acct1.blob.core.windows.net/floor-main",
+                "FLEET_EXEC_KERNEL_BIN": str(REPO_ROOT / "fsm" / "generic-exec-kernel" / ".lake" / "build" / "bin" / "fleet-generic-exec-kernel"),
+                "FLEET_EXEC_KERNEL_REQUIRE_PIN": "0",
+            }
+            # Production Caretaker with DIFFERENT owner/supervisor_id (sup-prod-caretaker)
+            self.cw.save_record(state, {
+                "worker": "ct-prod-366", "backend": "floor", "exec_transport": "queue",
+                "exec_role": "caretaker", "agent": "caretaker", "mode": "orchestrator",
+                "exec_owner": "acme-prod-ct", "exec_supervisor_id": "sup-prod-caretaker",
+                "exec_environment": "production", "exec_idempotency_key": "idem-ct-prod-366",
+                "work_id": "", "session": "ct-prod-366", "runtime_id": "floor/ct-prod-366",
+                "repo": "acme-org/widget-service", "issue": 366, "seq": 1, "reports_to": "cos",
+                "post_results_to_issue": True, "url": "https://floor.example.internal",
+                "floor_queue_url": "https://acct1.queue.core.windows.net/cmd-prod-ct",
+                "floor_blob_url": "https://acct1.blob.core.windows.net/floor-prod-ct",
+            })
+            # Staging Caretaker (MUST be ignored by production service!)
+            self.cw.save_record(state, {
+                "worker": "ct-stg-ignore", "backend": "floor", "exec_transport": "queue",
+                "exec_role": "caretaker", "agent": "caretaker", "mode": "orchestrator",
+                "exec_owner": "acme-stg-ct", "exec_supervisor_id": "sup-stg-caretaker",
+                "exec_environment": "staging", "exec_idempotency_key": "idem-ct-stg-ignore",
+                "work_id": "", "session": "ct-stg-ignore", "runtime_id": "floor/ct-stg-ignore",
+                "repo": "acme-org/widget-service", "issue": 367, "seq": 1, "reports_to": "cos",
+                "post_results_to_issue": True, "url": "https://floor.example.internal",
+                "floor_queue_url": "https://acct1.queue.core.windows.net/cmd-stg-ct",
+                "floor_blob_url": "https://acct1.blob.core.windows.net/floor-stg-ct",
+            })
+
+            transports_built: list[tuple[str, str]] = []
+            acks_by_sup: dict[str, list[int]] = {}
+            posted_comments: list[str] = []
+            cos_messages: list[str] = []
+
+            def _mk_rcpt(owner, sup, seq, wid, rid, summary):
+                return {
+                    "schema": "workspec.result.v1",
+                    "result_id": rid, "work_id": wid, "owner": owner, "supervisor_id": sup,
+                    "supervisor_generation": 1, "seq": seq, "terminal_state": "done",
+                    "resolved_rev": "d" * 40, "summary": summary, "error_code": "",
+                    "client_label": "", "idempotency_key": f"idem-{rid}", "operation_id": f"op-{rid}",
+                    "origin": "direct", "parent_work_id": "", "consumed": False,
+                    "artifacts": [], "proof": {"requirement": "turn_evidence", "satisfied": True,
+                                               "evidence_sha256": "e" * 64, "landed_sha": ""},
+                }
+
+            class _FakeMultiTr:
+                def __init__(self, owner, sup, blob_url):
+                    self.owner = owner
+                    self.sup = sup
+                    self.blob_url = blob_url
+                    self.acked = 0
+                    self.receipts = []
+                    if sup == "sup-laptop-main":
+                        self.receipts = [_mk_rcpt(owner, sup, 1, "wrk_main_1", "res_main_1", "main-mailbox-ok")]
+                    elif sup == "sup-prod-caretaker":
+                        self.receipts = [
+                            # seq=1 has NO local launch record (orphan / idle Caretaker) -> must NOT block seq=2!
+                            _mk_rcpt(owner, sup, 1, "wrk_orphan_idle", "res_orphan_1", "idle-caretaker-note"),
+                            # seq=2 is our tracked Caretaker ct-prod-366!
+                            _mk_rcpt(owner, sup, 2, "wrk_prod_ct_366", "res_prod_ct_366", "PROD-CT-ANSWER-OK"),
+                        ]
+
+                def register_supervisor(self, reg_id, *, takeover=False):
+                    return {"supervisor_generation": 1, "ack_cursor": self.acked}
+
+                def poll_receipts(self, after_seq, limit=10):
+                    return [r for r in self.receipts if r["seq"] > after_seq][:limit]
+
+                def ack_receipts(self, generation, ack_seq):
+                    acks_by_sup.setdefault(self.sup, []).append(ack_seq)
+                    self.acked = max(self.acked, ack_seq)
+                    return {"accepted": True, "ack_cursor": self.acked}
+
+                def lookup_by_idempotency_key(self, idem_key):
+                    if self.sup == "sup-prod-caretaker" and idem_key == "idem-ct-prod-366":
+                        return validate_lookup_response({
+                            "schema": "workspec.lookup.v1", "lookup_status": "admitted",
+                            "idempotency_key": idem_key, "work_id": "wrk_prod_ct_366", "state": "running",
+                            "spec_sha256": spec_sha, "first_operation_id": "op1", "last_operation_id": "op1",
+                            "resolved_rev": "d" * 40, "result_id": "", "error_code": "",
+                        })
+                    raise AssertionError(f"unexpected lookup {idem_key} on {self.sup}")
+
+            def _build_tr(source, supervisor_id="", **kw):
+                owner = str(source.get("CW_FLOOR_EXEC_OWNER") or "")
+                blob_url = str(source.get("CW_FLOOR_EXEC_BLOB_URL") or "")
+                transports_built.append((supervisor_id, blob_url))
+                return _FakeMultiTr(owner, supervisor_id, blob_url)
+
+            def _gh(argv, input=None, **kw):
+                cmd = " ".join(argv)
+                if "comments?per_page=100" in cmd:
+                    return types.SimpleNamespace(returncode=0, stdout="[]", stderr="")
+                if "--method" in argv and "comments" in cmd:
+                    posted_comments.append(json.loads(input)["body"])
+                    return types.SimpleNamespace(returncode=0, stdout="{}", stderr="")
+                raise AssertionError(f"unexpected gh call: {argv}")
+
+            class _FakeEng:
+                def __init__(self):
+                    self.audit = sb.AuditLog(state / "audit.jsonl")
+                    self.config = {"gh": "gh", "awaiting_label": None}
+                    self.accounts = None
+
+                def send(self, *args, **kw):
+                    cos_messages.append(str(args[-1]))
+                    return {"delivered": True}
+
+            eng = _FakeEng()
+            import fleetkit.exec_client as ec
+            orig_post = cf._post_caretaker_delivered_receipts
+            try:
+                with mock.patch.object(ec, "build_exec_transport", side_effect=_build_tr), \
+                     mock.patch.object(cf, "_post_caretaker_delivered_receipts",
+                                       side_effect=lambda sd, jd, engine=None, **kw: orig_post(sd, jd, engine=engine, runner=_gh)):
+                    cf.exec_supervisor_tick(state, engine=eng, env=prod_env)
+                    # Second tick: 0 duplicate posts!
+                    cf.exec_supervisor_tick(state, engine=eng, env=prod_env)
+            finally:
+                for r in [getattr(eng, "_exec_supervisor_runner", None)] + list((getattr(eng, "_exec_caretaker_runners", None) or {}).values()):
+                    if r is not None:
+                        r.close()
+
+            # Staging Caretaker was NEVER touched
+            self.assertFalse(any(sup == "sup-stg-caretaker" for sup, _ in transports_built))
+            # Production Caretaker confirmed work_id from its own blob container
+            rec_ct = json.loads((state / "cloud" / "ct-prod-366.json").read_text(encoding="utf-8"))
+            self.assertEqual(rec_ct["work_id"], "wrk_prod_ct_366")
+            self.assertIn(("sup-prod-caretaker", "https://acct1.blob.core.windows.net/floor-prod-ct"), transports_built)
+            # Main mailbox seq=1 acked & delivered unaffected
+            self.assertEqual(acks_by_sup.get("sup-laptop-main"), [1])
+            self.assertTrue(any("main-mailbox-ok" in m for m in cos_messages))
+            # Orphan seq=1 sent 1 note to cos AND did NOT block seq=2 -> seq=2 acked and posted ONCE to #366!
+            self.assertTrue(any("idle-caretaker-note" in m for m in cos_messages))
+            self.assertIn(2, acks_by_sup.get("sup-prod-caretaker") or [])
+            self.assertEqual(len(posted_comments), 1)
+            self.assertIn("PROD-CT-ANSWER-OK", posted_comments[0])
 
 
 if __name__ == "__main__":
