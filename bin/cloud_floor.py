@@ -4746,6 +4746,47 @@ def find_floor_caretaker_record(state_dir, name):
     return None
 
 
+def confirm_caretaker_work_id(state_dir, rec, *, exec_transport=None):
+    """When a tracked Floor Caretaker record still has empty `work_id` (not yet accepted by Floor),
+    query Floor via `lookup_by_idempotency_key(exec_idempotency_key)` and write ONLY what Floor confirms.
+    Refused/pending/unknown responses leave `work_id` empty."""
+    if not state_dir or not isinstance(rec, dict) or not is_floor_caretaker(rec):
+        return ""
+    existing_wid = str(rec.get("work_id") or "").strip()
+    if existing_wid:
+        return existing_wid
+    if str(rec.get("exec_cancel_state") or "") in ("cancelled", "terminal_preserved"):
+        return ""
+    idem_key = str(rec.get("exec_idempotency_key") or "").strip()
+    if not idem_key:
+        return ""
+    tr = exec_transport
+    if tr is None:
+        try:
+            source = _read_floor_settings_copy()
+            _, sup_id = _exec_supervisor_identity(source)
+            from fleetkit.exec_client import build_exec_transport
+            tr = build_exec_transport(source, supervisor_id=sup_id)
+        except Exception:
+            return ""
+    if tr is None or not hasattr(tr, "lookup_by_idempotency_key"):
+        return ""
+    try:
+        from fleetkit.exec_client import observe_http_work
+        obs = observe_http_work(transport=tr, idempotency_key=idem_key, work_id="")
+    except Exception:
+        return ""
+    confirmed_wid = str(obs.get("work_id") or "").strip()
+    if confirmed_wid and obs.get("status") not in ("rejected", "unknown", "pending", ""):
+        rec["work_id"] = confirmed_wid
+        try:
+            D["save_record"](state_dir, rec)
+        except Exception:
+            pass
+        return confirmed_wid
+    return ""
+
+
 def find_floor_caretaker_for_issue(state_dir, repo, number, *, retired=None):
     """Return the live, non-retired, non-finished Floor Caretaker record tracking `(repo, number)`, or None."""
     if not state_dir or not repo or not isinstance(number, int) or isinstance(number, bool) or number <= 0:
@@ -7215,6 +7256,11 @@ class ExecSupervisorRunner:
                         work_id="",
                     )
                 except Exception:
+                    continue
+                confirmed_wid = str(obs.get("work_id") or "").strip()
+                if is_floor_caretaker(rec) and confirmed_wid and obs.get("status") not in ("rejected", "unknown", "pending", ""):
+                    rec["work_id"] = confirmed_wid
+                    D["save_record"](self.state_dir, rec)
                     continue
                 if obs.get("status") != "rejected" or not obs.get("is_terminal") or obs.get("receipt") is not None:
                     continue

@@ -1700,6 +1700,140 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
             self.assertEqual(len(posted), 1)
             self.assertIn("BLUE-HERON", posted[0])
 
+    def test_10_caretaker_work_id_confirmed_by_lookup_cancel_refusal_and_coder_unchanged(self) -> None:
+        """RED on 500057717: (a) launch with empty work_id -> Floor confirms via lookup_by_idempotency_key ->
+        watch step (_reconcile_rejected_admissions) fills work_id -> waiting comment in hub.queue delivers ONCE;
+        (b) cancel between launch and acceptance keeps work_id empty and skips lookup/start;
+        (c) refused launch keeps work_id empty and sends ONE visible note to reports_to;
+        (d) coder job work_id is left untouched (coder jobs unchanged)."""
+        import json
+        sb = self.sb
+        cf = self.cf
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            (state / "cloud").mkdir()
+            env_map = {
+                "CW_FLOOR_EXEC_OWNER": "acme-owner",
+                "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-1",
+                "CW_FLOOR_ENVIRONMENT": "production",
+                "CW_FLOOR_EXEC_QUEUE_URL": "https://acct1.queue.core.windows.net/cmd-ct",
+                "CW_FLOOR_EXEC_BLOB_URL": "https://acct1.blob.core.windows.net/floor-ct",
+            }
+            base_rec = {
+                "backend": "floor", "exec_transport": "queue", "exec_owner": "acme-owner",
+                "exec_supervisor_id": "sup-1", "exec_environment": "production",
+                "repo": "acme-org/widget-service", "issue": 366, "seq": 1, "work_id": "",
+                "url": "https://floor.example.internal",
+                "floor_queue_url": "https://acct1.queue.core.windows.net/cmd-ct",
+                "floor_blob_url": "https://acct1.blob.core.windows.net/floor-ct",
+            }
+            # (a) Accepted Caretaker
+            self.cw.save_record(state, dict(base_rec, worker="ct-acc", agent="caretaker", exec_role="caretaker",
+                                            mode="orchestrator", session="ct-acc", runtime_id="floor/ct-acc",
+                                            exec_idempotency_key="idem-ct-acc", reports_to="cos"))
+            # (b) Cancelled Caretaker between launch and acceptance
+            self.cw.save_record(state, dict(base_rec, worker="ct-can", agent="caretaker", exec_role="caretaker",
+                                            mode="orchestrator", session="ct-can", runtime_id="floor/ct-can",
+                                            exec_idempotency_key="idem-ct-can", exec_cancel_state="cancelled", reports_to="cos"))
+            # (c) Refused Caretaker
+            self.cw.save_record(state, dict(base_rec, worker="ct-rej", agent="caretaker", exec_role="caretaker",
+                                            mode="orchestrator", session="ct-rej", runtime_id="floor/ct-rej",
+                                            exec_idempotency_key="idem-ct-rej", reports_to="cos"))
+            # (d) Accepted Coder (must remain unchanged)
+            self.cw.save_record(state, dict(base_rec, worker="coder-acc", agent="coder", exec_role="coder",
+                                            session="coder-acc", runtime_id="floor/coder-acc",
+                                            exec_idempotency_key="idem-coder-acc", reports_to="cos"))
+
+            lookups_seen: list[str] = []
+
+            class _FakeTr:
+                def lookup_by_idempotency_key(self, idem_key):
+                    lookups_seen.append(idem_key)
+                    if idem_key == "idem-ct-acc":
+                        return {"found": True, "lookup_status": "admitted", "work_id": "wrk_confirmed_ct_acc", "status": "running"}
+                    if idem_key == "idem-ct-rej":
+                        return {"found": True, "lookup_status": "rejected", "error_code": "delegation_forbidden", "work_id": ""}
+                    if idem_key == "idem-coder-acc":
+                        return {"found": True, "lookup_status": "admitted", "work_id": "wrk_coder_should_not_write", "status": "running"}
+                    raise AssertionError(f"unexpected lookup for {idem_key}")
+
+                def get_work_status(self, work_id):
+                    return {"work_id": work_id, "status": "running", "is_terminal": False}
+
+            sent_notices: list[tuple[str, str]] = []
+
+            class _FakeEng:
+                def __init__(self):
+                    self.audit = sb.AuditLog(state / "audit.jsonl")
+
+                def send(self, target, text, **kw):
+                    sent_notices.append((target, text))
+                    return {"delivered": True}
+
+            eng = _FakeEng()
+            runner = cf.ExecSupervisorRunner(state, env=env_map)
+            try:
+                # Waiting comment arrives BEFORE Floor confirms work_id -> stays queued
+                cfg = dict(sb.DEFAULTS, awaiting_label="owner:awaiting-user", awaiting_cos_label="owner:awaiting-cos",
+                           github_repos=["acme-org/widget-service"], gh_users={"acme-org/*": "owner-login"})
+                hub = sb.GitHubHub(cfg, state, sb.AuditLog(state / "audit.jsonl"), now=lambda: 5000.0)
+                broken = sb.Discovery(); broken.problems.append("herdr unreachable")
+                hub.engine = types.SimpleNamespace(discovery=broken, actor="daemon", audit=hub.audit, state_dir=state, config=cfg, _note=lambda *a, **kw: None)
+                hub.discover = lambda: broken
+                c_item = sb._comment_item("acme-org/widget-service", {
+                    "id": 9366, "issue_url": "https://api.github.com/repos/acme-org/widget-service/issues/366",
+                    "user": {"login": "owner-login"}, "body": "Update waiting for confirmation",
+                }, None, 5000.0)
+                hub.enqueue([c_item])
+                wakes_sent: list[tuple[str, str]] = []
+
+                class _WakeTr:
+                    def for_queue(self, q): return self
+                    def message(self, who, wid, key, seq, text):
+                        wakes_sent.append((wid, text))
+                        return {"id": key, "ack": "delivered"}
+
+                with mock.patch.object(cf, "_read_floor_settings_copy", return_value={}), \
+                     mock.patch.object(cf, "TRANSPORT", _WakeTr()), \
+                     mock.patch.object(cf, "floor_who", return_value="acme-caller"), \
+                     mock.patch.object(cf, "_wait_ack", return_value="delivered"):
+                    hub.facts()
+                    self.assertEqual(len(wakes_sent), 0)
+                    self.assertIn(c_item.key, hub.queue)
+
+                # Watch step reconciles all 4 records
+                runner._reconcile_rejected_admissions(_FakeTr(), engine=eng, source=env_map)
+                # (a) Accepted Caretaker got confirmed work_id written on disk
+                rec_acc = json.loads((state / "cloud" / "ct-acc.json").read_text(encoding="utf-8"))
+                self.assertEqual(rec_acc["work_id"], "wrk_confirmed_ct_acc")
+                # (b) Cancelled Caretaker was skipped (never looked up, work_id still empty)
+                self.assertNotIn("idem-ct-can", lookups_seen)
+                rec_can = json.loads((state / "cloud" / "ct-can.json").read_text(encoding="utf-8"))
+                self.assertEqual(rec_can["work_id"], "")
+                # (c) Refused Caretaker kept work_id empty and sent ONE visible note to reports_to
+                rec_rej = json.loads((state / "cloud" / "ct-rej.json").read_text(encoding="utf-8"))
+                self.assertEqual(rec_rej["work_id"], "")
+                self.assertEqual(len(sent_notices), 1)
+                self.assertEqual(sent_notices[0][0], "cos")
+                self.assertIn("delegation_forbidden", sent_notices[0][1])
+                # Second pass sends 0 duplicate notes
+                runner._reconcile_rejected_admissions(_FakeTr(), engine=eng, source=env_map)
+                self.assertEqual(len(sent_notices), 1)
+                # (d) Coder job untouched (work_id still empty)
+                rec_cod = json.loads((state / "cloud" / "coder-acc.json").read_text(encoding="utf-8"))
+                self.assertEqual(rec_cod["work_id"], "")
+
+                # Now waiting comment in hub.queue delivers ONCE automatically to wrk_confirmed_ct_acc!
+                with mock.patch.object(cf, "TRANSPORT", _WakeTr()), \
+                     mock.patch.object(cf, "floor_who", return_value="acme-caller"), \
+                     mock.patch.object(cf, "_wait_ack", return_value="delivered"):
+                    hub.facts()
+                    self.assertEqual(len(wakes_sent), 1)
+                    self.assertEqual(wakes_sent[0][0], "wrk_confirmed_ct_acc")
+                    self.assertNotIn(c_item.key, hub.queue)
+            finally:
+                runner.close()
+
 
 if __name__ == "__main__":
     unittest.main()
