@@ -167,7 +167,9 @@ class TestCloudSwitchboardV1Checks(Base):
         self.assertEqual(self.sent_calls[-1][0], "worker-one")
         # 2. Current laptop CLI relay (_caller_agent rewrites X-Switchboard-Auth)
         ans = self.cf.relay_cli_if_configured("send", {"_caller_agent": "service-ops", "to": "cos", "text": "from local"}, env=self.laptop_env)
-        self.assertEqual(ans, {"queued": "pane"})
+        self.assertEqual(ans.get("queued"), "pane")
+        self.assertIs(ans.get("sent"), True)
+        self.assertIs(ans.get("held"), False)
         self.assertEqual(self.sent_calls[-1][0], "service-ops")
         # 3. Older laptop relay (agent=pane-relay with valid body sender) -> body sender honored
         st_old, _ = self._req("POST", "/v1/send", {"sender": "service-ops", "to": "cos", "text": "legacy"}, agent="pane-relay")
