@@ -5,6 +5,7 @@ decides by the RECORD (`backend` is `floor` or a pod), never by the setting of t
 live in cloud.env or the environment. The transport has six calls (submit, message, act, cancel, observe, result); commands are idempotent by key.
 """
 import base64
+import datetime
 import fcntl
 import hashlib
 import hmac
@@ -50,6 +51,7 @@ TRANSPORT = None   # a test seam: an object with submit, message, cancel, observ
 ENDPOINT_URL = "https://floor.example.internal"   # the placeholder the record carries: the real URL stays in the private settings
 TIMEOUT_SECONDS = 30
 RESPONSE_MAX = 1 << 20
+STATE_RESPONSE_MAX = 8 << 20   # published Floor state.json holds historical sessions+acks (~2 MiB in prod)
 PAYLOAD_LIMIT = 60 * 1024   # a queue message whose base64 text is longer than this carries its brief or text in a payload blob
 TOKEN_MAX = 512
 CALLER_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
@@ -203,13 +205,13 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None
 
-def _request(method, url, data=None, headers=(), missing_ok=False):
-    """(status, body bytes) of one request: no redirect followed, 30 s, the answer cut at 1 MiB. An HTTP error is a FloorError (a 503 that names `art-...` is an UnavailableArtifactError); a 404 is returned as (404, b"") when `missing_ok`."""
+def _request(method, url, data=None, headers=(), missing_ok=False, max_bytes=RESPONSE_MAX):
+    """(status, body bytes) of one request: no redirect followed, 30 s, the answer cut at `max_bytes`. An HTTP error is a FloorError (a 503 that names `art-...` is an UnavailableArtifactError); a 404 is returned as (404, b"") when `missing_ok`."""
     request = urllib.request.Request(url, data=data, method=method)
     for key, value in headers: request.add_header(key, value)
     try:
         with urllib.request.build_opener(_NoRedirect).open(request, timeout=TIMEOUT_SECONDS) as answer:
-            status, raw = answer.status, answer.read(RESPONSE_MAX + 1)
+            status, raw = answer.status, answer.read(max_bytes + 1)
     except urllib.error.HTTPError as err:
         if err.code == 404 and missing_ok: return 404, b""
         raw = err.read(RESPONSE_MAX + 1) if err.fp else b""
@@ -219,7 +221,7 @@ def _request(method, url, data=None, headers=(), missing_ok=False):
         raise FloorError("Floor answered HTTP %d" % err.code, err.code) from None
     except (urllib.error.URLError, OSError, ValueError) as err:
         raise FloorError("Floor could not be reached (%s)" % scrub(type(err).__name__, 60)) from None
-    if len(raw) > RESPONSE_MAX: raise FloorError("Floor's answer is larger than %d bytes" % RESPONSE_MAX)
+    if len(raw) > max_bytes: raise FloorError("Floor's answer is larger than %d bytes" % max_bytes)
     return status, raw
 
 def _parse(raw):
@@ -346,15 +348,15 @@ class QueueBlobTransport:
         except Exception as err:
             raise FloorError("Azure storage sign-in unavailable (%s)" % scrub(type(err).__name__, 40)) from None
         return [("Authorization", "Bearer " + tok), ("x-ms-version", "2020-10-02")]
-    def _call_storage(self, method, base, path, sas, data, headers, missing_ok=False):
+    def _call_storage(self, method, base, path, sas, data, headers, missing_ok=False, max_bytes=RESPONSE_MAX):
         if self.token_provider is not None:
-            return _request(method, self._url(base, path, ""), data, list(headers) + self._bearer_headers(self.token_provider), missing_ok=missing_ok)
+            return _request(method, self._url(base, path, ""), data, list(headers) + self._bearer_headers(self.token_provider), missing_ok=missing_ok, max_bytes=max_bytes)
         try:
-            return _request(method, self._url(base, path, sas), data, list(headers), missing_ok=missing_ok)
+            return _request(method, self._url(base, path, sas), data, list(headers), missing_ok=missing_ok, max_bytes=max_bytes)
         except FloorError as err:
             if err.status == 403 and self.fallback_token_provider is not None and not self._fallback_tried:
                 self._fallback_tried = True
-                res = _request(method, self._url(base, path, ""), data, list(headers) + self._bearer_headers(self.fallback_token_provider), missing_ok=missing_ok)
+                res = _request(method, self._url(base, path, ""), data, list(headers) + self._bearer_headers(self.fallback_token_provider), missing_ok=missing_ok, max_bytes=max_bytes)
                 self.token_provider = self.fallback_token_provider
                 return res
             raise
@@ -372,7 +374,7 @@ class QueueBlobTransport:
     def _command(self, op, cmd_id, session_id, seq, **more):
         return dict({"v": 1, "cmd_id": cmd_id, "op": op, "session_id": session_id, "seq": int(seq), "at": rfc3339()}, **more)
     def _state(self):
-        state = _parse(self._call_storage("GET", self.blob, "/state.json", self.blob_sas, None, [("Accept", "application/json")])[1])
+        state = _parse(self._call_storage("GET", self.blob, "/state.json", self.blob_sas, None, [("Accept", "application/json")], max_bytes=STATE_RESPONSE_MAX)[1])
         sessions, acks = state.get("sessions"), state.get("acks")
         if state.get("v") != 1 or not isinstance(sessions, dict): raise FloorError("the published state is not v1")
         state["floor_seq"] = state.get("seq", state.get("state_seq"))

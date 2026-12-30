@@ -585,7 +585,7 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
         }
         seen_reqs: list[tuple[str, str, list]] = []
 
-        def _fake_req(method, url, data=None, headers=(), missing_ok=False):
+        def _fake_req(method, url, data=None, headers=(), missing_ok=False, **kw):
             seen_reqs.append((method, url, list(headers)))
             return 200, b'{"v": 1, "sessions": {}, "acks": {}}'
 
@@ -622,7 +622,7 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
         # 1d. Valid SAS hitting 403 -> retries ONCE with Entra Bearer token (never loops!)
         attempts: list[tuple[str, list]] = []
 
-        def _req_403_then_ok(method, url, data=None, headers=(), missing_ok=False):
+        def _req_403_then_ok(method, url, data=None, headers=(), missing_ok=False, **kw):
             attempts.append((url, list(headers)))
             if len(attempts) == 1:
                 raise cf.FloorError("Floor answered HTTP 403", 403)
@@ -641,7 +641,7 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
         # 1e. Persistent 403 even with Entra token -> fails after 2 calls (never loops!)
         loop_calls = []
 
-        def _req_always_403(method, url, data=None, headers=(), missing_ok=False):
+        def _req_always_403(method, url, data=None, headers=(), missing_ok=False, **kw):
             loop_calls.append(url)
             raise cf.FloorError("Floor answered HTTP 403", 403)
 
@@ -683,7 +683,7 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
             # Staging Caretaker record writes ONLY to ct-stg-q and reads ONLY floor-stg (no mixing with prod)
             posted_urls: list[str] = []
 
-            def _stg_req(method, url, data=None, headers=(), missing_ok=False):
+            def _stg_req(method, url, data=None, headers=(), missing_ok=False, **kw):
                 posted_urls.append(f"{method} {url}")
                 if url.endswith("/messages"):
                     return 201, b""
