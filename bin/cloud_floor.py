@@ -1762,6 +1762,10 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
         record["post_results_to_issue"] = True
         if snapshot_meta[0]:
             record["issue_repo"] = str(snapshot_meta[0]).strip()
+        if len(snapshot_meta) >= 4 and snapshot_meta[3]:
+            record["issue_snapshot_updated_at"] = str(snapshot_meta[3]).strip()
+        if len(snapshot_meta) >= 5 and isinstance(snapshot_meta[4], list):
+            record["issue_snapshot_comment_ids"] = [str(x).strip() for x in snapshot_meta[4] if str(x).strip()]
     try:
         D["save_record"](state, record)
         if snapshot_meta is not None:
@@ -1897,15 +1901,22 @@ def launch_floor(args, runner, now, reserve, repo, branch, inner):
         if engine is not None and getattr(engine, "accounts", None) is not None:
             gh_env = engine.accounts.env_for(snap_repo)
         gh_bin = str((config or {}).get("gh") or "gh")
-        issue_title, issue_body, gh_comments = _fetch_github_issue_snapshot(
+        _snap_res = _fetch_github_issue_snapshot(
             snap_repo, int(issue_val), gh_bin=gh_bin, runner=runner, gh_env=gh_env,
+            return_updated_at=True,
         )
+        if len(_snap_res) == 4:
+            issue_title, issue_body, gh_comments, issue_updated_at = _snap_res
+        else:
+            issue_title, issue_body, gh_comments = _snap_res
+            issue_updated_at = ""
         owners = _snapshot_owner_logins(snap_repo, config=config, env=env_of())
         brief = build_issue_snapshot_brief(
             snap_repo, int(issue_val), issue_body, gh_comments,
             fetched_at=rfc3339(now()), owner_logins=owners, title=issue_title,
         )
-        snapshot_meta = (snap_repo, int(issue_val), issue_body)
+        _snap_cids = [str(c["id"]).strip() for c in (gh_comments or []) if isinstance(c, dict) and c.get("id") is not None and str(c.get("id")).strip()]
+        snapshot_meta = (snap_repo, int(issue_val), issue_body, str(issue_updated_at or "").strip(), _snap_cids)
     else:
         brief = D["H"]["read_brief"](args.brief_file, sys.stdin)
     args.brief_text = brief
@@ -1998,6 +2009,12 @@ def launch_floor(args, runner, now, reserve, repo, branch, inner):
     if snapshot_meta is not None:
         record["issue_body_sha"] = hashlib.sha256(snapshot_meta[2].encode("utf-8")).hexdigest()
         record["post_results_to_issue"] = True
+        if snapshot_meta[0]:
+            record["issue_repo"] = str(snapshot_meta[0]).strip()
+        if len(snapshot_meta) >= 4 and snapshot_meta[3]:
+            record["issue_snapshot_updated_at"] = str(snapshot_meta[3]).strip()
+        if len(snapshot_meta) >= 5 and isinstance(snapshot_meta[4], list):
+            record["issue_snapshot_comment_ids"] = [str(x).strip() for x in snapshot_meta[4] if str(x).strip()]
     try:
         D["save_record"](state, record)
         if snapshot_meta is not None:
@@ -2521,13 +2538,14 @@ def _resolve_intents_gh(engine, repo, *, gh_bin="gh", runner=None):
     return eff_gh, eff_env, runner
 
 
-def _fetch_github_issue_snapshot(issue_repo, issue_number, *, gh_bin="gh", timeout_s=_GH_MANDATE_READ_TIMEOUT_S, runner=None, gh_env=None):
+def _fetch_github_issue_snapshot(issue_repo, issue_number, *, gh_bin="gh", timeout_s=_GH_MANDATE_READ_TIMEOUT_S, runner=None, gh_env=None, return_updated_at=False):
     """Read an issue's title, full body, and comments via authenticated `gh` CLI (bypassing cache).
-    Returns `(title, body, comments)` or `(None, None, None)` on error."""
+    Returns `(title, body, comments)` (or `(title, body, comments, updated_at)` when `return_updated_at=True`)."""
     run = subprocess.run if runner is None else runner
+    _empty = (None, None, None, "") if return_updated_at else (None, None, None)
     repo_s = str(issue_repo or "").strip()
     if not repo_s or "/" not in repo_s or not isinstance(issue_number, int) or issue_number <= 0:
-        return None, None, None
+        return _empty
     t_s = max(0.2, min(float(timeout_s), 10.0))
     eff_env = dict(gh_env) if isinstance(gh_env, dict) else dict(os.environ)
     eff_env["FLEET_SHIM_CACHE"] = "off"
@@ -2538,26 +2556,27 @@ def _fetch_github_issue_snapshot(issue_repo, issue_number, *, gh_bin="gh", timeo
             **run_kw,
         )
         if r_issue.returncode != 0:
-            return None, None, None
+            return _empty
         issue_doc = D["parse_bounded"](r_issue.stdout or "")
         if not isinstance(issue_doc, dict) or not isinstance(issue_doc.get("body"), str):
-            return None, None, None
+            return _empty
         r_com = run(
             [str(gh_bin or "gh"), "api", "--paginate", "repos/%s/issues/%d/comments?per_page=100" % (repo_s, issue_number)],
             **run_kw,
         )
         if r_com.returncode != 0:
-            return None, None, None
+            return _empty
         raw_comments = D["parse_bounded"](r_com.stdout or "")
         if not isinstance(raw_comments, list):
-            return None, None, None
+            return _empty
         norm = [_normalize_gh_comment(c) for c in raw_comments]
         if any(c is None for c in norm):
-            return None, None, None
+            return _empty
         title = str(issue_doc.get("title") or "").strip()
-        return title, issue_doc["body"], norm
+        upd = str(issue_doc.get("updated_at") or "").strip()
+        return (title, issue_doc["body"], norm, upd) if return_updated_at else (title, issue_doc["body"], norm)
     except (OSError, ValueError, subprocess.TimeoutExpired):
-        return None, None, None
+        return _empty
 
 
 def _fetch_github_issue_and_comments(issue_repo, issue_number, *, gh_bin="gh", timeout_s=_GH_MANDATE_READ_TIMEOUT_S, runner=None, gh_env=None):

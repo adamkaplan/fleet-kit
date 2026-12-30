@@ -11293,6 +11293,17 @@ def _issue_facts(issue):
     return {"author": _login(issue), "signer": signed_by_fleet(issue.get("body")), "pr": _is_pr(issue)}
 
 
+def _gh_iso_epoch(raw):
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    s = raw.strip()
+    try:
+        dt = datetime.fromisoformat(s[:-1] + "+00:00" if s.endswith("Z") else s)
+        return None if dt.tzinfo is None else dt.timestamp()
+    except ValueError:
+        return None
+
+
 def _issue_item(repo, issue, now, what=None):
     iid, number, updated = _id(issue), _number(issue), issue.get("updated_at")
     if iid is None or number is None or not isinstance(updated, str):
@@ -11301,6 +11312,7 @@ def _issue_item(repo, issue, now, what=None):
     summary = "issue #%d %s: %s" % (number, what or "updated", _one_line(issue.get("title") or "", 200))
     item = GitHubItem("github.issue:%d:%s" % (iid, updated), "github.issue", summary, repo, known, lookups,
                       _login(issue), now, [number])
+    item.updated_at = updated
     body = issue.get("body") if isinstance(issue, dict) else None
     if isinstance(body, str):
         item.full_body = body
@@ -12310,6 +12322,12 @@ class GitHubHub:
                             self.queue.pop(item.key, None)
                     return True   # Caretaker not yet admitted (work_id pending): keep item queued until work_id arrives
             if is_comment:
+                cid = item.key.split(":", 1)[1] if ":" in item.key else item.key
+                snap_cids = rec.get("issue_snapshot_comment_ids")
+                if isinstance(snap_cids, list) and str(cid).strip() in {str(x).strip() for x in snap_cids}:
+                    with self.lock:
+                        self.queue.pop(item.key, None)
+                    return True
                 account = self.accounts.account_for(item.repo)
                 account = str(account).lower() if account else None
                 sender = str(item.sender or "").lower()
@@ -12325,7 +12343,6 @@ class GitHubHub:
                             self.queue.pop(item.key, None)
                         return True
                     return False
-                cid = item.key.split(":", 1)[1] if ":" in item.key else item.key
                 cf.record_caretaker_issue_update_wake(
                     self.state_dir,
                     caretaker=ct_name,
@@ -12344,6 +12361,17 @@ class GitHubHub:
                 if not body_text.strip():
                     return False
                 body_sha = getattr(item, "body_sha", "") or hashlib.sha256(body_text.encode("utf-8")).hexdigest()
+                snap_upd = _gh_iso_epoch(rec.get("issue_snapshot_updated_at"))
+                item_upd = _gh_iso_epoch(getattr(item, "updated_at", None))
+                if snap_upd is not None and item_upd is not None:
+                    if item_upd < snap_upd:
+                        with self.lock:
+                            self.queue.pop(item.key, None)
+                        return True
+                    if item_upd == snap_upd and body_sha == str(rec.get("issue_body_sha") or "").strip():
+                        with self.lock:
+                            self.queue.pop(item.key, None)
+                        return True
                 enqueued = cf.record_caretaker_issue_update_wake(
                     self.state_dir,
                     caretaker=ct_name,
