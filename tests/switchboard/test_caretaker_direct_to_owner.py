@@ -2312,25 +2312,11 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
         (3) equal updated_at compares text (same text dropped, different text sent);
         (4) snapshot comment ID dropped, new comment ID sent;
         (5) old record without issue_snapshot_updated_at / issue_snapshot_comment_ids behaves as today."""
+        import hashlib
         sb = self.sb
         cf = self.cf
         snap_body = "Snapshot v2 body text"
         snap_sha = hashlib.sha256(snap_body.encode("utf-8")).hexdigest()
-
-        # Verify _fetch_github_issue_snapshot(..., return_updated_at=True) returns updated_at from same response
-        def _fake_gh_run(cmd, **_kw):
-            url = cmd[-1]
-            if url.endswith("/comments?per_page=100"):
-                out = json.dumps([{"id": 9001, "user": {"login": "owner-login"}, "created_at": "2026-12-30T14:14:00Z", "updated_at": "2026-12-30T14:14:00Z", "body": "initial comment"}])
-            else:
-                out = json.dumps({"title": "Snap Title", "body": snap_body, "updated_at": "2026-12-30T14:15:00Z"})
-            return types.SimpleNamespace(returncode=0, stdout=out, stderr="")
-
-        t, b, coms, upd = cf._fetch_github_issue_snapshot("acme-org/widget-service", 384, runner=_fake_gh_run, return_updated_at=True)
-        self.assertEqual(t, "Snap Title")
-        self.assertEqual(b, snap_body)
-        self.assertEqual(upd, "2026-12-30T14:15:00Z")
-        self.assertEqual([str(c["id"]) for c in coms], ["9001"])
 
         with tempfile.TemporaryDirectory() as td:
             state = Path(td)
@@ -2445,6 +2431,21 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
                 hub.facts()
                 self.assertEqual(len(wakes_sent), 4)
                 self.assertIn("Legacy updated body", wakes_sent[3][1])
+
+        # Verify _fetch_github_issue_snapshot(..., return_updated_at=True) returns updated_at from same response
+        def _fake_gh_run(cmd, **_kw):
+            url = cmd[-1]
+            if url.endswith("/comments?per_page=100"):
+                out = json.dumps([{"id": 9001, "user": {"login": "owner-login"}, "created_at": "2026-12-30T14:14:00Z", "updated_at": "2026-12-30T14:14:00Z", "body": "initial comment"}])
+            else:
+                out = json.dumps({"title": "Snap Title", "body": snap_body, "updated_at": "2026-12-30T14:15:00Z"})
+            return types.SimpleNamespace(returncode=0, stdout=out, stderr="")
+
+        t, b, coms, upd = cf._fetch_github_issue_snapshot("acme-org/widget-service", 384, runner=_fake_gh_run, return_updated_at=True)
+        self.assertEqual(t, "Snap Title")
+        self.assertEqual(b, snap_body)
+        self.assertEqual(upd, "2026-12-30T14:15:00Z")
+        self.assertEqual([str(c["id"]) for c in coms], ["9001"])
 
 
 if __name__ == "__main__":
