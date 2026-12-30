@@ -807,12 +807,58 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
                 self.assertNotIn(ans.key, hub1.queue)
                 self.assertEqual(len(sent_keys), 1)
 
+                # Same daemon redelivery -> 0 extra sends
+                hub1.queue[ans.key] = ans
+                hub1.facts()
+                self.assertEqual(len(sent_keys), 1)
+
+                # Stranger comment (non-owner) with discovery unreachable -> 0 sends
+                stranger = sb._comment_item(
+                    "acme-org/widget-service",
+                    {"id": 99661, "user": {"login": "random-stranger"}, "body": "Option B"},
+                    {"number": 660, "user": {"login": "owner-login"}, "body": issue_payload["body"]},
+                    2006.0,
+                )
+                hub1.queue[stranger.key] = stranger
+                hub1.facts()
+                self.assertEqual(len(sent_keys), 1)
+
+                # Signed comment from owner's account with discovery unreachable -> 0 sends
+                signed_raw = sb.GitHubItem(
+                    "github.comment:99662", "github.comment", "signed", "acme-org/widget-service",
+                    set(), set(), "owner-login", 2007.0, [660], True,
+                )
+                signed_raw.excerpt = "Agent note\n\n<!-- fleet-switchboard:from=cos -->\n"
+                hub1.queue[signed_raw.key] = signed_raw
+                hub1.facts()
+                self.assertEqual(len(sent_keys), 1)
+
                 hub2 = _run_hub(s2)
                 self.assertNotIn(ans.key, hub2.queue)
                 self.assertEqual(len(sent_keys), 2)
                 # Different local seq (2 vs 8), IDENTICAL cmd_id -> Floor deduplicates to strictly 1 wake!
                 self.assertNotEqual(sent_keys[0][2], sent_keys[1][2])
                 self.assertEqual(sent_keys[0][1], sent_keys[1][1])
+
+            # Throttle check: while catch_up is stopped_by_time, read_awaiting runs at most once per github_poll_seconds
+            aw_calls: list[float] = []
+            cfg_poll = dict(cfg, github_poll_seconds=60)
+            clock = [5000.0]
+            hub_t = sb.GitHubHub(cfg_poll, s1, sb.AuditLog(s1 / "audit.jsonl"), now=lambda: clock[0])
+            def _stopped_items(repo, now, since, cursor):
+                hub_t.last_incomplete = True
+                hub_t.last_failed_primary = False
+                return [], []
+            with mock.patch.object(hub_t, "catch_up_items", side_effect=_stopped_items), \
+                 mock.patch.object(hub_t, "read_awaiting", side_effect=lambda r, n: aw_calls.append(n) or None):
+                hub_t.catch_up("acme-org/widget-service")
+                self.assertEqual(len(aw_calls), 1)
+                clock[0] = 5020.0   # 20s later (< 60s): MUST NOT call read_awaiting again!
+                hub_t.catch_up("acme-org/widget-service")
+                self.assertEqual(len(aw_calls), 1)
+                clock[0] = 5065.0   # 65s later (>= 60s): allowed to refresh once
+                hub_t.catch_up("acme-org/widget-service")
+                self.assertEqual(len(aw_calls), 2)
 
 
 if __name__ == "__main__":

@@ -11657,6 +11657,7 @@ class GitHubHub:
         self.pr_events = {}     # #354: "owner/repo#N" -> the `pr-state` entry the last verified pull_request event made (memory only; the pass folds it in)
         self.awaiting = {}      # PR 14: (repo, number) -> {"title", "since", "parent"} of an open issue with the label
         self.awaiting_read = {}  # PR 14: repo -> None (read fine) or the error of the last labelled read; absent: never
+        self._awaiting_stopped_at = {}  # repo -> last epoch read_awaiting ran during a time-stopped catch-up
 
     # -- wiring
 
@@ -13069,7 +13070,17 @@ class GitHubHub:
         incomplete = self.last_incomplete
         primary_failed = self.last_failed_primary   # a primary read that did not answer (a budget stop is not a failure)
         stopped_by_time = incomplete and not primary_failed
-        problem = self.read_awaiting(repo, now)  # current state, not events: read even if historical catch-up stopped by budget so open awaiting-user questions are known immediately
+        if not stopped_by_time:
+            problem = self.read_awaiting(repo, now)
+            self._awaiting_stopped_at[repo] = now
+        else:
+            poll_s = float(self.config.get("github_poll_seconds") or DEFAULTS["github_poll_seconds"])
+            last_aw = float(self._awaiting_stopped_at.get(repo) or 0.0)
+            if last_aw <= 0.0 or (now - last_aw) >= poll_s:
+                problem = self.read_awaiting(repo, now)
+                self._awaiting_stopped_at[repo] = now
+            else:
+                problem = None
         if problem:
             errors.append(problem)
         if cursor is not None and stopped_by_time:   # #494: stopped by the budget part way: the marker stays, the cursor keeps what was read, the rest is read next time
