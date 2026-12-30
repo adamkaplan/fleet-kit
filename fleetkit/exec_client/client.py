@@ -119,23 +119,24 @@ def translate_role_to_workspec(
     eff_max_children = cat_max_children
     if max_children is not None:
         if isinstance(max_children, bool):
-            raise ExecClientError("max_children must be a positive integer")
+            raise CodecError("invalid_max_children", "max_children must be a positive integer")
         if isinstance(max_children, int):
             req_mc = max_children
         elif isinstance(max_children, str):
             raw_mc = max_children.strip()
             if not raw_mc or (raw_mc.startswith("-") and not raw_mc[1:].isdigit()) or (not raw_mc.startswith("-") and not raw_mc.isdigit()):
-                raise ExecClientError(f"max_children must be an integer, got {max_children!r}")
+                raise CodecError("invalid_max_children", f"max_children must be an integer, got {max_children!r}")
             req_mc = int(raw_mc)
         else:
-            raise ExecClientError(f"max_children must be an integer, got {type(max_children).__name__}")
+            raise CodecError("invalid_max_children", f"max_children must be an integer, got {type(max_children).__name__}")
         if not bool(deleg_in["allowed"]):
-            raise ExecClientError(f"max_children is not allowed for non-delegating role {role_name!r}")
+            raise CodecError("invalid_max_children", f"max_children is not allowed for non-delegating role {role_name!r}")
         if req_mc <= 0:
-            raise ExecClientError(f"max_children must be >= 1, got {req_mc}")
+            raise CodecError("invalid_max_children", f"max_children must be >= 1, got {req_mc}")
         if req_mc > cat_max_children:
-            raise ExecClientError(
-                f"max_children ({req_mc}) may only lower the role catalog value ({cat_max_children})"
+            raise CodecError(
+                "invalid_max_children",
+                f"max_children ({req_mc}) may only lower the role catalog value ({cat_max_children})",
             )
         eff_max_children = req_mc
     deleg_out: dict = {
