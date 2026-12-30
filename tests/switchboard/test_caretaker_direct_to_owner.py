@@ -2490,6 +2490,42 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
                 cf.drain_caretaker_answer_wakes(state, engine=None, now=7000)
                 self.assertEqual(calls[0], 1)
 
+    def test_17_launch_max_children_only_lowers_catalog_and_refuses_invalid(self) -> None:
+        """--max-children may ONLY lower the role catalog value on the submitted WorkSpec;
+        refuses 0, negative, higher than catalog, bool, float, non-integer strings, and non-delegating roles."""
+        from fleetkit.exec_client.client import ExecClientError
+        from fleetkit.exec_client.floor_adapter import build_floor_exec_envelope
+
+        args = types.SimpleNamespace(
+            name="ct-cap-6", role="caretaker", agent="caretaker",
+            hard="2h", reports_to="cos", issue=392,
+            child_landing_destinations=["refs/heads/main"],
+            child_delegatable_roles=None,
+            max_children="6",
+        )
+        spec, env_obj = build_floor_exec_envelope(
+            args, repo="acme-org/widget-service", branch="main", base="main",
+            brief="cap test", transport_kind="queue", now=1000,
+        )
+        self.assertEqual(spec["authority"]["delegation"]["max_children"], 6)
+        self.assertEqual(env_obj["workspec"]["authority"]["delegation"]["max_children"], 6)
+
+        for bad in (0, -1, "0", "-3", 11, "11", "6.5", "abc", "", True, 3.5):
+            args_bad = types.SimpleNamespace(**{**vars(args), "max_children": bad})
+            with self.assertRaises(ExecClientError, msg=f"expected refusal for max_children={bad!r}"):
+                build_floor_exec_envelope(
+                    args_bad, repo="acme-org/widget-service", branch="main", base="main",
+                    brief="cap test", transport_kind="queue", now=1000,
+                )
+
+        # Non-delegating role refuses --max-children
+        args_coder = types.SimpleNamespace(**{**vars(args), "role": "coder", "agent": "coder", "max_children": "1"})
+        with self.assertRaises(ExecClientError):
+            build_floor_exec_envelope(
+                args_coder, repo="acme-org/widget-service", branch="main", base="main",
+                brief="cap test", transport_kind="queue", now=1000,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
