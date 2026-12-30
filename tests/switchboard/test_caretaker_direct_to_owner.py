@@ -2282,61 +2282,48 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
             "grant_ceiling": delegated_ceiling,
         }
 
-        def _child_spec(op_id, idem, *, effect, repo_access, lp, dest, proof, brief):
-            return {
-                "schema": "workspec.v1",
-                "operation_id": op_id,
-                "idempotency_key": idem,
-                "target": {"repo": "acme-org/widget-service", "ref": "main", "landing_destination": dest},
-                "brief": {"text": brief},
-                "authority": {
-                    "effect_class": effect,
-                    "repo_access": repo_access,
-                    "landing_policy": lp,
-                    "preview_access": "none",
-                    "egress_profile": "standard",
-                    "github_api_access": "none",
-                    "delegation": {"allowed": False, "max_depth": 0, "max_children": 0, "child_ceiling": None},
-                },
-                "proof": {"requirement": proof},
-                "limits": {"timeout_seconds": 900, "deadline_epoch_s": deadline - 60, "max_brief_bytes": 65536},
-                "delivery": {"supervisor_delivery_target": "sup-prod-caretaker", "correlation_id": "ct-child"},
-            }
-
-        # (1) proposer -> ADMIT
-        d_prop = admit_workspec(
-            _child_spec("op-ch-prop", "c-ch-prop-1", effect="artifact_only", repo_access="read",
-                        lp="none", dest="", proof="turn_evidence", brief="Propose plan for issue #366."),
-            delegated_origin,
+        # (1) proposer (read-only artifact_only child) -> ADMIT
+        prop_spec = translate_role_to_workspec(
+            role_name="policy-auditor", operation_id="op-ch-prop", idempotency_key="c-ch-prop-1",
+            repo="acme-org/widget-service", ref="main", brief_text="Propose plan for issue #366.",
+            deadline_epoch_s=deadline - 60, supervisor_delivery_target="sup-prod-caretaker",
         )
+        d_prop = admit_workspec(prop_spec, delegated_origin)
         self.assertEqual(d_prop["decision"], "admit", f"proposer rejected: {d_prop}")
 
         # (2) assessor (with plan checksum) -> ADMIT
         plan_sha = hashlib.sha256(b"approved-plan-body").hexdigest()
-        d_ass = admit_workspec(
-            _child_spec("op-ch-ass", "c-ch-ass-1", effect="artifact_only", repo_access="read",
-                        lp="none", dest="", proof="turn_evidence", brief=f"Assess plan sha256:{plan_sha}."),
-            delegated_origin,
+        ass_spec = translate_role_to_workspec(
+            role_name="policy-auditor", operation_id="op-ch-ass", idempotency_key="c-ch-ass-1",
+            repo="acme-org/widget-service", ref="main", brief_text=f"Assess plan sha256:{plan_sha}.",
+            deadline_epoch_s=deadline - 60, supervisor_delivery_target="sup-prod-caretaker",
         )
+        d_ass = admit_workspec(ass_spec, delegated_origin)
         self.assertEqual(d_ass["decision"], "admit", f"assessor rejected: {d_ass}")
 
         # (3) coder landing to refs/heads/main -> ADMIT
-        d_cod_ok = admit_workspec(
-            _child_spec("op-ch-cod-ok", "c-ch-cod-ok-1", effect="land_gated", repo_access="write",
-                        lp="main_gated", dest="refs/heads/main", proof="landed_commit",
-                        brief="Implement approved plan and land to refs/heads/main."),
-            delegated_origin,
+        cod_ok_spec = translate_role_to_workspec(
+            role_name="coder", operation_id="op-ch-cod-ok", idempotency_key="c-ch-cod-ok-1",
+            repo="acme-org/widget-service", ref="main",
+            brief_text="Implement approved plan and land to refs/heads/main.",
+            deadline_epoch_s=deadline - 60, supervisor_delivery_target="sup-prod-caretaker",
+            landing_destination="refs/heads/main",
         )
+        d_cod_ok = admit_workspec(cod_ok_spec, delegated_origin)
         self.assertEqual(d_cod_ok["decision"], "admit", f"coder main rejected: {d_cod_ok}")
 
-        # (4) coder landing to another branch -> REJECT!
-        d_cod_bad = admit_workspec(
-            _child_spec("op-ch-cod-bad", "c-ch-cod-bad-1", effect="land_gated", repo_access="write",
-                        lp="branch_gated", dest="refs/heads/other-branch", proof="landed_commit",
-                        brief="Try landing to unauthorized branch."),
-            delegated_origin,
+        # (4) coder landing to another branch -> REJECT specifically on landing destination!
+        cod_bad_spec = translate_role_to_workspec(
+            role_name="coder", operation_id="op-ch-cod-bad", idempotency_key="c-ch-cod-bad-1",
+            repo="acme-org/widget-service", ref="main",
+            brief_text="Try landing to unauthorized branch.",
+            deadline_epoch_s=deadline - 60, supervisor_delivery_target="sup-prod-caretaker",
+            landing_destination="refs/heads/other-branch",
         )
+        d_cod_bad = admit_workspec(cod_bad_spec, delegated_origin)
         self.assertEqual(d_cod_bad["decision"], "reject", f"coder other-branch unexpectedly admitted: {d_cod_bad}")
+        self.assertIn("landing", str(d_cod_bad.get("error_code") or ""), f"wrong rejection error_code: {d_cod_bad}")
+        print(f"TEST13_CODER_OTHER_BRANCH_ERROR_CODE={d_cod_bad.get('error_code')}", file=sys.stderr)
 
     def test_14_queue_launch_surfaces_async_workspec_rejected_refusal(self) -> None:
         """RED on 8d6997ed7 (exits 0 silently): when Floor asynchronously rejects/quarantines a queued
