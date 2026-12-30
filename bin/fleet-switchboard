@@ -9159,7 +9159,7 @@ def publish_decisions(engine):
     try:
         cf = load_module("cloud_worker").bind(globals()).cloud_floor
         cf.drain_caretaker_answer_wakes(state, engine=engine, now=now)
-        decisions = list(decisions) + cf.caretaker_health_decisions(state, now, retired=read_retired(state), engine=engine) + cf.caretaker_answer_wake_decisions(state, now)
+        decisions = list(decisions) + cf.caretaker_health_decisions(state, now, retired=read_retired(state), engine=engine) + cf.caretaker_answer_wake_decisions(state, now) + cf.floor_watch_health_decisions(state, now)
     except Exception as err:
         engine._note("caretaker_health.error", None, {"error": _one_line("%s: %s" % (type(err).__name__, err), 200)})
     apply_notice_effects(engine)

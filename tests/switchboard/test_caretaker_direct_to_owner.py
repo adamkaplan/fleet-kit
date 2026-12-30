@@ -559,5 +559,180 @@ class TestCaretakerDirectToOwner(unittest.TestCase):
                 self.assertEqual(sent_msgs[0][1], "wrk_ct_workspec_v1")
 
 
+class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
+    """Tests for Entra Bearer fallback on QueueBlobTransport, host pinning, staging isolation, and 15m unreadable alert."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.sb = _load_switchboard()
+        cls.cw = cls.sb.load_module("cloud_worker")
+        cls.cw.bind(vars(cls.sb))
+        cls.cf = cls.cw.cloud_floor
+
+    def setUp(self) -> None:
+        self.cf._LAST_WATCH_SYNC.clear()
+        self.cf._STORAGE_TOKEN_PROVIDER = None
+
+    def test_01_expired_and_missing_sas_use_entra_bearer_and_valid_sas_unchanged_with_single_403_retry(self) -> None:
+        cf = self.cf
+        base_env = {
+            "CW_FLOOR_TRANSPORT": "queue",
+            "CW_FLOOR_QUEUE_URL": "https://acct1.queue.core.windows.net/prod-q",
+            "CW_FLOOR_BLOB_URL": "https://acct1.blob.core.windows.net/floor-prod",
+        }
+        seen_reqs: list[tuple[str, str, list]] = []
+
+        def _fake_req(method, url, data=None, headers=(), missing_ok=False):
+            seen_reqs.append((method, url, list(headers)))
+            return 200, b'{"v": 1, "sessions": {}, "acks": {}}'
+
+        with mock.patch.object(cf, "TRANSPORT", None), \
+             mock.patch.object(cf, "_storage_token_provider", return_value=lambda: "tok-entra-1"), \
+             mock.patch.object(cf, "_request", side_effect=_fake_req), \
+             mock.patch.object(self.cw, "use_settings", return_value=None):
+            # 1a. Expired SAS -> uses Entra Bearer token, NO ?se= query (RED on main)
+            env_exp = dict(base_env, CW_FLOOR_QUEUE_SAS="se=2025-01-01T00:00:00Z&sp=raup", CW_FLOOR_BLOB_SAS="se=2025-01-01T00:00:00Z&sp=rwl")
+            with mock.patch.object(cf, "env_of", return_value=env_exp):
+                tr = cf.transport()
+                tr._state()
+            self.assertEqual(seen_reqs[-1][1], "https://acct1.blob.core.windows.net/floor-prod/state.json")
+            self.assertIn(("Authorization", "Bearer tok-entra-1"), seen_reqs[-1][2])
+
+            # 1b. Missing SAS -> uses Entra Bearer token
+            seen_reqs.clear()
+            env_miss = dict(base_env, CW_FLOOR_QUEUE_SAS="", CW_FLOOR_BLOB_SAS="")
+            with mock.patch.object(cf, "env_of", return_value=env_miss):
+                tr = cf.transport()
+                tr._state()
+            self.assertEqual(seen_reqs[-1][1], "https://acct1.blob.core.windows.net/floor-prod/state.json")
+            self.assertIn(("Authorization", "Bearer tok-entra-1"), seen_reqs[-1][2])
+
+            # 1c. Valid SAS -> unchanged (uses ?sas, NO Authorization header)
+            seen_reqs.clear()
+            env_ok = dict(base_env, CW_FLOOR_QUEUE_SAS="se=2099-01-01T00:00:00Z&sp=raup", CW_FLOOR_BLOB_SAS="se=2099-01-01T00:00:00Z&sp=rwl")
+            with mock.patch.object(cf, "env_of", return_value=env_ok):
+                tr = cf.transport()
+                tr._state()
+            self.assertIn("?se=2099-01-01T00:00:00Z&sp=rwl", seen_reqs[-1][1])
+            self.assertFalse(any(k == "Authorization" for k, _ in seen_reqs[-1][2]))
+
+        # 1d. Valid SAS hitting 403 -> retries ONCE with Entra Bearer token (never loops!)
+        attempts: list[tuple[str, list]] = []
+
+        def _req_403_then_ok(method, url, data=None, headers=(), missing_ok=False):
+            attempts.append((url, list(headers)))
+            if len(attempts) == 1:
+                raise cf.FloorError("Floor answered HTTP 403", 403)
+            return 200, b'{"v": 1, "sessions": {}, "acks": {}}'
+
+        with mock.patch.object(cf, "TRANSPORT", None), \
+             mock.patch.object(cf, "_storage_token_provider", return_value=lambda: "tok-entra-retry"), \
+             mock.patch.object(cf, "_request", side_effect=_req_403_then_ok), \
+             mock.patch.object(self.cw, "use_settings", return_value=None), \
+             mock.patch.object(cf, "env_of", return_value=dict(base_env, CW_FLOOR_QUEUE_SAS="se=2099-01-01T00:00:00Z&sp=raup", CW_FLOOR_BLOB_SAS="se=2099-01-01T00:00:00Z&sp=rwl")):
+            tr = cf.transport()
+            tr._state()
+            self.assertEqual(len(attempts), 2)
+            self.assertIn(("Authorization", "Bearer tok-entra-retry"), attempts[1][1])
+
+        # 1e. Persistent 403 even with Entra token -> fails after 2 calls (never loops!)
+        loop_calls = []
+
+        def _req_always_403(method, url, data=None, headers=(), missing_ok=False):
+            loop_calls.append(url)
+            raise cf.FloorError("Floor answered HTTP 403", 403)
+
+        with mock.patch.object(cf, "TRANSPORT", None), \
+             mock.patch.object(cf, "_storage_token_provider", return_value=lambda: "tok-bad"), \
+             mock.patch.object(cf, "_request", side_effect=_req_always_403), \
+             mock.patch.object(self.cw, "use_settings", return_value=None), \
+             mock.patch.object(cf, "env_of", return_value=dict(base_env, CW_FLOOR_QUEUE_SAS="se=2099-01-01T00:00:00Z&sp=raup", CW_FLOOR_BLOB_SAS="se=2099-01-01T00:00:00Z&sp=rwl")):
+            tr = cf.transport()
+            with self.assertRaises(cf.FloorError):
+                tr._state()
+            self.assertEqual(len(loop_calls), 2)
+
+    def test_02_foreign_host_refused_staging_queue_isolated_and_15m_unreadable_alert_with_recovery(self) -> None:
+        cf = self.cf
+        base_env = {
+            "CW_FLOOR_TRANSPORT": "queue",
+            "CW_FLOOR_QUEUE_URL": "https://acct1.queue.core.windows.net/prod-q",
+            "CW_FLOOR_BLOB_URL": "https://acct1.blob.core.windows.net/floor-prod",
+            "CW_FLOOR_QUEUE_SAS": "",
+            "CW_FLOOR_BLOB_SAS": "",
+        }
+        with mock.patch.object(cf, "TRANSPORT", None), \
+             mock.patch.object(cf, "_storage_token_provider", return_value=lambda: "tok-entra-2"), \
+             mock.patch.object(self.cw, "use_settings", return_value=None), \
+             mock.patch.object(cf, "env_of", return_value=base_env):
+            # Foreign host and foreign storage account MUST be refused
+            with self.assertRaises(self.cw.Refusal):
+                cf.transport(queue_url="https://evil.example.com/ct-q")
+            with self.assertRaises(self.cw.Refusal):
+                cf.transport(queue_url="https://otheracct.queue.core.windows.net/ct-q")
+            with self.assertRaises(self.cw.Refusal):
+                cf.transport(blob_url="https://otheracct.blob.core.windows.net/floor-stg")
+
+            # Staging Caretaker record writes ONLY to ct-stg-q and reads ONLY floor-stg (no mixing with prod)
+            posted_urls: list[str] = []
+
+            def _stg_req(method, url, data=None, headers=(), missing_ok=False):
+                posted_urls.append(f"{method} {url}")
+                if url.endswith("/messages"):
+                    return 201, b""
+                if "floor-stg" in url:
+                    return 200, b'{"v": 1, "sessions": {"wrk_stg_ct": {"state": "sleeping", "worker": "ct-stg", "repo": "acme-org/widget-service"}}, "acks": {"k1": "delivered"}}'
+                return 200, b'{"v": 1, "sessions": {}, "acks": {}}'
+
+            with tempfile.TemporaryDirectory() as td, \
+                 mock.patch.object(cf, "_request", side_effect=_stg_req), \
+                 mock.patch.object(cf, "floor_who", return_value="acme-caller"), \
+                 mock.patch.object(cf, "_wait_ack", return_value="delivered"):
+                state = Path(td)
+                (state / "cloud").mkdir()
+                rec = {
+                    "worker": "ct-stg", "backend": "floor", "exec_transport": "queue", "exec_role": "caretaker",
+                    "mode": "orchestrator", "agent": "caretaker", "work_id": "wrk_stg_ct", "session": "ct-stg",
+                    "runtime_id": "floor/ct-stg", "url": "https://floor.example.internal",
+                    "floor_queue_url": "https://acct1.queue.core.windows.net/ct-stg-q",
+                    "floor_blob_url": "https://acct1.blob.core.windows.net/floor-stg",
+                    "repo": "acme-org/widget-service", "issue": 1, "seq": 1, "exec_deadline_epoch_s": 9000,
+                }
+                self.cw.save_record(state, rec)
+                res = cf.wake_floor_caretaker(state, "ct-stg", "Owner answer")
+                self.assertTrue(res["sent"])
+                self.assertTrue(any(u == "POST https://acct1.queue.core.windows.net/ct-stg-q/messages" for u in posted_urls))
+                self.assertFalse(any("prod-q" in u for u in posted_urls))
+
+                # floor_watch_sync reads floor-stg for ct-stg without mixing into prod sessions
+                recs = [dict(rec)]
+                cf.floor_watch_sync(state, recs, now=1000.0)
+                self.assertEqual(recs[0]["floor_state"], "sleeping")
+
+            # az failure -> 15m unreadable heads-up once, then recovery once when back
+            with tempfile.TemporaryDirectory() as td:
+                state = Path(td)
+                audit = self.sb.AuditLog(state / "audit.jsonl")
+                eng = types.SimpleNamespace(actor="daemon", audit=audit)
+                with mock.patch.object(cf, "_storage_token_provider", return_value=lambda: (_ for _ in ()).throw(RuntimeError("az_not_logged_in"))):
+                    cf.floor_watch_sync(state, [], engine=eng, now=1000.0)
+                    self.assertEqual(cf.floor_watch_health_decisions(state, 1500.0), [])  # < 15m: silent
+                    cf.floor_watch_sync(state, [], engine=eng, now=1900.0)
+                    decs = cf.floor_watch_health_decisions(state, 1900.0)
+                    self.assertEqual(len(decs), 1)
+                    self.assertEqual(decs[0]["kind"], "floor-watch-unreadable")
+                    self.assertEqual(decs[0]["tier"], "human")
+                    # Still unreadable at t=2500: audit does NOT repeat
+                    cf.floor_watch_sync(state, [], engine=eng, now=2500.0)
+                # Recovers at t=2600 -> decision clears & ONE recovery audit logged
+                with mock.patch.object(cf, "_request", return_value=(200, b'{"v": 1, "sessions": {}, "acks": {}}')):
+                    cf.floor_watch_sync(state, [], engine=eng, now=2600.0)
+                    self.assertEqual(cf.floor_watch_health_decisions(state, 2600.0), [])
+                    cf.floor_watch_sync(state, [], engine=eng, now=2700.0)
+                log_text = (state / "audit.jsonl").read_text(encoding="utf-8")
+                self.assertEqual(log_text.count("floor_watch.unreadable_15m"), 1)
+                self.assertEqual(log_text.count("floor_watch.recovered"), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
