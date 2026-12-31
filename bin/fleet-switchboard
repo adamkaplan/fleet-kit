@@ -14759,11 +14759,44 @@ def tell_launch_refused(runner, now, name, reason):
             pass
 
 
+def apply_launch_profile(args):
+    """Expand a fixed --profile preset into launch options without changing granted limits or rights.
+    Refuses (LaunchError) any contradictory option rather than silently mixing."""
+    if getattr(args, "profile", None) != "caretaker-land":
+        return
+    if getattr(args, "role", None) not in (None, "", "caretaker"):
+        raise LaunchError("refused: --profile caretaker-land contradicts --role %s; nothing was sent" % args.role)
+    if getattr(args, "agent", None) not in (None, "", "caretaker"):
+        raise LaunchError("refused: --profile caretaker-land contradicts --agent %s; nothing was sent" % args.agent)
+    if getattr(args, "priority_class", None) not in (None, "", "production"):
+        raise LaunchError("refused: --profile caretaker-land contradicts --class %s; nothing was sent" % args.priority_class)
+    if getattr(args, "base", None) not in (None, "", "main"):
+        raise LaunchError("refused: --profile caretaker-land contradicts --base %s; nothing was sent" % args.base)
+    if getattr(args, "branch", None) not in (None, "", "main"):
+        raise LaunchError("refused: --profile caretaker-land contradicts --branch %s; nothing was sent" % args.branch)
+    if getattr(args, "no_child_landing", False):
+        raise LaunchError("refused: --profile caretaker-land contradicts --no-child-landing; nothing was sent")
+    given_dests = getattr(args, "child_landing_destinations", None)
+    if given_dests and list(given_dests) != ["refs/heads/main"]:
+        raise LaunchError("refused: --profile caretaker-land contradicts --child-landing-destination %s; nothing was sent" % ",".join(str(x) for x in given_dests))
+    if getattr(args, "brief_file", None) is not None or getattr(args, "brief_from_issue", False):
+        raise LaunchError("refused: --profile caretaker-land requires --snapshot-issue and contradicts --brief-file / --brief-from-issue; nothing was sent")
+    args.cloud = True
+    args.agent = "caretaker"
+    args.role = "caretaker"
+    args.priority_class = "production"
+    args.base = "main"
+    args.branch = "main"
+    args.snapshot_issue = True
+    args.child_landing_destinations = ["refs/heads/main"]
+
+
 def cmd_launch(args, runner, now, socket_call=None):
     """`_cmd_launch`, and a refusal of it (a LaunchError, or any exit but OK) tells the caller once (#1464); what it prints and returns is unchanged."""
     tee, real = _StderrTee(sys.stderr), sys.stderr
     sys.stderr = tee
     try:
+        apply_launch_profile(args)
         code = _cmd_launch(args, runner, now, socket_call)
     except LaunchError as err:
         sys.stderr = real
@@ -24258,6 +24291,7 @@ def add_core_parsers(sub):
     launch.add_argument("--no-commit", action="store_true", help="With --cloud (legacy pods only; refused on Floor): this pod is launched NOT to commit (a measure or a read). Implied by --role tester and --role reviewer on pods.")
     launch.add_argument("--pr-label", dest="pr_label", action="append", default=None, metavar="LABEL", help="With --cloud: a label the pull requests this pod opens get (repeatable); the launcher's reaper adds it to each pull request the pod recorded, and never creates a label")
     launch.add_argument("--child-landing-destination", dest="child_landing_destinations", action="append", default=None, metavar="REF", help="With --cloud and CW_FLOOR_EXEC_HTTP=1: allowed landing destination ref for delegated child work (repeatable)")
+    launch.add_argument("--no-child-landing", dest="no_child_landing", action="store_true", help="With --cloud and a delegating caretaker role: explicitly forbid delegated child landing (mutually exclusive with --child-landing-destination)")
     launch.add_argument("--max-children", dest="max_children", default=None, metavar="N", help="With --cloud: lower the role catalog delegation max_children cap (positive integer <= catalog value)")
     launch.add_argument("--child-role", dest="child_delegatable_roles", action="append", default=None, metavar="ROLE", help="With --cloud and CW_FLOOR_EXEC_HTTP=1: FleetKit catalog role name allowed for delegated child work (repeatable)")
     launch.add_argument("--mandate-id", dest="mandate_id", default=None, metavar="ID", help="With --cloud: opt this launch into workspec.v1 + compiled-Lean mandate governance (requires --mandate-version, --mandate-repo, and --issue; never falls back to legacy)")
@@ -24268,6 +24302,7 @@ def add_core_parsers(sub):
     launch.add_argument("--objective-check-timeout", dest="objective_check_timeout", type=int, default=300, metavar="SEC", help="With --cloud and --objective-check-cmd: timeout in seconds for the post-landing objective check (default 300)")
     launch.add_argument("--objective-check-red-evidence", dest="objective_check_red_evidence", default=None, metavar="REF", help="With --cloud and --objective-check-cmd: evidence reference proving the objective check was red once before coding")
     launch.add_argument("--persistent", action="store_true", help="With --cloud and --agent orchestrator: an always-on orchestrator (one StatefulSet, restart always, no hard or idle limit; only an explicit stop ends it, and its cost is unbounded in time). Refused for a worker or a --stack launch")
+    launch.add_argument("--profile", dest="profile", choices=("caretaker-land",), default=None, help="Apply a fixed launch profile without altering granted limits or rights (caretaker-land: --cloud --agent caretaker --role caretaker --class production --base main --branch main --snapshot-issue --child-landing-destination refs/heads/main)")
     pending = sub.add_parser("pending", help="What is pending for an agent, and why it waits or is held")
     pending.add_argument("name", help="The agent's fleet name")
     pending.add_argument("--json", action="store_true", help="Emit machine-readable JSON instead")

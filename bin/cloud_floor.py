@@ -748,6 +748,31 @@ def check_floor_admission(args, repo, brief, config):
             raise Refusal("refused: %s routes to Floor: role could not be resolved (%s); nothing was created" % (repo, err.code)) from None
         if _role_skips_land(role_def) and COMMISSION_FACTS_PROVIDER is None:
             raise Refusal("refused: %s routes to Floor: role %s writes to the repository without gated landing (coding work must enter Land); nothing was created" % (repo, scrub(role_name, 48)))
+        deleg = (role_def.get("authority") or {}).get("delegation") if isinstance(role_def, dict) else None
+        if isinstance(deleg, dict) and deleg.get("allowed") and (deleg.get("delegatable_roles") or []):
+            has_dest = bool(getattr(args, "child_landing_destinations", None))
+            no_land = bool(getattr(args, "no_child_landing", False))
+            if has_dest and no_land:
+                raise Refusal(
+                    "refused: %s --child-landing-destination and --no-child-landing contradict each other; nothing was created" % repo
+                )
+            if not has_dest and not no_land:
+                raise Refusal(
+                    "refused: %s delegating caretaker launch must specify either --child-landing-destination <ref> "
+                    "or --no-child-landing (or --profile caretaker-land); nothing was created" % repo
+                )
+            issue_val = getattr(args, "issue", None)
+            if (
+                str(role_name) == "caretaker"
+                and isinstance(issue_val, int)
+                and not isinstance(issue_val, bool)
+                and issue_val > 0
+                and not getattr(args, "snapshot_issue", False)
+            ):
+                raise Refusal(
+                    "refused: %s issue-backed caretaker launch requires --snapshot-issue "
+                    "(or --profile caretaker-land) so issue_body_sha is recorded; nothing was created" % repo
+                )
         return   # admitted via FleetKit role catalog without hardcoded platform role branches
     profile = verify_mode(args, brief) if agents_enabled() else None
     if profile in AGENT_MODES:
