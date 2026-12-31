@@ -106,10 +106,14 @@ The decision returns an explicit next step:
 - `surface_rejected_order` for a durably rejected order, which creates one visible duty
 
 An expired permission cannot create a new effect, but exact-key reconciliation remains available.
-A timeout or unreadable lookup is `unknown`, never `confirmed_absent`. The existing admission
-state rule is unchanged. Saved-order recovery compares identity and plan metadata with the graph
-revision stored on that order; the lifecycle of existing claims when the graph itself advances is
-left open for slice 1b.
+A timeout or unreadable lookup is `unknown`, never `confirmed_absent`. `confirmed_absent` while a
+new send is refused must create one visible recovery duty; it may not silently ask forever for an
+order nobody has permission to send. The existing admission state rule is unchanged. The local
+journal writes `transport_queued` **before** any recipient send, so the test expects send, crash,
+then lookup (not a second send).
+
+Saved-order recovery compares identity and plan metadata with the graph revision stored on that
+order; the lifecycle of existing claims when the graph itself advances is left open for slice 1b.
 
 ### 6. Results, ACK, and open duties
 
@@ -124,9 +128,14 @@ check is still saved as `failed` plus `proofSatisfied = true`. A result is not a
 so the result input has no `decisionClass`. Only broken identity/digest or an unknown state word is
 content-refused.
 
+The saved proof fact is immutable recovery data, not result identity. On a matching identity,
+recovery ACKs and returns the **stored** proof fact. A newly unavailable external check may not
+change that stored fact or block the return line. A later better check is separate landing evidence
+and may unlock a dependent, but never rewrites the saved result.
+
 A first call saves and never ACKs. A later persisted call may ACK any saved, bound result through
-the existing generation-fenced contiguous ACK rule. Only a saved result whose reported state is
-`done` **and** whose independent proof fact is true can unlock a dependent.
+the existing generation-fenced contiguous ACK rule. Only saved landing evidence whose reported
+state is `done` **and** whose independent proof fact is true can unlock a dependent.
 
 Open duties close by `dutyId`. Closing `dispatch_order` does not close `save_result` or `ack_receipt`
 for the same operation.
@@ -166,6 +175,7 @@ checked vector rather than a silent success.
 | Replay/result identity | replay and receipt/proof-content witnesses | `finding_07_replay_operation_content_conflicts`, `finding_07_saved_result_content_conflicts` |
 | C: expired `notSubmitted` key | `counterexample_C_expired_not_submitted_order_returns_lookup` | `finding_C_not_submitted_exact_order_looks_up_after_expiry` |
 | D: lookup-confirmed absence retry | `counterexample_D_confirmed_absent_retries_same_key_only_when_allowed` | `finding_D_confirmed_absent_resends_same_key` |
+| E: immutable stored proof fact | `recovery_acks_with_stored_proof_fact_when_new_check_is_unavailable` | `finding_E_recovery_uses_stored_proof_fact` |
 | Missing fields | Go kernel caller requires the parser refusal vector | `finding_09_missing_existing_order_refused` |
 | Typed decision and permitted claim | `counterexample_issue_10_*` witnesses | `finding_10_unknown_decision_class_refused`, `finding_10_claim_must_be_permitted` |
 | Duplicate operation id | `duplicate_operation_id_refused` | `duplicate_operation_id_refused` |
@@ -181,7 +191,7 @@ checked vector rather than a silent success.
 | Event id and sequence | string id plus monotonic sequence | journal transaction test | retry same text id with stale sequence |
 | Permission/authority/role | exact task, expiry, clock, and existing mandate rules | zero-order table and vectors | make assessor equal approver |
 | Saved order | exact stable-key content or explicit conflict/lookup | journal replay and process kill test | reuse key with a new operation id |
-| Result/receipt/ACK | save every bound result then ACK the exact ids | result vectors and process restart | change result digest after save |
+| Result/receipt/ACK | save every bound result, recover with its stored proof fact, then ACK exact ids | result vectors and process restart | make the fresh proof check worse without changing result identity |
 | Duty cursor | close by duty id | duty vector | close one sibling duty for an operation |
 | Kernel process | missing kernel is a construction failure | Go caller test | rename binary before start |
 | PostgreSQL | one transaction and unique claim/outbox keys | race, revision, and atomic projection tests | abort after event insert before commit |
@@ -241,9 +251,13 @@ server, paid call, or deployment.
 6. Implement stable-key outbox and receipts. Distinguish send from lookup at the recipient. Save
    the reported result state plus the independent proof fact before ACK, then confirm the cursor.
    After a crash, lookup an uncertain saved key unless the explicit last lookup is
-   `confirmed_absent` and every new-send check passes.
-7. Implement result save idempotently: the repeated crash call returns the stored result and does
-   not save again; journal evidence proves ACK follows the first save.
+   `confirmed_absent` and every new-send check passes. If `confirmed_absent` is paired with a
+   refused new send, open one visible recovery duty. Persist `transport_queued` before the
+   recipient send, never after it.
+7. Implement result save idempotently: the repeated crash call returns the stored result and its
+   stored proof fact, never rewrites either, and does not save again. A different proof fact on
+   the same identity reconciles to the stored row. Journal evidence proves ACK follows the first
+   save.
 8. Put crash points, markers, synthetic scenarios, and the long-lived test recipient in a separate
    test-only helper/build target. The delivered production command must contain no
    `run-test-scenario`, crash-point, or marker hooks; the red command-level test proves that.

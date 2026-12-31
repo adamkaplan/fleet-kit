@@ -157,7 +157,7 @@ func TestOrderReplayAndDigestConflict(t *testing.T) {
 	}
 }
 
-func TestSavedResultUsesStableReceiptKeyAndConflictsOnOtherContent(t *testing.T) {
+func TestSavedResultUsesStableReceiptKeyAndKeepsStoredProofFact(t *testing.T) {
 	store := postgresStore(t)
 	ctx := context.Background()
 	result := Result{
@@ -191,9 +191,12 @@ func TestSavedResultUsesStableReceiptKeyAndConflictsOnOtherContent(t *testing.T)
 	}
 	result.Digest = originalDigest
 	result.ProofSatisfied = true
-	_, err = store.SaveResult(ctx, result)
-	if !errors.Is(err, ErrResultConflict) {
-		t.Fatalf("changed proof fact error = %v, want ErrResultConflict", err)
+	stored, err := store.SaveResult(ctx, result)
+	if err != nil {
+		t.Fatalf("same identity with improved proof fact should reconcile: %v", err)
+	}
+	if !stored.Idempotent || stored.ProofSatisfied != first.ProofSatisfied {
+		t.Fatalf("same identity rewrote proof fact: first=%+v replay=%+v", first, stored)
 	}
 }
 

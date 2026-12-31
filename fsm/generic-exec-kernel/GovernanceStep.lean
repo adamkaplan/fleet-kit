@@ -469,15 +469,14 @@ def completionBindingValid (inp : ResultAckInput) : Bool :=
   inp.completionInput.evidenceSha256Valid &&
   inp.endState != .unknown
 
-def resultIdentityMatches (inp : ResultAckInput) (proofSatisfied : Bool) (res : SavedResult) : Bool :=
+def resultIdentityMatches (inp : ResultAckInput) (res : SavedResult) : Bool :=
   res.receiptId == inp.receiptId &&
   res.operationId == inp.operationId &&
   res.itemId == inp.itemId &&
   res.workId == inp.workId &&
   res.resultId == inp.resultId &&
   res.resultDigest == inp.resultDigest &&
-  res.endState == inp.endState &&
-  res.proofSatisfied == proofSatisfied
+  res.endState == inp.endState
 
 def receiptBound (inp : ResultAckInput) : Bool :=
   inp.receipt.receiptId == inp.receiptId &&
@@ -521,7 +520,7 @@ def decideResultAndAck (inp : ResultAckInput) : ResultAckDecision :=
               , errorCode := ""
               }
           | some res =>
-              if !resultIdentityMatches inp ownProofSatisfied res then
+              if !resultIdentityMatches inp res then
                 refuseResultAck "result_content_conflict" inp.ackInput.lastAckedSeq
               else
                 let ackDec := decideDeliveryAck inp.ackInput
@@ -531,7 +530,9 @@ def decideResultAndAck (inp : ResultAckInput) : ResultAckDecision :=
                   , idempotentAck := ackDec.idempotent
                   , newLastAckedSeq := ackDec.newLastAckedSeq
                   , terminalState := inp.endState.word
-                  , proofSatisfied := ownProofSatisfied
+                  -- Recovery returns the immutable proof fact stored with the result,
+                  -- not a newer/transient observation of external systems.
+                  , proofSatisfied := res.proofSatisfied
                   , errorCode := ""
                   }
                 else

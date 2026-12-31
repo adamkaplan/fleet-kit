@@ -3550,6 +3550,116 @@
         "operation_id": "operation-A",
         "work_id": "work-A"
       }
+    },
+    {
+      "id": "finding_E_recovery_uses_stored_proof_fact",
+      "method": "gov.step_result_ack",
+      "params": {
+        "holder": {
+          "holder_id": "holder-8",
+          "generation": 8,
+          "attested": true,
+          "lease_expires_epoch_s": 2000
+        },
+        "active_holder": {
+          "holder_id": "holder-8",
+          "generation": 8
+        },
+        "now_epoch_s": 1000,
+        "operation_id": "operation-A",
+        "receipt_id": "receipt-A",
+        "item_id": "A",
+        "work_id": "work-A",
+        "result_id": "result-A",
+        "result_digest": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "spec_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "end_state": "done",
+        "saved_order": {
+          "operation_id": "operation-A",
+          "idempotency_key": "idempotency-A",
+          "item_id": "A",
+          "goal": "goal-revision-1",
+          "commission": "commission-A",
+          "revision": "revision-1",
+          "plan_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "graph_revision": 1,
+          "spec_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "resolved_base": {
+            "item_id": "A",
+            "goal": "goal-revision-1",
+            "commission": "commission-A",
+            "revision": "revision-1",
+            "operation_id": "operation-A",
+            "spec_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "repo": "acme-org/widget-service",
+            "base_ref": "refs/heads/main",
+            "tip": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "ancestry": []
+          },
+          "submission_state": "admitted",
+          "work_id": "work-A"
+        },
+        "receipt": {
+          "receipt_id": "receipt-A",
+          "operation_id": "operation-A",
+          "item_id": "A",
+          "work_id": "work-A",
+          "result_id": "result-A"
+        },
+        "existing_result": {
+          "receipt_id": "receipt-A",
+          "operation_id": "operation-A",
+          "item_id": "A",
+          "work_id": "work-A",
+          "result_id": "result-A",
+          "result_digest": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          "end_state": "done",
+          "proof_satisfied": true
+        },
+        "completion_input": {
+          "proof_requirement": "landed_commit",
+          "require_task_output": true,
+          "classification": "failed_execution",
+          "exit_code": 1,
+          "binding_valid": true,
+          "evidence_sha256_valid": true,
+          "fresh_artifact_count": 0,
+          "noop_reason_non_empty": false,
+          "verdict_verified": false,
+          "landed_verified": false,
+          "landing_dest_exact": false,
+          "resolved_rev_non_empty": false,
+          "work_cancelling_or_cancelled": false
+        },
+        "ack_input": {
+          "receipt_supervisor": "supervisor-1",
+          "receipt_supervisor_gen": 3,
+          "active_supervisor_gen": 3,
+          "receipt_seq": 1,
+          "receipt_result_id": "result-A",
+          "receipt_work_id": "work-A",
+          "last_acked_seq": 0,
+          "committed_result_id": "result-A",
+          "committed_work_id": "work-A",
+          "committed_disposition": "accepted",
+          "event": "supervisor_ack",
+          "ack_supervisor": "supervisor-1",
+          "ack_gen": 3,
+          "ack_seq": 1,
+          "ack_result_id": "result-A",
+          "ack_work_id": "work-A",
+          "disposition": "accepted"
+        }
+      },
+      "expected": {
+        "save_result": false,
+        "allow_ack": true,
+        "idempotent_ack": false,
+        "new_last_acked_seq": 1,
+        "terminal_state": "done",
+        "proof_satisfied": true,
+        "error_code": ""
+      }
     }
   ]
 }

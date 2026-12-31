@@ -589,18 +589,26 @@ theorem done_result_requires_save_then_ack :
     let first := decideResultAndAck resultA
     let second := decideResultAndAck { resultA with existingResult := some savedResultA }
     first.saveResult = true ∧ first.allowAck = false ∧ first.proofSatisfied = true ∧
-      second.saveResult = false ∧ second.allowAck = true :=
-  ⟨rfl, rfl, rfl, rfl, rfl⟩
+      second.saveResult = false ∧ second.allowAck = true ∧ second.proofSatisfied = true :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- Review E: recovery uses the proof fact stored with the result, not a new external observation. -/
+theorem recovery_acks_with_stored_proof_fact_when_new_check_is_unavailable :
+    let degradedRecovery : ResultAckInput := { resultA with
+      completionInput := failedCompletion
+      existingResult := some savedResultA
+    }
+    let d := decideResultAndAck degradedRecovery
+    d.saveResult = false ∧ d.allowAck = true ∧ d.errorCode = "" ∧ d.proofSatisfied = true :=
+  ⟨rfl, rfl, rfl, rfl⟩
 
 /-- Review point 7: receipt/result key bindings cannot be substituted. -/
 theorem counterexample_issue_07_result_and_receipt_must_match_operation_work_and_result :
     (decideResultAndAck { resultA with receipt := { receiptA with operationId := "operation-old" } }).errorCode =
       "receipt_binding_mismatch" ∧
     (decideResultAndAck { resultA with existingResult := some { savedResultA with resultDigest := "0" } }).errorCode =
-      "result_content_conflict" ∧
-    (decideResultAndAck { resultA with existingResult := some { savedResultA with proofSatisfied := false } }).errorCode =
       "result_content_conflict" :=
-  ⟨rfl, rfl, rfl⟩
+  ⟨rfl, rfl⟩
 
 def openDispatchDuty : Duty := {
   dutyId := "duty-dispatch-A"
