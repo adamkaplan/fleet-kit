@@ -2664,16 +2664,34 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
                     "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-1",
                     "CW_FLOOR_EXEC_CALLER_ID": "caller-1",
                 }
+                submitted_specs = []
+                class _CapTransport:
+                    def prepare_admission(self, spec):
+                        return {"spec": spec}
+                    def submit_admission(self, spec, prepared=None):
+                        submitted_specs.append(spec)
+                        return {"outcome": "queued", "work_id": "wrk_prof_42"}
+
                 with mock.patch.dict(os.environ, q_env, clear=False), \
                      mock.patch.object(self.cf, "COMMISSION_FACTS_PROVIDER", None), \
                      mock.patch.dict(self.cf.D["H"], {"build_engine": lambda *a, **k: (fake_eng, state, cfg), "uses_spire_land": lambda *a, **k: True, "state_dir_path": lambda: state}), \
+                     mock.patch.object(self.cf, "env_of", return_value=q_env), \
+                     mock.patch.object(self.cf, "_read_floor_settings_copy", return_value=q_env), \
+                     mock.patch.object(self.cf, "_exec_supervisor_identity", return_value=("acme-owner", "sup-1")), \
                      mock.patch.object(self.cf, "_fetch_github_issue_snapshot", return_value=("Order #42", issue_body, [], "2026-12-31T08:00:00Z")), \
                      mock.patch.object(self.cf, "_snapshot_owner_logins", return_value=["owner"]), \
-                     mock.patch.object(self.cf, "build_exec_transport", return_value=mock.MagicMock(
-                         submit=lambda spec, **kw: {"work_id": "wrk_prof_42", "state": "queued", "session_id": "ses_prof_42"},
-                     )):
+                     mock.patch.object(self.cf, "check_priority_tier", return_value="production"), \
+                     mock.patch("fleetkit.exec_client.floor_adapter.build_exec_transport", return_value=_CapTransport()), \
+                     mock.patch.object(self.cw, "check_allowed", return_value=None), \
+                     mock.patch.object(self.cw, "_audit", return_value=None), \
+                     mock.patch.object(self.cw, "_registry_note", return_value=None), \
+                     mock.patch.object(self.cf, "switchboard_authority", return_value="local"):
                     rc = self.cf.launch_floor(a_prof, subprocess.run, lambda: 4000.0, lambda s: None, "acme-org/widget-service", "main", None)
                 self.assertEqual(rc, 0)
+                self.assertEqual(len(submitted_specs), 1)
+                sub_cc = submitted_specs[0]["authority"]["delegation"]["child_ceiling"]
+                self.assertEqual(sub_cc["allowed_landing_destinations"], ["refs/heads/main"])
+                self.assertEqual(sub_cc["landing_policy"], "main_gated")
                 rec = json.loads((state / "cloud" / "widget-42-ct.json").read_text())
                 self.assertEqual(rec["issue_body_sha"], expected_sha)
                 self.assertTrue(rec["post_results_to_issue"])
