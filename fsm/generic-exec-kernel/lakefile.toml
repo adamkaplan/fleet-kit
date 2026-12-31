@@ -1,12 +1,21 @@
 name = "generic-exec-kernel"
 version = "0.1.0"
-defaultTargets = ["GenericExecKernel", "MandateGovernance", "fleet-generic-exec-kernel"]
+defaultTargets = ["GenericExecKernel", "MandateGovernance", "GovernanceGraph", "GovernanceStep", "GovernanceProofs", "fleet-generic-exec-kernel"]
 
 [[lean_lib]]
 name = "GenericExecKernel"
 
 [[lean_lib]]
 name = "MandateGovernance"
+
+[[lean_lib]]
+name = "GovernanceGraph"
+
+[[lean_lib]]
+name = "GovernanceStep"
+
+[[lean_lib]]
+name = "GovernanceProofs"
 
 [[lean_exe]]
 name = "fleet-generic-exec-kernel"
