@@ -14098,10 +14098,11 @@ def concise_status(report, now):
         spec = importlib.util.spec_from_file_location("status_render", path)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        rows, mtimes = mod.collect_files(state_dir_path())
+        rows, mtimes, floor_problems, cloud_rows = mod.collect_status_state(state_dir_path())
         seen = [e["observation"] for e in ((report.get("agents") or {}).get("list") or []) if e.get("observation")]
         local = [o for o in seen if (o.get("fleet") or {}).get("role") != "caretaker" and not o.get("headless")]
-        return mod.render_status({"agents": seen, "floor_rows": rows, "now": now(), "mtimes": mtimes, "local_operators": len(local),
+        return mod.render_status({"agents": seen, "floor_rows": rows, "cloud_rows": cloud_rows, "floor_problems": floor_problems,
+                                  "now": now(), "mtimes": mtimes, "local_operators": len(local),
                                   "relay": probe_relay(state_dir_path(), mtimes, now()), "decisions": report.get("decisions")})
     except Exception as err:   # the legacy report is the fallback, and it is never silent: the cause goes to stderr
         print("%s: status: the concise output failed (%s: %s); printing the full report" % (PROG, type(err).__name__, _one_line(str(err), 160)), file=sys.stderr)

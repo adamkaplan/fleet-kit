@@ -166,6 +166,99 @@ class TestStatusRender(unittest.TestCase):
         self.assertIn("floor-live", mtimes)
         self.assertNotIn("relay", mtimes)
 
+    def test_unreadable_sources_or_floor_problems_print_unknown_not_none(self):
+        """RED on main: unreadable sources or floor-live problems must print 'unknown', never 'none'."""
+        text_err = sr.render_status({
+            "agents": [],
+            "floor_rows": [],
+            "now": 1000.0,
+            "mtimes": {"relay": 990.0, "floor-live": 995.0},
+            "decisions": {"by_tier": {}, "count": 0, "errors": 3, "stale": False},
+        })
+        ct_block, rest = text_err.split("Active Cloud Workers")
+        wk_block, _ = rest.split("Relay & Local Health")
+        self.assertIn("unknown", ct_block)
+        self.assertNotIn("  none", ct_block)
+        self.assertIn("unknown", wk_block)
+        self.assertNotIn("  none", wk_block)
+
+        text_prob = sr.render_status({
+            "agents": [],
+            "floor_rows": [],
+            "floor_problems": ["floor-live.json unreadable (JSONDecodeError)"],
+            "now": 1000.0,
+            "mtimes": {"relay": 990.0},
+            "decisions": {"by_tier": {}, "count": 0, "errors": 0, "stale": False},
+        })
+        ct_p, rest_p = text_prob.split("Active Cloud Workers")
+        wk_p, _ = rest_p.split("Relay & Local Health")
+        self.assertIn("unknown", ct_p)
+        self.assertNotIn("  none", ct_p)
+        self.assertIn("unknown", wk_p)
+        self.assertNotIn("  none", wk_p)
+
+    def test_running_cloud_caretaker_and_worker_records_appear_when_floor_live_empty(self):
+        """RED on main: active queue-transport Caretaker & worker records in state_dir/cloud/ appear even if floor-live.json is empty."""
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "floor-live.json").write_text(json.dumps({"sessions": []}))
+            cloud = Path(d) / "cloud"
+            cloud.mkdir()
+            (cloud / "ct-widget-14.json").write_text(json.dumps({
+                "agent": "caretaker",
+                "mode": "orchestrator",
+                "repo": "acme-org/widget-service",
+                "session": "ses_ct_14",
+                "work_id": "wrk_ct_14",
+                "exec_transport": "queue",
+                "hard_deadline": "2099-01-01T00:00:00Z",
+                "ended_at": None,
+            }))
+            (cloud / "wk-widget-14.json").write_text(json.dumps({
+                "agent": "coder",
+                "repo": "acme-org/widget-service",
+                "session": "ses_wk_14",
+                "work_id": "wrk_wk_14",
+                "exec_transport": "queue",
+                "hard_deadline": "2099-01-01T00:00:00Z",
+                "ended_at": None,
+            }))
+            # Ended and expired records must NOT appear as active
+            (cloud / "ct-ended.json").write_text(json.dumps({
+                "agent": "caretaker",
+                "mode": "orchestrator",
+                "repo": "acme-org/widget-service",
+                "session": "ses_old",
+                "hard_deadline": "2099-01-01T00:00:00Z",
+                "ended_at": "2026-01-01T00:00:00Z",
+            }))
+            (cloud / "ct-expired.json").write_text(json.dumps({
+                "agent": "caretaker",
+                "mode": "orchestrator",
+                "repo": "acme-org/widget-service",
+                "session": "ses_exp",
+                "hard_deadline": "2020-01-01T00:00:00Z",
+                "ended_at": None,
+            }))
+            rows, mtimes, problems, cloud_rows = sr.collect_status_state(d)
+        text = sr.render_status({
+            "agents": [],
+            "floor_rows": rows,
+            "cloud_rows": cloud_rows,
+            "floor_problems": problems,
+            "now": 1800000000.0,
+            "mtimes": mtimes,
+            "decisions": {"by_tier": {}, "count": 0, "errors": 0, "stale": False},
+        })
+        ct_block, rest = text.split("Active Cloud Workers")
+        wk_block, _ = rest.split("Relay & Local Health")
+        self.assertIn("ct-widget-14", ct_block)
+        self.assertNotIn("ct-ended", ct_block)
+        self.assertNotIn("ct-expired", ct_block)
+        self.assertIn("wk-widget-14", wk_block)
+        self.assertNotIn("ct-widget-14", wk_block)
+
 
 class TestStatusVerbose(unittest.TestCase):
     @classmethod
