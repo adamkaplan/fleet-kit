@@ -256,6 +256,148 @@ class TestStatusRender(unittest.TestCase):
         self.assertIn("unknown", wk_block)
         self.assertNotIn("  none", wk_block)
 
+    def test_reconcile_closes_finished_cloud_records_from_stored_results_and_marks_not_live(self):
+        """RED on main: accepted final results in exec-delivered-results.json close open cloud/*.json records
+        idempotently (writing ended_at/state/floor_state/result_id) and cloud_record_live returns False for them."""
+        import json
+        import tempfile
+        from fleetkit.switchboard import heavy_budget as hb
+
+        cf_spec = importlib.util.spec_from_file_location("cloud_floor_close_test", REPO / "bin" / "cloud_floor.py")
+        cf = importlib.util.module_from_spec(cf_spec)
+        cf_spec.loader.exec_module(cf)
+        cf.D = {"parse_bounded": json.loads}
+
+        with tempfile.TemporaryDirectory() as d:
+            cloud = Path(d) / "cloud"
+            cloud.mkdir()
+            (cloud / "ct-done-12.json").write_text(json.dumps({
+                "agent": "caretaker",
+                "mode": "orchestrator",
+                "repo": "acme-org/widget-service",
+                "session": "ses_done_12",
+                "work_id": "wrk_done_12",
+                "exec_transport": "queue",
+                "hard_deadline": "2099-01-01T00:00:00Z",
+            }))
+            (cloud / "ct-still-live-17.json").write_text(json.dumps({
+                "agent": "caretaker",
+                "mode": "orchestrator",
+                "repo": "acme-org/widget-service",
+                "session": "ses_live_17",
+                "work_id": "wrk_live_17",
+                "exec_transport": "queue",
+                "hard_deadline": "2099-01-01T00:00:00Z",
+            }))
+            # Reused worker name whose new launch has no work_id yet must NOT be closed by an old run's receipt
+            (cloud / "ct-reused-name.json").write_text(json.dumps({
+                "agent": "caretaker",
+                "mode": "orchestrator",
+                "repo": "acme-org/widget-service",
+                "session": "ses_reused_new",
+                "work_id": "",
+                "exec_idempotency_key": "c-reused-new",
+                "exec_transport": "queue",
+                "hard_deadline": "2099-01-01T00:00:00Z",
+            }))
+            # Record with empty work_id but matching exec_idempotency_key IS closed by reconcile
+            (cloud / "ct-idem-only.json").write_text(json.dumps({
+                "agent": "caretaker",
+                "mode": "orchestrator",
+                "repo": "acme-org/widget-service",
+                "session": "ses_idem_only",
+                "work_id": "",
+                "exec_idempotency_key": "c-idem-only-1",
+                "exec_transport": "queue",
+                "hard_deadline": "2099-01-01T00:00:00Z",
+            }))
+            (Path(d) / "exec-delivered-results.json").write_text(json.dumps({
+                "delivered": {
+                    "res_done_12": {
+                        "worker": "ct-done-12",
+                        "work_id": "wrk_done_12",
+                        "status": "done",
+                        "disposition": "accepted",
+                        "notice_sent": True,
+                        "delivered_at": 1798674619,
+                    },
+                    "res_idem_only": {
+                        "worker": "ct-idem-only",
+                        "work_id": "wrk_idem_only",
+                        "idempotency_key": "c-idem-only-1",
+                        "status": "done",
+                        "disposition": "accepted",
+                        "notice_sent": True,
+                        "delivered_at": 1798674610,
+                    },
+                    "res_reused_old": {
+                        "worker": "ct-reused-name",
+                        "work_id": "wrk_reused_old",
+                        "idempotency_key": "c-reused-old",
+                        "status": "done",
+                        "disposition": "accepted",
+                        "notice_sent": True,
+                        "delivered_at": 1798674000,
+                    },
+                    # Objective check result must NOT close the still-live parent record
+                    "res_oc_17": {
+                        "worker": "ct-still-live-17",
+                        "work_id": "wrk_live_17:objective_check",
+                        "status": "done",
+                        "disposition": "accepted",
+                        "notice_sent": True,
+                        "delivered_at": 1798674620,
+                    },
+                },
+            }))
+            closed1 = cf.reconcile_closed_cloud_records(d)
+            closed2 = cf.reconcile_closed_cloud_records(d)
+            self.assertEqual(closed1, 2)
+            self.assertEqual(closed2, 0)  # idempotent on restart / repeat tick
+
+            rec_done = json.loads((cloud / "ct-done-12.json").read_text())
+            rec_idem = json.loads((cloud / "ct-idem-only.json").read_text())
+            rec_live = json.loads((cloud / "ct-still-live-17.json").read_text())
+            rec_reused = json.loads((cloud / "ct-reused-name.json").read_text())
+            self.assertEqual(rec_done["state"], "done")
+            self.assertEqual(rec_done["floor_state"], "done")
+            self.assertEqual(rec_done["result_id"], "res_done_12")
+            self.assertTrue(rec_done.get("ended_at"))
+            self.assertEqual(rec_idem["work_id"], "wrk_idem_only")
+            self.assertTrue(rec_idem.get("ended_at"))
+            self.assertIsNone(rec_live.get("ended_at"))
+            self.assertIsNone(rec_reused.get("ended_at"))
+
+            # Direct deliver_fn path: old result arriving after a new launch with the same name must NOT close the new record
+            self.assertFalse(cf._close_cloud_record_from_result(
+                d, "ct-reused-name", work_id="wrk_reused_old", idempotency_key="c-reused-old",
+                status="done", result_id="res_reused_old", ended_at_epoch=1798674000,
+            ))
+            self.assertIsNone(json.loads((cloud / "ct-reused-name.json").read_text()).get("ended_at"))
+
+            # A failing reconcile must never stop exec_supervisor_tick
+            orig_rec = cf.reconcile_closed_cloud_records
+            cf.reconcile_closed_cloud_records = lambda _sd: (_ for _ in ()).throw(RuntimeError("boom"))
+            try:
+                tick_res = cf.exec_supervisor_tick(d, engine=None, env={})
+                self.assertIsInstance(tick_res, dict)
+            finally:
+                cf.reconcile_closed_cloud_records = orig_rec
+
+            # cloud_record_live must treat the closed record as NOT live (stops false quiet/lost-worker notices)
+            self.assertFalse(hb.cloud_record_live(rec_done, "ct-done-12", set(), {}, 1798675000.0))
+            self.assertTrue(hb.cloud_record_live(rec_live, "ct-still-live-17", set(), {}, 1798675000.0))
+
+            # status_render must drop ct-done-12 and keep ct-still-live-17
+            (Path(d) / "floor-live.json").write_text(json.dumps({"sessions": []}))
+            rows, mtimes, problems, cloud_rows = sr.collect_status_state(d)
+            text = sr.render_status({
+                "agents": [], "floor_rows": rows, "cloud_rows": cloud_rows, "floor_problems": problems,
+                "now": 1798675000.0, "mtimes": mtimes, "decisions": {"by_tier": {}, "count": 0, "errors": 0},
+            })
+            self.assertNotIn("ct-done-12", text)
+            self.assertIn("ct-still-live-17", text)
+
 
 class TestStatusVerbose(unittest.TestCase):
     @classmethod
