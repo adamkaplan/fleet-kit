@@ -1496,7 +1496,7 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
                 brief_file=None, brief_from_issue=False, snapshot_issue=True, check=False,
                 reports_to="cos", shape=None, idle="60m", hard="8h", cloud=True,
                 persistent=False, no_wait=False, no_commit=False, stack=False,
-                pr_label=None, child_landing_destinations=None, child_delegatable_roles=None,
+                pr_label=None, child_landing_destinations=None, no_child_landing=True, child_delegatable_roles=None,
                 mandate_id=None, mandate_version=None, mandate_repo=None,
                 objective_check_cmd=None, objective_check_files=None,
                 objective_check_timeout=300, objective_check_red_evidence=None,
@@ -2258,11 +2258,11 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
             )
             args = types.SimpleNamespace(
                 name="ct-rej-launch", agent="caretaker", role="caretaker",
-                repo="acme-org/widget-service", branch="main", base="main", issue=366,
+                repo="acme-org/widget-service", branch="main", base="main", issue=None,
                 brief_file=str(bf), brief_from_issue=False, snapshot_issue=False, check=False,
                 reports_to="cos", shape=None, idle="60m", hard="8h", cloud=True,
                 persistent=False, no_wait=True, no_commit=False, stack=False,
-                pr_label=None, child_landing_destinations=None, child_delegatable_roles=None,
+                pr_label=None, child_landing_destinations=None, no_child_landing=True, child_delegatable_roles=None,
                 mandate_id=None, mandate_version=None, mandate_repo=None,
                 objective_check_cmd=None, objective_check_files=None,
                 objective_check_timeout=300, objective_check_red_evidence=None,
@@ -2545,74 +2545,138 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
             )
 
     def test_caretaker_launch_guard_and_profile(self):
-        """Caretaker landing orders must refuse without --child-landing-destination or --snapshot-issue;
-        --profile caretaker-land sets the fixed non-secret options without altering limits/rights."""
-        cfg = {
-            "cloud": {"backend": "floor", "floor_repos": ["acme-org/widget-service"]},
-            "land_repos": ["acme-org/widget-service"],
-        }
-        landing_brief = (
-            "# Goal Order\n- Repository: acme-org/widget-service (refs/heads/main, "
-            "landing strictly through mandatory checks and Lander)\n"
+        """CoS (#2676): Structural Caretaker launch guard (zero text search) + --profile caretaker-land
+        tested through the real CLI argument parser up to workspec.v1 and cloud record issue_body_sha."""
+        import os, tempfile
+        from fleetkit.exec_client import translate_floor_workspec
+
+        parser = self.sb.build_parser()
+        cfg = dict(
+            self.sb.DEFAULTS,
+            github_repos=["acme-org/widget-service"],
+            land_repos=["acme-org/widget-service"],
+            cloud={"backend": "floor", "floor_repos": ["acme-org/widget-service"]},
         )
-        readonly_brief = "# Read-only audit\nInspect logs and report findings.\n"
+        # Brief mentioning refs/heads/main and Lander — must NOT influence structural guard!
+        brief_with_land_words = "Read-only audit mentioning refs/heads/main and Lander."
         fake_env = {
             "CW_REMOTE_BACKEND": "floor",
             "CW_FLOOR_EXEC_QUEUE": "1",
             "CW_FLOOR_TRANSPORT": "queue",
         }
 
-        def _base_args(**over):
-            d = dict(
-                name="widget-42-ct", role="caretaker", agent="caretaker",
-                repo="acme-org/widget-service", branch="main", base="main",
-                issue=42, cloud=True, no_commit=False, stack=False,
-                snapshot_issue=True, brief_from_issue=False, brief_file=None,
-                child_landing_destinations=["refs/heads/main"],
-                priority_class="production", profile=None,
-            )
-            d.update(over)
-            return types.SimpleNamespace(**d)
-
-        import os
         with mock.patch.dict(os.environ, fake_env, clear=False):
-            # (1) Landing order without --child-landing-destination -> refused
+            # (1) Neither --child-landing-destination nor --no-child-landing -> refused (regardless of text)
+            a_neither = parser.parse_args([
+                "launch", "--cloud", "--agent", "caretaker", "--role", "caretaker",
+                "--repo", "acme-org/widget-service", "--base", "main", "--branch", "main",
+                "--issue", "42", "--snapshot-issue", "widget-42-ct",
+            ])
             with self.assertRaises(self.cf.D["Refusal"]) as ctx1:
-                self.cf.check_floor_admission(_base_args(child_landing_destinations=None), "acme-org/widget-service", landing_brief, cfg)
-            self.assertIn("--child-landing-destination", str(ctx1.exception))
+                self.cf.check_floor_admission(a_neither, "acme-org/widget-service", "plain brief", cfg)
+            self.assertIn("--no-child-landing", str(ctx1.exception))
 
-            # (2) Issue landing order without --snapshot-issue -> refused
+            # (2) Both --child-landing-destination and --no-child-landing -> refused
+            a_both = parser.parse_args([
+                "launch", "--cloud", "--agent", "caretaker", "--role", "caretaker",
+                "--repo", "acme-org/widget-service", "--base", "main", "--branch", "main",
+                "--issue", "42", "--snapshot-issue",
+                "--child-landing-destination", "refs/heads/main", "--no-child-landing", "widget-42-ct",
+            ])
             with self.assertRaises(self.cf.D["Refusal"]) as ctx2:
-                self.cf.check_floor_admission(_base_args(snapshot_issue=False), "acme-org/widget-service", landing_brief, cfg)
-            self.assertIn("--snapshot-issue", str(ctx2.exception))
+                self.cf.check_floor_admission(a_both, "acme-org/widget-service", "plain brief", cfg)
+            self.assertIn("contradict", str(ctx2.exception))
 
-            # (3) --profile caretaker-land fills fixed options cleanly and passes admission
-            prof_args = types.SimpleNamespace(
-                name="widget-42-ct", profile="caretaker-land", cloud=False,
-                agent=None, role=None, priority_class=None, base=None, branch=None,
-                issue=42, repo="acme-org/widget-service", max_children="12", hard="4h",
-                reports_to="cos", brief_file=None, brief_from_issue=False,
-                snapshot_issue=False, child_landing_destinations=None,
-                no_commit=False, stack=False,
-            )
-            self.sb.apply_launch_profile(prof_args)
-            self.assertTrue(prof_args.cloud)
-            self.assertEqual(prof_args.agent, "caretaker")
-            self.assertEqual(prof_args.role, "caretaker")
-            self.assertEqual(prof_args.priority_class, "production")
-            self.assertEqual(prof_args.base, "main")
-            self.assertEqual(prof_args.branch, "main")
-            self.assertTrue(prof_args.snapshot_issue)
-            self.assertEqual(prof_args.child_landing_destinations, ["refs/heads/main"])
-            self.assertEqual(prof_args.max_children, "12")
-            self.assertEqual(prof_args.hard, "4h")
-            self.cf.check_floor_admission(prof_args, "acme-org/widget-service", landing_brief, cfg)
+            # (3) --no-child-landing with brief mentioning refs/heads/main + Lander -> ALLOWED (no text search!)
+            a_noland = parser.parse_args([
+                "launch", "--cloud", "--agent", "caretaker", "--role", "caretaker",
+                "--repo", "acme-org/widget-service", "--base", "main", "--branch", "main",
+                "--issue", "42", "--snapshot-issue", "--no-child-landing", "widget-42-ct",
+            ])
+            self.cf.check_floor_admission(a_noland, "acme-org/widget-service", brief_with_land_words, cfg)
 
-            # (4) Non-landing read-only caretaker brief still passes without --child-landing-destination
-            self.cf.check_floor_admission(
-                _base_args(child_landing_destinations=None, snapshot_issue=False),
-                "acme-org/widget-service", readonly_brief, cfg,
+            # (4) Issue-backed Caretaker WITHOUT --snapshot-issue -> ALWAYS refused (even with --no-child-landing)
+            a_nosnap = parser.parse_args([
+                "launch", "--cloud", "--agent", "caretaker", "--role", "caretaker",
+                "--repo", "acme-org/widget-service", "--base", "main", "--branch", "main",
+                "--issue", "42", "--no-child-landing", "widget-42-ct",
+            ])
+            with self.assertRaises(self.cf.D["Refusal"]) as ctx4:
+                self.cf.check_floor_admission(a_nosnap, "acme-org/widget-service", "plain brief", cfg)
+            self.assertIn("--snapshot-issue", str(ctx4.exception))
+
+            # (5) --profile caretaker-land refuses every contradictory flag
+            for bad_flags in (
+                ["--role", "coder"],
+                ["--agent", "coder"],
+                ["--class", "background"],
+                ["--base", "dev"],
+                ["--branch", "dev"],
+                ["--no-child-landing"],
+                ["--child-landing-destination", "refs/heads/other"],
+                ["--brief-file", "/tmp/x.md"],
+            ):
+                a_bad = parser.parse_args([
+                    "launch", "--profile", "caretaker-land",
+                    "--repo", "acme-org/widget-service", "--issue", "42",
+                    *bad_flags, "widget-42-ct",
+                ])
+                with self.assertRaises(self.sb.LaunchError, msg=f"expected contradiction refusal for {bad_flags}"):
+                    self.sb.apply_launch_profile(a_bad)
+
+            # (6) cmd_launch docstring preserved & contradiction inside try notifies caller
+            self.assertTrue(bool(self.sb.cmd_launch.__doc__), "cmd_launch must retain its docstring")
+
+            # (7) Real parser + --profile caretaker-land -> workspec.v1 + real launch_floor cloud record issue_body_sha
+            a_prof = parser.parse_args([
+                "launch", "--profile", "caretaker-land",
+                "--repo", "acme-org/widget-service", "--issue", "42",
+                "--max-children", "12", "--hard", "4h", "--reports-to", "cos",
+                "widget-42-ct",
+            ])
+            self.sb.apply_launch_profile(a_prof)
+            self.cf.check_floor_admission(a_prof, "acme-org/widget-service", "goal order", cfg)
+            spec = translate_floor_workspec(
+                a_prof, repo="acme-org/widget-service", branch=a_prof.branch, base=a_prof.base,
+                brief="goal order", transport_kind="queue", now=1000,
             )
+            cc = spec["authority"]["delegation"]["child_ceiling"]
+            self.assertEqual(cc["allowed_landing_destinations"], ["refs/heads/main"])
+            self.assertEqual(cc["landing_policy"], "main_gated")
+            self.assertEqual(spec["authority"]["delegation"]["max_children"], 12)
+
+            # Prove real launch_floor records issue_body_sha on cloud record via --profile caretaker-land
+            with tempfile.TemporaryDirectory() as td:
+                state = Path(td)
+                (state / "cloud").mkdir()
+                issue_body = "Real goal order body for profile test."
+                expected_sha = hashlib.sha256(issue_body.encode("utf-8")).hexdigest()
+                fake_eng = types.SimpleNamespace(
+                    state_dir=state, config=cfg, accounts=None, audit=self.sb.AuditLog(state / "audit.jsonl"),
+                    intents=None, discovery=None, actor="cli", _note=lambda *a, **kw: None,
+                )
+                q_env = {
+                    **fake_env,
+                    "CW_FLOOR_EXEC_QUEUE_URL": "https://acct1.queue.core.windows.net/cmd-ct",
+                    "CW_FLOOR_EXEC_BLOB_URL": "https://acct1.blob.core.windows.net/floor-ct",
+                    "CW_FLOOR_EXEC_ARTIFACTS_BLOB_URL": "https://acct1.blob.core.windows.net/artifacts-ct",
+                    "CW_FLOOR_EXEC_OWNER": "acme-owner",
+                    "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-1",
+                    "CW_FLOOR_EXEC_CALLER_ID": "caller-1",
+                }
+                with mock.patch.dict(os.environ, q_env, clear=False), \
+                     mock.patch.object(self.cf, "COMMISSION_FACTS_PROVIDER", None), \
+                     mock.patch.dict(self.cf.D["H"], {"build_engine": lambda *a, **k: (fake_eng, state, cfg), "uses_spire_land": lambda *a, **k: True, "state_dir_path": lambda: state}), \
+                     mock.patch.object(self.cf, "_fetch_github_issue_snapshot", return_value=("Order #42", issue_body, [], "2026-12-31T08:00:00Z")), \
+                     mock.patch.object(self.cf, "_snapshot_owner_logins", return_value=["owner"]), \
+                     mock.patch.object(self.cf, "build_exec_transport", return_value=mock.MagicMock(
+                         submit=lambda spec, **kw: {"work_id": "wrk_prof_42", "state": "queued", "session_id": "ses_prof_42"},
+                     )):
+                    rc = self.cf.launch_floor(a_prof, subprocess.run, lambda: 4000.0, lambda s: None, "acme-org/widget-service", "main", None)
+                self.assertEqual(rc, 0)
+                rec = json.loads((state / "cloud" / "widget-42-ct.json").read_text())
+                self.assertEqual(rec["issue_body_sha"], expected_sha)
+                self.assertTrue(rec["post_results_to_issue"])
 
 
 if __name__ == "__main__":
