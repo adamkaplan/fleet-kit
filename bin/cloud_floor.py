@@ -7378,7 +7378,12 @@ class ExecSupervisorRunner:
             )
             local_role = str((record or {}).get("exec_role") or "")
             bundle_result = local_role == "bundle-coder"
-            if str(rcpt.get("terminal_state") or "") == "done" and names_bundle_candidate and not local_role:
+            if (
+                str(rcpt.get("terminal_state") or "") == "done"
+                and names_bundle_candidate
+                and proof_obj.get("requirement") == "turn_evidence"
+                and not local_role
+            ):
                 bundle_role_unavailable = True
             if bundle_result and str(rcpt.get("terminal_state") or "") == "done":
                 if proof_obj.get("requirement") != "turn_evidence" or proof_obj.get("satisfied") is not True:

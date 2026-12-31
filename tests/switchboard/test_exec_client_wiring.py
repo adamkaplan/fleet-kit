@@ -701,12 +701,41 @@ class TestExecClientWiring(Base):
         self.assertEqual(record["exec_role"], "bundle-coder")
         self.assertEqual(record["exec_transport"], "queue")
         spec_cache = json.loads((self.state / "exec-spec-cache.json").read_text(encoding="utf-8"))
-        self.assertTrue(any(
-            str(entry.get("work_id") or "") == record["work_id"]
+        matching = [
+            entry for entry in spec_cache["specs"].values()
+            if str(entry.get("work_id") or "") == record["work_id"]
             and isinstance(entry.get("launch_meta"), dict)
             and entry["launch_meta"].get("exec_role") == "bundle-coder"
-            for entry in spec_cache["specs"].values()
-        ))
+        ]
+        self.assertEqual(len(matching), 1)
+        expected_fingerprint = self.floor._raw_caller_fingerprint(
+            REPO_NAME,
+            "work/fk-2589-bqueue",
+            "main",
+            "bundle-coder",
+            self.brief,
+            False,
+            7200,
+            issue=2589,
+            reports_to="lane-alpha",
+            deliver_bundle=True,
+        )
+        self.assertEqual(matching[0]["caller_fingerprint"], expected_fingerprint)
+        self.assertNotEqual(
+            matching[0]["caller_fingerprint"],
+            self.floor._raw_caller_fingerprint(
+                REPO_NAME,
+                "work/fk-2589-bqueue",
+                "main",
+                "bundle-coder",
+                self.brief,
+                False,
+                7200,
+                issue=2589,
+                reports_to="lane-alpha",
+                deliver_bundle=False,
+            ),
+        )
 
         before = len(submitted)
         with mock.patch.dict(os.environ, dict(env, CW_FLOOR_LANDING_DESTINATION="refs/heads/main")), mock.patch(
