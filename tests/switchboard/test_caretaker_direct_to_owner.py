@@ -1596,7 +1596,7 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
         """RED on 923be3214 with exact `delegation_forbidden`: the workspec that launch builds from
         agents/role-catalog.json for role `caretaker` (with default limits, no --hard override) must be
         admitted by the compiled Lean kernel against BOTH real staging and production binding ceilings
-        (remaining_depth=1, remaining_timeout_seconds=1800, github_api_access='none'), and child_ceiling
+        (remaining_depth=1, remaining_timeout_seconds=21600, github_api_access='none'), and child_ceiling
         must require no more GitHub access than the parent ('none') while permitting proposer/assessor/coder."""
         from fleetkit.exec_client.client import admit_workspec, translate_role_to_workspec
 
@@ -1607,11 +1607,11 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
             repo="acme-org/widget-service",
             ref="main",
             brief_text="Snapshot brief for ordinary issue.",
-            deadline_epoch_s=1893456000 - 100,
+            deadline_epoch_s=1893456000 + 1700,
         )
         self.assertEqual(spec["authority"]["github_api_access"], "none")
         self.assertEqual(spec["authority"]["delegation"]["max_depth"], 1)
-        self.assertEqual(spec["limits"]["timeout_seconds"], 1800)
+        self.assertEqual(spec["limits"]["timeout_seconds"], 7200)
         cc = spec["authority"]["delegation"]["child_ceiling"]
         self.assertEqual(cc["github_api_access"], "none")
         self.assertEqual(cc["effect_class"], "workspace_write")
@@ -1623,9 +1623,9 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
                 {
                     "effect_class": "land_gated", "repo_access": "write", "landing_policy": "branch_gated",
                     "preview_access": "none", "egress_profile": "standard", "github_api_access": "write",
-                    "delegation": {"allowed": True, "remaining_depth": 1, "remaining_children": 20},
+                    "delegation": {"allowed": True, "remaining_depth": 1, "remaining_children": 1000000},
                     "min_proof_requirement": "turn_evidence",
-                    "deadline_epoch_s": 1893456000, "remaining_timeout_seconds": 1800,
+                    "deadline_epoch_s": 1893460000, "remaining_timeout_seconds": 21600,
                     "remaining_seats": 2, "max_inflight": 2, "current_inflight": 0, "max_brief_bytes": 65536,
                 },
             ),
@@ -1634,9 +1634,9 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
                 {
                     "effect_class": "land_gated", "repo_access": "write", "landing_policy": "main_gated",
                     "preview_access": "none", "egress_profile": "standard", "github_api_access": "write",
-                    "delegation": {"allowed": True, "remaining_depth": 1, "remaining_children": 20},
+                    "delegation": {"allowed": True, "remaining_depth": 1, "remaining_children": 1000000},
                     "min_proof_requirement": "turn_evidence",
-                    "deadline_epoch_s": 1893456000, "remaining_timeout_seconds": 1800,
+                    "deadline_epoch_s": 1893460000, "remaining_timeout_seconds": 21600,
                     "remaining_seats": 2, "max_inflight": 2, "current_inflight": 0, "max_brief_bytes": 65536,
                 },
             ),
@@ -1660,7 +1660,7 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
                 repo="acme-org/widget-service",
                 ref="main",
                 brief_text="Snapshot brief for ordinary issue.",
-                deadline_epoch_s=1893456000 - 100,
+                deadline_epoch_s=1893456000 + 1700,
                 supervisor_delivery_target=f"sup-{env_label}-caretaker",
             )
             dec = admit_workspec(spec, auth_origin)
@@ -2511,7 +2511,7 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
         self.assertEqual(env_obj["spec"]["authority"]["delegation"]["max_children"], 6)
         self.assertEqual(spec["authority"]["delegation"]["max_depth"], 1)
 
-        # 18 passes (<= catalog ceiling 20), default is 20, 21 is refused
+        # 18 passes; the catalog ceiling is 1000000 and the profile uses that by default.
         args_18 = types.SimpleNamespace(**{**vars(args), "max_children": "18"})
         spec_18, _ = translate_floor_workspec(
             args_18, repo="acme-org/widget-service", branch="main", base="main",
@@ -2525,10 +2525,10 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
             args_default, repo="acme-org/widget-service", branch="main", base="main",
             brief="cap test", transport_kind="queue", now=1000,
         )
-        self.assertEqual(spec_def["authority"]["delegation"]["max_children"], 20)
+        self.assertEqual(spec_def["authority"]["delegation"]["max_children"], 1000000)
         self.assertEqual(spec_def["authority"]["delegation"]["max_depth"], 1)
 
-        for bad in (0, -1, "0", "-3", 21, "21", "6.5", "abc", "", True, 3.5):
+        for bad in (0, -1, "0", "-3", 1000001, "1000001", "6.5", "abc", "", True, 3.5):
             args_bad = types.SimpleNamespace(**{**vars(args), "max_children": bad})
             with self.assertRaises(CodecError, msg=f"expected refusal for max_children={bad!r}"):
                 translate_floor_workspec(
@@ -2645,6 +2645,19 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
             self.assertEqual(cc["allowed_landing_destinations"], ["refs/heads/main"])
             self.assertEqual(cc["landing_policy"], "main_gated")
             self.assertEqual(spec["authority"]["delegation"]["max_children"], 12)
+
+            a_prof_default = parser.parse_args([
+                "launch", "--profile", "caretaker-land",
+                "--repo", "acme-org/widget-service", "--issue", "42",
+                "--hard", "4h", "--reports-to", "cos", "widget-42-ct-default",
+            ])
+            self.sb.apply_launch_profile(a_prof_default)
+            self.assertEqual(a_prof_default.max_children, 1000000)
+            spec_default = translate_floor_workspec(
+                a_prof_default, repo="acme-org/widget-service", branch=a_prof_default.branch, base=a_prof_default.base,
+                brief="goal order", transport_kind="queue", now=1000,
+            )[0]
+            self.assertEqual(spec_default["authority"]["delegation"]["max_children"], 1000000)
 
             # Prove real launch_floor records issue_body_sha on cloud record via --profile caretaker-land
             with tempfile.TemporaryDirectory() as td:

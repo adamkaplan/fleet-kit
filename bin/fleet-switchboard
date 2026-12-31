@@ -14821,6 +14821,8 @@ def apply_launch_profile(args):
     args.branch = "main"
     args.snapshot_issue = True
     args.child_landing_destinations = ["refs/heads/main"]
+    if getattr(args, "max_children", None) in (None, ""):
+        args.max_children = 1000000
 
 
 def cmd_launch(args, runner, now, socket_call=None):

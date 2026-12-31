@@ -243,7 +243,7 @@ class TestExecQueueCliWiring(Base):
         bundle_coder = resolve_role("bundle-coder")
         coder_default = coder["default_limits"]["timeout_seconds"]
         bundle_default = bundle_coder["default_limits"]["timeout_seconds"]
-        self.assertGreater(coder_default, 0)
+        self.assertEqual(coder_default, 7200)
         self.assertEqual(bundle_default, coder_default)
         self.assertEqual(self.cf._exec_turn_timeout(coder, coder_default + 3600), coder_default)
         self.assertEqual(self.cf._exec_turn_timeout(coder, coder_default + 45 * 60), coder_default)
@@ -267,7 +267,7 @@ class TestExecQueueCliWiring(Base):
             branch="main",
             landing_destination="",
             brief_text="Implement a bounded FleetKit change and attach candidate.bundle.",
-            deadline_epoch_s=now_s + 1800,
+            deadline_epoch_s=now_s + 8 * 3600,
             supervisor_delivery_target="sup-laptop-main",
         )
         self.assertEqual(spec["authority"]["effect_class"], "workspace_write")
@@ -295,8 +295,8 @@ class TestExecQueueCliWiring(Base):
                 "github_api_access": "none",
                 "delegation": {"allowed": True, "remaining_depth": 1, "remaining_children": 8},
                 "min_proof_requirement": "turn_evidence",
-                "deadline_epoch_s": 1893456000,
-                "remaining_timeout_seconds": 1800,
+                "deadline_epoch_s": 1893480000,
+                "remaining_timeout_seconds": 21600,
                 "remaining_seats": 8,
                 "max_inflight": 4,
                 "current_inflight": 0,

@@ -310,7 +310,7 @@ class _LocalExecServer:
                                 "delegation": {"allowed": True, "remaining_depth": 2, "remaining_children": 20},
                                 "min_proof_requirement": "turn_evidence",
                                 "deadline_epoch_s": now_s + 24 * 3600,
-                                "remaining_timeout_seconds": 3600,
+                                "remaining_timeout_seconds": 21600,
                                 "remaining_seats": 4,
                                 "max_inflight": 10,
                                 "current_inflight": 0,
@@ -700,6 +700,22 @@ class TestExecClientWiring(Base):
         record = self.m.load_record(str(self.state), "fk-2589-bqueue")
         self.assertEqual(record["exec_role"], "bundle-coder")
         self.assertEqual(record["exec_transport"], "queue")
+
+        before = len(submitted)
+        with mock.patch.dict(os.environ, dict(env, CW_FLOOR_LANDING_DESTINATION="refs/heads/main")), mock.patch(
+            "fleetkit.exec_client.floor_adapter.build_exec_transport",
+            return_value=FakeQueueTransport(),
+        ):
+            with self.assertRaises(self.m.Refusal) as ctx:
+                self._call_launch_floor(
+                    self._args(
+                        name="fk-2589-bqueue-dest",
+                        role="bundle-coder",
+                        deliver_bundle=True,
+                    )
+                )
+        self.assertIn("cannot name a landing destination", str(ctx.exception))
+        self.assertEqual(len(submitted), before)
 
     def test_bundle_coder_launch_receipt_journal_and_materialization_are_one_path(self):
         source = self.home / "bundle-source"

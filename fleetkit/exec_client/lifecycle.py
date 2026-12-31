@@ -920,6 +920,11 @@ def format_exec_result_wake(
                 header_parts.append(f"landed, objective check pending (check_sha256={chk_sha})")
             else:
                 header_parts.append("landed, objective not checked (no check given)")
+        elif any(
+            isinstance(item, dict) and str(item.get("error") or "").startswith("bundle_")
+            for item in (damaged_artifacts or [])
+        ):
+            header_parts.append("bundle not delivered; checks not run; no push performed")
         elif (
             state == "done"
             and proof.get("requirement") == "turn_evidence"

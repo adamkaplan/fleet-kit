@@ -6844,17 +6844,36 @@ class ExecSupervisorRunner:
             return stamp, str(key)
 
         ordered = sorted(delivered.items(), key=order_key)
-        if len(ordered) > _EXEC_DELIVERED_MAX_ENTRIES:
-            ordered = ordered[-_EXEC_DELIVERED_MAX_ENTRIES:]
+
+        def protected(item):
+            _key, entry = item
+            return not (
+                isinstance(entry, dict)
+                and entry.get("notice_sent") is True
+                and entry.get("objective_issue_comment_pending") is not True
+            )
+
         bounded = dict(doc)
         bounded["delivered"] = dict(ordered)
         payload = json.dumps(bounded, sort_keys=True)
-        while len(payload.encode("utf-8")) > _EXEC_DELIVERED_MAX_BYTES and len(ordered) > 1:
-            ordered.pop(0)
+
+        def evict_oldest_settled():
+            for index, item in enumerate(ordered):
+                if not protected(item):
+                    ordered.pop(index)
+                    return True
+            return False
+
+        while len(ordered) > _EXEC_DELIVERED_MAX_ENTRIES and evict_oldest_settled():
             bounded["delivered"] = dict(ordered)
             payload = json.dumps(bounded, sort_keys=True)
+        while len(payload.encode("utf-8")) > _EXEC_DELIVERED_MAX_BYTES and evict_oldest_settled():
+            bounded["delivered"] = dict(ordered)
+            payload = json.dumps(bounded, sort_keys=True)
+        if len(ordered) > _EXEC_DELIVERED_MAX_ENTRIES:
+            raise OSError("delivered journal protected entries exceed count limit")
         if len(payload.encode("utf-8")) > _EXEC_DELIVERED_MAX_BYTES:
-            raise OSError("delivered journal entry exceeds maximum byte limit")
+            raise OSError("delivered journal protected entries exceed maximum byte limit")
         _write_private(path, payload)
         doc["delivered"] = bounded["delivered"]
 
@@ -7334,7 +7353,11 @@ class ExecSupervisorRunner:
                 commit_sha = str(proof_obj_pre.get("landed_sha") or rcpt.get("resolved_rev") or "")
 
             now_s = int(time.time())
-            if has_fetchable_arts or bundle_guard_error:
+            if bundle_guard_error:
+                damaged_arts = [{"artifact_path": "candidate.bundle", "error": bundle_guard_error}]
+                # The receipt itself is terminally malformed for bundle delivery; retry cannot change it.
+                # Deliver a truthful non-delivery notice and ACK it so later receipts remain live.
+            if has_fetchable_arts and not bundle_guard_error:
                 raw_hold = pending_art_doc["pending"].get(rid)
                 hold_entry = raw_hold if isinstance(raw_hold, dict) and raw_hold.get("ack_held") is True else None
 
@@ -7492,7 +7515,7 @@ class ExecSupervisorRunner:
                 record,
                 artifact_paths=saved_paths,
                 artifact_pending=False,
-                damaged_artifacts=[],
+                damaged_artifacts=damaged_arts,
                 omitted_artifacts=omitted_arts,
                 commit_sha=commit_sha,
                 base_sha=base_sha,
