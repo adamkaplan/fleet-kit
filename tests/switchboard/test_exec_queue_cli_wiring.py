@@ -238,7 +238,7 @@ class TestExecQueueCliWiring(Base):
             # Also verify check_floor_admission admits caretaker & policy-auditor under CW_FLOOR_EXEC_QUEUE=1
             with mock.patch.dict(os.environ, {"CW_FLOOR_EXEC_QUEUE": "1", "CW_FLOOR_REPOS": "adamkaplan/fleet-kit", "CW_REMOTE_BACKEND": "floor"}):
                 for role in ("caretaker", "policy-auditor"):
-                    self.cf.check_floor_admission(types.SimpleNamespace(role=role, agent=role, stack=False), "adamkaplan/fleet-kit", "brief", {"land_repos": ["adamkaplan/fleet-kit"]})
+                    self.cf.check_floor_admission(types.SimpleNamespace(role=role, agent=role, stack=False, no_child_landing=(role == "caretaker")), "adamkaplan/fleet-kit", "brief", {"land_repos": ["adamkaplan/fleet-kit"]})
             env = {
                 "CW_FLOOR_EXEC_QUEUE": "1",
                 "CW_FLOOR_QUEUE_URL": fake.queue_url,

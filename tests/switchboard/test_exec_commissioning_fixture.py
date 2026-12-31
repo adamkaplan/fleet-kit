@@ -1765,7 +1765,7 @@ class TestExecCommissioningFixture(Base):
                 tr_off = _SyntheticQueueBlobTransport()
                 with self.assertRaises(self.cf.D["Refusal"]) as cm_off:
                     self._launch_outer(
-                        self._args(name="w-deleg-off", role="deleg-one", issue=584, reports_to="lead-ops"),
+                        self._args(name="w-deleg-off", role="deleg-one", issue=584, reports_to="lead-ops", no_child_landing=True),
                         facts_provider=None,
                         transport=tr_off,
                     )
@@ -1777,7 +1777,7 @@ class TestExecCommissioningFixture(Base):
                 tr_over = _SyntheticQueueBlobTransport()
                 with self.assertRaises(self.cf.D["Refusal"]) as cm_over:
                     self._launch_outer(
-                        self._args(name="w-deleg-over", role="deleg-two", issue=584, reports_to="lead-ops"),
+                        self._args(name="w-deleg-over", role="deleg-two", issue=584, reports_to="lead-ops", no_child_landing=True),
                         facts_provider=None,
                         transport=tr_over,
                     )
@@ -1787,7 +1787,7 @@ class TestExecCommissioningFixture(Base):
                 # 1c) CW_FLOOR_DELEGATION_SUPPORTED=1, REAL built spec asking depth=1/children=1 vs ceiling=1 -> eligible, message sent!
                 tr_ok = _SyntheticQueueBlobTransport()
                 rc_ok = self._launch_outer(
-                    self._args(name="w-deleg-ok", role="deleg-one", issue=584, reports_to="lead-ops"),
+                    self._args(name="w-deleg-ok", role="deleg-one", issue=584, reports_to="lead-ops", no_child_landing=True),
                     facts_provider=None,
                     transport=tr_ok,
                 )

@@ -763,7 +763,8 @@ def check_floor_admission(args, repo, brief, config):
                 )
             issue_val = getattr(args, "issue", None)
             if (
-                isinstance(issue_val, int)
+                str(role_name) == "caretaker"
+                and isinstance(issue_val, int)
                 and not isinstance(issue_val, bool)
                 and issue_val > 0
                 and not getattr(args, "snapshot_issue", False)

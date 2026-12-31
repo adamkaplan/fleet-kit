@@ -131,9 +131,9 @@ class TestFloorRefuseSkipLand(Base):
         with mock.patch.dict(os.environ, env, clear=False):
             # Landing coder (main_gated + landed_commit) is admitted
             self.cf.check_floor_admission(self._args(role="coder"), self.repo, "Implement fix.", self.config)
-            # Read-only artifact role (policy-auditor) and caretaker are admitted
+            # Read-only artifact role (policy-auditor) and caretaker (explicit --no-child-landing) are admitted
             self.cf.check_floor_admission(self._args(role="policy-auditor"), self.repo, "Inspect repo.", self.config)
-            self.cf.check_floor_admission(self._args(role="caretaker"), self.repo, "Coordinate work.", self.config)
+            self.cf.check_floor_admission(self._args(role="caretaker", no_child_landing=True), self.repo, "Coordinate work.", self.config)
 
 
 if __name__ == "__main__":
