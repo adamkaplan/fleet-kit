@@ -375,8 +375,8 @@ theorem ui_is_pure_projection (s : State) :
   | showHome => intro _; rfl
   | showGraph i =>
     intro _
-    simp only [step]
-    cases findInit i s.model.initiatives <;> rfl
+    unfold step
+    split <;> rfl
   | load m => intro h; exact absurd rfl (h m)
 
 end FleetCommandFsm.CanonicalViewModel
