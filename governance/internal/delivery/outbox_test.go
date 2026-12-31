@@ -173,7 +173,7 @@ func startSyntheticProcess(t *testing.T, recipientPath, crashPoint string) *exec
 		"GOVERNANCE_TEST_DATABASE_URL="+requiredEnv(t, "GOVERNANCE_TEST_DATABASE_URL"),
 		"GOVERNANCE_TEST_KERNEL="+requiredEnv(t, "GOVERNANCE_TEST_KERNEL"),
 		"GOVERNANCE_TEST_NAMESPACE="+t.Name(),
-		"GOVERNANCE_TEST_RECIPIENT_SOCKET="+recipientPath",
+		"GOVERNANCE_TEST_RECIPIENT_SOCKET="+recipientPath,
 		"GOVERNANCE_TEST_CRASH_POINT="+crashPoint,
 	)
 	cmd.Stdout = os.Stdout
