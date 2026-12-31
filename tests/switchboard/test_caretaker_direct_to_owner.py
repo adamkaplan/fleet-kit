@@ -2595,15 +2595,16 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
             ])
             self.cf.check_floor_admission(a_noland, "acme-org/widget-service", brief_with_land_words, cfg)
 
-            # (4) Issue-backed Caretaker WITHOUT --snapshot-issue -> ALWAYS refused (even with --no-child-landing)
-            a_nosnap = parser.parse_args([
-                "launch", "--cloud", "--agent", "caretaker", "--role", "caretaker",
-                "--repo", "acme-org/widget-service", "--base", "main", "--branch", "main",
-                "--issue", "42", "--no-child-landing", "widget-42-ct",
-            ])
-            with self.assertRaises(self.cf.D["Refusal"]) as ctx4:
-                self.cf.check_floor_admission(a_nosnap, "acme-org/widget-service", "plain brief", cfg)
-            self.assertIn("--snapshot-issue", str(ctx4.exception))
+            # (4) Issue-backed Caretaker WITHOUT --snapshot-issue -> ALWAYS refused (even with --no-child-landing or --brief-from-issue)
+            for extra in ([], ["--brief-from-issue"]):
+                a_nosnap = parser.parse_args([
+                    "launch", "--cloud", "--agent", "caretaker", "--role", "caretaker",
+                    "--repo", "acme-org/widget-service", "--base", "main", "--branch", "main",
+                    "--issue", "42", "--no-child-landing", *extra, "widget-42-ct",
+                ])
+                with self.assertRaises(self.cf.D["Refusal"], msg=f"expected refusal without --snapshot-issue ({extra})") as ctx4:
+                    self.cf.check_floor_admission(a_nosnap, "acme-org/widget-service", "plain brief", cfg)
+                self.assertIn("--snapshot-issue", str(ctx4.exception))
 
             # (5) --profile caretaker-land refuses every contradictory flag
             for bad_flags in (

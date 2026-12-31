@@ -767,7 +767,6 @@ def check_floor_admission(args, repo, brief, config):
                 and not isinstance(issue_val, bool)
                 and issue_val > 0
                 and not getattr(args, "snapshot_issue", False)
-                and not getattr(args, "brief_from_issue", False)
             ):
                 raise Refusal(
                     "refused: %s issue-backed caretaker launch requires --snapshot-issue "
