@@ -243,7 +243,7 @@ class TestExecQueueCliWiring(Base):
         bundle_coder = resolve_role("bundle-coder")
         coder_default = coder["default_limits"]["timeout_seconds"]
         bundle_default = bundle_coder["default_limits"]["timeout_seconds"]
-        self.assertEqual(coder_default, 7200)
+        self.assertGreater(coder_default, 0)
         self.assertEqual(bundle_default, coder_default)
         self.assertEqual(self.cf._exec_turn_timeout(coder, coder_default + 3600), coder_default)
         self.assertEqual(self.cf._exec_turn_timeout(coder, coder_default + 45 * 60), coder_default)

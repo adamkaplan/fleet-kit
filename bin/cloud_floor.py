@@ -1136,7 +1136,7 @@ def _load_or_save_exec_spec(state, domain_key, idem_key, build_spec_fn, default_
             entry["caller_fingerprint"] = str(caller_fingerprint)
         if isinstance(launch_meta, dict):
             lm = {}
-            for _k in ("worker", "reports_to", "repo", "issue_repo", "idempotency_key"):
+            for _k in ("worker", "reports_to", "repo", "issue_repo", "idempotency_key", "exec_role"):
                 _v = launch_meta.get(_k)
                 if isinstance(_v, str) and _v.strip():
                     lm[_k] = _v.strip()
@@ -1622,6 +1622,7 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
             **({"issue_repo": _pre_ask_repo} if (_pre_issue is not None and _pre_ask_repo and "/" in _pre_ask_repo) else {}),
             "issue": int(_pre_issue) if (_pre_issue is not None and not isinstance(_pre_issue, bool)) else None,
             "idempotency_key": idem_key,
+            "exec_role": role_name,
         }
         try:
             spec, spec_sha256 = _load_or_save_exec_spec(
@@ -1672,6 +1673,7 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
             **({"issue_repo": _pre_ask_repo} if (_pre_issue is not None and _pre_ask_repo and "/" in _pre_ask_repo) else {}),
             "issue": int(_pre_issue) if (_pre_issue is not None and not isinstance(_pre_issue, bool)) else None,
             "idempotency_key": idem_key,
+            "exec_role": role_name,
         }
         try:
             spec, spec_sha256 = _load_or_save_exec_spec(
@@ -2365,6 +2367,37 @@ def _bundle_decode(raw, operation, *, encoding="utf-8"):
         raise FloorBundleError("%s returned invalid text" % operation) from None
 
 
+def _bundle_publish_no_replace(source, destination):
+    """Atomically publish a directory only when the destination is still absent."""
+    import ctypes
+    import errno
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    src_b = os.fsencode(str(source))
+    dst_b = os.fsencode(str(destination))
+    if sys.platform == "darwin":
+        rename_excl = getattr(libc, "renamex_np", None)
+        if rename_excl is None:
+            raise OSError(errno.ENOTSUP, "no-replace directory rename is unavailable")
+        rename_excl.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+        rename_excl.restype = ctypes.c_int
+        rc = rename_excl(src_b, dst_b, 0x00000004)  # RENAME_EXCL
+    elif sys.platform.startswith("linux"):
+        rename_noreplace = getattr(libc, "renameat2", None)
+        if rename_noreplace is None:
+            raise OSError(errno.ENOTSUP, "no-replace directory rename is unavailable")
+        rename_noreplace.argtypes = (
+            ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint,
+        )
+        rename_noreplace.restype = ctypes.c_int
+        rc = rename_noreplace(-100, src_b, -100, dst_b, 0x00000001)  # AT_FDCWD, RENAME_NOREPLACE
+    else:
+        raise OSError(errno.ENOTSUP, "no-replace directory rename is unavailable on %s" % sys.platform)
+    if rc != 0:
+        err_no = ctypes.get_errno()
+        raise OSError(err_no, os.strerror(err_no), str(destination))
+
+
 def _github_repo_from_git_url(raw_url):
     """Normalize one HTTPS or SSH GitHub remote to owner/repo; never returns a URL containing credentials."""
     text = str(raw_url or "").strip()
@@ -2656,10 +2689,11 @@ def materialize_delivered_bundle(state_dir, selector, expected_base_sha, branch,
         if os.path.lexists(str(out_path)):
             raise FloorBundleError("output path appeared during materialization; refusing to overwrite it")
         try:
-            os.rename(str(temp_out), str(out_path))
-        except FileExistsError:
-            raise FloorBundleError("output path appeared during materialization; refusing to overwrite it") from None
+            _bundle_publish_no_replace(temp_out, out_path)
         except OSError as err:
+            import errno
+            if err.errno in (errno.EEXIST, errno.ENOTEMPTY):
+                raise FloorBundleError("output path appeared during materialization; refusing to overwrite it") from None
             raise FloorBundleError("verified worktree could not be installed (%s)" % type(err).__name__) from None
         temp_out = None
     finally:
@@ -6849,7 +6883,7 @@ class ExecSupervisorRunner:
             _key, entry = item
             return not (
                 isinstance(entry, dict)
-                and entry.get("notice_sent") is True
+                and entry.get("notice_sent", True) is True
                 and entry.get("objective_issue_comment_pending") is not True
             )
 
@@ -6911,15 +6945,24 @@ class ExecSupervisorRunner:
         try:
             reader = D["read_records_bounded"]
             records = (reader(self.state_dir) or {}).get("records") or []
-        except Exception:
+        except Exception as err:
             records = []
+            print(
+                "exec_supervisor: local work record scan failed for %s (%s); trying durable spec fallback"
+                % (scrub(work_id or idempotency_key or "unknown", 64), type(err).__name__),
+                file=sys.stderr,
+            )
+        matched = None
         for rec in records:
             if not isinstance(rec, dict):
                 continue
-            if work_id and rec.get("work_id") == work_id:
-                return rec
-            if idempotency_key and rec.get("exec_idempotency_key") == idempotency_key:
-                return rec
+            if (work_id and rec.get("work_id") == work_id) or (
+                idempotency_key and rec.get("exec_idempotency_key") == idempotency_key
+            ):
+                matched = rec
+                if str(rec.get("exec_role") or "").strip():
+                    return rec
+                break
         if work_id or idempotency_key:
             try:
                 spec_doc = _read_safe_json_obj(os.path.join(self.state_dir, "exec-spec-cache.json"), max_bytes=_EXEC_SPEC_CACHE_MAX_BYTES)
@@ -6936,7 +6979,7 @@ class ExecSupervisorRunner:
                         or str(dkey).endswith(":" + str(idempotency_key))
                     )
                     if match_wid or match_idem:
-                        return {
+                        fallback = {
                             "worker": str(lm.get("worker") or ""),
                             "reports_to": str(lm.get("reports_to") or ""),
                             "repo": str(lm.get("repo") or ""),
@@ -6944,10 +6987,21 @@ class ExecSupervisorRunner:
                             "issue": lm.get("issue"),
                             "work_id": str(ent.get("work_id") or work_id or ""),
                             "exec_idempotency_key": str(lm.get("idempotency_key") or idempotency_key or ""),
+                            "exec_role": str(lm.get("exec_role") or ""),
                         }
-            except Exception:
-                pass
-        return None
+                        if isinstance(matched, dict):
+                            for key, value in matched.items():
+                                if value is None or (isinstance(value, str) and not value.strip()):
+                                    continue
+                                fallback[key] = value
+                        return fallback
+            except Exception as err:
+                print(
+                    "exec_supervisor: durable spec fallback failed for %s (%s)"
+                    % (scrub(work_id or idempotency_key or "unknown", 64), type(err).__name__),
+                    file=sys.stderr,
+                )
+        return matched
 
     def _report_disabled(self, engine, reason, detail=""):
         if self._refusal_reported:
@@ -7316,19 +7370,18 @@ class ExecSupervisorRunner:
             ]
             has_fetchable_arts = any(not (isinstance(a, dict) and a.get("omitted") is True) for a in arts)
             bundle_guard_error = ""
+            bundle_role_unavailable = False
             proof_obj = rcpt.get("proof") if isinstance(rcpt.get("proof"), dict) else {}
             names_bundle_candidate = any(
                 isinstance(a, dict) and str(a.get("path") or "") == "candidate.bundle"
                 for a in arts
             )
-            bundle_result = (
-                str((record or {}).get("exec_role") or "") == "bundle-coder"
-                or (record is None and names_bundle_candidate and proof_obj.get("requirement") == "turn_evidence")
-            )
+            local_role = str((record or {}).get("exec_role") or "")
+            bundle_result = local_role == "bundle-coder"
+            if str(rcpt.get("terminal_state") or "") == "done" and names_bundle_candidate and not local_role:
+                bundle_role_unavailable = True
             if bundle_result and str(rcpt.get("terminal_state") or "") == "done":
-                if record is None:
-                    bundle_guard_error = "bundle_local_role_record_missing"
-                if not bundle_guard_error and (proof_obj.get("requirement") != "turn_evidence" or proof_obj.get("satisfied") is not True):
+                if proof_obj.get("requirement") != "turn_evidence" or proof_obj.get("satisfied") is not True:
                     bundle_guard_error = "bundle_proof_not_satisfied"
                 candidates = [
                     a for a in arts
@@ -7353,13 +7406,9 @@ class ExecSupervisorRunner:
                 commit_sha = str(proof_obj_pre.get("landed_sha") or rcpt.get("resolved_rev") or "")
 
             now_s = int(time.time())
-            if bundle_guard_error:
-                damaged_arts = [{"artifact_path": "candidate.bundle", "error": bundle_guard_error}]
-                # The receipt itself is terminally malformed for bundle delivery; retry cannot change it.
-                # Deliver a truthful non-delivery notice and ACK it so later receipts remain live.
-            if has_fetchable_arts and not bundle_guard_error:
-                raw_hold = pending_art_doc["pending"].get(rid)
-                hold_entry = raw_hold if isinstance(raw_hold, dict) and raw_hold.get("ack_held") is True else None
+            raw_hold = pending_art_doc["pending"].get(rid)
+            hold_entry = raw_hold if isinstance(raw_hold, dict) and raw_hold.get("ack_held") is True else None
+            if has_fetchable_arts or bundle_role_unavailable or hold_entry is not None:
 
                 def _send_artifact_hold_alarm(err_code, failed_items):
                     worker_lbl = str((record or {}).get("worker") or rcpt.get("work_id") or "worker")
@@ -7381,8 +7430,23 @@ class ExecSupervisorRunner:
                     )
                     return _send_and_confirm(primary_target, alarm_msg, issue, repo, dedup_key="alarm:" + rid)
 
-                # Already permanently failed or retries exhausted: keep ACK held, send alarm at most once, never skip.
-                if hold_entry is not None and hold_entry.get("exhausted") is True:
+                role_hold_recovered = (
+                    hold_entry is not None
+                    and hold_entry.get("custody_error") == "bundle_local_role_record_unavailable"
+                    and not bundle_role_unavailable
+                )
+                role_hold_terminal = (
+                    hold_entry is not None
+                    and hold_entry.get("custody_error") == "bundle_local_role_record_unavailable"
+                    and hold_entry.get("exhausted") is True
+                    and hold_entry.get("all_artifacts_saved") is True
+                    and bundle_role_unavailable
+                )
+
+                # Permanent artifact damage stays held. A recovered local role record may unblock
+                # a custody-only hold, including one that already reached its retry ceiling. If
+                # it never recovers, settle non-delivery only after all listed artifacts are saved.
+                if hold_entry is not None and hold_entry.get("exhausted") is True and not (role_hold_recovered or role_hold_terminal):
                     if hold_entry.get("alarm_sent") is not True:
                         if _send_artifact_hold_alarm(
                             str(hold_entry.get("last_error") or "fetch_failed"),
@@ -7394,8 +7458,13 @@ class ExecSupervisorRunner:
                     no_progress_reason[0] = "artifact_ack_held_exhausted"
                     return ""
 
-                # Backoff window not yet elapsed (survives daemon restarts via exec-pending-artifacts.json).
-                if hold_entry is not None and now_s < int(hold_entry.get("next_retry_at") or 0):
+                # Backoff survives daemon restarts, except that a newly readable role record
+                # must be allowed to settle the recovered custody hold immediately.
+                if (
+                    hold_entry is not None
+                    and now_s < int(hold_entry.get("next_retry_at") or 0)
+                    and not (role_hold_recovered or role_hold_terminal)
+                ):
                     no_progress_reason[0] = "artifact_ack_held_backoff"
                     return ""
 
@@ -7403,11 +7472,14 @@ class ExecSupervisorRunner:
                     p for p in (hold_entry.get("saved_paths") or [])
                     if isinstance(p, str) and p and os.path.isfile(p)
                 ] if hold_entry is not None else []
-                if (
+                saved_paths_intact = hold_entry is not None and len(prev_saved) == len(hold_entry.get("saved_paths") or [])
+                if hold_entry is not None and saved_paths_intact and hold_entry.get("all_artifacts_saved") is True:
+                    arts_to_fetch = []
+                elif (
                     hold_entry is not None
+                    and saved_paths_intact
                     and isinstance(hold_entry.get("pending_artifacts"), list)
                     and hold_entry.get("pending_artifacts")
-                    and len(prev_saved) == len(hold_entry.get("saved_paths") or [])
                 ):
                     arts_to_fetch = list(hold_entry["pending_artifacts"])
                 else:
@@ -7434,11 +7506,7 @@ class ExecSupervisorRunner:
                     for x in multi_res["fetched"]:
                         if x["saved_path"] not in saved_paths:
                             saved_paths.append(x["saved_path"])
-                    damaged_arts = (
-                        [{"artifact_path": "candidate.bundle", "error": bundle_guard_error}]
-                        if bundle_guard_error
-                        else []
-                    ) + list(multi_res["damaged"])
+                    damaged_arts = list(multi_res["damaged"])
                     pending_arts = list(multi_res["pending"])
                     fetch_errors = list(multi_res.get("errors") or [])
                     for err_item in fetch_errors:
@@ -7450,26 +7518,33 @@ class ExecSupervisorRunner:
                 else:
                     print("exec_supervisor: artifact fetch deferred for %s (tick_budget_exhausted); ACK held" % scrub(rid, 40), file=sys.stderr)
                     saved_paths = list(prev_saved)
-                    damaged_arts = (
-                        [{"artifact_path": "candidate.bundle", "error": bundle_guard_error}]
-                        if bundle_guard_error
-                        else []
-                    )
+                    damaged_arts = []
                     pending_arts = [a for a in arts_to_fetch if not (isinstance(a, dict) and a.get("omitted") is True)]
                     fetch_errors = [
                         {"artifact_path": str(a.get("path") or "") if isinstance(a, dict) else "<invalid>", "error": "tick_budget_exhausted"}
                         for a in pending_arts
                     ]
 
-                # #587 custody rule: NO ACK and NO completion notice until EVERY non-omitted file is saved and verified.
-                if damaged_arts or pending_arts:
+                # #587 custody rule: NO ACK and NO completion notice until EVERY non-omitted
+                # file is saved and verified. An unavailable local role is a retryable custody
+                # fact: preserve all saved sidecars, then wait for the authoritative role record.
+                custody_error = (
+                    "bundle_local_role_record_unavailable"
+                    if bundle_role_unavailable and not role_hold_terminal
+                    else ""
+                )
+                if damaged_arts or pending_arts or custody_error:
                     prev_attempts = int(hold_entry.get("attempts") or 0) if hold_entry is not None else 0
                     attempts = prev_attempts + 1
                     queued_at = int(hold_entry.get("queued_at") or now_s) if hold_entry is not None else now_s
                     first_err = (
                         str(damaged_arts[0].get("error") or "damaged")
                         if damaged_arts
-                        else (str(fetch_errors[0].get("error") or "fetch_failed") if fetch_errors else "fetch_failed")
+                        else (
+                            str(fetch_errors[0].get("error") or "fetch_failed")
+                            if fetch_errors
+                            else custody_error or "fetch_failed"
+                        )
                     )
                     is_permanent = bool(damaged_arts) or (first_err in _PERMANENT_ARTIFACT_ERRORS)
                     expired = (now_s - queued_at) >= _EXEC_ARTIFACT_MAX_AGE_S
@@ -7484,9 +7559,11 @@ class ExecSupervisorRunner:
                         "saved_paths": saved_paths,
                         "pending_artifacts": pending_arts,
                         "damaged_artifacts": damaged_arts,
+                        "all_artifacts_saved": not damaged_arts and not pending_arts,
+                        "custody_error": custody_error,
                         "record": {
                             "worker": (record or {}).get("worker") or rcpt.get("work_id") or "worker",
-                            "exec_role": str((record or {}).get("exec_role") or ""),
+                            "exec_role": local_role,
                         },
                         "owner": runner_self.owner,
                         "supervisor_id": runner_self.supervisor_id,
@@ -7505,10 +7582,25 @@ class ExecSupervisorRunner:
                     no_progress_reason[0] = "artifact_ack_held:" + first_err
                     return ""
 
-                # All non-omitted files are now saved & verified: clear any prior hold entry.
+                # All non-omitted files are saved and any local role record is now readable.
                 if hold_entry is not None:
                     pending_art_doc["pending"].pop(rid, None)
                     runner_self._save_pending_artifacts(pending_art_doc, pending_art_path)
+
+            if bundle_guard_error or (
+                hold_entry is not None
+                and hold_entry.get("custody_error") == "bundle_local_role_record_unavailable"
+                and hold_entry.get("exhausted") is True
+                and bundle_role_unavailable
+            ):
+                # The bundle verdict is terminally wrong, but every fetchable sidecar/artifact
+                # above has already satisfied normal custody. ACK only the receipt after the
+                # truthful non-delivery wake; a later receipt may then move forward.
+                terminal_bundle_error = bundle_guard_error or "bundle_local_role_record_unavailable"
+                bundle_guard_error = terminal_bundle_error
+                damaged_arts = list(damaged_arts) + [
+                    {"artifact_path": "candidate.bundle", "error": terminal_bundle_error}
+                ]
 
             msg = _format_exec_result_wake(
                 rcpt,
@@ -7549,9 +7641,11 @@ class ExecSupervisorRunner:
                 "artifact_paths": [str(path)[:4096] for path in saved_paths[:_EXEC_RESULT_ARTIFACT_MAX_ITEMS]],
                 "artifact_manifest": artifact_manifest,
                 "artifact_manifest_truncated": artifact_manifest_truncated,
-                "checks": "not_run" if str((record or {}).get("exec_role") or "") == "bundle-coder" else "as_reported",
-                "push": "not_performed" if str((record or {}).get("exec_role") or "") == "bundle-coder" else "landing_managed",
+                "checks": "not_run" if (str((record or {}).get("exec_role") or "") == "bundle-coder" or bundle_guard_error) else "as_reported",
+                "push": "not_performed" if (str((record or {}).get("exec_role") or "") == "bundle-coder" or bundle_guard_error) else "landing_managed",
             }
+            if bundle_guard_error:
+                journal_entry["bundle_delivery_error"] = bundle_guard_error
             for _fk in ("resolves_work_id", "resolves_result_id", "resolves_terminal_state", "resolution_kind"):
                 if rcpt.get(_fk):
                     journal_entry[_fk] = str(rcpt[_fk])

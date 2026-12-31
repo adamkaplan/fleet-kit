@@ -700,6 +700,13 @@ class TestExecClientWiring(Base):
         record = self.m.load_record(str(self.state), "fk-2589-bqueue")
         self.assertEqual(record["exec_role"], "bundle-coder")
         self.assertEqual(record["exec_transport"], "queue")
+        spec_cache = json.loads((self.state / "exec-spec-cache.json").read_text(encoding="utf-8"))
+        self.assertTrue(any(
+            str(entry.get("work_id") or "") == record["work_id"]
+            and isinstance(entry.get("launch_meta"), dict)
+            and entry["launch_meta"].get("exec_role") == "bundle-coder"
+            for entry in spec_cache["specs"].values()
+        ))
 
         before = len(submitted)
         with mock.patch.dict(os.environ, dict(env, CW_FLOOR_LANDING_DESTINATION="refs/heads/main")), mock.patch(

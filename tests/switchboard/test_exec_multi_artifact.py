@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.parse
 from pathlib import Path
 from unittest import mock
@@ -680,9 +681,37 @@ class TestExecMultiArtifact(Base):
                     )
             self.assertEqual((out / "keep.txt").read_text(encoding="utf-8"), "created concurrently\n")
 
+        with self.subTest(case="output_appears_at_atomic_publish"):
+            root = Path(self.tmp.name) / "bundle_output_publish_race"
+            root.mkdir()
+            source, raw, artifact = self._real_bundle_result(root)
+            state = self._delivered_bundle_state(root, raw, artifact)
+            out = root / "out"
+            real_publish = cf._bundle_publish_no_replace
+
+            def racing_publish(src, dst):
+                out.mkdir()
+                (out / "keep.txt").write_text("created at publish\n", encoding="utf-8")
+                return real_publish(src, dst)
+
+            with mock.patch.object(cf, "_bundle_publish_no_replace", side_effect=racing_publish):
+                with self.assertRaisesRegex(cf.FloorBundleError, "appeared during materialization"):
+                    cf.materialize_delivered_bundle(
+                        state_dir=state,
+                        selector="bundle-worker",
+                        expected_base_sha=artifact["base_sha"],
+                        branch="fleet/new-branch",
+                        out_dir=out,
+                        source_repo=source,
+                    )
+            self.assertEqual((out / "keep.txt").read_text(encoding="utf-8"), "created at publish\n")
+
         for case, origin, message in (
             ("other_repo", "https://github.com/acme-org/other.git", "does not match"),
-            ("credential_origin", "https://token@github.com/acme-org/widget-service.git", "credential-free GitHub"),
+            ("username_origin", "https://token@github.com/acme-org/widget-service.git", "credential-free GitHub"),
+            ("password_origin", "https://:token@github.com/acme-org/widget-service.git", "credential-free GitHub"),
+            ("query_origin", "https://github.com/acme-org/widget-service.git?token=never", "credential-free GitHub"),
+            ("fragment_origin", "https://github.com/acme-org/widget-service.git#token", "credential-free GitHub"),
         ):
             with self.subTest(case=case):
                 root = Path(self.tmp.name) / ("bundle_origin_" + case)
@@ -736,9 +765,11 @@ class TestExecMultiArtifact(Base):
             with self.assertRaisesRegex(cf.FloorBundleError, "output exceeded its bound"):
                 cf._bundle_git(["version"], root, "bounded fake git")
 
+        pid_file = root / "fake-git.pid"
         fake_git.write_text(
             f"#!{sys.executable}\n"
-            "import time\n"
+            "import os, time\n"
+            f"open({str(pid_file)!r}, 'w').write(str(os.getpid()))\n"
             "time.sleep(10)\n",
             encoding="utf-8",
         )
@@ -746,6 +777,9 @@ class TestExecMultiArtifact(Base):
         with mock.patch.dict(os.environ, {"PATH": fake_path}, clear=False):
             with self.assertRaisesRegex(cf.FloorBundleError, "timed out"):
                 cf._bundle_git(["version"], root, "timed fake git", timeout=0.2)
+        pid = int(pid_file.read_text(encoding="utf-8"))
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
 
     def test_5c_partial_clone_cleanup_allows_retry_without_deleting_preexisting_output(self):
         cf = _load_cf()
@@ -874,6 +908,11 @@ class TestExecMultiArtifact(Base):
         runner = object.__new__(cf.ExecSupervisorRunner)
         journal_path = Path(self.tmp.name) / "bounded-delivered.json"
         entries = {}
+        entries["res_legacy"] = {
+            "delivered_at": -1,
+            "summary": "l" * (600 * 1024),
+            "artifact_manifest": manifest[:1],
+        }
         for i in range(4):
             entries[f"res_{i}"] = {
                 "delivered_at": i,
@@ -887,6 +926,7 @@ class TestExecMultiArtifact(Base):
         self.assertLessEqual(len(raw), cf._EXEC_DELIVERED_MAX_BYTES)
         saved = json.loads(raw)
         self.assertIn("res_3", saved["delivered"])
+        self.assertNotIn("res_legacy", saved["delivered"])
         self.assertNotIn("res_0", saved["delivered"])
 
         oversized_doc = {
@@ -1002,7 +1042,9 @@ class TestExecMultiArtifact(Base):
             return {"records": recs}
 
         cf.D = {"parse_bounded": json.loads, "read_records_bounded": _read_records_bounded, "H": {"COS_AGENT": "chief-of-staff"}}
-        rcpt = self._receipt([self.vec["too_large_bundle"]["artifact"]])
+        report = self.vec["report_md"]
+        self.srv.artifact_blobs[report["expected_blob_path"]] = report["content_utf8"].encode("utf-8")
+        rcpt = self._receipt([self.vec["too_large_bundle"]["artifact"], report["artifact"]])
         rcpt["client_label"] = "approval-17.v2"
         bundle_bytes = b"later valid bundle bytes"
         later_artifact = {
@@ -1087,10 +1129,15 @@ class TestExecMultiArtifact(Base):
         first_notice = next(text for text in notices if rcpt["result_id"] in text)
         self.assertIn("bundle not delivered; checks not run; no push performed", first_notice)
         self.assertIn("bundle_candidate_omitted", first_notice)
+        first_entry = journal["delivered"][rcpt["result_id"]]
+        self.assertEqual(len(first_entry["artifact_paths"]), 1)
+        self.assertTrue(Path(first_entry["artifact_paths"][0]).is_file())
+        self.assertIn("report.md", first_notice)
+        self.assertIn(report["expected_blob_path"], self.srv.artifact_gets)
         later_notice = next(text for text in notices if rcpt2["result_id"] in text)
         self.assertIn("bundle delivered and checksum verified; checks not run; no push performed", later_notice)
 
-    def test_7c_every_fixed_bundle_receipt_guard_is_terminal_not_an_ack_hold(self):
+    def test_7c_every_fixed_bundle_receipt_guard_is_terminal_after_artifact_custody(self):
         cf = _load_cf()
 
         def _read_records_bounded(sdir):
@@ -1100,15 +1147,17 @@ class TestExecMultiArtifact(Base):
 
         cf.D = {"parse_bounded": json.loads, "read_records_bounded": _read_records_bounded, "H": {"COS_AGENT": "chief-of-staff"}}
         base_art = dict(self.vec["candidate_bundle"]["artifact"])
+        base_blob = self.vec["candidate_bundle"]["content_utf8"].encode("utf-8")
+        self.srv.artifact_blobs[self.vec["candidate_bundle"]["expected_blob_path"]] = base_blob
         cases = (
-            ("missing_record", None, [base_art], True),
-            ("proof_false", "bundle-coder", [base_art], False),
-            ("missing_candidate", "bundle-coder", [], True),
-            ("duplicate_candidate", "bundle-coder", [base_art, dict(base_art)], True),
-            ("wrong_kind", "bundle-coder", [dict(base_art, kind="zip")], True),
+            ("proof_false", [base_art], False, "bundle_proof_not_satisfied", 1),
+            ("missing_candidate", [], True, "bundle_candidate_missing_or_duplicate", 0),
+            ("duplicate_candidate", [base_art, dict(base_art)], True, "bundle_candidate_missing_or_duplicate", 1),
+            ("omitted_candidate", [dict(base_art, omitted=True, omitted_reason="too_large")], True, "bundle_candidate_omitted", 0),
+            ("wrong_kind", [dict(base_art, kind="zip")], True, "bundle_candidate_wrong_kind", 1),
         )
         from fleetkit.exec_client.codec import blob_receipt_path
-        for index, (case, role, arts, proof_ok) in enumerate(cases, 1):
+        for index, (case, arts, proof_ok, expected_error, saved_count) in enumerate(cases, 1):
             with self.subTest(case=case):
                 rcpt = self._receipt([dict(a) for a in arts])
                 rcpt["client_label"] = "approval-17.v2"
@@ -1120,17 +1169,16 @@ class TestExecMultiArtifact(Base):
 
                 state_dir = Path(self.tmp.name) / ("bundle_guard_terminal_" + case)
                 (state_dir / "cloud").mkdir(parents=True, exist_ok=True)
-                if role is not None:
-                    (state_dir / "cloud" / "bundle-worker.json").write_text(json.dumps({
-                        "worker": "bundle-worker",
-                        "backend": "floor",
-                        "exec_transport": "queue",
-                        "work_id": self.vec["work_id"],
-                        "exec_idempotency_key": rcpt["idempotency_key"],
-                        "exec_role": role,
-                        "reports_to": "req-lane",
-                        "repo": "acme-org/widget-service",
-                    }) + "\n", encoding="utf-8")
+                (state_dir / "cloud" / "bundle-worker.json").write_text(json.dumps({
+                    "worker": "bundle-worker",
+                    "backend": "floor",
+                    "exec_transport": "queue",
+                    "work_id": self.vec["work_id"],
+                    "exec_idempotency_key": rcpt["idempotency_key"],
+                    "exec_role": "bundle-coder",
+                    "reports_to": "req-lane",
+                    "repo": "acme-org/widget-service",
+                }) + "\n", encoding="utf-8")
 
                 sent = []
 
@@ -1155,7 +1203,7 @@ class TestExecMultiArtifact(Base):
                 with mock.patch("fleetkit.exec_client.floor_adapter.default_azure_storage_token_provider", return_value=lambda: "SYNTH_TOKEN"):
                     tick = runner.tick(engine=FakeEng(), env=env)
 
-                self.assertEqual(tick["delivered"], 1)
+                self.assertEqual(tick["delivered"], 1, tick)
                 self.assertEqual(tick["queued_acks"], [1])
                 pending_path = state_dir / "exec-pending-artifacts.json"
                 if pending_path.exists():
@@ -1164,8 +1212,209 @@ class TestExecMultiArtifact(Base):
                 entry = journal["delivered"][rcpt["result_id"]]
                 self.assertTrue(entry["notice_sent"])
                 self.assertIn(entry["disposition"], {"accepted", "escalated"})
+                self.assertEqual(len(entry["artifact_paths"]), saved_count)
+                self.assertTrue(all(Path(path).is_file() for path in entry["artifact_paths"]))
                 self.assertTrue(sent)
                 self.assertIn("bundle not delivered", sent[0][1])
+                self.assertIn(expected_error, sent[0][1])
+
+    def test_7d_unavailable_bundle_role_holds_after_saving_artifacts_then_resumes(self):
+        cf = _load_cf()
+        from fleetkit.exec_client.codec import blob_receipt_path
+
+        candidate = self.vec["candidate_bundle"]
+        report = self.vec["report_md"]
+        self.srv.artifact_blobs[candidate["expected_blob_path"]] = candidate["content_utf8"].encode("utf-8")
+        self.srv.artifact_blobs[report["expected_blob_path"]] = report["content_utf8"].encode("utf-8")
+
+        for case in ("missing_record", "temporary_read_error"):
+            with self.subTest(case=case):
+                rcpt = self._receipt([candidate["artifact"], report["artifact"]])
+                rcpt["client_label"] = "approval-17.v2"
+                self.srv.blobs[blob_receipt_path("sup-laptop-main", 1)] = json.dumps(rcpt).encode("utf-8")
+                state_dir = Path(self.tmp.name) / ("bundle_role_retry_" + case)
+                record_dir = state_dir / "cloud"
+                record_dir.mkdir(parents=True, exist_ok=True)
+                record_path = record_dir / "bundle-worker.json"
+                record = {
+                    "worker": "bundle-worker",
+                    "backend": "floor",
+                    "exec_transport": "queue",
+                    "work_id": self.vec["work_id"],
+                    "exec_idempotency_key": rcpt["idempotency_key"],
+                    "exec_role": "bundle-coder",
+                    "reports_to": "req-lane",
+                    "repo": "acme-org/widget-service",
+                }
+                if case == "temporary_read_error":
+                    record_path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+
+                read_calls = [0]
+
+                def _read_records_bounded(sdir):
+                    read_calls[0] += 1
+                    if case == "temporary_read_error" and read_calls[0] == 1:
+                        raise PermissionError("synthetic temporary read failure")
+                    cdir = Path(str(sdir)) / "cloud"
+                    recs = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(cdir.glob("*.json"))] if cdir.is_dir() else []
+                    return {"records": recs}
+
+                cf.D = {"parse_bounded": json.loads, "read_records_bounded": _read_records_bounded, "H": {"COS_AGENT": "chief-of-staff"}}
+                sent = []
+
+                class FakeEng:
+                    audit = None
+
+                    def send(self, sender, to, text, **kw):
+                        sent.append((to, text))
+                        return {"sent": True}
+
+                env = {
+                    "CW_FLOOR_EXEC_QUEUE": "1",
+                    "CW_FLOOR_QUEUE_URL": self.srv.queue_url,
+                    "CW_FLOOR_BLOB_URL": self.srv.blob_url,
+                    "CW_FLOOR_ARTIFACTS_BLOB_URL": self.srv.artifacts_url,
+                    "CW_FLOOR_EXEC_OWNER": "owner-1",
+                    "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-laptop-main",
+                    "FLEET_EXEC_KERNEL_BIN": _exec_kernel_bin(),
+                }
+                runner = cf.ExecSupervisorRunner(str(state_dir), env=env)
+                self.addCleanup(runner.close)
+                with mock.patch("fleetkit.exec_client.floor_adapter.default_azure_storage_token_provider", return_value=lambda: "SYNTH_TOKEN"):
+                    first = runner.tick(engine=FakeEng(), env=env)
+
+                self.assertEqual(first["delivered"], 0, first)
+                self.assertEqual(first.get("queued_acks", []), [])
+                self.assertEqual(sent, [])
+                pending_path = state_dir / "exec-pending-artifacts.json"
+                held = json.loads(pending_path.read_text(encoding="utf-8"))["pending"][rcpt["result_id"]]
+                self.assertTrue(held["ack_held"])
+                self.assertEqual(held["custody_error"], "bundle_local_role_record_unavailable")
+                self.assertTrue(held["all_artifacts_saved"])
+                self.assertEqual(len(held["saved_paths"]), 2)
+                self.assertTrue(all(Path(path).is_file() for path in held["saved_paths"]))
+
+                if case == "missing_record":
+                    record_path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+                gets_after_hold = list(self.srv.artifact_gets)
+                with mock.patch("fleetkit.exec_client.floor_adapter.default_azure_storage_token_provider", return_value=lambda: "SYNTH_TOKEN"):
+                    second = runner.tick(engine=FakeEng(), env=env)
+
+                self.assertEqual(second["delivered"], 1, second)
+                self.assertEqual(second["queued_acks"], [1])
+                self.assertEqual(self.srv.artifact_gets, gets_after_hold, "saved artifacts must not be fetched again")
+                self.assertTrue(any("bundle delivered and checksum verified" in text for _to, text in sent))
+                journal = json.loads((state_dir / "exec-delivered-results.json").read_text(encoding="utf-8"))
+                entry = journal["delivered"][rcpt["result_id"]]
+                self.assertEqual(entry["exec_role"], "bundle-coder")
+                self.assertEqual(len(entry["artifact_paths"]), 2)
+
+    def test_7e_exhausted_missing_bundle_role_is_terminal_after_all_files_are_saved(self):
+        cf = _load_cf()
+        from fleetkit.exec_client.codec import blob_receipt_path
+
+        candidate = self.vec["candidate_bundle"]
+        report = self.vec["report_md"]
+        self.srv.artifact_blobs[candidate["expected_blob_path"]] = candidate["content_utf8"].encode("utf-8")
+        self.srv.artifact_blobs[report["expected_blob_path"]] = report["content_utf8"].encode("utf-8")
+        rcpt = self._receipt([candidate["artifact"], report["artifact"]])
+        rcpt["client_label"] = "approval-17.v2"
+        self.srv.blobs[blob_receipt_path("sup-laptop-main", 1)] = json.dumps(rcpt).encode("utf-8")
+        state_dir = Path(self.tmp.name) / "bundle_role_exhausted"
+        (state_dir / "cloud").mkdir(parents=True, exist_ok=True)
+
+        def _read_records_bounded(_sdir):
+            return {"records": []}
+
+        cf.D = {"parse_bounded": json.loads, "read_records_bounded": _read_records_bounded, "H": {"COS_AGENT": "chief-of-staff"}}
+        sent = []
+
+        class FakeEng:
+            audit = None
+
+            def send(self, sender, to, text, **kw):
+                sent.append((to, text))
+                return {"sent": True}
+
+        env = {
+            "CW_FLOOR_EXEC_QUEUE": "1",
+            "CW_FLOOR_QUEUE_URL": self.srv.queue_url,
+            "CW_FLOOR_BLOB_URL": self.srv.blob_url,
+            "CW_FLOOR_ARTIFACTS_BLOB_URL": self.srv.artifacts_url,
+            "CW_FLOOR_EXEC_OWNER": "owner-1",
+            "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-laptop-main",
+            "FLEET_EXEC_KERNEL_BIN": _exec_kernel_bin(),
+        }
+        runner = cf.ExecSupervisorRunner(str(state_dir), env=env)
+        self.addCleanup(runner.close)
+        with mock.patch("fleetkit.exec_client.floor_adapter.default_azure_storage_token_provider", return_value=lambda: "SYNTH_TOKEN"):
+            first = runner.tick(engine=FakeEng(), env=env)
+        self.assertEqual(first["delivered"], 0)
+        self.assertEqual(sent, [])
+
+        pending_path = state_dir / "exec-pending-artifacts.json"
+        pending_doc = json.loads(pending_path.read_text(encoding="utf-8"))
+        held = pending_doc["pending"][rcpt["result_id"]]
+        held["attempts"] = cf._EXEC_ARTIFACT_MAX_ATTEMPTS
+        held["exhausted"] = True
+        held["alarm_sent"] = True
+        held["next_retry_at"] = int(time.time()) + 3600
+        pending_path.write_text(json.dumps(pending_doc), encoding="utf-8")
+        gets_before = list(self.srv.artifact_gets)
+
+        with mock.patch("fleetkit.exec_client.floor_adapter.default_azure_storage_token_provider", return_value=lambda: "SYNTH_TOKEN"):
+            second = runner.tick(engine=FakeEng(), env=env)
+
+        self.assertEqual(second["delivered"], 1, second)
+        self.assertEqual(second["queued_acks"], [1])
+        self.assertEqual(self.srv.artifact_gets, gets_before)
+        self.assertTrue(any("bundle_local_role_record_unavailable" in text for _to, text in sent))
+        journal = json.loads((state_dir / "exec-delivered-results.json").read_text(encoding="utf-8"))
+        entry = journal["delivered"][rcpt["result_id"]]
+        self.assertEqual(entry["bundle_delivery_error"], "bundle_local_role_record_unavailable")
+        self.assertEqual(entry["checks"], "not_run")
+        self.assertEqual(entry["push"], "not_performed")
+        self.assertEqual(len(entry["artifact_paths"]), 2)
+        self.assertTrue(all(Path(path).is_file() for path in entry["artifact_paths"]))
+
+    def test_7f_partial_local_record_keeps_role_and_requester_from_spec_fallback(self):
+        cf = _load_cf()
+        state_dir = Path(self.tmp.name) / "partial_local_record"
+        state_dir.mkdir()
+        partial = {
+            "worker": "bundle-worker",
+            "work_id": self.vec["work_id"],
+            "exec_idempotency_key": "idem_partial",
+            "reports_to": "",
+            "exec_role": "",
+        }
+
+        def _read_records_bounded(_sdir):
+            return {"records": [partial]}
+
+        cf.D = {"read_records_bounded": _read_records_bounded}
+        (state_dir / "exec-spec-cache.json").write_text(json.dumps({
+            "specs": {
+                "direct:partial": {
+                    "work_id": self.vec["work_id"],
+                    "launch_meta": {
+                        "worker": "bundle-worker",
+                        "reports_to": "req-lane",
+                        "repo": "acme-org/widget-service",
+                        "idempotency_key": "idem_partial",
+                        "exec_role": "bundle-coder",
+                    },
+                }
+            }
+        }) + "\n", encoding="utf-8")
+        runner = object.__new__(cf.ExecSupervisorRunner)
+        runner.state_dir = str(state_dir)
+
+        record = runner._lookup_record_for_work(self.vec["work_id"], idempotency_key="idem_partial")
+
+        self.assertEqual(record["exec_role"], "bundle-coder")
+        self.assertEqual(record["reports_to"], "req-lane")
+        self.assertEqual(record["repo"], "acme-org/widget-service")
 
 
 if __name__ == "__main__":
