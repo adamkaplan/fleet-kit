@@ -497,10 +497,14 @@ def resultA : ResultAckInput := {
 theorem counterexample_issue_04_failed_result_is_saved_without_proof_success :
     let failedInp := { resultA with endState := .failed, completionInput := failedCompletion }
     let failed := decideResultAndAck failedInp
-    let cancelledInput := { resultA with endState := .cancelled,
-      completionInput := { failedCompletion with workCancellingOrCancelled := true } }
-    let indeterminateInput := { resultA with endState := .indeterminate,
-      completionInput := { failedCompletion with classification := .unknownOutcome } }
+    let cancelledCompletion : CompletionInput :=
+      { failedCompletion with workCancellingOrCancelled := true }
+    let cancelledInput : ResultAckInput :=
+      { resultA with endState := .cancelled, completionInput := cancelledCompletion }
+    let indeterminateCompletion : CompletionInput :=
+      { failedCompletion with classification := .unknownOutcome }
+    let indeterminateInput : ResultAckInput :=
+      { resultA with endState := .indeterminate, completionInput := indeterminateCompletion }
     (decideCompletion failedCompletion).proofSatisfied = false ∧ failed.saveResult = true ∧
       (decideResultAndAck cancelledInput).terminalState = "cancelled" ∧
       (decideResultAndAck indeterminateInput).terminalState = "indeterminate" :=
