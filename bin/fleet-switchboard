@@ -14759,7 +14759,29 @@ def tell_launch_refused(runner, now, name, reason):
             pass
 
 
+def apply_launch_profile(args):
+    """Expand a fixed --profile preset into unset launch options without changing granted limits or rights."""
+    if getattr(args, "profile", None) != "caretaker-land":
+        return
+    args.cloud = True
+    if not getattr(args, "agent", None):
+        args.agent = "caretaker"
+    if not getattr(args, "role", None):
+        args.role = "caretaker"
+    if not getattr(args, "priority_class", None):
+        args.priority_class = "production"
+    if not getattr(args, "base", None):
+        args.base = "main"
+    if not getattr(args, "branch", None):
+        args.branch = "main"
+    if not getattr(args, "brief_file", None) and not getattr(args, "brief_from_issue", False):
+        args.snapshot_issue = True
+    if not getattr(args, "child_landing_destinations", None):
+        args.child_landing_destinations = ["refs/heads/main"]
+
+
 def cmd_launch(args, runner, now, socket_call=None):
+    apply_launch_profile(args)
     """`_cmd_launch`, and a refusal of it (a LaunchError, or any exit but OK) tells the caller once (#1464); what it prints and returns is unchanged."""
     tee, real = _StderrTee(sys.stderr), sys.stderr
     sys.stderr = tee
@@ -24268,6 +24290,7 @@ def add_core_parsers(sub):
     launch.add_argument("--objective-check-timeout", dest="objective_check_timeout", type=int, default=300, metavar="SEC", help="With --cloud and --objective-check-cmd: timeout in seconds for the post-landing objective check (default 300)")
     launch.add_argument("--objective-check-red-evidence", dest="objective_check_red_evidence", default=None, metavar="REF", help="With --cloud and --objective-check-cmd: evidence reference proving the objective check was red once before coding")
     launch.add_argument("--persistent", action="store_true", help="With --cloud and --agent orchestrator: an always-on orchestrator (one StatefulSet, restart always, no hard or idle limit; only an explicit stop ends it, and its cost is unbounded in time). Refused for a worker or a --stack launch")
+    launch.add_argument("--profile", dest="profile", choices=("caretaker-land",), default=None, help="Apply a fixed launch profile without altering granted limits or rights (caretaker-land: --cloud --agent caretaker --role caretaker --class production --base main --branch main --snapshot-issue --child-landing-destination refs/heads/main)")
     pending = sub.add_parser("pending", help="What is pending for an agent, and why it waits or is held")
     pending.add_argument("name", help="The agent's fleet name")
     pending.add_argument("--json", action="store_true", help="Emit machine-readable JSON instead")

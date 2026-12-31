@@ -2544,6 +2544,75 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
                 brief="cap test", transport_kind="queue", now=1000,
             )
 
+    def test_caretaker_launch_guard_and_profile(self):
+        """Caretaker landing orders must refuse without --child-landing-destination or --snapshot-issue;
+        --profile caretaker-land sets the fixed non-secret options without altering limits/rights."""
+        cfg = {
+            "cloud": {"backend": "floor", "floor_repos": ["acme-org/widget-service"]},
+            "land_repos": ["acme-org/widget-service"],
+        }
+        landing_brief = (
+            "# Goal Order\n- Repository: acme-org/widget-service (refs/heads/main, "
+            "landing strictly through mandatory checks and Lander)\n"
+        )
+        readonly_brief = "# Read-only audit\nInspect logs and report findings.\n"
+        fake_env = {
+            "CW_REMOTE_BACKEND": "floor",
+            "CW_FLOOR_EXEC_QUEUE": "1",
+            "CW_FLOOR_TRANSPORT": "queue",
+        }
+
+        def _base_args(**over):
+            d = dict(
+                name="widget-42-ct", role="caretaker", agent="caretaker",
+                repo="acme-org/widget-service", branch="main", base="main",
+                issue=42, cloud=True, no_commit=False, stack=False,
+                snapshot_issue=True, brief_from_issue=False, brief_file=None,
+                child_landing_destinations=["refs/heads/main"],
+                priority_class="production", profile=None,
+            )
+            d.update(over)
+            return types.SimpleNamespace(**d)
+
+        with mock.patch.dict(os.environ, fake_env, clear=False):
+            # (1) Landing order without --child-landing-destination -> refused
+            with self.assertRaises(self.sb.Refusal) as ctx1:
+                self.cf.check_floor_admission(_base_args(child_landing_destinations=None), "acme-org/widget-service", landing_brief, cfg)
+            self.assertIn("--child-landing-destination", str(ctx1.exception))
+
+            # (2) Issue landing order without --snapshot-issue -> refused
+            with self.assertRaises(self.sb.Refusal) as ctx2:
+                self.cf.check_floor_admission(_base_args(snapshot_issue=False), "acme-org/widget-service", landing_brief, cfg)
+            self.assertIn("--snapshot-issue", str(ctx2.exception))
+
+            # (3) --profile caretaker-land fills fixed options cleanly and passes admission
+            prof_args = types.SimpleNamespace(
+                name="widget-42-ct", profile="caretaker-land", cloud=False,
+                agent=None, role=None, priority_class=None, base=None, branch=None,
+                issue=42, repo="acme-org/widget-service", max_children="12", hard="4h",
+                reports_to="cos", brief_file=None, brief_from_issue=False,
+                snapshot_issue=False, child_landing_destinations=None,
+                no_commit=False, stack=False,
+            )
+            self.sb.apply_launch_profile(prof_args)
+            self.assertTrue(prof_args.cloud)
+            self.assertEqual(prof_args.agent, "caretaker")
+            self.assertEqual(prof_args.role, "caretaker")
+            self.assertEqual(prof_args.priority_class, "production")
+            self.assertEqual(prof_args.base, "main")
+            self.assertEqual(prof_args.branch, "main")
+            self.assertTrue(prof_args.snapshot_issue)
+            self.assertEqual(prof_args.child_landing_destinations, ["refs/heads/main"])
+            self.assertEqual(prof_args.max_children, "12")
+            self.assertEqual(prof_args.hard, "4h")
+            self.cf.check_floor_admission(prof_args, "acme-org/widget-service", landing_brief, cfg)
+
+            # (4) Non-landing read-only caretaker brief still passes without --child-landing-destination
+            self.cf.check_floor_admission(
+                _base_args(child_landing_destinations=None, snapshot_issue=False),
+                "acme-org/widget-service", readonly_brief, cfg,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

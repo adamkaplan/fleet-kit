@@ -703,6 +703,17 @@ def verify_mode(args, brief):
     if getattr(args, "role", None) == "tester": return "verify-only"
     return None
 
+_CARETAKER_LANDING_ORDER_RE = re.compile(
+    r"refs/heads/|\bland_gated\b|landing strictly through|\bland(?:ing)? on `?main`?|\bLander\b",
+    re.I,
+)
+
+
+def _caretaker_brief_wants_landing(text):
+    """Return True when a Caretaker order brief requests delegated child landing."""
+    return bool(_CARETAKER_LANDING_ORDER_RE.search(str(text or "")))
+
+
 def check_floor_admission(args, repo, brief, config):
     """Refuse (exit 2, nothing created) what Floor cannot work: a repository outside `land_repos`, any option/brief/role that skips Land, and unmapped roles."""
     if route_repo(repo, config) != "floor": return
@@ -748,6 +759,26 @@ def check_floor_admission(args, repo, brief, config):
             raise Refusal("refused: %s routes to Floor: role could not be resolved (%s); nothing was created" % (repo, err.code)) from None
         if _role_skips_land(role_def) and COMMISSION_FACTS_PROVIDER is None:
             raise Refusal("refused: %s routes to Floor: role %s writes to the repository without gated landing (coding work must enter Land); nothing was created" % (repo, scrub(role_name, 48)))
+        deleg = (role_def.get("authority") or {}).get("delegation") if isinstance(role_def, dict) else None
+        if isinstance(deleg, dict) and deleg.get("allowed") and (deleg.get("delegatable_roles") or []):
+            if _caretaker_brief_wants_landing(text):
+                if not getattr(args, "child_landing_destinations", None):
+                    raise Refusal(
+                        "refused: %s caretaker launch with a landing order requires --child-landing-destination <ref> "
+                        "(or --profile caretaker-land); nothing was created" % repo
+                    )
+                issue_val = getattr(args, "issue", None)
+                if (
+                    isinstance(issue_val, int)
+                    and not isinstance(issue_val, bool)
+                    and issue_val > 0
+                    and not getattr(args, "snapshot_issue", False)
+                    and not getattr(args, "brief_from_issue", False)
+                ):
+                    raise Refusal(
+                        "refused: %s caretaker launch for an issue landing order requires --snapshot-issue "
+                        "(or --profile caretaker-land) so issue_body_sha is recorded; nothing was created" % repo
+                    )
         return   # admitted via FleetKit role catalog without hardcoded platform role branches
     profile = verify_mode(args, brief) if agents_enabled() else None
     if profile in AGENT_MODES:
