@@ -2548,7 +2548,7 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
         """CoS (#2676): Structural Caretaker launch guard (zero text search) + --profile caretaker-land
         tested through the real CLI argument parser up to workspec.v1 and cloud record issue_body_sha."""
         import os, tempfile
-        from fleetkit.exec_client import translate_floor_workspec
+        from fleetkit.exec_client.floor_adapter import translate_floor_workspec
 
         parser = self.sb.build_parser()
         cfg = dict(
