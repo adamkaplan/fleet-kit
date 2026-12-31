@@ -53,6 +53,7 @@ structure LandingEvidence where
   verified : Bool
   terminalState : String
   proofRequirement : ProofRequirement
+  proofSatisfied : Bool
   landedDest : String
   landedRev : String
   baseRef : String
@@ -92,6 +93,7 @@ inductive GraphError where
   | duplicateItemId (id : String)
   | emptyItemKey (id : String)
   | duplicateItemKey (id : String)
+  | duplicateOperationId (id : String)
   | invalidRefOrRevision (id : String)
   | unknownEndpoint (dependent predecessor : String)
   | selfDependency (id : String)
@@ -105,6 +107,7 @@ def GraphError.code : GraphError → String
   | .duplicateItemId _ => "duplicate_item_id"
   | .emptyItemKey _ => "empty_item_key"
   | .duplicateItemKey _ => "duplicate_item_key"
+  | .duplicateOperationId _ => "duplicate_operation_id"
   | .invalidRefOrRevision _ => "invalid_ref_or_revision"
   | .unknownEndpoint _ _ => "unknown_endpoint"
   | .selfDependency _ => "self_dependency"
@@ -114,7 +117,8 @@ def GraphError.code : GraphError → String
 def findItem (items : List GovItem) (id : String) : Option GovItem :=
   items.find? (fun it => it.id == id)
 
-def checkItemsGo (seenIds : List String) (seenKeys : List ItemKey) : List GovItem → Option GraphError
+def checkItemsGo (seenIds : List String) (seenKeys : List ItemKey) (seenOperations : List String) :
+    List GovItem → Option GraphError
   | [] => none
   | it :: rest =>
       if it.id.isEmpty then
@@ -125,11 +129,13 @@ def checkItemsGo (seenIds : List String) (seenKeys : List ItemKey) : List GovIte
         some (.emptyItemKey it.id)
       else if seenKeys.contains it.key then
         some (.duplicateItemKey it.id)
+      else if seenOperations.contains it.operationId then
+        some (.duplicateOperationId it.operationId)
       else if it.repo.isEmpty || it.requiredBaseRef.isEmpty || it.landingDest.isEmpty ||
           it.operationId.isEmpty || !isValidSha256 it.specSha256 then
         some (.invalidRefOrRevision it.id)
       else
-        checkItemsGo (it.id :: seenIds) (it.key :: seenKeys) rest
+        checkItemsGo (it.id :: seenIds) (it.key :: seenKeys) (it.operationId :: seenOperations) rest
 
 def checkEdges (items : List GovItem) : List LandingEdge → Option GraphError
   | [] => none
@@ -178,7 +184,7 @@ def validateGraph (g : PlanGraph) : Except GraphError Unit :=
   if g.planDigest.isEmpty then
     .error .emptyPlanDigest
   else
-    match checkItemsGo [] [] g.items with
+    match checkItemsGo [] [] [] g.items with
     | some err => .error err
     | none =>
         match checkEdges g.items g.edges with
@@ -212,6 +218,7 @@ def evidenceSatisfiesEdge (e : LandingEdge) (pred : GovItem) (ev : LandingEviden
   ev.verified &&
   ev.terminalState == "done" &&
   ev.proofRequirement == .landedCommit &&
+  ev.proofSatisfied &&
   !ev.landedRev.isEmpty &&
   ev.landedDest == e.requiredLandingDest &&
   ev.repo == e.requiredRepo
@@ -304,7 +311,7 @@ theorem validateGraph_no_cycle_detected (g : PlanGraph) (h : validateGraph g = .
   unfold validateGraph at h
   split at h
   · simp at h
-  · cases hi : checkItemsGo [] [] g.items with
+  · cases hi : checkItemsGo [] [] [] g.items with
     | some err => simp [hi] at h
     | none =>
         cases he : checkEdges g.items g.edges with

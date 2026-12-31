@@ -17,19 +17,28 @@ import (
 )
 
 type recipientCall struct {
+	Kind           string `json:"kind"`
 	OperationID    string `json:"operation_id"`
 	IdempotencyKey string `json:"idempotency_key"`
 	ItemID         string `json:"item_id"`
 }
 
+type recipientReply struct {
+	Known  bool   `json:"known"`
+	WorkID string `json:"work_id,omitempty"`
+}
+
 type countingRecipient struct {
-	t      *testing.T
-	ln     net.Listener
-	ack    atomic.Bool
-	first  chan recipientCall
-	mu     sync.Mutex
-	calls  []recipientCall
-	doneCh chan struct{}
+	t           *testing.T
+	ln          net.Listener
+	ack         atomic.Bool
+	first       chan recipientCall
+	mu          sync.Mutex
+	calls       []recipientCall
+	known       map[string]string
+	admissions  map[string]int
+	lookupCount map[string]int
+	doneCh      chan struct{}
 }
 
 func newCountingRecipient(t *testing.T) *countingRecipient {
@@ -40,7 +49,9 @@ func newCountingRecipient(t *testing.T) *countingRecipient {
 		t.Fatalf("listen recipient: %v", err)
 	}
 	r := &countingRecipient{
-		t: t, ln: ln, first: make(chan recipientCall, 1), doneCh: make(chan struct{}),
+		t: t, ln: ln, first: make(chan recipientCall, 1),
+		known: make(map[string]string), admissions: make(map[string]int), lookupCount: make(map[string]int),
+		doneCh: make(chan struct{}),
 	}
 	go r.serve()
 	t.Cleanup(func() {
@@ -75,15 +86,37 @@ func (r *countingRecipient) handle(conn net.Conn) {
 		r.t.Errorf("decode recipient call: %v", err)
 		return
 	}
+	if call.Kind == "" {
+		r.t.Error("recipient call omitted send/lookup kind")
+		return
+	}
+	var reply recipientReply
 	r.mu.Lock()
 	r.calls = append(r.calls, call)
+	switch call.Kind {
+	case "send":
+		if _, exists := r.known[call.IdempotencyKey]; !exists {
+			workID := "work-" + call.ItemID
+			r.known[call.IdempotencyKey] = workID
+			r.admissions[call.IdempotencyKey]++
+		}
+		reply.Known = true
+		reply.WorkID = r.known[call.IdempotencyKey]
+	case "lookup":
+		r.lookupCount[call.IdempotencyKey]++
+		reply.WorkID, reply.Known = r.known[call.IdempotencyKey]
+	default:
+		r.t.Errorf("unknown recipient call kind %q", call.Kind)
+	}
 	r.mu.Unlock()
 	select {
 	case r.first <- call:
 	default:
 	}
 	if r.ack.Load() {
-		_, _ = conn.Write([]byte(`{"received":true}` + "\n"))
+		if err := json.NewEncoder(conn).Encode(reply); err != nil {
+			r.t.Errorf("write recipient reply: %v", err)
+		}
 	}
 }
 
@@ -97,6 +130,30 @@ func (r *countingRecipient) distinctKeys() map[string]int {
 		got[call.IdempotencyKey]++
 	}
 	return got
+}
+
+func (r *countingRecipient) admittedCount(key string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.admissions[key]
+}
+
+func (r *countingRecipient) lookups(key string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.lookupCount[key]
+}
+
+func (r *countingRecipient) sends(key string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	count := 0
+	for _, call := range r.calls {
+		if call.Kind == "send" && call.IdempotencyKey == key {
+			count++
+		}
+	}
+	return count
 }
 
 func requiredEnv(t *testing.T, name string) string {
@@ -115,7 +172,8 @@ func startSyntheticProcess(t *testing.T, recipientPath, crashPoint string) *exec
 	cmd.Env = append(os.Environ(),
 		"GOVERNANCE_TEST_DATABASE_URL="+requiredEnv(t, "GOVERNANCE_TEST_DATABASE_URL"),
 		"GOVERNANCE_TEST_KERNEL="+requiredEnv(t, "GOVERNANCE_TEST_KERNEL"),
-		"GOVERNANCE_TEST_RECIPIENT_SOCKET="+recipientPath,
+		"GOVERNANCE_TEST_NAMESPACE="+t.Name(),
+		"GOVERNANCE_TEST_RECIPIENT_SOCKET="+recipientPath",
 		"GOVERNANCE_TEST_CRASH_POINT="+crashPoint,
 	)
 	cmd.Stdout = os.Stdout
@@ -175,6 +233,15 @@ func TestCrashAfterOrderSaveBeforeReplyUsesSameStableKey(t *testing.T) {
 	keys := recipient.distinctKeys()
 	if keys[call.IdempotencyKey] == 0 {
 		t.Fatal("restarted service did not reconcile the same idempotency key")
+	}
+	if got := recipient.admittedCount(call.IdempotencyKey); got != 1 {
+		t.Fatalf("recipient admissions for %s = %d, want 1", call.IdempotencyKey, got)
+	}
+	if got := recipient.sends(call.IdempotencyKey); got != 1 {
+		t.Fatalf("send calls for %s = %d, want 1", call.IdempotencyKey, got)
+	}
+	if got := recipient.lookups(call.IdempotencyKey); got == 0 {
+		t.Fatalf("recipient lookup count for %s = 0, want reconciliation lookup", call.IdempotencyKey)
 	}
 	store, err := journal.Open(context.Background(), requiredEnv(t, "GOVERNANCE_TEST_DATABASE_URL"))
 	if err != nil {

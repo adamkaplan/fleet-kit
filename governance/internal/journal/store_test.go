@@ -161,16 +161,18 @@ func TestSavedResultUsesStableReceiptKeyAndConflictsOnOtherContent(t *testing.T)
 	store := postgresStore(t)
 	ctx := context.Background()
 	result := Result{
-		ReceiptID:   "receipt-result-A",
-		OperationID: "operation-result-A",
-		ItemID:      "A",
-		WorkID:      "work-result-A",
-		ResultID:    "result-A",
-		Digest:      "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
-		EndState:    "failed",
-		EventID:     "event-result-A",
-		ExpectedRev: 0,
+		ReceiptID:      "receipt-result-A",
+		OperationID:    "operation-result-A",
+		ItemID:         "A",
+		WorkID:         "work-result-A",
+		ResultID:       "result-A",
+		Digest:         "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+		EndState:       "done",
+		ProofSatisfied: false,
+		EventID:        "event-result-A",
+		ExpectedRev:    0,
 	}
+	originalDigest := result.Digest
 	first, err := store.SaveResult(ctx, result)
 	if err != nil {
 		t.Fatalf("save result: %v", err)
@@ -186,6 +188,12 @@ func TestSavedResultUsesStableReceiptKeyAndConflictsOnOtherContent(t *testing.T)
 	_, err = store.SaveResult(ctx, result)
 	if !errors.Is(err, ErrResultConflict) {
 		t.Fatalf("changed result error = %v, want ErrResultConflict", err)
+	}
+	result.Digest = originalDigest
+	result.ProofSatisfied = true
+	_, err = store.SaveResult(ctx, result)
+	if !errors.Is(err, ErrResultConflict) {
+		t.Fatalf("changed proof fact error = %v, want ErrResultConflict", err)
 	}
 }
 

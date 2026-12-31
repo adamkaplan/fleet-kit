@@ -783,6 +783,7 @@ private def parseLandingEvidence (j : Json) : Except String LandingEvidence := d
     verified := ← j.getObjValAs? Bool "verified"
     terminalState := ← j.getObjValAs? String "terminal_state"
     proofRequirement := ← parseProofRequirement (← j.getObjValAs? String "proof_requirement")
+    proofSatisfied := ← j.getObjValAs? Bool "proof_satisfied"
     landedDest := ← j.getObjValAs? String "landed_dest"
     landedRev := ← j.getObjValAs? String "landed_rev"
     baseRef := ← j.getObjValAs? String "base_ref"
@@ -884,6 +885,12 @@ private def parseResultEndState (s : String) : ResultEndState :=
   | "failed" => .failed
   | "cancelled" => .cancelled
   | "indeterminate" => .indeterminate
+  | _ => .unknown
+
+private def parseLastLookup (s : String) : LastLookup :=
+  match s with
+  | "not_asked" => .notAsked
+  | "confirmed_absent" => .confirmedAbsent
   | _ => .unknown
 
 private def parseSavedOrder (j : Json) : Except String SavedOrder := do
@@ -998,6 +1005,7 @@ private def dispatchNextStepWord : DispatchNextStep → String
   | .none => "none"
   | .sendSameKey => "send_same_key"
   | .lookupByKey => "lookup_by_key"
+  | .surfaceRejectedOrder => "surface_rejected_order"
 
 private def handleGovStepDispatch (p : Json) : Except String Json := do
   let g ← parsePlanGraph (← p.getObjVal? "graph")
@@ -1024,6 +1032,7 @@ private def handleGovStepDispatch (p : Json) : Except String Json := do
     permittedIds := permittedIds
     existingClaim := existingClaim
     existingOrder := existingOrder
+    lastLookup := parseLastLookup (← p.getObjValAs? String "last_lookup")
     itemId := ← p.getObjValAs? String "item_id"
     operationId := ← p.getObjValAs? String "operation_id"
     idempotencyKey := ← p.getObjValAs? String "idempotency_key"
@@ -1110,6 +1119,7 @@ private def parseSavedResult (j : Json) : Except String SavedResult := do
     resultId := ← j.getObjValAs? String "result_id"
     resultDigest := ← j.getObjValAs? String "result_digest"
     endState := parseResultEndState (← j.getObjValAs? String "end_state")
+    proofSatisfied := ← j.getObjValAs? Bool "proof_satisfied"
   }
 
 private def handleGovStepResultAck (p : Json) : Except String Json := do
@@ -1117,7 +1127,6 @@ private def handleGovStepResultAck (p : Json) : Except String Json := do
     | .ok .null => pure none
     | .ok j => pure (some (← parseSavedResult j))
     | .error _ => throw "missing existing_result"
-  let decisionClass := parseChoiceDecisionClass (← p.getObjValAs? String "decision_class")
   let dec := decideResultAndAck {
     holder := ← parseHolderState (← p.getObjVal? "holder")
     activeHolder := ← parseActiveHolder (← p.getObjVal? "active_holder")
@@ -1129,7 +1138,6 @@ private def handleGovStepResultAck (p : Json) : Except String Json := do
     resultId := ← p.getObjValAs? String "result_id"
     resultDigest := ← p.getObjValAs? String "result_digest"
     specSha256 := ← p.getObjValAs? String "spec_sha256"
-    decisionClass := decisionClass
     endState := parseResultEndState (← p.getObjValAs? String "end_state")
     savedOrder := ← parseSavedOrder (← p.getObjVal? "saved_order")
     receipt := ← parseReceiptBinding (← p.getObjVal? "receipt")
@@ -1143,6 +1151,7 @@ private def handleGovStepResultAck (p : Json) : Except String Json := do
     ("idempotent_ack", Json.bool dec.idempotentAck),
     ("new_last_acked_seq", Json.num dec.newLastAckedSeq),
     ("terminal_state", Json.str dec.terminalState),
+    ("proof_satisfied", Json.bool dec.proofSatisfied),
     ("error_code", Json.str dec.errorCode)
   ])
 

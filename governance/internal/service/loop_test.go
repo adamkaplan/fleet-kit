@@ -2,12 +2,16 @@ package service
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"strconv"
 	"testing"
 	"time"
 
@@ -22,15 +26,20 @@ func syntheticInitiative() Initiative {
 		GraphRevision: 1,
 		PlanDigest:    "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
 		Items: []Item{
-			{ID: "A", SpecSHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
-			{ID: "B", SpecSHA256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", RequiresLanding: "A"},
-			{ID: "C", SpecSHA256: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},
+			{ID: "A", OperationID: "operation-A", SpecSHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+			{ID: "B", OperationID: "operation-B", SpecSHA256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", RequiresLanding: "A"},
+			{ID: "C", OperationID: "operation-C", SpecSHA256: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},
 		},
 	}
 }
 
 func TestOnlyVerifiedLandedAUnlocksBWhileCCanRun(t *testing.T) {
-	loop := NewLoop()
+	opts := validOptions(t)
+	loop, err := NewLoopWithOptions(opts)
+	if err != nil {
+		t.Fatalf("construct real loop: %v", err)
+	}
+	defer loop.Close()
 	ini := syntheticInitiative()
 	if err := loop.Submit(context.Background(), ini); err != nil {
 		t.Fatalf("submit: %v", err)
@@ -78,38 +87,117 @@ func TestOnlyVerifiedLandedAUnlocksBWhileCCanRun(t *testing.T) {
 	}
 }
 
-func TestFailClosedInputsEmitZeroOrders(t *testing.T) {
+func TestFailClosedInputsEmitZeroOrdersAndValidCaseEmitsOne(t *testing.T) {
 	cases := []struct {
-		name   string
-		mutate func(*Options)
+		name             string
+		mutate           func(*Options)
+		wantOrders       int
+		wantKernelAbsent bool
 	}{
-		{"changed-plan", func(o *Options) { o.ApprovalPlanDigest = "changed" }},
-		{"self-check", func(o *Options) { o.AssessorID = o.ApproverID }},
-		{"withdrawn-permission", func(o *Options) { o.PermissionWithdrawn = true }},
-		{"expired-permission", func(o *Options) { o.PermissionExpiry = 1; o.NowEpochS = 2 }},
-		{"unknown-authority", func(o *Options) { o.AuthorityID = "unknown"; o.KnownAuthorities = nil }},
-		{"missing-kernel", func(o *Options) { o.KernelPath = "" }},
+		{"valid-control", func(*Options) {}, 1, false},
+		{"changed-plan", func(o *Options) { o.ApprovalPlanDigest = "changed" }, 0, false},
+		{"self-check", func(o *Options) { o.AssessorID = o.ApproverID }, 0, false},
+		{"withdrawn-permission", func(o *Options) { o.PermissionWithdrawn = true }, 0, false},
+		{"expired-permission", func(o *Options) { o.PermissionExpiry = 1; o.NowEpochS = 2 }, 0, false},
+		{"unknown-authority", func(o *Options) { o.AuthorityID = "unknown"; o.KnownAuthorities = nil }, 0, false},
+		{"missing-kernel", func(o *Options) { o.KernelPath = "" }, 0, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			opts := validOptions()
+			opts := validOptions(t)
 			tc.mutate(&opts)
 			loop, err := NewLoopWithOptions(opts)
-			if err != nil {
-				if tc.name == "missing-kernel" {
-					return
+			if tc.wantKernelAbsent {
+				if !errors.Is(err, ErrKernelUnavailable) {
+					t.Fatalf("missing-kernel error = %v, want ErrKernelUnavailable", err)
 				}
+				return
+			}
+			if err != nil {
 				t.Fatalf("construct loop: %v", err)
 			}
+			defer loop.Close()
 			if err := loop.Submit(context.Background(), syntheticInitiative()); err != nil {
 				t.Fatalf("submit: %v", err)
 			}
 			_ = loop.Tick(context.Background())
-			if got := loop.OrderCount(); got != 0 {
-				t.Fatalf("orders = %d, want 0", got)
+			if got := loop.OrderCount(); got != tc.wantOrders {
+				t.Fatalf("orders = %d, want %d", got, tc.wantOrders)
 			}
 		})
 	}
+}
+
+func TestRepeatedEventReturnsStoredDecisionBeforeKernel(t *testing.T) {
+	opts := validOptions(t)
+	proxy, calls := countingKernelProxy(t, opts.KernelPath)
+	opts.KernelPath = proxy
+	loop, err := NewLoopWithOptions(opts)
+	if err != nil {
+		t.Fatalf("construct real loop: %v", err)
+	}
+	defer loop.Close()
+	if err := loop.Submit(context.Background(), syntheticInitiative()); err != nil {
+		t.Fatalf("submit initiative: %v", err)
+	}
+
+	event := DecisionEvent{
+		EventID:  "event-idempotent-claim-A",
+		Sequence: 1,
+		Kind:     "claim",
+		ItemID:   "A",
+	}
+	first, err := loop.ApplyEvent(context.Background(), event)
+	if err != nil {
+		t.Fatalf("first event: %v", err)
+	}
+	before := kernelRequestCount(t, calls)
+	second, err := loop.ApplyEvent(context.Background(), event)
+	if err != nil {
+		t.Fatalf("replayed event: %v", err)
+	}
+	if after := kernelRequestCount(t, calls); after != before {
+		t.Fatalf("kernel calls increased on repeated event: before=%d after=%d", before, after)
+	}
+	if !reflect.DeepEqual(second, first) {
+		t.Fatalf("replayed decision changed: first=%+v second=%+v", first, second)
+	}
+}
+
+func countingKernelProxy(t *testing.T, realKernel string) (string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	counter := filepath.Join(dir, "calls")
+	proxy := filepath.Join(dir, "kernel-proxy")
+	script := "#!/bin/sh\nset -eu\n" +
+		"real=" + strconv.Quote(realKernel) + "\n" +
+		"counter=" + strconv.Quote(counter) + "\n" +
+		"fifo=" + strconv.Quote(filepath.Join(dir, "requests")) + "\n" +
+		"mkfifo \"$fifo\"\n" +
+		"\"$real\" <\"$fifo\" &\n" +
+		"child=$!\n" +
+		"exec 3>\"$fifo\"\n" +
+		"trap 'exec 3>&-; wait \"$child\"' EXIT INT TERM\n" +
+		"while IFS= read -r line; do\n" +
+		"  printf 'x\\n' >>\"$counter\"\n" +
+		"  printf '%s\\n' \"$line\" >&3\n" +
+		"done\n"
+	if err := os.WriteFile(proxy, []byte(script), 0o700); err != nil {
+		t.Fatalf("write kernel proxy: %v", err)
+	}
+	return proxy, counter
+}
+
+func kernelRequestCount(t *testing.T, path string) int {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return 0
+	}
+	if err != nil {
+		t.Fatalf("read kernel request count: %v", err)
+	}
+	return bytes.Count(raw, []byte("\n"))
 }
 
 func TestRealProcessRestartPersistsExactlyOneResultPerItem(t *testing.T) {
@@ -123,6 +211,7 @@ func TestRealProcessRestartPersistsExactlyOneResultPerItem(t *testing.T) {
 	first.Env = append(os.Environ(),
 		"GOVERNANCE_TEST_DATABASE_URL="+dsn,
 		"GOVERNANCE_TEST_KERNEL="+kernel,
+		"GOVERNANCE_TEST_NAMESPACE="+t.Name(),
 		"GOVERNANCE_TEST_RECIPIENT_SOCKET="+recipient,
 		"GOVERNANCE_TEST_CRASH_POINT=after_result_saved_before_ack",
 		"GOVERNANCE_TEST_CRASH_MARKER="+marker,
@@ -144,6 +233,7 @@ func TestRealProcessRestartPersistsExactlyOneResultPerItem(t *testing.T) {
 	second.Env = append(os.Environ(),
 		"GOVERNANCE_TEST_DATABASE_URL="+dsn,
 		"GOVERNANCE_TEST_KERNEL="+kernel,
+		"GOVERNANCE_TEST_NAMESPACE="+t.Name(),
 		"GOVERNANCE_TEST_RECIPIENT_SOCKET="+recipient,
 	)
 	second.Stdout = os.Stdout
@@ -171,6 +261,20 @@ func TestRealProcessRestartPersistsExactlyOneResultPerItem(t *testing.T) {
 		}
 		if count != 1 {
 			t.Fatalf("logical orders for %s = %d, want 1", id, count)
+		}
+		saves, err := store.ResultSaveCount(context.Background(), "initiative-synthetic", id)
+		if err != nil {
+			t.Fatalf("count %s result saves: %v", id, err)
+		}
+		if saves != 1 {
+			t.Fatalf("result saves for %s = %d, want 1", id, saves)
+		}
+		ackedAfterSave, err := store.AckCommittedAfterResult(context.Background(), "initiative-synthetic", id)
+		if err != nil {
+			t.Fatalf("read %s ACK ordering: %v", id, err)
+		}
+		if !ackedAfterSave {
+			t.Fatalf("ACK for %s was not committed after its saved result", id)
 		}
 	}
 }
@@ -223,9 +327,12 @@ func startAckingRecipient(t *testing.T) string {
 	return path
 }
 
-func validOptions() Options {
+func validOptions(t *testing.T) Options {
+	t.Helper()
 	return Options{
-		KernelPath:         "kernel-binary",
+		KernelPath:         processEnv(t, "GOVERNANCE_TEST_KERNEL"),
+		DatabaseURL:        processEnv(t, "GOVERNANCE_TEST_DATABASE_URL"),
+		Namespace:          t.Name(),
 		ApprovalPlanDigest: "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
 		GraphRevision:      1,
 		AuthorityID:        "authority-1",

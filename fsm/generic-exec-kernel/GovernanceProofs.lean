@@ -79,12 +79,14 @@ def landedA : LandingEvidence := {
   verified := true
   terminalState := "done"
   proofRequirement := .landedCommit
+  proofSatisfied := true
   landedDest := "refs/heads/main"
   landedRev := "1111111111111111111111111111111111111111"
   baseRef := "refs/heads/main"
 }
 
-def unverifiedDoneA : LandingEvidence := { landedA with verified := false }
+def unverifiedDoneA : LandingEvidence :=
+  { landedA with verified := false, proofSatisfied := false }
 def queuedA : LandingEvidence := { landedA with terminalState := "transport_queued" }
 
 def baseA : ResolvedBase := {
@@ -171,6 +173,10 @@ theorem concrete_cycle_refused :
                           requiredRepo := itemA.repo,
                           requiredLandingDest := itemA.landingDest,
                           requiredBaseRef := itemA.requiredBaseRef }] } = false := rfl
+
+theorem duplicate_operation_id_refused :
+    validateGraph { graphABC with items := [itemA, { itemB with operationId := itemA.operationId }, itemC] } =
+      .error (.duplicateOperationId itemA.operationId) := rfl
 
 /-- The accepted graph witness is acyclic according to the kernel's computed cycle gate. -/
 theorem accepted_graph_passes_cycle_gate :
@@ -342,6 +348,7 @@ def dispatchA : DispatchInput := {
   permittedIds := ["A", "B", "C"]
   existingClaim := some claimA8
   existingOrder := none
+  lastLookup := .notAsked
   itemId := "A"
   operationId := itemA.operationId
   idempotencyKey := "idempotency-A"
@@ -376,6 +383,35 @@ theorem approved_new_order_possible :
     d.emitOrder = true ∧ d.nextStep = .sendSameKey :=
   ⟨rfl, rfl⟩
 
+def claimB8 : ExistingClaim := {
+  itemId := "B"
+  planDigest := graphABC.planDigest
+  graphRevision := graphABC.graphRevision
+  holderId := holder8.holderId
+  holderGen := holder8.generation
+  operationId := itemB.operationId
+}
+
+def dispatchBOnOldBase : DispatchInput := {
+  dispatchA with
+  evidences := [landedA]
+  resolvedBases := [baseBWithoutA, baseBWithA]
+  resolvedBase := baseBWithoutA
+  terminalIds := ["A", "C"]
+  permittedIds := ["B"]
+  existingClaim := some claimB8
+  itemId := "B"
+  operationId := itemB.operationId
+  idempotencyKey := "idempotency-B"
+  specSha256 := itemB.specSha256
+}
+
+/-- Review A: the base belonging to the order, not another attested base, must contain A. -/
+theorem counterexample_A_order_base_must_contain_predecessor :
+    let d := decideOrderDispatch dispatchBOnOldBase
+    d.emitOrder = false ∧ d.nextStep = .none ∧ d.errorCode = "predecessor_not_landed" :=
+  ⟨rfl, rfl, rfl⟩
+
 /-- Review point 6: fixed permission and one clock must bind to the exact task. -/
 theorem counterexample_issue_06_mandate_must_bind_task_and_clock :
     (decideOrderDispatch { dispatchA with
@@ -394,17 +430,43 @@ theorem counterexample_issue_07_replay_binds_operation_and_content :
       "operation_content_conflict" :=
   ⟨rfl, rfl⟩
 
-/-- Review point 8: uncertain saved order can be looked up after permission expiry; no new effect. -/
-theorem counterexample_issue_08_expired_uncertain_order_returns_lookup :
-    let uncertain := { savedOrderA with submissionState := .transportQueued }
-    let d := decideOrderDispatch { dispatchA with existingOrder := some uncertain, permissionExpiresEpochS := 1000 }
-    d.emitOrder = false ∧ d.nextStep = .lookupByKey ∧ d.idempotentReplay = false :=
+/-- Review C: crash after send but before state write leaves `notSubmitted`; expiry retains lookup. -/
+theorem counterexample_C_expired_not_submitted_order_returns_lookup :
+    let notYetMarked := { savedOrderA with submissionState := .notSubmitted }
+    let inp : DispatchInput := { dispatchA with
+      existingOrder := some notYetMarked
+      permissionExpiresEpochS := 1000
+      lastLookup := .notAsked
+    }
+    let d := decideOrderDispatch inp
+    d.emitOrder = false ∧ d.nextStep = .lookupByKey ∧ d.errorCode = "permission_expired" :=
   ⟨rfl, rfl, rfl⟩
+
+/-- Review D: only confirmed absence plus all fresh checks permits a same-key resend. -/
+theorem counterexample_D_confirmed_absent_retries_same_key_only_when_allowed :
+    let uncertain := { savedOrderA with submissionState := .transportQueued }
+    let unknownInput : DispatchInput := { dispatchA with
+      existingOrder := some uncertain
+      lastLookup := .unknown
+    }
+    let resendInput : DispatchInput := { dispatchA with
+      existingOrder := some uncertain
+      lastLookup := .confirmedAbsent
+    }
+    let unknown := decideOrderDispatch unknownInput
+    let resend := decideOrderDispatch resendInput
+    unknown.nextStep = .lookupByKey ∧ unknown.emitOrder = false ∧
+      resend.nextStep = .sendSameKey ∧ resend.operationId = savedOrderA.operationId :=
+  ⟨rfl, rfl, rfl, rfl⟩
 
 theorem crashed_admitted_order_is_idempotent :
     let d := decideOrderDispatch { dispatchA with existingOrder := some savedOrderA }
     d.emitOrder = false ∧ d.nextStep = .none ∧ d.idempotentReplay = true :=
   ⟨rfl, rfl, rfl⟩
+
+theorem rejected_order_requires_visible_duty :
+    let rejected := { savedOrderA with submissionState := .rejected }
+    (decideOrderDispatch { dispatchA with existingOrder := some rejected }).nextStep = .surfaceRejectedOrder := rfl
 
 /-- Review point 10: an unknown or reserved decision class never emits an order. -/
 theorem counterexample_issue_10_unknown_decision_class_refused :
@@ -471,6 +533,7 @@ def savedResultA : SavedResult := {
   resultId := "result-A"
   resultDigest := "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
   endState := .done
+  proofSatisfied := true
 }
 
 def resultA : ResultAckInput := {
@@ -484,7 +547,6 @@ def resultA : ResultAckInput := {
   resultId := "result-A"
   resultDigest := savedResultA.resultDigest
   specSha256 := itemA.specSha256
-  decisionClass := .approved
   endState := .done
   savedOrder := savedOrderA
   receipt := receiptA
@@ -493,37 +555,52 @@ def resultA : ResultAckInput := {
   ackInput := ackInput
 }
 
-/-- Review point 4: failed bound results save now, even though proofSatisfied is false. -/
-theorem counterexample_issue_04_failed_result_is_saved_without_proof_success :
-    let failedInp := { resultA with endState := .failed, completionInput := failedCompletion }
-    let failed := decideResultAndAck failedInp
+/-- Review B: the reported state and independent proof fact are saved even when they disagree. -/
+theorem counterexample_B_reported_result_and_own_proof_are_both_saved :
+    let reportedDoneInput : ResultAckInput :=
+      { resultA with completionInput := failedCompletion }
+    let reportedFailedInput : ResultAckInput := { resultA with
+      endState := .failed
+      completionInput := verifiedCompletion
+    }
     let cancelledCompletion : CompletionInput :=
       { failedCompletion with workCancellingOrCancelled := true }
-    let cancelledInput : ResultAckInput :=
-      { resultA with endState := .cancelled, completionInput := cancelledCompletion }
+    let cancelledInput : ResultAckInput := { resultA with
+      endState := .cancelled
+      completionInput := cancelledCompletion
+    }
     let indeterminateCompletion : CompletionInput :=
       { failedCompletion with classification := .unknownOutcome }
-    let indeterminateInput : ResultAckInput :=
-      { resultA with endState := .indeterminate, completionInput := indeterminateCompletion }
-    (decideCompletion failedCompletion).proofSatisfied = false ∧ failed.saveResult = true ∧
-      (decideResultAndAck cancelledInput).terminalState = "cancelled" ∧
-      (decideResultAndAck indeterminateInput).terminalState = "indeterminate" :=
-  ⟨rfl, rfl, rfl, rfl⟩
+    let indeterminateInput : ResultAckInput := { resultA with
+      endState := .indeterminate
+      completionInput := indeterminateCompletion
+    }
+    let reportedDone := decideResultAndAck reportedDoneInput
+    let reportedFailed := decideResultAndAck reportedFailedInput
+    let cancelled := decideResultAndAck cancelledInput
+    let indeterminate := decideResultAndAck indeterminateInput
+    reportedDone.saveResult = true ∧ reportedDone.terminalState = "done" ∧
+      reportedDone.proofSatisfied = false ∧ reportedFailed.saveResult = true ∧
+      reportedFailed.terminalState = "failed" ∧ reportedFailed.proofSatisfied = true ∧
+      cancelled.terminalState = "cancelled" ∧ indeterminate.terminalState = "indeterminate" :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 theorem done_result_requires_save_then_ack :
     let first := decideResultAndAck resultA
     let second := decideResultAndAck { resultA with existingResult := some savedResultA }
-    first.saveResult = true ∧ first.allowAck = false ∧ second.saveResult = false ∧
-      second.allowAck = true :=
-  ⟨rfl, rfl, rfl, rfl⟩
+    first.saveResult = true ∧ first.allowAck = false ∧ first.proofSatisfied = true ∧
+      second.saveResult = false ∧ second.allowAck = true :=
+  ⟨rfl, rfl, rfl, rfl, rfl⟩
 
 /-- Review point 7: receipt/result key bindings cannot be substituted. -/
 theorem counterexample_issue_07_result_and_receipt_must_match_operation_work_and_result :
     (decideResultAndAck { resultA with receipt := { receiptA with operationId := "operation-old" } }).errorCode =
       "receipt_binding_mismatch" ∧
     (decideResultAndAck { resultA with existingResult := some { savedResultA with resultDigest := "0" } }).errorCode =
+      "result_content_conflict" ∧
+    (decideResultAndAck { resultA with existingResult := some { savedResultA with proofSatisfied := false } }).errorCode =
       "result_content_conflict" :=
-  ⟨rfl, rfl⟩
+  ⟨rfl, rfl, rfl⟩
 
 def openDispatchDuty : Duty := {
   dutyId := "duty-dispatch-A"
