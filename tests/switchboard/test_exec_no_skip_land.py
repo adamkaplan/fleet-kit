@@ -62,6 +62,7 @@ class TestFloorRefuseSkipLand(Base):
             stack=False,
             persistent=False,
             preview=False,
+            deliver_bundle=False,
         )
         base.update(over)
         return types.SimpleNamespace(**base)
@@ -134,6 +135,24 @@ class TestFloorRefuseSkipLand(Base):
             # Read-only artifact role (policy-auditor) and caretaker (explicit --no-child-landing) are admitted
             self.cf.check_floor_admission(self._args(role="policy-auditor"), self.repo, "Inspect repo.", self.config)
             self.cf.check_floor_admission(self._args(role="caretaker", no_child_landing=True), self.repo, "Coordinate work.", self.config)
+
+    def test_5_bundle_coder_requires_explicit_delivery_and_never_widens_other_roles(self):
+        env = {"CW_REMOTE_BACKEND": "floor", "CW_FLOOR_EXEC_QUEUE": "1", "CW_FLOOR_REPOS": self.repo}
+        pr_repo_config = {"land_repos": []}
+        with mock.patch.dict(os.environ, env, clear=False):
+            self.cf.check_floor_admission(
+                self._args(role="bundle-coder", deliver_bundle=True), self.repo, "Implement FleetKit change.", pr_repo_config,
+            )
+            with self.assertRaises(self.cf.D["Refusal"]) as missing_flag:
+                self.cf.check_floor_admission(
+                    self._args(role="bundle-coder"), self.repo, "Implement FleetKit change.", pr_repo_config,
+                )
+            self.assertIn("--deliver-bundle", str(missing_flag.exception))
+            with self.assertRaises(self.cf.D["Refusal"]) as wrong_role:
+                self.cf.check_floor_admission(
+                    self._args(role="coder", deliver_bundle=True), self.repo, "Implement FleetKit change.", pr_repo_config,
+                )
+            self.assertIn("bundle-coder", str(wrong_role.exception))
 
 
 if __name__ == "__main__":

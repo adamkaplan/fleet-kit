@@ -1,4 +1,4 @@
 {
  "command": "floor",
- "help": "usage: fleet-switchboard floor [-h] {status,findings,console} ... positional arguments: {status,findings,console} status Active and recent author sessions, one per line findings A session's redacted findings and check failures console A session's console text options: -h, --help show this help message and exit"
+ "help": "usage: fleet-switchboard floor [-h] {status,findings,bundle,console} ... positional arguments: {status,findings,bundle,console} status Active and recent author sessions, one per line findings A session's redacted findings and check failures bundle Materialize one verified bundle-coder result into a new clean branch; never pushes or runs checks console A session's console text options: -h, --help show this help message and exit"
 }

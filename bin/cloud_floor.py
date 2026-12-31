@@ -16,6 +16,7 @@ import os
 import time
 import re
 import signal
+import shutil
 import stat
 import subprocess
 import sys
@@ -24,6 +25,7 @@ import types
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 
 
 def _load_local_owed_items():
@@ -80,6 +82,11 @@ class UnavailableArtifactError(FloorError):
     def __init__(self, artifact, status=503):
         super().__init__("the artifact %s is unavailable" % artifact, status)
         self.artifact = artifact
+
+
+class FloorBundleError(FloorError):
+    """A stored candidate bundle could not be verified and checked out safely."""
+
 
 def env_of():
     return os.environ
@@ -628,8 +635,8 @@ def _verify_exec_kernel(binary=None, expected_sha256=None, require_pin=None):
 AGENT_MODES = ("research-assistant", "orchestrator", "caretaker")
 COMMISSION_FACTS_PROVIDER = None   # test-only trusted module dependency (None in production; never set via CLI or env)
 
-def _raw_caller_fingerprint(repo, branch, base, role_name, brief, preview, hard_s, *, issue=None, reports_to=""):
-    """SHA-256 of raw caller inputs (including issue & reports_to), independent of role catalog drift and regenerated wall-clock deadlines."""
+def _raw_caller_fingerprint(repo, branch, base, role_name, brief, preview, hard_s, *, issue=None, reports_to="", deliver_bundle=False):
+    """SHA-256 of raw caller inputs, including the explicit non-landing delivery choice."""
     payload = {
         "repo": str(repo or ""),
         "branch": str(branch or ""),
@@ -641,6 +648,8 @@ def _raw_caller_fingerprint(repo, branch, base, role_name, brief, preview, hard_
         "issue": None if issue is None else int(issue),
         "reports_to": str(reports_to or ""),
     }
+    if deliver_bundle:
+        payload["deliver_bundle"] = True
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 def _build_commission_check_params(spec, raw_facts, now_epoch_s):
@@ -695,6 +704,29 @@ def _role_skips_land(role):
     proof = str((role or {}).get("proof_requirement") or "")
     return policy not in ("main_gated", "branch_gated") or proof != "landed_commit"
 
+
+def _bundle_delivery_allowed(args, role_name, role):
+    """The one explicit exception to Floor's no-skip-Land rule: the closed `bundle-coder` capability."""
+    if not bool(getattr(args, "deliver_bundle", False)) or str(role_name or "") != "bundle-coder" or not isinstance(role, dict):
+        return False
+    auth = role.get("authority") if isinstance(role.get("authority"), dict) else {}
+    deleg = auth.get("delegation") if isinstance(auth.get("delegation"), dict) else {}
+    return bool(
+        role.get("client_label") == "bundle-coder"
+        and role.get("proof_requirement") == "turn_evidence"
+        and role.get("require_task_output") is True
+        and auth.get("effect_class") == "workspace_write"
+        and auth.get("repo_access") == "write"
+        and auth.get("landing_policy") == "none"
+        and auth.get("preview_access") == "none"
+        and auth.get("egress_profile") == "standard"
+        and auth.get("github_api_access", "none") == "none"
+        and deleg.get("allowed") is False
+        and int(deleg.get("max_depth") or 0) == 0
+        and int(deleg.get("max_children") or 0) == 0
+    )
+
+
 def verify_mode(args, brief):
     """`research-assistant` or `orchestrator` for those profiles (agents enabled), `verify-only` for a tester, else None (an author launch)."""
     if agents_enabled():
@@ -704,18 +736,32 @@ def verify_mode(args, brief):
     return None
 
 def check_floor_admission(args, repo, brief, config):
-    """Refuse (exit 2, nothing created) what Floor cannot work: a repository outside `land_repos`, any option/brief/role that skips Land, and unmapped roles."""
-    if route_repo(repo, config) != "floor": return
+    """Refuse what Floor cannot work, except the exact explicit non-landing `bundle-coder` capability."""
     Refusal = D["Refusal"]
-    if not D["H"]["uses_spire_land"](config, repo):
+    routed_floor = route_repo(repo, config) == "floor"
+    agent = getattr(args, "agent", None)
+    role_name = getattr(args, "role", None) or agent or ""
+    deliver_bundle = bool(getattr(args, "deliver_bundle", False))
+    if str(role_name) == "bundle-coder" and not deliver_bundle:
+        raise Refusal("refused: role bundle-coder requires explicit --deliver-bundle; nothing was created")
+    if deliver_bundle and str(role_name) != "bundle-coder":
+        raise Refusal("refused: --deliver-bundle is allowed only for role bundle-coder; nothing was created")
+    if not routed_floor:
+        if deliver_bundle:
+            raise Refusal("refused: --deliver-bundle requires a repository routed to Floor; nothing was created")
+        return
+    uses_land = bool(D["H"]["uses_spire_land"](config, repo))
+    if not uses_land and not (deliver_bundle and str(role_name) == "bundle-coder"):
         raise Refusal("refused: %s lands through pull requests and gates (not in land_repos): Floor only supports spire land repositories until a "
                       "PR-and-gates workflow exists; nothing was created" % repo)
-    agent, text = getattr(args, "agent", None), str(brief or "")
+    text = str(brief or "")
     if getattr(args, "no_commit", False):
         raise Refusal("refused: %s routes to Floor: --no-commit skips Land and is not allowed on Floor; nothing was created" % repo)
     if text.lstrip().startswith("REHEARSAL BRIEF"):
         raise Refusal("refused: %s routes to Floor: REHEARSAL BRIEF skips Land and is not allowed on Floor; nothing was created" % repo)
     exec_mode = exec_transport_mode()
+    if (deliver_bundle or str(role_name) == "bundle-coder") and exec_mode not in ("http", "queue"):
+        raise Refusal("refused: %s bundle-coder delivery requires CW_FLOOR_EXEC_HTTP=1 or CW_FLOOR_EXEC_QUEUE=1; nothing was created" % repo)
     if generic_roles_enabled() and exec_mode == "legacy":
         raise Refusal(
             "refused: %s routes to Floor with CW_FLOOR_GENERIC_ROLES=1 without CW_FLOOR_EXEC_HTTP=1 or CW_FLOOR_EXEC_QUEUE=1 "
@@ -726,7 +772,6 @@ def check_floor_admission(args, repo, brief, config):
         if getattr(args, "stack", False) or re.search(r"^\s*NEEDS:\s*docker\s*$", text, re.I | re.M):
             raise Refusal("refused: %s routes to Floor: --stack and NEEDS: docker are not valid for an ACA sandbox; nothing was created" % repo)
         from fleetkit.exec_client import RoleCatalogError, resolve_role
-        role_name = getattr(args, "role", None) or agent or ""
         cat_path = (env_of().get("CW_ROLE_CATALOG_PATH") or "").strip() or None
         try:
             role_def = resolve_role(str(role_name), path=cat_path)
@@ -746,7 +791,14 @@ def check_floor_admission(args, repo, brief, config):
                     if _prior is not None and _prior.get("state") in ("rejected", "indeterminate", "transport_queued", "in_flight"):
                         return   # allow terminal refusal retrieval or read-only pending reconciliation
             raise Refusal("refused: %s routes to Floor: role could not be resolved (%s); nothing was created" % (repo, err.code)) from None
-        if _role_skips_land(role_def) and COMMISSION_FACTS_PROVIDER is None:
+        if str(role_name) == "bundle-coder" and not deliver_bundle:
+            raise Refusal("refused: %s role bundle-coder requires explicit --deliver-bundle; nothing was created" % repo)
+        if deliver_bundle and not _bundle_delivery_allowed(args, role_name, role_def):
+            raise Refusal("refused: %s --deliver-bundle is allowed only for the exact catalog role bundle-coder; nothing was created" % repo)
+        bundle_allowed = _bundle_delivery_allowed(args, role_name, role_def)
+        if not uses_land and not bundle_allowed:
+            raise Refusal("refused: %s lands through pull requests and gates (not in land_repos): only explicit bundle-coder delivery may skip Land; nothing was created" % repo)
+        if _role_skips_land(role_def) and not bundle_allowed and COMMISSION_FACTS_PROVIDER is None:
             raise Refusal("refused: %s routes to Floor: role %s writes to the repository without gated landing (coding work must enter Land); nothing was created" % (repo, scrub(role_name, 48)))
         deleg = (role_def.get("authority") or {}).get("delegation") if isinstance(role_def, dict) else None
         if isinstance(deleg, dict) and deleg.get("allowed") and (deleg.get("delegatable_roles") or []):
@@ -957,6 +1009,20 @@ def check_priority_tier(args, engine, runner, now, repo=None, config=None):
     return pclass
 
 _EXEC_DEADLINE_MARGIN_S = 30
+
+
+def _exec_turn_timeout(role, hard_s):
+    """Clamp the catalog's per-turn default to the explicit whole-job hard deadline, never raise it."""
+    max_timeout = int(hard_s) - _EXEC_DEADLINE_MARGIN_S
+    if max_timeout < 1:
+        raise D["Refusal"](
+            "refused: launch hard deadline (%ds) is too short for clock margin (%ds); nothing was sent"
+            % (int(hard_s), _EXEC_DEADLINE_MARGIN_S)
+        )
+    default_timeout = int((role.get("default_limits") or {}).get("timeout_seconds") or 600)
+    return min(default_timeout, max_timeout)
+
+
 _EXEC_SPEC_CACHE_MAX_BYTES = 4 * 1024 * 1024
 _EXEC_SPEC_CACHE_DEFAULT_MAX_ENTRIES = 128
 
@@ -1214,6 +1280,7 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
     caller_fp = _raw_caller_fingerprint(
         repo, branch, base, role_name, brief, preview, hard_s,
         issue=getattr(args, "issue", None), reports_to=getattr(args, "reports_to", None) or "",
+        deliver_bundle=bool(getattr(args, "deliver_bundle", False)),
     )
 
     store_path = os.path.join(str(state), "exec-submissions.json")
@@ -1295,17 +1362,16 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
         role_def = resolve_role(role_name, path=cat_path)
     except RoleCatalogError as err:
         raise D["Refusal"]("refused: generic role translation failed (%s); nothing was sent" % err.code) from None
-    if _role_skips_land(role_def) and COMMISSION_FACTS_PROVIDER is None:
+    bundle_allowed = _bundle_delivery_allowed(args, role_name, role_def)
+    if _role_skips_land(role_def) and not bundle_allowed and COMMISSION_FACTS_PROVIDER is None:
         raise D["Refusal"]("refused: role %s writes to the repository without gated landing (coding work must enter Land); nothing was sent" % scrub(role_name, 48))
     if preview and (role_def.get("authority") or {}).get("preview_access") != "read":
         raise D["Refusal"]("refused: --preview requires a role grant with preview_access=read; nothing was sent")
     effective_branch = branch if _role_allows_repo_write(role_def) else ""
     landing_destination = (env_of().get("CW_FLOOR_LANDING_DESTINATION") or "").strip() or _exec_landing_destination(role_def, base, branch)
-    max_timeout = hard_s - _EXEC_DEADLINE_MARGIN_S
-    if max_timeout < 1:
-        raise D["Refusal"]("refused: launch hard deadline (%ds) is too short for clock margin (%ds); nothing was sent" % (hard_s, _EXEC_DEADLINE_MARGIN_S))
-    default_timeout = int((role_def.get("default_limits") or {}).get("timeout_seconds") or 600)
-    clamped_timeout = min(default_timeout, max_timeout)
+    if bundle_allowed and landing_destination:
+        raise D["Refusal"]("refused: bundle-coder cannot name a landing destination; candidate.bundle is the only delivery path")
+    clamped_timeout = _exec_turn_timeout(role_def, hard_s)
 
     spec_args = types.SimpleNamespace(**dict(vars(args), reports_to=supervisor_id))
 
@@ -2223,6 +2289,357 @@ def _lookup_delivered_result_for_read(state, worker_name="", work_id=""):
     Never mutates state, never sends an ACK, and returns None if not found."""
     matches = _lookup_delivered_results_for_read(state, worker_name=worker_name, work_id=work_id)
     return matches[-1] if matches else None
+
+
+_BUNDLE_SHA1_RE = re.compile(r"^[0-9a-f]{40}$")
+_BUNDLE_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_BUNDLE_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_BUNDLE_GIT_TIMEOUT_SECONDS = 60
+_BUNDLE_GIT_OUTPUT_MAX_BYTES = 8 * 1024 * 1024
+
+
+def _bundle_git(args, cwd, operation, *, timeout=_BUNDLE_GIT_TIMEOUT_SECONDS):
+    """Run one bounded Git command with no shell and no interactive credential prompt."""
+    env = dict(
+        os.environ,
+        GIT_TERMINAL_PROMPT="0",
+        GCM_INTERACTIVE="never",
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_CONFIG_GLOBAL=os.devnull,
+    )
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(cwd), *list(args)],
+            check=False,
+            capture_output=True,
+            timeout=timeout,
+            env=env,
+        )
+    except (OSError, subprocess.TimeoutExpired) as err:
+        raise FloorBundleError("%s failed (%s)" % (operation, type(err).__name__)) from None
+    out = proc.stdout or b""
+    err_out = proc.stderr or b""
+    if len(out) > _BUNDLE_GIT_OUTPUT_MAX_BYTES or len(err_out) > _BUNDLE_GIT_OUTPUT_MAX_BYTES:
+        raise FloorBundleError("%s output exceeded its bound" % operation)
+    if proc.returncode != 0:
+        raise FloorBundleError("%s failed (git exit %d)" % (operation, int(proc.returncode)))
+    return out
+
+
+def _bundle_decode(raw, operation, *, encoding="utf-8"):
+    try:
+        return bytes(raw).decode(encoding, "strict")
+    except UnicodeDecodeError:
+        raise FloorBundleError("%s returned invalid text" % operation) from None
+
+
+def _github_repo_from_git_url(raw_url):
+    """Normalize one HTTPS or SSH GitHub remote to owner/repo; never returns a URL containing credentials."""
+    text = str(raw_url or "").strip()
+    if not text or len(text) > 512 or any(ord(ch) < 32 for ch in text):
+        raise FloorBundleError("source repository origin is invalid")
+    ssh = re.fullmatch(r"git@github\.com:([^/]+)/([^/]+?)(?:\.git)?", text, re.I)
+    if ssh:
+        repo = "%s/%s" % (ssh.group(1), ssh.group(2))
+    else:
+        try:
+            parts = urllib.parse.urlsplit(text)
+        except ValueError:
+            raise FloorBundleError("source repository origin is invalid") from None
+        if (
+            parts.scheme != "https"
+            or str(parts.hostname or "").lower() != "github.com"
+            or parts.username
+            or parts.password
+            or parts.query
+            or parts.fragment
+        ):
+            raise FloorBundleError("source repository origin must be a credential-free GitHub HTTPS or SSH URL")
+        path = parts.path.strip("/")
+        if path.endswith(".git"):
+            path = path[:-4]
+        repo = path
+    if not _BUNDLE_REPO_RE.fullmatch(repo):
+        raise FloorBundleError("source repository origin is not owner/repo")
+    return repo.lower()
+
+
+def _delivered_bundle_artifact(entry):
+    if str(entry.get("client_label") or "") != "bundle-coder":
+        raise FloorBundleError("stored result was not delivered by the bundle-coder role")
+    if str(entry.get("status") or "") != "done" or entry.get("disposition") != "accepted" or entry.get("notice_sent") is not True:
+        raise FloorBundleError("stored result is not durably delivered")
+    if str(entry.get("proof_requirement") or "") != "turn_evidence" or entry.get("proof_satisfied") is not True:
+        raise FloorBundleError("stored result is not satisfied turn_evidence")
+    if entry.get("artifact_manifest_truncated") is True:
+        raise FloorBundleError("stored artifact manifest is truncated")
+    manifest = entry.get("artifact_manifest")
+    if not isinstance(manifest, list):
+        raise FloorBundleError("stored result has no durable bundle artifact manifest")
+    candidates = [
+        art for art in manifest
+        if isinstance(art, dict) and str(art.get("path") or "") == "candidate.bundle"
+    ]
+    if len(candidates) != 1:
+        raise FloorBundleError("stored result must contain exactly one candidate.bundle artifact")
+    art = candidates[0]
+    if art.get("omitted") is True:
+        raise FloorBundleError("candidate.bundle was omitted from the delivered result")
+    if str(art.get("kind") or "") != "git_bundle":
+        raise FloorBundleError("candidate.bundle is not declared as a git_bundle")
+    sha = str(art.get("sha256") or "")
+    base_sha = str(art.get("base_sha") or "")
+    head_sha = str(art.get("head_sha") or "")
+    size = art.get("bytes")
+    if not _BUNDLE_SHA256_RE.fullmatch(sha):
+        raise FloorBundleError("candidate.bundle sha256 is invalid")
+    if not _BUNDLE_SHA1_RE.fullmatch(base_sha) or not _BUNDLE_SHA1_RE.fullmatch(head_sha):
+        raise FloorBundleError("candidate.bundle base_sha or head_sha is invalid")
+    if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+        raise FloorBundleError("candidate.bundle declared byte size is invalid")
+    return {
+        "path": "candidate.bundle",
+        "kind": "git_bundle",
+        "sha256": sha,
+        "bytes": size,
+        "base_sha": base_sha,
+        "head_sha": head_sha,
+    }
+
+
+def materialize_delivered_bundle(state_dir, selector, expected_base_sha, branch, out_dir, source_repo, *, transport=None):
+    """Fetch one delivered turn-evidence candidate bundle and create it in a NEW isolated worktree.
+
+    The command reads only the durable delivered-result journal plus the artifact store through the
+    existing queue/Blob transport. It never consumes a signed URL, never pushes, and never runs checks.
+    `turn_evidence` means the bundle was delivered and verified, not that its code checks passed.
+    """
+    from fleetkit.core.safe_io import SafeIOError, read_bytes
+    from fleetkit.exec_client.lifecycle import MAX_BUNDLE_ARTIFACT_BYTES
+
+    ident = str(selector or "").strip()
+    if not ident or len(ident) > 128 or "/" in ident or any(ord(ch) < 32 for ch in ident):
+        raise FloorBundleError("bundle selector is invalid")
+    base_arg = str(expected_base_sha or "").strip().lower()
+    if not _BUNDLE_SHA1_RE.fullmatch(base_arg):
+        raise FloorBundleError("--base-sha must be one 40-hex commit")
+    branch_name = str(branch or "").strip()
+    if not branch_name or len(branch_name) > 200 or branch_name.startswith("-"):
+        raise FloorBundleError("--branch is invalid")
+
+    try:
+        if ident.startswith("wrk_"):
+            matches = _lookup_delivered_results_for_read(state_dir, work_id=ident)
+        else:
+            matches = _lookup_delivered_results_for_read(state_dir, worker_name=ident)
+    except Exception as err:
+        raise FloorBundleError("stored delivered-result journal is unreadable (%s)" % type(err).__name__) from None
+    if not matches:
+        raise FloorBundleError("no durably delivered result was found for that selector")
+    entry = matches[-1]
+    art = _delivered_bundle_artifact(entry)
+    if art["base_sha"] != base_arg:
+        raise FloorBundleError("candidate.bundle base_sha does not equal the ordered base commit")
+    if art["bytes"] > MAX_BUNDLE_ARTIFACT_BYTES:
+        raise FloorBundleError("candidate.bundle declared byte size exceeds the bundle limit")
+    repo = str(entry.get("repo") or "").strip()
+    if not _BUNDLE_REPO_RE.fullmatch(repo):
+        raise FloorBundleError("stored result has no valid repository")
+    work_id = str(entry.get("work_id") or "")
+    result_id = str(entry.get("result_id") or "")
+    if not work_id or not result_id:
+        raise FloorBundleError("stored result identity is incomplete")
+
+    source_arg = os.fspath(source_repo)
+    if not isinstance(source_arg, str) or not source_arg or len(source_arg) > 4096 or "\x00" in source_arg:
+        raise FloorBundleError("--source-repo path is invalid")
+    source_abs = os.path.abspath(source_arg)
+    try:
+        source_stat = os.lstat(source_abs)
+    except OSError:
+        raise FloorBundleError("--source-repo is not a real directory") from None
+    if not stat.S_ISDIR(source_stat.st_mode) or stat.S_ISLNK(source_stat.st_mode):
+        raise FloorBundleError("--source-repo must be a real directory, not a link")
+    source = os.path.realpath(source_abs)
+    if not stat.S_ISDIR(os.lstat(source).st_mode):
+        raise FloorBundleError("--source-repo must be a real directory, not a link")
+    _bundle_git(["rev-parse", "--git-dir"], source, "source git repository check")
+    origin_raw = _bundle_decode(
+        _bundle_git(["remote", "get-url", "origin"], source, "source origin read"),
+        "source origin read",
+    ).strip()
+    source_repo_slug = _github_repo_from_git_url(origin_raw)
+    if source_repo_slug != repo.lower():
+        raise FloorBundleError("source repository does not match the delivered result")
+    _bundle_git(["cat-file", "-e", base_arg + "^{commit}"], source, "ordered base commit check")
+    checked_branch = _bundle_decode(
+        _bundle_git(["check-ref-format", "--branch", branch_name], source, "branch validation"),
+        "branch validation",
+    ).strip()
+    if checked_branch != branch_name:
+        raise FloorBundleError("--branch is not a stable git branch name")
+    existing_ref = _bundle_decode(
+        _bundle_git(
+            ["for-each-ref", "--format=%(refname)", "refs/heads/" + branch_name],
+            source,
+            "existing local branch check",
+        ),
+        "existing local branch check",
+    ).strip()
+    if existing_ref:
+        raise FloorBundleError("--branch already exists in the source worktree; refusing to overwrite it")
+
+    out_arg = os.fspath(out_dir)
+    if not isinstance(out_arg, str) or not out_arg or len(out_arg) > 4096 or "\x00" in out_arg:
+        raise FloorBundleError("--out path is invalid")
+    out_path = Path(os.path.abspath(out_arg))
+    parent = out_path.parent
+    try:
+        parent_stat = os.lstat(str(parent))
+    except OSError:
+        raise FloorBundleError("output parent directory does not exist") from None
+    if not stat.S_ISDIR(parent_stat.st_mode) or stat.S_ISLNK(parent_stat.st_mode):
+        raise FloorBundleError("output parent must be a real directory")
+    if os.path.lexists(str(out_path)):
+        raise FloorBundleError("output path already exists; refusing to overwrite a worktree")
+    try:
+        out_path.resolve(strict=False).relative_to(Path(source).resolve(strict=True))
+    except ValueError:
+        pass
+    else:
+        raise FloorBundleError("output worktree must be outside the source worktree")
+
+    raw_bytes = None
+    results_root = os.path.realpath(os.path.join(str(state_dir), "exec-results"))
+    saved_paths = entry.get("artifact_paths") if isinstance(entry.get("artifact_paths"), list) else []
+    if len(saved_paths) > _EXEC_RESULT_ARTIFACT_MAX_ITEMS:
+        raise FloorBundleError("stored result names too many saved artifacts")
+    for raw_path in saved_paths:
+        if not isinstance(raw_path, str) or not raw_path.endswith("candidate.bundle"):
+            continue
+        try:
+            if os.path.dirname(os.path.realpath(raw_path)) != results_root:
+                continue
+            candidate = read_bytes(raw_path, min(MAX_BUNDLE_ARTIFACT_BYTES, art["bytes"]))
+        except SafeIOError:
+            continue
+        if len(candidate) == art["bytes"] and hashlib.sha256(candidate).hexdigest() == art["sha256"]:
+            raw_bytes = candidate
+            break
+    if raw_bytes is None:
+        if transport is None:
+            transport, _store, _owner, _supervisor_id = _exec_http_lifecycle_transport(record_mode="queue")
+        try:
+            raw = transport.fetch_work_artifact(
+                work_id=work_id,
+                artifact_path=art["path"],
+                expected_sha256=art["sha256"],
+                expected_bytes=art["bytes"],
+                max_bytes=MAX_BUNDLE_ARTIFACT_BYTES,
+            )
+        except Exception as err:
+            from fleetkit.exec_client import CodecError, TransportError
+            if isinstance(err, (CodecError, TransportError)):
+                code = scrub(getattr(err, "code", type(err).__name__), 80)
+                raise FloorBundleError("candidate.bundle fetch failed (%s); run az login if required and retry" % code) from None
+            raise FloorBundleError("candidate.bundle fetch failed (%s)" % type(err).__name__) from None
+        if not isinstance(raw, (bytes, bytearray)):
+            raise FloorBundleError("candidate.bundle fetch returned invalid bytes")
+        raw_bytes = bytes(raw)
+    if len(raw_bytes) != art["bytes"] or hashlib.sha256(raw_bytes).hexdigest() != art["sha256"]:
+        raise FloorBundleError("candidate.bundle bytes or sha256 do not match the delivered manifest")
+
+    bundle_tmp = None
+    created_out = False
+    try:
+        _bundle_git(["clone", "--no-hardlinks", "--no-checkout", source, str(out_path)], parent, "isolated checkout clone", timeout=120)
+        created_out = True
+        os.chmod(str(out_path), 0o700)
+        _bundle_git(["remote", "set-url", "origin", origin_raw], out_path, "isolated checkout origin")
+        fd, bundle_tmp = tempfile.mkstemp(prefix=".fleet-bundle-", dir=str(parent))
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(raw_bytes)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(bundle_tmp, 0o600)
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+
+        _bundle_git(["bundle", "verify", bundle_tmp], out_path, "git bundle verify")
+        refs_raw = _bundle_decode(
+            _bundle_git(["bundle", "list-heads", bundle_tmp], out_path, "git bundle ref count"),
+            "git bundle ref count",
+        )
+        lines = [line for line in refs_raw.splitlines() if line.strip()]
+        if len(lines) != 1:
+            raise FloorBundleError("candidate.bundle must contain exactly one ref")
+        ref_parts = lines[0].split(maxsplit=1)
+        if len(ref_parts) != 2:
+            raise FloorBundleError("candidate.bundle ref line is invalid")
+        bundle_head, source_ref = ref_parts
+        if not _BUNDLE_SHA1_RE.fullmatch(bundle_head) or bundle_head != art["head_sha"]:
+            raise FloorBundleError("candidate.bundle ref does not match the declared head_sha")
+        if source_ref == "HEAD":
+            pass
+        elif source_ref.startswith("refs/heads/") and len(source_ref) <= 256:
+            _bundle_git(["check-ref-format", source_ref], out_path, "candidate bundle ref validation")
+        else:
+            raise FloorBundleError("candidate.bundle ref is neither HEAD nor one valid branch ref")
+
+        temp_ref = "refs/fleetkit-bundle/" + hashlib.sha256(raw_bytes).hexdigest()[:24]
+        _bundle_git(["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", bundle_tmp, source_ref + ":" + temp_ref], out_path, "candidate bundle fetch", timeout=120)
+        fetched_head = _bundle_decode(
+            _bundle_git(["rev-parse", temp_ref + "^{commit}"], out_path, "candidate head read"),
+            "candidate head read",
+            encoding="ascii",
+        ).strip()
+        if fetched_head != art["head_sha"]:
+            raise FloorBundleError("fetched candidate head changed")
+        _bundle_git(["merge-base", "--is-ancestor", base_arg, fetched_head], out_path, "base ancestry check")
+        target_ref = "refs/heads/" + branch_name
+        _bundle_git(["update-ref", target_ref, fetched_head, "0" * 40], out_path, "new branch creation")
+        _bundle_git(["update-ref", "-d", temp_ref], out_path, "temporary ref cleanup")
+        _bundle_git(["switch", "--quiet", branch_name], out_path, "new branch checkout")
+        final_head = _bundle_decode(
+            _bundle_git(["rev-parse", "HEAD"], out_path, "final head check"),
+            "final head check",
+            encoding="ascii",
+        ).strip()
+        if final_head != fetched_head:
+            raise FloorBundleError("new worktree HEAD does not match the verified candidate")
+        if _bundle_git(["status", "--porcelain"], out_path, "new worktree cleanliness check").strip():
+            raise FloorBundleError("new worktree is not clean after bundle materialization")
+    except BaseException:
+        if created_out:
+            shutil.rmtree(str(out_path), ignore_errors=True)
+        raise
+    finally:
+        if bundle_tmp:
+            try:
+                os.unlink(bundle_tmp)
+            except OSError:
+                pass
+
+    return {
+        "work_id": work_id,
+        "result_id": result_id,
+        "repo": repo.lower(),
+        "base_sha": base_arg,
+        "head_sha": art["head_sha"],
+        "bundle_sha256": art["sha256"],
+        "bundle_bytes": art["bytes"],
+        "branch": branch_name,
+        "out": str(out_path),
+        "delivery": "candidate_bundle_verified",
+        "proof_requirement": "turn_evidence",
+        "checks": "not_run",
+        "push": "not_performed",
+    }
 
 
 def _print_saved_result_history(entries):
@@ -5962,6 +6379,35 @@ _EXEC_OUTCOME_DISPOSITION = {
     "indeterminate": "escalated",
 }
 _EXEC_DELIVERED_MAX_ENTRIES = 2000
+_EXEC_RESULT_ARTIFACT_MAX_ITEMS = 64
+
+
+def _result_artifact_manifest(artifacts):
+    """Allow-listed receipt metadata only; never retain a signed URL or other unbounded artifact field."""
+    if not isinstance(artifacts, list):
+        return [], True
+    items = []
+    for art in artifacts[:_EXEC_RESULT_ARTIFACT_MAX_ITEMS]:
+        if not isinstance(art, dict):
+            continue
+        try:
+            size = int(art.get("bytes") or 0)
+        except (TypeError, ValueError):
+            size = -1
+        item = {
+            "path": str(art.get("path") or ""),
+            "kind": str(art.get("kind") or ""),
+            "sha256": str(art.get("sha256") or ""),
+            "bytes": size,
+            "base_sha": str(art.get("base_sha") or ""),
+            "head_sha": str(art.get("head_sha") or ""),
+        }
+        if art.get("omitted") is True:
+            item["omitted"] = True
+            item["omitted_reason"] = str(art.get("omitted_reason") or "omitted")
+        items.append(item)
+    return items, len(artifacts) > _EXEC_RESULT_ARTIFACT_MAX_ITEMS
+
 
 def _bounded_int_env(source, key, default, lo, hi):
     try:
@@ -5998,7 +6444,13 @@ def _read_safe_json_obj(path, max_bytes=2 * 1024 * 1024):
             chunks.append(chunk)
     finally:
         os.close(fd)
-    data = D["parse_bounded"](b"".join(chunks).decode("utf-8"))
+    text = b"".join(chunks).decode("utf-8")
+    try:
+        parser = D["parse_bounded"]
+    except (NameError, KeyError, TypeError):
+        from fleetkit.exec_client.codec import parse_strict_json
+        parser = parse_strict_json
+    data = parser(text)
     if not isinstance(data, dict):
         raise FloorError("state file is not a JSON object")
     return data
@@ -6922,11 +7374,13 @@ class ExecSupervisorRunner:
             # comment (if needed) and save again, then return disposition for ACK.
             from fleetkit.exec_client.lifecycle import format_failed_objective_issue_comment, is_failed_objective_check
             proof_obj = rcpt.get("proof") if isinstance(rcpt.get("proof"), dict) else {}
+            artifact_manifest, artifact_manifest_truncated = _result_artifact_manifest(arts)
             journal_entry = {
                 "disposition": disp,
                 "work_id": str(rcpt.get("work_id") or ""),
                 "idempotency_key": str(rcpt.get("idempotency_key") or (record or {}).get("exec_idempotency_key") or ""),
                 "worker": str((record or {}).get("worker") or ""),
+                "repo": str((record or {}).get("repo") or ""),
                 "seq": int(rcpt.get("seq") or 0),
                 "target": primary_target,
                 "delivered_at": now_s,
@@ -6934,11 +7388,16 @@ class ExecSupervisorRunner:
                 "notice_sent": False,
                 "resolved_rev": str(rcpt.get("resolved_rev") or ""),
                 "landed_sha": str(proof_obj.get("landed_sha") or ""),
+                "proof_requirement": str(proof_obj.get("requirement") or ""),
                 "proof_satisfied": bool(proof_obj.get("satisfied", False)),
                 "summary": str(rcpt.get("summary") or ""),
                 "error_code": str(rcpt.get("error_code") or ""),
                 "client_label": str(rcpt.get("client_label") or ""),
                 "artifact_paths": list(saved_paths),
+                "artifact_manifest": artifact_manifest,
+                "artifact_manifest_truncated": artifact_manifest_truncated,
+                "checks": "not_run" if str((record or {}).get("exec_role") or "") == "bundle-coder" else "as_reported",
+                "push": "not_performed" if str((record or {}).get("exec_role") or "") == "bundle-coder" else "landing_managed",
             }
             for _fk in ("resolves_work_id", "resolves_result_id", "resolves_terminal_state", "resolution_kind"):
                 if rcpt.get(_fk):
