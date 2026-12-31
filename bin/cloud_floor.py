@@ -7075,19 +7075,18 @@ class ExecSupervisorRunner:
                 return ""
             if journal_entry.get("objective_issue_comment_pending") is True:
                 _attempt_objective_issue_comment(rid, journal_entry)
-            # Persist work_id onto the cloud record when learned from a delivered receipt so finished queue jobs carry work_id.
+            # Close the local cloud record (ended_at, state, floor_state, result_id, work_id) when a final result is accepted.
             rcpt_wid = str(rcpt.get("work_id") or "").strip()
             rec_worker = str((record or {}).get("worker") or "").strip()
-            if rcpt_wid and rec_worker and not str((record or {}).get("work_id") or "").strip():
-                rec_path = os.path.join(runner_self.state_dir, "cloud", rec_worker + ".json")
-                if os.path.isfile(rec_path):
-                    try:
-                        disk_rec = _read_safe_json_obj(rec_path, max_bytes=65536)
-                        if isinstance(disk_rec, dict) and not str(disk_rec.get("work_id") or "").strip():
-                            disk_rec["work_id"] = rcpt_wid
-                            _write_private(rec_path, json.dumps(disk_rec, sort_keys=True))
-                    except OSError:
-                        pass
+            if rec_worker and not rcpt_wid.endswith(":objective_check"):
+                _close_cloud_record_from_result(
+                    runner_self.state_dir,
+                    rec_worker,
+                    work_id=rcpt_wid,
+                    status=str(rcpt.get("terminal_state") or journal_entry.get("status") or "done"),
+                    result_id=rid,
+                    ended_at_epoch=journal_entry.get("delivered_at") or now_s,
+                )
 
             delivered_budget[0] += 1
             if getattr(engine, "audit", None) is not None:
@@ -7889,9 +7888,136 @@ def _caretaker_runner_envs(state_dir, base_source):
     return out
 
 
+def _utc_iso_from_epoch(epoch):
+    try:
+        ts = float(epoch)
+    except (TypeError, ValueError):
+        ts = time.time()
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+
+
+def _close_cloud_record_from_result(state_dir, worker, *, work_id="", status="done", result_id="", ended_at_epoch=None):
+    """Idempotently write ended_at, state, floor_state, result_id, and work_id onto `<state_dir>/cloud/<worker>.json`
+    once a final result is accepted. Returns True when the file was updated, False when already closed or absent."""
+    worker = str(worker or "").strip()
+    if not worker or "/" in worker or "\\" in worker or worker in (".", ".."):
+        return False
+    rec_path = os.path.join(str(state_dir), "cloud", worker + ".json")
+    if not os.path.isfile(rec_path):
+        return False
+    try:
+        disk_rec = _read_safe_json_obj(rec_path, max_bytes=65536)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(disk_rec, dict):
+        return False
+    changed = False
+    wid = str(work_id or "").strip()
+    if wid and not str(disk_rec.get("work_id") or "").strip():
+        disk_rec["work_id"] = wid
+        changed = True
+    term = str(status or "done").strip().lower() or "done"
+    if not disk_rec.get("ended_at"):
+        disk_rec["ended_at"] = _utc_iso_from_epoch(ended_at_epoch)
+        changed = True
+    if str(disk_rec.get("state") or "").strip().lower() != term:
+        disk_rec["state"] = term
+        changed = True
+    if str(disk_rec.get("floor_state") or "").strip().lower() != term:
+        disk_rec["floor_state"] = term
+        changed = True
+    rid = str(result_id or "").strip()
+    if rid and not str(disk_rec.get("result_id") or "").strip():
+        disk_rec["result_id"] = rid
+        changed = True
+    if not changed:
+        return False
+    try:
+        _write_private(rec_path, json.dumps(disk_rec, sort_keys=True))
+    except OSError:
+        return False
+    return True
+
+
+def reconcile_closed_cloud_records(state_dir, delivered_doc=None):
+    """Close any open `<state_dir>/cloud/*.json` records whose accepted final result is already stored in
+    `exec-delivered-results.json` (covers existing records and restarts without manual cleanup). Returns count closed."""
+    cloud_dir = os.path.join(str(state_dir), "cloud")
+    if not os.path.isdir(cloud_dir):
+        return 0
+    if delivered_doc is None:
+        jpath = os.path.join(str(state_dir), "exec-delivered-results.json")
+        if not os.path.isfile(jpath):
+            return 0
+        try:
+            delivered_doc = _read_safe_json_obj(jpath, max_bytes=4 * 1024 * 1024)
+        except (OSError, ValueError):
+            return 0
+    delivered = (delivered_doc or {}).get("delivered") if isinstance(delivered_doc, dict) else None
+    if not isinstance(delivered, dict) or not delivered:
+        return 0
+    by_wid, by_worker = {}, {}
+    for rid, entry in delivered.items():
+        if not isinstance(entry, dict) or not entry.get("notice_sent"):
+            continue
+        if str(entry.get("disposition") or "") != "accepted":
+            continue
+        wid = str(entry.get("work_id") or "").strip()
+        if wid.endswith(":objective_check"):
+            continue
+        item = (str(rid), entry)
+        if wid:
+            by_wid[wid] = item
+        wname = str(entry.get("worker") or "").strip()
+        if wname:
+            prev = by_worker.get(wname)
+            if prev is None or int((entry.get("delivered_at") or 0)) >= int((prev[1].get("delivered_at") or 0)):
+                by_worker[wname] = item
+    if not by_wid and not by_worker:
+        return 0
+    closed = 0
+    try:
+        names = sorted(os.listdir(cloud_dir))
+    except OSError:
+        return 0
+    for fn in names:
+        if not fn.endswith(".json"):
+            continue
+        worker = fn[:-5]
+        rec_path = os.path.join(cloud_dir, fn)
+        try:
+            rec = _read_safe_json_obj(rec_path, max_bytes=65536)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(rec, dict) or rec.get("ended_at"):
+            continue
+        rec_wid = str(rec.get("work_id") or "").strip()
+        match = by_wid.get(rec_wid) if rec_wid else None
+        if match is None:
+            cand = by_worker.get(worker)
+            if cand is not None:
+                cand_wid = str(cand[1].get("work_id") or "").strip()
+                if not rec_wid or not cand_wid or rec_wid == cand_wid:
+                    match = cand
+        if match is None:
+            continue
+        rid, entry = match
+        if _close_cloud_record_from_result(
+            state_dir,
+            worker,
+            work_id=str(entry.get("work_id") or ""),
+            status=str(entry.get("status") or "done"),
+            result_id=rid,
+            ended_at_epoch=entry.get("delivered_at"),
+        ):
+            closed += 1
+    return closed
+
+
 def exec_supervisor_tick(state_dir, engine=None, env=None):
     """One bounded switchboard-daemon supervisor tick (`CW_FLOOR_EXEC_HTTP=1`, `CW_FLOOR_EXEC_QUEUE=1`,
     or per-launch opt-in records in `state_dir/cloud/`). Off by default; never blocks other delivery."""
+    reconcile_closed_cloud_records(state_dir)
     source = _read_floor_settings_copy() if env is None else env
     owner, sup_id = _exec_supervisor_identity(source)
     key = (str(state_dir), (source.get("CW_FLOOR_EXEC_BASE_URL") or "").strip(), owner, sup_id, (source.get("CW_FLOOR_ENVIRONMENT") or "").strip())

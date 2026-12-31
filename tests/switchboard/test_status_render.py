@@ -256,6 +256,86 @@ class TestStatusRender(unittest.TestCase):
         self.assertIn("unknown", wk_block)
         self.assertNotIn("  none", wk_block)
 
+    def test_reconcile_closes_finished_cloud_records_from_stored_results_and_marks_not_live(self):
+        """RED on main: accepted final results in exec-delivered-results.json close open cloud/*.json records
+        idempotently (writing ended_at/state/floor_state/result_id) and cloud_record_live returns False for them."""
+        import json
+        import tempfile
+        from fleetkit.switchboard import heavy_budget as hb
+
+        cf_spec = importlib.util.spec_from_file_location("cloud_floor_close_test", REPO / "bin" / "cloud_floor.py")
+        cf = importlib.util.module_from_spec(cf_spec)
+        cf_spec.loader.exec_module(cf)
+
+        with tempfile.TemporaryDirectory() as d:
+            cloud = Path(d) / "cloud"
+            cloud.mkdir()
+            (cloud / "ct-done-12.json").write_text(json.dumps({
+                "agent": "caretaker",
+                "mode": "orchestrator",
+                "repo": "acme-org/widget-service",
+                "session": "ses_done_12",
+                "work_id": "wrk_done_12",
+                "exec_transport": "queue",
+                "hard_deadline": "2099-01-01T00:00:00Z",
+            }))
+            (cloud / "ct-still-live-17.json").write_text(json.dumps({
+                "agent": "caretaker",
+                "mode": "orchestrator",
+                "repo": "acme-org/widget-service",
+                "session": "ses_live_17",
+                "work_id": "wrk_live_17",
+                "exec_transport": "queue",
+                "hard_deadline": "2099-01-01T00:00:00Z",
+            }))
+            (Path(d) / "exec-delivered-results.json").write_text(json.dumps({
+                "delivered": {
+                    "res_done_12": {
+                        "worker": "ct-done-12",
+                        "work_id": "wrk_done_12",
+                        "status": "done",
+                        "disposition": "accepted",
+                        "notice_sent": True,
+                        "delivered_at": 1798674619,
+                    },
+                    # Objective check result must NOT close the still-live parent record
+                    "res_oc_17": {
+                        "worker": "ct-still-live-17",
+                        "work_id": "wrk_live_17:objective_check",
+                        "status": "done",
+                        "disposition": "accepted",
+                        "notice_sent": True,
+                        "delivered_at": 1798674620,
+                    },
+                },
+            }))
+            closed1 = cf.reconcile_closed_cloud_records(d)
+            closed2 = cf.reconcile_closed_cloud_records(d)
+            self.assertEqual(closed1, 1)
+            self.assertEqual(closed2, 0)  # idempotent on restart / repeat tick
+
+            rec_done = json.loads((cloud / "ct-done-12.json").read_text())
+            rec_live = json.loads((cloud / "ct-still-live-17.json").read_text())
+            self.assertEqual(rec_done["state"], "done")
+            self.assertEqual(rec_done["floor_state"], "done")
+            self.assertEqual(rec_done["result_id"], "res_done_12")
+            self.assertTrue(rec_done.get("ended_at"))
+            self.assertIsNone(rec_live.get("ended_at"))
+
+            # cloud_record_live must treat the closed record as NOT live (stops false quiet/lost-worker notices)
+            self.assertFalse(hb.cloud_record_live(rec_done, "ct-done-12", set(), {}, 1798675000.0))
+            self.assertTrue(hb.cloud_record_live(rec_live, "ct-still-live-17", set(), {}, 1798675000.0))
+
+            # status_render must drop ct-done-12 and keep ct-still-live-17
+            (Path(d) / "floor-live.json").write_text(json.dumps({"sessions": []}))
+            rows, mtimes, problems, cloud_rows = sr.collect_status_state(d)
+            text = sr.render_status({
+                "agents": [], "floor_rows": rows, "cloud_rows": cloud_rows, "floor_problems": problems,
+                "now": 1798675000.0, "mtimes": mtimes, "decisions": {"by_tier": {}, "count": 0, "errors": 0},
+            })
+            self.assertNotIn("ct-done-12", text)
+            self.assertIn("ct-still-live-17", text)
+
 
 class TestStatusVerbose(unittest.TestCase):
     @classmethod

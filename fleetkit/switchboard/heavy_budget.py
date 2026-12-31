@@ -80,6 +80,8 @@ def cloud_record_live(record, worker, retired, last_reports, now):
     disk until cloud-clear, so a file's existence proves nothing."""
     if worker in retired or (last_reports.get(worker) or {}).get("state") in ("done", "failed") or record.get("retired"):
         return False
+    if record.get("ended_at") or str(record.get("state") or record.get("floor_state") or "").lower() in ("done", "failed", "cancelled", "completed", "retired", "rejected"):
+        return False
     ends = _cloud_when(record.get("hard_deadline"))
     if ends is None or ends < now:
         return False
