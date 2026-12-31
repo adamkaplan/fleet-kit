@@ -289,6 +289,17 @@ class TestStatusRender(unittest.TestCase):
                 "exec_transport": "queue",
                 "hard_deadline": "2099-01-01T00:00:00Z",
             }))
+            # Reused worker name whose new launch has no work_id yet must NOT be closed by an old run's receipt
+            (cloud / "ct-reused-name.json").write_text(json.dumps({
+                "agent": "caretaker",
+                "mode": "orchestrator",
+                "repo": "acme-org/widget-service",
+                "session": "ses_reused_new",
+                "work_id": "",
+                "idempotency_key": "idem_reused_new",
+                "exec_transport": "queue",
+                "hard_deadline": "2099-01-01T00:00:00Z",
+            }))
             (Path(d) / "exec-delivered-results.json").write_text(json.dumps({
                 "delivered": {
                     "res_done_12": {
@@ -298,6 +309,15 @@ class TestStatusRender(unittest.TestCase):
                         "disposition": "accepted",
                         "notice_sent": True,
                         "delivered_at": 1798674619,
+                    },
+                    "res_reused_old": {
+                        "worker": "ct-reused-name",
+                        "work_id": "wrk_reused_old",
+                        "idempotency_key": "idem_reused_old",
+                        "status": "done",
+                        "disposition": "accepted",
+                        "notice_sent": True,
+                        "delivered_at": 1798674000,
                     },
                     # Objective check result must NOT close the still-live parent record
                     "res_oc_17": {
@@ -317,11 +337,22 @@ class TestStatusRender(unittest.TestCase):
 
             rec_done = json.loads((cloud / "ct-done-12.json").read_text())
             rec_live = json.loads((cloud / "ct-still-live-17.json").read_text())
+            rec_reused = json.loads((cloud / "ct-reused-name.json").read_text())
             self.assertEqual(rec_done["state"], "done")
             self.assertEqual(rec_done["floor_state"], "done")
             self.assertEqual(rec_done["result_id"], "res_done_12")
             self.assertTrue(rec_done.get("ended_at"))
             self.assertIsNone(rec_live.get("ended_at"))
+            self.assertIsNone(rec_reused.get("ended_at"))
+
+            # A failing reconcile must never stop exec_supervisor_tick
+            orig_rec = cf.reconcile_closed_cloud_records
+            cf.reconcile_closed_cloud_records = lambda _sd: (_ for _ in ()).throw(RuntimeError("boom"))
+            try:
+                tick_res = cf.exec_supervisor_tick(d, engine=None, env={})
+                self.assertIsInstance(tick_res, dict)
+            finally:
+                cf.reconcile_closed_cloud_records = orig_rec
 
             # cloud_record_live must treat the closed record as NOT live (stops false quiet/lost-worker notices)
             self.assertFalse(hb.cloud_record_live(rec_done, "ct-done-12", set(), {}, 1798675000.0))

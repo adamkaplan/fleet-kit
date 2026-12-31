@@ -7956,7 +7956,7 @@ def reconcile_closed_cloud_records(state_dir, delivered_doc=None):
     delivered = (delivered_doc or {}).get("delivered") if isinstance(delivered_doc, dict) else None
     if not isinstance(delivered, dict) or not delivered:
         return 0
-    by_wid, by_worker = {}, {}
+    by_wid, by_idem = {}, {}
     for rid, entry in delivered.items():
         if not isinstance(entry, dict) or not entry.get("notice_sent"):
             continue
@@ -7968,12 +7968,10 @@ def reconcile_closed_cloud_records(state_dir, delivered_doc=None):
         item = (str(rid), entry)
         if wid:
             by_wid[wid] = item
-        wname = str(entry.get("worker") or "").strip()
-        if wname:
-            prev = by_worker.get(wname)
-            if prev is None or int((entry.get("delivered_at") or 0)) >= int((prev[1].get("delivered_at") or 0)):
-                by_worker[wname] = item
-    if not by_wid and not by_worker:
+        idem = str(entry.get("idempotency_key") or "").strip()
+        if idem:
+            by_idem[idem] = item
+    if not by_wid and not by_idem:
         return 0
     closed = 0
     try:
@@ -7992,9 +7990,11 @@ def reconcile_closed_cloud_records(state_dir, delivered_doc=None):
         if not isinstance(rec, dict) or rec.get("ended_at"):
             continue
         rec_wid = str(rec.get("work_id") or "").strip()
+        rec_idem = str(rec.get("idempotency_key") or "").strip()
+        # Match ONLY by exact work_id or exact idempotency_key (never by bare worker name, so a reused name cannot close a running worker).
         match = by_wid.get(rec_wid) if rec_wid else None
-        if match is None:
-            cand = by_worker.get(worker)
+        if match is None and rec_idem:
+            cand = by_idem.get(rec_idem)
             if cand is not None:
                 cand_wid = str(cand[1].get("work_id") or "").strip()
                 if not rec_wid or not cand_wid or rec_wid == cand_wid:
@@ -8017,7 +8017,10 @@ def reconcile_closed_cloud_records(state_dir, delivered_doc=None):
 def exec_supervisor_tick(state_dir, engine=None, env=None):
     """One bounded switchboard-daemon supervisor tick (`CW_FLOOR_EXEC_HTTP=1`, `CW_FLOOR_EXEC_QUEUE=1`,
     or per-launch opt-in records in `state_dir/cloud/`). Off by default; never blocks other delivery."""
-    reconcile_closed_cloud_records(state_dir)
+    try:
+        reconcile_closed_cloud_records(state_dir)
+    except Exception as _rec_err:
+        print("exec_supervisor: reconcile_closed_cloud_records failed (%s)" % type(_rec_err).__name__, file=sys.stderr)
     source = _read_floor_settings_copy() if env is None else env
     owner, sup_id = _exec_supervisor_identity(source)
     key = (str(state_dir), (source.get("CW_FLOOR_EXEC_BASE_URL") or "").strip(), owner, sup_id, (source.get("CW_FLOOR_ENVIRONMENT") or "").strip())
