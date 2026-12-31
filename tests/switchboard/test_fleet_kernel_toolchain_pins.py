@@ -27,7 +27,13 @@ def fkt_requires():
 
 class fkt_TestFleetKernelToolchainPins(unittest.TestCase):
     def test_toolchain_file(self):
-        self.assertRegex(fkt_read("fsm/lean-toolchain"), r"\Aleanprover/lean4:v4\.36\.0\n\Z")
+        for rel in (
+            "fsm/lean-toolchain",
+            "fsm/receiver-kernel/lean-toolchain",
+            "fsm/receiver-continuity/lean-toolchain",
+            "fsm/generic-exec-kernel/lean-toolchain",
+        ):
+            self.assertRegex(fkt_read(rel), r"\Aleanprover/lean4:v4\.37\.0\n\Z", rel)
 
     def test_targets_kept(self):
         t = fkt_read("fsm/lakefile.toml")

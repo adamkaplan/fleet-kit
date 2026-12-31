@@ -1,5 +1,5 @@
 /-
-  GenericExecKernel.lean — Machine-checked Lean 4.36.0 policy kernel for the
+  GenericExecKernel.lean — Machine-checked Lean 4.37.0 policy kernel for the
   FleetKit generic execution client (`workspec.v1` / `turn_evidence.v1` / `workspec.result.v1`).
 
   Owns all stateful and security-critical client decisions:
