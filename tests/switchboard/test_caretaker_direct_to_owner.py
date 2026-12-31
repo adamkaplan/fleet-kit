@@ -2577,12 +2577,12 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
         import os
         with mock.patch.dict(os.environ, fake_env, clear=False):
             # (1) Landing order without --child-landing-destination -> refused
-            with self.assertRaises(self.sb.Refusal) as ctx1:
+            with self.assertRaises(self.cf.D["Refusal"]) as ctx1:
                 self.cf.check_floor_admission(_base_args(child_landing_destinations=None), "acme-org/widget-service", landing_brief, cfg)
             self.assertIn("--child-landing-destination", str(ctx1.exception))
 
             # (2) Issue landing order without --snapshot-issue -> refused
-            with self.assertRaises(self.sb.Refusal) as ctx2:
+            with self.assertRaises(self.cf.D["Refusal"]) as ctx2:
                 self.cf.check_floor_admission(_base_args(snapshot_issue=False), "acme-org/widget-service", landing_brief, cfg)
             self.assertIn("--snapshot-issue", str(ctx2.exception))
 
