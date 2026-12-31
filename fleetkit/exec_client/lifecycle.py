@@ -926,7 +926,23 @@ def format_exec_result_wake(
             and bool(proof.get("satisfied", False))
             and str((record or {}).get("exec_role") or "") == "bundle-coder"
         ):
-            header_parts.append("bundle delivered and checksum verified; checks not run; no push performed")
+            candidate_name = artifact_result_prefix(rid) + "candidate.bundle"
+            candidate_declared = any(
+                isinstance(item, dict)
+                and item.get("path") == "candidate.bundle"
+                and item.get("kind") == "git_bundle"
+                and item.get("omitted") is not True
+                for item in (rcpt.get("artifacts") or [])
+                if isinstance(item, dict)
+            )
+            candidate_saved = any(
+                isinstance(path, str) and Path(path).name == candidate_name
+                for path in (artifact_paths or [])
+            )
+            if candidate_declared and candidate_saved:
+                header_parts.append("bundle delivered and checksum verified; checks not run; no push performed")
+            else:
+                header_parts.append("bundle not delivered; checks not run; no push performed")
         elif state == "done" and proof.get("requirement") == "verify_verdict" and bool(proof.get("satisfied", False)):
             p_wid = _safe_header_token(rcpt.get("parent_work_id") or "", 64)
             rcpt_sha = _safe_header_token(rcpt.get("check_spec_sha256") or "", 64)

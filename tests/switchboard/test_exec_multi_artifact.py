@@ -201,7 +201,8 @@ class TestExecMultiArtifact(Base):
 
     @staticmethod
     def _git(repo: Path, *args: str) -> str:
-        env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never")
+        env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        env.update(GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
         return subprocess.run(
             ["git", "-C", str(repo), *args],
             check=True,
@@ -211,7 +212,14 @@ class TestExecMultiArtifact(Base):
             env=env,
         ).stdout.strip()
 
-    def _real_bundle_result(self, root: Path, *, two_refs: bool = False, head_ref: bool = False) -> tuple[Path, bytes, dict]:
+    def _real_bundle_result(
+        self,
+        root: Path,
+        *,
+        two_refs: bool = False,
+        head_ref: bool = False,
+        unrelated_head: bool = False,
+    ) -> tuple[Path, bytes, dict]:
         source = root / "source"
         source.mkdir()
         self._git(source, "init", "-q", "-b", "main")
@@ -220,7 +228,10 @@ class TestExecMultiArtifact(Base):
         self._git(source, "add", "one.txt")
         self._git(source, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-q", "-m", "base")
         base_sha = self._git(source, "rev-parse", "HEAD")
-        self._git(source, "switch", "-q", "-c", "bundle-head")
+        if unrelated_head:
+            self._git(source, "switch", "-q", "--orphan", "bundle-head")
+        else:
+            self._git(source, "switch", "-q", "-c", "bundle-head")
         (source / "two.txt").write_text("bundle\n", encoding="utf-8")
         self._git(source, "add", "two.txt")
         self._git(source, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-q", "-m", "bundle")
@@ -230,7 +241,7 @@ class TestExecMultiArtifact(Base):
             self._git(source, "branch", "second-head", head_sha)
             self._git(source, "bundle", "create", str(bundle_path), "bundle-head", "second-head")
         else:
-            bundle_revision = f"{base_sha}..HEAD" if head_ref else f"{base_sha}..bundle-head"
+            bundle_revision = f"{base_sha}..HEAD" if (head_ref or unrelated_head) else f"{base_sha}..bundle-head"
             self._git(source, "bundle", "create", str(bundle_path), bundle_revision)
         raw = bundle_path.read_bytes()
         artifact = {
@@ -247,18 +258,19 @@ class TestExecMultiArtifact(Base):
         state = root / "state"
         results = state / "exec-results"
         results.mkdir(parents=True)
-        saved = results / "res_1234567890abcdef_candidate.bundle"
+        work_id = self.vec["work_id"]
+        result_id = compute_result_id(work_id, 1, "done", "a" * 64)
+        saved = results / (result_id + "_candidate.bundle")
         saved.write_bytes(raw)
         saved.chmod(0o600)
-        work_id = self.vec["work_id"]
-        result_id = "res_1234567890abcdef"
         manifest, truncated = _load_cf()._result_artifact_manifest([dict(artifact)])
         entry = {
             "disposition": "accepted",
             "notice_sent": True,
             "work_id": work_id,
             "worker": "bundle-worker",
-            "client_label": "bundle-coder",
+            "client_label": "approval-17.v2",
+            "exec_role": "bundle-coder",
             "repo": "acme-org/widget-service",
             "seq": 1,
             "status": "done",
@@ -374,6 +386,42 @@ class TestExecMultiArtifact(Base):
         self.assertIn("candidate_bundle_too_large", wake)
         self.assertIn(res["fetched"][0]["saved_path"], wake)
 
+    def test_3b_wake_claims_bundle_delivery_only_for_exact_saved_candidate_and_bundle_role(self):
+        artifact = dict(self.vec["candidate_bundle"]["artifact"], omitted=True, omitted_reason="candidate_bundle_too_large")
+        rcpt = self._receipt([artifact])
+        record = {"worker": "bundle-worker", "exec_role": "bundle-coder"}
+        result_id_prefix = rcpt["result_id"] + "_"
+        missing = format_exec_result_wake(
+            rcpt,
+            record,
+            artifact_paths=[f"/private/results/{result_id_prefix}report.md"],
+            omitted_artifacts=[{"artifact_path": "candidate.bundle", "reason": "candidate_bundle_too_large"}],
+        )
+        self.assertIn("bundle not delivered; checks not run; no push performed", missing)
+        self.assertNotIn("bundle delivered and checksum verified", missing)
+
+        lookalike = format_exec_result_wake(
+            rcpt,
+            record,
+            artifact_paths=[f"/private/results/{result_id_prefix}candidate.bundle.backup"],
+        )
+        self.assertIn("bundle not delivered; checks not run; no push performed", lookalike)
+
+        stale_exact = format_exec_result_wake(
+            rcpt,
+            record,
+            artifact_paths=[f"/private/results/{result_id_prefix}candidate.bundle"],
+        )
+        self.assertIn("bundle not delivered; checks not run; no push performed", stale_exact)
+
+        coder = format_exec_result_wake(
+            rcpt,
+            {"worker": "ordinary-coder", "exec_role": "coder"},
+            artifact_paths=[f"/private/results/{result_id_prefix}candidate.bundle"],
+        )
+        self.assertNotIn("bundle delivered", coder)
+        self.assertNotIn("bundle not delivered", coder)
+
     def test_4_materializes_delivered_bundle_without_touching_the_source_worktree(self):
         cf = _load_cf()
         root = Path(self.tmp.name) / "bundle_happy"
@@ -401,10 +449,12 @@ class TestExecMultiArtifact(Base):
         self.assertEqual(result["proof_requirement"], "turn_evidence")
         self.assertEqual(result["checks"], "not_run")
         self.assertEqual(result["push"], "not_performed")
+        delivered = json.loads((state / "exec-delivered-results.json").read_text(encoding="utf-8"))
+        journal_entry = next(iter(delivered["delivered"].values()))
         wake = format_exec_result_wake(
             self._receipt([artifact], resolved_rev=artifact["head_sha"]),
             {"worker": "bundle-worker", "exec_role": "bundle-coder"},
-            artifact_paths=[str(state / "exec-results" / "res_1234567890abcdef_candidate.bundle")],
+            artifact_paths=journal_entry["artifact_paths"],
         )
         self.assertIn("bundle delivered and checksum verified; checks not run; no push performed", wake)
         self.assertEqual(self._git(out_dir, "rev-parse", "HEAD"), artifact["head_sha"])
@@ -415,46 +465,299 @@ class TestExecMultiArtifact(Base):
         self.assertNotIn("https://", json.dumps(result))
         self.assertNotIn("?", json.dumps(result))
 
-    def test_5_materialization_refuses_bad_proof_branch_ref_size_or_hash(self):
+    def test_4b_materialization_ignores_inherited_repository_selection_environment(self):
         cf = _load_cf()
-        cases = ("wrong_proof", "existing_branch", "two_refs", "wrong_base", "wrong_hash")
-        for case in cases:
+        root = Path(self.tmp.name) / "bundle_clean_git_env"
+        root.mkdir()
+        source, raw, artifact = self._real_bundle_result(root)
+        state = self._delivered_bundle_state(root, raw, artifact)
+        foreign = root / "foreign"
+        foreign.mkdir()
+        self._git(foreign, "init", "-q")
+        (foreign / "foreign.txt").write_text("untouched\n", encoding="utf-8")
+        foreign_before = self._git(foreign, "status", "--porcelain")
+
+        inherited = {
+            "GIT_DIR": str(foreign / ".git"),
+            "GIT_WORK_TREE": str(foreign),
+            "GIT_INDEX_FILE": str(foreign / ".git" / "index"),
+            "GIT_COMMON_DIR": str(foreign / ".git"),
+            "GIT_OBJECT_DIRECTORY": str(foreign / ".git" / "objects"),
+            "GIT_NAMESPACE": "foreign-namespace",
+        }
+        with mock.patch.dict(os.environ, inherited, clear=False):
+            result = cf.materialize_delivered_bundle(
+                state_dir=state,
+                selector="bundle-worker",
+                expected_base_sha=artifact["base_sha"],
+                branch="fleet/clean-env",
+                out_dir=root / "out_clean_env",
+                source_repo=source,
+            )
+
+        self.assertEqual(result["head_sha"], artifact["head_sha"])
+        self.assertEqual(self._git(foreign, "status", "--porcelain"), foreign_before)
+        self.assertFalse((foreign / ".git" / "refs" / "heads" / "fleet").exists())
+
+    def test_5_materialization_refuses_every_bundle_guard_family(self):
+        cf = _load_cf()
+        cases = {
+            "wrong_role": ("exec_role", "coder", "not delivered by the bundle-coder role"),
+            "not_durably_delivered": ("notice_sent", False, "not durably delivered"),
+            "wrong_delivery_accounting": ("checks", "as_reported", "delivery accounting is invalid"),
+            "wrong_push_accounting": ("push", "landing_managed", "delivery accounting is invalid"),
+            "wrong_proof": ("proof_requirement", "landed_commit", "not satisfied turn_evidence"),
+            "proof_false": ("proof_satisfied", False, "not satisfied turn_evidence"),
+            "truncated_manifest": ("artifact_manifest_truncated", True, "manifest is truncated"),
+            "missing_manifest": ("artifact_manifest", [], "exactly one candidate.bundle"),
+        }
+        for case, (entry_key, entry_value, message) in cases.items():
             with self.subTest(case=case):
-                root = Path(self.tmp.name) / ("bundle_bad_" + case)
+                root = Path(self.tmp.name) / ("bundle_guard_" + case)
                 root.mkdir()
-                source, raw, artifact = self._real_bundle_result(root, two_refs=(case == "two_refs"))
-                entry_overrides = {}
-                expected_base = artifact["base_sha"]
-                branch = "fleet/bundle-1"
+                source, raw, artifact = self._real_bundle_result(root)
+                state = self._delivered_bundle_state(root, raw, artifact, **{entry_key: entry_value})
+                out = root / "out"
+                with self.assertRaisesRegex(cf.FloorBundleError, message):
+                    cf.materialize_delivered_bundle(
+                        state_dir=state,
+                        selector="bundle-worker",
+                        expected_base_sha=artifact["base_sha"],
+                        branch="fleet/new-branch",
+                        out_dir=out,
+                        source_repo=source,
+                    )
+                self.assertFalse(out.exists())
+
+        artifact_cases = {
+            "duplicate_candidate": (lambda doc: doc["artifact_manifest"].append(dict(doc["artifact_manifest"][0])), "exactly one candidate.bundle"),
+            "omitted": (lambda doc: doc["artifact_manifest"][0].update(omitted=True, omitted_reason="too_large"), "was omitted"),
+            "wrong_kind": (lambda doc: doc["artifact_manifest"][0].update(kind="zip"), "not declared as a git_bundle"),
+            "bad_sha": (lambda doc: doc["artifact_manifest"][0].update(sha256="g" * 64), "sha256 is invalid"),
+            "bad_base": (lambda doc: doc["artifact_manifest"][0].update(base_sha="g" * 40), "base_sha or head_sha is invalid"),
+            "bad_head": (lambda doc: doc["artifact_manifest"][0].update(head_sha="g" * 40), "base_sha or head_sha is invalid"),
+            "bad_size": (lambda doc: doc["artifact_manifest"][0].update(bytes=True), "byte size is invalid"),
+            "bad_work_id": (lambda doc: doc.update(work_id="../escape"), "work identity is invalid"),
+            "bad_result_identity": (lambda doc: doc.update(result_id="/escape"), "result identity is invalid"),
+        }
+        for case, (mutate, message) in artifact_cases.items():
+            with self.subTest(case=case):
+                root = Path(self.tmp.name) / ("bundle_artifact_guard_" + case)
+                root.mkdir()
+                source, raw, artifact = self._real_bundle_result(root)
+                state = self._delivered_bundle_state(root, raw, artifact)
+                journal = state / "exec-delivered-results.json"
+                doc = json.loads(journal.read_text(encoding="utf-8"))
+                entry = next(iter(doc["delivered"].values()))
+                if case == "bad_result_identity":
+                    entry = doc["delivered"].pop(next(iter(doc["delivered"])))
+                    doc["delivered"]["/escape"] = entry
+                else:
+                    mutate(entry)
+                journal.write_text(json.dumps(doc, sort_keys=True), encoding="utf-8")
+                out = root / "out"
+                with self.assertRaisesRegex(cf.FloorBundleError, message):
+                    cf.materialize_delivered_bundle(
+                        state_dir=state,
+                        selector="bundle-worker",
+                        expected_base_sha=artifact["base_sha"],
+                        branch="fleet/new-branch",
+                        out_dir=out,
+                        source_repo=source,
+                    )
+                self.assertFalse(out.exists())
+
+        integration_cases = {
+            "existing_branch": (False, False, "--branch already exists", None),
+            "two_refs": (True, False, "exactly one ref", None),
+            "wrong_base_argument": (False, False, "ordered base commit", "head"),
+            "wrong_hash_same_length": (False, False, "bytes or sha256", None),
+            "wrong_size_same_hash": (False, False, "bytes or sha256", None),
+            "wrong_bundle_head": (False, False, "does not match the declared head_sha", None),
+            "unrelated_head": (False, True, "base ancestry check failed", None),
+        }
+        for case, (two_refs, unrelated, message, base_choice) in integration_cases.items():
+            with self.subTest(case=case):
+                root = Path(self.tmp.name) / ("bundle_integration_guard_" + case)
+                root.mkdir()
+                source, raw, artifact = self._real_bundle_result(root, two_refs=two_refs, unrelated_head=unrelated)
+                state_artifact = dict(artifact)
                 fetched = raw
-                if case == "wrong_proof":
-                    entry_overrides["proof_requirement"] = "landed_commit"
-                elif case == "existing_branch":
-                    branch = self._git(source, "branch", "--show-current")
-                elif case == "wrong_base":
-                    expected_base = "f" * 40
-                elif case == "wrong_hash":
-                    fetched = raw + b"corrupt"
-                state = self._delivered_bundle_state(root, raw, artifact, **entry_overrides)
-                if case == "wrong_hash":
-                    saved = Path(json.loads((state / "exec-delivered-results.json").read_text())["delivered"][[*json.loads((state / "exec-delivered-results.json").read_text())["delivered"]][0]]["artifact_paths"][0])
-                    saved.write_bytes(raw + b"corrupt")
+                if case == "wrong_hash_same_length":
+                    damaged = bytearray(raw)
+                    damaged[len(damaged) // 2] ^= 1
+                    fetched = bytes(damaged)
+                elif case == "wrong_size_same_hash":
+                    state_artifact["bytes"] += 1
+                elif case == "wrong_bundle_head":
+                    state_artifact["head_sha"] = state_artifact["base_sha"]
+                state = self._delivered_bundle_state(root, raw, state_artifact)
+                if case == "wrong_hash_same_length":
+                    journal_path = state / "exec-delivered-results.json"
+                    journal = json.loads(journal_path.read_text(encoding="utf-8"))
+                    saved_path = next(iter(journal["delivered"].values()))["artifact_paths"][0]
+                    Path(saved_path).write_bytes(fetched)
 
                 class RawTransport:
                     def fetch_work_artifact(self, **_kwargs):
                         return fetched
 
-                with self.assertRaises(cf.FloorBundleError):
+                expected_base = artifact["base_sha"] if base_choice is None else artifact["head_sha"]
+                branch = "main" if case == "existing_branch" else "fleet/new-branch"
+                out = root / "out"
+                with self.assertRaisesRegex(cf.FloorBundleError, message):
                     cf.materialize_delivered_bundle(
                         state_dir=state,
                         selector="bundle-worker",
                         expected_base_sha=expected_base,
                         branch=branch,
-                        out_dir=root / ("out_" + case),
+                        out_dir=out,
                         source_repo=source,
                         transport=RawTransport(),
                     )
-                self.assertFalse((root / ("out_" + case)).exists())
+                self.assertFalse(out.exists())
+
+        with self.subTest(case="existing_output"):
+            root = Path(self.tmp.name) / "bundle_existing_output"
+            root.mkdir()
+            source, raw, artifact = self._real_bundle_result(root)
+            state = self._delivered_bundle_state(root, raw, artifact)
+            out = root / "out"
+            out.mkdir()
+            marker = out / "keep.txt"
+            marker.write_text("keep", encoding="utf-8")
+            with self.assertRaisesRegex(cf.FloorBundleError, "output path already exists"):
+                cf.materialize_delivered_bundle(
+                    state_dir=state,
+                    selector="bundle-worker",
+                    expected_base_sha=artifact["base_sha"],
+                    branch="fleet/new-branch",
+                    out_dir=out,
+                    source_repo=source,
+                )
+            self.assertEqual(marker.read_text(encoding="utf-8"), "keep")
+
+        with self.subTest(case="output_appears_before_publish"):
+            root = Path(self.tmp.name) / "bundle_output_race"
+            root.mkdir()
+            source, raw, artifact = self._real_bundle_result(root)
+            state = self._delivered_bundle_state(root, raw, artifact)
+            out = root / "out"
+            real_bundle_git = cf._bundle_git
+
+            def racing_git(args, cwd, operation, **kwargs):
+                result = real_bundle_git(args, cwd, operation, **kwargs)
+                if operation == "new worktree cleanliness check" and not out.exists():
+                    out.mkdir()
+                    (out / "keep.txt").write_text("created concurrently\n", encoding="utf-8")
+                return result
+
+            with mock.patch.object(cf, "_bundle_git", side_effect=racing_git):
+                with self.assertRaisesRegex(cf.FloorBundleError, "appeared during materialization"):
+                    cf.materialize_delivered_bundle(
+                        state_dir=state,
+                        selector="bundle-worker",
+                        expected_base_sha=artifact["base_sha"],
+                        branch="fleet/new-branch",
+                        out_dir=out,
+                        source_repo=source,
+                    )
+            self.assertEqual((out / "keep.txt").read_text(encoding="utf-8"), "created concurrently\n")
+
+        for case, origin, message in (
+            ("other_repo", "https://github.com/acme-org/other.git", "does not match"),
+            ("credential_origin", "https://token@example.invalid/acme-org/widget-service.git", "credential-free GitHub"),
+        ):
+            with self.subTest(case=case):
+                root = Path(self.tmp.name) / ("bundle_origin_" + case)
+                root.mkdir()
+                source, raw, artifact = self._real_bundle_result(root)
+                self._git(source, "remote", "set-url", "origin", origin)
+                state = self._delivered_bundle_state(root, raw, artifact)
+                out = root / "out"
+                with self.assertRaisesRegex(cf.FloorBundleError, message):
+                    cf.materialize_delivered_bundle(
+                        state_dir=state,
+                        selector="bundle-worker",
+                        expected_base_sha=artifact["base_sha"],
+                        branch="fleet/new-branch",
+                        out_dir=out,
+                        source_repo=source,
+                    )
+                self.assertFalse(out.exists())
+
+        with self.subTest(case="ssh_origin"):
+            root = Path(self.tmp.name) / "bundle_origin_ssh"
+            root.mkdir()
+            source, raw, artifact = self._real_bundle_result(root)
+            self._git(source, "remote", "set-url", "origin", "git@github.com:acme-org/widget-service.git")
+            state = self._delivered_bundle_state(root, raw, artifact)
+            result = cf.materialize_delivered_bundle(
+                state_dir=state,
+                selector="bundle-worker",
+                expected_base_sha=artifact["base_sha"],
+                branch="fleet/from-ssh-origin",
+                out_dir=root / "out",
+                source_repo=source,
+            )
+            self.assertEqual(result["repo"], "acme-org/widget-service")
+
+    def test_5b_git_output_is_bounded_without_buffering_in_memory(self):
+        cf = _load_cf()
+        root = Path(self.tmp.name) / "bundle_git_bound"
+        fake_bin = root / "bin"
+        fake_bin.mkdir(parents=True)
+        fake_git = fake_bin / "git"
+        fake_git.write_text(
+            "#!/usr/bin/env python3\n"
+            "import os\n"
+            f"os.write(1, b'x' * {cf._BUNDLE_GIT_OUTPUT_MAX_BYTES + 1})\n",
+            encoding="utf-8",
+        )
+        fake_git.chmod(0o700)
+        fake_path = str(fake_bin) + os.pathsep + os.environ.get("PATH", "")
+        with mock.patch.dict(os.environ, {"PATH": fake_path}, clear=False):
+            with self.assertRaisesRegex(cf.FloorBundleError, "output exceeded its bound"):
+                cf._bundle_git(["version"], root, "bounded fake git")
+
+    def test_5c_partial_clone_cleanup_allows_retry_without_deleting_preexisting_output(self):
+        cf = _load_cf()
+        root = Path(self.tmp.name) / "bundle_clone_cleanup"
+        root.mkdir()
+        source, raw, artifact = self._real_bundle_result(root)
+        state = self._delivered_bundle_state(root, raw, artifact)
+        out = root / "out"
+        real_bundle_git = cf._bundle_git
+        fail_once = [True]
+
+        def interrupted(args, cwd, operation, **kwargs):
+            if operation == "isolated checkout clone" and fail_once[0]:
+                fail_once[0] = False
+                Path(args[-1], "partial").mkdir(parents=True, exist_ok=True)
+                raise subprocess.TimeoutExpired("git clone", 120)
+            return real_bundle_git(args, cwd, operation, **kwargs)
+
+        with mock.patch.object(cf, "_bundle_git", side_effect=interrupted):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                cf.materialize_delivered_bundle(
+                    state_dir=state,
+                    selector="bundle-worker",
+                    expected_base_sha=artifact["base_sha"],
+                    branch="fleet/retry",
+                    out_dir=out,
+                    source_repo=source,
+                )
+        self.assertFalse(out.exists())
+
+        result = cf.materialize_delivered_bundle(
+            state_dir=state,
+            selector="bundle-worker",
+            expected_base_sha=artifact["base_sha"],
+            branch="fleet/retry",
+            out_dir=out,
+            source_repo=source,
+        )
+        self.assertEqual(result["head_sha"], artifact["head_sha"])
 
     def test_6_materialization_refetches_after_saved_file_expiry_without_signed_url(self):
         cf = _load_cf()
@@ -492,6 +795,79 @@ class TestExecMultiArtifact(Base):
         self.assertEqual(calls[0]["artifact_path"], "candidate.bundle")
         self.assertNotIn("url", calls[0])
         self.assertNotIn("blob_ref", calls[0])
+        self.assertNotIn("signed.example.invalid", json.dumps(calls))
+        self.assertNotIn("never-print", json.dumps(calls))
+
+        transport_root = Path(self.tmp.name) / "bundle_transport_setup"
+        transport_root.mkdir()
+        transport_source, transport_raw, transport_artifact = self._real_bundle_result(transport_root)
+        transport_state = self._delivered_bundle_state(transport_root, transport_raw, transport_artifact)
+        transport_journal = transport_state / "exec-delivered-results.json"
+        transport_doc = json.loads(transport_journal.read_text(encoding="utf-8"))
+        next(iter(transport_doc["delivered"].values()))["artifact_paths"] = []
+        transport_journal.write_text(json.dumps(transport_doc, sort_keys=True), encoding="utf-8")
+        with mock.patch.object(cf, "_exec_http_lifecycle_transport", side_effect=RuntimeError("settings unavailable")):
+            with self.assertRaisesRegex(cf.FloorBundleError, "candidate.bundle fetch failed \\(RuntimeError\\)"):
+                cf.materialize_delivered_bundle(
+                    state_dir=transport_state,
+                    selector="bundle-worker",
+                    expected_base_sha=transport_artifact["base_sha"],
+                    branch="fleet/setup-failure",
+                    out_dir=transport_root / "out_setup_failure",
+                    source_repo=transport_source,
+                )
+
+    def test_6b_artifact_manifest_and_delivered_journal_are_lossy_bounded_not_poisoning(self):
+        cf = _load_cf()
+        secret = "https://signed.example.invalid/private?sig=never-print"
+        oversized = dict(
+            self.vec["candidate_bundle"]["artifact"],
+            kind="git_bundle" + ("k" * 1000),
+            blob_ref=secret,
+            url=secret,
+            omitted=True,
+            omitted_reason="too_large:" + ("r" * 1000),
+        )
+        manifest, truncated = cf._result_artifact_manifest([oversized])
+        self.assertTrue(truncated)
+        self.assertEqual(len(manifest), 1)
+        item = manifest[0]
+        self.assertLessEqual(len(item["kind"]), 32)
+        self.assertLessEqual(len(item["omitted_reason"]), 160)
+        self.assertNotIn(secret, json.dumps(item))
+        for required in ("path", "kind", "sha256", "bytes", "base_sha", "head_sha"):
+            self.assertIn(required, item)
+
+        too_many = [dict(self.vec["candidate_bundle"]["artifact"], path=f"artifact-{i}.txt") for i in range(65)]
+        manifest, truncated = cf._result_artifact_manifest(too_many)
+        self.assertTrue(truncated)
+        self.assertLessEqual(len(manifest), cf._EXEC_RESULT_ARTIFACT_MAX_ITEMS)
+
+        runner = object.__new__(cf.ExecSupervisorRunner)
+        journal_path = Path(self.tmp.name) / "bounded-delivered.json"
+        entries = {}
+        for i in range(4):
+            entries[f"res_{i}"] = {
+                "delivered_at": i,
+                "summary": chr(ord("a") + i) * (600 * 1024),
+                "artifact_manifest": manifest[:1],
+            }
+        doc = {"schema": "fleetkit.exec_delivered_results.v1", "delivered": entries}
+        runner._save_delivered_journal(doc, str(journal_path))
+        raw = journal_path.read_bytes()
+        self.assertLessEqual(len(raw), cf._EXEC_DELIVERED_MAX_BYTES)
+        saved = json.loads(raw)
+        self.assertIn("res_3", saved["delivered"])
+        self.assertNotIn("res_0", saved["delivered"])
+
+        oversized_doc = {
+            "schema": "fleetkit.exec_delivered_results.v1",
+            "delivered": {"res_huge": {"delivered_at": 9, "summary": "z" * (cf._EXEC_DELIVERED_MAX_BYTES + 1)}},
+        }
+        before = journal_path.read_bytes()
+        with self.assertRaises(OSError):
+            runner._save_delivered_journal(oversized_doc, str(journal_path))
+        self.assertEqual(journal_path.read_bytes(), before)
 
     def test_7_supervisor_runner_delivers_all_artifacts_and_retries_only_pending(self):
         cf = _load_cf()
@@ -509,6 +885,7 @@ class TestExecMultiArtifact(Base):
 
         # Receipt resolved_rev is base_sha (!= head_sha): wake MUST prefer git_bundle.head_sha!
         rcpt = self._receipt([cb["artifact"], rm["artifact"]], resolved_rev=cb["artifact"]["base_sha"])
+        rcpt["client_label"] = "approval-17.v2"
         from fleetkit.exec_client.codec import blob_receipt_path
         self.srv.blobs[blob_receipt_path("sup-laptop-main", 1)] = json.dumps(rcpt).encode("utf-8")
 
@@ -520,6 +897,7 @@ class TestExecMultiArtifact(Base):
             "exec_transport": "queue",
             "work_id": "",
             "exec_idempotency_key": "idem_multi_1",
+            "exec_role": "bundle-coder",
             "reports_to": "req-lane",
             "repo": "acme-org/widget-service",
         }) + "\n", encoding="utf-8")
@@ -552,6 +930,7 @@ class TestExecMultiArtifact(Base):
         pent = pdoc["pending"][rcpt["result_id"]]
         self.assertTrue(pent.get("ack_held"))
         self.assertEqual([a["path"] for a in pent["pending_artifacts"]], ["candidate.bundle"])
+        self.assertEqual(pent["record"]["exec_role"], "bundle-coder")
         self.assertEqual(len(pent["saved_paths"]), 1)
 
         # Tick 2: transient 503 clears -> retries ONLY candidate.bundle, saves it, sends 1 single notice with BOTH files & queues ACK!
@@ -565,28 +944,86 @@ class TestExecMultiArtifact(Base):
         self.assertEqual(sent[0][0], "req-lane")
         self.assertIn("report.md", sent[0][1])
         self.assertIn("candidate.bundle", sent[0][1])
+        self.assertIn("bundle delivered and checksum verified; checks not run; no push performed", sent[0][1])
         self.assertIn(f"commit={cb['artifact']['head_sha']}", sent[0][1])
         self.assertIn(f"base={cb['artifact']['base_sha']}", sent[0][1])
         delivered = json.loads((state_dir / "exec-delivered-results.json").read_text(encoding="utf-8"))
         journal_entry = delivered["delivered"][rcpt["result_id"]]
-        self.assertEqual(journal_entry["client_label"], "coder")
+        self.assertEqual(journal_entry["client_label"], "approval-17.v2")
+        self.assertEqual(journal_entry["exec_role"], "bundle-coder")
+        self.assertEqual(journal_entry["checks"], "not_run")
+        self.assertEqual(journal_entry["push"], "not_performed")
         self.assertEqual(journal_entry["repo"], "acme-org/widget-service")
         self.assertEqual(journal_entry["proof_requirement"], "turn_evidence")
-        self.assertEqual(
-            journal_entry["artifact_manifest"],
-            [
-                {
-                    "path": a["path"],
-                    "kind": str(a.get("kind") or ""),
-                    "sha256": a["sha256"],
-                    "bytes": a["bytes"],
-                    "base_sha": str(a.get("base_sha") or ""),
-                    "head_sha": str(a.get("head_sha") or ""),
-                }
-                for a in (cb["artifact"], rm["artifact"])
-            ],
-        )
-        self.assertNotIn("signed", json.dumps(journal_entry["artifact_manifest"]).lower())
+        manifest = journal_entry["artifact_manifest"]
+        by_path = {item["path"]: item for item in manifest}
+        for required in (cb["artifact"], rm["artifact"]):
+            actual = by_path[required["path"]]
+            self.assertEqual(actual["sha256"], required["sha256"])
+            self.assertEqual(actual["bytes"], required["bytes"])
+            self.assertEqual(actual["kind"], str(required.get("kind") or ""))
+        self.assertNotIn("signed", json.dumps(manifest).lower())
+
+    def test_7b_bundle_coder_holds_ack_and_never_claims_delivery_for_omitted_candidate(self):
+        cf = _load_cf()
+
+        def _read_records_bounded(sdir):
+            cdir = Path(str(sdir)) / "cloud"
+            recs = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(cdir.glob("*.json"))] if cdir.is_dir() else []
+            return {"records": recs}
+
+        cf.D = {"parse_bounded": json.loads, "read_records_bounded": _read_records_bounded, "H": {"COS_AGENT": "chief-of-staff"}}
+        rcpt = self._receipt([self.vec["too_large_bundle"]["artifact"]])
+        rcpt["client_label"] = "approval-17.v2"
+        from fleetkit.exec_client.codec import blob_receipt_path
+        self.srv.blobs[blob_receipt_path("sup-laptop-main", 1)] = json.dumps(rcpt).encode("utf-8")
+
+        state_dir = Path(self.tmp.name) / "sb_state_omitted_bundle"
+        (state_dir / "cloud").mkdir(parents=True, exist_ok=True)
+        (state_dir / "cloud" / "bundle-worker.json").write_text(json.dumps({
+            "worker": "bundle-worker",
+            "backend": "floor",
+            "exec_transport": "queue",
+            "work_id": self.vec["work_id"],
+            "exec_idempotency_key": "idem_multi_1",
+            "exec_role": "bundle-coder",
+            "reports_to": "req-lane",
+            "repo": "acme-org/widget-service",
+        }) + "\n", encoding="utf-8")
+
+        sent = []
+
+        class FakeEng:
+            audit = None
+
+            def send(self, sender, to, text, **kw):
+                sent.append((to, text))
+                return {"sent": True}
+
+        env = {
+            "CW_FLOOR_EXEC_QUEUE": "1",
+            "CW_FLOOR_QUEUE_URL": self.srv.queue_url,
+            "CW_FLOOR_BLOB_URL": self.srv.blob_url,
+            "CW_FLOOR_ARTIFACTS_BLOB_URL": self.srv.artifacts_url,
+            "CW_FLOOR_EXEC_OWNER": "owner-1",
+            "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-laptop-main",
+            "FLEET_EXEC_KERNEL_BIN": _exec_kernel_bin(),
+        }
+        runner = cf.ExecSupervisorRunner(str(state_dir), env=env)
+        with mock.patch("fleetkit.exec_client.floor_adapter.default_azure_storage_token_provider", return_value=lambda: "SYNTH_TOKEN"):
+            tick = runner.tick(engine=FakeEng(), env=env)
+        self.addCleanup(runner.close)
+
+        self.assertEqual(tick["delivered"], 0)
+        self.assertEqual(tick["acked"], [])
+        pending = json.loads((state_dir / "exec-pending-artifacts.json").read_text(encoding="utf-8"))
+        held = pending["pending"][rcpt["result_id"]]
+        self.assertTrue(held["ack_held"])
+        self.assertTrue(held["exhausted"])
+        self.assertEqual(held["damaged_artifacts"][0]["error"], "bundle_candidate_omitted")
+        self.assertFalse((state_dir / "exec-delivered-results.json").exists())
+        self.assertTrue(any("bundle_candidate_omitted" in text for _to, text in sent))
+        self.assertFalse(any("bundle delivered and checksum verified" in text for _to, text in sent))
 
 
 if __name__ == "__main__":

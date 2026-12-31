@@ -45,6 +45,7 @@ import http.server
 import io
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -162,6 +163,7 @@ class _LocalExecServer:
         self.requests: list[dict] = []
         self.admitted_by_key: dict[str, dict] = {}
         self.pending_receipts: list[dict] = []
+        self.artifact_blobs: dict[str, bytes] = {}
         self.acked_receipts: dict[tuple[str, int], dict] = {}
         self.cursors: dict[str, int] = {}
         self.supervisors: dict[str, dict] = {}
@@ -257,6 +259,20 @@ class _LocalExecServer:
                         "supervisor_id": sup_filter or "",
                         "receipts": items,
                     })
+                    return
+
+                marker = "/artifacts/"
+                if path.startswith("/v1/work/") and marker in path:
+                    with parent.lock:
+                        raw = parent.artifact_blobs.get(path)
+                    if raw is None:
+                        self._send_json(404, {"error_code": "not_found"})
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
                     return
 
                 self._send_json(404, {"error_code": "unknown_route"})
@@ -579,6 +595,7 @@ class TestExecClientWiring(Base):
             dir=None,
             cloud=True,
             preview=False,
+            deliver_bundle=False,
         )
         base.update(over)
         return argparse.Namespace(**base)
@@ -645,6 +662,141 @@ class TestExecClientWiring(Base):
             with self.assertRaises(self.m.Refusal):
                 self._call_launch_floor(self._args(name="fk-2589-bad", role="no-such-role"))
             self.assertEqual(self.server.count("POST", "/v1/work/admissions"), 2)
+
+    def test_bundle_coder_queue_launch_uses_same_exact_admission_and_persists_exec_role(self):
+        submitted = []
+
+        class FakeQueueTransport:
+            def prepare_admission(self, spec):
+                return {"spec": spec}
+
+            def submit_admission(self, spec, prepared=None):
+                submitted.append(spec)
+                return {"outcome": "admitted", "work_id": "wrk_bundle_queue_1234567890"}
+
+        env = {
+            "CW_FLOOR_EXEC_QUEUE": "1",
+            "CW_FLOOR_QUEUE_URL": "https://account.queue.core.windows.net/floor",
+            "CW_FLOOR_EXEC_BLOB_URL": "https://account.blob.core.windows.net/floor",
+        }
+        with mock.patch.dict(os.environ, env), mock.patch(
+            "fleetkit.exec_client.floor_adapter.build_exec_transport",
+            return_value=FakeQueueTransport(),
+        ):
+            code, _, _ = self._call_launch_floor(
+                self._args(
+                    name="fk-2589-bqueue",
+                    role="bundle-coder",
+                    deliver_bundle=True,
+                )
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(submitted), 1)
+        spec = submitted[0]
+        self.assertEqual(spec["authority"]["landing_policy"], "none")
+        self.assertEqual(spec["proof_requirement"], "turn_evidence")
+        self.assertEqual(spec["target"]["landing_destination"], "")
+        self.assertNotIn("client_label", spec)
+        record = self.m.load_record(str(self.state), "fk-2589-bqueue")
+        self.assertEqual(record["exec_role"], "bundle-coder")
+        self.assertEqual(record["exec_transport"], "queue")
+
+    def test_bundle_coder_launch_receipt_journal_and_materialization_are_one_path(self):
+        source = self.home / "bundle-source"
+        source.mkdir()
+        git_env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        git_env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0")
+
+        def git(*args):
+            return subprocess.run(
+                ["git", "-C", str(source), *args],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=git_env,
+                timeout=30,
+            ).stdout.strip()
+
+        git("init", "-q", "-b", "main")
+        git("remote", "add", "origin", "https://github.com/acme-org/widget-service.git")
+        (source / "base.txt").write_text("base\n", encoding="utf-8")
+        git("add", "base.txt")
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-q", "-m", "base")
+        base_sha = git("rev-parse", "HEAD")
+        git("switch", "-q", "-c", "bundle-head")
+        (source / "change.txt").write_text("change\n", encoding="utf-8")
+        git("add", "change.txt")
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-q", "-m", "change")
+        head_sha = git("rev-parse", "HEAD")
+        bundle_path = self.home / "candidate.bundle"
+        git("bundle", "create", str(bundle_path), f"{base_sha}..bundle-head")
+        raw_bundle = bundle_path.read_bytes()
+        (source / "dirty.txt").write_text("leave me\n", encoding="utf-8")
+        source_before = git("status", "--porcelain")
+
+        with mock.patch.dict(os.environ, {"CW_FLOOR_EXEC_HTTP": "1"}):
+            code, _, _ = self._call_launch_floor(
+                self._args(
+                    name="fk-2589-bundle",
+                    role="bundle-coder",
+                    deliver_bundle=True,
+                    branch="work/fk-2589-bundle",
+                )
+            )
+            self.assertEqual(code, 0)
+            record = self.m.load_record(str(self.state), "fk-2589-bundle")
+            self.assertEqual(record["exec_role"], "bundle-coder")
+            self.assertEqual(record["exec_transport"], "http")
+            request = [
+                item for item in self.server.requests
+                if item["method"] == "POST" and item["path"] == "/v1/work/admissions"
+            ][-1]
+            self.assertEqual(request["body"]["spec"]["authority"]["landing_policy"], "none")
+            self.assertEqual(request["body"]["spec"]["target"]["landing_destination"], "")
+            self.assertNotIn("client_label", request["body"]["spec"])
+
+            receipt = _make_receipt(seq=1, work_id=record["work_id"], terminal_state="done")
+            receipt["client_label"] = "approval-17.v2"
+            receipt["resolved_rev"] = head_sha
+            receipt["artifacts"] = [{
+                "path": "candidate.bundle",
+                "kind": "git_bundle",
+                "sha256": hashlib.sha256(raw_bundle).hexdigest(),
+                "bytes": len(raw_bundle),
+                "base_sha": base_sha,
+                "head_sha": head_sha,
+            }]
+            self.server.artifact_blobs[
+                f"/v1/work/{record['work_id']}/artifacts/candidate.bundle"
+            ] = raw_bundle
+            self.server.pending_receipts.append(receipt)
+
+            result = self.floor.exec_supervisor_tick(self.state, self.engine)
+            self.assertEqual(result["acked"], [1])
+
+        journal_path = self.state / "exec-delivered-results.json"
+        journal = json.loads(journal_path.read_text(encoding="utf-8"))
+        entry = next(iter(journal["delivered"].values()))
+        self.assertEqual(entry["client_label"], "approval-17.v2")
+        self.assertEqual(entry["exec_role"], "bundle-coder")
+        self.assertEqual(entry["checks"], "not_run")
+        self.assertEqual(entry["push"], "not_performed")
+        self.assertIn("bundle delivered and checksum verified", self.engine.sent[0]["text"])
+
+        out = self.home / "bundle-out"
+        materialized = self.floor.materialize_delivered_bundle(
+            state_dir=self.state,
+            selector=record["work_id"],
+            expected_base_sha=base_sha,
+            branch="fleet/from-delivery",
+            out_dir=out,
+            source_repo=source,
+        )
+        self.assertEqual(materialized["head_sha"], head_sha)
+        self.assertEqual(materialized["checks"], "not_run")
+        self.assertEqual(materialized["push"], "not_performed")
+        self.assertEqual(git("status", "--porcelain"), source_before)
+        self.assertEqual(git("rev-parse", "HEAD"), head_sha)
 
     def test_launch_floor_branch_landing_destination_and_timeout_clamping_through_compiled_admit(self):
         # All 4 contract rules enforced by REAL compiled Lean `exec.admit` on `_LocalExecServer`:

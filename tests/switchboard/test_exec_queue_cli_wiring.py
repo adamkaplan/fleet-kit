@@ -241,12 +241,15 @@ class TestExecQueueCliWiring(Base):
     def test_coder_and_bundle_coder_keep_current_turn_default_and_hard_only_narrows(self):
         coder = resolve_role("coder")
         bundle_coder = resolve_role("bundle-coder")
-        self.assertEqual(coder["default_limits"]["timeout_seconds"], 1800)
-        self.assertEqual(bundle_coder["default_limits"]["timeout_seconds"], 1800)
-        self.assertEqual(self.cf._exec_turn_timeout(coder, 6 * 3600), 1800)
-        self.assertEqual(self.cf._exec_turn_timeout(coder, 45 * 60), 1800)
-        self.assertEqual(self.cf._exec_turn_timeout(bundle_coder, 6 * 3600), 1800)
-        self.assertEqual(self.cf._exec_turn_timeout(bundle_coder, 30 * 60), (30 * 60) - 30)
+        coder_default = coder["default_limits"]["timeout_seconds"]
+        bundle_default = bundle_coder["default_limits"]["timeout_seconds"]
+        self.assertGreater(coder_default, 0)
+        self.assertEqual(bundle_default, coder_default)
+        self.assertEqual(self.cf._exec_turn_timeout(coder, coder_default + 3600), coder_default)
+        self.assertEqual(self.cf._exec_turn_timeout(coder, coder_default + 45 * 60), coder_default)
+        self.assertEqual(self.cf._exec_turn_timeout(bundle_coder, bundle_default + 3600), bundle_default)
+        narrow_hard = max(31, bundle_default - 60)
+        self.assertEqual(self.cf._exec_turn_timeout(bundle_coder, narrow_hard), narrow_hard - 30)
 
     def test_bundle_coder_admitted_by_current_prod_queue_ceiling_without_landing(self):
         from fleetkit.exec_client.client import admit_workspec, translate_role_to_workspec
@@ -271,7 +274,8 @@ class TestExecQueueCliWiring(Base):
         self.assertEqual(spec["authority"]["repo_access"], "write")
         self.assertEqual(spec["authority"]["landing_policy"], "none")
         self.assertEqual(spec["proof_requirement"], "turn_evidence")
-        self.assertEqual(spec["limits"]["timeout_seconds"], 1800)
+        role_default = resolve_role("bundle-coder")["default_limits"]["timeout_seconds"]
+        self.assertEqual(spec["limits"]["timeout_seconds"], role_default)
         origin = {
             "origin": "direct",
             "now_epoch_s": now_s,

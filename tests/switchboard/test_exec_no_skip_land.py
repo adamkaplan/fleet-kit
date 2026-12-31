@@ -3,8 +3,11 @@ a plain Floor launch must not offer any option that skips Land.
 """
 from __future__ import annotations
 
+import contextlib
+import copy
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import sys
@@ -153,6 +156,93 @@ class TestFloorRefuseSkipLand(Base):
                     self._args(role="coder", deliver_bundle=True), self.repo, "Implement FleetKit change.", pr_repo_config,
                 )
             self.assertIn("bundle-coder", str(wrong_role.exception))
+
+    def test_6_bundle_exception_is_closed_over_every_role_catalog_member(self):
+        base_catalog = json.loads((REPO / "agents" / "role-catalog.json").read_text(encoding="utf-8"))
+        mutations = {
+            "client_label": lambda r: r.update(client_label="other-bundle"),
+            "description": lambda r: r.update(description="A widened description"),
+            "proof_requirement": lambda r: r.update(proof_requirement="landed_commit"),
+            "require_task_output": lambda r: r.update(require_task_output=False),
+            "effect_class": lambda r: r["authority"].update(effect_class="land_gated"),
+            "repo_access": lambda r: r["authority"].update(repo_access="read"),
+            "landing_policy": lambda r: r["authority"].update(landing_policy="main_gated"),
+            "preview_access": lambda r: r["authority"].update(preview_access="read"),
+            "egress_profile": lambda r: r["authority"].update(egress_profile="read_only"),
+            "github_api_access": lambda r: r["authority"].pop("github_api_access"),
+            "delegation_allowed": lambda r: r["authority"]["delegation"].update(allowed=True),
+            "delegation_depth": lambda r: r["authority"]["delegation"].update(max_depth=1),
+            "delegation_children": lambda r: r["authority"]["delegation"].update(max_children=1),
+            "turn_timeout": lambda r: r["default_limits"].update(timeout_seconds=1801),
+            "seat_limit": lambda r: r["default_limits"].update(max_seats=2),
+            "brief_limit": lambda r: r["default_limits"].update(max_brief_bytes=65537),
+        }
+        env_base = {
+            "CW_REMOTE_BACKEND": "floor",
+            "CW_FLOOR_EXEC_QUEUE": "1",
+            "CW_FLOOR_REPOS": self.repo,
+        }
+        args = self._args(role="bundle-coder", deliver_bundle=True)
+        for member, mutate in mutations.items():
+            with self.subTest(member=member):
+                catalog = copy.deepcopy(base_catalog)
+                mutate(catalog["roles"]["bundle-coder"])
+                cat_path = Path(self.tmp.name) / ("bundle-role-" + member + ".json")
+                cat_path.write_text(json.dumps(catalog), encoding="utf-8")
+                with mock.patch.dict(os.environ, dict(env_base, CW_ROLE_CATALOG_PATH=str(cat_path)), clear=False):
+                    with self.assertRaises(self.cf.D["Refusal"]):
+                        self.cf.check_floor_admission(args, self.repo, "Implement FleetKit change.", {"land_repos": []})
+
+        canonical_path = Path(self.tmp.name) / "bundle-role-canonical.json"
+        canonical_path.write_text(json.dumps(base_catalog), encoding="utf-8")
+        with mock.patch.dict(
+            os.environ,
+            dict(env_base, CW_ROLE_CATALOG_PATH=str(canonical_path)),
+            clear=False,
+        ):
+            self.cf.check_floor_admission(args, self.repo, "Implement FleetKit change.", {"land_repos": []})
+
+    def test_7_bundle_delivery_refuses_legacy_or_non_floor_routes(self):
+        args = self._args(role="bundle-coder", deliver_bundle=True)
+        with mock.patch.dict(
+            os.environ,
+            {"CW_REMOTE_BACKEND": "floor", "CW_FLOOR_EXEC_QUEUE": "", "CW_FLOOR_EXEC_HTTP": "", "CW_FLOOR_REPOS": self.repo},
+            clear=False,
+        ):
+            with self.assertRaises(self.cf.D["Refusal"]) as legacy:
+                self.cf.check_floor_admission(args, self.repo, "Implement FleetKit change.", self.config)
+            self.assertIn("CW_FLOOR_EXEC_HTTP", str(legacy.exception))
+
+        with mock.patch.dict(os.environ, {"CW_REMOTE_BACKEND": "pod", "CW_FLOOR_REPOS": ""}, clear=False):
+            with self.assertRaises(self.cf.D["Refusal"]) as non_floor:
+                self.cf.check_floor_admission(args, self.repo, "Implement FleetKit change.", {"land_repos": []})
+            self.assertIn("routed to Floor", str(non_floor.exception))
+
+    def test_8_cli_refuses_bundle_opt_in_before_any_launch_route(self):
+        parser = self.sb.build_parser()
+        refused = (
+            (
+                ["launch", "wk-1-cli", "--repo", self.repo, "--role", "bundle-coder", "--deliver-bundle", "--brief-file", "-"],
+                "needs --cloud",
+            ),
+            (
+                ["launch", "wk-1-cli", "--cloud", "--repo", self.repo, "--role", "coder", "--deliver-bundle", "--brief-file", "-"],
+                "requires --role bundle-coder",
+            ),
+            (
+                ["launch", "wk-1-cli", "--cloud", "--repo", self.repo, "--role", "bundle-coder", "--brief-file", "-"],
+                "requires explicit --deliver-bundle",
+            ),
+        )
+        for words, message in refused:
+            with self.subTest(words=words), mock.patch.object(
+                self.sb,
+                "run_cloud",
+                side_effect=AssertionError("invalid bundle launch reached a transport"),
+            ), contextlib.redirect_stderr(io.StringIO()) as err:
+                parsed = parser.parse_args(words)
+                self.assertEqual(self.sb._cmd_launch(parsed, runner=object(), now=lambda: 0), self.sb.EXIT_USAGE)
+                self.assertIn(message, err.getvalue())
 
 
 if __name__ == "__main__":

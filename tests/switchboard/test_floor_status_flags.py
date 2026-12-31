@@ -103,6 +103,41 @@ class fsf_TestFloorStatusFlags(unittest.TestCase):
             self.assertIn('"checks": "not_run"', out.getvalue())
             self.assertIn('"proof_requirement": "turn_evidence"', out.getvalue())
             self.assertEqual(seen["selector"], "wrk_bundle")
+            self.assertEqual(seen["expected_base_sha"], "1" * 40)
+            self.assertEqual(seen["branch"], "fleet/bundle")
+            self.assertEqual(seen["out_dir"], "/safe/out")
+            self.assertEqual(seen["source_repo"], "/safe/source")
+            self.assertTrue(seen["state_dir"])
+        finally:
+            self.sb.load_module = original
+
+    def test_bundle_dispatch_reports_floor_bundle_errors_as_usage_failure(self):
+        class FakeFloor:
+            class FloorBundleError(Exception):
+                pass
+
+            @staticmethod
+            def materialize_delivered_bundle(**_kwargs):
+                raise FakeFloor.FloorBundleError("candidate.bundle bytes or sha256 do not match")
+
+        class FakeCloudWorker:
+            cloud_floor = FakeFloor
+
+            @staticmethod
+            def bind(_namespace):
+                return FakeCloudWorker
+
+        original = self.sb.load_module
+        self.sb.load_module = lambda name: FakeCloudWorker if name == "cloud_worker" else original(name)
+        try:
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                rc = self.sb.cmd_floor(self.parser().parse_args([
+                    "floor", "bundle", "wrk_bundle", "--base-sha", "1" * 40,
+                    "--branch", "fleet/bundle", "--out", "/safe/out", "--source-repo", "/safe/source",
+                ]), None, None)
+            self.assertEqual(rc, 1)
+            self.assertIn("floor bundle", err.getvalue())
+            self.assertIn("sha256 do not match", err.getvalue())
         finally:
             self.sb.load_module = original
 
