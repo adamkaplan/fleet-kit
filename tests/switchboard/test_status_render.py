@@ -296,7 +296,18 @@ class TestStatusRender(unittest.TestCase):
                 "repo": "acme-org/widget-service",
                 "session": "ses_reused_new",
                 "work_id": "",
-                "idempotency_key": "idem_reused_new",
+                "exec_idempotency_key": "c-reused-new",
+                "exec_transport": "queue",
+                "hard_deadline": "2099-01-01T00:00:00Z",
+            }))
+            # Record with empty work_id but matching exec_idempotency_key IS closed by reconcile
+            (cloud / "ct-idem-only.json").write_text(json.dumps({
+                "agent": "caretaker",
+                "mode": "orchestrator",
+                "repo": "acme-org/widget-service",
+                "session": "ses_idem_only",
+                "work_id": "",
+                "exec_idempotency_key": "c-idem-only-1",
                 "exec_transport": "queue",
                 "hard_deadline": "2099-01-01T00:00:00Z",
             }))
@@ -310,10 +321,19 @@ class TestStatusRender(unittest.TestCase):
                         "notice_sent": True,
                         "delivered_at": 1798674619,
                     },
+                    "res_idem_only": {
+                        "worker": "ct-idem-only",
+                        "work_id": "wrk_idem_only",
+                        "idempotency_key": "c-idem-only-1",
+                        "status": "done",
+                        "disposition": "accepted",
+                        "notice_sent": True,
+                        "delivered_at": 1798674610,
+                    },
                     "res_reused_old": {
                         "worker": "ct-reused-name",
                         "work_id": "wrk_reused_old",
-                        "idempotency_key": "idem_reused_old",
+                        "idempotency_key": "c-reused-old",
                         "status": "done",
                         "disposition": "accepted",
                         "notice_sent": True,
@@ -332,18 +352,28 @@ class TestStatusRender(unittest.TestCase):
             }))
             closed1 = cf.reconcile_closed_cloud_records(d)
             closed2 = cf.reconcile_closed_cloud_records(d)
-            self.assertEqual(closed1, 1)
+            self.assertEqual(closed1, 2)
             self.assertEqual(closed2, 0)  # idempotent on restart / repeat tick
 
             rec_done = json.loads((cloud / "ct-done-12.json").read_text())
+            rec_idem = json.loads((cloud / "ct-idem-only.json").read_text())
             rec_live = json.loads((cloud / "ct-still-live-17.json").read_text())
             rec_reused = json.loads((cloud / "ct-reused-name.json").read_text())
             self.assertEqual(rec_done["state"], "done")
             self.assertEqual(rec_done["floor_state"], "done")
             self.assertEqual(rec_done["result_id"], "res_done_12")
             self.assertTrue(rec_done.get("ended_at"))
+            self.assertEqual(rec_idem["work_id"], "wrk_idem_only")
+            self.assertTrue(rec_idem.get("ended_at"))
             self.assertIsNone(rec_live.get("ended_at"))
             self.assertIsNone(rec_reused.get("ended_at"))
+
+            # Direct deliver_fn path: old result arriving after a new launch with the same name must NOT close the new record
+            self.assertFalse(cf._close_cloud_record_from_result(
+                d, "ct-reused-name", work_id="wrk_reused_old", idempotency_key="c-reused-old",
+                status="done", result_id="res_reused_old", ended_at_epoch=1798674000,
+            ))
+            self.assertIsNone(json.loads((cloud / "ct-reused-name.json").read_text()).get("ended_at"))
 
             # A failing reconcile must never stop exec_supervisor_tick
             orig_rec = cf.reconcile_closed_cloud_records

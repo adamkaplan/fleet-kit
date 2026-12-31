@@ -7077,12 +7077,14 @@ class ExecSupervisorRunner:
                 _attempt_objective_issue_comment(rid, journal_entry)
             # Close the local cloud record (ended_at, state, floor_state, result_id, work_id) when a final result is accepted.
             rcpt_wid = str(rcpt.get("work_id") or "").strip()
+            rcpt_idem = str(journal_entry.get("idempotency_key") or rcpt.get("idempotency_key") or "").strip()
             rec_worker = str((record or {}).get("worker") or "").strip()
             if rec_worker and not rcpt_wid.endswith(":objective_check"):
                 _close_cloud_record_from_result(
                     runner_self.state_dir,
                     rec_worker,
                     work_id=rcpt_wid,
+                    idempotency_key=rcpt_idem,
                     status=str(rcpt.get("terminal_state") or journal_entry.get("status") or "done"),
                     result_id=rid,
                     ended_at_epoch=journal_entry.get("delivered_at") or now_s,
@@ -7896,9 +7898,10 @@ def _utc_iso_from_epoch(epoch):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
 
 
-def _close_cloud_record_from_result(state_dir, worker, *, work_id="", status="done", result_id="", ended_at_epoch=None):
+def _close_cloud_record_from_result(state_dir, worker, *, work_id="", idempotency_key="", status="done", result_id="", ended_at_epoch=None):
     """Idempotently write ended_at, state, floor_state, result_id, and work_id onto `<state_dir>/cloud/<worker>.json`
-    once a final result is accepted. Returns True when the file was updated, False when already closed or absent."""
+    once a final result is accepted. Refuses if the record on disk belongs to another run (work_id or
+    exec_idempotency_key mismatch). Returns True when the file was updated, False otherwise."""
     worker = str(worker or "").strip()
     if not worker or "/" in worker or "\\" in worker or worker in (".", ".."):
         return False
@@ -7911,9 +7914,20 @@ def _close_cloud_record_from_result(state_dir, worker, *, work_id="", status="do
         return False
     if not isinstance(disk_rec, dict):
         return False
-    changed = False
     wid = str(work_id or "").strip()
-    if wid and not str(disk_rec.get("work_id") or "").strip():
+    idem = str(idempotency_key or "").strip()
+    disk_wid = str(disk_rec.get("work_id") or "").strip()
+    disk_idem = str(disk_rec.get("exec_idempotency_key") or "").strip()
+    if disk_wid and wid and disk_wid != wid:
+        return False
+    if disk_idem and idem and disk_idem != idem:
+        return False
+    if not disk_wid and disk_idem and idem != disk_idem:
+        return False
+    if disk_wid and not wid and (not disk_idem or idem != disk_idem):
+        return False
+    changed = False
+    if wid and not disk_wid:
         disk_rec["work_id"] = wid
         changed = True
     term = str(status or "done").strip().lower() or "done"
@@ -7990,8 +8004,8 @@ def reconcile_closed_cloud_records(state_dir, delivered_doc=None):
         if not isinstance(rec, dict) or rec.get("ended_at"):
             continue
         rec_wid = str(rec.get("work_id") or "").strip()
-        rec_idem = str(rec.get("idempotency_key") or "").strip()
-        # Match ONLY by exact work_id or exact idempotency_key (never by bare worker name, so a reused name cannot close a running worker).
+        rec_idem = str(rec.get("exec_idempotency_key") or "").strip()
+        # Match ONLY by exact work_id or exact exec_idempotency_key (never by bare worker name, so a reused name cannot close a running worker).
         match = by_wid.get(rec_wid) if rec_wid else None
         if match is None and rec_idem:
             cand = by_idem.get(rec_idem)
@@ -8006,6 +8020,7 @@ def reconcile_closed_cloud_records(state_dir, delivered_doc=None):
             state_dir,
             worker,
             work_id=str(entry.get("work_id") or ""),
+            idempotency_key=str(entry.get("idempotency_key") or ""),
             status=str(entry.get("status") or "done"),
             result_id=rid,
             ended_at_epoch=entry.get("delivered_at"),
