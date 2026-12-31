@@ -2639,7 +2639,7 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
             spec = translate_floor_workspec(
                 a_prof, repo="acme-org/widget-service", branch=a_prof.branch, base=a_prof.base,
                 brief="goal order", transport_kind="queue", now=1000,
-            )
+            )[0]
             cc = spec["authority"]["delegation"]["child_ceiling"]
             self.assertEqual(cc["allowed_landing_destinations"], ["refs/heads/main"])
             self.assertEqual(cc["landing_policy"], "main_gated")
