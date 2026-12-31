@@ -266,6 +266,7 @@ class TestStatusRender(unittest.TestCase):
         cf_spec = importlib.util.spec_from_file_location("cloud_floor_close_test", REPO / "bin" / "cloud_floor.py")
         cf = importlib.util.module_from_spec(cf_spec)
         cf_spec.loader.exec_module(cf)
+        cf.bind({"parse_bounded": json.loads})
 
         with tempfile.TemporaryDirectory() as d:
             cloud = Path(d) / "cloud"
