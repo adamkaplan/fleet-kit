@@ -72,16 +72,50 @@ func TestTwoClaimsAtOnceYieldOneWinner(t *testing.T) {
 	}
 }
 
+func TestNewGenerationTakesClaimOverAtomicallyWithSameOperation(t *testing.T) {
+	store := postgresStore(t)
+	ctx := context.Background()
+	claim := Claim{
+		ItemKey:       "goal-1/commission-takeover/revision-1",
+		ItemID:        "A",
+		PlanDigest:    "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+		GraphRevision: 1,
+		HolderID:      "holder-old",
+		HolderGen:     7,
+		OperationID:   "operation-takeover",
+	}
+	first, err := store.SaveClaim(ctx, claim)
+	if err != nil || !first.Granted {
+		t.Fatalf("save initial claim: %+v, %v", first, err)
+	}
+	claim.HolderID = "holder-new"
+	claim.HolderGen = 8
+	taken, err := store.SaveClaim(ctx, claim)
+	if err != nil {
+		t.Fatalf("take over claim: %v", err)
+	}
+	if !taken.Granted || !taken.Takeover {
+		t.Fatalf("takeover result = %+v, want one atomic takeover", taken)
+	}
+	if got, err := store.ActiveClaim(ctx, claim.ItemKey); err != nil || got.HolderGen != 8 {
+		t.Fatalf("active claim after takeover = %+v, %v", got, err)
+	}
+}
+
 func TestOrderReplayAndDigestConflict(t *testing.T) {
 	store := postgresStore(t)
 	ctx := context.Background()
 	order := Order{
-		OperationID:    "operation-order-crash",
-		IdempotencyKey: "idempotency-order-crash",
-		ItemID:         "A",
-		SpecSHA256:     "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-		EventID:        "event-order-1",
-		ExpectedRev:    0,
+		OperationID:        "operation-order-crash",
+		IdempotencyKey:     "idempotency-order-crash",
+		ItemID:             "A",
+		ItemKey:            "goal-1/commission-1/revision-1",
+		PlanDigest:         "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+		GraphRevision:      1,
+		SpecSHA256:         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		ResolvedBaseDigest: "1111111111111111111111111111111111111111111111111111111111111111",
+		EventID:            "event-order-1",
+		ExpectedRev:        0,
 	}
 
 	first, err := store.SaveOrder(ctx, order)
@@ -102,12 +136,56 @@ func TestOrderReplayAndDigestConflict(t *testing.T) {
 	if !errors.Is(err, ErrDigestConflict) {
 		t.Fatalf("changed digest error = %v, want ErrDigestConflict", err)
 	}
+	changed = order
+	changed.OperationID = "operation-other"
+	_, err = store.SaveOrder(ctx, changed)
+	if !errors.Is(err, ErrOrderConflict) {
+		t.Fatalf("changed operation error = %v, want ErrOrderConflict", err)
+	}
+	changed = order
+	changed.ResolvedBaseDigest = "2222222222222222222222222222222222222222222222222222222222222222"
+	_, err = store.SaveOrder(ctx, changed)
+	if !errors.Is(err, ErrOrderConflict) {
+		t.Fatalf("changed resolved base error = %v, want ErrOrderConflict", err)
+	}
 	count, err := store.CountOrders(ctx, order.IdempotencyKey)
 	if err != nil {
 		t.Fatalf("count orders: %v", err)
 	}
 	if count != 1 {
 		t.Fatalf("logical orders = %d, want 1", count)
+	}
+}
+
+func TestSavedResultUsesStableReceiptKeyAndConflictsOnOtherContent(t *testing.T) {
+	store := postgresStore(t)
+	ctx := context.Background()
+	result := Result{
+		ReceiptID:   "receipt-result-A",
+		OperationID: "operation-result-A",
+		ItemID:      "A",
+		WorkID:      "work-result-A",
+		ResultID:    "result-A",
+		Digest:      "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+		EndState:    "failed",
+		EventID:     "event-result-A",
+		ExpectedRev: 0,
+	}
+	first, err := store.SaveResult(ctx, result)
+	if err != nil {
+		t.Fatalf("save result: %v", err)
+	}
+	second, err := store.SaveResult(ctx, result)
+	if err != nil {
+		t.Fatalf("replay result: %v", err)
+	}
+	if !first.Inserted || !second.Idempotent {
+		t.Fatalf("unexpected result replay: first=%+v second=%+v", first, second)
+	}
+	result.Digest = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+	_, err = store.SaveResult(ctx, result)
+	if !errors.Is(err, ErrResultConflict) {
+		t.Fatalf("changed result error = %v, want ErrResultConflict", err)
 	}
 }
 

@@ -1,179 +1,213 @@
 # Governance service, slice 1a — step 1 review boundary
 
-## Status
+## Status and scope
 
-This document is the stop point for step 1. It defines the Lean rules, proof obligations,
-wire vectors, and red Go/PostgreSQL crash tests. It does **not** start the Go service,
-journal implementation, external delivery, or deployment. The next implementation starts
-only after an explicit review `READ`.
+This is the corrected step-1 stop point. It defines the Lean governance model, parser contract,
+proof witnesses, JSON vectors, and red Go/PostgreSQL crash tests. It does not implement the Go
+service, journal, outbox, recipient, or deployment, and it does not change `workspec.v1`.
 
-## Version check
+The implementation starts only after an explicit `READ` of this correction round.
 
-The existing `fsm/generic-exec-kernel/lean-toolchain` and FleetKit pin were Lean 4.36.0.
-The reviewed source versions of `PlanState` and `Backlog` at the requested upstream pin use
-Lean 4.36.0, while the newer upstream commit uses Lean 4.37.0. The repository already had a
-read-only preparation branch that moved all four FleetKit pins and required tactic edits to
-Lean 4.37.0. This slice applies that narrowly in its own commit, then proves the complete old
-kernel still builds with warnings-as-errors in ACR. The resulting pin is:
+## Version and extraction check
 
-- `leanprover/lean4:v4.37.0`
-- generic execution kernel: 115/115 existing vectors passed
-- receiver kernel: 17/17 existing vectors passed
-- receiver continuity: compiled with warnings-as-errors
-- theorem axiom inspection reported only Lean core axioms (`propext`, `Classical.choice`,
-  `Quot.sound`), with no custom axiom
+The repository remains on its existing `leanprover/lean4:v4.36.0` pins. The unnecessary move of
+all live kernels and the cloud image to Lean 4.37.0 is reverted in this branch. The governance
+model compiles under 4.36.0 together with the existing generic kernel.
 
-The preparation branch used exact source-pin compatibility rather than adopting its owner or
-role model. `PlanState` and `Backlog` were reviewed, but not copied. `GovernanceGraph` is a
-small extraction of the DAG/readiness laws, with no steward, JSON decoder, queue policy, or
-scheduling/person dependency. There remains one rule kernel: `fleet-generic-exec-kernel`.
+The pinned `PlanState` and `Backlog` sources were reviewed as examples for graph checking and
+readiness. The governance model extracts only the acyclic dependency/readiness shape; it does
+not import a steward, scheduler, JSON decoder, queue capacity, pricing rule, or holder authority.
+There is one rule kernel: `fleet-generic-exec-kernel`.
 
-## Laws in the Lean kernel
+## Stable identities and laws
 
-`item = (goal, commission, revision)` is one stable item key. The graph additionally binds a
-graph revision and plan digest. Every landing edge names the dependent, predecessor,
-required landing destination, required base ref, and required base revision.
+The work item key remains `(goal, commission, revision)`. Each item also has an operation id and
+spec digest. Each graph has a revision and digest. Permission, resolved base/tree, holder, and
+plan are separate bindings; no combined digest substitutes for one of them.
 
-### Graph and readiness
+### 1. Actual landing and resolved base ancestry
 
-1. Refuse an empty plan digest, empty or duplicate item id, incomplete or duplicate item key,
-   missing repository/ref/revision/destination, unknown edge endpoint, self-dependency, wrong
-   edge binding, and cycles.
-2. A dependent is ready only when the graph is valid, the dependent is not terminal or
-   claimed, and every explicit landing edge is satisfied.
-3. Landing evidence is sufficient only when it names the predecessor, is independently
-   verified, is terminal `done`, carries `landed_commit` proof, and exactly matches the edge's
-   landing destination, base ref, and required base revision.
-4. A worker's mere `done`, a transport-queued answer, wrong destination, wrong revision, or
-   missing verification cannot unlock a dependent.
-5. In the synthetic graph, A and C are initially ready while B is blocked. C remains runnable
-   when A is claimed. Verified landing evidence for A makes B possible.
-6. Choice orders ready permitted items by lower numeric priority and then item id. It has no
-   worker-count cap and no pricing input.
+A predecessor's landed commit is not predicted before work starts. A landing edge therefore:
 
-### Claim, holder, event, and operation
+1. Requires verified `done` landing evidence for the predecessor's exact item key, repository,
+   operation id, and spec digest.
+2. Requires a verified ancestry fact from that actual landed commit to the dependent's resolved
+   base tip, at the same repository, destination, and base ref.
+3. Stores that exact resolved base with the logical order.
 
-7. A holder must have a non-empty id and generation, an attestation, and an unexpired lease; the
-   active holder and generation must match exactly. A stale holder has no effect.
-8. A claim is bound to the exact graph revision and plan digest. Event ids are ordered; a stale
-   event id is refused. A second claim for the same item is refused.
-9. A logical operation and idempotency key remain stable across restarts. An already saved
-   operation replays without emitting another order. A changed specification digest conflicts.
-10. Reserved answer words are refused rather than treated as valid choice or result values.
+Only `done` with `landed_commit` proof can satisfy a landing edge. A worker `done`, queued
+answer, stale task evidence, different destination, or an uncontained landed commit does not
+unlock the dependent.
 
-### Permission, choice, approval, and dispatch
+### 2. Cycles, readiness, and selection
 
-11. A dispatch requires a current attested holder, exact active claim, known authority, a
-    non-expired fixed permission, graph digest/revision match, valid graph, exact item digest,
-    and the satisfied predecessor set.
-12. Approval is bound to the exact plan. The order step reuses mandate and commissioning
-    decisions from `MandateGovernance`, including separation of author, assessor, approver,
-    commissioner, and chooser roles. A self-check cannot emit an order.
-13. Withdrawal, expiry, unknown authority, changed plan, stale holder, missing claim, reserved
-    answer, or missing kernel fail closed with zero orders.
-14. The permission, graph/tree, and holder are separately bound values; no one digest combines
-    or substitutes for another.
+The graph refuses empty or duplicate item identities, invalid repository/ref/digest fields,
+unknown endpoints, self edges, incorrect edge bindings, and a non-empty unresolved cycle set as
+detected by fuel-bounded topological peeling.
 
-### Result, ACK, and open duties
+A and C start ready in the synthetic initiative; B waits for A. C remains selectable while A is
+claimed. Once A's verified landed commit is contained in B's resolved base, B can become ready.
+Selection is deterministic by `(priority, id)`, with no worker-count or price input.
 
-15. Completion is evaluated through the existing compiled completion rule. `exit 0` alone is
-    not proof. A verified `landed_commit` result is saved before ACK is considered.
-16. No ACK is allowed before the result is durably saved and verified. ACK uses the existing
-    generation-fenced, contiguous delivery rule and may be idempotently replayed.
-17. Open dispatch, reconciliation, result-save, and ACK duties survive a crash/restart until
-    their operation is durably closed.
-18. These rules prove one logical admission/order and one saved result per operation. They do
-    **not** promise unconditional exactly-once external delivery; an external transport may be
-    uncertain and must be reconciled by stable key.
+`validateGraph_no_cycle_detected` proves every accepted graph passes the computed cycle gate, and
+the cycle counterexample is checked. The step explicitly does **not** claim a separate structural
+completeness proof for the topological detector; the soundness boundary is the computed gate plus
+the concrete acyclic/cyclic witnesses.
 
-## Delegation and child-count trace
+### 3. Claim, holder takeover, and ordered events
 
-`GenericExecKernel.lean:315-321` receives `ceiling.remainingChildren`; it does not derive that
-value. `fleetkit/exec_client/client.py` maps it from the authenticated grant ceiling's
-`delegation.remaining_children` (or, in the local delegated-child precheck fallback,
-`max_children`). The request's own total is mapped from `workspec.v1`'s
-`authority.delegation.max_children`. These are authenticated platform/grant inputs, not a
-worker-count policy created here.
+The kernel uses string `event_id` values for stable identity and separate natural-number
+`event_seq` / `last_event_seq` values for ordering. Go tests and the journal contract use string
+event ids.
 
-For this governance slice, `GovernanceGraph` and `GovernanceStep` do not count workers,
-consume a per-permission child total, infer price, or mint another ceiling. They reuse the
-existing mandate/commissioning decision for permission validity, role separation, scope,
-concurrency, and execution bounds. The existing `remainingChildren` decision is left unchanged
-before review. Step 1 records this boundary explicitly so a later implementation cannot turn
-it into a governance scheduling or worker-count cap. Permission to delegate, scope, and
-concurrency remain separate from the plan graph's readiness and selection.
+A claim is bound to the exact item, operation, plan digest, graph revision, holder generation,
+and explicitly permitted choice set. Two current claims do not both win. An attested newer active
+holder generation may atomically take an existing claim over only with the same operation id and
+an unchanged plan item. The old generation is fenced by `checkHolder` and cannot dispatch.
+
+### 4. Permission, approval, and dispatch
+
+A fresh send requires:
+
+- current attested holder and active matching claim
+- permitted item choice
+- known authority
+- exact item operation and spec digest
+- exact resolved base
+- satisfied predecessor landing ancestry
+- exact graph revision and plan digest
+- mandate binding to the item's goal, repository, source ref, landing destination, and plan revisions
+- `permissionExpiresEpochS == approvalExpiresEpochS`
+- one `nowEpochS` shared by the fixed permission and commissioning input
+- the existing mandate, commissioning, and ACK decisions
+
+A self-check, withdrawal, expiry, unknown authority, changed plan, stale holder, missing claim,
+unknown decision, reserved decision, or task/permission mismatch emits zero new logical orders.
+
+`ChoiceDecisionClass` is typed. JSON maps only `approved` to the accepted constructor; `reserved`
+and every unknown word map to non-approved constructors and are refused. The claim also checks
+its explicit permitted-id set instead of relying only on `chooseNextItem`.
+
+### 5. Saved order replay and uncertainty
+
+A saved order binds operation, idempotency key, item key, plan digest/revision, spec digest,
+resolved base, and submission state. Same key plus different content is a conflict.
+
+The decision returns an explicit next step:
+
+- `send_same_key` for a fresh logical order or a saved, not-yet-submitted exact key while still permitted
+- `lookup_by_key` for an uncertain saved exact key, including after permission expiry
+- `none` for an already admitted idempotent replay or a forbidden new effect
+
+An expired permission cannot create a new effect, but exact-key reconciliation remains available.
+This prevents a saved-before-send order from becoming permanently indeterminate.
+
+### 6. Results, ACK, and open duties
+
+A result is bound to receipt id, operation, item, work id, result id, result digest, saved order,
+and receipt binding. A same receipt/operation key with different result content conflicts.
+
+Every valid, bound `done`, `failed`, `cancelled`, or `indeterminate` result is saved with its true
+typed state. `proofSatisfied` gates only successful `done`; it is not the predicate for whether a
+failed or uncertain result may be saved. A first call saves and never ACKs. A later persisted call
+may ACK through the existing generation-fenced contiguous ACK rule. Only a saved verified `done`
+with landing proof can unlock a dependent.
+
+Open duties close by `dutyId`. Closing `dispatch_order` does not close `save_result` or `ack_receipt`
+for the same operation.
+
+The laws prove one logical journal/order/result identity. They do not promise unconditional
+exactly-once external delivery; an uncertain recipient remains reconcile-by-stable-key.
+
+## JSON parser fail-closed rules
+
+The governance JSON-RPC methods require explicit policy arrays and option fields:
+
+- `edges` must be present, with `[]` meaning no edges
+- `existing_claims` must be present
+- `existing_claim` and `existing_order` must be present as an object or explicit `null`
+- `duties` and `closed_duty_ids` must be present
+- `evidences`, `resolved_bases`, permitted/claimed/terminal id arrays, result/order bindings,
+  and receipt bindings must be present
+
+Omission is an invalid-params error; absence is never converted into permission. Unknown decision
+or result-state words are parsed into typed unknown constructors and refused by policy.
+
+Replay vectors support either `expected` or an exact `expected_error`, so a parser refusal is a
+checked vector rather than a silent success.
+
+## One red counterexample and vector per review finding
+
+| Finding | Lean counterexample | Vector |
+| --- | --- | --- |
+| Actual landing ancestry | `counterexample_issue_01_actual_landing_ancestry_is_required` | `finding_01_actual_landing_must_be_in_resolved_base` |
+| Exact evidence task binding | `counterexample_issue_02_evidence_is_bound_to_exact_task` | `finding_02_old_task_evidence_does_not_unlock_B` |
+| Holder takeover | `counterexample_issue_03_new_generation_takes_over_same_operation` | `finding_03_new_holder_takes_claim_over_same_operation` |
+| Save failed/uncertain result | `counterexample_issue_04_failed_result_is_saved_without_proof_success` | `finding_04_bound_failed_result_saves_before_ack` |
+| Duty close key | `counterexample_issue_05_open_duty_survives_same_operation_close` | `finding_05_duty_close_uses_duty_id` |
+| Permission/task/clock binding | `counterexample_issue_06_mandate_must_bind_task_and_clock` | `finding_06_permission_must_bind_exact_task` |
+| Replay/result identity | `counterexample_issue_07_replay_binds_operation_and_content` and result receipt witness | `finding_07_replay_operation_content_conflicts`, `finding_07_saved_result_content_conflicts` |
+| Expiry reconciliation | `counterexample_issue_08_expired_uncertain_order_returns_lookup` | `finding_08_expired_uncertain_order_looks_up_same_key` |
+| Missing fields | Go kernel caller requires the parser refusal vector | `finding_09_missing_existing_order_refused` |
+| Typed decision and permitted claim | `counterexample_issue_10_*` witnesses | `finding_10_unknown_decision_class_refused`, `finding_10_claim_must_be_permitted` |
 
 ## Inputs, outside calls, and adversarial checks
 
-| Input or outside call | Enforced law | Go/PostgreSQL red test | Run-by-hand mutant |
+| Input or outside call | Enforced law | Red test | Run-by-hand mutant |
 | --- | --- | --- | --- |
-| Item key `(goal, commission, revision)` | duplicate and empty key refused | graph/vector service tests | change one key field on replay and expect conflict |
-| Graph revision and plan digest | exact match on claim and approval | service changed-plan test | mutate only digest while retaining item ids |
-| Landing edge and evidence | every predecessor, exact dest/base/revision | initial A/C/B vectors | remove `verified=true` and B must remain blocked |
-| Holder id/generation/attestation/lease | active fenced holder only | stale-holder vector/service test | decrement holder generation |
-| Ordered event id and expected revision | stale event/revision refuses | journal revision test | replay with old expected revision |
-| Operation, idempotency, and spec digest | one logical order; changed digest conflict | journal replay/race test | reuse key with a new digest |
-| Permission/authority/roles | expiry, withdrawal, authority, self-check fail closed | service table test and Lean counterexamples | make assessor equal approver |
-| Completion proof | saved verified result before ACK | result vectors/outbox crash test | set `landed_verified=false` and require zero ACK |
-| Compiled kernel process | missing/unreadable kernel emits zero orders | Go caller missing-kernel test | rename binary before starting service |
-| PostgreSQL transaction | atomic event/facts/next duty and unique keys | journal crash/race tests | abort after insert but before commit |
-| Receipt/outbox cursor | stable ids, save-result-before-ACK, reconcile by key | delivery crash-plan tests | crash after save and before reply, then restart |
+| Item key and evidence identity | exact key/repo/op/spec binding | graph and Go vector tests | keep item id but change one revision field |
+| Resolved base and ancestry | actual landed commit in exact base tip | readiness vectors | remove one ancestry fact |
+| Holder and claim | newer attested generation takeover, old fenced | claim/journal race tests | decrement holder generation |
+| Event id and sequence | string id plus monotonic sequence | journal transaction test | retry same text id with stale sequence |
+| Permission/authority/role | exact task, expiry, clock, and existing mandate rules | zero-order table and vectors | make assessor equal approver |
+| Saved order | exact stable-key content or explicit conflict/lookup | journal replay and process kill test | reuse key with a new operation id |
+| Result/receipt/ACK | save every bound result then ACK the exact ids | result vectors and process restart | change result digest after save |
+| Duty cursor | close by duty id | duty vector | close one sibling duty for an operation |
+| Kernel process | missing kernel is a construction failure | Go caller test | rename binary before start |
+| PostgreSQL | one transaction and unique claim/outbox keys | race, revision, and atomic projection tests | abort after event insert before commit |
+| Local recipient | key-aware stand-in counts retries | real process kill/restart test | kill after save and before reply |
 
-## Checks for the reviewer
+## Checks and red boundary
 
-- ACR Lean build uses warning-as-error and Lean 4.37.0.
-- `GovernanceGraph.lean`, `GovernanceStep.lean`, and `GovernanceProofs.lean` are registered in
-  the generic kernel's Lake targets and imported by `Main.lean`.
-- `GovernanceProofs.lean` has no `sorry`, `admit`, placeholder, custom axiom, or suppressed warning.
-- Golden replay for `fsm/generic-exec-kernel/governance-vectors.json` covers graph, readiness,
-  claim, replay, digest conflict, result/ACK, and open-duty survival.
-- The binary exposes `gov.validate_graph`, `gov.ready_and_choose`, `gov.step_claim`,
-  `gov.step_dispatch`, `gov.step_result_ack`, and `gov.step_duties` through JSON-RPC.
-- `workspec.v1` remains byte-for-byte unchanged; this slice does not alter its schema or codec.
-- No Go policy/state fold is permitted. Go only starts the kernel, marshals input/output, and
-  performs atomic PostgreSQL I/O.
-- ACR runs `go test ./...` and expects the current step-1 red state: undefined client, store,
-  service, and outbox contracts, not a policy failure hidden by skipped tests.
+The exact head must pass these in ACR:
 
-## Red tests at the review boundary
+- Lean 4.36.0 `lake build` with warnings-as-errors
+- existing generic-kernel replay
+- governance vector replay, including exact parser-error vectors
+- theorem axiom audit
+- source placeholder and custom-axiom scan
+- Go formatting
+- intentionally red `go test ./...` on missing client, store, loop, and outbox implementations
 
-The tracked red tests are under `governance/`:
+The process-level red tests require a disposable PostgreSQL and:
 
-- `internal/kernel/client_test.go`: all checked-in governance vectors through the real Go JSON-RPC
-  caller, plus missing-kernel fail-closed startup.
-- `internal/journal/store_test.go`: two simultaneous claims, stable operation replay, digest
-  conflict, event revision, journal facts and next duty in one transaction.
-- `internal/delivery/outbox_test.go`: crash after order save/before reply, save result before ACK,
-  and ACK/cursor crash points.
-- `internal/service/loop_test.go`: A/C/B readiness, unverified/queued answers, every fail-closed
-  authority input, and one saved result per A/B/C after process restart.
+- `GOVERNANCE_TEST_SERVICE_BINARY`
+- `GOVERNANCE_TEST_KERNEL`
+- `GOVERNANCE_TEST_DATABASE_URL`
 
-The race and durability tests require disposable PostgreSQL. No test asserts a fixed worker
-count, fixed vector count, fixed file count, or price. Exactly-once wording is limited to one
-logical journal/order/result identity; external delivery remains reconcile-by-key.
+They start a real service process, a real compiled kernel, a key-aware local Unix-socket recipient,
+and the same PostgreSQL across a hard process kill. One test kills after order save and before a
+reply. Another kills at a marker after a result save and before ACK. Restart must reconcile by key,
+produce no duplicate logical admission, and leave exactly one saved result for A, B, and C.
 
-## Step 2 handoff for a cloud worker
+The tests contain no production recipient, HTTP server, paid call, or deployment.
 
-A cloud worker starts from the reviewed branch head and this document only. Implement, in order:
+## Step 2 implementation order
 
-1. `governance/internal/kernel/client.go` to start the compiled kernel, perform bounded
-   newline-delimited JSON-RPC, verify hello/version, and fail closed if unavailable.
-2. `governance/internal/journal/schema.sql` and `store.go` for one transaction over event id,
-   expected aggregate revision, journal facts, and next duty; unique claim and outbox keys;
-   reconcile same key and reject changed digest.
-3. `governance/internal/service/loop.go` as a thin request/state projection loop. Every policy
-   decision must call one of the six `gov.*` RPC methods; never reimplement readiness, role,
-   claim, replay, completion, or ACK rules in Go.
-4. `governance/internal/delivery/outbox.go` and `receipts.go` using stable operation, receipt,
-   and result ids. Save the verified result before ACK, then confirm the receipt cursor.
-5. `governance/cmd/fleetkit-governance/main.go` as one local process only: no HTTP, login,
-   Venue adapter, live agent, production access, or deployment.
-6. Preserve `workspec.v1` byte-for-byte. Keep permission, graph/tree, and holder bindings
-   separate in PostgreSQL.
-7. Run all builds/tests in ACR with disposable PostgreSQL. Required evidence: vector parity via
-   the Go caller, red-to-green tests, race, crash-before/after save and ACK, restart, and exactly
-   one saved result for A, B, and C with no duplicate admission.
+1. Implement the bounded compiled-kernel JSON-RPC client and fail closed at startup when absent.
+2. Implement PostgreSQL schema/store with one transaction over stable text event id, expected
+   revision, journal facts, and next duty; add unique claim/outbox/result/receipt keys.
+3. Add claim takeover as an atomic compare-and-update with the same operation id and newer holder
+   generation.
+4. Implement the service loop as thin IO: every readiness, claim, dispatch, result, and ACK
+   decision calls the six `gov.*` methods. Do not copy these decisions into Go.
+5. Store the resolved base, ancestry facts, and permission/tree/holder bindings separately.
+6. Implement stable-key outbox and receipts: save the result before ACK, then confirm the cursor.
+7. Add only the local process command required by the red process tests; no HTTP, login, Venue
+   adapter, live agent, production access, or deployment.
+8. Preserve `workspec.v1` byte-for-byte.
+9. Run the real process, real compiled Lean, and disposable PostgreSQL evidence in ACR before
+   offering step 2.
 
-Do not widen the scope to a worker-count limit, paid calls, pricing policy, Azure resources,
-production, HTTP, or a second rule kernel. Stop and report at the first review decision that
-changes semantics.
+Stop and report at a semantic review decision rather than widening into worker-count, price,
+production, HTTP, or a second rule kernel.

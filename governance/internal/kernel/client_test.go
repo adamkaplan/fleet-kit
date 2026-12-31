@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -14,10 +15,11 @@ type vectorFile struct {
 }
 
 type vector struct {
-	ID       string          `json:"id"`
-	Method   string          `json:"method"`
-	Params   json.RawMessage `json:"params"`
-	Expected json.RawMessage `json:"expected"`
+	ID            string          `json:"id"`
+	Method        string          `json:"method"`
+	Params        json.RawMessage `json:"params"`
+	Expected      json.RawMessage `json:"expected"`
+	ExpectedError string          `json:"expected_error"`
 }
 
 // TestGovernanceVectorsThroughGoCaller is deliberately red until client.go starts
@@ -49,6 +51,15 @@ func TestGovernanceVectorsThroughGoCaller(t *testing.T) {
 	for _, tc := range doc.Vectors {
 		t.Run(tc.ID, func(t *testing.T) {
 			gotRaw, err := client.Call(ctx, tc.Method, tc.Params)
+			if tc.ExpectedError != "" {
+				if err == nil {
+					t.Fatalf("%s unexpectedly succeeded: %s", tc.ID, gotRaw)
+				}
+				if !strings.Contains(err.Error(), tc.ExpectedError) {
+					t.Fatalf("%s error = %q, want %q", tc.ID, err, tc.ExpectedError)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatalf("call %s: %v", tc.Method, err)
 			}

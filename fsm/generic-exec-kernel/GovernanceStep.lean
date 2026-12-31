@@ -3,25 +3,10 @@ import MandateGovernance
 import GovernanceGraph
 
 /-!
-# GovernanceStep — Governance Service State Transitions
+# GovernanceStep — Governance Service Transitions
 
-Single rule kernel extension inside `fsm/generic-exec-kernel` (no second rule kernel).
-Reuses `GenericExecKernel` (`decideAdmit`, `decideAdmissionStep`, `decideCompletion`,
-`decideDeliveryAck`, `decideCommissionCheck`) and `MandateGovernance`
-(`decideMandateCommission`, `decideRunningAction`).
-
-Owns all governance-service stateful decisions:
-  1. Attested holder fencing (`holderActive`): stale holder, unattested holder, or expired lease refused.
-  2. Reserved answer refusal (`isReservedAnswer`): reserved status/answer words are always refused.
-  3. Claim step (`decideClaim`): one claim per item/plan slot, bound to exact `graphRevision` and `planDigest`.
-  4. Approved order dispatch (`decideOrderDispatch`): checks attested holder, known authority,
-     fixed permission with expiry (`decideMandateCommission`), separation of roles (no self-check),
-     exact plan binding (`approvalPlanDigest == graph.planDigest`, `approvalGraphRevision == graph.graphRevision`),
-     valid claim, readiness, and idempotency/conflict (`decideAdmissionStep`) across restarts.
-  5. Result saving & ACK gating (`decideResultAndAck`): verifies completion proof (`decideCompletion`),
-     refuses reserved answers, enforces result saved before ACK, and gates ACK through `decideDeliveryAck`.
-  6. Open duties survival (`survivingOpenDuties`): open duties survive crashes/restarts until their
-     verified terminal result is durably saved.
+All stateful policy remains in the existing `fleet-generic-exec-kernel`.  The Go side is
+a JSON-RPC and atomic-storage shell; it cannot recreate these decisions.
 -/
 
 namespace GovernanceStep
@@ -30,12 +15,19 @@ open GenericExecKernel
 open MandateGovernance
 open GovernanceGraph
 
-/-- Reserved answer words that are never accepted as valid results or dispositions. -/
-def reservedAnswers : List String :=
-  ["reserved", "pending_reserved", "synthetic_ok", "unverified_ok", "skip_verify", "override_ok"]
+/-- Closed typed decision class.  The JSON adapter maps every unknown word to `unknown`;
+    only `approved` is accepted.  There is no reserved-word allow/deny list. -/
+inductive ChoiceDecisionClass where
+  | approved
+  | reserved
+  | unknown
+  deriving DecidableEq, Repr
 
-def isReservedAnswer (s : String) : Bool :=
-  s.isEmpty || reservedAnswers.contains s
+inductive DispatchNextStep where
+  | none
+  | sendSameKey
+  | lookupByKey
+  deriving DecidableEq, Repr
 
 structure HolderState where
   holderId : String
@@ -61,7 +53,7 @@ def checkHolder (req : HolderState) (active : ActiveHolder) (nowEpochS : Nat) : 
   else
     .ok ()
 
--- ---- 1. Plan Claim ----
+-- ---- 1. Plan Claim & New-Generation Takeover ----
 
 structure ExistingClaim where
   itemId : String
@@ -75,7 +67,9 @@ structure ExistingClaim where
 structure ClaimInput where
   graph : PlanGraph
   evidences : List LandingEvidence
+  resolvedBases : List ResolvedBase
   terminalIds : List String
+  permittedIds : List String
   existingClaims : List ExistingClaim
   itemId : String
   expectedGraphRevision : Nat
@@ -83,25 +77,50 @@ structure ClaimInput where
   holder : HolderState
   activeHolder : ActiveHolder
   nowEpochS : Nat
-  eventId : Nat
-  lastEventId : Nat
+  eventId : String
+  eventSeq : Nat
+  lastEventSeq : Nat
   operationId : String
   deriving DecidableEq, Repr
 
 structure ClaimDecision where
   granted : Bool
+  takeoverApplied : Bool
   errorCode : String
   itemId : String
   operationId : String
   graphRevision : Nat
+  eventId : String
   deriving DecidableEq, Repr
 
 def refuseClaim (code : String) : ClaimDecision :=
-  { granted := false, errorCode := code, itemId := "", operationId := "", graphRevision := 0 }
+  { granted := false
+  , takeoverApplied := false
+  , errorCode := code
+  , itemId := ""
+  , operationId := ""
+  , graphRevision := 0
+  , eventId := ""
+  }
+
+def permitClaim (inp : ClaimInput) (takeover : Bool) : ClaimDecision :=
+  { granted := true
+  , takeoverApplied := takeover
+  , errorCode := ""
+  , itemId := inp.itemId
+  , operationId := inp.operationId
+  , graphRevision := inp.graph.graphRevision
+  , eventId := inp.eventId
+  }
+
+def matchingClaims (claims : List ExistingClaim) (itemId : String) : List ExistingClaim :=
+  claims.filter (fun c => c.itemId == itemId)
 
 def decideClaim (inp : ClaimInput) : ClaimDecision :=
-  if inp.eventId <= inp.lastEventId then
-    refuseClaim "non_monotonic_event_id"
+  if inp.eventId.isEmpty then
+    refuseClaim "missing_event_id"
+  else if inp.eventSeq <= inp.lastEventSeq then
+    refuseClaim "non_monotonic_event_sequence"
   else if inp.operationId.isEmpty then
     refuseClaim "missing_operation_id"
   else
@@ -116,30 +135,50 @@ def decideClaim (inp : ClaimInput) : ClaimDecision :=
           match validateGraph inp.graph with
           | .error gerr => refuseClaim gerr.code
           | .ok () =>
-              if inp.existingClaims.any (fun c => c.itemId == inp.itemId) then
-                refuseClaim "already_claimed"
-              else
-                match findItem inp.graph.items inp.itemId with
-                | none => refuseClaim "unknown_item"
-                | some it =>
-                    let claimedIds := inp.existingClaims.map (·.itemId)
-                    if !isItemReady inp.graph inp.evidences inp.terminalIds claimedIds it then
-                      refuseClaim "item_not_ready"
-                    else
-                      { granted := true
-                      , errorCode := ""
-                      , itemId := it.id
-                      , operationId := inp.operationId
-                      , graphRevision := inp.graph.graphRevision
-                      }
+              match findItem inp.graph.items inp.itemId with
+              | none => refuseClaim "unknown_item"
+              | some it =>
+                  if inp.operationId != it.operationId then
+                    refuseClaim "operation_mismatch"
+                  else if !inp.permittedIds.contains it.id then
+                    refuseClaim "choice_not_permitted"
+                  else
+                    let same := matchingClaims inp.existingClaims it.id
+                    match same with
+                    | [] =>
+                        let claimedIds := inp.existingClaims.map (·.itemId)
+                        if !isItemReady inp.graph inp.evidences inp.resolvedBases inp.terminalIds claimedIds it then
+                          refuseClaim "item_not_ready"
+                        else
+                          permitClaim inp false
+                    | old :: rest =>
+                        if !rest.isEmpty then
+                          refuseClaim "duplicate_claim_state"
+                        else if old.planDigest != inp.graph.planDigest || old.graphRevision != inp.graph.graphRevision then
+                          refuseClaim "claim_plan_conflict"
+                        else if old.operationId != inp.operationId then
+                          refuseClaim "claim_operation_conflict"
+                        else if old.holderGen < inp.holder.generation then
+                          let otherClaimedIds := (inp.existingClaims.filter (fun c => c.itemId != it.id)).map (·.itemId)
+                          if !isItemReady inp.graph inp.evidences inp.resolvedBases inp.terminalIds otherClaimedIds it then
+                            refuseClaim "item_not_ready"
+                          else
+                            -- New active attested generation takes over atomically with the SAME operation id.
+                            permitClaim inp true
+                        else
+                          refuseClaim "already_claimed"
 
--- ---- 2. Approved Order Dispatch & Crash-Safe Idempotent Replay ----
+-- ---- 2. Approved Order Dispatch, Replay & Uncertainty Reconciliation ----
 
 structure SavedOrder where
   operationId : String
   idempotencyKey : String
   itemId : String
+  itemKey : ItemKey
+  planDigest : String
+  graphRevision : Nat
   specSha256 : String
+  resolvedBase : ResolvedBase
   submissionState : SubmissionState
   workId : String
   deriving DecidableEq, Repr
@@ -147,7 +186,10 @@ structure SavedOrder where
 structure DispatchInput where
   graph : PlanGraph
   evidences : List LandingEvidence
+  resolvedBases : List ResolvedBase
+  resolvedBase : ResolvedBase
   terminalIds : List String
+  permittedIds : List String
   existingClaim : Option ExistingClaim
   existingOrder : Option SavedOrder
   itemId : String
@@ -163,98 +205,204 @@ structure DispatchInput where
   holder : HolderState
   activeHolder : ActiveHolder
   mandateInput : MandateCommissionInput
-  answerWord : String
+  decisionClass : ChoiceDecisionClass
   deriving DecidableEq, Repr
 
 structure DispatchDecision where
   emitOrder : Bool
   idempotentReplay : Bool
+  nextStep : DispatchNextStep
   errorCode : String
   operationId : String
   workId : String
+  resolvedBase : Option ResolvedBase
   deriving DecidableEq, Repr
 
 def refuseDispatch (code : String) : DispatchDecision :=
-  { emitOrder := false, idempotentReplay := false, errorCode := code, operationId := "", workId := "" }
+  { emitOrder := false
+  , idempotentReplay := false
+  , nextStep := .none
+  , errorCode := code
+  , operationId := ""
+  , workId := ""
+  , resolvedBase := none
+  }
+
+def orderIdentityMatches (inp : DispatchInput) (it : GovItem) (ord : SavedOrder) : Bool :=
+  ord.operationId == inp.operationId &&
+  ord.idempotencyKey == inp.idempotencyKey &&
+  ord.itemId == inp.itemId &&
+  ord.itemKey == it.key &&
+  ord.planDigest == inp.graph.planDigest &&
+  ord.graphRevision == inp.graph.graphRevision &&
+  ord.specSha256 == inp.specSha256 &&
+  ord.resolvedBase == inp.resolvedBase
+
+def mandateBindsItem (inp : DispatchInput) (it : GovItem) : Bool :=
+  inp.mandateInput.requestedGoalRev == it.key.goal &&
+  inp.mandateInput.requestedRepo == it.repo &&
+  inp.mandateInput.requestedSourceRef == it.requiredBaseRef &&
+  inp.mandateInput.base.requestedPlanRev == inp.graph.planDigest &&
+  inp.mandateInput.base.approvedPlanRev == inp.graph.planDigest &&
+  inp.mandateInput.base.assessedPlanRev == inp.graph.planDigest &&
+  inp.mandateInput.base.selectedLandingDestination == it.landingDest &&
+  inp.mandateInput.base.nowEpochS == inp.nowEpochS &&
+  inp.mandateInput.base.approvalExpiresEpochS == inp.permissionExpiresEpochS
+
+def freshDispatchCheck (inp : DispatchInput) (it : GovItem) (cl : ExistingClaim) : Except String Unit :=
+  if inp.decisionClass != .approved then
+    .error "decision_class_refused"
+  else if inp.authorityId.isEmpty || !inp.knownAuthorities.contains inp.authorityId then
+    .error "unknown_authority"
+  else if inp.permissionExpiresEpochS <= inp.nowEpochS then
+    .error "permission_expired"
+  else if inp.approvalPlanDigest != inp.graph.planDigest then
+    .error "plan_digest_mismatch"
+  else if inp.approvalGraphRevision != inp.graph.graphRevision then
+    .error "plan_revision_mismatch"
+  else if !inp.permittedIds.contains it.id then
+    .error "choice_not_permitted"
+  else if !mandateBindsItem inp it then
+    .error "permission_task_mismatch"
+  else if cl.itemId != inp.itemId || cl.planDigest != inp.graph.planDigest ||
+      cl.graphRevision != inp.graph.graphRevision ||
+      cl.holderId != inp.holder.holderId || cl.holderGen != inp.holder.generation ||
+      cl.operationId != inp.operationId then
+    .error "claim_mismatch"
+  else if !(baseMatchesItem it inp.resolvedBase) then
+    .error "resolved_base_mismatch"
+  else if !(inp.resolvedBases.contains inp.resolvedBase) then
+    .error "resolved_base_not_attested"
+  else if it.operationId != inp.operationId || it.specSha256 != inp.specSha256 then
+    .error "spec_or_operation_mismatch"
+  else if !allPredecessorsSatisfied inp.graph inp.evidences inp.resolvedBases it.id then
+    .error "predecessor_not_landed"
+  else if inp.terminalIds.contains it.id then
+    .error "already_terminal"
+  else
+    match decideMandateCommission inp.mandateInput with
+    | dec => if dec.eligible then .ok () else .error dec.errorCode
 
 def decideOrderDispatch (inp : DispatchInput) : DispatchDecision :=
   if inp.operationId.isEmpty || inp.idempotencyKey.isEmpty || inp.specSha256.isEmpty then
     refuseDispatch "missing_operation_fields"
-  else if !inp.answerWord.isEmpty && isReservedAnswer inp.answerWord then
-    refuseDispatch "reserved_answer_refused"
+  else if inp.decisionClass != .approved then
+    refuseDispatch "decision_class_refused"
   else
     match checkHolder inp.holder inp.activeHolder inp.nowEpochS with
     | .error code => refuseDispatch code
     | .ok () =>
-        if inp.authorityId.isEmpty || !inp.knownAuthorities.contains inp.authorityId then
-          refuseDispatch "unknown_authority"
-        else if inp.permissionExpiresEpochS <= inp.nowEpochS then
-          refuseDispatch "permission_expired"
-        else if inp.approvalPlanDigest != inp.graph.planDigest then
-          refuseDispatch "plan_digest_mismatch"
-        else if inp.approvalGraphRevision != inp.graph.graphRevision then
-          refuseDispatch "plan_revision_mismatch"
-        else
-          -- Check existing saved order for same operation/key (crash recovery & conflict)
-          match inp.existingOrder with
-          | some ord =>
-              let stepDec := decideAdmissionStep {
-                state := ord.submissionState
-                storedSpecSha256 := ord.specSha256
-                storedWorkId := ord.workId
-                event := .submitRetry inp.specSha256
-              }
-              if ord.specSha256 != inp.specSha256 then
-                refuseDispatch "spec_digest_mismatch"
-              else if stepDec.action == "conflict" then
-                refuseDispatch stepDec.errorCode
-              else
-                -- Same key + same digest after durable save: NEVER emit a second logical order.
-                { emitOrder := false
-                , idempotentReplay := true
-                , errorCode := ""
-                , operationId := ord.operationId
-                , workId := ord.workId
-                }
-          | none =>
-              match validateGraph inp.graph with
-              | .error gerr => refuseDispatch gerr.code
-              | .ok () =>
-                  -- Require active matching claim on exact plan & holder
-                  match inp.existingClaim with
-                  | none => refuseDispatch "missing_claim"
-                  | some cl =>
-                      if cl.itemId != inp.itemId ||
-                         cl.planDigest != inp.graph.planDigest ||
-                         cl.graphRevision != inp.graph.graphRevision ||
-                         cl.holderId != inp.holder.holderId ||
-                         cl.holderGen != inp.holder.generation ||
-                         cl.operationId != inp.operationId then
-                        refuseDispatch "claim_mismatch"
-                      else
-                        -- Reuse MandateGovernance (which itself enforces separation of roles via decideCommissionCheck)
-                        let mDec := decideMandateCommission inp.mandateInput
-                        if !mDec.eligible then
-                          refuseDispatch mDec.errorCode
-                        else
-                          match findItem inp.graph.items inp.itemId with
-                          | none => refuseDispatch "unknown_item"
-                          | some it =>
-                              if it.specSha256 != inp.specSha256 then
-                                refuseDispatch "spec_digest_mismatch"
-                              else if !allPredecessorsSatisfied inp.graph.edges inp.evidences it.id then
-                                refuseDispatch "predecessor_not_landed"
-                              else if inp.terminalIds.contains it.id then
-                                refuseDispatch "already_terminal"
-                              else
-                                { emitOrder := true
-                                , idempotentReplay := false
-                                , errorCode := ""
-                                , operationId := inp.operationId
-                                , workId := ""
-                                }
+        match validateGraph inp.graph with
+        | .error err => refuseDispatch err.code
+        | .ok () =>
+            match findItem inp.graph.items inp.itemId with
+            | none => refuseDispatch "unknown_item"
+            | some it =>
+                match inp.existingOrder with
+                | some ord =>
+                    if !orderIdentityMatches inp it ord then
+                      refuseDispatch "operation_content_conflict"
+                    else
+                      let admission := decideAdmissionStep {
+                        state := ord.submissionState
+                        storedSpecSha256 := ord.specSha256
+                        storedWorkId := ord.workId
+                        event := .submitRetry inp.specSha256
+                      }
+                      match ord.submissionState with
+                      | .admitted =>
+                          { emitOrder := false
+                          , idempotentReplay := true
+                          , nextStep := .none
+                          , errorCode := ""
+                          , operationId := ord.operationId
+                          , workId := admission.workId
+                          , resolvedBase := some ord.resolvedBase
+                          }
+                      | .transportQueued | .indeterminate =>
+                          -- Expired/withdrawn permission cannot create a new effect, but exact-key lookup remains legal.
+                          { emitOrder := false
+                          , idempotentReplay := false
+                          , nextStep := .lookupByKey
+                          , errorCode := ""
+                          , operationId := ord.operationId
+                          , workId := ""
+                          , resolvedBase := some ord.resolvedBase
+                          }
+                      | .notSubmitted =>
+                          match inp.existingClaim with
+                          | none => refuseDispatch "missing_claim"
+                          | some cl =>
+                              match freshDispatchCheck inp it cl with
+                              | .error code => refuseDispatch code
+                              | .ok () =>
+                                  { emitOrder := false
+                                  , idempotentReplay := false
+                                  , nextStep := .sendSameKey
+                                  , errorCode := ""
+                                  , operationId := ord.operationId
+                                  , workId := ""
+                                  , resolvedBase := some ord.resolvedBase
+                                  }
+                      | .rejected =>
+                          { emitOrder := false
+                          , idempotentReplay := false
+                          , nextStep := .none
+                          , errorCode := "invalid_state_transition"
+                          , operationId := ord.operationId
+                          , workId := ord.workId
+                          , resolvedBase := some ord.resolvedBase
+                          }
+                | none =>
+                    match inp.existingClaim with
+                    | none => refuseDispatch "missing_claim"
+                    | some cl =>
+                        match freshDispatchCheck inp it cl with
+                        | .error code => refuseDispatch code
+                        | .ok () =>
+                            { emitOrder := true
+                            , idempotentReplay := false
+                            , nextStep := .sendSameKey
+                            , errorCode := ""
+                            , operationId := inp.operationId
+                            , workId := ""
+                            , resolvedBase := some inp.resolvedBase
+                            }
 
--- ---- 3. Result Verification, Saving & ACK Gating ----
+-- ---- 3. Save Every Valid Bound End State, Then ACK ----
+
+inductive ResultEndState where
+  | done
+  | failed
+  | cancelled
+  | indeterminate
+  | unknown
+  deriving DecidableEq, Repr
+
+def ResultEndState.word : ResultEndState → String
+  | .done => "done"
+  | .failed => "failed"
+  | .cancelled => "cancelled"
+  | .indeterminate => "indeterminate"
+  | .unknown => "unknown"
+
+structure ReceiptBinding where
+  receiptId : String
+  operationId : String
+  itemId : String
+  workId : String
+  resultId : String
+  deriving DecidableEq, Repr
+
+structure SavedResult where
+  receiptId : String
+  operationId : String
+  itemId : String
+  workId : String
+  resultId : String
+  resultDigest : String
+  endState : ResultEndState
+  deriving DecidableEq, Repr
 
 structure ResultAckInput where
   holder : HolderState
@@ -262,9 +410,16 @@ structure ResultAckInput where
   nowEpochS : Nat
   operationId : String
   receiptId : String
-  answerWord : String
-  resultSaved : Bool
-  resultVerified : Bool
+  itemId : String
+  workId : String
+  resultId : String
+  resultDigest : String
+  specSha256 : String
+  decisionClass : ChoiceDecisionClass
+  endState : ResultEndState
+  savedOrder : SavedOrder
+  receipt : ReceiptBinding
+  existingResult : Option SavedResult
   completionInput : CompletionInput
   ackInput : DeliveryAckInput
   deriving DecidableEq, Repr
@@ -287,45 +442,83 @@ def refuseResultAck (code : String) (lastSeq : Nat) : ResultAckDecision :=
   , errorCode := code
   }
 
+def completionBindingValid (inp : ResultAckInput) (comp : CompletionDecision) : Bool :=
+  inp.completionInput.bindingValid &&
+  inp.completionInput.evidenceSha256Valid &&
+  match inp.endState with
+  | .done => comp.proofSatisfied && comp.terminalState == "done"
+  | .failed => comp.terminalState == "failed"
+  | .cancelled => inp.completionInput.workCancellingOrCancelled
+  | .indeterminate => comp.terminalState == "indeterminate"
+  | .unknown => false
+
+def resultIdentityMatches (inp : ResultAckInput) (res : SavedResult) : Bool :=
+  res.receiptId == inp.receiptId &&
+  res.operationId == inp.operationId &&
+  res.itemId == inp.itemId &&
+  res.workId == inp.workId &&
+  res.resultId == inp.resultId &&
+  res.resultDigest == inp.resultDigest &&
+  res.endState == inp.endState
+
+def receiptBound (inp : ResultAckInput) : Bool :=
+  inp.receipt.receiptId == inp.receiptId &&
+  inp.receipt.operationId == inp.operationId &&
+  inp.receipt.itemId == inp.itemId &&
+  inp.receipt.workId == inp.workId &&
+  inp.receipt.resultId == inp.resultId &&
+  inp.ackInput.receiptWorkId == inp.workId &&
+  inp.ackInput.receiptResultId == inp.resultId &&
+  inp.savedOrder.operationId == inp.operationId &&
+  inp.savedOrder.itemId == inp.itemId &&
+  inp.savedOrder.specSha256 == inp.specSha256 &&
+  inp.savedOrder.workId == inp.workId &&
+  inp.savedOrder.submissionState == .admitted
+
 def decideResultAndAck (inp : ResultAckInput) : ResultAckDecision :=
-  if inp.operationId.isEmpty || inp.receiptId.isEmpty then
-    refuseResultAck "missing_result_or_receipt_id" inp.ackInput.lastAckedSeq
-  else if isReservedAnswer inp.answerWord then
-    refuseResultAck "reserved_answer_refused" inp.ackInput.lastAckedSeq
+  if inp.operationId.isEmpty || inp.receiptId.isEmpty || inp.itemId.isEmpty ||
+      inp.workId.isEmpty || inp.resultId.isEmpty || inp.resultDigest.isEmpty then
+    refuseResultAck "missing_result_identity" inp.ackInput.lastAckedSeq
+  else if inp.decisionClass != .approved then
+    refuseResultAck "decision_class_refused" inp.ackInput.lastAckedSeq
   else
     match checkHolder inp.holder inp.activeHolder inp.nowEpochS with
     | .error code => refuseResultAck code inp.ackInput.lastAckedSeq
     | .ok () =>
-        let comp := decideCompletion inp.completionInput
-        if !inp.resultSaved then
-          -- Result is not yet durably saved: NEVER allow ACK yet!
-          if comp.proofSatisfied then
-            { saveResult := true
-            , allowAck := false
-            , idempotentAck := false
-            , newLastAckedSeq := inp.ackInput.lastAckedSeq
-            , terminalState := comp.terminalState
-            , errorCode := ""
-            }
-          else
-            refuseResultAck (if comp.errorCode.isEmpty then "unverified_result" else comp.errorCode) inp.ackInput.lastAckedSeq
-        else if !inp.resultVerified || !comp.proofSatisfied then
-          refuseResultAck "result_not_verified" inp.ackInput.lastAckedSeq
+        if !receiptBound inp then
+          refuseResultAck "receipt_binding_mismatch" inp.ackInput.lastAckedSeq
         else
-          -- Result is durably saved AND verified: gate ACK via GenericExecKernel.decideDeliveryAck
-          let ackDec := decideDeliveryAck inp.ackInput
-          if ackDec.acked then
-            { saveResult := false
-            , allowAck := true
-            , idempotentAck := ackDec.idempotent
-            , newLastAckedSeq := ackDec.newLastAckedSeq
-            , terminalState := comp.terminalState
-            , errorCode := ""
-            }
+          let comp := decideCompletion inp.completionInput
+          if !completionBindingValid inp comp then
+            refuseResultAck "result_not_valid_and_bound" inp.ackInput.lastAckedSeq
           else
-            refuseResultAck ackDec.errorCode inp.ackInput.lastAckedSeq
+            match inp.existingResult with
+            | none =>
+                -- All valid bound end states are saved.  ACK waits for the next persisted call.
+                { saveResult := true
+                , allowAck := false
+                , idempotentAck := false
+                , newLastAckedSeq := inp.ackInput.lastAckedSeq
+                , terminalState := inp.endState.word
+                , errorCode := ""
+                }
+            | some res =>
+                if !resultIdentityMatches inp res then
+                  refuseResultAck "result_content_conflict" inp.ackInput.lastAckedSeq
+                else
+                  let ackDec := decideDeliveryAck inp.ackInput
+                  if ackDec.acked then
+                    { saveResult := false
+                    , allowAck := true
+                    , idempotentAck := ackDec.idempotent
+                    , newLastAckedSeq := ackDec.newLastAckedSeq
+                    , terminalState := inp.endState.word
+                    , errorCode := ""
+                    }
+                  else
+                    refuseResultAck ackDec.errorCode inp.ackInput.lastAckedSeq
 
--- ---- 4. Open Duties Survival Across Restarts ----
+-- ---- 4. Open Duties Close by Duty Id ----
 
 inductive DutyKind where
   | dispatchOrder
@@ -347,9 +540,8 @@ structure Duty where
   status : DutyStatus
   deriving DecidableEq, Repr
 
-/-- After a crash/restart, every open duty whose operation has not been durably closed
-    in `closedOperationIds` survives in the open duty queue. -/
-def survivingOpenDuties (duties : List Duty) (closedOperationIds : List String) : List Duty :=
-  duties.filter (fun d => d.status == .openDuty && !(closedOperationIds.contains d.operationId))
+/-- Closing one duty closes that duty only; the operation id is not custody over sibling duties. -/
+def survivingOpenDuties (duties : List Duty) (closedDutyIds : List String) : List Duty :=
+  duties.filter (fun d => d.status == .openDuty && !(closedDutyIds.contains d.dutyId))
 
 end GovernanceStep

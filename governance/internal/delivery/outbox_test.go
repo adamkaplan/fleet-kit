@@ -1,69 +1,191 @@
 package delivery
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
+
+	"example.com/acme-org/fleet-kit/governance/internal/journal"
 )
 
-type crashHarness struct {
-	calls    atomic.Int32
-	crashAt  CrashPoint
-	crashed  atomic.Bool
-	outboxID string
+type recipientCall struct {
+	OperationID    string `json:"operation_id"`
+	IdempotencyKey string `json:"idempotency_key"`
+	ItemID         string `json:"item_id"`
 }
 
-func (h *crashHarness) Deliver(ctx context.Context, id string, payload []byte) error {
-	h.calls.Add(1)
-	if h.crashAt == CrashAfterSaveBeforeReply && !h.crashed.Swap(true) {
-		panic(CrashSignal{})
+type countingRecipient struct {
+	t      *testing.T
+	ln     net.Listener
+	ack    atomic.Bool
+	first  chan recipientCall
+	mu     sync.Mutex
+	calls  []recipientCall
+	doneCh chan struct{}
+}
+
+func newCountingRecipient(t *testing.T) *countingRecipient {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "recipient.sock")
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatalf("listen recipient: %v", err)
 	}
-	return nil
+	r := &countingRecipient{
+		t: t, ln: ln, first: make(chan recipientCall, 1), doneCh: make(chan struct{}),
+	}
+	go r.serve()
+	t.Cleanup(func() {
+		close(r.doneCh)
+		_ = ln.Close()
+	})
+	return r
 }
 
-func TestCrashAfterOrderSaveBeforeReplyUsesSameStableKey(t *testing.T) {
-	ctx := context.Background()
-	transport := &crashHarness{crashAt: CrashAfterSaveBeforeReply, outboxID: "outbox-A"}
-	worker := NewOutbox(transport)
+func (r *countingRecipient) path() string { return r.ln.Addr().String() }
 
-	func() {
-		defer func() {
-			if recover() == nil {
-				t.Fatal("test did not hit the requested crash point")
+func (r *countingRecipient) serve() {
+	for {
+		conn, err := r.ln.Accept()
+		if err != nil {
+			select {
+			case <-r.doneCh:
+				return
+			default:
+				r.t.Errorf("accept recipient: %v", err)
+				return
 			}
-		}()
-		_ = worker.Drain(ctx)
-	}()
-
-	// A new worker instance models process restart. It reconciles the stable
-	// operation/receipt key instead of manufacturing a second logical order.
-	restarted := NewOutbox(transport)
-	if err := restarted.Drain(ctx); err != nil {
-		t.Fatalf("restart drain: %v", err)
-	}
-	if got := restarted.LogicalOrderCount(ctx, "operation-A"); got != 1 {
-		t.Fatalf("logical orders after restart = %d, want 1", got)
+		}
+		go r.handle(conn)
 	}
 }
 
-func TestResultSavedBeforeAckAndCursorConfirmed(t *testing.T) {
-	ctx := context.Background()
-	outbox := NewOutbox(&crashHarness{})
-	steps := outbox.CrashPlan("operation-result-A")
-	want := []CrashPoint{
-		CrashBeforeResultSave,
-		CrashAfterResultSaveBeforeAck,
-		CrashAfterAckBeforeCursorConfirm,
+func (r *countingRecipient) handle(conn net.Conn) {
+	defer conn.Close()
+	var call recipientCall
+	if err := json.NewDecoder(bufio.NewReader(conn)).Decode(&call); err != nil {
+		r.t.Errorf("decode recipient call: %v", err)
+		return
 	}
-	for i, step := range want {
-		if steps[i] != step {
-			t.Fatalf("step %d = %v, want %v", i, steps[i], step)
-		}
+	r.mu.Lock()
+	r.calls = append(r.calls, call)
+	r.mu.Unlock()
+	select {
+	case r.first <- call:
+	default:
 	}
-	if err := outbox.SaveResultThenAck(ctx, "operation-result-A", "receipt-A", []byte(`{"terminal_state":"done"}`)); err != nil {
-		t.Fatalf("save result then ack: %v", err)
+	if r.ack.Load() {
+		_, _ = conn.Write([]byte(`{"received":true}` + "\n"))
 	}
-	if !outbox.ResultSaved("operation-result-A") || !outbox.CursorConfirmed("receipt-A") {
-		t.Fatal("result/cursor confirmation missing after durable ACK")
+}
+
+func (r *countingRecipient) allowReplies() { r.ack.Store(true) }
+
+func (r *countingRecipient) distinctKeys() map[string]int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	got := make(map[string]int)
+	for _, call := range r.calls {
+		got[call.IdempotencyKey]++
+	}
+	return got
+}
+
+func requiredEnv(t *testing.T, name string) string {
+	t.Helper()
+	value := os.Getenv(name)
+	if value == "" {
+		t.Fatalf("%s is required for real-process crash tests", name)
+	}
+	return value
+}
+
+func startSyntheticProcess(t *testing.T, recipientPath, crashPoint string) *exec.Cmd {
+	t.Helper()
+	binary := requiredEnv(t, "GOVERNANCE_TEST_SERVICE_BINARY")
+	cmd := exec.Command(binary, "run-test-scenario", "synthetic-abc")
+	cmd.Env = append(os.Environ(),
+		"GOVERNANCE_TEST_DATABASE_URL="+requiredEnv(t, "GOVERNANCE_TEST_DATABASE_URL"),
+		"GOVERNANCE_TEST_KERNEL="+requiredEnv(t, "GOVERNANCE_TEST_KERNEL"),
+		"GOVERNANCE_TEST_RECIPIENT_SOCKET="+recipientPath,
+		"GOVERNANCE_TEST_CRASH_POINT="+crashPoint,
+	)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start service: %v", err)
+	}
+	return cmd
+}
+
+func waitForCall(t *testing.T, calls <-chan recipientCall) recipientCall {
+	t.Helper()
+	select {
+	case call := <-calls:
+		return call
+	case <-time.After(20 * time.Second):
+		t.Fatal("recipient received no order")
+		return recipientCall{}
+	}
+}
+
+func waitForExit(t *testing.T, cmd *exec.Cmd) error {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(30 * time.Second):
+		_ = cmd.Process.Kill()
+		t.Fatal("service did not finish")
+		return nil
+	}
+}
+
+// The test owns a real OS process, a real disposable PostgreSQL, the compiled
+// kernel and a local stand-in recipient. It kills after the order is durably
+// saved and before any reply, then starts the service again on the same stores.
+func TestCrashAfterOrderSaveBeforeReplyUsesSameStableKey(t *testing.T) {
+	recipient := newCountingRecipient(t)
+	first := startSyntheticProcess(t, recipient.path(), "after_order_saved_before_recipient_reply")
+	call := waitForCall(t, recipient.first)
+	if call.IdempotencyKey == "" || call.OperationID == "" {
+		t.Fatalf("unstable recipient key: %+v", call)
+	}
+	if err := first.Process.Kill(); err != nil {
+		t.Fatalf("kill first process: %v", err)
+	}
+	_ = first.Wait()
+
+	recipient.allowReplies()
+	restarted := startSyntheticProcess(t, recipient.path(), "")
+	if err := waitForExit(t, restarted); err != nil {
+		t.Fatalf("restarted service: %v", err)
+	}
+
+	keys := recipient.distinctKeys()
+	if keys[call.IdempotencyKey] == 0 {
+		t.Fatal("restarted service did not reconcile the same idempotency key")
+	}
+	store, err := journal.Open(context.Background(), requiredEnv(t, "GOVERNANCE_TEST_DATABASE_URL"))
+	if err != nil {
+		t.Fatalf("open journal: %v", err)
+	}
+	defer store.Close()
+	count, err := store.CountOrders(context.Background(), call.IdempotencyKey)
+	if err != nil {
+		t.Fatalf("count logical orders: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("logical orders after process restart = %d, want 1", count)
 	}
 }
