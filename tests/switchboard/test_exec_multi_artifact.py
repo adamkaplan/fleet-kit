@@ -924,7 +924,7 @@ class TestExecMultiArtifact(Base):
                 "artifact_manifest": manifest[:1],
             }
         entries["res_pending_comment"] = {
-            "delivered_at": -0.5,
+            "delivered_at": -2,
             "notice_sent": True,
             "objective_issue_comment_pending": True,
             "summary": "keep pending comment",
@@ -1333,8 +1333,13 @@ class TestExecMultiArtifact(Base):
         report = self.vec["report_md"]
         self.srv.artifact_blobs[candidate["expected_blob_path"]] = candidate["content_utf8"].encode("utf-8")
         self.srv.artifact_blobs[report["expected_blob_path"]] = report["content_utf8"].encode("utf-8")
-        rcpt = self._receipt([candidate["artifact"], report["artifact"]])
+        rcpt = self._receipt([candidate["artifact"], report["artifact"]], resolved_rev=candidate["artifact"]["head_sha"])
         rcpt["client_label"] = "coder"
+        rcpt["proof"] = dict(
+            rcpt["proof"],
+            requirement="landed_commit",
+            landed_sha=candidate["artifact"]["head_sha"],
+        )
         self.srv.blobs[blob_receipt_path("sup-laptop-main", 1)] = json.dumps(rcpt).encode("utf-8")
         state_dir = Path(self.tmp.name) / "ordinary_coder_candidate_artifact"
         (state_dir / "cloud").mkdir(parents=True, exist_ok=True)
