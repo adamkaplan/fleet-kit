@@ -166,6 +166,96 @@ class TestStatusRender(unittest.TestCase):
         self.assertIn("floor-live", mtimes)
         self.assertNotIn("relay", mtimes)
 
+    def test_unreadable_sources_or_floor_problems_print_unknown_not_none(self):
+        """RED on main: unreadable sources or floor-live problems must print 'unknown', never 'none'."""
+        text_err = sr.render_status({
+            "agents": [],
+            "floor_rows": [],
+            "now": 1000.0,
+            "mtimes": {"relay": 990.0, "floor-live": 995.0},
+            "decisions": {"by_tier": {}, "count": 0, "errors": 3, "stale": False},
+        })
+        ct_block, rest = text_err.split("Active Cloud Workers")
+        wk_block, _ = rest.split("Relay & Local Health")
+        self.assertIn("unknown", ct_block)
+        self.assertNotIn("  none", ct_block)
+        self.assertIn("unknown", wk_block)
+        self.assertNotIn("  none", wk_block)
+
+        text_prob = sr.render_status({
+            "agents": [],
+            "floor_rows": [],
+            "floor_problems": ["floor-live.json unreadable (JSONDecodeError)"],
+            "now": 1000.0,
+            "mtimes": {"relay": 990.0},
+            "decisions": {"by_tier": {}, "count": 0, "errors": 0, "stale": False},
+        })
+        ct_p, rest_p = text_prob.split("Active Cloud Workers")
+        wk_p, _ = rest_p.split("Relay & Local Health")
+        self.assertIn("unknown", ct_p)
+        self.assertNotIn("  none", ct_p)
+        self.assertIn("unknown", wk_p)
+        self.assertNotIn("  none", wk_p)
+
+    def test_running_cloud_caretaker_and_worker_records_appear_when_floor_live_empty(self):
+        """RED on main: unconfirmed local Caretaker record shows source+age (never 'running') and workers show 'unknown' (never 'none') when floor-live.json is empty."""
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "floor-live.json").write_text(json.dumps({"sessions": []}))
+            cloud = Path(d) / "cloud"
+            cloud.mkdir()
+            (cloud / "ct-widget-14.json").write_text(json.dumps({
+                "agent": "caretaker",
+                "mode": "orchestrator",
+                "repo": "acme-org/widget-service",
+                "session": "ses_ct_14",
+                "work_id": "wrk_ct_14",
+                "exec_transport": "queue",
+                "started_at": "2026-12-31T01:40:00Z",
+                "hard_deadline": "2099-01-01T00:00:00Z",
+                "ended_at": None,
+            }))
+            # Ended and expired records must NOT appear as active
+            (cloud / "ct-ended.json").write_text(json.dumps({
+                "agent": "caretaker",
+                "mode": "orchestrator",
+                "repo": "acme-org/widget-service",
+                "session": "ses_old",
+                "hard_deadline": "2099-01-01T00:00:00Z",
+                "ended_at": "2026-01-01T00:00:00Z",
+            }))
+            (cloud / "ct-expired.json").write_text(json.dumps({
+                "agent": "caretaker",
+                "mode": "orchestrator",
+                "repo": "acme-org/widget-service",
+                "session": "ses_exp",
+                "hard_deadline": "2020-01-01T00:00:00Z",
+                "ended_at": None,
+            }))
+            rows, mtimes, problems, cloud_rows = sr.collect_status_state(d)
+        now_s = sr._parse_iso_epoch("2026-12-31T02:32:00Z")
+        text = sr.render_status({
+            "agents": [],
+            "floor_rows": rows,
+            "cloud_rows": cloud_rows,
+            "floor_problems": problems,
+            "now": now_s,
+            "mtimes": {"relay": now_s - 5, "floor-live": now_s - 5},
+            "decisions": {"by_tier": {}, "count": 0, "errors": 0, "stale": False},
+        })
+        ct_block, rest = text.split("Active Cloud Workers")
+        wk_block, _ = rest.split("Relay & Local Health")
+        self.assertIn("ct-widget-14", ct_block)
+        self.assertIn("unknown (local record, 52m old)", ct_block)
+        self.assertNotIn("running", ct_block)
+        self.assertNotIn("ct-ended", ct_block)
+        self.assertNotIn("ct-expired", ct_block)
+        # Child workers of a cloud Caretaker live on Floor, not in local cloud/*.json:
+        # must say 'unknown', never 'none' when floor-live has no rows.
+        self.assertIn("unknown", wk_block)
+        self.assertNotIn("  none", wk_block)
+
 
 class TestStatusVerbose(unittest.TestCase):
     @classmethod

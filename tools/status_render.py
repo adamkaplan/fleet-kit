@@ -2,13 +2,17 @@
 
 Pure functions (no network, no clock, no file reads) except `collect_files`, which reads two small state files. `fleet-switchboard status --verbose`
 prints the long legacy report instead."""
+import datetime
 import importlib.util
+import json
 import os
+import time
 
 RECENT_CAP = 5
 SYNC_MAX = 200
-ACTIVE_STATES = ("running", "queued", "pending", "starting")
+ACTIVE_STATES = ("running", "queued", "pending", "starting", "active")
 DONE_STATES = ("completed", "failed", "done", "error")
+ENDED_CLOUD_STATES = ("completed", "failed", "done", "error", "retired", "rejected", "cancelled")
 
 
 def _health():
@@ -37,23 +41,41 @@ def _section(title, lines):
 
 
 def is_caretaker(row):
-    """True for a floor-live row that is a cloud Caretaker (an orchestrator), not an author or swarm worker. The one definition for floor rows; agent observations use fleet.role."""
+    """True for a floor-live or cloud record row that is a cloud Caretaker (an orchestrator), not an author or swarm worker. The one definition for floor rows; agent observations use fleet.role."""
     if not isinstance(row, dict):
         return False
-    return row.get("mode") == "orchestrator" or row.get("agent") in ("caretaker", "orchestrator") or str(row.get("session") or row.get("name") or "").startswith("ct-")
+    return (
+        row.get("mode") == "orchestrator"
+        or row.get("agent") in ("caretaker", "orchestrator")
+        or row.get("role") in ("caretaker", "orchestrator")
+        or str(row.get("session") or row.get("name") or row.get("worker") or "").startswith("ct-")
+    )
 
 
-def caretakers_section(agents, floor_rows=()):
-    """`agents`: observation dicts ({"name", "status", "fleet": {...}}) whose role is caretaker; `floor_rows`: floor-live rows where is_caretaker holds."""
+def _unknown_line(reason):
+    text = _cell(reason, 120)
+    return "  unknown (%s)" % text if text else "  unknown"
+
+
+def caretakers_section(agents, floor_rows=(), unknown_reason=None):
+    """`agents`: observation dicts ({"name", "status", "fleet": {...}}) whose role is caretaker; `floor_rows`: floor-live/cloud rows where is_caretaker holds."""
     rows = []
     named = {str(a.get("name")) for a in agents if isinstance(a, dict) and (a.get("fleet") or {}).get("role") == "caretaker"}
-    for r in sorted((r for r in floor_rows if is_caretaker(r) and str(r.get("session") or r.get("name")) not in named), key=lambda r: str(r.get("session") or r.get("name"))):
-        rows.append([r.get("session") or r.get("name"), r.get("repo"), _state(r) or r.get("status"), r.get("rounds", r.get("round"))])
+    seen_floor = set()
+    for r in sorted((r for r in floor_rows if is_caretaker(r)), key=lambda r: str(r.get("name") or r.get("worker") or r.get("session"))):
+        label = str(r.get("name") or r.get("worker") or r.get("session") or "")
+        sess = str(r.get("session") or "")
+        if label in named or label in seen_floor or (sess and sess in seen_floor):
+            continue
+        seen_floor.add(label)
+        if sess:
+            seen_floor.add(sess)
+        rows.append([label, r.get("repo"), _state(r) or r.get("status") or "running", r.get("rounds", r.get("round"))])
     for seen in sorted((a for a in agents if isinstance(a, dict) and (a.get("fleet") or {}).get("role") == "caretaker"), key=lambda a: str(a.get("name"))):
         fleet = seen.get("fleet") or {}
         rows.append([seen.get("name"), fleet.get("repo"), seen.get("status"), fleet.get("rounds", fleet.get("round"))])
     if not rows:
-        return _section("Caretakers", ["  none"])
+        return _section("Caretakers", [_unknown_line(unknown_reason) if unknown_reason else "  none"])
     return _section("Caretakers", table([["NAME", "REPO", "STATE", "ROUNDS"]] + rows))
 
 
@@ -66,18 +88,18 @@ def _order(row):
     return t if isinstance(t, (int, float)) and not isinstance(t, bool) else 0
 
 
-def workers_section(rows, cap=RECENT_CAP):
-    """`rows`: the floor-live.json session rows. Running/queued first, then the last `cap` completed or failed ones."""
+def workers_section(rows, cap=RECENT_CAP, unknown_reason=None):
+    """`rows`: the floor-live.json + active cloud session rows. Running/queued first, then the last `cap` completed or failed ones."""
     total = len(rows)
     rows = [r for r in rows if isinstance(r, dict) and not is_caretaker(r)]
     active = [r for r in rows if _state(r) in ACTIVE_STATES]
     done = sorted((r for r in rows if _state(r) in DONE_STATES), key=_order)[-cap:] if cap else []
     if not active and not done:
-        return _section("Active Cloud Workers", ["  none"])
-    body = [[r.get("name"), r.get("repo"), _state(r), r.get("rounds", r.get("round")), "", ""] for r in active]
-    body += [[r.get("name"), r.get("repo"), _state(r), r.get("rounds", r.get("round")), "rc=" + _cell(r.get("rc"), 10), "sha=" + _cell(r.get("landed_sha"), 12)]
+        return _section("Active Cloud Workers", [_unknown_line(unknown_reason) if unknown_reason else "  none"])
+    body = [[r.get("name") or r.get("worker"), r.get("repo"), _state(r), r.get("rounds", r.get("round")), "", ""] for r in active]
+    body += [[r.get("name") or r.get("worker"), r.get("repo"), _state(r), r.get("rounds", r.get("round")), "rc=" + _cell(r.get("rc"), 10), "sha=" + _cell(r.get("landed_sha"), 12)]
              for r in done]
-    running = sum(1 for r in active if _state(r) == "running")
+    running = sum(1 for r in active if _state(r) in ("running", "active"))
     queued = sum(1 for r in active if _state(r) == "queued")
     other = len(active) - running - queued
     title = "Active Cloud Workers (%d running, %d queued%s)" % (running, queued, ", %d starting" % other if other else "")
@@ -131,19 +153,129 @@ def decisions_section(decisions):
     return _section("Decisions / Waiting", ["  " + (", ".join(shown) if shown else "nothing waiting")])
 
 
+def _parse_iso_epoch(value):
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        return datetime.datetime.fromisoformat(value.strip().replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _merge_floor_and_cloud(floor_rows, cloud_rows, now):
+    """Merge floor-live rows with active local cloud records (e.g. queue-transport Caretakers not yet mirrored into floor-live.json)."""
+    merged = list(floor_rows or ())
+    seen_keys = set()
+    for r in merged:
+        if not isinstance(r, dict):
+            continue
+        for k in ("session", "name", "worker", "work_id"):
+            v = r.get(k)
+            if v:
+                seen_keys.add(str(v))
+    for rec in cloud_rows or ():
+        if not isinstance(rec, dict):
+            continue
+        if rec.get("ended_at") or rec.get("finished_at"):
+            continue
+        st = str(rec.get("state") or rec.get("status") or "").lower()
+        if st in ENDED_CLOUD_STATES:
+            continue
+        dl = _parse_iso_epoch(rec.get("hard_deadline"))
+        if dl is not None and now and dl <= now:
+            continue
+        name = str(rec.get("name") or rec.get("worker") or rec.get("session") or "")
+        sess = str(rec.get("session") or "")
+        wid = str(rec.get("work_id") or "")
+        if not name and not sess:
+            continue
+        if (name and name in seen_keys) or (sess and sess in seen_keys) or (wid and wid in seen_keys):
+            continue
+        row = dict(rec)
+        if not row.get("name"):
+            row["name"] = name or sess
+        if st in ("", "exec_http_unsupported"):
+            ts = _parse_iso_epoch(rec.get("started_at")) or _parse_iso_epoch(rec.get("_record_mtime"))
+            age_part = ", %s old" % _age(max(0, now - ts)) if (now and ts is not None) else ""
+            row["state"] = "unknown (local record%s)" % age_part
+            row["_unconfirmed_local"] = True
+        merged.append(row)
+        for v in (name, sess, wid):
+            if v:
+                seen_keys.add(v)
+    return merged
+
+
+def _floor_unknown_reason(data):
+    """Non-empty reason string when live Floor/source status is unreadable or incomplete (never claim 'none' when sources cannot be read)."""
+    problems = [str(p) for p in (data.get("floor_problems") or ()) if p]
+    if problems:
+        return problems[0]
+    now = data.get("now") or 0
+    mtimes = data.get("mtimes") or {}
+    if now and mtimes is not None:
+        bad = dict(_health().check_freshness(now, mtimes))
+        if "floor-live" in bad and mtimes:
+            return "floor-live %s" % bad["floor-live"]
+    decisions = data.get("decisions") or {}
+    if decisions.get("stale"):
+        return decisions.get("message") or "decisions file is stale"
+    errs = int(decisions.get("errors") or 0)
+    if errs > 0:
+        return "%d unreadable source(s)" % errs
+    return None
+
+
 def render_status(data):
-    """`data`: {"agents": [observation dicts], "floor_rows": [...], "now": epoch, "mtimes": {"relay", "floor-live"}, "local_operators": int, "decisions": {...}}."""
-    blocks = [caretakers_section(data.get("agents") or [], data.get("floor_rows") or []),
-              workers_section(data.get("floor_rows") or []),
-              health_section(data.get("now") or 0, data.get("mtimes") or {}, data.get("local_operators") or 0, data.get("relay")),
+    """`data`: {"agents": [observation dicts], "floor_rows": [...], "cloud_rows": [...], "floor_problems": [...], "now": epoch, "mtimes": {"relay", "floor-live"}, "local_operators": int, "decisions": {...}}."""
+    now = data.get("now") or 0
+    combined_rows = _merge_floor_and_cloud(data.get("floor_rows") or [], data.get("cloud_rows") or [], now)
+    unknown_reason = _floor_unknown_reason(data)
+    worker_unknown = unknown_reason
+    if not worker_unknown and any(is_caretaker(r) and r.get("_unconfirmed_local") for r in combined_rows):
+        worker_unknown = "cloud caretaker present in local records; floor-live has no rows"
+    blocks = [caretakers_section(data.get("agents") or [], combined_rows, unknown_reason=unknown_reason),
+              workers_section(combined_rows, unknown_reason=worker_unknown),
+              health_section(now, data.get("mtimes") or {}, data.get("local_operators") or 0, data.get("relay")),
               decisions_section(data.get("decisions"))]
     return "\n\n".join("\n".join(b) for b in blocks)
 
 
-def collect_files(state_dir):
-    """(floor rows, mtimes) from the state directory: floor-live.json and the mtimes of relay and floor-live. Local reads only."""
+def collect_cloud_records(state_dir):
+    """Read local cloud worker/caretaker records from `<state_dir>/cloud/*.json` (local reads only, never raises)."""
+    cloud_dir = os.path.join(str(state_dir), "cloud")
+    if not os.path.isdir(cloud_dir):
+        return [], []
+    rows, problems = [], []
+    try:
+        names = sorted(os.listdir(cloud_dir))
+    except OSError as err:
+        return [], ["cloud records dir unreadable (%s)" % type(err).__name__]
+    for fn in names:
+        if not fn.endswith(".json"):
+            continue
+        path = os.path.join(cloud_dir, fn)
+        try:
+            st = os.stat(path)
+            with open(path, encoding="utf-8") as fh:
+                doc = json.load(fh)
+        except (OSError, ValueError) as err:
+            problems.append("cloud record %s unreadable (%s)" % (fn, type(err).__name__))
+            continue
+        if isinstance(doc, dict):
+            if not doc.get("name"):
+                doc["name"] = fn[:-5]
+            doc.setdefault("_record_mtime", st.st_mtime)
+            rows.append(doc)
+    return rows, problems
+
+
+def collect_status_state(state_dir):
+    """(floor rows, mtimes, floor_problems, cloud_rows) from the state directory. Local reads only."""
     health = _health()
-    rows, _problems = health._sessions(str(state_dir))
+    rows, problems = health._sessions(str(state_dir))
     mtimes = {}
     for name in health.NAMES:
         try:
@@ -152,4 +284,11 @@ def collect_files(state_dir):
             m = None
         if m is not None:
             mtimes[name] = m
+    cloud_rows, cloud_problems = collect_cloud_records(state_dir)
+    return rows, mtimes, list(problems) + list(cloud_problems), cloud_rows
+
+
+def collect_files(state_dir):
+    """(floor rows, mtimes) from the state directory: floor-live.json and the mtimes of relay and floor-live. Local reads only."""
+    rows, mtimes, _problems, _cloud = collect_status_state(state_dir)
     return rows, mtimes
