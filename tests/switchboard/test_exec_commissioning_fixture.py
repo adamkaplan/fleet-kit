@@ -129,7 +129,7 @@ class TestExecCommissioningFixture(Base):
         self.addCleanup(self._net_p1.stop)
         self.addCleanup(self._net_p2.stop)
 
-    def _args(self, *, name="w-comm-1", role="policy-auditor", hard="600", preview=False, reports_to="lead-ops", issue=2589, base="main", brief_file=None):
+    def _args(self, *, name="w-comm-1", role="policy-auditor", hard="600", preview=False, reports_to="lead-ops", issue=2589, base="main", brief_file=None, no_child_landing=False):
         return types.SimpleNamespace(
             name=name,
             role=role,
@@ -146,6 +146,7 @@ class TestExecCommissioningFixture(Base):
             priority_class="production",
             child_landing_destinations=None,
             child_delegatable_roles=None,
+            no_child_landing=no_child_landing,
         )
 
     def _env(self, *, owner="owner-1", supervisor_id="sup-1", catalog_path=None):
