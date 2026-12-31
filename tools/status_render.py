@@ -80,10 +80,7 @@ def caretakers_section(agents, floor_rows=(), unknown_reason=None):
 
 
 def _state(row):
-    raw = str(row.get("state") or ("running" if row.get("busy") else "")).lower()
-    if raw == "exec_http_unsupported":
-        return "running"
-    return raw
+    return str(row.get("state") or ("running" if row.get("busy") else "")).lower()
 
 
 def _order(row):
@@ -200,7 +197,10 @@ def _merge_floor_and_cloud(floor_rows, cloud_rows, now):
         if not row.get("name"):
             row["name"] = name or sess
         if st in ("", "exec_http_unsupported"):
-            row["state"] = "running"
+            ts = _parse_iso_epoch(rec.get("started_at")) or _parse_iso_epoch(rec.get("_record_mtime"))
+            age_part = ", %s old" % _age(max(0, now - ts)) if (now and ts is not None) else ""
+            row["state"] = "unknown (local record%s)" % age_part
+            row["_unconfirmed_local"] = True
         merged.append(row)
         for v in (name, sess, wid):
             if v:
@@ -233,8 +233,11 @@ def render_status(data):
     now = data.get("now") or 0
     combined_rows = _merge_floor_and_cloud(data.get("floor_rows") or [], data.get("cloud_rows") or [], now)
     unknown_reason = _floor_unknown_reason(data)
+    worker_unknown = unknown_reason
+    if not worker_unknown and any(is_caretaker(r) and r.get("_unconfirmed_local") for r in combined_rows):
+        worker_unknown = "cloud caretaker present in local records; floor-live has no rows"
     blocks = [caretakers_section(data.get("agents") or [], combined_rows, unknown_reason=unknown_reason),
-              workers_section(combined_rows, unknown_reason=unknown_reason),
+              workers_section(combined_rows, unknown_reason=worker_unknown),
               health_section(now, data.get("mtimes") or {}, data.get("local_operators") or 0, data.get("relay")),
               decisions_section(data.get("decisions"))]
     return "\n\n".join("\n".join(b) for b in blocks)
@@ -255,6 +258,7 @@ def collect_cloud_records(state_dir):
             continue
         path = os.path.join(cloud_dir, fn)
         try:
+            st = os.stat(path)
             with open(path, encoding="utf-8") as fh:
                 doc = json.load(fh)
         except (OSError, ValueError) as err:
@@ -263,6 +267,7 @@ def collect_cloud_records(state_dir):
         if isinstance(doc, dict):
             if not doc.get("name"):
                 doc["name"] = fn[:-5]
+            doc.setdefault("_record_mtime", st.st_mtime)
             rows.append(doc)
     return rows, problems
 
