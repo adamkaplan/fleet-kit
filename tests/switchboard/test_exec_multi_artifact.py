@@ -709,7 +709,7 @@ class TestExecMultiArtifact(Base):
         fake_bin.mkdir(parents=True)
         fake_git = fake_bin / "git"
         fake_git.write_text(
-            "#!/usr/bin/env python3\n"
+            f"#!{sys.executable}\n"
             "import os\n"
             f"os.write(1, b'x' * {cf._BUNDLE_GIT_OUTPUT_MAX_BYTES + 1})\n",
             encoding="utf-8",
