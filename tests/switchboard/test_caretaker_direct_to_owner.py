@@ -2574,6 +2574,7 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
             d.update(over)
             return types.SimpleNamespace(**d)
 
+        import os
         with mock.patch.dict(os.environ, fake_env, clear=False):
             # (1) Landing order without --child-landing-destination -> refused
             with self.assertRaises(self.sb.Refusal) as ctx1:
