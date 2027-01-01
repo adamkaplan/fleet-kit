@@ -2897,6 +2897,8 @@ def _retire_floor(args, runner, now, record):
         reason = " ".join(re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", args.reason or "").split())[:200] or "finished"
         from fleetkit.core.kernel_client import KernelError
         from fleetkit.exec_client import CodecError, TransportError, cancel_http_work, reconcile_cancel_http_work
+        record_path = os.path.join(str(state), "cloud", args.name + ".json")
+        expected_before_cancel = _read_safe_json_obj(record_path, max_bytes=65536) or dict(record)
         try:
             prior_cancel = str(record.get("exec_cancel_state") or "active")
             idem_key = str(record.get("exec_idempotency_key") or "")
@@ -2924,37 +2926,45 @@ def _retire_floor(args, runner, now, record):
             raise LaunchError("%s: %s" % (args.name, scrub(err, 120))) from None
         if not dec["allow_remove_record"]:
             record["exec_cancel_state"] = dec["next_state"]
-            expected = _read_safe_json_obj(os.path.join(str(state), "cloud", args.name + ".json"), max_bytes=65536) or {}
             if not _atomic_update_cloud_record(
-                os.path.join(str(state), "cloud", args.name + ".json"),
-                expected,
+                record_path,
+                expected_before_cancel,
                 lambda fresh: (fresh.__setitem__("exec_cancel_state", dec["next_state"]) or True),
             ):
                 raise LaunchError("%s: cancellation state changed concurrently; the record is unchanged" % args.name)
             D["_audit"](engine, "cloud.cancel_recorded", args.name, {"state": dec["next_state"], "backend": "floor", "exec_transport": "http"})
             print("%s: cancellation state is %s (not confirmed cancelled): record kept; `%s retire %s` again to check" % (args.name, dec["label"], H["PROG"], args.name))
             return H["EXIT_ERROR"]
+        fresh_record = _read_safe_json_obj(record_path, max_bytes=65536)
+        if not isinstance(fresh_record, dict) or not _same_cloud_record_identity(fresh_record, expected_before_cancel):
+            raise LaunchError("%s: record identity changed during cancellation; the replacement was not modified" % args.name)
+        lifecycle_record = dict(fresh_record, exec_cancel_state=dec["next_state"])
         record["exec_cancel_state"] = dec["next_state"]
         objective_registered = bool(
-            str(record.get("exec_objective_check_status") or "") in ("registered", "acknowledged")
-            or str(record.get("exec_objective_check_sha256") or "").strip()
+            str(lifecycle_record.get("exec_objective_check_status") or "") in ("registered", "acknowledged")
+            or str(lifecycle_record.get("exec_objective_check_sha256") or "").strip()
         )
-        if dec["next_state"] == "terminal_preserved" and objective_registered:
-            expected = _read_safe_json_obj(os.path.join(str(state), "cloud", args.name + ".json"), max_bytes=65536) or {}
-            kept = _atomic_update_cloud_record(
-                os.path.join(str(state), "cloud", args.name + ".json"),
-                expected,
-                lambda fresh: (fresh.__setitem__("exec_cancel_state", "terminal_preserved") or True),
-            )
-            if not kept:
-                raise LaunchError("%s: terminal result is finished, but the objective-owned record could not be retained atomically" % args.name)
-            print("%s is finished; the record is retained for its registered objective result" % args.name)
-            return H["EXIT_OK"]
+        if objective_registered:
+            try:
+                obligation = _objective_lifecycle_poll_obligation(state, lifecycle_record)
+            except (D["Refusal"], KernelError, CodecError) as err:
+                raise LaunchError("%s: objective custody policy unavailable (%s); the record is retained" % (args.name, scrub(err, 120))) from None
+            if obligation["keep_polling"]:
+                kept = _atomic_update_cloud_record(
+                    record_path,
+                    expected_before_cancel,
+                    lambda fresh: (fresh.__setitem__("exec_cancel_state", dec["next_state"]) or True),
+                )
+                if not kept:
+                    raise LaunchError("%s: terminal result is finished, but the objective-owned record could not be retained atomically" % args.name)
+                print("%s is finished; the record is retained for its registered objective result" % args.name)
+                return H["EXIT_OK"]
         D["_audit"](engine, "cloud.stopped", args.name, {"exit": 0, "reason": reason, "runtime_id": record.get("runtime_id"), "backend": "floor", "exec_transport": "http", "final_state": dec["label"]})
         D["_final_message"](engine, state, record, args.name, reason, None)
         D["_registry_note"](engine, "retire", state, args.name, reason)
         D["_keep_boss"](state, record)
-        D["remove_record"](state, args.name)
+        if not _remove_cloud_record_if_expected(record_path, expected_before_cancel):
+            raise LaunchError("%s: record identity changed during retirement; final record removal was refused" % args.name)
         if switchboard_authority() == "cluster":
             try: call_switchboard_v1("/v1/cloud-record", {"worker": args.name, "delete": True, "reason": reason})
             except FloorError as err: _warn("cluster copy of the %s record was not deleted" % args.name, err)
@@ -3077,6 +3087,77 @@ def _objective_poll_raw_facts(record, *, coding_result_acked, parent_result, ans
         "admission_rejected": bool(admission_rejected),
         "coding_cancelled": bool(str(rec.get("exec_cancel_state") or "") == "cancelled" and not admission_rejected),
     }
+
+
+def _objective_lifecycle_poll_obligation(state_dir, record):
+    """Ask the compiled objective duty for lifecycle cleanup using only durable exact records."""
+    from fleetkit.exec_client import SupervisorReceiptStore
+    from fleetkit.exec_client.kernel import decide_poll_obligation
+
+    rec = record if isinstance(record, dict) else {}
+    wid = str(rec.get("work_id") or "").strip()
+    idem = str(rec.get("exec_idempotency_key") or "").strip()
+    journal = _read_safe_json_obj(
+        os.path.join(str(state_dir), "exec-delivered-results.json"), max_bytes=2 * 1024 * 1024
+    )
+    delivered = journal.get("delivered") if isinstance(journal, dict) and isinstance(journal.get("delivered"), dict) else {}
+    parent_result = next(
+        (
+            entry for entry in delivered.values()
+            if isinstance(entry, dict)
+            and wid
+            and str(entry.get("work_id") or "").strip() == wid
+            and not str(entry.get("parent_work_id") or "").strip()
+        ),
+        None,
+    )
+    confirmed_seq = 0
+    store_path = os.path.join(str(state_dir), EXEC_SUPERVISOR_RECEIPTS_FILENAME)
+    if os.path.isfile(store_path):
+        try:
+            confirmed_seq = int(
+                SupervisorReceiptStore(store_path).last_acked_seq(
+                    str(rec.get("exec_owner") or ""), str(rec.get("exec_supervisor_id") or "")
+                ) or 0
+            )
+        except Exception:
+            confirmed_seq = 0
+    parent_seq = int((parent_result or {}).get("seq") or 0)
+    coding_acked = bool(parent_seq and confirmed_seq >= parent_seq)
+    objective_status = str(rec.get("exec_objective_check_status") or "")
+    answer_acked = objective_status == "acknowledged"
+    result_id = str(rec.get("exec_objective_check_result_id") or "").strip()
+    objective_entry = delivered.get(result_id) if result_id else None
+    linked = bool(
+        answer_acked
+        and isinstance(objective_entry, dict)
+        and str(objective_entry.get("parent_work_id") or "").strip() == wid
+        and str(objective_entry.get("objective_check_outcome") or "").strip()
+        == str(rec.get("exec_objective_check_outcome") or "").strip()
+    )
+    answer = {
+        "outcome": str(rec.get("exec_objective_check_outcome") or ""),
+        "landed_sha": str(rec.get("exec_objective_check_landed_sha") or ""),
+    }
+    rejection = delivered.get("rejected:" + idem) if idem else None
+    admission_rejected = bool(isinstance(rejection, dict) and rejection.get("notice_sent") is True)
+    # A durable objective ACK was recorded only after the linked answer's ACK was confirmed;
+    # this therefore proves the coding receipt ACK that preceded it on the same cursor.
+    coding_acked = coding_acked or (answer_acked and linked)
+    source = env_of()
+    return decide_poll_obligation(
+        _objective_poll_raw_facts(
+            rec,
+            coding_result_acked=coding_acked,
+            parent_result=parent_result,
+            answer=answer,
+            answer_acked=answer_acked,
+            objective_result_linked=linked,
+            admission_rejected=admission_rejected,
+        ),
+        binary=(source.get("FLEET_EXEC_KERNEL_BIN") or "").strip() or None,
+        expected_sha256=(source.get("FLEET_EXEC_KERNEL_SHA256") or "").strip() or None,
+    )
 
 
 def _terminal_delivered_at_boundary(entry):
@@ -3833,6 +3914,8 @@ def rollback_to_pane(state, name, pane_id, cancel_fn=None):
     """Rollback of a cloud orchestrator to a local pane: cancel its Floor session, remove the record once retired, name the pane."""
     record = D["load_record"](state, name)
     if record is not None and is_exec_http(record):
+        record_path = os.path.join(str(state), "cloud", name + ".json")
+        expected_before_cancel = _read_safe_json_obj(record_path, max_bytes=65536) or dict(record)
         from fleetkit.core.kernel_client import KernelError
         from fleetkit.exec_client import CodecError, TransportError, cancel_http_work, reconcile_cancel_http_work
         from fleetkit.exec_client.floor_adapter import resolve_exec_transport_mode
@@ -3875,11 +3958,9 @@ def rollback_to_pane(state, name, pane_id, cancel_fn=None):
         if not isinstance(dec, dict) or not dec.get("allow_remove_record"):
             if isinstance(dec, dict) and dec.get("next_state"):
                 record["exec_cancel_state"] = dec["next_state"]
-                rpath = os.path.join(str(state), "cloud", name + ".json")
-                expected = _read_safe_json_obj(rpath, max_bytes=65536) or {}
                 if not _atomic_update_cloud_record(
-                    rpath,
-                    expected,
+                    record_path,
+                    expected_before_cancel,
                     lambda fresh: (fresh.__setitem__("exec_cancel_state", dec["next_state"]) or True),
                 ):
                     return {"worker": name, "pane": pane_id, "rolled_back": False, "state": "unknown", "error": "record_changed_concurrently"}
@@ -3890,21 +3971,29 @@ def rollback_to_pane(state, name, pane_id, cancel_fn=None):
                 "state": (dec or {}).get("label", "unknown"),
                 "error": (dec or {}).get("error_code", "cancel_outcome_unknown"),
             }
+        fresh_record = _read_safe_json_obj(record_path, max_bytes=65536)
+        if not isinstance(fresh_record, dict) or not _same_cloud_record_identity(fresh_record, expected_before_cancel):
+            return {"worker": name, "pane": pane_id, "rolled_back": False, "state": "unknown", "error": "record_changed_concurrently"}
+        lifecycle_record = dict(fresh_record, exec_cancel_state=dec.get("next_state") or "active")
         objective_registered = bool(
-            str(record.get("exec_objective_check_status") or "") in ("registered", "acknowledged")
-            or str(record.get("exec_objective_check_sha256") or "").strip()
+            str(lifecycle_record.get("exec_objective_check_status") or "") in ("registered", "acknowledged")
+            or str(lifecycle_record.get("exec_objective_check_sha256") or "").strip()
         )
-        if dec.get("next_state") == "terminal_preserved" and objective_registered:
-            record["exec_cancel_state"] = "terminal_preserved"
-            expected = _read_safe_json_obj(os.path.join(str(state), "cloud", name + ".json"), max_bytes=65536) or {}
-            if not _atomic_update_cloud_record(
-                os.path.join(str(state), "cloud", name + ".json"),
-                expected,
-                lambda fresh: (fresh.__setitem__("exec_cancel_state", "terminal_preserved") or True),
-            ):
-                return {"worker": name, "pane": pane_id, "rolled_back": False, "state": "finished", "error": "record_retention_failed"}
-            return {"worker": name, "pane": pane_id, "rolled_back": False, "state": "finished", "error": "objective_result_pending"}
-        D["remove_record"](state, name)
+        if objective_registered:
+            try:
+                obligation = _objective_lifecycle_poll_obligation(state, lifecycle_record)
+            except (D["Refusal"], KernelError, CodecError) as err:
+                return {"worker": name, "pane": pane_id, "rolled_back": False, "state": "finished", "error": "objective_policy_unavailable: %s" % scrub(err, 80)}
+            if obligation["keep_polling"]:
+                if not _atomic_update_cloud_record(
+                    record_path,
+                    expected_before_cancel,
+                    lambda fresh: (fresh.__setitem__("exec_cancel_state", dec["next_state"]) or True),
+                ):
+                    return {"worker": name, "pane": pane_id, "rolled_back": False, "state": "finished", "error": "record_retention_failed"}
+                return {"worker": name, "pane": pane_id, "rolled_back": False, "state": "finished", "error": "objective_result_pending"}
+        if not _remove_cloud_record_if_expected(record_path, expected_before_cancel):
+            return {"worker": name, "pane": pane_id, "rolled_back": False, "state": "unknown", "error": "record_changed_concurrently"}
         return {"worker": name, "pane": pane_id, "rolled_back": True, "state": dec.get("label", "cancelled")}
     if record is not None and is_floor(record):
         cancel = cancel_fn or (lambda rec: _call(transport().cancel, floor_who(), rec["work_id"], cancel_key(rec["session"], int(rec.get("seq", 1)) + 1),
@@ -8949,7 +9038,38 @@ def _utc_iso_from_epoch(epoch):
 
 _CLOUD_RECORD_IDENTITY_FIELDS = (
     "worker", "work_id", "exec_idempotency_key", "exec_owner", "exec_supervisor_id", "exec_environment",
+    "runtime_id", "session",
 )
+
+
+def _same_cloud_record_identity(record, expected_record):
+    """Compare the immutable launch identity captured before a remote lifecycle call."""
+    if not isinstance(record, dict) or not isinstance(expected_record, dict):
+        return False
+    return all(record.get(field) == expected_record.get(field) for field in _CLOUD_RECORD_IDENTITY_FIELDS)
+
+
+def _remove_cloud_record_if_expected(path, expected_record):
+    """Unlink one cloud record only while its pre-network launch identity still matches."""
+    path = os.fspath(path)
+    cloud_dir = os.path.dirname(path)
+    if not os.path.isdir(cloud_dir):
+        return False
+    try:
+        lock_fd = os.open(os.path.join(cloud_dir, ".cloud-records.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        fresh = _read_safe_json_obj(path, max_bytes=65536)
+        if not _same_cloud_record_identity(fresh, expected_record):
+            return False
+        os.unlink(path)
+        return True
+    except (FloorError, OSError, TypeError, ValueError):
+        return False
+    finally:
+        os.close(lock_fd)
 
 
 def _atomic_update_cloud_record(path, expected_record, mutate):
@@ -8959,7 +9079,6 @@ def _atomic_update_cloud_record(path, expected_record, mutate):
     if not os.path.isdir(cloud_dir):
         return False
     expected = expected_record if isinstance(expected_record, dict) else {}
-    expected_identity = {field: expected.get(field) for field in _CLOUD_RECORD_IDENTITY_FIELDS}
     lock_path = os.path.join(cloud_dir, ".cloud-records.lock")
     try:
         lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
@@ -8970,7 +9089,7 @@ def _atomic_update_cloud_record(path, expected_record, mutate):
         fresh = _read_safe_json_obj(path, max_bytes=65536)
         if not isinstance(fresh, dict):
             return False
-        if any(fresh.get(field) != value for field, value in expected_identity.items()):
+        if not _same_cloud_record_identity(fresh, expected):
             return False
         updated = dict(fresh)
         if mutate(updated) is not True:

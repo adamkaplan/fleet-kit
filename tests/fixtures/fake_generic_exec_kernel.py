@@ -7,7 +7,6 @@ production code (`fleetkit/exec_client/kernel.py`) NEVER falls back to this fixt
 import json
 import re
 import sys
-from pathlib import Path
 
 _SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 _EFFECT_RANK = {"read_only": 0, "artifact_only": 1, "workspace_write": 2, "land_gated": 3}
@@ -393,16 +392,38 @@ def _handle_observe_state(p):
 
 
 def _handle_poll_obligation(p):
-    """Strict golden lookup: never self-compare or improvise policy in the fake."""
-    vectors_path = Path(__file__).resolve().parents[2] / "fsm" / "generic-exec-kernel" / "vectors.json"
-    vectors = json.loads(vectors_path.read_text(encoding="utf-8"))["vectors"]
-    matches = [
-        vec for vec in vectors
-        if vec.get("method") == "exec.poll_obligation" and vec.get("params") == p
-    ]
-    if len(matches) != 1 or not isinstance(matches[0].get("id"), str):
-        raise ValueError("exec.poll_obligation params do not match exactly one checked-in vector")
-    return matches[0]["expected"]
+    """Closed-shape fake for the compiled poll decision, not a finite fact-set table."""
+    bool_fields = {
+        "objective_registered", "coding_result_acked", "objective_result_acked",
+        "objective_result_linked", "parent_did_not_land", "admission_rejected", "coding_cancelled",
+    }
+    string_fields = {"objective_outcome", "expected_landed_sha", "observed_landed_sha"}
+    expected_fields = bool_fields | string_fields
+    if not isinstance(p, dict) or set(p) != expected_fields:
+        raise ValueError("exec.poll_obligation params are incomplete or unknown")
+    if any(not isinstance(p[key], bool) for key in bool_fields) or any(not isinstance(p[key], str) for key in string_fields):
+        raise ValueError("exec.poll_obligation params have invalid types")
+    outcome = p["objective_outcome"]
+    if outcome not in ("", "met", "missed", "could_not_run", "not_needed"):
+        raise ValueError("invalid objective_outcome")
+    if not p["objective_registered"]:
+        return {"keep_polling": not p["coding_result_acked"], "disposition": "coding"}
+    if p["admission_rejected"]:
+        return {"keep_polling": False, "disposition": "admission_rejected"}
+    if p["coding_cancelled"]:
+        return {"keep_polling": False, "disposition": "coding_cancelled"}
+    if not (p["objective_result_acked"] and p["objective_result_linked"]):
+        return {"keep_polling": True, "disposition": "objective_waiting"}
+    if outcome == "met":
+        terminal = bool(p["expected_landed_sha"]) and p["observed_landed_sha"] == p["expected_landed_sha"]
+        return {"keep_polling": not terminal, "disposition": "objective_answer" if terminal else "objective_waiting"}
+    if outcome in ("missed", "could_not_run"):
+        terminal = p["observed_landed_sha"] == ""
+        return {"keep_polling": not terminal, "disposition": "objective_answer" if terminal else "objective_waiting"}
+    if outcome == "not_needed":
+        terminal = p["expected_landed_sha"] == "" and p["parent_did_not_land"]
+        return {"keep_polling": not terminal, "disposition": "objective_not_needed" if terminal else "objective_waiting"}
+    return {"keep_polling": True, "disposition": "objective_waiting"}
 
 
 def _handle_artifact_read_auth(p):

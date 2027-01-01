@@ -152,9 +152,23 @@ class TestGenericExecClient(Base):
             if vec["id"] == "poll_obligation_not_needed_after_nonlanding_parent_stops"
         )
         self.assertEqual(ec.decide_poll_obligation(vector["params"]), vector["expected"])
+        plain_landed = {
+            "objective_registered": False, "coding_result_acked": True,
+            "objective_result_acked": False, "objective_result_linked": False,
+            "objective_outcome": "", "expected_landed_sha": "0123456789abcdef",
+            "observed_landed_sha": "", "parent_did_not_land": False,
+            "admission_rejected": False, "coding_cancelled": False,
+        }
+        self.assertEqual(ec.decide_poll_obligation(plain_landed), {"keep_polling": False, "disposition": "coding"})
+        plain_non_landed = dict(plain_landed, expected_landed_sha="", parent_did_not_land=True)
+        self.assertEqual(ec.decide_poll_obligation(plain_non_landed), {"keep_polling": False, "disposition": "coding"})
+        unfinished_valid_shape = dict(plain_landed, coding_result_acked=False, expected_landed_sha="different-valid-sha")
+        self.assertEqual(ec.decide_poll_obligation(unfinished_valid_shape)["keep_polling"], True)
         unknown = dict(vector["params"], objective_outcome="unknown_new_outcome")
         with self.assertRaises(KernelError):
             ec.decide_poll_obligation(unknown)
+        with self.assertRaises(KernelError):
+            ec.decide_poll_obligation({"objective_registered": True})
 
     def test_t1_direct_invented_roles_and_utf8_brief_digests(self):
         # Verify ASCII and Unicode shared brief digest vectors
