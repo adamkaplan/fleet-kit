@@ -22,6 +22,7 @@ _CLIENTS: dict[str, tuple[KernelClient, threading.Lock]] = {}
 _ADMIT_DECISIONS = frozenset({"admit", "reject"})
 _SUBMISSION_STATES = frozenset({"not_submitted", "transport_queued", "admitted", "indeterminate", "rejected"})
 _TERMINAL_STATES = frozenset({"done", "failed", "cancelled", "indeterminate"})
+_POLL_DISPOSITIONS = frozenset({"coding", "objective_waiting", "objective_answer", "objective_not_needed", "admission_rejected", "coding_cancelled"})
 
 
 def _sha256_file(path: str) -> str:
@@ -196,7 +197,11 @@ def decide_observe_state(params: dict, binary: str | None = None, expected_sha25
 def decide_poll_obligation(params: dict, binary: str | None = None, expected_sha256: str | None = None) -> dict:
     """Call compiled Lean `exec.poll_obligation` and validate the response strictly."""
     res = _call_serialized("exec.poll_obligation", params, binary=binary, expected_sha256=expected_sha256)
-    if set(res.keys()) != {"keep_polling"} or not isinstance(res.get("keep_polling"), bool):
+    if (
+        set(res.keys()) != {"keep_polling", "disposition"}
+        or not isinstance(res.get("keep_polling"), bool)
+        or res.get("disposition") not in _POLL_DISPOSITIONS
+    ):
         raise KernelError("invalid exec.poll_obligation response shape")
     return dict(res)
 

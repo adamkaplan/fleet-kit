@@ -3008,7 +3008,23 @@ _REV_LINE_RE = re.compile(r"^\s*(goal_rev|plan_rev|criteria_rev|delivery_rev)\s*
 
 _GH_MANDATE_READ_TIMEOUT_S = 3.0
 _MANDATE_ISSUE_POLL_MIN_GAP_S = 30.0
-_TERMINAL_DELIVERED_STATES = frozenset({"done", "failed", "cancelled", "indeterminate"})
+_TERMINAL_DELIVERED_STATES = frozenset({"done", "failed", "cancelled"})
+_OBJECTIVE_OUTCOMES = frozenset({"met", "missed", "could_not_run", "not_needed"})
+
+
+def _terminal_delivered_at_boundary(entry):
+    """Objective indeterminate is terminal only as a linked registered-objective answer."""
+    if not isinstance(entry, dict):
+        return False
+    status = str(entry.get("status") or "").strip()
+    if status in _TERMINAL_DELIVERED_STATES:
+        return True
+    return bool(
+        status == "indeterminate"
+        and str(entry.get("parent_work_id") or "").strip()
+        and str(entry.get("objective_check_outcome") or "").strip() in _OBJECTIVE_OUTCOMES
+    )
+
 
 
 def _normalize_gh_comment(item):
@@ -6795,6 +6811,7 @@ class ExecSupervisorRunner:
         self._cached_az_token_key = None
         self._cached_az_token_provider = None
         self._last_no_progress_log = None
+        self._last_poll_kernel_error = None
 
     def _get_cached_az_token_provider(self, source):
         """Return an in-memory cached Azure storage token provider reused across ticks until near expiry."""
@@ -6806,6 +6823,21 @@ class ExecSupervisorRunner:
             self._cached_az_token_provider = fn(azure_config_dir=az_cfg) if callable(fn) else None
             self._cached_az_token_key = key
         return self._cached_az_token_provider
+
+    def _log_objective_policy_error_rate_limited(self, cause):
+        """Keep polling, but make a missing/mismatched policy kernel visible once per minute."""
+        now_m = time.monotonic()
+        key = "%s:%s" % (type(cause).__name__, getattr(cause, "args", ()))
+        previous = self._last_poll_kernel_error
+        if previous is not None and previous[0] == key and (now_m - previous[1]) < 60.0:
+            return
+        self._last_poll_kernel_error = (key, now_m)
+        print(
+            "exec_supervisor: objective poll policy unavailable (%s); keeping custody and polling; "
+            "next step: build/install the pinned fsm/generic-exec-kernel binary or correct FLEET_EXEC_KERNEL_SHA256"
+            % scrub(str(cause) or type(cause).__name__, 180),
+            file=sys.stderr,
+        )
 
     def _log_no_progress_rate_limited(self, next_seq, reason):
         """Emit one clear stderr line when a tick made no progress despite waiting results (at most once per 60s per key)."""
@@ -8151,19 +8183,21 @@ class ExecSupervisorRunner:
                     "failed", "cancelled", "indeterminate"
                 )
                 landed_sha = str(entry.get("landed_sha") or "").strip()
-                sha_matches = bool(
-                    (parent_did_not_land and outcome == "not_needed")
-                    or (expected_sha and landed_sha == expected_sha)
-                )
                 try:
                     obligation = decide_poll_obligation({
                         "objective_registered": True,
                         "coding_result_acked": True,
                         "objective_result_acked": True,
                         "objective_result_linked": linked,
-                        "landed_sha_matches": sha_matches,
+                        "objective_outcome": outcome,
+                        "expected_landed_sha": expected_sha,
+                        "observed_landed_sha": landed_sha,
+                        "parent_did_not_land": parent_did_not_land,
+                        "admission_rejected": False,
+                        "coding_cancelled": str(parent_record.get("exec_cancel_state") or "") in ("cancelled", "terminal_preserved"),
                     }, binary=kernel_key[0] or None, expected_sha256=kernel_key[1] or None)
-                except Exception:
+                except Exception as err:
+                    self._log_objective_policy_error_rate_limited(err)
                     continue
                 if not obligation["keep_polling"]:
                     _mark_objective_check_acknowledged(
@@ -8383,7 +8417,7 @@ class ExecSupervisorRunner:
         delivered_doc = _read_safe_json_obj(os.path.join(self.state_dir, "exec-delivered-results.json"), max_bytes=2 * 1024 * 1024)
         if isinstance(delivered_doc, dict) and isinstance(delivered_doc.get("delivered"), dict):
             for result_id, ent in delivered_doc["delivered"].items():
-                if isinstance(ent, dict) and str(ent.get("status") or "") in _TERMINAL_DELIVERED_STATES:
+                if _terminal_delivered_at_boundary(ent):
                     wid_done = str(ent.get("work_id") or "").strip()
                     idem_done = str(ent.get("idempotency_key") or "").strip()
                     seq_done = int(ent.get("seq") or 0)
@@ -8494,53 +8528,67 @@ class ExecSupervisorRunner:
             parent_did_not_land = not expected_sha and str(rec.get("state") or "").strip().lower() in (
                 "failed", "cancelled", "indeterminate"
             )
-            sha_matches = str(rec.get("exec_objective_check_status") or "") == "acknowledged"
-            if answers:
-                sha_matches = any(
-                    (parent_did_not_land and item.get("outcome") == "not_needed")
-                    or bool(expected_sha and str(item.get("landed_sha") or "") == expected_sha)
-                    for item in answers
-                )
+            admission_rejected = bool(isinstance(rej_ent, dict) and rej_ent.get("notice_sent") is True)
+            coding_cancelled = bool(
+                str(rec.get("exec_cancel_state") or "") in ("cancelled", "terminal_preserved")
+                and not admission_rejected
+            )
+            candidates = list(answers)
+            if str(rec.get("exec_objective_check_status") or "") == "acknowledged":
+                candidates = [{
+                    "result_id": str(rec.get("exec_objective_check_result_id") or ""),
+                    "seq": int(rec.get("exec_objective_check_result_seq") or 0),
+                    "outcome": str(rec.get("exec_objective_check_outcome") or ""),
+                    "landed_sha": str(rec.get("exec_objective_check_landed_sha") or ""),
+                }]
+            if not candidates:
+                candidates = [{}]
+            keep_polling = True
+            discharged_answer = None
             try:
                 from fleetkit.exec_client.kernel import decide_poll_obligation
 
-                decision = decide_poll_obligation(
-                    {
-                        "objective_registered": objective_registered,
-                        "coding_result_acked": coding_acked,
-                        "objective_result_acked": answer_acked,
-                        "objective_result_linked": linked,
-                        "landed_sha_matches": sha_matches,
-                    },
-                    binary=(source_map.get("FLEET_EXEC_KERNEL_BIN") or "").strip() or None,
-                    expected_sha256=(source_map.get("FLEET_EXEC_KERNEL_SHA256") or "").strip() or None,
-                )
-                keep_polling = bool(decision["keep_polling"])
-            except Exception:
-                # Policy unavailable means fail closed: never retire the durable polling obligation.
+                for item in candidates:
+                    has_answer = bool(answers or answer_acked)
+                    decision = decide_poll_obligation(
+                        {
+                            "objective_registered": objective_registered,
+                            "coding_result_acked": coding_acked,
+                            "objective_result_acked": has_answer,
+                            "objective_result_linked": bool(linked and has_answer),
+                            "objective_outcome": str(item.get("outcome") or ""),
+                            "expected_landed_sha": expected_sha,
+                            "observed_landed_sha": str(item.get("landed_sha") or ""),
+                            "parent_did_not_land": parent_did_not_land,
+                            "admission_rejected": admission_rejected,
+                            "coding_cancelled": coding_cancelled,
+                        },
+                        binary=(source_map.get("FLEET_EXEC_KERNEL_BIN") or "").strip() or None,
+                        expected_sha256=(source_map.get("FLEET_EXEC_KERNEL_SHA256") or "").strip() or None,
+                    )
+                    if not decision["keep_polling"]:
+                        keep_polling = False
+                        discharged_answer = item
+                        break
+            except Exception as err:
+                self._log_objective_policy_error_rate_limited(err)
                 keep_polling = True
             if keep_polling:
                 return True
-            if answers and str(rec.get("exec_objective_check_status") or "") == "registered":
-                chosen = next(
-                    (
-                        item for item in answers
-                        if (
-                            (parent_did_not_land and item.get("outcome") == "not_needed")
-                            or bool(expected_sha and str(item.get("landed_sha") or "") == expected_sha)
-                        )
-                    ),
-                    None,
+            if (
+                discharged_answer
+                and discharged_answer.get("outcome") in _OBJECTIVE_OUTCOMES
+                and str(rec.get("exec_objective_check_status") or "") == "registered"
+                and not _mark_objective_check_acknowledged(
+                    self.state_dir,
+                    rec_wid,
+                    result_id=str(discharged_answer.get("result_id") or ""),
+                    seq=int(discharged_answer.get("seq") or 0),
+                    outcome=str(discharged_answer.get("outcome") or ""),
+                    landed_sha=str(discharged_answer.get("landed_sha") or ""),
                 )
-                if chosen is not None:
-                    _mark_objective_check_acknowledged(
-                        self.state_dir,
-                        rec_wid,
-                        result_id=str(chosen.get("result_id") or ""),
-                        seq=int(chosen.get("seq") or 0),
-                        outcome=str(chosen.get("outcome") or ""),
-                        landed_sha=str(chosen.get("landed_sha") or ""),
-                    )
+            ):
+                return True
             continue
         return False
 
@@ -8566,7 +8614,7 @@ class ExecSupervisorRunner:
             delivered_doc = _read_safe_json_obj(os.path.join(self.state_dir, "exec-delivered-results.json"), max_bytes=2 * 1024 * 1024)
             if isinstance(delivered_doc, dict) and isinstance(delivered_doc.get("delivered"), dict):
                 for ent in delivered_doc["delivered"].values():
-                    if isinstance(ent, dict) and str(ent.get("status") or "") in _TERMINAL_DELIVERED_STATES:
+                    if _terminal_delivered_at_boundary(ent):
                         wid_done = str(ent.get("work_id") or "").strip()
                         idem_done = str(ent.get("idempotency_key") or "").strip()
                         if wid_done:
@@ -8802,33 +8850,61 @@ def _mark_objective_check_acknowledged(state_dir, parent_work_id, *, result_id, 
     cloud_dir = os.path.join(str(state_dir), "cloud")
     if not os.path.isdir(cloud_dir):
         return False
+    lock_path = os.path.join(cloud_dir, ".cloud-records.lock")
     try:
-        names = sorted(os.listdir(cloud_dir))
-    except OSError:
+        lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError as err:
+        print(
+            "exec_supervisor: failed to lock objective ACK record for %s (%s); next retry will recheck identity"
+            % (scrub(parent_work_id, 80), scrub(str(err) or type(err).__name__, 120)),
+            file=sys.stderr,
+        )
         return False
-    for fname in names:
-        if not fname.endswith(".json"):
-            continue
-        path = os.path.join(cloud_dir, fname)
-        try:
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        names = sorted(os.listdir(cloud_dir))
+        for fname in names:
+            if not fname.endswith(".json"):
+                continue
+            path = os.path.join(cloud_dir, fname)
+            try:
+                rec = _read_safe_json_obj(path, max_bytes=65536)
+            except (OSError, ValueError):
+                continue
+            if not isinstance(rec, dict) or str(rec.get("work_id") or "").strip() != parent_work_id:
+                continue
+            if str(rec.get("exec_objective_check_status") or "") != "registered":
+                return str(rec.get("exec_objective_check_status") or "") == "acknowledged"
+            # Re-read is deliberately inside the effect lock: a concurrent launch/rename
+            # must not receive an ACK record belonging to the formerly matching work.
             rec = _read_safe_json_obj(path, max_bytes=65536)
-        except (OSError, ValueError):
-            continue
-        if not isinstance(rec, dict) or str(rec.get("work_id") or "").strip() != parent_work_id:
-            continue
-        if str(rec.get("exec_objective_check_status") or "") != "registered":
-            return str(rec.get("exec_objective_check_status") or "") == "acknowledged"
-        rec["exec_objective_check_status"] = "acknowledged"
-        rec["exec_objective_check_result_id"] = str(result_id or "")
-        rec["exec_objective_check_result_seq"] = int(seq or 0)
-        rec["exec_objective_check_outcome"] = str(outcome or "")
-        rec["exec_objective_check_landed_sha"] = str(landed_sha or "")
-        rec["exec_objective_check_acknowledged_at"] = int(time.time())
-        try:
-            _write_private(path, json.dumps(rec, sort_keys=True))
-        except OSError:
-            return False
-        return True
+            if not isinstance(rec, dict) or str(rec.get("work_id") or "").strip() != parent_work_id:
+                return False
+            rec["exec_objective_check_status"] = "acknowledged"
+            rec["exec_objective_check_result_id"] = str(result_id or "")
+            rec["exec_objective_check_result_seq"] = int(seq or 0)
+            rec["exec_objective_check_outcome"] = str(outcome or "")
+            rec["exec_objective_check_landed_sha"] = str(landed_sha or "")
+            rec["exec_objective_check_acknowledged_at"] = int(time.time())
+            try:
+                _write_private(path, json.dumps(rec, sort_keys=True))
+            except OSError as err:
+                print(
+                    "exec_supervisor: failed to persist objective ACK for %s (%s); custody remains owned and next retry will rewrite"
+                    % (scrub(parent_work_id, 80), scrub(str(err) or type(err).__name__, 120)),
+                    file=sys.stderr,
+                )
+                return False
+            return True
+    except OSError as err:
+        print(
+            "exec_supervisor: failed to update objective ACK record for %s (%s); next retry will recheck identity"
+            % (scrub(parent_work_id, 80), scrub(str(err) or type(err).__name__, 120)),
+            file=sys.stderr,
+        )
+        return False
+    finally:
+        os.close(lock_fd)
     return False
 
 

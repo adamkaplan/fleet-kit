@@ -775,30 +775,76 @@ structure PollObligationInput where
   codingResultAcked : Bool
   objectiveResultAcked : Bool
   objectiveResultLinked : Bool
-  landedShaMatches : Bool
+  objectiveOutcome : String
+  expectedLandedSha : String
+  observedLandedSha : String
+  parentDidNotLand : Bool
+  admissionRejected : Bool
+  codingCancelled : Bool
   deriving DecidableEq, Repr
 
 structure PollObligationDecision where
   keepPolling : Bool
+  disposition : String
   deriving DecidableEq, Repr
 
 def decidePollObligation (inp : PollObligationInput) : PollObligationDecision :=
-  if inp.objectiveRegistered then
-    { keepPolling := !(inp.objectiveResultAcked && inp.objectiveResultLinked && inp.landedShaMatches) }
+  if !inp.objectiveRegistered then
+    { keepPolling := !inp.codingResultAcked, disposition := "coding" }
+  else if inp.admissionRejected then
+    { keepPolling := false, disposition := "admission_rejected" }
+  else if inp.codingCancelled then
+    { keepPolling := false, disposition := "coding_cancelled" }
+  else if !(inp.objectiveResultAcked && inp.objectiveResultLinked) then
+    { keepPolling := true, disposition := "objective_waiting" }
+  else if inp.objectiveOutcome == "met" then
+    let exact := inp.expectedLandedSha != "" && inp.observedLandedSha == inp.expectedLandedSha
+    { keepPolling := !exact, disposition := if exact then "objective_answer" else "objective_waiting" }
+  else if inp.objectiveOutcome == "missed" || inp.objectiveOutcome == "could_not_run" then
+    -- These shared answer shapes intentionally have no revision.  They remain linked
+    -- answers to a coding result that actually landed, and therefore have terminal custody.
+    let terminal := inp.expectedLandedSha != ""
+    { keepPolling := !terminal, disposition := if terminal then "objective_answer" else "objective_waiting" }
+  else if inp.objectiveOutcome == "not_needed" then
+    let terminal := inp.expectedLandedSha == "" && inp.parentDidNotLand
+    { keepPolling := !terminal, disposition := if terminal then "objective_not_needed" else "objective_waiting" }
   else
-    { keepPolling := !inp.codingResultAcked }
+    { keepPolling := true, disposition := "objective_waiting" }
 
-theorem registered_objective_survives_coding_ack (linked sha : Bool) :
+theorem registered_objective_survives_coding_ack (linked : Bool) (sha : String) :
     decidePollObligation { objectiveRegistered := true, codingResultAcked := true,
-                           objectiveResultAcked := false,
-                           objectiveResultLinked := linked, landedShaMatches := sha } =
-      { keepPolling := true } := rfl
+                           objectiveResultAcked := false, objectiveResultLinked := linked,
+                           objectiveOutcome := "met", expectedLandedSha := sha,
+                           observedLandedSha := sha, parentDidNotLand := false,
+                           admissionRejected := false, codingCancelled := false } =
+      { keepPolling := true, disposition := "objective_waiting" } := rfl
 
-theorem linked_acked_objective_ends_polling :
+theorem linked_acked_exact_objective_ends_polling (sha : String) (h : sha ≠ "") :
     decidePollObligation { objectiveRegistered := true, codingResultAcked := true,
                            objectiveResultAcked := true, objectiveResultLinked := true,
-                           landedShaMatches := true } =
-      { keepPolling := false } := rfl
+                           objectiveOutcome := "met", expectedLandedSha := sha,
+                           observedLandedSha := sha, parentDidNotLand := false,
+                           admissionRejected := false, codingCancelled := false } =
+      { keepPolling := false, disposition := "objective_answer" } := by
+  simp [decidePollObligation, h]
+
+theorem linked_negative_without_sha_ends_polling (outcome : String)
+    (h : outcome = "missed" ∨ outcome = "could_not_run") :
+    decidePollObligation { objectiveRegistered := true, codingResultAcked := true,
+                           objectiveResultAcked := true, objectiveResultLinked := true,
+                           objectiveOutcome := outcome, expectedLandedSha := "abcdef",
+                           observedLandedSha := "", parentDidNotLand := false,
+                           admissionRejected := false, codingCancelled := false } =
+      { keepPolling := false, disposition := "objective_answer" } := by
+  rcases h with rfl | rfl <;> rfl
+
+theorem terminal_parent_rejection_discards_only_objective_wait :
+    decidePollObligation { objectiveRegistered := true, codingResultAcked := false,
+                           objectiveResultAcked := false, objectiveResultLinked := false,
+                           objectiveOutcome := "", expectedLandedSha := "",
+                           observedLandedSha := "", parentDidNotLand := false,
+                           admissionRejected := true, codingCancelled := false } =
+      { keepPolling := false, disposition := "admission_rejected" } := rfl
 
 -- ---- 8. Artifact read permission & summary formatting (fullresult Rules 2, 4, 8) ----
 

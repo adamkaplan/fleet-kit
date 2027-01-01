@@ -413,12 +413,21 @@ private def handlePollObligation (p : Json) : Except String Json := do
   let codingResultAcked ← p.getObjValAs? Bool "coding_result_acked"
   let objectiveResultAcked ← p.getObjValAs? Bool "objective_result_acked"
   let objectiveResultLinked ← p.getObjValAs? Bool "objective_result_linked"
-  let landedShaMatches ← p.getObjValAs? Bool "landed_sha_matches"
+  let objectiveOutcome := (p.getObjValAs? String "objective_outcome").toOption.getD ""
+  let expectedLandedSha := (p.getObjValAs? String "expected_landed_sha").toOption.getD ""
+  let observedLandedSha := (p.getObjValAs? String "observed_landed_sha").toOption.getD ""
+  let parentDidNotLand := (p.getObjValAs? Bool "parent_did_not_land").toOption.getD false
+  let admissionRejected := (p.getObjValAs? Bool "admission_rejected").toOption.getD false
+  let codingCancelled := (p.getObjValAs? Bool "coding_cancelled").toOption.getD false
   let dec := decidePollObligation {
     objectiveRegistered, codingResultAcked, objectiveResultAcked,
-    objectiveResultLinked, landedShaMatches
+    objectiveResultLinked, objectiveOutcome, expectedLandedSha,
+    observedLandedSha, parentDidNotLand, admissionRejected, codingCancelled
   }
-  pure (Json.mkObj [("keep_polling", Json.bool dec.keepPolling)])
+  pure (Json.mkObj [
+    ("keep_polling", Json.bool dec.keepPolling),
+    ("disposition", Json.str dec.disposition)
+  ])
 
 private def handleArtifactReadAuth (p : Json) : Except String Json := do
   let workExists ← p.getObjValAs? Bool "work_exists"
