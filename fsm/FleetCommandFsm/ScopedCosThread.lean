@@ -229,7 +229,6 @@ theorem vectors_count : vectors.length = 30 := by decide
 /-- A retarget never changes the state, so every thread keeps its single entity. -/
 theorem thread_bound_to_single_entity (s : State) (i e : Nat) :
     (step s (.retarget i e)).1 = s := by
-  unfold step
-  split <;> rfl
+  cases h : findDraft s i <;> simp [step, h]
 
 end FleetCommandFsm.ScopedCosThread
