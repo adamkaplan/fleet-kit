@@ -199,6 +199,18 @@ private def handleAdmit (p : Json) : Except String Json := do
   let owner ← p.getObjValAs? String "owner"
   let parentWorkId := (p.getObjValAs? String "parent_work_id").toOption.getD ""
   let parentState ← parseParentState ((p.getObjValAs? String "parent_state").toOption.getD "running")
+  let allowNewChildren ← match p.getObjVal? "allow_new_children" with
+    | .error _ => pure true
+    | .ok (.bool b) => pure b
+    | .ok _ => throw "allow_new_children must be a boolean"
+  let newChildrenHoldReason ← match p.getObjVal? "new_children_hold_reason" with
+    | .error _ => pure ""
+    | .ok (.str s) => pure s
+    | .ok _ => throw "new_children_hold_reason must be a string"
+  if allowNewChildren && !newChildrenHoldReason.isEmpty then
+    throw "new_children_hold_reason requires allow_new_children=false"
+  if !allowNewChildren && !["mandate_unreadable", "mandate_absent", "mandate_withdrawn", "mandate_superseded", "mandate_expired"].contains newChildrenHoldReason then
+    throw "invalid new_children_hold_reason"
   let allowedSupervisors ← parseStrList p "allowed_supervisors"
   let allowedRepos ← parseStrList p "allowed_repos"
   let allowedLandingDestinations ← parseStrList p "allowed_landing_destinations"
@@ -231,6 +243,7 @@ private def handleAdmit (p : Json) : Except String Json := do
     deadlineEpochS, timeoutSeconds, maxSeats, maxBriefBytes,
     proofRequirement, supervisorHintTarget,
     origin, callerId, owner, parentWorkId, parentState,
+    allowNewChildren, newChildrenHoldReason,
     allowedSupervisors, allowedRepos, allowedLandingDestinations, ceiling, nowEpochS
   }
   match dec with
@@ -649,7 +662,8 @@ private def handleMandateRunningAction (p : Json) : Except String Json := do
   pure (Json.mkObj [
     ("issue_cancel", Json.bool dec.issueCancel),
     ("allow_new_children", Json.bool dec.allowNewChildren),
-    ("allow_landing", Json.bool dec.allowLanding)
+    ("allow_landing", Json.bool dec.allowLanding),
+    ("new_children_hold_reason", Json.str dec.newChildrenHoldReason)
   ])
 
 private def owedDutyActionStr : OwedDutyAction → String

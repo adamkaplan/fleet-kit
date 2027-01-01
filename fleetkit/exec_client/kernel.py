@@ -250,14 +250,22 @@ def decide_mandate_commission(params: dict, binary: str | None = None, expected_
 def decide_mandate_running_action(params: dict, binary: str | None = None, expected_sha256: str | None = None) -> dict:
     """Call compiled Lean `exec.mandate_running_action` and validate the response shape strictly."""
     res = _call_serialized("exec.mandate_running_action", params, binary=binary, expected_sha256=expected_sha256)
-    if set(res.keys()) != {"issue_cancel", "allow_new_children", "allow_landing"}:
+    if set(res.keys()) != {"issue_cancel", "allow_new_children", "allow_landing", "new_children_hold_reason"}:
         raise KernelError("unexpected keys in exec.mandate_running_action response")
     if (
         not isinstance(res.get("issue_cancel"), bool)
         or not isinstance(res.get("allow_new_children"), bool)
         or not isinstance(res.get("allow_landing"), bool)
+        or not isinstance(res.get("new_children_hold_reason"), str)
     ):
         raise KernelError("invalid exec.mandate_running_action response shape")
+    reason = res["new_children_hold_reason"]
+    if res["allow_new_children"] and reason:
+        raise KernelError("eligible new-child mandate action carries a hold reason")
+    if not res["allow_new_children"] and reason not in (
+        "mandate_unreadable", "mandate_absent", "mandate_withdrawn", "mandate_superseded", "mandate_expired"
+    ):
+        raise KernelError("held new-child mandate action has invalid reason")
     return dict(res)
 
 

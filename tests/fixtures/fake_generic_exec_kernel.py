@@ -163,6 +163,8 @@ def _handle_admit(p):
             or _GH_API_RANK[cc_gh] > _GH_API_RANK[c.get("github_api_access", "none")]
         ):
             return rej("authority_widening")
+    if origin == "delegated" and not p.get("allow_new_children", True):
+        return rej(p.get("new_children_hold_reason") or "new_children_held")
     scope_key = p["caller_id"] if origin == "direct" else p["parent_work_id"]
     dk = f"{origin}:{_lp(p['owner'])}:{_lp(scope_key)}:{_lp(p['idempotency_key'])}"
     return {"decision": "admit", "domain_key": dk, "error_code": ""}

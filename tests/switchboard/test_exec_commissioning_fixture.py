@@ -700,7 +700,7 @@ class TestExecCommissioningFixture(Base):
         r7b = self.cf.reconcile_mandate_running_work(
             record, lookup="unreadable", events=[], mandate_id="mnd-issue-580", grant_version=1, now_epoch_s=1900000100, transport=tr
         )
-        self.assertEqual(r7b["action"], {"issue_cancel": False, "allow_new_children": False, "allow_landing": True})
+        self.assertEqual(r7b["action"], {"issue_cancel": False, "allow_new_children": False, "allow_landing": True, "new_children_hold_reason": "mandate_unreadable"})
         self.assertEqual(tr.cancel_calls, 0)
         self.assertEqual(record["exec_cancel_state"], "active")
 
@@ -731,7 +731,7 @@ class TestExecCommissioningFixture(Base):
             "grant_version": 1,
             "now_epoch_s": 2000000000,
         })
-        self.assertEqual(exp, {"issue_cancel": True, "allow_new_children": False, "allow_landing": False})
+        self.assertEqual(exp, {"issue_cancel": True, "allow_new_children": False, "allow_landing": False, "new_children_hold_reason": "mandate_expired"})
 
     def test_issue_comment_approval_and_exact_plan_rev_end_to_end(self):
         """#581 + #582: issue-comment approval record + exact plan revision hashing -> compiled Lean kernel."""

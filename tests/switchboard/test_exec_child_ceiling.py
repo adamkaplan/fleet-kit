@@ -405,6 +405,45 @@ class TestExecChildCeiling(Base):
         )
         self.assertEqual(len(env_unknown["launches"]), 1)
 
+        # A mandate outage blocks the real delegated adapter at admission. A restored grant
+        # releases the held wake, and duplicate replay carries the same idempotency key so the
+        # admitted domain is one start rather than two. Withdrawal remains held and named.
+        starts = set()
+        def _child(key, action):
+            ctx = copy.deepcopy(parent_ctx)
+            ctx["mandate_action"] = action
+            spec, envelope = ec.prepare_delegated_launch(
+                role_name="coder",
+                operation_id="op_" + key,
+                idempotency_key=key,
+                repo="acme-org/widget-service",
+                ref="main",
+                branch="work/fix",
+                landing_destination="refs/heads/main",
+                brief_text="Implement fix.",
+                deadline_epoch_s=1797876000,
+                parent_context=ctx,
+                kernel_bin=self.kbin,
+            )
+            self.assertEqual(envelope["launches"], [spec])
+            starts.add((ctx["parent_work_id"], key))
+        _child("idem_before_outage", {"allow_new_children": True, "new_children_hold_reason": ""})
+        unreadable = {"allow_new_children": False, "new_children_hold_reason": "mandate_unreadable"}
+        for _ in range(2):
+            with self.assertRaises(ec.CodecError) as held:
+                _child("idem_queued_during_outage", unreadable)
+            self.assertEqual(held.exception.code, "mandate_unreadable")
+        self.assertEqual(len(starts), 1)
+        restored = {"allow_new_children": True, "new_children_hold_reason": ""}
+        _child("idem_queued_during_outage", restored)
+        _child("idem_queued_during_outage", restored)
+        self.assertEqual(len(starts), 2)
+        for reason in ("mandate_withdrawn", "mandate_expired"):
+            with self.assertRaises(ec.CodecError) as revoked:
+                _child("idem_held_" + reason, {"allow_new_children": False, "new_children_hold_reason": reason})
+            self.assertEqual(revoked.exception.code, reason)
+        self.assertEqual(len(starts), 2)
+
         # Decision 3: circular delegatable_roles of length 2 (A->B->A) and length 3 (A->B->C->A) are refused!
         raw_cat = json.loads((REPO_ROOT / "agents" / "role-catalog.json").read_text(encoding="utf-8"))
         for cyc_name, edges in (

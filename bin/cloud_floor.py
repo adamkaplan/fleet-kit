@@ -8523,7 +8523,15 @@ class ExecSupervisorRunner:
                     save_record=lambda updated, p=rpath: _write_private(p, json.dumps(updated, sort_keys=True)),
                 )
                 self._mandate_cancel_alerted.discard((str(rec.get("worker") or ""), mid, ver))
-                results.append({"worker": rec.get("worker"), "mandate_id": mid, "grant_version": ver, "confirmed": out["confirmed"], "issue_cancel": out["action"]["issue_cancel"]})
+                results.append({
+                    "worker": rec.get("worker"),
+                    "mandate_id": mid,
+                    "grant_version": ver,
+                    "confirmed": out["confirmed"],
+                    "issue_cancel": out["action"]["issue_cancel"],
+                    "allow_new_children": out["action"]["allow_new_children"],
+                    "new_children_hold_reason": out["action"]["new_children_hold_reason"],
+                })
             except Exception as err:
                 err_txt = scrub(err, 140)
                 print("exec_supervisor: mandate reconcile failed for %s (%s)" % (scrub(rec.get("worker"), 40), err_txt), file=sys.stderr)

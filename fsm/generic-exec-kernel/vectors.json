@@ -140,6 +140,37 @@
       }
     },
     {
+      "id": "t2-neg-mandate-unreadable-blocks-child",
+      "method": "exec.admit",
+      "params": {
+        "schema": "workspec.v1", "has_unknown_or_origin_field": false,
+        "operation_id": "op_child_held", "idempotency_key": "idem_child_held",
+        "client_label": "", "repo": "acme-org/widget-service", "ref": "main",
+        "branch": "", "landing_destination": "", "brief_sha256": "9e5457f096331f54ab474c6c02aa67827d4472f1098b7374b72edd444f6d9beb",
+        "brief_bytes": 37, "brief_digest_matches": true, "effect_class": "artifact_only",
+        "repo_access": "read", "landing_policy": "none", "preview_access": "none",
+        "egress_profile": "read_only", "delegation_allowed": false,
+        "delegation_max_depth": 0, "delegation_max_children": 0,
+        "deadline_epoch_s": 1797876000, "timeout_seconds": 600, "max_seats": 1,
+        "max_brief_bytes": 65536, "proof_requirement": "turn_evidence",
+        "supervisor_hint_target": "", "origin": "delegated", "caller_id": "",
+        "owner": "acme-owner", "parent_work_id": "wrk_parent01", "parent_state": "running",
+        "allow_new_children": false, "new_children_hold_reason": "mandate_unreadable",
+        "allowed_supervisors": ["supervisor-alpha"], "allowed_repos": ["acme-org/widget-service"],
+        "allowed_landing_destinations": ["refs/heads/main"],
+        "ceiling": {
+          "effect_class": "land_gated", "repo_access": "write", "landing_policy": "main_gated",
+          "preview_access": "none", "egress_profile": "standard", "delegation_allowed": true,
+          "remaining_depth": 2, "remaining_children": 10, "min_proof_requirement": "turn_evidence",
+          "deadline_epoch_s": 1797880000, "remaining_timeout_seconds": 3600,
+          "remaining_seats": 10, "max_inflight": 20, "current_inflight": 3,
+          "max_brief_bytes": 65536
+        },
+        "now_epoch_s": 1797875000
+      },
+      "expected": {"decision": "reject", "domain_key": "", "error_code": "mandate_unreadable"}
+    },
+    {
       "id": "t2-neg-inactive-parent-refused",
       "method": "exec.admit",
       "params": {
@@ -3731,7 +3762,8 @@
       "expected": {
         "issue_cancel": false,
         "allow_new_children": true,
-        "allow_landing": true
+        "allow_landing": true,
+        "new_children_hold_reason": ""
       }
     },
     {
@@ -3797,7 +3829,8 @@
       "expected": {
         "issue_cancel": true,
         "allow_new_children": false,
-        "allow_landing": false
+        "allow_landing": false,
+        "new_children_hold_reason": "mandate_withdrawn"
       }
     },
     {
@@ -3813,7 +3846,8 @@
       "expected": {
         "issue_cancel": true,
         "allow_new_children": false,
-        "allow_landing": false
+        "allow_landing": false,
+        "new_children_hold_reason": "mandate_absent"
       }
     },
     {
@@ -3829,7 +3863,8 @@
       "expected": {
         "issue_cancel": false,
         "allow_new_children": false,
-        "allow_landing": true
+        "allow_landing": true,
+        "new_children_hold_reason": "mandate_unreadable"
       }
     },
     {

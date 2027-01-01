@@ -220,6 +220,8 @@ structure AdmitInput where
   owner : String
   parentWorkId : String
   parentState : ParentState
+  allowNewChildren : Bool := true
+  newChildrenHoldReason : String := ""
   allowedSupervisors : List String
   allowedRepos : List String
   allowedLandingDestinations : List String
@@ -346,6 +348,8 @@ def decideAdmit (inp : AdmitInput) : AdmitDecision :=
     .reject "landing_gate_bypass_forbidden"
   else if inp.hasChildCeiling && !childCeilingFits inp.childCeiling (ceilingAsChildCeiling inp) then
     .reject "authority_widening"
+  else if inp.origin == .delegated && !inp.allowNewChildren then
+    .reject (if inp.newChildrenHoldReason.isEmpty then "new_children_held" else inp.newChildrenHoldReason)
   else
     let scopeKey := match inp.origin with
       | .direct => inp.callerId

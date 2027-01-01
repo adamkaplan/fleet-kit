@@ -235,6 +235,13 @@ def _admit_params_from_spec(spec: dict, auth_origin: dict, has_unknown: bool = F
         raise CodecError("unauthorized_origin", "authenticated grant_ceiling.delegation is required")
     origin_val = _require_str(auth_origin, "origin")
     parent_state = _require_str(auth_origin, "parent_state") if origin_val == "delegated" else str(auth_origin.get("parent_state") or "running")
+    allow_new_children = auth_origin.get("allow_new_children", True)
+    hold_reason = str(auth_origin.get("new_children_hold_reason") or "")
+    valid_hold_reasons = {"mandate_unreadable", "mandate_absent", "mandate_withdrawn", "mandate_superseded", "mandate_expired"}
+    if not isinstance(allow_new_children, bool) or (
+        (allow_new_children and hold_reason) or (not allow_new_children and hold_reason not in valid_hold_reasons)
+    ):
+        raise CodecError("unauthorized_origin", "invalid authenticated new-child mandate hold")
     target = spec["target"]
     brief = spec["brief"]
     auth = spec["authority"]
@@ -278,6 +285,8 @@ def _admit_params_from_spec(spec: dict, auth_origin: dict, has_unknown: bool = F
         "owner": _require_str(auth_origin, "owner"),
         "parent_work_id": str(auth_origin.get("parent_work_id") or ""),
         "parent_state": parent_state,
+        "allow_new_children": allow_new_children,
+        "new_children_hold_reason": hold_reason,
         "allowed_supervisors": list(auth_origin.get("allowed_supervisors") or []),
         "allowed_repos": list(auth_origin.get("allowed_repos") or []),
         "allowed_landing_destinations": list(auth_origin.get("allowed_landing_destinations") or []),
@@ -379,12 +388,17 @@ def check_delegated_child_against_parent(
         if parent_grant.get("max_brief_bytes") is not None
         else int(child_spec["limits"]["max_brief_bytes"])
     )
+    mandate_action = parent_context.get("mandate_action") if isinstance(parent_context.get("mandate_action"), dict) else {}
+    allow_new_children = mandate_action.get("allow_new_children", parent_context.get("allow_new_children", True))
+    hold_reason = mandate_action.get("new_children_hold_reason", parent_context.get("new_children_hold_reason", ""))
     auth_origin = {
         "origin": "delegated",
         "caller_id": str(parent_context.get("caller_id") or ""),
         "owner": str(parent_context.get("owner") or "local-parent"),
         "parent_work_id": str(parent_context.get("parent_work_id") or parent_context.get("work_id") or "wrk_parent"),
         "parent_state": str(parent_context.get("parent_state") or "running"),
+        "allow_new_children": allow_new_children,
+        "new_children_hold_reason": str(hold_reason or ""),
         "allowed_supervisors": list(parent_context["allowed_supervisors"]) if parent_context.get("allowed_supervisors") is not None else [],
         "allowed_repos": allowed_repos,
         "allowed_landing_destinations": list(eff["allowed_landing_destinations"]),
