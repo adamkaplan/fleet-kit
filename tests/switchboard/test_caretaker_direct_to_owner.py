@@ -1706,13 +1706,14 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
             self.assertEqual(len(posted), 1)
             self.assertIn("BLUE-HERON", posted[0])
 
-    def test_10_caretaker_work_id_confirmed_by_lookup_cancel_refusal_and_coder_unchanged(self) -> None:
+    def test_10_pending_exec_work_id_confirmed_for_caretaker_and_ordinary_worker(self) -> None:
         """RED on 500057717: (a) launch with empty work_id -> Floor confirms via validate_lookup_response ->
         watch step fills work_id -> waiting comment delivers ONCE;
         (b) cancel DURING lookup preserves exec_cancel_state, keeps work_id empty, ends waiting comment (never starts);
         (c) refused launch keeps work_id empty, sends ONE note to reports_to, ends waiting comment;
-        (d) coder job untouched; (e) lookup error logs once + recovery once;
-        (f) terminal/missing-record Caretaker pending wakes end once with ONE note while transient errors keep retrying."""
+        (d) an ordinary worker and its durable spec/submission state are bound without resubmission;
+        (e) a replaced same-name record is never bound to the old run; (f) lookup error logs once + recovery once;
+        (g) terminal/missing-record Caretaker pending wakes end once with ONE note while transient errors keep retrying."""
         import io
         import json
         from contextlib import redirect_stderr
@@ -1722,6 +1723,8 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
         cf = self.cf
         if hasattr(cf, "_CARETAKER_LOOKUP_ERR_STATE"):
             cf._CARETAKER_LOOKUP_ERR_STATE.clear()
+        if hasattr(cf, "_EXEC_ADMISSION_LOOKUP_ERR_STATE"):
+            cf._EXEC_ADMISSION_LOOKUP_ERR_STATE.clear()
         spec_sha = "a" * 64
 
         def _mk_lookup(idem, lstatus, wid="", state="", err=""):
@@ -1766,11 +1769,36 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
             self.cw.save_record(state, dict(base_rec, worker="ct-rej", agent="caretaker", exec_role="caretaker",
                                             mode="orchestrator", session="ct-rej", runtime_id="floor/ct-rej",
                                             issue=368, exec_idempotency_key="idem-ct-rej", reports_to="cos"))
+            coder_owner, coder_caller, coder_idem = "acme-owner", "caller-coder", "idem-coder-acc"
+            coder_domain = "direct:%d:%s:%d:%s:%d:%s" % (
+                len(coder_owner), coder_owner, len(coder_caller), coder_caller, len(coder_idem), coder_idem,
+            )
             self.cw.save_record(state, dict(base_rec, worker="coder-acc", agent="coder", exec_role="coder",
                                             session="coder-acc", runtime_id="floor/coder-acc",
-                                            issue=369, exec_idempotency_key="idem-coder-acc", reports_to="cos"))
+                                            issue=369, exec_idempotency_key="idem-coder-acc",
+                                            exec_domain_key=coder_domain, exec_spec_sha256=spec_sha, reports_to="cos"))
+            self.cw.save_record(state, dict(base_rec, worker="coder-reused", agent="coder", exec_role="coder",
+                                            session="coder-reused", runtime_id="floor/coder-reused",
+                                            issue=369, exec_idempotency_key="idem-coder-old", reports_to="cos"))
+            (state / "exec-spec-cache.json").write_text(json.dumps({
+                "specs": {
+                    coder_domain: {
+                        "spec_sha256": spec_sha,
+                        "deadline_epoch_s": 9000,
+                        "work_id": "",
+                        "launch_meta": {"worker": "coder-acc", "idempotency_key": "idem-coder-acc", "exec_role": "coder"},
+                    },
+                },
+            }), encoding="utf-8")
+            (state / "exec-submissions.json").write_text(json.dumps({
+                "entries": {
+                    coder_domain: {"state": "transport_queued", "spec_sha256": spec_sha, "work_id": ""},
+                },
+            }), encoding="utf-8")
 
             class _FakeTr:
+                def submit_admission(self, *args, **kwargs):
+                    raise AssertionError("admission reconciliation must never resubmit queued work")
                 def lookup_by_idempotency_key(self, idem_key):
                     if idem_key == "idem-ct-acc":
                         return _mk_lookup(idem_key, "admitted", "wrk_confirmed_ct_acc", "running")
@@ -1784,7 +1812,15 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
                     if idem_key == "idem-ct-rej":
                         return _mk_lookup(idem_key, "rejected", "", "rejected", "delegation_forbidden")
                     if idem_key == "idem-coder-acc":
-                        return _mk_lookup(idem_key, "admitted", "wrk_coder_should_not_write", "running")
+                        return _mk_lookup(idem_key, "admitted", "wrk_confirmed_coder", "running")
+                    if idem_key == "idem-coder-old":
+                        p = state / "cloud" / "coder-reused.json"
+                        d = json.loads(p.read_text(encoding="utf-8"))
+                        d["exec_idempotency_key"] = "idem-coder-new"
+                        p.write_text(json.dumps(d), encoding="utf-8")
+                        return _mk_lookup(idem_key, "admitted", "wrk_must_not_bind_reused_worker", "running")
+                    if idem_key == "idem-coder-new":
+                        return _mk_lookup(idem_key, "pending_or_unknown")
                     raise AssertionError(f"unexpected lookup for {idem_key}")
 
                 def get_work_status(self, work_id):
@@ -1864,9 +1900,18 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
                 self.assertIn("delegation_forbidden", sent_notices[0][1])
                 runner._reconcile_rejected_admissions(_FakeTr(), engine=eng, source=env_map)
                 self.assertEqual(len(sent_notices), 1)
-                # (d) Coder job untouched
+                # (d) The same exact admission confirmation binds an ordinary worker and its durable spec.
                 rec_cod = json.loads((state / "cloud" / "coder-acc.json").read_text(encoding="utf-8"))
-                self.assertEqual(rec_cod["work_id"], "")
+                self.assertEqual(rec_cod["work_id"], "wrk_confirmed_coder")
+                spec_doc = json.loads((state / "exec-spec-cache.json").read_text(encoding="utf-8"))
+                self.assertEqual(spec_doc["specs"][coder_domain]["work_id"], "wrk_confirmed_coder")
+                submission_doc = json.loads((state / "exec-submissions.json").read_text(encoding="utf-8"))
+                self.assertEqual(submission_doc["entries"][coder_domain]["state"], "admitted")
+                self.assertEqual(submission_doc["entries"][coder_domain]["work_id"], "wrk_confirmed_coder")
+                # (e) A same-named record replaced during lookup is never bound to the old run.
+                rec_reused = json.loads((state / "cloud" / "coder-reused.json").read_text(encoding="utf-8"))
+                self.assertEqual(rec_reused["exec_idempotency_key"], "idem-coder-new")
+                self.assertEqual(rec_reused["work_id"], "")
 
                 # Now hub.facts(): c_acc delivers ONCE; c_can & c_rej end with 1 note each (never stuck in hub.queue!)
                 with mock.patch.object(cf, "_read_floor_settings_copy", return_value={}), \
@@ -1883,7 +1928,7 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
                     undeliv = [m for _, m in sent_notices if "undelivered update" in m]
                     self.assertTrue(any("delegation_forbidden" in m for m in undeliv))
 
-                # (e) Lookup error emits ONE visible stderr note, suppresses repeats, logs recovery once
+                # (f) Lookup error emits ONE visible stderr note, suppresses repeats, logs recovery once
                 class _ErrThenOkTr:
                     fail = True
                     def lookup_by_idempotency_key(self, idem_key):
@@ -1906,7 +1951,7 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
                 self.assertEqual(err_out.count("caretaker_work_id_lookup: failed for ct-err"), 1)
                 self.assertEqual(err_out.count("caretaker_work_id_lookup: recovered for ct-err"), 1)
 
-                # (f) Terminal/missing-record Caretaker pending wakes end once with ONE note; transient keeps retrying
+                # (g) Terminal/missing-record Caretaker pending wakes end once with ONE note; transient keeps retrying
                 self.cw.save_record(state, dict(base_rec, worker="ct-missing-99", agent="caretaker", exec_role="caretaker",
                                                 mode="orchestrator", session="ct-missing-99", runtime_id="floor/ct-missing-99",
                                                 work_id="wrk_missing_99", issue=371, exec_idempotency_key="idem-ct-missing-99", reports_to="cos"))
