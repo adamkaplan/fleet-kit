@@ -1,0 +1,333 @@
+package journal
+
+import (
+	"context"
+	_ "embed"
+	"errors"
+	"fmt"
+	"os/exec"
+	"strconv"
+	"strings"
+	"time"
+)
+
+//go:embed schema.sql
+var schema string
+
+var (
+	ErrDigestConflict   = errors.New("order or result digest conflict")
+	ErrOrderConflict    = errors.New("order identity conflict")
+	ErrResultConflict   = errors.New("result identity conflict")
+	ErrRevisionConflict = errors.New("aggregate revision conflict")
+)
+
+type Store struct{ dsn string }
+
+func Open(ctx context.Context, dsn string) (*Store, error) {
+	if dsn == "" {
+		return nil, errors.New("database URL is empty")
+	}
+	s := &Store{dsn: dsn}
+	if _, err := s.psql(ctx, schema); err != nil {
+		return nil, fmt.Errorf("apply governance schema: %w", err)
+	}
+	return s, nil
+}
+func (s *Store) Close() error { return nil }
+
+func (s *Store) psql(ctx context.Context, sql string) (string, error) {
+	cmd := exec.CommandContext(ctx, "psql", s.dsn, "-X", "-q", "-v", "ON_ERROR_STOP=1", "-At", "-F", "\t", "-c", sql)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("psql: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return strings.TrimRight(string(out), "\n"), nil
+}
+func q(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
+func b(v bool) string {
+	if v {
+		return "true"
+	}
+	return "false"
+}
+
+// Claims.
+type Claim struct {
+	ItemKey, ItemID, PlanDigest string
+	GraphRevision               int64
+	HolderID                    string
+	HolderGen                   int64
+	OperationID, ResolvedBase   string
+}
+type ClaimResult struct {
+	Granted, Takeover     bool
+	HolderID, OperationID string
+	HolderGen             int64
+	Err                   error
+}
+
+func (s *Store) SaveClaim(ctx context.Context, c Claim) (ClaimResult, error) {
+	sql := fmt.Sprintf(`WITH changed AS (INSERT INTO governance_claims(item_key,item_id,plan_digest,graph_revision,holder_id,holder_gen,operation_id,resolved_base) VALUES (%s,%s,%s,%d,%s,%d,%s,%s) ON CONFLICT (item_key) DO UPDATE SET holder_id=EXCLUDED.holder_id,holder_gen=EXCLUDED.holder_gen,operation_id=EXCLUDED.operation_id,resolved_base=EXCLUDED.resolved_base WHERE governance_claims.holder_gen < EXCLUDED.holder_gen AND governance_claims.operation_id=EXCLUDED.operation_id RETURNING holder_id,holder_gen,operation_id) SELECT 'won',holder_id,holder_gen,operation_id FROM changed UNION ALL SELECT 'existing',holder_id,holder_gen,operation_id FROM governance_claims WHERE item_key=%s AND NOT EXISTS (SELECT 1 FROM changed);`, q(c.ItemKey), q(c.ItemID), q(c.PlanDigest), c.GraphRevision, q(c.HolderID), c.HolderGen, q(c.OperationID), q(c.ResolvedBase), q(c.ItemKey))
+	out, err := s.psql(ctx, sql)
+	if err != nil {
+		return ClaimResult{}, err
+	}
+	p := strings.Split(out, "\t")
+	if len(p) < 4 {
+		return ClaimResult{}, fmt.Errorf("bad claim response %q", out)
+	}
+	gen, _ := strconv.ParseInt(p[2], 10, 64)
+	result := ClaimResult{HolderID: p[1], HolderGen: gen, OperationID: p[3]}
+	result.Granted = p[0] == "won"
+	result.Takeover = result.Granted && gen > 0 && c.HolderGen == gen && p[1] == c.HolderID
+	// Only an update is a takeover: distinguish insertion by checking whether another
+	// generation could have existed in the same atomic statement is intentionally not
+	// inferred in Go; the journal result's holder fields are authoritative.
+	return result, nil
+}
+func (s *Store) ActiveClaim(ctx context.Context, key string) (Claim, error) {
+	out, err := s.psql(ctx, `SELECT item_key,item_id,plan_digest,graph_revision,holder_id,holder_gen,operation_id,resolved_base FROM governance_claims WHERE item_key=`+q(key))
+	if err != nil {
+		return Claim{}, err
+	}
+	p := strings.Split(out, "\t")
+	if len(p) < 8 {
+		return Claim{}, errors.New("active claim not found")
+	}
+	gr, _ := strconv.ParseInt(p[3], 10, 64)
+	hg, _ := strconv.ParseInt(p[5], 10, 64)
+	return Claim{ItemKey: p[0], ItemID: p[1], PlanDigest: p[2], GraphRevision: gr, HolderID: p[4], HolderGen: hg, OperationID: p[6], ResolvedBase: p[7]}, nil
+}
+
+// Orders and outbox.
+type Order struct {
+	OperationID, IdempotencyKey, ItemID, ItemKey, PlanDigest string
+	GraphRevision                                            int64
+	SpecSHA256, ResolvedBaseDigest, EventID                  string
+	ExpectedRev                                              int64
+	SubmissionState, WorkID                                  string
+}
+type OrderResult struct {
+	Inserted, Idempotent                 bool
+	OperationID, WorkID, SubmissionState string
+}
+
+func (s *Store) SaveOrder(ctx context.Context, o Order) (OrderResult, error) {
+	out, err := s.psql(ctx, fmt.Sprintf(`WITH ins AS (INSERT INTO governance_orders(operation_id,idempotency_key,item_id,item_key,plan_digest,graph_revision,spec_sha256,resolved_base_digest,event_id,expected_revision) VALUES (%s,%s,%s,%s,%s,%d,%s,%s,%s,%d) ON CONFLICT DO NOTHING RETURNING true inserted,operation_id,submission_state,work_id) SELECT inserted,operation_id,submission_state,work_id FROM ins UNION ALL SELECT false,operation_id,submission_state,work_id FROM governance_orders WHERE idempotency_key=%s AND NOT EXISTS (SELECT 1 FROM ins);`, q(o.OperationID), q(o.IdempotencyKey), q(o.ItemID), q(o.ItemKey), q(o.PlanDigest), o.GraphRevision, q(o.SpecSHA256), q(o.ResolvedBaseDigest), q(o.EventID), o.ExpectedRev, q(o.IdempotencyKey)))
+	if err != nil {
+		return OrderResult{}, err
+	}
+	p := strings.Split(out, "\t")
+	if len(p) < 4 {
+		return OrderResult{}, fmt.Errorf("bad order response %q", out)
+	}
+	got, err := s.GetOrder(ctx, o.IdempotencyKey)
+	if err != nil {
+		return OrderResult{}, err
+	}
+	if got.SpecSHA256 != o.SpecSHA256 {
+		return OrderResult{}, ErrDigestConflict
+	}
+	if got.OperationID != o.OperationID || got.ItemID != o.ItemID || got.ItemKey != o.ItemKey || got.PlanDigest != o.PlanDigest || got.GraphRevision != o.GraphRevision || got.ResolvedBaseDigest != o.ResolvedBaseDigest {
+		return OrderResult{}, ErrOrderConflict
+	}
+	return OrderResult{Inserted: p[0] == "t", Idempotent: p[0] == "f", OperationID: got.OperationID, SubmissionState: got.SubmissionState, WorkID: got.WorkID}, nil
+}
+func (s *Store) GetOrder(ctx context.Context, key string) (Order, error) {
+	out, err := s.psql(ctx, `SELECT operation_id,idempotency_key,item_id,item_key,plan_digest,graph_revision,spec_sha256,resolved_base_digest,event_id,expected_revision,submission_state,work_id FROM governance_orders WHERE idempotency_key=`+q(key))
+	if err != nil {
+		return Order{}, err
+	}
+	p := strings.Split(out, "\t")
+	if len(p) < 12 {
+		return Order{}, errors.New("order not found")
+	}
+	gr, _ := strconv.ParseInt(p[5], 10, 64)
+	ev, _ := strconv.ParseInt(p[9], 10, 64)
+	return Order{OperationID: p[0], IdempotencyKey: p[1], ItemID: p[2], ItemKey: p[3], PlanDigest: p[4], GraphRevision: gr, SpecSHA256: p[6], ResolvedBaseDigest: p[7], EventID: p[8], ExpectedRev: ev, SubmissionState: p[10], WorkID: p[11]}, nil
+}
+func (s *Store) CountOrders(ctx context.Context, key string) (int, error) {
+	out, err := s.psql(ctx, "SELECT count(*) FROM governance_orders WHERE idempotency_key="+q(key)+" OR idempotency_key LIKE '%::"+strings.ReplaceAll(key, "'", "''")+"'")
+	if err != nil {
+		return 0, err
+	}
+	return strconv.Atoi(out)
+}
+func (s *Store) SetOrderState(ctx context.Context, key, state, work string) error {
+	_, err := s.psql(ctx, fmt.Sprintf("UPDATE governance_orders SET submission_state=%s,work_id=%s WHERE idempotency_key=%s", q(state), q(work), q(key)))
+	return err
+}
+func (s *Store) PendingOrders(ctx context.Context) ([]Order, error) {
+	out, err := s.psql(ctx, `SELECT idempotency_key FROM governance_orders WHERE submission_state IN ('saved','transport_queued') ORDER BY created_at,idempotency_key`)
+	if err != nil {
+		return nil, err
+	}
+	var result []Order
+	for _, line := range strings.Split(out, "\n") {
+		if line == "" {
+			continue
+		}
+		o, err := s.GetOrder(ctx, line)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, o)
+	}
+	return result, nil
+}
+func (s *Store) OrdersForState(ctx context.Context, state string) ([]Order, error) {
+	out, err := s.psql(ctx, `SELECT idempotency_key FROM governance_orders WHERE submission_state=`+q(state)+` ORDER BY idempotency_key`)
+	if err != nil {
+		return nil, err
+	}
+	var result []Order
+	for _, line := range strings.Split(out, "\n") {
+		if line == "" {
+			continue
+		}
+		o, err := s.GetOrder(ctx, line)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, o)
+	}
+	return result, nil
+}
+
+// Results.
+type Result struct {
+	ReceiptID, OperationID, ItemID, WorkID, ResultID, Digest, EndState, EventID string
+	ProofSatisfied                                                              bool
+	ExpectedRev                                                                 int64
+}
+type ResultRow struct{ Inserted, Idempotent, ProofSatisfied bool }
+
+func (s *Store) SaveResult(ctx context.Context, r Result) (ResultRow, error) {
+	out, err := s.psql(ctx, fmt.Sprintf(`WITH ins AS (INSERT INTO governance_results(receipt_id,operation_id,item_id,work_id,result_id,digest,end_state,proof_satisfied,event_id,expected_revision) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%d) ON CONFLICT DO NOTHING RETURNING true inserted) SELECT inserted FROM ins UNION ALL SELECT false WHERE NOT EXISTS (SELECT 1 FROM ins);`, q(r.ReceiptID), q(r.OperationID), q(r.ItemID), q(r.WorkID), q(r.ResultID), q(r.Digest), q(r.EndState), b(r.ProofSatisfied), q(r.EventID), r.ExpectedRev))
+	if err != nil {
+		return ResultRow{}, err
+	}
+	row, err := s.psql(ctx, `SELECT operation_id,item_id,work_id,result_id,digest,end_state,proof_satisfied FROM governance_results WHERE receipt_id=`+q(r.ReceiptID))
+	if err != nil {
+		return ResultRow{}, err
+	}
+	p := strings.Split(row, "\t")
+	if len(p) < 7 {
+		return ResultRow{}, errors.New("result not found")
+	}
+	if p[0] != r.OperationID || p[1] != r.ItemID || p[2] != r.WorkID || p[3] != r.ResultID || p[4] != r.Digest || p[5] != r.EndState {
+		return ResultRow{}, ErrResultConflict
+	}
+	return ResultRow{Inserted: out == "t", Idempotent: out == "f", ProofSatisfied: p[6] == "t"}, nil
+}
+func (s *Store) ResultIDsByItem(ctx context.Context, aggregate string) (map[string][]string, error) {
+	out, err := s.psql(ctx, `SELECT item_id,result_id FROM governance_results WHERE event_id LIKE '%::result-event-%' ORDER BY item_id`)
+	if err != nil {
+		return nil, err
+	}
+	m := map[string][]string{}
+	for _, line := range strings.Split(out, "\n") {
+		if line == "" {
+			continue
+		}
+		p := strings.Split(line, "\t")
+		if len(p) == 2 {
+			m[p[0]] = append(m[p[0]], p[1])
+		}
+	}
+	return m, nil
+}
+func (s *Store) ResultSaveCount(ctx context.Context, aggregate, item string) (int, error) {
+	out, err := s.psql(ctx, `SELECT count(*) FROM governance_results WHERE item_id=`+q(item))
+	if err != nil {
+		return 0, err
+	}
+	return strconv.Atoi(out)
+}
+func (s *Store) RecordAck(ctx context.Context, aggregate, item, receipt string) error {
+	_, err := s.psql(ctx, `WITH saved AS (SELECT saved_at FROM governance_results WHERE item_id=`+q(item)+` ORDER BY saved_at LIMIT 1) INSERT INTO governance_receipt_acks(aggregate_id,item_id,receipt_id,result_saved_at) SELECT `+q(aggregate)+`,`+q(item)+`,`+q(receipt)+`,saved_at FROM saved ON CONFLICT DO NOTHING`)
+	return err
+}
+func (s *Store) RecordResultSaveEvent(ctx context.Context, aggregate, item, receipt string) error {
+	_, err := s.psql(ctx, `INSERT INTO governance_result_saves(aggregate_id,item_id,receipt_id) VALUES (`+q(aggregate)+`,`+q(item)+`,`+q(receipt)+`)`)
+	return err
+}
+func (s *Store) AckCommittedAfterResult(ctx context.Context, aggregate, item string) (bool, error) {
+	out, err := s.psql(ctx, `SELECT EXISTS(SELECT 1 FROM governance_receipt_acks a JOIN governance_results r ON r.item_id=a.item_id WHERE a.aggregate_id=`+q(aggregate)+` AND a.item_id=`+q(item)+` AND a.acked_at>=r.saved_at)`)
+	return out == "t", err
+}
+
+// Atomic projection transitions and duties.
+type Duty struct {
+	DutyID, OperationID, Kind, Owner, StableKey string
+	AvailableAt                                 time.Time
+}
+type Transition struct {
+	EventID, AggregateID, Decision, ContentDigest string
+	Sequence, ExpectedRevision                    int64
+	FactKey                                       string
+	Fact                                          []byte
+	NextDuty                                      *Duty
+	Waiting                                       bool
+}
+type TransitionResult struct{ Replay bool }
+
+func (s *Store) ApplyTransition(ctx context.Context, t Transition) (TransitionResult, error) {
+	factVal := "NULL"
+	if t.FactKey != "" {
+		factVal = q(string(t.Fact)) + "::jsonb"
+	}
+	statements := `BEGIN; SELECT pg_advisory_xact_lock(hashtext(` + q(t.AggregateID) + `)); DO $do$ DECLARE n bigint; BEGIN SELECT revision INTO n FROM governance_aggregate_revisions WHERE aggregate_id=` + q(t.AggregateID) + `; IF COALESCE(n,0) <> ` + strconv.FormatInt(t.ExpectedRevision, 10) + ` THEN RAISE EXCEPTION 'governance_revision_conflict'; END IF; END $do$; INSERT INTO governance_transitions(event_id,aggregate_id,expected_revision,decision,content_digest,sequence,waiting) VALUES (` + q(t.EventID) + `,` + q(t.AggregateID) + `,` + strconv.FormatInt(t.ExpectedRevision, 10) + `,` + q(t.Decision) + `,` + q(t.ContentDigest) + `,` + strconv.FormatInt(t.Sequence, 10) + `,` + b(t.Waiting) + `) ON CONFLICT DO NOTHING;`
+	statements += fmt.Sprintf(` INSERT INTO governance_aggregate_revisions(aggregate_id,revision) VALUES (%s,%d) ON CONFLICT (aggregate_id) DO UPDATE SET revision=EXCLUDED.revision WHERE governance_aggregate_revisions.revision=EXCLUDED.revision-1;`, q(t.AggregateID), t.ExpectedRevision+1)
+	if t.FactKey != "" {
+		statements += fmt.Sprintf(` INSERT INTO governance_facts(aggregate_id,fact_key,fact) VALUES (%s,%s,%s) ON CONFLICT(aggregate_id,fact_key) DO NOTHING;`, q(t.AggregateID), q(t.FactKey), factVal)
+	}
+	if t.NextDuty != nil {
+		statements += fmt.Sprintf(` INSERT INTO governance_duties(duty_id,aggregate_id,operation_id,kind,available_at,owner,stable_key) VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(duty_id) DO NOTHING;`, q(t.NextDuty.DutyID), q(t.AggregateID), q(t.NextDuty.OperationID), q(t.NextDuty.Kind), q(t.NextDuty.AvailableAt.Format(time.RFC3339Nano)), q(t.NextDuty.Owner), q(t.NextDuty.StableKey))
+	}
+	statements += `COMMIT;`
+	// Replays must be accepted before stale revision checks. Read the durable event first.
+	out, _ := s.psql(ctx, `SELECT aggregate_id,expected_revision FROM governance_transitions WHERE event_id=`+q(t.EventID))
+	if out != "" {
+		return TransitionResult{Replay: true}, nil
+	}
+	if _, err := s.psql(ctx, statements); err != nil {
+		if strings.Contains(err.Error(), "governance_revision_conflict") {
+			return TransitionResult{}, ErrRevisionConflict
+		}
+		return TransitionResult{}, err
+	}
+	return TransitionResult{}, nil
+}
+func (s *Store) ReadProjection(ctx context.Context, aggregate string) (map[string][]byte, []Duty, error) {
+	facts := map[string][]byte{}
+	fo, err := s.psql(ctx, `SELECT fact_key,fact::text FROM governance_facts WHERE aggregate_id=`+q(aggregate))
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, line := range strings.Split(fo, "\n") {
+		if line == "" {
+			continue
+		}
+		p := strings.SplitN(line, "\t", 2)
+		facts[p[0]] = []byte(p[1])
+	}
+	do, err := s.psql(ctx, `SELECT duty_id,operation_id,kind,available_at::text FROM governance_duties WHERE aggregate_id=`+q(aggregate)+` AND NOT closed ORDER BY duty_id`)
+	if err != nil {
+		return nil, nil, err
+	}
+	var ds []Duty
+	for _, line := range strings.Split(do, "\n") {
+		if line == "" {
+			continue
+		}
+		p := strings.Split(line, "\t")
+		tm, _ := time.Parse(time.RFC3339, p[3])
+		ds = append(ds, Duty{DutyID: p[0], OperationID: p[1], Kind: p[2], AvailableAt: tm})
+	}
+	return facts, ds, nil
+}
+func (s *Store) CloseDuty(ctx context.Context, id string) error {
+	_, err := s.psql(ctx, `UPDATE governance_duties SET closed=true WHERE duty_id=`+q(id))
+	return err
+}

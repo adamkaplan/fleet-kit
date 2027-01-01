@@ -147,6 +147,12 @@ private def failedPreviousOperation (inp : ClaimInput) : Bool :=
 private def claimRetryCheck (inp : ClaimInput) : Except String Unit :=
   if !(inp.failures.all (failureMatchesOperation inp.operation)) then
     .error "failure_operation_mismatch"
+  else if inp.completionFacts.any (fun fact => fact.operationResults.any fun op =>
+      retryIdentity op.key == retryIdentity inp.operation &&
+      inp.operation.runningNumber > 1 && op.key.runningNumber < inp.operation.runningNumber - 1 && op.state == .failed &&
+      !(inp.failures.any fun failure => failureMatchesOperation inp.operation failure &&
+        failure.runningNumber == op.key.runningNumber)) then
+    .error "missing_failure_fact"
   else if !(inp.failures.all fun f => f.runningNumber < inp.operation.runningNumber) then
     .error "failure_operation_order_invalid"
   else if inp.temporaryPlatformFault &&
@@ -638,7 +644,67 @@ theorem granted_claim_has_no_other_active_operation (inp : ClaimInput)
       simpa [claimHasOtherActiveOperation] using hother
     exact hsafety f hf hitem op hop hactive
 
--- ---- 4. Open Duties Close by Duty Id ----
+-- ---- 4. Ordered source events ----
+
+structure AppliedStreamEvent where
+  sequence : Nat
+  contentDigest : String
+  storedAnswer : String
+  deriving DecidableEq, Repr
+
+inductive EventDecisionClass where
+  | applied
+  | storedAnswer
+  | waiting
+  | refused
+  deriving DecidableEq, Repr
+
+structure EventDecision where
+  decision : EventDecisionClass
+  errorCode : String
+  lastApplied : Nat
+  nextSequence : Nat
+  storedAnswer : String
+  deriving DecidableEq, Repr
+
+/-- The single ordering rule for one initiative/source stream.  In particular a gap is
+    persisted as waiting, and no later event can advance the cursor. -/
+def decideOrderedEvent (lastApplied : Nat) (sequence : Nat) (contentDigest : String)
+    (known : List AppliedStreamEvent) : EventDecision :=
+  if sequence <= lastApplied then
+    match known.find? (fun e => e.sequence == sequence) with
+    | none => { decision := .refused, errorCode := "event_not_found", lastApplied,
+                nextSequence := lastApplied + 1, storedAnswer := "" }
+    | some e =>
+        if e.contentDigest == contentDigest then
+          { decision := .storedAnswer, errorCode := "", lastApplied,
+            nextSequence := lastApplied + 1, storedAnswer := e.storedAnswer }
+        else
+          { decision := .refused, errorCode := "event_conflict", lastApplied,
+            nextSequence := lastApplied + 1, storedAnswer := "" }
+  else if sequence == lastApplied + 1 then
+    { decision := .applied, errorCode := "", lastApplied := sequence,
+      nextSequence := sequence + 1, storedAnswer := "" }
+  else
+    { decision := .waiting, errorCode := "event_gap", lastApplied,
+      nextSequence := lastApplied + 1, storedAnswer := "" }
+
+/-- The cursor advances by exactly one and a gap cannot be invented. -/
+theorem ordered_event_never_skips (last sequence : Nat) (digest : String) (known : List AppliedStreamEvent)
+    (h : sequence > last + 1) :
+    (decideOrderedEvent last sequence digest known).decision = .waiting ∧
+    (decideOrderedEvent last sequence digest known).lastApplied = last ∧
+    (decideOrderedEvent last sequence digest known).nextSequence = last + 1 := by
+  unfold decideOrderedEvent
+  simp [Nat.not_le_of_gt (Nat.lt_trans (Nat.lt_succ_self last) h), Nat.ne_of_gt h]
+
+example : (decideOrderedEvent 3 5 "choice" []).decision = .waiting := by rfl
+example : (decideOrderedEvent 4 5 "choice" []).decision = .applied := by rfl
+example : (decideOrderedEvent 3 3 "different"
+    [{ sequence := 3, contentDigest := "original", storedAnswer := "refused" }]).errorCode =
+    "event_conflict" := by rfl
+
+-- ---- 5. Open Duties Close by Duty Id ----
 
 inductive DutyKind where
   | dispatchOrder

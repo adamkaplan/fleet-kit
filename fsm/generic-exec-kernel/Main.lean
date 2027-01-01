@@ -52,6 +52,7 @@ private def helloJson : Json :=
       Json.str "gov.step_dispatch",
       Json.str "gov.step_result_ack",
       Json.str "gov.step_duties",
+      Json.str "gov.step_event",
       Json.str "gov.step_settle",
       Json.str "gov.step_retry",
       Json.str "gov.step_disposition",
@@ -1518,6 +1519,29 @@ private def handleGovStepDuties (p : Json) : Except String Json := do
   let surviving := (survivingOpenDuties duties closedDutyIds).map (fun d => Json.str d.dutyId)
   pure (Json.mkObj [("surviving_duty_ids", Json.arr surviving.toArray)])
 
+private def handleGovStepEvent (p : Json) : Except String Json := do
+  let knownRaw ← match p.getObjVal? "known_events" with
+    | .ok (.arr xs) => pure xs
+    | _ => throw "known_events must be an array"
+  let known ← knownRaw.toList.mapM fun e => do
+    pure {
+    sequence := ← e.getObjValAs? Nat "sequence"
+    contentDigest := ← e.getObjValAs? String "content_digest"
+    storedAnswer := ← e.getObjValAs? String "stored_answer"
+  }
+  let dec := decideOrderedEvent
+    (← p.getObjValAs? Nat "last_applied")
+    (← p.getObjValAs? Nat "sequence")
+    (← p.getObjValAs? String "content_digest") known
+  let word := match dec.decision with
+    | .applied => "applied"
+    | .storedAnswer => "stored_answer"
+    | .waiting => "waiting"
+    | .refused => "refused"
+  pure (Json.mkObj [("decision", Json.str word), ("error_code", Json.str dec.errorCode),
+    ("last_applied", Json.num dec.lastApplied), ("next_sequence", Json.num dec.nextSequence),
+    ("stored_answer", Json.str dec.storedAnswer)])
+
 private def dispatchMethod (method : String) (params : Json) : Except String Json :=
   if method == "exec.admit" then handleAdmit params
   else if method == "exec.admission_step" then handleAdmissionStep params
@@ -1540,6 +1564,7 @@ private def dispatchMethod (method : String) (params : Json) : Except String Jso
   else if method == "gov.step_dispatch" then handleGovStepDispatch params
   else if method == "gov.step_result_ack" then handleGovStepResultAck params
   else if method == "gov.step_duties" then handleGovStepDuties params
+  else if method == "gov.step_event" then handleGovStepEvent params
   else if method == "gov.step_settle" then handleGovCompletionStep "settle" params
   else if method == "gov.step_retry" then handleGovCompletionStep "retry" params
   else if method == "gov.step_disposition" then handleGovCompletionStep "disposition" params
@@ -1572,6 +1597,7 @@ private def handleLine (line : String) : Json × Bool :=
                   method == "gov.validate_graph" || method == "gov.ready_and_choose" ||
                   method == "gov.step_claim" || method == "gov.step_dispatch" ||
                   method == "gov.step_result_ack" || method == "gov.step_duties" ||
+                  method == "gov.step_event" ||
                   method == "gov.step_settle" || method == "gov.step_retry" ||
                   method == "gov.step_disposition" || method == "gov.step_block" ||
                   method == "gov.step_ready" ||

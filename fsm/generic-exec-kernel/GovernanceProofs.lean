@@ -346,6 +346,16 @@ theorem different_typed_previous_failure_allows_next_repair :
     (decideClaim (retryClaimInput 3 [1, 2] [failureXA 1, failureYA 2]
       (some (failureYA 2)))).granted = true := rfl
 
+theorem earlier_failed_fact_cannot_be_omitted_from_history :
+    (decideClaim (retryClaimInput 3 [1, 2] [failureYA 2]
+      (some (failureYA 2)))).errorCode = "missing_failure_fact" := rfl
+
+example : (decideClaim (retryClaimInput 3 [1, 2] [failureXA 1, failureYA 2]
+    (some (failureYA 2)))).granted = true := by rfl
+
+example : (decideClaim (retryClaimInput 2 [1] [failureXA 1]
+    (some (failureXA 1)))).granted = true := by rfl
+
 theorem explicit_null_cannot_omit_required_next_failure :
     (decideClaim (retryClaimInput 2 [1] [failureXA 1] none)).errorCode =
       "missing_next_failure" := rfl
