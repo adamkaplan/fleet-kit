@@ -50,7 +50,7 @@ Replace these with your environment values before running any command:
 
    Stop if the two hashes do not match.
 
-3. Build and push the reproducible `linux/amd64` ACA image using `cloud/switchboard/Dockerfile.aca` (compiles the Lean 4.36.0 `fleet-receiver-kernel`, replays all 17 golden vectors, and bakes `/run/home/app/CODE_SHA` and `/run/home/app/provenance.json`):
+3. Build and push the reproducible `linux/amd64` ACA image using `cloud/switchboard/Dockerfile.aca` (compiles the Lean 4.37.0 `fleet-receiver-kernel`, replays all 17 golden vectors, and bakes `/run/home/app/CODE_SHA` and `/run/home/app/provenance.json`):
 
    ```sh
    docker build --platform=linux/amd64 \

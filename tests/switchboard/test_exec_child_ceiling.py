@@ -6,7 +6,7 @@ Verifies:
      omitted when `delegatable_roles` is absent or empty so today's rule applies).
   3. Strict `codec.validate_workspec` / `validate_child_ceiling` accepting valid `child_ceiling` and rejecting odd/unknown fields,
      invalid enums, bad `landing_destinations`, and `child_ceiling` when `delegation.allowed=false`.
-  4. Compiled Lean 4.36.0 `exec.admit`: read-only caretaker with `child_ceiling` admitted; holder's own runtime authority stays
+  4. Compiled Lean 4.37.0 `exec.admit`: read-only caretaker with `child_ceiling` admitted; holder's own runtime authority stays
      read-only; delegated `coder` child admitted against parent's `child_ceiling`; widening any field or delegating without
      `delegation.allowed=true` refused fail-closed; shared `tests/fixtures/child_ceiling_vectors.json` hash parity.
 """

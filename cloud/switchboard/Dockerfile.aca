@@ -1,9 +1,9 @@
-# Reproducible ACA cloud-switchboard receiver image with compiled Lean 4.36.0 policy kernel.
+# Reproducible ACA cloud-switchboard receiver image with compiled Lean 4.37.0 policy kernel.
 # Build context is the repository root:
 #   docker build --platform=linux/amd64 --build-arg GIT_COMMIT=<sha> -f cloud/switchboard/Dockerfile.aca .
 FROM --platform=linux/amd64 ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18 AS kernel-build
-ARG LEAN_VERSION=4.36.0
-ARG LEAN_SHA256=2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb
+ARG LEAN_VERSION=4.37.0
+ARG LEAN_SHA256=7b808df6098591a7f3ce1d473e7a6d55043683fc9fb35242db744ce871f25a43
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl zstd tar \
  && rm -rf /var/lib/apt/lists/* \
