@@ -38,8 +38,11 @@ structure MandateRecord where
   tenantId : String
   environment : String
   goalRev : String
+  planRev : String := ""
   criteriaRev : String
   deliveryRev : String
+  hasChildCeiling : Bool := false
+  childCeiling : ChildCeiling := defaultChildCeiling
   deliverableKind : DeliverableKind
   grantedApproveActor : String
   grantedCommissionActor : String
@@ -134,6 +137,8 @@ structure MandateCommissionInput where
   requestedBriefBytes : Nat
   requestedDelegDepth : Nat
   requestedDelegChildren : Nat
+  hasChildCeiling : Bool := false
+  childCeiling : ChildCeiling := defaultChildCeiling
   base : CommissionCheckInput
   deriving DecidableEq, Repr
 
@@ -164,7 +169,10 @@ def ceilingPermitsRequest (rec : MandateRecord) (inp : MandateCommissionInput) :
   (!inp.base.delegationEnabled ||
     (rec.ceiling.delegationAllowed &&
      inp.requestedDelegDepth <= rec.ceiling.remainingDepth &&
-     inp.requestedDelegChildren <= rec.ceiling.remainingChildren))
+     inp.requestedDelegChildren <= rec.ceiling.remainingChildren &&
+     inp.hasChildCeiling == rec.hasChildCeiling &&
+     childCeilingFits inp.childCeiling rec.childCeiling &&
+     allIn inp.childCeiling.landingDestinations rec.allowedLandingDestinations))
 
 def refuseMandate (code : String) : MandateCommissionDecision :=
   { eligible := false, mandateId := "", grantVersion := 0, errorCode := code }
@@ -189,7 +197,8 @@ def decideMandateCommission (inp : MandateCommissionInput) : MandateCommissionDe
         refuseMandate "goal_revision_mismatch"
       else if inp.base.deliverableKind != rec.deliverableKind then
         refuseMandate "deliverable_kind_mismatch"
-      else if inp.base.approvedCriteriaRev != rec.criteriaRev ||
+      else if inp.base.approvedPlanRev != rec.planRev ||
+              inp.base.approvedCriteriaRev != rec.criteriaRev ||
               inp.base.approvedDeliverableRev != rec.deliveryRev then
         refuseMandate "mandate_revision_mismatch"
       else if inp.base.deliverableKind == .requiredLandedCode &&
@@ -693,6 +702,7 @@ private def sampleRecord (ver : Nat) : MandateRecord := {
   tenantId := "tenant-1"
   environment := "staging"
   goalRev := "goal-r1"
+  planRev := "plan-r1"
   criteriaRev := "crit-r1"
   deliveryRev := "deliv-r1"
   deliverableKind := .requiredLandedCode
@@ -806,12 +816,12 @@ theorem counterexample_7b_wrong_tenant_refused :
     decideMandateCommission { sampleInput with requestedTenantId := "tenant-other" } =
       refuseMandate "mandate_ceiling_exceeded" := rfl
 
-/-- Witness: Changing `planRev` (with matching `approvedPlanRev` and `assessedPlanRev`) remains
-    eligible under the same owner approval (plan revision is per-commission, not baked into the approval). -/
-theorem witness_plan_rev_change_permitted_under_same_approval :
+/-- Changing `planRev` (even with matching approved and assessed revisions) cannot
+    replace the plan revision in the issued mandate. -/
+theorem counterexample_8_plan_rev_change_refused_by_approved_order :
     decideMandateCommission {
       sampleInput with
       base := { sampleBase with requestedPlanRev := "plan-r2", approvedPlanRev := "plan-r2", assessedPlanRev := "plan-r2" }
-    } = { eligible := true, mandateId := "mnd-example-1", grantVersion := 1, errorCode := "" } := rfl
+    } = refuseMandate "mandate_revision_mismatch" := rfl
 
 end MandateGovernance

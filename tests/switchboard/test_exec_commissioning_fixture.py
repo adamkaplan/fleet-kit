@@ -1707,7 +1707,7 @@ class TestExecCommissioningFixture(Base):
         for rname, depth, children in (("deleg-two", 2, 2), ("deleg-one", 1, 1)):
             r = json.loads(json.dumps(base_cat["roles"]["policy-auditor"]))
             r["client_label"] = rname
-            r["authority"]["delegation"] = {"allowed": True, "max_depth": depth, "max_children": children, "delegatable_roles": ["policy-auditor"]}
+            r["authority"]["delegation"] = {"allowed": True, "max_depth": depth, "max_children": children, "delegatable_roles": ["coder"]}
             deleg_cat["roles"][rname] = r
         cat_path = self.state / "deleg-role-catalog.json"
         cat_path.write_text(json.dumps(deleg_cat), encoding="utf-8")
@@ -1728,7 +1728,12 @@ class TestExecCommissioningFixture(Base):
                 "min_proof_requirement": "turn_evidence", "deadline_epoch_s": 2000000000,
                 "remaining_timeout_seconds": 3600, "remaining_seats": 1, "max_inflight": 1, "current_inflight": 0, "max_brief_bytes": 65536,
             },
-            "allowed_repos": [REPO_NAME], "allowed_source_refs": ["main"], "allowed_landing_destinations": [],
+            "allowed_repos": [REPO_NAME], "allowed_source_refs": ["main"], "allowed_landing_destinations": ["refs/heads/main"],
+            "child_ceiling": {
+                "effect_class": "land_gated", "repo_access": "write", "landing_policy": "main_gated",
+                "allowed_landing_destinations": ["refs/heads/main"], "preview_access": "none",
+                "egress_profile": "standard", "github_api_access": "none",
+            },
         }
         ts_p = "2026-12-25T06:30:00Z"
         asmt_p = {
@@ -1787,13 +1792,21 @@ class TestExecCommissioningFixture(Base):
 
                 # 1c) CW_FLOOR_DELEGATION_SUPPORTED=1, REAL built spec asking depth=1/children=1 vs ceiling=1 -> eligible, message sent!
                 tr_ok = _SyntheticQueueBlobTransport()
-                rc_ok = self._launch_outer(
-                    self._args(name="w-deleg-ok", role="deleg-one", issue=584, reports_to="lead-ops", no_child_landing=True),
-                    facts_provider=None,
-                    transport=tr_ok,
-                )
+                args_ok = self._args(name="w-deleg-ok", role="deleg-one", issue=584, reports_to="lead-ops")
+                args_ok.child_landing_destinations = ["refs/heads/main"]
+                rc_ok = self._launch_outer(args_ok, facts_provider=None, transport=tr_ok)
                 self.assertEqual(rc_ok, self.cf.D["H"]["EXIT_OK"])
                 self.assertEqual(len(tr_ok.queue_posts), 1)
+
+                # Only the child landing destination changes: the approved child ceiling
+                # refuses it before Floor receives even one submission.
+                tr_rogue = _SyntheticQueueBlobTransport()
+                args_rogue = self._args(name="w-deleg-rogue", role="deleg-one", issue=584, reports_to="lead-ops")
+                args_rogue.child_landing_destinations = ["refs/heads/other"]
+                with self.assertRaises(self.cf.D["Refusal"]) as cm_rogue:
+                    self._launch_outer(args_rogue, facts_provider=None, transport=tr_rogue)
+                self.assertIn("mandate_ceiling_exceeded", str(cm_rogue.exception))
+                self.assertEqual(tr_rogue.queue_posts, [])
         finally:
             os.environ.clear()
             os.environ.update(orig_env)

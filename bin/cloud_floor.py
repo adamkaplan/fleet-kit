@@ -1573,6 +1573,8 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
                     "requested_deleg_children": int(deleg.get("max_children") or 0),
                     "base": base_params,
                 }
+                if isinstance(deleg.get("child_ceiling"), dict):
+                    m_params["child_ceiling"] = dict(deleg["child_ceiling"])
                 last_mandate_params[0] = m_params
                 return decide_mandate_commission(m_params)
             return decide_commission_check(base_params)
@@ -1948,6 +1950,16 @@ def launch_floor(args, runner, now, reserve, repo, branch, inner):
     engine, state, config = D["H"]["build_engine"](runner, now, "cli")
     opted_in, opt_mid, opt_ver, opt_repo = _resolve_launch_mandate_optin(args, env_of())
     mandate_optin = {"mandate_id": opt_mid, "grant_version": opt_ver, "mandate_repo": opt_repo, "mandate_issue": int(getattr(args, "issue", None) or 0)} if opted_in else None
+    mandate_required = (env_of().get("CW_FLOOR_REQUIRE_MANDATE") or "").strip().lower() in ("1", "true", "yes") or bool(mandate_optin)
+    if (
+        COMMISSION_FACTS_PROVIDER is None
+        and mandate_required
+        and getattr(args, "brief_file", None) is not None
+        and not (brief_from_issue or snapshot_issue)
+    ):
+        raise D["Refusal"](
+            "refused: mandate launches require --brief-from-issue or --snapshot-issue so the approved issue body determines the exact brief; nothing was sent"
+        )
     prefetched_raw_facts = None
     snapshot_meta = None
     if brief_from_issue:
