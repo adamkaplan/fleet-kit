@@ -2,6 +2,7 @@ import Lean.Data.Json
 import GenericExecKernel
 import MandateGovernance
 import GovernanceGraph
+import GovernanceCompletion
 import GovernanceStep
 import GovernanceProofs
 
@@ -15,7 +16,7 @@ import GovernanceProofs
       - `exec.delivery_ack`
     Also supports `--version` and `--replay <vectors.json>`. -/
 
-open Lean GenericExecKernel MandateGovernance GovernanceGraph GovernanceStep
+open Lean GenericExecKernel MandateGovernance GovernanceGraph GovernanceCompletion GovernanceStep VbmWork
 
 private def okResp (id : Json) (r : Json) : Json :=
   Json.mkObj [("jsonrpc", Json.str "2.0"), ("id", id), ("result", r)]
@@ -50,7 +51,8 @@ private def helloJson : Json :=
       Json.str "gov.step_claim",
       Json.str "gov.step_dispatch",
       Json.str "gov.step_result_ack",
-      Json.str "gov.step_duties"
+      Json.str "gov.step_duties",
+      Json.str "gov.completion_probe"
     ])
   ]
 
@@ -849,6 +851,153 @@ private def parseResolvedBases (p : Json) : Except String (List ResolvedBase) :=
   | .error _ => throw "missing resolved_bases"
   | _ => throw "resolved_bases must be an array"
 
+private def parseProofKind : String → Except String ProofKind
+  | "landed_code" => pure .landedCode
+  | "judged" => pure .judged
+  | "principal_accepted" => pure .principalAccepted
+  | other => throw s!"invalid proof kind: {other}"
+
+private def parseOperationRole : String → Except String OperationRole
+  | "proposer" => pure .proposer
+  | "assessor" => pure .assessor
+  | "coder" => pure .coder
+  | "repair" => pure .repair
+  | other => throw s!"invalid operation role: {other}"
+
+private def parseOperationKey (j : Json) : Except String OperationKey := do
+  pure {
+    assignment := ← j.getObjValAs? String "assignment"
+    item := ← j.getObjValAs? String "item"
+    itemRevision := ← j.getObjValAs? String "item_revision"
+    role := ← parseOperationRole (← j.getObjValAs? String "role")
+    runningNumber := ← j.getObjValAs? Nat "running_number"
+  }
+
+private def parseOperationFact (j : Json) : Except String OperationFact := do
+  let state ← match ← j.getObjValAs? String "state" with
+    | "active" => pure OperationState.active
+    | "succeeded" => pure OperationState.succeeded
+    | "failed" => pure OperationState.failed
+    | "cancelled" => pure OperationState.cancelled
+    | other => throw s!"invalid operation state: {other}"
+  let outcome ← match ← j.getObjValAs? String "outcome" with
+    | "done" => pure (Outcome.done [])
+    | "done_with_assumptions" => pure (Outcome.doneWithAssumptions ["recorded"] [])
+    | "blocked" =>
+        let kind ← match ← j.getObjValAs? String "outcome_kind" with
+          | "noAccess" => pure Kind.noAccess
+          | "budget" => pure Kind.budget
+          | "runFailed" => pure Kind.runFailed
+          | "missingInput" => pure Kind.missingInput
+          | "noProgress" => pure Kind.noProgress
+          | other => throw s!"invalid outcome kind: {other}"
+        pure (Outcome.blocked kind "recorded reason" [])
+    | "needs_clarification" => pure (Outcome.needsClarification "question" "default" [])
+    | other => throw s!"invalid outcome: {other}"
+  pure {
+    key := ← parseOperationKey (← j.getObjVal? "key")
+    state, workId := (j.getObjValAs? String "work_id").toOption.getD ""
+    resultId := (j.getObjValAs? String "result_id").toOption.getD ""
+    resultDigest := (j.getObjValAs? String "result_digest").toOption.getD ""
+    outcome, landedCommit := (j.getObjValAs? String "landed_commit").toOption.getD ""
+    landingDestination := (j.getObjValAs? String "landing_destination").toOption.getD ""
+  }
+
+private def parseBlockFact (j : Json) : Except String BlockFact := do
+  let kind ← match ← j.getObjValAs? String "kind" with
+    | "noAccess" => pure Kind.noAccess
+    | "budget" => pure Kind.budget
+    | "missingInput" => pure Kind.missingInput
+    | "noProgress" => pure Kind.noProgress
+    | "runFailed" => pure Kind.runFailed
+    | other => throw s!"invalid block kind: {other}"
+  let evidencedWait ← match (j.getObjValAs? String "evidenced_wait").toOption.getD "" with
+    | "upstream_item" => pure (some WaitKind.upstreamItem)
+    | "principal_decision" => pure (some WaitKind.principalDecision)
+    | "" => pure none
+    | other => throw s!"invalid evidenced wait: {other}"
+  pure {
+    kind, reason := ← j.getObjValAs? String "reason"
+    owner := (j.getObjValAs? String "owner").toOption.getD ""
+    wakeEvent := (j.getObjValAs? String "wake_event").toOption.getD ""
+    evidencedWait, claimingActorIsModel := (j.getObjValAs? Bool "claiming_actor_is_model").toOption.getD false
+    backingFactRecorded := (j.getObjValAs? Bool "backing_fact_recorded").toOption.getD false
+    principalDecisionOpen := (j.getObjValAs? Bool "principal_decision_open").toOption.getD false
+    upstreamItemFinished := (j.getObjValAs? Bool "upstream_item_finished").toOption.getD false
+    serviceFailureHistoryRecorded := (j.getObjValAs? Bool "service_failure_history_recorded").toOption.getD false
+  }
+
+private def parseRequiredItemFacts (j : Json) : Except String RequiredItemFacts := do
+  let operationResult ← match j.getObjVal? "operation_result" with
+    | .ok .null => pure none
+    | .ok op => pure (some (← parseOperationFact op))
+    | .error _ => pure none
+  let blocked ← match j.getObjVal? "blocked" with
+    | .ok .null => pure none
+    | .ok b => pure (some (← parseBlockFact b))
+    | .error _ => pure none
+  pure {
+    key := {
+      goal := (j.getObjValAs? String "goal").toOption.getD "g1"
+      commission := (j.getObjValAs? String "commission").toOption.getD
+        ((j.getObjValAs? String "stable_id").toOption.getD "")
+      revision := ← j.getObjValAs? String "revision"
+    }
+    stableId := ← j.getObjValAs? String "stable_id"
+    criteriaDigest := ← j.getObjValAs? String "criteria_digest"
+    proofKind := ← parseProofKind (← j.getObjValAs? String "proof_kind")
+    operationResult, landingDestination := (j.getObjValAs? String "landing_destination").toOption.getD ""
+    currentDestinationContainsCommit := (j.getObjValAs? Bool "current_destination_contains_commit").toOption.getD false
+    requiredChecksPass := (j.getObjValAs? Bool "required_checks_pass").toOption.getD false
+    savedJudgement := (j.getObjValAs? Bool "saved_judgement").toOption.getD false
+    criteriaAnswersComplete := (j.getObjValAs? Bool "criteria_answers_complete").toOption.getD false
+    workActor := (j.getObjValAs? String "work_actor").toOption.getD ""
+    acceptanceActor := (j.getObjValAs? String "acceptance_actor").toOption.getD ""
+    acceptanceItemRevision := (j.getObjValAs? String "acceptance_item_revision").toOption.getD ""
+    acceptanceCriteriaDigest := (j.getObjValAs? String "acceptance_criteria_digest").toOption.getD ""
+    secondReaderRequired := (j.getObjValAs? Bool "second_reader_required").toOption.getD false
+    secondReaderAccepted := (j.getObjValAs? Bool "second_reader_accepted").toOption.getD false
+    principalAcceptance := (j.getObjValAs? Bool "principal_acceptance").toOption.getD false
+    principalAcceptanceActor := (j.getObjValAs? String "principal_acceptance_actor").toOption.getD ""
+    principalAcceptanceItemRevision := (j.getObjValAs? String "principal_acceptance_item_revision").toOption.getD ""
+    principalAcceptanceCriteriaDigest := (j.getObjValAs? String "principal_acceptance_criteria_digest").toOption.getD ""
+    cancelledByAuthority := (j.getObjValAs? Bool "cancelled_by_authority").toOption.getD false
+    blocked := blocked
+  }
+
+private def parseRequiredItemFactsList (j : Json) (field : String) : Except String (List RequiredItemFacts) := do
+  match j.getObjVal? field with
+  | .ok (.arr xs) => xs.toList.mapM parseRequiredItemFacts
+  | .error _ => pure []
+  | _ => throw s!"{field} must be an array"
+
+private def parseOperationFactsList (j : Json) (field : String) : Except String (List OperationFact) := do
+  match j.getObjVal? field with
+  | .ok (.arr xs) => xs.toList.mapM parseOperationFact
+  | .error _ => throw s!"missing {field}"
+  | _ => throw s!"{field} must be an array"
+
+private def dispositionWord : ItemDisposition → String
+  | .satisfied => "satisfied"
+  | .open => "open"
+  | .blocked _ => "blocked"
+  | .cancelled => "cancelled"
+
+private def parseFailureFact (j : Json) : Except String FailureFact := do
+  let cause ← match ← j.getObjValAs? String "cause" with
+    | "execution_failure" => pure TypedCause.executionFailure
+    | "check_failure" => pure TypedCause.checkFailure
+    | "review_failure" => pure TypedCause.reviewFailure
+    | "access_failure" => pure TypedCause.accessFailure
+    | "base_missing" => pure TypedCause.baseMissing
+    | other => throw s!"invalid typed cause: {other}"
+  pure {
+    operationItem := ← j.getObjValAs? String "operation_item"
+    itemRevision := ← j.getObjValAs? String "item_revision"
+    role := ← parseOperationRole (← j.getObjValAs? String "role")
+    cause, evidenceDigest := ← j.getObjValAs? String "evidence_digest"
+  }
+
 private def parseHolderState (j : Json) : Except String HolderState := do
   pure {
     holderId := ← j.getObjValAs? String "holder_id"
@@ -863,14 +1012,24 @@ private def parseActiveHolder (j : Json) : Except String ActiveHolder := do
     generation := ← j.getObjValAs? Nat "generation"
   }
 
-private def parseExistingClaim (j : Json) : Except String ExistingClaim := do
+private def parseExistingClaim (j : Json) (g : PlanGraph) : Except String ExistingClaim := do
+  let itemId ← j.getObjValAs? String "item_id"
+  let item ← match findItem g.items itemId with
+    | some it => pure it
+    | none => throw "unknown claim item"
+  let operation ← match (j.getObjVal? "operation").toOption with
+    | some raw => parseOperationKey raw
+    | none => pure {
+        assignment := g.planDigest, item := itemId, itemRevision := item.key.revision,
+        role := .coder, runningNumber := 1
+      }
   pure {
-    itemId := ← j.getObjValAs? String "item_id"
+    itemId := itemId
     planDigest := ← j.getObjValAs? String "plan_digest"
     graphRevision := ← j.getObjValAs? Nat "graph_revision"
     holderId := ← j.getObjValAs? String "holder_id"
     holderGen := ← j.getObjValAs? Nat "holder_gen"
-    operationId := ← j.getObjValAs? String "operation_id"
+    operation := operation
   }
 
 private def parseChoiceDecisionClass (s : String) : ChoiceDecisionClass :=
@@ -899,7 +1058,20 @@ private def parseSavedOrder (j : Json) : Except String SavedOrder := do
     commission := ← j.getObjValAs? String "commission"
     revision := ← j.getObjValAs? String "revision"
   }
+  let operation ← match (j.getObjVal? "operation").toOption with
+    | some raw => parseOperationKey raw
+    | none =>
+        let planDigest ← j.getObjValAs? String "plan_digest"
+        let itemId ← j.getObjValAs? String "item_id"
+        pure {
+          assignment := planDigest
+          item := itemId
+          itemRevision := itemKey.revision
+          role := .coder
+          runningNumber := 1
+        }
   pure {
+    operation := operation
     operationId := ← j.getObjValAs? String "operation_id"
     idempotencyKey := ← j.getObjValAs? String "idempotency_key"
     itemId := ← j.getObjValAs? String "item_id"
@@ -922,13 +1094,16 @@ private def handleGovReadyAndChoose (p : Json) : Except String Json := do
   let g ← parsePlanGraph (← p.getObjVal? "graph")
   let evs ← parseLandingEvidences p
   let bases ← parseResolvedBases p
-  let termIds ← parseRequiredStrList p "terminal_ids"
+  let facts ← parseRequiredItemFactsList p "completion_facts"
   let claimedIds ← parseRequiredStrList p "claimed_ids"
   let permittedIds ← parseRequiredStrList p "permitted_ids"
   let valid := graphValid g
-  let ready := (readyItems g evs bases termIds claimedIds).map (fun it => Json.str it.id)
-  let chosen := match chooseNextItem g evs bases termIds claimedIds permittedIds with
-    | some it => it.id
+  let terminalIds := terminalIdsFromFacts g facts
+  let ready := (g.items.filter fun it =>
+    !(terminalIds.contains it.id) && !(claimedIds.contains it.id) &&
+    (readyBase g evs bases it).isSome).map (fun it => Json.str it.id)
+  let chosen := match readyAndChooseOnCommonBase g evs bases facts claimedIds permittedIds with
+    | some (it, _) => it.id
     | none => ""
   pure (Json.mkObj [
     ("valid", Json.bool valid),
@@ -938,22 +1113,33 @@ private def handleGovReadyAndChoose (p : Json) : Except String Json := do
 
 private def handleGovStepClaim (p : Json) : Except String Json := do
   let g ← parsePlanGraph (← p.getObjVal? "graph")
+  let itemId ← p.getObjValAs? String "item_id"
+  let itemRevision := ((findItem g.items itemId).map (·.key.revision)).getD ""
+  let operation ← match (p.getObjVal? "operation").toOption with
+    | some raw => parseOperationKey raw
+    | none => pure {
+        assignment := g.planDigest
+        item := itemId
+        itemRevision := itemRevision
+        role := .coder
+        runningNumber := 1
+      }
   let evs ← parseLandingEvidences p
   let bases ← parseResolvedBases p
-  let termIds ← parseRequiredStrList p "terminal_ids"
+  let facts ← parseRequiredItemFactsList p "completion_facts"
   let permittedIds ← parseRequiredStrList p "permitted_ids"
   let existingClaims ← match p.getObjVal? "existing_claims" with
-    | .ok (.arr xs) => xs.toList.mapM parseExistingClaim
+    | .ok (.arr xs) => xs.toList.mapM (parseExistingClaim · g)
     | .error _ => throw "missing existing_claims"
     | _ => throw "existing_claims must be an array"
   let dec := decideClaim {
     graph := g
     evidences := evs
     resolvedBases := bases
-    terminalIds := termIds
+    completionFacts := facts
     permittedIds := permittedIds
     existingClaims := existingClaims
-    itemId := ← p.getObjValAs? String "item_id"
+    itemId := itemId
     expectedGraphRevision := ← p.getObjValAs? Nat "expected_graph_revision"
     expectedPlanDigest := ← p.getObjValAs? String "expected_plan_digest"
     holder := ← parseHolderState (← p.getObjVal? "holder")
@@ -963,6 +1149,7 @@ private def handleGovStepClaim (p : Json) : Except String Json := do
     eventSeq := ← p.getObjValAs? Nat "event_seq"
     lastEventSeq := ← p.getObjValAs? Nat "last_event_seq"
     operationId := ← p.getObjValAs? String "operation_id"
+    operation := operation
   }
   pure (Json.mkObj [
     ("granted", Json.bool dec.granted),
@@ -1009,14 +1196,25 @@ private def dispatchNextStepWord : DispatchNextStep → String
 
 private def handleGovStepDispatch (p : Json) : Except String Json := do
   let g ← parsePlanGraph (← p.getObjVal? "graph")
+  let dispatchItemId ← p.getObjValAs? String "item_id"
+  let dispatchRevision := ((findItem g.items dispatchItemId).map (·.key.revision)).getD ""
+  let operation ← match (p.getObjVal? "operation").toOption with
+    | some raw => parseOperationKey raw
+    | none => pure {
+        assignment := g.planDigest
+        item := dispatchItemId
+        itemRevision := dispatchRevision
+        role := .coder
+        runningNumber := 1
+      }
   let evs ← parseLandingEvidences p
   let bases ← parseResolvedBases p
   let resolvedBase ← parseResolvedBase (← p.getObjVal? "resolved_base")
-  let termIds ← parseRequiredStrList p "terminal_ids"
+  let facts ← parseRequiredItemFactsList p "completion_facts"
   let permittedIds ← parseRequiredStrList p "permitted_ids"
   let existingClaim ← match p.getObjVal? "existing_claim" with
     | .ok .null => pure none
-    | .ok j => pure (some (← parseExistingClaim j))
+    | .ok j => pure (some (← parseExistingClaim j g))
     | .error _ => throw "missing existing_claim"
   let existingOrder ← match p.getObjVal? "existing_order" with
     | .ok .null => pure none
@@ -1028,13 +1226,14 @@ private def handleGovStepDispatch (p : Json) : Except String Json := do
     evidences := evs
     resolvedBases := bases
     resolvedBase := resolvedBase
-    terminalIds := termIds
+    completionFacts := facts
     permittedIds := permittedIds
     existingClaim := existingClaim
     existingOrder := existingOrder
     lastLookup := parseLastLookup (← p.getObjValAs? String "last_lookup")
-    itemId := ← p.getObjValAs? String "item_id"
+    itemId := dispatchItemId
     operationId := ← p.getObjValAs? String "operation_id"
+    operation := operation
     idempotencyKey := ← p.getObjValAs? String "idempotency_key"
     specSha256 := ← p.getObjValAs? String "spec_sha256"
     authorityId := ← p.getObjValAs? String "authority_id"
@@ -1155,6 +1354,88 @@ private def handleGovStepResultAck (p : Json) : Except String Json := do
     ("error_code", Json.str dec.errorCode)
   ])
 
+private def handleGovCompletionProbe (p : Json) : Except String Json := do
+  let operation ← p.getObjValAs? String "operation"
+  match operation with
+  | "settle" =>
+      let g ← parsePlanGraph (← p.getObjVal? "graph")
+      let facts ← parseRequiredItemFactsList p "facts"
+      let stored := (p.getObjValAs? (List String) "stored_acceptance").toOption
+      let dec := settle g { storedAcceptance := stored } {
+        facts := facts
+        caretakerStatement := (p.getObjValAs? String "caretaker_statement").toOption.getD ""
+      }
+      pure (Json.mkObj [
+        ("accepted", Json.bool dec.accepted), ("repeated", Json.bool dec.repeated),
+        ("refused_items", Json.arr (dec.refusedItems.map Json.str).toArray),
+        ("cancelled_items", Json.arr (dec.cancelledItems.map Json.str).toArray),
+        ("error_code", Json.str dec.errorCode)
+      ])
+  | "disposition" =>
+      let f ← parseRequiredItemFacts (← p.getObjVal? "fact")
+      pure (Json.mkObj [("disposition", Json.str (dispositionWord (disposition f)))])
+  | "block" =>
+      let b ← parseBlockFact (← p.getObjVal? "block")
+      pure (Json.mkObj [("valid", Json.bool (blockIsValid b))])
+  | "start_operation" =>
+      let ops ← parseOperationFactsList p "operations"
+      let key ← parseOperationKey (← p.getObjVal? "key")
+      pure (Json.mkObj [
+        ("allowed", Json.bool (canStartOperation ops key)),
+        ("active_writers", Json.num (activeWritersFor ops key.item).length)
+      ])
+  | "retry" =>
+      let failuresJson ← match p.getObjVal? "failures" with
+        | .ok (.arr xs) => xs.toList.mapM parseFailureFact
+        | _ => throw "failures must be an array"
+      let scheduled ← match p.getObjVal? "scheduled_retry_keys" with
+        | .ok (.arr xs) => xs.toList.mapM parseOperationKey
+        | .error _ => pure []
+        | _ => throw "scheduled_retry_keys must be an array"
+      let next ← parseFailureFact (← p.getObjVal? "next_failure")
+      let key ← parseOperationKey (← p.getObjVal? "key")
+      let dec := nextAttemptDecision { failures := failuresJson, scheduledRetryKeys := scheduled }
+        key next (← p.getObjValAs? Bool "temporary_platform_fault")
+        ((p.getObjValAs? Nat "wake_time").toOption.getD 0)
+      pure (Json.mkObj [("decision", Json.str dec.word)])
+  | "ready" =>
+      let g ← parsePlanGraph (← p.getObjVal? "graph")
+      let evs ← parseLandingEvidences p
+      let bases ← parseResolvedBases p
+      let facts ← parseRequiredItemFactsList p "facts"
+      let claimed ← parseStrList p "claimed_ids"
+      let permitted ← parseStrList p "permitted_ids"
+      let selected := readyAndChooseOnCommonBase g evs bases facts claimed permitted
+      match selected with
+      | none => pure (Json.mkObj [("chosen_id", Json.str ""), ("base_tip", Json.str "")])
+      | some (it, base) => pure (Json.mkObj [
+          ("chosen_id", Json.str it.id), ("base_tip", Json.str base.tip)])
+  | "results" =>
+      let ops ← parseOperationFactsList p "operations"
+      let key ← parseOperationKey (← p.getObjVal? "key")
+      let resultId ← p.getObjValAs? String "result_id"
+      let facts ← parseRequiredItemFacts (← p.getObjVal? "fact")
+      pure (Json.mkObj [
+        ("results_kept", Json.num ops.length),
+        ("result_counted", Json.bool (resultAlreadyCounted ops key resultId)),
+        ("delivery_satisfied", Json.bool (successfulWritingResult facts))
+      ])
+  | "order_base" =>
+      let base ← parseResolvedBase (← p.getObjVal? "base")
+      let claim : BoundClaim := {
+        itemId := ← p.getObjValAs? String "item_id"
+        operation := ← parseOperationKey (← p.getObjVal? "operation_key")
+        planDigest := ← p.getObjValAs? String "plan_digest"
+        graphRevision := ← p.getObjValAs? Nat "graph_revision"
+        holderId := ← p.getObjValAs? String "holder_id"
+        holderGeneration := ← p.getObjValAs? Nat "holder_generation"
+        resolvedBase := ← parseResolvedBase (← p.getObjVal? "claim_base")
+      }
+      pure (Json.mkObj [("accepted", Json.bool (orderUsesClaimBase claim base
+        (← p.getObjValAs? String "current_plan_digest")
+        (← p.getObjValAs? Nat "current_graph_revision")))])
+  | other => throw s!"invalid completion operation: {other}"
+
 private def parseDutyKind : String → Except String DutyKind
   | "dispatch_order" => pure .dispatchOrder
   | "reconcile_order" => pure .reconcileOrder
@@ -1207,6 +1488,7 @@ private def dispatchMethod (method : String) (params : Json) : Except String Jso
   else if method == "gov.step_dispatch" then handleGovStepDispatch params
   else if method == "gov.step_result_ack" then handleGovStepResultAck params
   else if method == "gov.step_duties" then handleGovStepDuties params
+  else if method == "gov.completion_probe" then handleGovCompletionProbe params
   else throw s!"unknown method: {method}"
 
 private def handleLine (line : String) : Json × Bool :=
@@ -1231,7 +1513,8 @@ private def handleLine (line : String) : Json × Bool :=
                   method == "exec.caretaker_health_step" ||
                   method == "gov.validate_graph" || method == "gov.ready_and_choose" ||
                   method == "gov.step_claim" || method == "gov.step_dispatch" ||
-                  method == "gov.step_result_ack" || method == "gov.step_duties" then
+                  method == "gov.step_result_ack" || method == "gov.step_duties" ||
+                  method == "gov.completion_probe" then
             match dispatchMethod method params with
             | .ok r => (okResp id r, false)
             | .error e => (errResp id (-32602) "Invalid params" (some e), false)

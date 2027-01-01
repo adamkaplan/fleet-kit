@@ -1,6 +1,7 @@
 import GenericExecKernel
 import MandateGovernance
 import GovernanceGraph
+import GovernanceCompletion
 
 /-!
 # GovernanceStep — Governance Service Transitions
@@ -14,6 +15,7 @@ namespace GovernanceStep
 open GenericExecKernel
 open MandateGovernance
 open GovernanceGraph
+open GovernanceCompletion
 
 /-- Closed typed decision class.  The JSON adapter maps every unknown word to `unknown`;
     only `approved` is accepted.  There is no reserved-word allow/deny list. -/
@@ -68,14 +70,14 @@ structure ExistingClaim where
   graphRevision : Nat
   holderId : String
   holderGen : Nat
-  operationId : String
+  operation : OperationKey
   deriving DecidableEq, Repr
 
 structure ClaimInput where
   graph : PlanGraph
   evidences : List LandingEvidence
   resolvedBases : List ResolvedBase
-  terminalIds : List String
+  completionFacts : List RequiredItemFacts
   permittedIds : List String
   existingClaims : List ExistingClaim
   itemId : String
@@ -88,6 +90,7 @@ structure ClaimInput where
   eventSeq : Nat
   lastEventSeq : Nat
   operationId : String
+  operation : OperationKey
   deriving DecidableEq, Repr
 
 structure ClaimDecision where
@@ -145,7 +148,8 @@ def decideClaim (inp : ClaimInput) : ClaimDecision :=
               match findItem inp.graph.items inp.itemId with
               | none => refuseClaim "unknown_item"
               | some it =>
-                  if inp.operationId != it.operationId then
+                  if inp.operation.item != it.id || inp.operation.itemRevision != it.key.revision ||
+                      !inp.operation.role.writes then
                     refuseClaim "operation_mismatch"
                   else if !inp.permittedIds.contains it.id then
                     refuseClaim "choice_not_permitted"
@@ -153,8 +157,8 @@ def decideClaim (inp : ClaimInput) : ClaimDecision :=
                     let same := matchingClaims inp.existingClaims it.id
                     match same with
                     | [] =>
-                        let claimedIds := inp.existingClaims.map (·.itemId)
-                        if !isItemReady inp.graph inp.evidences inp.resolvedBases inp.terminalIds claimedIds it then
+                        if (bindClaim inp.graph inp.evidences inp.resolvedBases inp.completionFacts it
+                            inp.operation inp.holder.holderId inp.holder.generation).isNone then
                           refuseClaim "item_not_ready"
                         else
                           permitClaim inp false
@@ -163,11 +167,11 @@ def decideClaim (inp : ClaimInput) : ClaimDecision :=
                           refuseClaim "duplicate_claim_state"
                         else if old.planDigest != inp.graph.planDigest || old.graphRevision != inp.graph.graphRevision then
                           refuseClaim "claim_plan_conflict"
-                        else if old.operationId != inp.operationId then
+                        else if old.operation != inp.operation then
                           refuseClaim "claim_operation_conflict"
                         else if old.holderGen < inp.holder.generation then
-                          let otherClaimedIds := (inp.existingClaims.filter (fun c => c.itemId != it.id)).map (·.itemId)
-                          if !isItemReady inp.graph inp.evidences inp.resolvedBases inp.terminalIds otherClaimedIds it then
+                          if (bindClaim inp.graph inp.evidences inp.resolvedBases inp.completionFacts it
+                              inp.operation inp.holder.holderId inp.holder.generation).isNone then
                             refuseClaim "item_not_ready"
                           else
                             -- New active attested generation takes over atomically with the SAME operation id.
@@ -178,6 +182,7 @@ def decideClaim (inp : ClaimInput) : ClaimDecision :=
 -- ---- 2. Approved Order Dispatch, Replay & Uncertainty Reconciliation ----
 
 structure SavedOrder where
+  operation : OperationKey
   operationId : String
   idempotencyKey : String
   itemId : String
@@ -195,12 +200,13 @@ structure DispatchInput where
   evidences : List LandingEvidence
   resolvedBases : List ResolvedBase
   resolvedBase : ResolvedBase
-  terminalIds : List String
+  completionFacts : List RequiredItemFacts
   permittedIds : List String
   existingClaim : Option ExistingClaim
   existingOrder : Option SavedOrder
   lastLookup : LastLookup
   itemId : String
+  operation : OperationKey
   operationId : String
   idempotencyKey : String
   specSha256 : String
@@ -237,6 +243,7 @@ def refuseDispatch (code : String) : DispatchDecision :=
   }
 
 def orderIdentityMatches (inp : DispatchInput) (it : GovItem) (ord : SavedOrder) : Bool :=
+  ord.operation == inp.operation &&
   ord.operationId == inp.operationId &&
   ord.idempotencyKey == inp.idempotencyKey &&
   ord.itemId == inp.itemId &&
@@ -275,21 +282,29 @@ def freshDispatchCheck (inp : DispatchInput) (it : GovItem) (cl : ExistingClaim)
   else if cl.itemId != inp.itemId || cl.planDigest != inp.graph.planDigest ||
       cl.graphRevision != inp.graph.graphRevision ||
       cl.holderId != inp.holder.holderId || cl.holderGen != inp.holder.generation ||
-      cl.operationId != inp.operationId then
+      cl.operation != inp.operation then
     .error "claim_mismatch"
   else if !(baseMatchesItem it inp.resolvedBase) then
     .error "resolved_base_mismatch"
   else if !(inp.resolvedBases.contains inp.resolvedBase) then
     .error "resolved_base_not_attested"
-  else if it.operationId != inp.operationId || it.specSha256 != inp.specSha256 then
+  else if inp.operation.item != it.id || inp.operation.itemRevision != it.key.revision ||
+      !inp.operation.role.writes || it.specSha256 != inp.specSha256 then
     .error "spec_or_operation_mismatch"
-  else if !allPredecessorsSatisfied inp.graph inp.evidences [inp.resolvedBase] it.id then
-    .error "predecessor_not_landed"
-  else if inp.terminalIds.contains it.id then
+  else if (terminalIdsFromFacts inp.graph inp.completionFacts).contains it.id then
     .error "already_terminal"
+  else if !commonBaseMatchesItem inp.graph inp.evidences it inp.resolvedBase then
+    .error "predecessor_not_landed"
   else
-    match decideMandateCommission inp.mandateInput with
-    | dec => if dec.eligible then .ok () else .error dec.errorCode
+    match bindClaim inp.graph inp.evidences inp.resolvedBases inp.completionFacts it inp.operation
+      cl.holderId cl.holderGen with
+    | none => .error "predecessor_not_landed"
+    | some bound =>
+        if !orderUsesClaimBase bound inp.resolvedBase inp.graph.planDigest inp.graph.graphRevision then
+          .error "claim_base_mismatch"
+        else
+          match decideMandateCommission inp.mandateInput with
+          | dec => if dec.eligible then .ok () else .error dec.errorCode
 
 def lookupExistingOrder (ord : SavedOrder) (code : String := "lookup_required") : DispatchDecision :=
   { emitOrder := false

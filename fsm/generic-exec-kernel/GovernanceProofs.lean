@@ -1,6 +1,7 @@
 import GenericExecKernel
 import MandateGovernance
 import GovernanceGraph
+import GovernanceCompletion
 import GovernanceStep
 
 /-!
@@ -18,6 +19,7 @@ namespace GovernanceProofs
 open GenericExecKernel
 open MandateGovernance
 open GovernanceGraph
+open GovernanceCompletion
 open GovernanceStep
 
 /-! ## Synthetic initiative and exact task identities -/
@@ -134,31 +136,33 @@ def baseC : ResolvedBase := {
 theorem graph_abc_valid : graphValid graphABC = true := rfl
 
 theorem initial_A_and_C_are_ready :
-    (readyItems graphABC [] [baseA, baseC] [] []).map (·.id) = ["A", "C"] ∧
-    (chooseNextItem graphABC [] [baseA, baseC] [] ["A"] ["A", "B", "C"]).map (·.id) = some "C" :=
+    (graphABC.items.filter fun it => (readyBase graphABC [] [baseA, baseC] it).isSome).map (·.id) =
+      ["A", "C"] ∧
+    (readyAndChooseOnCommonBase graphABC [] [baseA, baseC] [] ["A"] ["A", "B", "C"]).map (·.1.id) =
+      some "C" :=
   ⟨rfl, rfl⟩
 
 theorem worker_done_and_queued_never_unlock_B :
-    isItemReady graphABC [unverifiedDoneA] [baseBWithA] [] [] itemB = false ∧
-    isItemReady graphABC [queuedA] [baseBWithA] [] [] itemB = false :=
+    readyBase graphABC [unverifiedDoneA] [baseBWithA] itemB = none ∧
+    readyBase graphABC [queuedA] [baseBWithA] itemB = none :=
   ⟨rfl, rfl⟩
 
 /-- Review point 1: no invented fixed landing revision.  B needs the actual A landing
     commit and an attested ancestry proof to B's resolved base tip. -/
 theorem counterexample_issue_01_actual_landing_ancestry_is_required :
-    isItemReady graphABC [landedA] [baseBWithoutA] [] [] itemB = false ∧
-    isItemReady graphABC [landedA] [baseBWithA] [] [] itemB = true ∧
-    isItemReady graphABC [{ landedA with landedRev := "2222222222222222222222222222222222222222" }]
-      [baseBWithA] [] [] itemB = false :=
+    readyBase graphABC [landedA] [baseBWithoutA] itemB = none ∧
+    readyBase graphABC [landedA] [baseBWithA] itemB = some baseBWithA ∧
+    readyBase graphABC [{ landedA with landedRev := "2222222222222222222222222222222222222222" }]
+      [baseBWithA] itemB = none :=
   ⟨rfl, rfl, rfl⟩
 
 /-- Review point 2: evidence for the same short item id but old task revision/spec/op cannot unlock B. -/
 theorem counterexample_issue_02_evidence_is_bound_to_exact_task :
     let oldEvidence := { landedA with itemKey := { landedA.itemKey with revision := "revision-old" } }
-    isItemReady graphABC [oldEvidence] [baseBWithA] [] [] itemB = false ∧
-    isItemReady graphABC [{ landedA with operationId := "operation-old" }] [baseBWithA] [] [] itemB = false ∧
-    isItemReady graphABC [{ landedA with specSha256 := "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" }]
-      [baseBWithA] [] [] itemB = false :=
+    readyBase graphABC [oldEvidence] [baseBWithA] itemB = none ∧
+    readyBase graphABC [{ landedA with operationId := "operation-old" }] [baseBWithA] itemB = none ∧
+    readyBase graphABC [{ landedA with specSha256 := "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" }]
+      [baseBWithA] itemB = none :=
   ⟨rfl, rfl, rfl⟩
 
 theorem only_verified_actual_predecessor_can_unlock
@@ -208,14 +212,20 @@ def claimA7 : ExistingClaim := {
   graphRevision := graphABC.graphRevision
   holderId := holder7.holderId
   holderGen := holder7.generation
-  operationId := itemA.operationId
+  operation := {
+    assignment := graphABC.planDigest
+    item := "A"
+    itemRevision := itemA.key.revision
+    role := .coder
+    runningNumber := 1
+  }
 }
 
 def claimInputA8 : ClaimInput := {
   graph := graphABC
   evidences := []
   resolvedBases := [baseA]
-  terminalIds := []
+  completionFacts := []
   permittedIds := ["A", "C"]
   existingClaims := [claimA7]
   itemId := "A"
@@ -228,6 +238,7 @@ def claimInputA8 : ClaimInput := {
   eventSeq := 2
   lastEventSeq := 1
   operationId := itemA.operationId
+  operation := claimA7.operation
 }
 
 /-- Review point 3: newer active attested generation takes over atomically, same operation id. -/
@@ -344,12 +355,13 @@ def dispatchA : DispatchInput := {
   evidences := []
   resolvedBases := [baseA]
   resolvedBase := baseA
-  terminalIds := []
+  completionFacts := []
   permittedIds := ["A", "B", "C"]
   existingClaim := some claimA8
   existingOrder := none
   lastLookup := .notAsked
   itemId := "A"
+  operation := claimA7.operation
   operationId := itemA.operationId
   idempotencyKey := "idempotency-A"
   specSha256 := itemA.specSha256
@@ -366,6 +378,7 @@ def dispatchA : DispatchInput := {
 }
 
 def savedOrderA : SavedOrder := {
+  operation := claimA7.operation
   operationId := itemA.operationId
   idempotencyKey := "idempotency-A"
   itemId := "A"
@@ -389,7 +402,13 @@ def claimB8 : ExistingClaim := {
   graphRevision := graphABC.graphRevision
   holderId := holder8.holderId
   holderGen := holder8.generation
-  operationId := itemB.operationId
+  operation := {
+    assignment := graphABC.planDigest
+    item := "B"
+    itemRevision := itemB.key.revision
+    role := .coder
+    runningNumber := 1
+  }
 }
 
 def dispatchBOnOldBase : DispatchInput := {
@@ -397,10 +416,11 @@ def dispatchBOnOldBase : DispatchInput := {
   evidences := [landedA]
   resolvedBases := [baseBWithoutA, baseBWithA]
   resolvedBase := baseBWithoutA
-  terminalIds := ["A", "C"]
+  completionFacts := []
   permittedIds := ["B"]
   existingClaim := some claimB8
   itemId := "B"
+  operation := claimB8.operation
   operationId := itemB.operationId
   idempotencyKey := "idempotency-B"
   specSha256 := itemB.specSha256

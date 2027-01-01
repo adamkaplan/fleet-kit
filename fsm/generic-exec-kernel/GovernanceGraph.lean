@@ -254,7 +254,10 @@ def edgesFor (edges : List LandingEdge) (itemId : String) : List LandingEdge :=
 
 def allPredecessorsSatisfied (g : PlanGraph) (evidences : List LandingEvidence)
     (bases : List ResolvedBase) (itemId : String) : Bool :=
-  (edgesFor g.edges itemId).all (edgeSatisfied g evidences bases)
+  -- A root keeps the old true answer without a supplied base.  A non-root requires one
+  -- attested base to satisfy every predecessor edge; split bases are not a join.
+  if (edgesFor g.edges itemId).isEmpty then true
+  else bases.any (fun base => (edgesFor g.edges itemId).all (edgeSatisfied g evidences [base]))
 
 /-- Bind an order base to the exact task, independent of predecessor ancestry. -/
 def baseMatchesItem (it : GovItem) (base : ResolvedBase) : Bool :=
@@ -266,24 +269,6 @@ def baseMatchesItem (it : GovItem) (base : ResolvedBase) : Bool :=
   base.baseRef == it.requiredBaseRef &&
   !base.tip.isEmpty
 
-def isItemReady (g : PlanGraph) (evidences : List LandingEvidence)
-    (bases : List ResolvedBase) (terminalIds claimedIds : List String) (it : GovItem) : Bool :=
-  graphValid g &&
-  g.items.contains it &&
-  !(terminalIds.contains it.id) &&
-  !(claimedIds.contains it.id) &&
-  allPredecessorsSatisfied g evidences bases it.id
-
-def readyItems (g : PlanGraph) (evidences : List LandingEvidence)
-    (bases : List ResolvedBase) (terminalIds claimedIds : List String) : List GovItem :=
-  if graphValid g then
-    g.items.filter (fun it =>
-      !(terminalIds.contains it.id) &&
-      !(claimedIds.contains it.id) &&
-      allPredecessorsSatisfied g evidences bases it.id)
-  else
-    []
-
 def itemBefore (a b : GovItem) : Bool :=
   a.priority < b.priority || (a.priority == b.priority && a.id <= b.id)
 
@@ -292,12 +277,7 @@ def pickBest : List GovItem → Option GovItem
   | x :: xs =>
       some (xs.foldl (fun best cur => if itemBefore cur best then cur else best) x)
 
-/-- No worker-count or price assumption: the caller supplies only an explicit permission set. -/
-def chooseNextItem (g : PlanGraph) (evidences : List LandingEvidence)
-    (bases : List ResolvedBase) (terminalIds claimedIds permittedIds : List String) : Option GovItem :=
-  let candidates := (readyItems g evidences bases terminalIds claimedIds).filter
-    (fun it => permittedIds.contains it.id)
-  pickBest candidates
+-- Readiness choice is defined once in GovernanceCompletion, where terminal state is derived from saved facts.
 
 /-! ## Computed-cycle gate
 

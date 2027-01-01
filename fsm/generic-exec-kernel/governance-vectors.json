@@ -143,15 +143,39 @@
             "base_ref": "refs/heads/main",
             "tip": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
             "ancestry": []
+          },
+          {
+            "item_id": "C",
+            "goal": "goal-revision-1",
+            "commission": "commission-C",
+            "revision": "revision-1",
+            "operation_id": "operation-C",
+            "spec_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "repo": "acme-org/widget-service",
+            "base_ref": "refs/heads/main",
+            "tip": "cccccccccccccccccccccccccccccccccccccccc",
+            "ancestry": []
           }
-        ],
-        "terminal_ids": [
-          "A"
         ],
         "claimed_ids": [],
         "permitted_ids": [
           "B",
           "C"
+        ],
+        "completion_facts": [
+          {
+            "stable_id": "A",
+            "goal": "goal-revision-1",
+            "commission": "commission-A",
+            "revision": "revision-1",
+            "criteria_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "proof_kind": "landed_code",
+            "operation_result": null,
+            "landing_destination": "refs/heads/main",
+            "current_destination_contains_commit": false,
+            "required_checks_pass": false,
+            "cancelled_by_authority": true
+          }
         ]
       },
       "expected": {
@@ -257,13 +281,37 @@
             ]
           }
         ],
-        "terminal_ids": [
-          "A",
-          "C"
-        ],
         "claimed_ids": [],
         "permitted_ids": [
           "B"
+        ],
+        "completion_facts": [
+          {
+            "stable_id": "A",
+            "goal": "goal-revision-1",
+            "commission": "commission-A",
+            "revision": "revision-1",
+            "criteria_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "proof_kind": "landed_code",
+            "operation_result": null,
+            "landing_destination": "refs/heads/main",
+            "current_destination_contains_commit": false,
+            "required_checks_pass": false,
+            "cancelled_by_authority": true
+          },
+          {
+            "stable_id": "C",
+            "goal": "goal-revision-1",
+            "commission": "commission-C",
+            "revision": "revision-1",
+            "criteria_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "proof_kind": "landed_code",
+            "operation_result": null,
+            "landing_destination": "refs/heads/main",
+            "current_destination_contains_commit": false,
+            "required_checks_pass": false,
+            "cancelled_by_authority": true
+          }
         ]
       },
       "expected": {
@@ -369,13 +417,37 @@
             ]
           }
         ],
-        "terminal_ids": [
-          "A",
-          "C"
-        ],
         "claimed_ids": [],
         "permitted_ids": [
           "B"
+        ],
+        "completion_facts": [
+          {
+            "stable_id": "A",
+            "goal": "goal-revision-1",
+            "commission": "commission-A",
+            "revision": "revision-1",
+            "criteria_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "proof_kind": "landed_code",
+            "operation_result": null,
+            "landing_destination": "refs/heads/main",
+            "current_destination_contains_commit": false,
+            "required_checks_pass": false,
+            "cancelled_by_authority": true
+          },
+          {
+            "stable_id": "C",
+            "goal": "goal-revision-1",
+            "commission": "commission-C",
+            "revision": "revision-1",
+            "criteria_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "proof_kind": "landed_code",
+            "operation_result": null,
+            "landing_destination": "refs/heads/main",
+            "current_destination_contains_commit": false,
+            "required_checks_pass": false,
+            "cancelled_by_authority": true
+          }
         ]
       },
       "expected": {
@@ -454,7 +526,6 @@
             "ancestry": []
           }
         ],
-        "terminal_ids": [],
         "permitted_ids": [
           "A",
           "C"
@@ -486,7 +557,8 @@
         "event_id": "event-claim-A-2",
         "event_seq": 2,
         "last_event_seq": 1,
-        "operation_id": "operation-A"
+        "operation_id": "operation-A",
+        "completion_facts": []
       },
       "expected": {
         "granted": true,
@@ -711,7 +783,6 @@
           "tip": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
           "ancestry": []
         },
-        "terminal_ids": [],
         "permitted_ids": [
           "A",
           "B",
@@ -846,7 +917,8 @@
           }
         },
         "decision_class": "approved",
-        "last_lookup": "not_asked"
+        "last_lookup": "not_asked",
+        "completion_facts": []
       },
       "expected": {
         "emit_order": false,
@@ -939,7 +1011,6 @@
           "tip": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
           "ancestry": []
         },
-        "terminal_ids": [],
         "permitted_ids": [
           "A",
           "B",
@@ -1098,7 +1169,8 @@
           }
         },
         "decision_class": "approved",
-        "last_lookup": "not_asked"
+        "last_lookup": "not_asked",
+        "completion_facts": []
       },
       "expected": {
         "emit_order": false,
@@ -1301,7 +1373,6 @@
           "tip": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
           "ancestry": []
         },
-        "terminal_ids": [],
         "permitted_ids": [
           "A",
           "B",
@@ -1460,7 +1531,8 @@
           }
         },
         "decision_class": "approved",
-        "last_lookup": "unknown"
+        "last_lookup": "unknown",
+        "completion_facts": []
       },
       "expected": {
         "emit_order": false,
@@ -1553,7 +1625,6 @@
           "tip": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
           "ancestry": []
         },
-        "terminal_ids": [],
         "permitted_ids": [
           "A",
           "B",
@@ -1687,7 +1758,8 @@
           }
         },
         "decision_class": "approved",
-        "last_lookup": "not_asked"
+        "last_lookup": "not_asked",
+        "completion_facts": []
       },
       "expected_error": "missing existing_order"
     },
@@ -1773,7 +1845,6 @@
           "tip": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
           "ancestry": []
         },
-        "terminal_ids": [],
         "permitted_ids": [
           "A",
           "B",
@@ -1908,7 +1979,8 @@
           }
         },
         "decision_class": "surprise",
-        "last_lookup": "not_asked"
+        "last_lookup": "not_asked",
+        "completion_facts": []
       },
       "expected": {
         "emit_order": false,
@@ -1989,7 +2061,6 @@
             "ancestry": []
           }
         ],
-        "terminal_ids": [],
         "permitted_ids": [
           "C"
         ],
@@ -2011,7 +2082,8 @@
         "event_id": "event-claim-A-2",
         "event_seq": 2,
         "last_event_seq": 1,
-        "operation_id": "operation-A"
+        "operation_id": "operation-A",
+        "completion_facts": []
       },
       "expected": {
         "granted": false,
@@ -2252,7 +2324,6 @@
             "ancestry": []
           }
         ],
-        "terminal_ids": [],
         "permitted_ids": [
           "A",
           "C"
@@ -2274,7 +2345,8 @@
         "event_id": "event-claim-A-2",
         "event_seq": 2,
         "last_event_seq": 1,
-        "operation_id": "operation-A"
+        "operation_id": "operation-A",
+        "completion_facts": []
       },
       "expected_error": "missing existing_claims"
     },
@@ -2506,10 +2578,6 @@
           "tip": "0000000000000000000000000000000000000000",
           "ancestry": []
         },
-        "terminal_ids": [
-          "A",
-          "C"
-        ],
         "permitted_ids": [
           "B"
         ],
@@ -2642,7 +2710,35 @@
           }
         },
         "decision_class": "approved",
-        "last_lookup": "not_asked"
+        "last_lookup": "not_asked",
+        "completion_facts": [
+          {
+            "stable_id": "A",
+            "goal": "goal-revision-1",
+            "commission": "commission-A",
+            "revision": "revision-1",
+            "criteria_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "proof_kind": "landed_code",
+            "operation_result": null,
+            "landing_destination": "refs/heads/main",
+            "current_destination_contains_commit": false,
+            "required_checks_pass": false,
+            "cancelled_by_authority": true
+          },
+          {
+            "stable_id": "C",
+            "goal": "goal-revision-1",
+            "commission": "commission-C",
+            "revision": "revision-1",
+            "criteria_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "proof_kind": "landed_code",
+            "operation_result": null,
+            "landing_destination": "refs/heads/main",
+            "current_destination_contains_commit": false,
+            "required_checks_pass": false,
+            "cancelled_by_authority": true
+          }
+        ]
       },
       "expected": {
         "emit_order": false,
@@ -2836,7 +2932,6 @@
           "tip": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
           "ancestry": []
         },
-        "terminal_ids": [],
         "permitted_ids": [
           "A",
           "B",
@@ -2995,7 +3090,8 @@
           }
         },
         "decision_class": "approved",
-        "last_lookup": "not_asked"
+        "last_lookup": "not_asked",
+        "completion_facts": []
       },
       "expected": {
         "emit_order": false,
@@ -3088,7 +3184,6 @@
           "tip": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
           "ancestry": []
         },
-        "terminal_ids": [],
         "permitted_ids": [
           "A",
           "B",
@@ -3247,7 +3342,8 @@
           }
         },
         "decision_class": "approved",
-        "last_lookup": "confirmed_absent"
+        "last_lookup": "confirmed_absent",
+        "completion_facts": []
       },
       "expected": {
         "emit_order": false,
@@ -3381,7 +3477,6 @@
           "tip": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
           "ancestry": []
         },
-        "terminal_ids": [],
         "permitted_ids": [
           "A",
           "B",
@@ -3540,7 +3635,8 @@
           }
         },
         "decision_class": "approved",
-        "last_lookup": "confirmed_absent"
+        "last_lookup": "confirmed_absent",
+        "completion_facts": []
       },
       "expected": {
         "emit_order": false,
