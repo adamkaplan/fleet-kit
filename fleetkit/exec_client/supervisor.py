@@ -939,6 +939,7 @@ class SupervisorLoop:
         if store_quarantined:
             errors.extend(item["error_code"] for item in store_quarantined)
         server_pending_seqs = {int(r["seq"]) for r in validated}
+        server_receipts_by_seq = {int(r["seq"]): r for r in validated}
         # Any previously quarantined seq that healed on re-fetch is cleared from active quarantine
         # (its saved raw evidence file on disk stays untouched).
         for healed_seq in server_pending_seqs & q_seqs:
@@ -951,6 +952,20 @@ class SupervisorLoop:
             if entry is None or not entry.get("local_disposition"):
                 continue
             disp = str(entry["local_disposition"])
+            # A previously committed local disposition still has to pass the ordinary
+            # receiver custody gate before another remote ACK attempt. The delivery
+            # callback reuses its durable notice/journal entry (without resending it)
+            # and re-verifies or recovers every required saved artifact.
+            pending_receipt = server_receipts_by_seq.get(seq)
+            rechecked = str(self.deliver_fn(dict(pending_receipt or {})) or "").strip() if pending_receipt else ""
+            if not rechecked:
+                # The receiver owns retry state for this receipt (for example an
+                # artifact custody hold). Do not ACK it, but do not let it strand
+                # unrelated later results in the same ordinary loop pass.
+                continue
+            if rechecked != disp:
+                errors.append("invalid_delivery_disposition")
+                return self._summary(len(validated), delivered_count, acked_seqs, errors, current_gen, queued_acks=queued_acks)
             dec = self.store.check_ack_with_kernel(
                 owner=self.owner,
                 supervisor_id=self.supervisor_id,
@@ -1060,6 +1075,15 @@ class SupervisorLoop:
                 # Persist local delivery disposition durably BEFORE sending remote ack.
                 self.store.record_local_delivery(self.owner, self.supervisor_id, next_seq, disp)
                 delivered_count += 1
+            else:
+                # A queued-but-not-confirmed ACK also re-enters the receiver custody
+                # gate. Never ACK from the saved disposition alone if local bytes changed.
+                rechecked = str(self.deliver_fn(dict(rcpt)) or "").strip()
+                if not rechecked:
+                    break
+                if rechecked != disp:
+                    errors.append("invalid_delivery_disposition")
+                    break
 
             dec = self.store.check_ack_with_kernel(
                 owner=self.owner,

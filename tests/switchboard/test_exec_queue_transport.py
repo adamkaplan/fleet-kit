@@ -475,11 +475,15 @@ class TestThinQueueBlobTransportWithSupervisorLoop(Base):
 
         tr = self._make_transport(page_size=2)
         wakes: list[tuple[int, str, str]] = []
+        delivered_wake_seqs: set[int] = set()
 
         def deliver(rcpt: dict) -> str:
             saved = fetch_and_save_receipt_artifact(transport=tr, rcpt=rcpt, dest_dir=arts_dir)
-            wake = format_exec_result_wake(rcpt, artifact_path=saved.get("path", ""), artifact_pending=bool(rcpt.get("artifacts") and not saved.get("fetched")))
-            wakes.append((int(rcpt["seq"]), wake, saved.get("path", "")))
+            seq = int(rcpt["seq"])
+            if seq not in delivered_wake_seqs:
+                wake = format_exec_result_wake(rcpt, artifact_path=saved.get("path", ""), artifact_pending=bool(rcpt.get("artifacts") and not saved.get("fetched")))
+                wakes.append((seq, wake, saved.get("path", "")))
+                delivered_wake_seqs.add(seq)
             return "accepted"
 
         # Step 1: Run loop -> delivers seq 1, quarantines damaged seq 2, queues ack for seq 1 (NOT confirmed yet!).
@@ -535,6 +539,66 @@ class TestThinQueueBlobTransportWithSupervisorLoop(Base):
         self.assertNotIn(blob_receipt_path(sup_id, 1), self.storage.blob_gets)
         # Damaged seq=2 reported in errors and stays unacknowledged!
         self.assertTrue(t3["errors"])
+
+    def test_owned_recheck_hold_does_not_strand_later_receipt(self):
+        owner = "owner-1"
+        sup_id = "laptop-owner"
+        rcpt_a = _make_receipt(seq=1, work_id="wrk_hold", idempotency_key="idem_hold", owner=owner, supervisor_id=sup_id)
+        rcpt_b = _make_receipt(seq=2, work_id="wrk_later", idempotency_key="idem_later", owner=owner, supervisor_id=sup_id)
+        store = SupervisorReceiptStore(Path(self.tmp.name) / "exec_liveness.json")
+        store.persist_fetched([rcpt_a], owner, sup_id)
+        store.record_local_delivery(owner, sup_id, 1, "accepted")
+        store.sync_remote_cursor(owner, sup_id, 1)
+
+        class RecheckTransport:
+            def __init__(self):
+                self.acks: list[tuple[int, str]] = []
+
+            def read_ack_cursor(self, supervisor_id):
+                return {
+                    "schema": "workspec.cursor.v1",
+                    "supervisor_id": supervisor_id,
+                    "active_generation": 1,
+                    "last_acked_seq": 0,
+                    "updated_at": "2026-12-31T00:00:00Z",
+                    "updated_epoch_s": 1798675200,
+                }
+
+            def fetch_pending_receipts_with_quarantine(self, **_kwargs):
+                return [rcpt_a, rcpt_b], []
+
+            def ack_receipt(self, **kwargs):
+                self.acks.append((int(kwargs["seq"]), str(kwargs["result_id"])))
+                return {"acked": True, "queued": False, "error_code": ""}
+
+        transport = RecheckTransport()
+        held: dict[str, str] = {"seq:1": "artifact_ack_held:blob_not_found"}
+        delivery_calls: list[int] = []
+
+        def deliver(rcpt):
+            seq = int(rcpt["seq"])
+            delivery_calls.append(seq)
+            if seq == 1:
+                return ""  # the ordinary receiver continues to own the bounded hold
+            return "accepted"
+
+        with SupervisorLoop(
+            transport=transport,
+            store=store,
+            owner=owner,
+            supervisor_id=sup_id,
+            generation_provider=lambda: 1,
+            deliver_fn=deliver,
+        ) as loop:
+            result = loop.poll_once()
+
+        self.assertEqual(result["acked"], [2], result)
+        self.assertEqual(result["delivered"], 1)
+        self.assertEqual(delivery_calls, [1, 2])
+        self.assertEqual(transport.acks, [(2, rcpt_b["result_id"])])
+        self.assertEqual(held, {"seq:1": "artifact_ack_held:blob_not_found"})
+        self.assertEqual(store.get_entry(owner, sup_id, 1)["local_disposition"], "accepted")
+        self.assertEqual(store.get_entry(owner, sup_id, 2)["local_disposition"], "accepted")
 
     def test_wrong_supervisor_cursor_stale_gen_fresh_restart_truncation_and_auth_abort(self):
         sup_id = "laptop-owner"

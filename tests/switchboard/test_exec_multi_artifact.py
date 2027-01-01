@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+import unittest
 import urllib.parse
 from pathlib import Path
 from unittest import mock
@@ -69,6 +70,7 @@ class _MockArtifactBlobServer:
         self.blobs: dict[str, bytes] = {}
         self.artifact_gets: list[str] = []
         self.fail_path_transient: set[str] = set()
+        self.queue_posts: list[bytes] = []
 
         parent = self
 
@@ -124,7 +126,9 @@ class _MockArtifactBlobServer:
             def do_POST(self):
                 length = int(self.headers.get("Content-Length", "0") or "0")
                 if length > 0:
-                    self.rfile.read(length)
+                    parent.queue_posts.append(self.rfile.read(length))
+                else:
+                    parent.queue_posts.append(b"")
                 self.send_response(201)
                 self.end_headers()
                 self.wfile.write(b"<QueueMessagesList/>")
@@ -1009,7 +1013,8 @@ class TestExecMultiArtifact(Base):
         pent = pdoc["pending"][rcpt["result_id"]]
         self.assertTrue(pent.get("ack_held"))
         self.assertEqual([a["path"] for a in pent["pending_artifacts"]], ["candidate.bundle"])
-        self.assertEqual(pent["record"]["exec_role"], "bundle-coder")
+        self.assertEqual(pent["record"]["worker"], "coder-1", "saved-artifact loop shadowed the cloud work record")
+        self.assertEqual(pent["record"]["exec_role"], "bundle-coder", "saved-artifact loop shadowed the cloud work record")
         self.assertEqual(len(pent["saved_paths"]), 1)
 
         # Tick 2: transient 503 clears -> retries ONLY candidate.bundle, saves it, sends 1 single notice with BOTH files & queues ACK!
@@ -1029,11 +1034,17 @@ class TestExecMultiArtifact(Base):
         delivered = json.loads((state_dir / "exec-delivered-results.json").read_text(encoding="utf-8"))
         journal_entry = delivered["delivered"][rcpt["result_id"]]
         self.assertEqual(journal_entry["client_label"], "approval-17.v2")
+        self.assertEqual(journal_entry["worker"], "coder-1", "saved-artifact loop shadowed receiver worker metadata")
         self.assertEqual(journal_entry["exec_role"], "bundle-coder")
         self.assertEqual(journal_entry["checks"], "not_run")
         self.assertEqual(journal_entry["push"], "not_performed")
         self.assertEqual(journal_entry["repo"], "acme-org/widget-service")
         self.assertEqual(journal_entry["proof_requirement"], "turn_evidence")
+        closed = json.loads((state_dir / "cloud" / "coder-1.json").read_text(encoding="utf-8"))
+        self.assertEqual(closed["state"], "done", "cloud record must close from the real delivery")
+        self.assertEqual(closed["floor_state"], "done")
+        self.assertEqual(closed["result_id"], rcpt["result_id"])
+        self.assertTrue(closed["ended_at"])
         manifest = journal_entry["artifact_manifest"]
         by_path = {item["path"]: item for item in manifest}
         for required in (cb["artifact"], rm["artifact"]):
@@ -1042,6 +1053,403 @@ class TestExecMultiArtifact(Base):
             self.assertEqual(actual["bytes"], required["bytes"])
             self.assertEqual(actual["kind"], str(required.get("kind") or ""))
         self.assertNotIn("signed", json.dumps(manifest).lower())
+
+    def test_7a_restart_reverifies_saved_artifacts_before_ack_and_read_only_retrieval(self):
+        cf = _load_cf()
+        from fleetkit.exec_client.codec import blob_ack_cursor_path, blob_receipt_path
+
+        candidate = self.vec["candidate_bundle"]
+        report = self.vec["report_md"]
+        candidate_bytes = candidate["content_utf8"].encode("utf-8")
+        report_bytes = report["content_utf8"].encode("utf-8")
+        self.srv.artifact_blobs[candidate["expected_blob_path"]] = candidate_bytes
+        self.srv.artifact_blobs[report["expected_blob_path"]] = report_bytes
+        self.srv.fail_path_transient.add(report["expected_blob_path"])
+
+        rcpt = self._receipt([candidate["artifact"], report["artifact"]])
+        rcpt["client_label"] = "coder"
+        rcpt["proof"] = dict(
+            rcpt["proof"],
+            requirement="landed_commit",
+            landed_sha=candidate["artifact"]["head_sha"],
+        )
+        self.srv.blobs[blob_receipt_path("sup-laptop-main", 1)] = json.dumps(rcpt).encode("utf-8")
+        state_dir = Path(self.tmp.name) / "ordinary_restart_saved_recheck"
+        (state_dir / "cloud").mkdir(parents=True, exist_ok=True)
+        (state_dir / "cloud" / "coder.json").write_text(json.dumps({
+            "worker": "coder",
+            "backend": "floor",
+            "exec_transport": "queue",
+            "work_id": self.vec["work_id"],
+            "exec_idempotency_key": rcpt["idempotency_key"],
+            "exec_role": "coder",
+            "reports_to": "req-lane",
+            "repo": "acme-org/widget-service",
+        }) + "\n", encoding="utf-8")
+
+        def _read_records_bounded(sdir):
+            cdir = Path(str(sdir)) / "cloud"
+            return {"records": [json.loads(p.read_text(encoding="utf-8")) for p in sorted(cdir.glob("*.json"))]}
+
+        cf.D = {"parse_bounded": json.loads, "read_records_bounded": _read_records_bounded, "H": {"COS_AGENT": "chief-of-staff"}}
+        sent = []
+
+        class FakeEng:
+            audit = None
+
+            def send(self, sender, to, text, **kw):
+                sent.append((to, text))
+                return {"sent": True}
+
+        env = {
+            "CW_FLOOR_EXEC_QUEUE": "1",
+            "CW_FLOOR_QUEUE_URL": self.srv.queue_url,
+            "CW_FLOOR_BLOB_URL": self.srv.blob_url,
+            "CW_FLOOR_ARTIFACTS_BLOB_URL": self.srv.artifacts_url,
+            "CW_FLOOR_EXEC_OWNER": "owner-1",
+            "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-laptop-main",
+            "FLEET_EXEC_KERNEL_BIN": _exec_kernel_bin(),
+        }
+
+        runner = cf.ExecSupervisorRunner(str(state_dir), env=env)
+        with mock.patch("fleetkit.exec_client.floor_adapter.default_azure_storage_token_provider", return_value=lambda: "SYNTH_TOKEN"):
+            first = runner.tick(engine=FakeEng(), env=env)
+        self.assertEqual(first["delivered"], 0, first)
+        self.assertEqual(first.get("queued_acks", []), [])
+        self.assertEqual(sent, [])
+        pending_path = state_dir / "exec-pending-artifacts.json"
+        pending_doc = json.loads(pending_path.read_text(encoding="utf-8"))
+        held = pending_doc["pending"][rcpt["result_id"]]
+        self.assertEqual([item["path"] for item in held["pending_artifacts"]], [report["artifact"]["path"]])
+        self.assertEqual(len(held["saved_paths"]), 1)
+        saved_candidate = Path(held["saved_paths"][0])
+        self.assertEqual(saved_candidate.read_bytes(), candidate_bytes)
+        self.assertEqual(
+            [(item["artifact_path"], item["saved_path"]) for item in held["saved_artifacts"]],
+            [(candidate["artifact"]["path"], str(saved_candidate))],
+        )
+
+        saved_candidate.write_bytes(bytes([candidate_bytes[0] ^ 0x01]) + candidate_bytes[1:])
+        self.assertEqual(len(saved_candidate.read_bytes()), len(candidate_bytes), "same-length digest corruption fixture")
+        gets_before_restart = list(self.srv.artifact_gets)
+        runner.close()
+        runner = cf.ExecSupervisorRunner(str(state_dir), env=env)
+        self.addCleanup(runner.close)
+        with mock.patch("fleetkit.exec_client.floor_adapter.default_azure_storage_token_provider", return_value=lambda: "SYNTH_TOKEN"):
+            damaged = runner.tick(engine=FakeEng(), env=env)
+        self.assertEqual(damaged["delivered"], 0, damaged)
+        self.assertEqual(damaged.get("queued_acks", []), [])
+        self.assertEqual(sent, [])
+        self.assertGreater(
+            self.srv.artifact_gets.count(candidate["expected_blob_path"]),
+            gets_before_restart.count(candidate["expected_blob_path"]),
+            "same-length saved corruption must force an authorized artifact refetch",
+        )
+        self.assertEqual(saved_candidate.read_bytes(), candidate_bytes)
+        self.assertFalse((state_dir / "exec-delivered-results.json").exists())
+
+        external = state_dir / "outside-artifact-target"
+        external.write_bytes(b"SYMLINK_TARGET_MUST_REMAIN_UNCHANGED")
+        saved_candidate.unlink()
+        saved_candidate.symlink_to(external)
+        symlink_gets = self.srv.artifact_gets.count(candidate["expected_blob_path"])
+        with mock.patch("fleetkit.exec_client.floor_adapter.default_azure_storage_token_provider", return_value=lambda: "SYNTH_TOKEN"):
+            symlink_tick = runner.tick(engine=FakeEng(), env=env)
+        self.assertEqual(symlink_tick["delivered"], 0, symlink_tick)
+        self.assertEqual(symlink_tick.get("queued_acks", []), [])
+        self.assertGreater(self.srv.artifact_gets.count(candidate["expected_blob_path"]), symlink_gets)
+        self.assertFalse(saved_candidate.is_symlink(), "receiver must replace, never follow, a saved-path symlink")
+        self.assertEqual(saved_candidate.read_bytes(), candidate_bytes)
+        self.assertEqual(external.read_bytes(), b"SYMLINK_TARGET_MUST_REMAIN_UNCHANGED")
+        self.assertEqual(sent, [])
+
+        saved_candidate.unlink()
+        missing_gets = self.srv.artifact_gets.count(candidate["expected_blob_path"])
+        with mock.patch("fleetkit.exec_client.floor_adapter.default_azure_storage_token_provider", return_value=lambda: "SYNTH_TOKEN"):
+            missing_tick = runner.tick(engine=FakeEng(), env=env)
+        self.assertEqual(missing_tick["delivered"], 0, missing_tick)
+        self.assertEqual(missing_tick.get("queued_acks", []), [])
+        self.assertGreater(self.srv.artifact_gets.count(candidate["expected_blob_path"]), missing_gets)
+        self.assertEqual(saved_candidate.read_bytes(), candidate_bytes)
+        self.assertEqual(sent, [])
+
+        self.srv.fail_path_transient.clear()
+        pending_doc = json.loads(pending_path.read_text(encoding="utf-8"))
+        pending_doc["pending"][rcpt["result_id"]]["next_retry_at"] = 0
+        pending_path.write_text(json.dumps(pending_doc), encoding="utf-8")
+        with mock.patch("fleetkit.exec_client.floor_adapter.default_azure_storage_token_provider", return_value=lambda: "SYNTH_TOKEN"):
+            complete = runner.tick(engine=FakeEng(), env=env)
+        self.assertEqual(complete["delivered"], 1, complete)
+        self.assertEqual(complete["queued_acks"], [1])
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(len(self.srv.queue_posts), 1)
+
+        # A healthy notice_sent retry must reuse the complete verified saved set even
+        # while the authorized artifact source is unavailable: zero fetches, zero
+        # new hold, and one unchanged ACK retry.
+        delivered_paths = json.loads(
+            (state_dir / "exec-delivered-results.json").read_text(encoding="utf-8")
+        )["delivered"][rcpt["result_id"]]["artifact_paths"]
+        saved_report = next(Path(path) for path in delivered_paths if "report.md" in Path(path).name)
+        self.assertEqual(saved_report.read_bytes(), report_bytes)
+        unavailable_candidate = self.srv.artifact_blobs.pop(candidate["expected_blob_path"])
+        unavailable_report = self.srv.artifact_blobs.pop(report["expected_blob_path"])
+        healthy_gets = list(self.srv.artifact_gets)
+        with mock.patch("fleetkit.exec_client.floor_adapter.default_azure_storage_token_provider", return_value=lambda: "SYNTH_TOKEN"):
+            healthy_retry = runner.tick(engine=FakeEng(), env=env)
+        self.assertEqual(
+            self.srv.artifact_gets,
+            healthy_gets,
+            f"healthy saved files must not touch an unavailable source: {healthy_retry}",
+        )
+        self.assertEqual(healthy_retry["queued_acks"], [1], healthy_retry)
+        pending_after_healthy = json.loads((state_dir / "exec-pending-artifacts.json").read_text(encoding="utf-8"))
+        self.assertEqual(pending_after_healthy["pending"], {})
+        self.assertEqual(len(self.srv.queue_posts), 2)
+        self.assertEqual(saved_candidate.read_bytes(), candidate_bytes)
+        self.assertEqual(saved_report.read_bytes(), report_bytes)
+        self.srv.artifact_blobs[candidate["expected_blob_path"]] = unavailable_candidate
+        self.srv.artifact_blobs[report["expected_blob_path"]] = unavailable_report
+
+        # A journal entry already marked notice_sent=True must still reverify custody
+        # before the receiver returns a disposition that permits ACK. Corruption of
+        # one file must fetch exactly that file and leave its healthy sibling alone.
+        notice_candidate_gets = self.srv.artifact_gets.count(candidate["expected_blob_path"])
+        notice_report_gets = self.srv.artifact_gets.count(report["expected_blob_path"])
+        report_stat = saved_report.stat()
+        saved_candidate.write_bytes(bytes([candidate_bytes[0] ^ 0x02]) + candidate_bytes[1:])
+        from fleetkit.exec_client.lifecycle import verify_saved_receipt_artifact as real_verify_saved
+        with mock.patch("fleetkit.exec_client.lifecycle.verify_saved_receipt_artifact", wraps=real_verify_saved) as verify_notice:
+            with mock.patch("fleetkit.exec_client.floor_adapter.default_azure_storage_token_provider", return_value=lambda: "SYNTH_TOKEN"):
+                notice_recheck = runner.tick(engine=FakeEng(), env=env)
+        self.assertTrue(verify_notice.called, ("notice_sent ACK must enter saved-byte reverification", notice_recheck))
+        self.assertEqual(notice_recheck["delivered"], 0, notice_recheck)
+        self.assertEqual(notice_recheck["queued_acks"], [1])
+        self.assertEqual(len(sent), 1, "notice_sent ACK retry must not duplicate the completion notice")
+        self.assertEqual(
+            self.srv.artifact_gets.count(candidate["expected_blob_path"]) - notice_candidate_gets,
+            1,
+            "same-length damaged artifact must be fetched exactly once",
+        )
+        self.assertEqual(
+            self.srv.artifact_gets.count(report["expected_blob_path"]) - notice_report_gets,
+            0,
+            "verified sibling must not be refetched or replaced",
+        )
+        self.assertEqual(saved_candidate.read_bytes(), candidate_bytes)
+        self.assertEqual(saved_report.read_bytes(), report_bytes)
+        self.assertEqual(saved_report.stat().st_ino, report_stat.st_ino, "healthy sibling path must remain untouched")
+        self.assertEqual(len(self.srv.queue_posts), 3)
+
+        delivered = json.loads((state_dir / "exec-delivered-results.json").read_text(encoding="utf-8"))
+        entry = delivered["delivered"][rcpt["result_id"]]
+        self.assertTrue(entry["notice_sent"])
+        self.assertEqual(len(entry["artifact_paths"]), 2)
+        self.assertIn(str(saved_candidate), entry["artifact_paths"])
+        saved_bytes = {Path(path).name: Path(path).read_bytes() for path in entry["artifact_paths"]}
+        self.assertEqual(saved_bytes[saved_candidate.name], candidate_bytes)
+        self.assertIn(report_bytes, saved_bytes.values())
+
+        self.srv.blobs[blob_ack_cursor_path("sup-laptop-main")] = json.dumps({
+            "schema": "workspec.cursor.v1",
+            "supervisor_id": "sup-laptop-main",
+            "active_generation": 1,
+            "last_acked_seq": 1,
+            "updated_at": "2026-12-31T00:00:00Z",
+            "updated_epoch_s": 1798675200,
+        }).encode("utf-8")
+        with mock.patch("fleetkit.exec_client.floor_adapter.default_azure_storage_token_provider", return_value=lambda: "SYNTH_TOKEN"):
+            confirmed = runner.tick(engine=FakeEng(), env=env)
+        self.assertEqual(confirmed["acked"], [1])
+        self.assertEqual(confirmed["last_acked_seq"], 1)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(len(self.srv.queue_posts), 3, "healthy and recovered notice_sent custody each queue one ACK retry")
+
+        read_one = cf._lookup_delivered_result_for_read(state_dir, worker_name="coder")
+        read_two = cf._lookup_delivered_result_for_read(state_dir, work_id=self.vec["work_id"])
+        self.assertEqual(read_one, read_two)
+        self.assertEqual(read_one, dict(entry, result_id=rcpt["result_id"]))
+        self.assertEqual(
+            [Path(path).read_bytes() for path in read_one["artifact_paths"]],
+            [Path(path).read_bytes() for path in read_two["artifact_paths"]],
+        )
+
+    def test_7a1_final_verification_change_holds_and_recheck_exhaustion_is_bounded(self):
+        cf = _load_cf()
+        from fleetkit.exec_client.codec import blob_receipt_path
+        from fleetkit.exec_client.lifecycle import verify_saved_receipt_artifact as real_verify_saved
+
+        candidate = self.vec["candidate_bundle"]
+        raw = candidate["content_utf8"].encode("utf-8")
+        self.srv.artifact_blobs[candidate["expected_blob_path"]] = raw
+        rcpt = self._receipt([candidate["artifact"]])
+        rcpt["proof"] = dict(rcpt["proof"], requirement="landed_commit", landed_sha=candidate["artifact"]["head_sha"])
+        self.srv.blobs[blob_receipt_path("sup-laptop-main", 1)] = json.dumps(rcpt).encode("utf-8")
+        state_dir = Path(self.tmp.name) / "final_verify_race"
+        (state_dir / "cloud").mkdir(parents=True)
+        (state_dir / "cloud" / "race-worker.json").write_text(json.dumps({
+            "worker": "race-worker",
+            "work_id": self.vec["work_id"],
+            "exec_idempotency_key": rcpt["idempotency_key"],
+            "exec_role": "coder",
+            "reports_to": "req-lane",
+            "repo": "acme-org/widget-service",
+        }) + "\n", encoding="utf-8")
+
+        def _read_records_bounded(sdir):
+            cdir = Path(str(sdir)) / "cloud"
+            return {"records": [json.loads(p.read_text(encoding="utf-8")) for p in sorted(cdir.glob("*.json"))]}
+
+        cf.D = {"parse_bounded": json.loads, "read_records_bounded": _read_records_bounded, "H": {"COS_AGENT": "chief-of-staff"}}
+        sent = []
+
+        class FakeEng:
+            audit = None
+
+            def send(self, sender, to, text, **kw):
+                sent.append((to, text))
+                return {"sent": True}
+
+        env = {
+            "CW_FLOOR_EXEC_QUEUE": "1",
+            "CW_FLOOR_QUEUE_URL": self.srv.queue_url,
+            "CW_FLOOR_BLOB_URL": self.srv.blob_url,
+            "CW_FLOOR_ARTIFACTS_BLOB_URL": self.srv.artifacts_url,
+            "CW_FLOOR_EXEC_OWNER": "owner-1",
+            "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-laptop-main",
+            "FLEET_EXEC_KERNEL_BIN": _exec_kernel_bin(),
+        }
+
+        def change_after_fetch(*, path, artifact):
+            damaged = bytes([raw[0] ^ 0x04]) + raw[1:]
+            Path(path).write_bytes(damaged)
+            return real_verify_saved(path=path, artifact=artifact)
+
+        runner = cf.ExecSupervisorRunner(str(state_dir), env=env)
+        self.addCleanup(runner.close)
+        with mock.patch("fleetkit.exec_client.lifecycle.verify_saved_receipt_artifact", side_effect=change_after_fetch):
+            with mock.patch("fleetkit.exec_client.floor_adapter.default_azure_storage_token_provider", return_value=lambda: "SYNTH_TOKEN"):
+                raced = runner.tick(engine=FakeEng(), env=env)
+        self.assertEqual(raced["delivered"], 0, "post-fetch mutation must fail final custody")
+        self.assertEqual(raced.get("queued_acks", []), [])
+        self.assertEqual(sent, [])
+        pending_path = state_dir / "exec-pending-artifacts.json"
+        held = json.loads(pending_path.read_text(encoding="utf-8"))["pending"][rcpt["result_id"]]
+        self.assertEqual(held["last_error"], "saved_artifact_changed")
+        self.assertFalse(held["exhausted"])
+
+        held["attempts"] = cf._EXEC_ARTIFACT_MAX_ATTEMPTS - 1
+        held["next_retry_at"] = 0
+        pending_path.write_text(json.dumps({"pending": {rcpt["result_id"]: held}}), encoding="utf-8")
+        with mock.patch("fleetkit.exec_client.lifecycle.verify_saved_receipt_artifact", side_effect=change_after_fetch):
+            with mock.patch("fleetkit.exec_client.floor_adapter.default_azure_storage_token_provider", return_value=lambda: "SYNTH_TOKEN"):
+                exhausted_tick = runner.tick(engine=FakeEng(), env=env)
+        self.assertEqual(exhausted_tick["delivered"], 0, exhausted_tick)
+        self.assertEqual(exhausted_tick.get("queued_acks", []), [])
+        final_held = json.loads(pending_path.read_text(encoding="utf-8"))["pending"][rcpt["result_id"]]
+        self.assertTrue(final_held["exhausted"])
+        self.assertEqual(final_held["attempts"], cf._EXEC_ARTIFACT_MAX_ATTEMPTS)
+        self.assertEqual(final_held["last_error"], "saved_artifact_changed")
+        self.assertTrue(final_held["alarm_sent"])
+        alarms = [text for _to, text in sent if "artifact custody failed" in text]
+        self.assertEqual(len(alarms), 1, "exhaustion must emit one alarm, not an endless retry")
+        gets_at_exhaustion = self.srv.artifact_gets.count(candidate["expected_blob_path"])
+        with mock.patch("fleetkit.exec_client.floor_adapter.default_azure_storage_token_provider", return_value=lambda: "SYNTH_TOKEN"):
+            bounded_again = runner.tick(engine=FakeEng(), env=env)
+        self.assertEqual(bounded_again["delivered"], 0)
+        self.assertEqual(bounded_again.get("queued_acks", []), [])
+        self.assertEqual(self.srv.artifact_gets.count(candidate["expected_blob_path"]), gets_at_exhaustion)
+        self.assertEqual(len([text for _to, text in sent if "artifact custody failed" in text]), 1)
+
+    def test_7a2_sanitized_and_truncated_collisions_save_and_verify_separately(self):
+        cf = _load_cf()
+        from fleetkit.exec_client.codec import blob_receipt_path
+        from fleetkit.exec_client.lifecycle import verify_saved_receipt_artifact as real_verify_saved
+
+        raw_one = b"first collision artifact\n"
+        raw_two = b"second collision artifact\n"
+        artifact_one = {
+            "path": "nested/report.txt",
+            "kind": "text",
+            "sha256": hashlib.sha256(raw_one).hexdigest(),
+            "bytes": len(raw_one),
+        }
+        artifact_two = {
+            "path": "nested__report.txt",
+            "kind": "text",
+            "sha256": hashlib.sha256(raw_two).hexdigest(),
+            "bytes": len(raw_two),
+        }
+        long_common = "x" * 80
+        long_one = dict(artifact_one, path=long_common + "A.txt")
+        long_two = dict(artifact_two, path=long_common + "B.txt")
+        for artifact, raw in ((artifact_one, raw_one), (artifact_two, raw_two), (long_one, raw_one), (long_two, raw_two)):
+            self.srv.artifact_blobs[
+                work_artifact_blob_path(self.vec["work_id"], artifact["path"], artifact["sha256"])
+            ] = raw
+        rcpt = self._receipt([artifact_one, artifact_two, long_one, long_two])
+        self.srv.blobs[blob_receipt_path("sup-laptop-main", 1)] = json.dumps(rcpt).encode("utf-8")
+        state_dir = Path(self.tmp.name) / "artifact_name_collisions"
+        (state_dir / "cloud").mkdir(parents=True)
+        (state_dir / "cloud" / "collision-worker.json").write_text(json.dumps({
+            "worker": "collision-worker",
+            "work_id": self.vec["work_id"],
+            "exec_idempotency_key": rcpt["idempotency_key"],
+            "exec_role": "coder",
+            "reports_to": "req-lane",
+            "repo": "acme-org/widget-service",
+        }) + "\n", encoding="utf-8")
+
+        def _read_records_bounded(sdir):
+            cdir = Path(str(sdir)) / "cloud"
+            return {"records": [json.loads(p.read_text(encoding="utf-8")) for p in sorted(cdir.glob("*.json"))]}
+
+        cf.D = {"parse_bounded": json.loads, "read_records_bounded": _read_records_bounded, "H": {"COS_AGENT": "chief-of-staff"}}
+        sent = []
+
+        class FakeEng:
+            audit = None
+
+            def send(self, sender, to, text, **kw):
+                sent.append((to, text))
+                return {"sent": True}
+
+        env = {
+            "CW_FLOOR_EXEC_QUEUE": "1",
+            "CW_FLOOR_QUEUE_URL": self.srv.queue_url,
+            "CW_FLOOR_BLOB_URL": self.srv.blob_url,
+            "CW_FLOOR_ARTIFACTS_BLOB_URL": self.srv.artifacts_url,
+            "CW_FLOOR_EXEC_OWNER": "owner-1",
+            "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-laptop-main",
+            "FLEET_EXEC_KERNEL_BIN": _exec_kernel_bin(),
+        }
+        runner = cf.ExecSupervisorRunner(str(state_dir), env=env)
+        self.addCleanup(runner.close)
+        with mock.patch("fleetkit.exec_client.lifecycle.verify_saved_receipt_artifact", wraps=real_verify_saved) as verifier:
+            with mock.patch("fleetkit.exec_client.floor_adapter.default_azure_storage_token_provider", return_value=lambda: "SYNTH_TOKEN"):
+                tick = runner.tick(engine=FakeEng(), env=env)
+        self.assertEqual(tick["delivered"], 1, ("collision-proof save names must preserve all required artifacts", tick))
+        self.assertEqual(tick["queued_acks"], [1])
+        self.assertEqual(len(sent), 1, "one notice may name all collision-safe files")
+        self.assertGreaterEqual(verifier.call_count, len(rcpt["artifacts"]))
+        journal = json.loads((state_dir / "exec-delivered-results.json").read_text(encoding="utf-8"))
+        entry = journal["delivered"][rcpt["result_id"]]
+        paths = entry["artifact_paths"]
+        from fleetkit.exec_client.lifecycle import receipt_artifact_save_path
+        expected_one = receipt_artifact_save_path(rcpt=rcpt, dest_dir=state_dir / "exec-results", artifact=artifact_one)
+        expected_two = receipt_artifact_save_path(rcpt=rcpt, dest_dir=state_dir / "exec-results", artifact=artifact_two)
+        expected_long_one = receipt_artifact_save_path(rcpt=rcpt, dest_dir=state_dir / "exec-results", artifact=long_one)
+        expected_long_two = receipt_artifact_save_path(rcpt=rcpt, dest_dir=state_dir / "exec-results", artifact=long_two)
+        self.assertNotEqual(expected_one, expected_two, "sanitized artifact names must not collide")
+        self.assertNotEqual(expected_long_one, expected_long_two, "truncated artifact names must not collide")
+        for expected, content in (
+            (expected_one, raw_one),
+            (expected_two, raw_two),
+            (expected_long_one, raw_one),
+            (expected_long_two, raw_two),
+        ):
+            self.assertIn(str(expected), paths)
+            self.assertEqual(expected.read_bytes(), content)
 
     def test_7b_bundle_coder_omitted_candidate_is_terminal_and_does_not_hold_later_receipts(self):
         cf = _load_cf()
