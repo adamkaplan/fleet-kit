@@ -34,6 +34,27 @@ failure raises. A non-JSON stdout line raises. `close()` sends `kernel.shutdown`
 prints one JSON line (`n`, `p50_ms`, `p95_ms`, `max_ms`). It asserts no threshold. With a real kernel and `--machine`
 it uses the first golden vector of that machine; otherwise `Counter`, which only a toy kernel serves.
 
+## Native Fleet Command client
+
+`fleet_command_app::fleet_kernel_client::KernelClient` owns one child process. Each request
+has a 30-second pipe deadline and a 16 MiB response limit. `call` accepts the kernel's service
+methods as well as the core RPCs. `step` sends state and action directly to Lean.
+
+Cloud validation from the repository root after building `fleet-kernel` in `fsm`:
+
+```sh
+export FLEET_KERNEL_BIN="$PWD/fsm/.lake/build/bin/fleet-kernel"
+cargo test -p fleet-command-app fleet_kernel_client -- --include-ignored
+for file in fsm/FleetCommandFsm/vectors/*.json fsm/FleetKitFsm/vectors/InitiativeFsm.json; do
+  cargo run -p fleet-command-app --bin fleet-command -- --kernel-replay "$file" || exit 1
+done
+```
+
+The CLI checks the machine advertised by `kernel.hello`, compares the first `kernel.step`
+with the golden state and effects, then requires `kernel.replay` to pass every vector and
+`kernel.shutdown` to return null. Save stdout with the build SHA. A missing executable,
+protocol error or parity failure exits nonzero. No Rust transition is used as a fallback.
+
 ## NOT verified
 
 No real kernel has been built or run against this client (no Lean toolchain in the sandbox); only

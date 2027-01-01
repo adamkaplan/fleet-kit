@@ -17,8 +17,8 @@ def replayFile (path : String) : IO UInt32 := do
       | some (Json.arr vs) =>
         let r := FleetKernel.replay m vs
         IO.println r.compress
-        let failed := match (r.getObjVal? "failures").toOption with
-          | some (Json.arr fs) => fs.size > 0
+        let failed : Bool := match (r.getObjVal? "failures").toOption with
+          | some (Json.arr fs) => !fs.isEmpty
           | _ => true
         return (if failed then 1 else 0)
       | _ => IO.eprintln "vectors must be an array"; return 2
@@ -28,7 +28,7 @@ def replayFile (path : String) : IO UInt32 := do
 partial def serve (stdin : IO.FS.Stream) (stdout : IO.FS.Stream) : IO Unit := do
   let line ← stdin.getLine
   if line.isEmpty then return
-  let t := line.trim
+  let t := line.trimAscii.toString
   if t.isEmpty then serve stdin stdout
   else
     let (resp, stop) := FleetKernel.handleLine t

@@ -216,15 +216,13 @@ class TestFleetkitInitiativeFsm(unittest.TestCase):
         s, _ = fif_I.step(s, {"kind": "KrAdded", "k": "z"})
         self.assertEqual(s["krs"]["z"], "open")
 
-    def test_lean_names_check_only_not_a_proof(self):
+    def test_lean_theorems_have_no_placeholders(self):
+        # Source regression guard only; Lean checks the proofs and their axiom dependencies.
         with open(fif_LEAN) as f:
             text = f.read()
         for name in fif_THEOREMS:
-            self.assertRegex(text, r"theorem " + name + r"\b")
-            self.assertIn("-- PENDING PROOF: " + name, text)
-        for line in text.splitlines():
-            if re.search(r"\bsorry\b", line):
-                self.assertIn("-- PENDING PROOF", line)
+            self.assertRegex(text, rf"(?m)^theorem\s+{re.escape(name)}\b")
+        self.assertNotRegex(text, r"\b(?:sorry|sorryAx|admit|axiom)\b|PENDING PROOF")
 
     def test_doc_lists_assumptions_and_cancels_rust_port(self):
         with open(fif_DOC) as f:

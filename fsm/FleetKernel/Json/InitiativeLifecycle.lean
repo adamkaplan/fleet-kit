@@ -16,7 +16,7 @@ open FleetCommandFsm.InitiativeLifecycle
 
 def objFields (j : Json) : Except String (List (String × Json)) :=
   match j with
-  | Json.obj kvs => .ok (kvs.fold (fun acc k v => acc ++ [(k, v)]) [])
+  | Json.obj kvs => .ok kvs.toList
   | _ => .error "expected an object"
 
 def onlyKeys (j : Json) (allowed : List String) : Except String Unit := do
@@ -59,7 +59,7 @@ def natListField (j : Json) (k : String) : Except String (List Nat) := do
   decodeList (← field j k) decodeNat
 
 def encodeNats (xs : List Nat) : Json :=
-  Json.arr (xs.map (fun n => Json.num n)).toArray
+  Json.arr (xs.map (fun (n : Nat) => Json.num n)).toArray
 
 -- Status is the exact lowercase string of the vectors.
 def decodeStatus (s : String) : Except String Status :=

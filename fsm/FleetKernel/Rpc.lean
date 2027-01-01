@@ -13,16 +13,8 @@ open Lean
 
 def version : String := "0.1.0"
 
-/-- Sort object keys recursively so equality is structural. -/
-def canon : Json → Json
-  | Json.arr xs => Json.arr (xs.map canon)
-  | Json.obj kvs =>
-    let l := kvs.fold (fun acc k v => acc ++ [(k, canon v)]) ([] : List (String × Json))
-    let s := l.toArray.qsort (fun a b => a.1 < b.1)
-    Json.mkObj s.toList
-  | j => j
-
-def jsonEq (a b : Json) : Bool := (canon a).compress == (canon b).compress
+/-- Lean compares JSON objects by key and arrays in order. -/
+def jsonEq (a b : Json) : Bool := a == b
 
 def hello : Json :=
   Json.mkObj [("kernel", "fleet-kernel"), ("version", version), ("lean", Lean.versionString),

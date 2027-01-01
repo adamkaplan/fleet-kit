@@ -22,7 +22,7 @@ open FleetKitFsm.InitiativeFsm
 
 def objFields (j : Json) : Except String (List (String × Json)) :=
   match j with
-  | Json.obj kvs => .ok (kvs.fold (fun acc k v => acc ++ [(k, v)]) [])
+  | Json.obj kvs => .ok kvs.toList
   | _ => .error "expected an object"
 
 def onlyKeys (j : Json) (allowed : List String) : Except String Unit := do
@@ -59,7 +59,7 @@ def decodeList (j : Json) (f : Json → Except String α) : Except String (List 
 -- A name is one prefix letter ("k" or "d") followed by a decimal number.
 def decodeName (pre : String) (s : String) : Except String Nat :=
   if s.startsWith pre then
-    match (s.drop pre.length).toNat? with
+    match (s.drop pre.length).toString.toNat? with
     | some n => .ok n
     | none => .error s!"bad name {s}"
   else .error s!"bad name {s}"
