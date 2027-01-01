@@ -532,6 +532,10 @@ private def parseMandateRecord (j : Json) : Except String MandateRecord := do
   let planRev := (j.getObjValAs? String "plan_rev").toOption.getD ""
   let criteriaRev ← j.getObjValAs? String "criteria_rev"
   let deliveryRev ← j.getObjValAs? String "delivery_rev"
+  let mandateRepo := (j.getObjValAs? String "mandate_repo").toOption.getD ""
+  let mandateIssue := (j.getObjValAs? Nat "mandate_issue").toOption.getD 0
+  let sourceBodySha256 := (j.getObjValAs? String "source_body_sha256").toOption.getD ""
+  let snapshotSha256 := (j.getObjValAs? String "snapshot_sha256").toOption.getD ""
   let childCeilingOpt := (j.getObjVal? "child_ceiling").toOption
   let hasChildCeiling := childCeilingOpt.isSome
   let childCeiling ←
@@ -549,6 +553,7 @@ private def parseMandateRecord (j : Json) : Except String MandateRecord := do
   pure {
     mandateId, grantVersion, principalId, tenantId, environment,
     goalRev, planRev, criteriaRev, deliveryRev,
+    mandateRepo, mandateIssue, sourceBodySha256, snapshotSha256,
     hasChildCeiling, childCeiling, deliverableKind,
     grantedApproveActor, grantedCommissionActor, grantedChooseModeActor,
     ceiling, allowedRepos, allowedSourceRefs, allowedLandingDestinations
@@ -625,10 +630,23 @@ private def handleMandateCommissionCheck (p : Json) : Except String Json := do
   let modeChooserId ← p.getObjValAs? String "mode_chooser_id"
   let actionHeld ← p.getObjValAs? Bool "action_held"
   let requestedGoalRev ← p.getObjValAs? String "requested_goal_rev"
+  let requestedSourceRepo := (p.getObjValAs? String "requested_source_repo").toOption.getD ""
+  let requestedSourceIssue := (p.getObjValAs? Nat "requested_source_issue").toOption.getD 0
+  let requestedSourceBodySha256 := (p.getObjValAs? String "requested_source_body_sha256").toOption.getD ""
+  let requestedSnapshotSha256 := (p.getObjValAs? String "requested_snapshot_sha256").toOption.getD ""
   let requestedTenantId ← p.getObjValAs? String "requested_tenant_id"
   let requestedEnvironment ← p.getObjValAs? String "requested_environment"
   let requestedRepo ← p.getObjValAs? String "requested_repo"
   let requestedSourceRef ← p.getObjValAs? String "requested_source_ref"
+  let requestedPreviewAccess ← match (p.getObjValAs? String "requested_preview_access").toOption with
+    | some s => parsePreviewAccess s
+    | none => pure .none
+  let requestedEgressProfile ← match (p.getObjValAs? String "requested_egress_profile").toOption with
+    | some s => parseEgressProfile s
+    | none => pure .standard
+  let requestedGithubApiAccess ← match (p.getObjValAs? String "requested_github_api_access").toOption with
+    | some s => parseGithubApiAccess s
+    | none => pure .none
   let requestedDeadlineEpochS ← p.getObjValAs? Nat "requested_deadline_epoch_s"
   let requestedTimeoutSeconds ← p.getObjValAs? Nat "requested_timeout_seconds"
   let requestedSeats ← p.getObjValAs? Nat "requested_seats"
@@ -645,7 +663,9 @@ private def handleMandateCommissionCheck (p : Json) : Except String Json := do
   let dec := decideMandateCommission {
     lookup, events, mandateId, grantVersion, commissionerId, modeChooserId, actionHeld,
     requestedGoalRev,
+    requestedSourceRepo, requestedSourceIssue, requestedSourceBodySha256, requestedSnapshotSha256,
     requestedTenantId, requestedEnvironment, requestedRepo, requestedSourceRef,
+    requestedPreviewAccess, requestedEgressProfile, requestedGithubApiAccess,
     requestedDeadlineEpochS, requestedTimeoutSeconds, requestedSeats, requestedBriefBytes,
     requestedDelegDepth, requestedDelegChildren, hasChildCeiling, childCeiling, base
   }

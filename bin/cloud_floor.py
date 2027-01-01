@@ -1330,6 +1330,8 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
                       **({"floor_blob_url": _rec_blob_url} if _rec_blob_url else {}),
                       **({"mode": "orchestrator"} if (args.agent in NOT_AUTHORS or role_name in NOT_AUTHORS) else {}),
                       **({"exec_client_label": rec_label} if rec_label else {}),
+                      **({"exec_mandate_repo": str((mandate_optin or {}).get("mandate_repo") or "")} if isinstance(mandate_optin, dict) and (mandate_optin or {}).get("mandate_repo") else {}),
+                      **({"exec_mandate_issue": int((mandate_optin or {}).get("mandate_issue") or 0)} if isinstance(mandate_optin, dict) and int((mandate_optin or {}).get("mandate_issue") or 0) > 0 else {}),
                       "session": session_id, "work_id": work_id, "runtime_id": "floor/" + session_id, "url": ENDPOINT_URL,
                       "seq": 1, "repo": repo, "branch": branch, "base": base, "agent": args.agent, "priority_class": pclass,
                       **({"preview": True} if preview else {}),
@@ -1497,6 +1499,11 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
             if isinstance(prefetched_raw_facts, dict) and isinstance(prefetched_raw_facts.get("issue_body"), str)
             else None
         )
+        brief_source_digest = (
+            hashlib.sha256(brief_source_body.encode("utf-8")).hexdigest()
+            if brief_source_body is not None
+            else None
+        )
         def _run_commission_check():
             reused = prefetched_slot[0]
             if reused is not None:
@@ -1524,10 +1531,19 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
                     env=env_of(),
                     engine=engine,
                     repo_landing_available=bool(D["H"]["uses_spire_land"](config, repo)),
+                    issue_snapshot_digest=snapshot_meta is not None,
+                    snapshot_owner_logins=_snapshot_owner_logins(m_repo, config=config, env=env_of()) if snapshot_meta is not None else (),
                 )
             last_raw_facts[0] = raw_facts
-            if brief_source_body is not None and raw_facts.get("issue_body") != brief_source_body:
-                return {"eligible": False, "error_code": "brief_issue_changed_before_send", "mandate_id": "", "grant_version": 0}
+            if brief_source_body is not None:
+                current_body = raw_facts.get("issue_body")
+                current_digest = (
+                    hashlib.sha256(current_body.encode("utf-8")).hexdigest()
+                    if isinstance(current_body, str)
+                    else ""
+                )
+                if current_body != brief_source_body or current_digest != brief_source_digest:
+                    return {"eligible": False, "error_code": "brief_issue_changed_before_send", "mandate_id": "", "grant_version": 0}
             base_params = _build_commission_check_params(spec, raw_facts, int(stamp))
             mandate_facts = raw_facts.get("mandate")
             require_mandate = (
@@ -1543,6 +1559,10 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
                     mandate_meta["exec_mandate_repo"] = str(mf["mandate_repo"])
                 if isinstance(mf.get("mandate_issue"), int) and mf["mandate_issue"] > 0:
                     mandate_meta["exec_mandate_issue"] = int(mf["mandate_issue"])
+                if isinstance(raw_facts.get("source_body_sha256"), str) and raw_facts["source_body_sha256"]:
+                    mandate_meta["exec_mandate_source_body_sha256"] = str(raw_facts["source_body_sha256"])
+                if isinstance(raw_facts.get("snapshot_sha256"), str) and raw_facts["snapshot_sha256"]:
+                    mandate_meta["exec_mandate_snapshot_sha256"] = str(raw_facts["snapshot_sha256"])
                 limits = spec.get("limits") or {}
                 deleg = (spec.get("authority") or {}).get("delegation") or {}
                 target = spec.get("target") or {}
@@ -1561,10 +1581,17 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
                     "mode_chooser_id": str(mf.get("mode_chooser_id") or ""),
                     "action_held": bool(mf.get("action_held", False)),
                     "requested_goal_rev": str(mf.get("requested_goal_rev") or ""),
+                    "requested_source_repo": str(raw_facts.get("source_repo") or ""),
+                    "requested_source_issue": int(raw_facts.get("source_issue") or 0),
+                    "requested_source_body_sha256": str(raw_facts.get("source_body_sha256") or ""),
+                    "requested_snapshot_sha256": str(raw_facts.get("snapshot_sha256") or ""),
                     "requested_tenant_id": target_tenant,
                     "requested_environment": target_env,
                     "requested_repo": str(target.get("repo") or repo or ""),
                     "requested_source_ref": str(target.get("ref") or ""),
+                    "requested_preview_access": str((spec.get("authority") or {}).get("preview_access") or "none"),
+                    "requested_egress_profile": str((spec.get("authority") or {}).get("egress_profile") or "standard"),
+                    "requested_github_api_access": str((spec.get("authority") or {}).get("github_api_access") or "none"),
                     "requested_deadline_epoch_s": int(limits.get("deadline_epoch_s") or 0),
                     "requested_timeout_seconds": int(limits.get("timeout_seconds") or 0),
                     "requested_seats": int(limits.get("max_seats") or 1),
@@ -1591,6 +1618,8 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
                 rec_dec = store.record_local_pre_send_refusal(domain_key, spec_sha256, ref_code, refusal_meta=refusal_meta)
                 out_code = str(rec_dec.get("error_code") or ref_code)
             detail = _describe_mandate_ceiling_exceeded(last_mandate_params[0]) if out_code == "mandate_ceiling_exceeded" else ""
+            if out_code == "child_ceiling_missing":
+                detail = "the approved mandate has no child_ceiling; reissue the mandate with the approved child ceiling"
             if detail:
                 raise D["Refusal"]("refused: commissioning refused (%s: %s); nothing was sent" % (scrub(out_code, 80), scrub(detail, 240)))
             raise D["Refusal"]("refused: commissioning refused (%s); nothing was sent" % scrub(out_code, 80))
@@ -1851,6 +1880,8 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
             record["issue_snapshot_updated_at"] = str(snapshot_meta[3]).strip()
         if len(snapshot_meta) >= 5 and isinstance(snapshot_meta[4], list):
             record["issue_snapshot_comment_ids"] = [str(x).strip() for x in snapshot_meta[4] if str(x).strip()]
+        if len(snapshot_meta) >= 6 and snapshot_meta[5]:
+            record["issue_snapshot_sha256"] = str(snapshot_meta[5])
     try:
         D["save_record"](state, record)
         if snapshot_meta is not None:
@@ -1951,14 +1982,23 @@ def launch_floor(args, runner, now, reserve, repo, branch, inner):
     opted_in, opt_mid, opt_ver, opt_repo = _resolve_launch_mandate_optin(args, env_of())
     mandate_optin = {"mandate_id": opt_mid, "grant_version": opt_ver, "mandate_repo": opt_repo, "mandate_issue": int(getattr(args, "issue", None) or 0)} if opted_in else None
     mandate_required = (env_of().get("CW_FLOOR_REQUIRE_MANDATE") or "").strip().lower() in ("1", "true", "yes") or bool(mandate_optin)
-    if (
-        COMMISSION_FACTS_PROVIDER is None
-        and mandate_required
-        and getattr(args, "brief_file", None) is not None
-        and not (brief_from_issue or snapshot_issue)
-    ):
+    # Restore mandate identity before choosing/reading a brief.  This closes the
+    # flagless re-launch path: a file cannot bypass a mandate recorded on the worker.
+    early_existing = D["load_record"](state, name)
+    if early_existing is not None and is_exec_http(early_existing) and (early_existing.get("exec_client_label") or early_existing.get("exec_mandate_repo")):
+        rec_mid, rec_ver = _parse_client_label_mandate(early_existing.get("exec_client_label"))
+        rec_repo = str(early_existing.get("exec_mandate_repo") or "").strip()
+        rec_issue_raw = early_existing.get("exec_mandate_issue") if early_existing.get("exec_mandate_issue") is not None else early_existing.get("issue")
+        rec_issue_ok = isinstance(rec_issue_raw, int) and not isinstance(rec_issue_raw, bool) and rec_issue_raw > 0
+        if not rec_mid or rec_ver <= 0 or "/" not in rec_repo or not rec_issue_ok:
+            raise D["Refusal"]("refused: existing approval record for worker %s is incomplete; nothing was sent" % name)
+        if opted_in and (opt_mid, opt_ver, opt_repo, int(getattr(args, "issue", None) or 0)) != (rec_mid, rec_ver, rec_repo, int(rec_issue_raw)):
+            raise D["Refusal"]("refused: re-launch approval flags differ from existing record for worker %s; nothing was sent" % name)
+        mandate_optin = {"mandate_id": rec_mid, "grant_version": rec_ver, "mandate_repo": rec_repo, "mandate_issue": int(rec_issue_raw)}
+        mandate_required = True
+    if mandate_required and not (brief_from_issue or snapshot_issue):
         raise D["Refusal"](
-            "refused: mandate launches require --brief-from-issue or --snapshot-issue so the approved issue body determines the exact brief; nothing was sent"
+            "refused: mandate launches require --brief-from-issue or --snapshot-issue; local, stdin, or --brief-file text is not an approved exact source; nothing was sent"
         )
     prefetched_raw_facts = None
     snapshot_meta = None
@@ -2010,8 +2050,20 @@ def launch_floor(args, runner, now, reserve, repo, branch, inner):
             snap_repo, int(issue_val), issue_body, gh_comments,
             fetched_at=rfc3339(now()), owner_logins=owners, title=issue_title,
         )
+        snapshot_sha = issue_snapshot_brief_sha256(brief)
+        prefetched_raw_facts = build_github_mandate_facts(
+            snap_repo,
+            int(issue_val),
+            mandate_id=str((mandate_optin or {}).get("mandate_id") or ""),
+            grant_version=int((mandate_optin or {}).get("grant_version") or 0),
+            env=env_of(),
+            engine=engine,
+            repo_landing_available=bool(D["H"]["uses_spire_land"](config, repo)),
+            issue_snapshot=(issue_title, issue_body, gh_comments),
+            issue_snapshot_sha256=snapshot_sha,
+        ) if mandate_required else None
         _snap_cids = [str(c["id"]).strip() for c in (gh_comments or []) if isinstance(c, dict) and c.get("id") is not None and str(c.get("id")).strip()]
-        snapshot_meta = (snap_repo, int(issue_val), issue_body, str(issue_updated_at or "").strip(), _snap_cids)
+        snapshot_meta = (snap_repo, int(issue_val), issue_body, str(issue_updated_at or "").strip(), _snap_cids, snapshot_sha)
     else:
         brief = D["H"]["read_brief"](args.brief_file, sys.stdin)
     args.brief_text = brief
@@ -2023,7 +2075,7 @@ def launch_floor(args, runner, now, reserve, repo, branch, inner):
     D["cloud_pr_labels"].cloud_base.check(args)   # a base that is not a branch name is refused before anything is sent
     if not check_only:
         reserve(state)
-    existing = D["load_record"](state, name)
+    existing = early_existing
     if existing is not None and not is_floor(existing):
         if check_only:
             raise D["Refusal"]("refused: --check is not supported on legacy pod record %s; nothing was sent" % name)
@@ -3205,6 +3257,10 @@ def build_github_mandate_facts(
     principal_oid_provider=None,
     repo_landing_available=False,
     timeout_s=_GH_MANDATE_READ_TIMEOUT_S,
+    issue_snapshot=None,
+    issue_snapshot_sha256="",
+    issue_snapshot_digest=False,
+    snapshot_owner_logins=(),
 ):
     """Build commissioning raw_facts from real independent sources (ZERO tautological copying):
     - Caller identity (`authenticated_principal_id`, `commissioner_id`, `mode_chooser_id`):
@@ -3226,7 +3282,26 @@ def build_github_mandate_facts(
     allowed_authors = {a.strip() for a in authors_raw.split(",") if a.strip()} if authors_raw else None
     gh_bin = (src.get("CW_GH_BIN") or "gh").strip() or "gh"
     eff_gh, eff_env, eff_runner = _resolve_intents_gh(engine, issue_repo, gh_bin=gh_bin, runner=runner)
-    body, comments = _fetch_github_issue_and_comments(issue_repo, issue_number, gh_bin=eff_gh, timeout_s=timeout_s, runner=eff_runner, gh_env=eff_env)
+    if issue_snapshot is not None and isinstance(issue_snapshot, (tuple, list)) and len(issue_snapshot) >= 3:
+        _title, body, comments = issue_snapshot[:3]
+    else:
+        if issue_snapshot_digest:
+            _title, body, comments = _fetch_github_issue_snapshot(
+                issue_repo, issue_number, gh_bin=eff_gh, timeout_s=timeout_s,
+                runner=eff_runner, gh_env=eff_env,
+            )
+        else:
+            _title = ""
+            body, comments = _fetch_github_issue_and_comments(
+                issue_repo, issue_number, gh_bin=eff_gh, timeout_s=timeout_s,
+                runner=eff_runner, gh_env=eff_env,
+            )
+    if body is not None and comments is not None and issue_snapshot_digest and not issue_snapshot_sha256:
+        rendered_snapshot = build_issue_snapshot_brief(
+            issue_repo, int(issue_number or 0), body, comments,
+            fetched_at="1970-01-01T00:00:00Z", owner_logins=snapshot_owner_logins, title=_title,
+        )
+        issue_snapshot_sha256 = issue_snapshot_brief_sha256(rendered_snapshot)
     if body is None or comments is None:
         return {
             "require_mandate": True,
@@ -3264,6 +3339,10 @@ def build_github_mandate_facts(
         return {
             "require_mandate": True,
             "issue_body": body,
+            "source_repo": str(issue_repo or "").strip(),
+            "source_issue": int(issue_number or 0),
+            "source_body_sha256": hashlib.sha256(body.encode("utf-8")).hexdigest(),
+            "snapshot_sha256": str(issue_snapshot_sha256 or "").strip(),
             "deliverable_kind": "report",
             "assessment_verdict": "fail",
             "mandate": {
@@ -3278,6 +3357,10 @@ def build_github_mandate_facts(
     return {
         "require_mandate": True,
         "issue_body": body,
+        "source_repo": str(issue_repo or "").strip(),
+        "source_issue": int(issue_number or 0),
+        "source_body_sha256": hashlib.sha256(body.encode("utf-8")).hexdigest(),
+        "snapshot_sha256": str(issue_snapshot_sha256 or "").strip(),
         "authenticated_principal_id": caller_oid,
         "approver_id": str(matched_rec.get("granted_approve_actor") or ""),
         "author_id": str(asmt.get("author_id") or ""),
@@ -3516,6 +3599,19 @@ def _snapshot_owner_logins(repo, *, config=None, env=None):
     return sorted(found)
 
 
+def issue_snapshot_brief_sha256(rendered):
+    """Digest exact rendered snapshot instructions, excluding only fetch timestamp metadata."""
+    if not isinstance(rendered, str):
+        return ""
+    parts = rendered.splitlines(keepends=True)
+    for index, line in enumerate(parts):
+        if line.startswith("- Snapshot-At: "):
+            del parts[index]
+            break
+    canonical = "".join(parts)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def build_issue_snapshot_brief(
     repo, number, issue_body, comments=None, *,
     fetched_at=None, owner_logins=(), title="", max_bytes=SNAPSHOT_BRIEF_MAX_BYTES,
@@ -3547,6 +3643,11 @@ def build_issue_snapshot_brief(
             continue
         author = str(((c.get("user") or {}).get("login") if isinstance(c.get("user"), dict) else c.get("author")) or "").strip()
         body = c.get("body") if isinstance(c.get("body"), str) else ""
+        # Governance records describe approval state; they are not owner instructions and
+        # cannot contain a digest of a snapshot in which that record is itself embedded.
+        if _MANDATE_EVENT_BLOCK_RE.search(body) or _ASSESSMENT_BLOCK_RE.search(body):
+            omitted_count += 1
+            continue
         sig = last_line_fleet_signer(body)
         is_owner_acct = bool(author and author.lower() in owner_set)
         is_cos_signed = is_owner_acct and (sig == "cos")

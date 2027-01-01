@@ -11,6 +11,7 @@ and actual `cmd_read` / `status_lines` callers over:
 from __future__ import annotations
 
 import io
+import hashlib
 import json
 import os
 import sys
@@ -181,9 +182,30 @@ class TestExecCommissioningFixture(Base):
         cfg = {"land_repos": [REPO_NAME]}
         eng = mock.Mock()
         eng.now.return_value = self.clock[0]
-        brief_path = self.state / f"{args.name}.brief.txt"
-        brief_path.write_text(brief, encoding="utf-8")
-        args.brief_file = str(brief_path)
+        real_mandate = (
+            (os.environ.get("CW_FLOOR_REQUIRE_MANDATE") or eff_env.get("CW_FLOOR_REQUIRE_MANDATE") or "").strip().lower() in ("1", "true", "yes")
+            or bool(os.environ.get("CW_MANDATE_ID") or getattr(args, "mandate_id", None))
+        )
+        custom_mandate_issue_body = "## Goal\nSynthetic approved control.\n\n## Plan\nVerify the exact issue body.\n\n## Criteria\nOne exact submission.\n\n## Delivery\nReport only.\n"
+        effective_facts_provider = facts_provider
+        if real_mandate and facts_provider is not None:
+            def _wrapped_provider(n, r, s):
+                facts = dict(facts_provider(n, r, s) or {})
+                facts.setdefault("issue_body", custom_mandate_issue_body)
+                if isinstance(facts.get("mandate"), dict):
+                    facts["mandate"] = dict(facts["mandate"])
+                    facts["mandate"].setdefault("mandate_repo", "acme-org/project-repo")
+                    facts["mandate"].setdefault("mandate_issue", int(args.issue or 0))
+                return facts
+            effective_facts_provider = _wrapped_provider
+        if real_mandate:
+            args.brief_file = None
+            args.brief_from_issue = True
+            args.snapshot_issue = False
+        else:
+            brief_path = self.state / f"{args.name}.brief.txt"
+            brief_path.write_text(brief, encoding="utf-8")
+            args.brief_file = str(brief_path)
 
         def _fake_build_engine(_runner, _now, _mode, writable=True):
             return eng, self.state, cfg
@@ -198,8 +220,13 @@ class TestExecCommissioningFixture(Base):
             p = Path(st) / "cloud" / f"{wname}.json"
             return json.loads(p.read_text(encoding="utf-8")) if p.is_file() else None
 
+        mandate_build_patch = (
+            mock.patch.object(self.cf, "build_github_mandate_facts", side_effect=lambda *a, **k: effective_facts_provider(a[0], a[1] if len(a) > 1 else args.issue, None))
+            if real_mandate and facts_provider is not None else mock.patch.object(self.cf, "build_github_mandate_facts", wraps=self.cf.build_github_mandate_facts)
+        )
         with mock.patch.dict(os.environ, eff_env, clear=False), \
-             mock.patch.object(self.cf, "COMMISSION_FACTS_PROVIDER", facts_provider), \
+             mock.patch.object(self.cf, "COMMISSION_FACTS_PROVIDER", effective_facts_provider), \
+             mandate_build_patch, \
              mock.patch.object(self.cf, "_verify_exec_kernel", return_value=None), \
              mock.patch.object(self.cf, "floor_who", return_value=who), \
              mock.patch.object(self.cf, "_ensure_floor_settings", return_value=eff_env), \
@@ -584,6 +611,7 @@ class TestExecCommissioningFixture(Base):
             "tenant_id": "tenant-1",
             "environment": "staging",
             "goal_rev": "goal-r1",
+            "plan_rev": "plan-r1",
             "criteria_rev": "crit-r1",
             "delivery_rev": "deliv-r1",
             "deliverable_kind": "required_landed_code",
@@ -760,6 +788,7 @@ class TestExecCommissioningFixture(Base):
             "tenant_id": "tenant-1",
             "environment": "staging",
             "goal_rev": revs["goal_rev"],
+            "plan_rev": revs["plan_rev"],
             "criteria_rev": revs["criteria_rev"],
             "delivery_rev": revs["delivery_rev"],
             "deliverable_kind": "required_landed_code",
@@ -913,6 +942,7 @@ class TestExecCommissioningFixture(Base):
             "tenant_id": "tenant-1",
             "environment": "staging",
             "goal_rev": "goal-r1",
+            "plan_rev": "plan-rev-1",
             "criteria_rev": "crit-rev-1",
             "delivery_rev": "deliv-rev-1",
             "deliverable_kind": "report",
@@ -967,6 +997,9 @@ class TestExecCommissioningFixture(Base):
         try:
             os.environ["CW_FLOOR_ENVIRONMENT"] = "production"
             os.environ["CW_FLOOR_TENANT_ID"] = "tenant-1"
+            os.environ["CW_MANDATE_ID"] = "mnd-crash-1"
+            os.environ["CW_MANDATE_GRANT_VERSION"] = "1"
+            os.environ["CW_MANDATE_ISSUE_REPO"] = "acme-org/project-repo"
             tr_prod = _SyntheticQueueBlobTransport()
             with self.assertRaises(self.cf.D["Refusal"]) as cm_prod:
                 self._launch_outer(
@@ -1716,6 +1749,8 @@ class TestExecCommissioningFixture(Base):
         revs_p = self.cf.extract_exact_plan_revisions(issue_body_p)
         rec_deleg = {
             "mandate_id": "mnd-deleg-1", "grant_version": 1, "principal_id": "owner-1",
+            "mandate_repo": "acme-org/project-repo", "mandate_issue": 584,
+            "source_body_sha256": hashlib.sha256(issue_body_p.encode("utf-8")).hexdigest(),
             "tenant_id": "tenant-1", "environment": "staging",
             "goal_rev": revs_p["goal_rev"], "plan_rev": revs_p["plan_rev"], "approved_assessment_id": "asmt-p-1",
             "criteria_rev": revs_p["criteria_rev"], "delivery_rev": revs_p["delivery_rev"],
@@ -1805,7 +1840,7 @@ class TestExecCommissioningFixture(Base):
                 args_rogue.child_landing_destinations = ["refs/heads/other"]
                 with self.assertRaises(self.cf.D["Refusal"]) as cm_rogue:
                     self._launch_outer(args_rogue, facts_provider=None, transport=tr_rogue)
-                self.assertIn("mandate_ceiling_exceeded", str(cm_rogue.exception))
+                self.assertIn("child_ceiling_destination_exceeded", str(cm_rogue.exception))
                 self.assertEqual(tr_rogue.queue_posts, [])
         finally:
             os.environ.clear()
@@ -2022,9 +2057,12 @@ class TestExecCommissioningFixture(Base):
              mock.patch.object(self.cf, "floor_who", return_value="tester"), \
              mock.patch.dict(self.cw.H, {"build_engine": lambda _r, _n, _s: (mock.Mock(), relaunch_state, {}), "read_brief": lambda _p, _in: "brief"}), \
              mock.patch.object(self.cw, "load_record", _rel_load):
-            # (1a) Re-launch with NO approval flags -> inherits record's approval (mandate_optin is populated, never None!)
-            self.cf.launch_floor(_rel_args(), mock.Mock(), lambda: 1900000000.0, lambda _s: None, REPO_NAME, "feat/x", mock.Mock())
-            self.assertEqual(captured_optins, [{"mandate_id": "mnd-rel", "grant_version": 1, "mandate_repo": "acme-org/proj", "mandate_issue": 42}])
+            # (1a) Re-launch restores the record's mandate before the brief-source guard;
+            # a flagless local file is refused before a replacement spec can be considered.
+            with self.assertRaises(self.cf.D["Refusal"]) as relaunch_file_refusal:
+                self.cf.launch_floor(_rel_args(), mock.Mock(), lambda: 1900000000.0, lambda _s: None, REPO_NAME, "feat/x", mock.Mock())
+            self.assertIn("local, stdin, or --brief-file text is not an approved exact source", str(relaunch_file_refusal.exception))
+            self.assertEqual(captured_optins, [])
             # (1b) Re-launch with DIFFERING approval flags -> Refusal!
             with self.assertRaises(self.cf.D["Refusal"]):
                 self.cf.launch_floor(_rel_args(mandate_id="mnd-other", mandate_version=1, mandate_repo="acme-org/proj"), mock.Mock(), lambda: 1900000000.0, lambda _s: None, REPO_NAME, "feat/x", mock.Mock())
@@ -2772,6 +2810,8 @@ class TestExecCommissioningFixture(Base):
         def _base_approval(*, include_plan_rev=True, include_asmt_id=True, plan_rev=None, asmt_id="asmt-shard-2"):
             rec = {
                 "mandate_id": "mnd-shard-1", "grant_version": 1, "principal_id": "owner-1",
+                "mandate_repo": "acme-org/project-repo", "mandate_issue": 604,
+                "source_body_sha256": hashlib.sha256(plan_v1.encode("utf-8")).hexdigest(),
                 "tenant_id": "tenant-1", "environment": "staging",
                 "goal_rev": revs_v1["goal_rev"],
                 "criteria_rev": revs_v1["criteria_rev"],
@@ -2840,7 +2880,7 @@ class TestExecCommissioningFixture(Base):
             args = types.SimpleNamespace(
                 name=f"w-{case_name}", repo=REPO_NAME, base="main", branch="main",
                 role="policy-auditor", agent="coder", issue=604, reports_to="cos",
-                hard="10m", idle="10m", brief_file=None,
+                hard="10m", idle="10m", brief_file=None, brief_from_issue=True, snapshot_issue=False,
                 shape=None, pr_labels=None, preview=False,
                 mandate_id="mnd-shard-1", mandate_version=1, mandate_repo="acme-org/project-repo",
             )
@@ -2895,7 +2935,7 @@ class TestExecCommissioningFixture(Base):
         ]
         rc, err, sent = _run_cli_case("replay-604", issue_body=plan_v2, comments=c_604)
         self.assertIsNone(rc)
-        self.assertIn("assessment_binding_mismatch", err)
+        self.assertIn("mandate_source_binding_mismatch", err)
         self.assertEqual(sent, [])
 
         # 1b) Changed plan + re-posted assessment reusing old assessment_id -> plan_revision_mismatch, 0 sent!
@@ -2907,7 +2947,7 @@ class TestExecCommissioningFixture(Base):
         ]
         rc, err, sent = _run_cli_case("plan-mismatch", issue_body=plan_v2, comments=c_plan_only)
         self.assertIsNone(rc)
-        self.assertIn("plan_revision_mismatch", err)
+        self.assertIn("mandate_source_binding_mismatch", err)
         self.assertEqual(sent, [])
 
         # 2) Same plan + second assessment under old approval -> assessment_binding_mismatch, 0 sent!

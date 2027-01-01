@@ -41,6 +41,10 @@ structure MandateRecord where
   planRev : String := ""
   criteriaRev : String
   deliveryRev : String
+  mandateRepo : String := ""
+  mandateIssue : Nat := 0
+  sourceBodySha256 : String := ""
+  snapshotSha256 : String := ""
   hasChildCeiling : Bool := false
   childCeiling : ChildCeiling := defaultChildCeiling
   deliverableKind : DeliverableKind
@@ -127,10 +131,17 @@ structure MandateCommissionInput where
   modeChooserId : String
   actionHeld : Bool
   requestedGoalRev : String
+  requestedSourceRepo : String
+  requestedSourceIssue : Nat
+  requestedSourceBodySha256 : String
+  requestedSnapshotSha256 : String
   requestedTenantId : String
   requestedEnvironment : String
   requestedRepo : String
   requestedSourceRef : String
+  requestedPreviewAccess : PreviewAccess
+  requestedEgressProfile : EgressProfile
+  requestedGithubApiAccess : GithubApiAccess
   requestedDeadlineEpochS : Nat
   requestedTimeoutSeconds : Nat
   requestedSeats : Nat
@@ -158,6 +169,9 @@ def ceilingPermitsRequest (rec : MandateRecord) (inp : MandateCommissionInput) :
   inp.base.effectClass.rank <= rec.ceiling.effectClass.rank &&
   inp.base.repoAccess.rank <= rec.ceiling.repoAccess.rank &&
   inp.base.landingPolicy.rank <= rec.ceiling.landingPolicy.rank &&
+  inp.requestedPreviewAccess.rank <= rec.ceiling.previewAccess.rank &&
+  inp.requestedEgressProfile.rank <= rec.ceiling.egressProfile.rank &&
+  inp.requestedGithubApiAccess.rank <= rec.ceiling.githubApiAccess.rank &&
   rec.ceiling.minProofRequirement.rank <= inp.base.proofRequirement.rank &&
   rec.allowedRepos.contains inp.requestedRepo &&
   rec.allowedSourceRefs.contains inp.requestedSourceRef &&
@@ -173,6 +187,51 @@ def ceilingPermitsRequest (rec : MandateRecord) (inp : MandateCommissionInput) :
      inp.hasChildCeiling == rec.hasChildCeiling &&
      childCeilingFits inp.childCeiling rec.childCeiling &&
      allIn inp.childCeiling.landingDestinations rec.allowedLandingDestinations))
+
+def childCeilingRefusal (rec : MandateRecord) (inp : MandateCommissionInput) : Option String :=
+  if !rec.hasChildCeiling then some "child_ceiling_missing"
+  else if !inp.hasChildCeiling then some "child_ceiling_request_missing"
+  else if inp.childCeiling.effectClass.rank > rec.childCeiling.effectClass.rank then some "child_ceiling_effect_exceeded"
+  else if inp.childCeiling.repoAccess.rank > rec.childCeiling.repoAccess.rank then some "child_ceiling_repo_exceeded"
+  else if inp.childCeiling.landingPolicy.rank > rec.childCeiling.landingPolicy.rank then some "child_ceiling_landing_exceeded"
+  else if !allIn inp.childCeiling.landingDestinations rec.childCeiling.landingDestinations then some "child_ceiling_destination_exceeded"
+  else if inp.childCeiling.previewAccess.rank > rec.childCeiling.previewAccess.rank then some "child_ceiling_preview_exceeded"
+  else if inp.childCeiling.egressProfile.rank > rec.childCeiling.egressProfile.rank then some "child_ceiling_egress_exceeded"
+  else if inp.childCeiling.githubApiAccess.rank > rec.childCeiling.githubApiAccess.rank then some "child_ceiling_github_exceeded"
+  else none
+
+def sourceBindingPermits (rec : MandateRecord) (inp : MandateCommissionInput) : Bool :=
+  (inp.requestedSourceRepo.isEmpty && inp.requestedSourceIssue == 0 && inp.requestedSourceBodySha256.isEmpty) ||
+  (!rec.mandateRepo.isEmpty && rec.mandateIssue > 0 && !rec.sourceBodySha256.isEmpty &&
+  inp.requestedSourceRepo == rec.mandateRepo &&
+  inp.requestedSourceIssue == rec.mandateIssue &&
+  !inp.requestedSourceBodySha256.isEmpty && inp.requestedSourceBodySha256 == rec.sourceBodySha256 &&
+  (inp.requestedSnapshotSha256.isEmpty ||
+    (!rec.snapshotSha256.isEmpty && inp.requestedSnapshotSha256 == rec.snapshotSha256)))
+
+def ceilingRefusal (rec : MandateRecord) (inp : MandateCommissionInput) : Option String :=
+  if inp.base.delegationEnabled then
+    match childCeilingRefusal rec inp with
+    | some code => some code
+    | none => if ceilingPermitsRequest rec inp then none else some "mandate_ceiling_exceeded"
+  else if ceilingPermitsRequest rec inp then none else some "mandate_ceiling_exceeded"
+
+theorem ceiling_refusal_none_implies_within (rec : MandateRecord) (inp : MandateCommissionInput)
+    (h : ceilingRefusal rec inp = none) : ceilingPermitsRequest rec inp = true := by
+  unfold ceilingRefusal at h
+  by_cases hd : inp.base.delegationEnabled = true
+  · simp only [hd, ite_true] at h
+    cases hcc : childCeilingRefusal rec inp with
+    | some code => simp [hcc] at h
+    | none =>
+        simp only [hcc] at h
+        by_cases hc : ceilingPermitsRequest rec inp = true
+        · exact hc
+        · simp [hc] at h
+  · simp [hd] at h
+    by_cases hc : ceilingPermitsRequest rec inp = true
+    · exact hc
+    · simp [hc] at h
 
 def refuseMandate (code : String) : MandateCommissionDecision :=
   { eligible := false, mandateId := "", grantVersion := 0, errorCode := code }
@@ -195,6 +254,8 @@ def decideMandateCommission (inp : MandateCommissionInput) : MandateCommissionDe
         refuseMandate "approval_id_mismatch"
       else if inp.requestedGoalRev.isEmpty || inp.requestedGoalRev != rec.goalRev then
         refuseMandate "goal_revision_mismatch"
+      else if !sourceBindingPermits rec inp then
+        refuseMandate "mandate_source_binding_mismatch"
       else if inp.base.deliverableKind != rec.deliverableKind then
         refuseMandate "deliverable_kind_mismatch"
       else if inp.base.approvedPlanRev != rec.planRev ||
@@ -204,8 +265,8 @@ def decideMandateCommission (inp : MandateCommissionInput) : MandateCommissionDe
       else if inp.base.deliverableKind == .requiredLandedCode &&
               inp.base.landingPolicy != rec.ceiling.landingPolicy then
         refuseMandate "landing_policy_mismatch"
-      else if !ceilingPermitsRequest rec inp then
-        refuseMandate "mandate_ceiling_exceeded"
+      else if (ceilingRefusal rec inp).isSome then
+        refuseMandate ((ceilingRefusal rec inp).getD "mandate_ceiling_exceeded")
       else
         let baseDec := decideCommissionCheck inp.base
         if baseDec.eligible then
@@ -446,11 +507,13 @@ theorem mandate_eligible_implies_within_ceiling (inp : MandateCommissionInput) (
   have ⟨_, h8⟩ := ite_refuse_true h7
   have ⟨_, h9⟩ := ite_refuse_true h8
   have ⟨_, h10⟩ := ite_refuse_true h9
-  have ⟨hCeil, _⟩ := ite_refuse_true h10
-  simp only [Bool.not_eq_true'] at hCeil
-  cases hc : ceilingPermitsRequest rec inp with
-  | true => rfl
-  | false => simp [hc] at hCeil
+  have ⟨_, h11⟩ := ite_refuse_true h10
+  have ⟨hCeil, _⟩ := ite_refuse_true h11
+  have hNone : ceilingRefusal rec inp = none := by
+    cases hc : ceilingRefusal rec inp with
+    | none => rfl
+    | some code => simp [hc] at hCeil
+  exact ceiling_refusal_none_implies_within rec inp hNone
 
 /-- Old `fleetkit_eligible_binds_same_mandate`: Eligible decision returns the exact active
     `mandateId` and `grantVersion`, binds `base.approvalId` to `s!"{mandateId}:{grantVersion}"`,
@@ -472,11 +535,12 @@ theorem mandate_eligible_binds_same_mandate (inp : MandateCommissionInput) (rec 
   have ⟨hMode, h5⟩ := ite_refuse_true h4
   have ⟨hAppId, h6⟩ := ite_refuse_true h5
   have ⟨hGoal, h7⟩ := ite_refuse_true h6
-  have ⟨hKind, h8⟩ := ite_refuse_true h7
-  have ⟨hRevs, h9⟩ := ite_refuse_true h8
-  have ⟨hLand, h10⟩ := ite_refuse_true h9
-  have ⟨hCeil, hBase⟩ := ite_refuse_true h10
-  simp only [hHeld, hEmpty, hApp, hCom, hMode, hAppId, hGoal, hKind, hRevs, hLand, hCeil]
+  have ⟨hSource, h8⟩ := ite_refuse_true h7
+  have ⟨hKind, h9⟩ := ite_refuse_true h8
+  have ⟨hRevs, h10⟩ := ite_refuse_true h9
+  have ⟨hLand, h11⟩ := ite_refuse_true h10
+  have ⟨hCeil, hBase⟩ := ite_refuse_true h11
+  simp only [hHeld, hEmpty, hApp, hCom, hMode, hAppId, hGoal, hSource, hKind, hRevs, hLand, hCeil]
   cases hbd : (decideCommissionCheck inp.base).eligible with
   | false => simp [hbd, refuseMandate] at hBase
   | true =>
@@ -525,10 +589,11 @@ theorem mandate_author_and_assessor_separate_from_approver (inp : MandateCommiss
       have ⟨_, h9⟩ := ite_refuse_true h8
       have ⟨_, h10⟩ := ite_refuse_true h9
       have ⟨_, h11⟩ := ite_refuse_true h10
+      have ⟨_, h12⟩ := ite_refuse_true h11
       have hBase : (decideCommissionCheck inp.base).eligible = true := by
         cases hbd : (decideCommissionCheck inp.base).eligible with
         | true => rfl
-        | false => simp [hbd, refuseMandate] at h11
+        | false => simp [hbd, refuseMandate] at h12
       unfold decideCommissionCheck at hBase
       have ⟨_, hb1⟩ := ite_base_true hBase
       have ⟨_, hb2⟩ := ite_base_true hb1
@@ -558,13 +623,14 @@ theorem mandate_coding_anti_downgrade (inp : MandateCommissionInput) (rec : Mand
   have ⟨_, h7⟩ := ite_refuse_true h6
   have ⟨_, h8⟩ := ite_refuse_true h7
   have ⟨_, h9⟩ := ite_refuse_true h8
-  have ⟨hLand, h10⟩ := ite_refuse_true h9
-  have ⟨_, h11⟩ := ite_refuse_true h10
+  have ⟨_, h10⟩ := ite_refuse_true h9
+  have ⟨hLand, h11⟩ := ite_refuse_true h10
+  have ⟨_, h12⟩ := ite_refuse_true h11
   simp only [hKind, beq_self_eq_true, Bool.true_and, bne_iff_ne, ne_eq, Decidable.not_not] at hLand
   have hBase : (decideCommissionCheck inp.base).eligible = true := by
     cases hbd : (decideCommissionCheck inp.base).eligible with
     | true => rfl
-    | false => simp [hbd, refuseMandate] at h11
+    | false => simp [hbd, refuseMandate] at h12
   unfold decideCommissionCheck at hBase
   have ⟨_, hb1⟩ := ite_base_true hBase
   have ⟨_, hb2⟩ := ite_base_true hb1
@@ -611,10 +677,11 @@ theorem mandate_report_refuses_write (inp : MandateCommissionInput)
       have ⟨_, h9⟩ := ite_refuse_true h8
       have ⟨_, h10⟩ := ite_refuse_true h9
       have ⟨_, h11⟩ := ite_refuse_true h10
+      have ⟨_, h12⟩ := ite_refuse_true h11
       have hBase : (decideCommissionCheck inp.base).eligible = true := by
         cases hbd : (decideCommissionCheck inp.base).eligible with
         | true => rfl
-        | false => simp [hbd, refuseMandate] at h11
+        | false => simp [hbd, refuseMandate] at h12
       unfold decideCommissionCheck at hBase
       have ⟨_, hb1⟩ := ite_base_true hBase
       have ⟨_, hb2⟩ := ite_base_true hb1
@@ -705,6 +772,10 @@ private def sampleRecord (ver : Nat) : MandateRecord := {
   planRev := "plan-r1"
   criteriaRev := "crit-r1"
   deliveryRev := "deliv-r1"
+  mandateRepo := "acme-org/project-repo"
+  mandateIssue := 42
+  sourceBodySha256 := "body-sha-1"
+  snapshotSha256 := ""
   deliverableKind := .requiredLandedCode
   grantedApproveActor := "owner-1"
   grantedCommissionActor := "owner-1"
@@ -757,10 +828,17 @@ private def sampleInput : MandateCommissionInput := {
   modeChooserId := "owner-1"
   actionHeld := false
   requestedGoalRev := "goal-r1"
+  requestedSourceRepo := "acme-org/project-repo"
+  requestedSourceIssue := 42
+  requestedSourceBodySha256 := "body-sha-1"
+  requestedSnapshotSha256 := ""
   requestedTenantId := "tenant-1"
   requestedEnvironment := "staging"
   requestedRepo := "acme-org/widget-service"
   requestedSourceRef := "refs/heads/main"
+  requestedPreviewAccess := .none
+  requestedEgressProfile := .standard
+  requestedGithubApiAccess := .none
   requestedDeadlineEpochS := 1900
   requestedTimeoutSeconds := 600
   requestedSeats := 1

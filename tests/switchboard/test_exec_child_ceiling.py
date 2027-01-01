@@ -51,10 +51,10 @@ def _auth_origin(origin="direct", *, ceiling_override=None, allowed_landing_dest
         "preview_access": "none",
         "egress_profile": "standard",
         "github_api_access": "write",
-        "delegation": {"allowed": True, "remaining_depth": 2, "remaining_children": 20},
+        "delegation": {"allowed": True, "remaining_depth": 2, "remaining_children": 1000000},
         "min_proof_requirement": "turn_evidence",
         "deadline_epoch_s": 1797900000,
-        "remaining_timeout_seconds": 3600,
+        "remaining_timeout_seconds": 7200,
         "remaining_seats": 4,
         "max_inflight": 10,
         "current_inflight": 0,
@@ -72,7 +72,7 @@ def _auth_origin(origin="direct", *, ceiling_override=None, allowed_landing_dest
         "allowed_repos": ["acme-org/widget-service"],
         "allowed_landing_destinations": list(allowed_landing_destinations if allowed_landing_destinations is not None else ["refs/heads/main"]),
         "grant_ceiling": ceiling,
-        "now_epoch_s": 1797870000,
+        "now_epoch_s": 1797860000,
     }
 
 
@@ -340,7 +340,7 @@ class TestExecChildCeiling(Base):
             "parent_state": "running",
             "allowed_supervisors": ["supervisor-alpha"],
             "allowed_repos": ["acme-org/widget-service"],
-            "now_epoch_s": 1797870000,
+            "now_epoch_s": 1797860000,
             "effective_grant": {
                 "repo": "acme-org/widget-service",
                 "effect_class": "artifact_only",
