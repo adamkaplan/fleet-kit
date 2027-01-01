@@ -279,6 +279,36 @@ theorem counterexample_issue_03_new_generation_takes_over_same_operation :
 theorem old_generation_cannot_claim_after_takeover :
     (decideClaim { claimInputA8 with holder := holder7, activeHolder := active8 }).granted = false := rfl
 
+def oldFailureA : FailureFact := {
+  operationAssignment := opA.assignment
+  operationItem := opA.item
+  itemRevision := opA.itemRevision
+  role := opA.role
+  runningNumber := opA.runningNumber
+  cause := .checkFailure
+  checkOrRule := "checks"
+  failingTarget := "A"
+  evidenceDigest := "old-evidence"
+}
+
+def nextFailureA : FailureFact :=
+  { oldFailureA with evidenceDigest := "new-evidence" }
+
+def foreignFailureA : FailureFact :=
+  { nextFailureA with operationItem := "C", failingTarget := "C" }
+
+theorem foreign_failure_cannot_grant_claim :
+    (decideClaim { claimInputA8 with failures := [foreignFailureA], nextFailure := some foreignFailureA }).granted = false ∧
+    (decideClaim { claimInputA8 with failures := [foreignFailureA], nextFailure := some foreignFailureA }).errorCode =
+      "failure_operation_mismatch" :=
+  ⟨rfl, rfl⟩
+
+theorem same_failure_identity_with_new_evidence_blocks_claim_retry :
+    (decideClaim { claimInputA8 with failures := [oldFailureA], nextFailure := some nextFailureA }).granted = false ∧
+    (decideClaim { claimInputA8 with failures := [oldFailureA], nextFailure := some nextFailureA }).errorCode =
+      "blocked_no_progress" :=
+  ⟨rfl, rfl⟩
+
 theorem counterexample_issue_10_unpermitted_choice_cannot_claim :
     (decideClaim { claimInputA8 with existingClaims := [], permittedIds := ["C"] }).granted = false := rfl
 

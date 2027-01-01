@@ -1011,7 +1011,15 @@ private def dispositionWord : ItemDisposition → String
   | .blocked _ => "blocked"
   | .cancelled => "cancelled"
 
-private def parseFailureFact (j : Json) : Except String FailureFact := do
+private def parseFailureFact (j : Json) (key : OperationKey) (requireIdentity : Bool) : Except String FailureFact := do
+  let operationAssignment ← if requireIdentity then
+    parseRequiredString j "operation_assignment"
+  else
+    pure ((j.getObjValAs? String "operation_assignment").toOption.getD key.assignment)
+  let runningNumber ← if requireIdentity then
+    parseRequiredNat j "running_number"
+  else
+    pure ((j.getObjValAs? Nat "running_number").toOption.getD key.runningNumber)
   let cause ← match ← j.getObjValAs? String "cause" with
     | "execution_failure" => pure TypedCause.executionFailure
     | "check_failure" => pure TypedCause.checkFailure
@@ -1020,9 +1028,11 @@ private def parseFailureFact (j : Json) : Except String FailureFact := do
     | "base_missing" => pure TypedCause.baseMissing
     | other => throw s!"invalid typed cause: {other}"
   pure {
+    operationAssignment
     operationItem := ← j.getObjValAs? String "operation_item"
     itemRevision := ← j.getObjValAs? String "item_revision"
     role := ← parseOperationRole (← j.getObjValAs? String "role")
+    runningNumber
     cause
     checkOrRule := ← j.getObjValAs? String "check_or_rule"
     failingTarget := ← j.getObjValAs? String "failing_target"
@@ -1160,17 +1170,17 @@ private def handleGovStepClaim (p : Json) : Except String Json := do
     | .error _ => throw "missing existing_claims"
     | _ => throw "existing_claims must be an array"
   let failures ← match p.getObjVal? "failures" with
-    | .ok (.arr xs) => xs.toList.mapM parseFailureFact
-    | .error _ => pure []
+    | .ok (.arr xs) => xs.toList.mapM (parseFailureFact · operation true)
+    | .error _ => throw "missing failures"
     | _ => throw "failures must be an array"
   let scheduledRetryKeys ← match p.getObjVal? "scheduled_retry_keys" with
     | .ok (.arr xs) => xs.toList.mapM parseOperationKey
-    | .error _ => pure []
+    | .error _ => throw "missing scheduled_retry_keys"
     | _ => throw "scheduled_retry_keys must be an array"
   let nextFailure ← match p.getObjVal? "next_failure" with
     | .ok .null => pure none
-    | .ok raw => pure (some (← parseFailureFact raw))
-    | .error _ => pure none
+    | .ok raw => pure (some (← parseFailureFact raw operation true))
+    | .error _ => throw "missing next_failure"
   let dec := decideClaim {
     graph := g
     evidences := evs
@@ -1427,15 +1437,15 @@ private def handleGovCompletionStep (operation : String) (p : Json) : Except Str
       let b ← parseBlockFact (← p.getObjVal? "block")
       pure (Json.mkObj [("valid", Json.bool (blockIsValid b))])
   | "retry" =>
+      let key ← parseOperationKey (← p.getObjVal? "key")
       let failuresJson ← match p.getObjVal? "failures" with
-        | .ok (.arr xs) => xs.toList.mapM parseFailureFact
+        | .ok (.arr xs) => xs.toList.mapM (parseFailureFact · key false)
         | _ => throw "failures must be an array"
       let scheduled ← match p.getObjVal? "scheduled_retry_keys" with
         | .ok (.arr xs) => (xs.toList.mapM parseOperationKey).map (fun ks => ks.map retryIdentity)
         | .error _ => throw "missing scheduled_retry_keys"
         | _ => throw "scheduled_retry_keys must be an array"
-      let next ← parseFailureFact (← p.getObjVal? "next_failure")
-      let key ← parseOperationKey (← p.getObjVal? "key")
+      let next ← parseFailureFact (← p.getObjVal? "next_failure") key false
       let dec := nextAttemptDecision { failures := failuresJson, scheduledRetryAssignments := scheduled }
         key next (← p.getObjValAs? Bool "temporary_platform_fault")
         ((p.getObjValAs? Nat "wake_time").toOption.getD 0)

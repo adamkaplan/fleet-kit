@@ -284,6 +284,7 @@ inductive RetryDecision where
   | scheduledRetry
   | failure
   | blockedNoProgress
+  | operationMismatch
   deriving DecidableEq, Repr
 
 def RetryDecision.word : RetryDecision → String
@@ -291,6 +292,7 @@ def RetryDecision.word : RetryDecision → String
   | .scheduledRetry => "scheduled_retry"
   | .failure => "failure"
   | .blockedNoProgress => "blocked_no_progress"
+  | .operationMismatch => "operation_mismatch"
 
 inductive TypedCause where
   | executionFailure
@@ -301,9 +303,11 @@ inductive TypedCause where
   deriving DecidableEq, Repr
 
 structure FailureFact where
+  operationAssignment : String
   operationItem : String
   itemRevision : String
   role : OperationRole
+  runningNumber : Nat
   cause : TypedCause
   checkOrRule : String
   failingTarget : String
@@ -312,21 +316,29 @@ structure FailureFact where
 
 structure AttemptHistory where
   failures : List FailureFact
-  scheduledRetryAssignments : List (String × String × String × OperationRole)
+  scheduledRetryAssignments : List (String × String × String × OperationRole × Nat)
   deriving DecidableEq, Repr
 
-def failureIdentity (f : FailureFact) : String × String × OperationRole × TypedCause × String × String :=
-  (f.operationItem, f.itemRevision, f.role, f.cause, f.checkOrRule, f.failingTarget)
+def failureIdentity (f : FailureFact) :
+    String × String × String × OperationRole × Nat × TypedCause × String × String :=
+  (f.operationAssignment, f.operationItem, f.itemRevision, f.role, f.runningNumber,
+    f.cause, f.checkOrRule, f.failingTarget)
 
 def changedFactPermitsAttempt (h : AttemptHistory) (next : FailureFact) : Bool :=
   !h.failures.any (fun old => failureIdentity old == failureIdentity next)
 
-def retryIdentity (key : OperationKey) : String × String × String × OperationRole :=
-  (key.assignment, key.item, key.itemRevision, key.role)
+def retryIdentity (key : OperationKey) : String × String × String × OperationRole × Nat :=
+  (key.assignment, key.item, key.itemRevision, key.role, key.runningNumber)
+
+def failureMatchesOperation (key : OperationKey) (f : FailureFact) : Bool :=
+  f.operationAssignment == key.assignment && f.operationItem == key.item &&
+    f.itemRevision == key.itemRevision && f.role == key.role &&
+    f.runningNumber == key.runningNumber
 
 def nextAttemptDecision (h : AttemptHistory) (key : OperationKey) (next : FailureFact)
     (temporaryPlatformFault : Bool) (wakeTime : Nat) : RetryDecision :=
-  if temporaryPlatformFault then
+  if !failureMatchesOperation key next then .operationMismatch
+  else if temporaryPlatformFault then
     if h.scheduledRetryAssignments.contains (retryIdentity key) then .failure
     else if wakeTime == 0 then .failure
     else .scheduledRetry
@@ -357,8 +369,14 @@ def factSatisfiesEdge (g : PlanGraph) (facts : List RequiredItemFacts)
         match f.proofKind with
         | .landedCode => f.operationResults.any fun op =>
             op.key.assignment == g.assignment && successfulWritingOperation f op &&
+            !op.landedCommit.isEmpty && op.landedCommit == f.checkedCommit &&
+            op.landingDestination == f.landingDestination &&
+            f.checkedDestination == f.landingDestination &&
+            f.landingDestination == e.requiredLandingDest &&
+            f.currentDestinationContainsCommit && f.requiredChecksPass &&
             base.ancestry.any fun a => a.verified && a.repo == e.requiredRepo &&
-              a.destination == e.requiredLandingDest && a.landedCommit == op.landedCommit &&
+              a.destination == op.landingDestination &&
+              a.destination == e.requiredLandingDest && a.landedCommit == f.checkedCommit &&
               a.baseTip == base.tip
         | .judged | .principalAccepted => true
     | _ => false
@@ -546,22 +564,24 @@ theorem old_fact_in_history_never_allows_attempt (h : AttemptHistory) (f : Failu
 
 theorem temporary_platform_fault_has_one_timed_scheduled_retry
     (h : AttemptHistory) (key : OperationKey) (f : FailureFact) (wake : Nat)
+    (hbound : failureMatchesOperation key f = true)
     (hfirst : retryIdentity key ∉ h.scheduledRetryAssignments) (hwake : 0 < wake) :
     nextAttemptDecision h key f true wake = .scheduledRetry ∧
     nextAttemptDecision { h with scheduledRetryAssignments := retryIdentity key :: h.scheduledRetryAssignments }
       key f true wake = .failure := by
   have hw : (wake == 0) = false := by
     exact beq_eq_false_iff_ne.mpr (Nat.ne_of_gt hwake)
-  simp [nextAttemptDecision, hfirst, hw]
+  simp [nextAttemptDecision, hbound, hfirst, hw]
 
-theorem retry_identity_ignores_running_number
+theorem retry_identity_includes_running_number
     (h : AttemptHistory) (a b : OperationKey) (f : FailureFact) (temp : Bool) (wake : Nat)
     (ha : a.assignment = b.assignment) (hi : a.item = b.item)
-    (hr : a.itemRevision = b.itemRevision) (hrole : a.role = b.role) :
+    (hr : a.itemRevision = b.itemRevision) (hrole : a.role = b.role)
+    (hrun : a.runningNumber = b.runningNumber) :
     retryIdentity a = retryIdentity b ∧
     nextAttemptDecision h a f temp wake = nextAttemptDecision h b f temp wake := by
-  have hk : retryIdentity a = retryIdentity b := by simp [retryIdentity, ha, hi, hr, hrole]
-  exact ⟨hk, by simp [nextAttemptDecision, hk]⟩
+  have hk : retryIdentity a = retryIdentity b := by simp [retryIdentity, ha, hi, hr, hrole, hrun]
+  exact ⟨hk, by simp [nextAttemptDecision, failureMatchesOperation, hk, ha, hi, hr, hrole, hrun]⟩
 
 theorem stored_acceptance_different_assignment_does_not_match (g : PlanGraph)
     (a : StoredAcceptance) (hdiff : a.assignment ≠ g.assignment) :
@@ -575,6 +595,36 @@ theorem reopened_predecessor_does_not_satisfy_edge
     (hm : matchingFacts pred facts = [f]) (hopen : dispositionFor g.assignment f = .open) :
     factSatisfiesEdge g facts base e = false := by
   simp [factSatisfiesEdge, hpred, hm, hopen]
+
+theorem accepted_landed_edge_uses_checked_commit_in_base
+    (g : PlanGraph) (facts : List RequiredItemFacts) (base : ResolvedBase)
+    (e : LandingEdge) (pred : GovItem) (f : RequiredItemFacts)
+    (hpred : findItem g.items e.predecessor = some pred)
+    (hm : matchingFacts pred facts = [f]) (hkind : f.proofKind = .landedCode)
+    (haccepted : factSatisfiesEdge g facts base e = true) :
+    ∃ op ∈ f.operationResults, op.landedCommit = f.checkedCommit ∧
+      op.landingDestination = e.requiredLandingDest ∧
+      ∃ a ∈ base.ancestry, a.repo = e.requiredRepo ∧
+        a.destination = e.requiredLandingDest ∧ a.landedCommit = f.checkedCommit ∧
+        a.baseTip = base.tip := by
+  simp [factSatisfiesEdge, hpred, hm, hkind, List.any_eq_true,
+    Bool.and_eq_true, beq_iff_eq] at haccepted
+  rcases haccepted with ⟨_, op, hop, hoperation⟩
+  rcases hoperation with ⟨hprefix9, hancestry⟩
+  rcases hprefix9 with ⟨hprefix8, _⟩
+  rcases hprefix8 with ⟨hprefix7, _⟩
+  rcases hprefix7 with ⟨hprefix6, hdestEdge⟩
+  rcases hprefix6 with ⟨hprefix5, _⟩
+  rcases hprefix5 with ⟨hprefix4, hopDestFact⟩
+  rcases hprefix4 with ⟨_, hopChecked⟩
+  rcases hancestry with ⟨a, ha, hancestryFact⟩
+  rcases hancestryFact with ⟨hancestry5, habaseTip⟩
+  rcases hancestry5 with ⟨hancestry4, hacommit⟩
+  rcases hancestry4 with ⟨hancestry3, hadestEdge⟩
+  rcases hancestry3 with ⟨hancestry2, _⟩
+  rcases hancestry2 with ⟨_, harepo⟩
+  exact ⟨op, hop, hopChecked, hopDestFact.trans hdestEdge,
+    a, ha, harepo, hadestEdge, hacommit, habaseTip⟩
 
 theorem no_saved_principal_record_refuses_principal_acceptance_and_cancellation
     (f : RequiredItemFacts) (hp : f.proofKind = .principalAccepted)

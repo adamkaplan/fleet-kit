@@ -40,9 +40,11 @@ A predecessor's landed commit is not predicted before work starts. A landing edg
 3. Stores that exact resolved base with the logical order and checks every predecessor edge
    against that one base. Another attested base elsewhere in the list cannot satisfy the order.
 
-Only a currently satisfied predecessor fact can close a landing edge. For landed code the
-successful operation's assignment, checked commit, destination and ancestry must agree. A judged
-or principal-accepted predecessor needs no landing commit once its non-landing proof is satisfied;
+Only a currently satisfied predecessor fact can close a landing edge. For landed code the same
+successful operation must agree with the graph assignment, the predecessor's checked commit and
+destination, the edge destination, and one verified ancestry record. A later successful but
+unchecked commit cannot substitute for that operation's checked commit. A judged or
+principal-accepted predecessor needs no landing commit once its non-landing proof is satisfied;
 an unsatisfied proof cannot unlock the dependent. The former evidence-list readiness proof route
 is deleted. The principal in completion facts comes from the saved mandate passed by the service
 with that mandate's digest.
@@ -75,7 +77,11 @@ saved claim carries it. Roles of one item run serially: one active operation is 
 An attested newer active holder generation may take over that same operation only; the old
 generation is fenced. The next running number is the maximum across all saved operation facts for
 the assignment, item, revision and role plus one, not the last claim. Claim also applies the retry
-failure identity, which intentionally excludes `evidence_digest`.
+failure identity, which is exactly assignment, item, item revision, role, running number, cause,
+check-or-rule and target; it intentionally excludes `evidence_digest`. The claim production
+parser requires closed `failures` and `scheduled_retry_keys` arrays and an explicit `next_failure`
+(`null` means none). Every supplied failure must be bound to the claimed operation; a foreign
+failure is a typed mismatch, and changed evidence cannot bypass a matching no-progress identity.
 
 ### 4. Permission, approval, and dispatch
 

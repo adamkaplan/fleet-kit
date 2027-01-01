@@ -136,14 +136,17 @@ def matchingClaims (claims : List ExistingClaim) (itemId : String) : List Existi
   claims.filter (fun c => c.itemId == itemId)
 
 private def claimRetryCheck (inp : ClaimInput) : Except String Unit :=
-  match inp.nextFailure with
+  if !(inp.failures.all (failureMatchesOperation inp.operation)) then
+    .error "failure_operation_mismatch"
+  else match inp.nextFailure with
   | none => .ok ()
   | some next =>
       let decision := nextAttemptDecision {
         failures := inp.failures
         scheduledRetryAssignments := inp.scheduledRetryKeys.map retryIdentity
       } inp.operation next inp.temporaryPlatformFault inp.wakeTime
-      if decision == .blockedNoProgress then .error "blocked_no_progress"
+      if decision == .operationMismatch then .error "failure_operation_mismatch"
+      else if decision == .blockedNoProgress then .error "blocked_no_progress"
       else if decision == .failure then .error "retry_refused"
       else .ok ()
 
@@ -176,54 +179,52 @@ def decideClaimChecked (inp : ClaimInput) : ClaimDecision :=
                     refuseClaim "operation_mismatch"
                   else if !inp.permittedIds.contains it.id then
                     refuseClaim "choice_not_permitted"
-                  else
-                    let same := matchingClaims inp.existingClaims it.id
-                    let anyActive := inp.completionFacts.any fun f =>
-                      factMatchesItem it f && itemHasActiveOperation f
-                    let otherActive := inp.completionFacts.any fun f =>
-                      factMatchesItem it f && f.operationResults.any fun op =>
-                        op.state == .active && op.key != inp.operation
-                    match same with
-                    | [] =>
-                        if anyActive then
-                          refuseClaim "operation_active"
-                        else if inp.operation.runningNumber != nextRunningNumber inp.completionFacts inp.operation then
-                          refuseClaim "claim_running_number_mismatch"
-                        else match claimRetryCheck inp with
-                          | .error code => refuseClaim code
-                          | .ok () =>
-                              match bindClaim inp.graph inp.evidences inp.resolvedBases inp.completionFacts it
-                                inp.operation inp.holder.holderId inp.holder.generation with
-                              | none => refuseClaim "item_not_ready"
-                              | some bound => permitClaim inp bound false
-                    | old :: rest =>
-                        if !rest.isEmpty then
-                          refuseClaim "duplicate_claim_state"
-                        else if old.planDigest != inp.graph.planDigest || old.graphRevision != inp.graph.graphRevision then
-                          refuseClaim "claim_plan_conflict"
-                        else if old.operation == inp.operation then
-                          if old.ended then
-                            refuseClaim "claim_ended"
-                          else if otherActive then
+                  else match claimRetryCheck inp with
+                  | .error code => refuseClaim code
+                  | .ok () =>
+                      let same := matchingClaims inp.existingClaims it.id
+                      let anyActive := inp.completionFacts.any fun f =>
+                        factMatchesItem it f && itemHasActiveOperation f
+                      let otherActive := inp.completionFacts.any fun f =>
+                        factMatchesItem it f && f.operationResults.any fun op =>
+                          op.state == .active && op.key != inp.operation
+                      match same with
+                      | [] =>
+                          if anyActive then
                             refuseClaim "operation_active"
-                          else if old.holderGen < inp.holder.generation then
+                          else if inp.operation.runningNumber != nextRunningNumber inp.completionFacts inp.operation then
+                            refuseClaim "claim_running_number_mismatch"
+                          else
                             match bindClaim inp.graph inp.evidences inp.resolvedBases inp.completionFacts it
                               inp.operation inp.holder.holderId inp.holder.generation with
                             | none => refuseClaim "item_not_ready"
-                            | some bound => permitClaim inp bound true
-                          else
-                            refuseClaim "already_claimed"
-                        else if !old.ended || anyActive then
-                          refuseClaim "operation_active"
-                        else if inp.operation.runningNumber != nextRunningNumber inp.completionFacts inp.operation then
-                          refuseClaim "claim_running_number_mismatch"
-                        else match claimRetryCheck inp with
-                          | .error code => refuseClaim code
-                          | .ok () =>
+                            | some bound => permitClaim inp bound false
+                      | old :: rest =>
+                          if !rest.isEmpty then
+                            refuseClaim "duplicate_claim_state"
+                          else if old.planDigest != inp.graph.planDigest || old.graphRevision != inp.graph.graphRevision then
+                            refuseClaim "claim_plan_conflict"
+                          else if old.operation == inp.operation then
+                            if old.ended then
+                              refuseClaim "claim_ended"
+                            else if otherActive then
+                              refuseClaim "operation_active"
+                            else if old.holderGen < inp.holder.generation then
                               match bindClaim inp.graph inp.evidences inp.resolvedBases inp.completionFacts it
                                 inp.operation inp.holder.holderId inp.holder.generation with
                               | none => refuseClaim "item_not_ready"
-                              | some bound => permitClaim inp bound false
+                              | some bound => permitClaim inp bound true
+                            else
+                              refuseClaim "already_claimed"
+                          else if !old.ended || anyActive then
+                            refuseClaim "operation_active"
+                          else if inp.operation.runningNumber != nextRunningNumber inp.completionFacts inp.operation then
+                            refuseClaim "claim_running_number_mismatch"
+                          else
+                            match bindClaim inp.graph inp.evidences inp.resolvedBases inp.completionFacts it
+                              inp.operation inp.holder.holderId inp.holder.generation with
+                            | none => refuseClaim "item_not_ready"
+                            | some bound => permitClaim inp bound false
 
 def decideClaim (inp : ClaimInput) : ClaimDecision :=
   if claimHasOtherActiveOperation inp then refuseClaim "operation_active"

@@ -952,7 +952,10 @@
           "item_revision": "revision-1",
           "role": "coder",
           "running_number": 1
-        }
+        },
+        "failures": [],
+        "scheduled_retry_keys": [],
+        "next_failure": null
       },
       "expected": {
         "granted": true,
@@ -3382,7 +3385,10 @@
           "item_revision": "revision-1",
           "role": "coder",
           "running_number": 1
-        }
+        },
+        "failures": [],
+        "scheduled_retry_keys": [],
+        "next_failure": null
       },
       "expected": {
         "granted": false,
@@ -3781,7 +3787,10 @@
           "item_revision": "revision-1",
           "role": "coder",
           "running_number": 1
-        }
+        },
+        "failures": [],
+        "scheduled_retry_keys": [],
+        "next_failure": null
       },
       "expected_error": "missing existing_claims"
     },
