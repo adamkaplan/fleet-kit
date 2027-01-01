@@ -7540,11 +7540,11 @@ class ExecSupervisorRunner:
                     no_progress_reason[0] = "artifact_ack_held_backoff"
                     return ""
 
+                # Reuse only saved files proven against the receipt's exact length and
+                # digest, including the notice_sent ACK-retry path. Missing or damaged
+                # entries were already isolated above; do not turn a healthy journal
+                # retry into a refetch of its entire artifact set.
                 prev_saved = [item["saved_path"] for item in verified_saved_artifacts]
-                if hold_entry is None:
-                    arts_to_fetch = list(arts)
-                    verified_saved_artifacts = []
-                    prev_saved = []
 
                 fetch_errors = []
                 allow_first_fetch = (delivered_budget[0] == 0)

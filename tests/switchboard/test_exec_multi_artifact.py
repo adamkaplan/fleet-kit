@@ -1184,9 +1184,39 @@ class TestExecMultiArtifact(Base):
         self.assertEqual(len(sent), 1)
         self.assertEqual(len(self.srv.queue_posts), 1)
 
+        # A healthy notice_sent retry must reuse the complete verified saved set even
+        # while the authorized artifact source is unavailable: zero fetches, zero
+        # new hold, and one unchanged ACK retry.
+        delivered_paths = json.loads(
+            (state_dir / "exec-delivered-results.json").read_text(encoding="utf-8")
+        )["delivered"][rcpt["result_id"]]["artifact_paths"]
+        saved_report = next(Path(path) for path in delivered_paths if "report.md" in Path(path).name)
+        self.assertEqual(saved_report.read_bytes(), report_bytes)
+        unavailable_candidate = self.srv.artifact_blobs.pop(candidate["expected_blob_path"])
+        unavailable_report = self.srv.artifact_blobs.pop(report["expected_blob_path"])
+        healthy_gets = list(self.srv.artifact_gets)
+        with mock.patch("fleetkit.exec_client.floor_adapter.default_azure_storage_token_provider", return_value=lambda: "SYNTH_TOKEN"):
+            healthy_retry = runner.tick(engine=FakeEng(), env=env)
+        self.assertEqual(
+            self.srv.artifact_gets,
+            healthy_gets,
+            f"healthy saved files must not touch an unavailable source: {healthy_retry}",
+        )
+        self.assertEqual(healthy_retry["queued_acks"], [1], healthy_retry)
+        pending_after_healthy = json.loads((state_dir / "exec-pending-artifacts.json").read_text(encoding="utf-8"))
+        self.assertEqual(pending_after_healthy["pending"], {})
+        self.assertEqual(len(self.srv.queue_posts), 2)
+        self.assertEqual(saved_candidate.read_bytes(), candidate_bytes)
+        self.assertEqual(saved_report.read_bytes(), report_bytes)
+        self.srv.artifact_blobs[candidate["expected_blob_path"]] = unavailable_candidate
+        self.srv.artifact_blobs[report["expected_blob_path"]] = unavailable_report
+
         # A journal entry already marked notice_sent=True must still reverify custody
-        # before the receiver returns a disposition that permits ACK.
-        notice_gets = self.srv.artifact_gets.count(candidate["expected_blob_path"])
+        # before the receiver returns a disposition that permits ACK. Corruption of
+        # one file must fetch exactly that file and leave its healthy sibling alone.
+        notice_candidate_gets = self.srv.artifact_gets.count(candidate["expected_blob_path"])
+        notice_report_gets = self.srv.artifact_gets.count(report["expected_blob_path"])
+        report_stat = saved_report.stat()
         saved_candidate.write_bytes(bytes([candidate_bytes[0] ^ 0x02]) + candidate_bytes[1:])
         from fleetkit.exec_client.lifecycle import verify_saved_receipt_artifact as real_verify_saved
         with mock.patch("fleetkit.exec_client.lifecycle.verify_saved_receipt_artifact", wraps=real_verify_saved) as verify_notice:
@@ -1196,8 +1226,20 @@ class TestExecMultiArtifact(Base):
         self.assertEqual(notice_recheck["delivered"], 0, notice_recheck)
         self.assertEqual(notice_recheck["queued_acks"], [1])
         self.assertEqual(len(sent), 1, "notice_sent ACK retry must not duplicate the completion notice")
-        self.assertGreater(self.srv.artifact_gets.count(candidate["expected_blob_path"]), notice_gets)
+        self.assertEqual(
+            self.srv.artifact_gets.count(candidate["expected_blob_path"]) - notice_candidate_gets,
+            1,
+            "same-length damaged artifact must be fetched exactly once",
+        )
+        self.assertEqual(
+            self.srv.artifact_gets.count(report["expected_blob_path"]) - notice_report_gets,
+            0,
+            "verified sibling must not be refetched or replaced",
+        )
         self.assertEqual(saved_candidate.read_bytes(), candidate_bytes)
+        self.assertEqual(saved_report.read_bytes(), report_bytes)
+        self.assertEqual(saved_report.stat().st_ino, report_stat.st_ino, "healthy sibling path must remain untouched")
+        self.assertEqual(len(self.srv.queue_posts), 3)
 
         delivered = json.loads((state_dir / "exec-delivered-results.json").read_text(encoding="utf-8"))
         entry = delivered["delivered"][rcpt["result_id"]]
@@ -1221,7 +1263,7 @@ class TestExecMultiArtifact(Base):
         self.assertEqual(confirmed["acked"], [1])
         self.assertEqual(confirmed["last_acked_seq"], 1)
         self.assertEqual(len(sent), 1)
-        self.assertEqual(len(self.srv.queue_posts), 2, "recovered notice_sent custody must queue a new ACK attempt")
+        self.assertEqual(len(self.srv.queue_posts), 3, "healthy and recovered notice_sent custody each queue one ACK retry")
 
         read_one = cf._lookup_delivered_result_for_read(state_dir, worker_name="coder")
         read_two = cf._lookup_delivered_result_for_read(state_dir, work_id=self.vec["work_id"])

@@ -959,7 +959,10 @@ class SupervisorLoop:
             pending_receipt = server_receipts_by_seq.get(seq)
             rechecked = str(self.deliver_fn(dict(pending_receipt or {})) or "").strip() if pending_receipt else ""
             if not rechecked:
-                return self._summary(len(validated), delivered_count, acked_seqs, errors, current_gen, queued_acks=queued_acks)
+                # The receiver owns retry state for this receipt (for example an
+                # artifact custody hold). Do not ACK it, but do not let it strand
+                # unrelated later results in the same ordinary loop pass.
+                continue
             if rechecked != disp:
                 errors.append("invalid_delivery_disposition")
                 return self._summary(len(validated), delivered_count, acked_seqs, errors, current_gen, queued_acks=queued_acks)
