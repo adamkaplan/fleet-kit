@@ -1156,24 +1156,61 @@ def _load_or_save_exec_spec(state, domain_key, idem_key, build_spec_fn, default_
         _write_private(path, serialized)
         return spec, spec_sha256
 
-def _record_exec_spec_work_id(state, domain_key, work_id):
-    """Bind the confirmed `work_id` onto the cached spec entry so it can be pruned once finished and acknowledged."""
-    if not work_id:
-        return
+def _bind_exec_spec_work_id(state, domain_key, work_id, *, spec_sha256="", worker="", idempotency_key=""):
+    """Bind a reconciled work ID to one exact cached spec, or fail without changing any record."""
+    if not domain_key or not work_id:
+        return False
+    path = os.path.join(str(state), "exec-spec-cache.json")
+    with _ExecSpecCacheLock(state):
+        doc = _read_safe_json_obj(path, max_bytes=_EXEC_SPEC_CACHE_MAX_BYTES)
+        if not isinstance(doc, dict) or not isinstance(doc.get("specs"), dict):
+            return False
+        entry = doc["specs"].get(domain_key)
+        if not isinstance(entry, dict):
+            return False
+        if spec_sha256 and str(entry.get("spec_sha256") or "") != spec_sha256:
+            return False
+        if worker or idempotency_key:
+            launch_meta = entry.get("launch_meta")
+            if not isinstance(launch_meta, dict):
+                return False
+            if worker and str(launch_meta.get("worker") or "") != worker:
+                return False
+            if idempotency_key and str(launch_meta.get("idempotency_key") or "") != idempotency_key:
+                return False
+        existing = str(entry.get("work_id") or "")
+        if existing and existing != work_id:
+            return False
+        if existing == work_id:
+            return True
+        entry["work_id"] = str(work_id)
+        serialized = json.dumps(doc, sort_keys=True)
+        if len(serialized.encode("utf-8")) > _EXEC_SPEC_CACHE_MAX_BYTES:
+            return False
+        _write_private(path, serialized)
+        return True
+
+
+def _clear_exec_spec_work_id(state, domain_key, work_id):
+    """Reverse a staged spec bind after the corresponding record write fails."""
     path = os.path.join(str(state), "exec-spec-cache.json")
     try:
         with _ExecSpecCacheLock(state):
             doc = _read_safe_json_obj(path, max_bytes=_EXEC_SPEC_CACHE_MAX_BYTES)
-            if not isinstance(doc, dict) or not isinstance(doc.get("specs"), dict):
-                return
-            entry = doc["specs"].get(domain_key)
-            if isinstance(entry, dict) and entry.get("work_id") != work_id:
-                entry["work_id"] = str(work_id)
-                serialized = json.dumps(doc, sort_keys=True)
-                if len(serialized.encode("utf-8")) <= _EXEC_SPEC_CACHE_MAX_BYTES:
-                    _write_private(path, serialized)
+            entry = doc["specs"].get(domain_key) if isinstance(doc, dict) and isinstance(doc.get("specs"), dict) else None
+            if isinstance(entry, dict) and entry.get("work_id") == work_id:
+                entry["work_id"] = ""
+                _write_private(path, json.dumps(doc, sort_keys=True))
     except (FloorError, OSError, ValueError):
         pass
+
+
+def _record_exec_spec_work_id(state, domain_key, work_id):
+    """Compatibility bind for existing admitted-write call sites; reconciliation uses the exact helper above."""
+    try:
+        return _bind_exec_spec_work_id(state, domain_key, work_id)
+    except (FloorError, OSError, ValueError):
+        return False
 
 def _remove_exec_spec(state, domain_key):
     """Remove a cached spec entry after permanent rejection or retryable auth/429 rejection (never on indeterminate/admitted)."""
@@ -5337,6 +5374,27 @@ def find_floor_caretaker_record(state_dir, name):
 
 
 _CARETAKER_LOOKUP_ERR_STATE = {}
+_EXEC_ADMISSION_LOOKUP_ERR_STATE = {}
+
+
+def _log_exec_admission_lookup_error(worker, err):
+    cause = scrub("%s: %s" % (type(err).__name__, err) if isinstance(err, Exception) else str(err), 120)
+    w = str(worker or "worker")
+    if _EXEC_ADMISSION_LOOKUP_ERR_STATE.get(w) == cause:
+        return
+    _EXEC_ADMISSION_LOOKUP_ERR_STATE[w] = cause
+    print(
+        "exec_admission_lookup: failed for %s (%s); daemon will retry without resubmission"
+        % (scrub(w, 60), cause),
+        file=sys.stderr,
+    )
+
+
+def _log_exec_admission_lookup_recovered(worker):
+    w = str(worker or "worker")
+    if w in _EXEC_ADMISSION_LOOKUP_ERR_STATE:
+        _EXEC_ADMISSION_LOOKUP_ERR_STATE.pop(w, None)
+        print("exec_admission_lookup: recovered for %s" % scrub(w, 60), file=sys.stderr)
 
 
 def _log_caretaker_lookup_error(worker, err):
@@ -5386,28 +5444,209 @@ def _caretaker_env_from_record(rec, base_source=None):
     return env
 
 
-def _persist_confirmed_caretaker_work_id(state_dir, worker_name, confirmed_wid):
-    """Re-read the Caretaker record from disk immediately before saving so a concurrent cancel
-    (`exec_cancel_state`) is never overwritten, and write ONLY `work_id` when still empty and live."""
+def _persist_confirmed_exec_work_id(
+    state_dir, worker_name, idempotency_key, confirmed_wid, *, domain_key="", spec_sha256=""
+):
+    """Recoverably bind one exact admitted ID to record + cached spec under the record writer's lock."""
     wid = str(confirmed_wid or "").strip()
     wname = str(worker_name or "").strip()
-    if not state_dir or not wname or not wid:
+    idem_key = str(idempotency_key or "").strip()
+    expected_domain = str(domain_key or "").strip()
+    expected_sha = str(spec_sha256 or "").strip()
+    if (
+        not state_dir
+        or not D["valid_name"](wname)
+        or not idem_key
+        or not wid
+        or not expected_domain
+        or not re.fullmatch(r"[0-9a-f]{64}", expected_sha)
+        or not expected_domain.endswith(":%d:%s" % (len(idem_key), idem_key))
+    ):
         return ""
-    rpath = os.path.join(str(state_dir), "cloud", wname + ".json")
-    fresh = _read_safe_json_obj(rpath, max_bytes=65536)
-    if not isinstance(fresh, dict):
-        return ""
-    if str(fresh.get("exec_cancel_state") or "") in ("cancelled", "terminal_preserved"):
-        return ""
-    existing = str(fresh.get("work_id") or "").strip()
-    if existing:
-        return existing
-    fresh["work_id"] = wid
-    try:
-        D["save_record"](state_dir, fresh)
-    except Exception:
-        return ""
-    return wid
+    with D["record_lock"](state_dir, wname):
+        rpath = os.path.join(str(state_dir), "cloud", wname + ".json")
+        fresh = _read_safe_json_obj(rpath, max_bytes=65536)
+        if not isinstance(fresh, dict) or str(fresh.get("worker") or "").strip() != wname:
+            return ""
+        if str(fresh.get("exec_idempotency_key") or "").strip() != idem_key:
+            return ""
+        if str(fresh.get("exec_domain_key") or "").strip() != expected_domain:
+            return ""
+        if str(fresh.get("exec_spec_sha256") or "").strip() != expected_sha:
+            return ""
+        if str(fresh.get("exec_cancel_state") or "") in ("cancelled", "terminal_preserved") or fresh.get("ended_at"):
+            return ""
+        existing = str(fresh.get("work_id") or "").strip()
+        if existing and existing != wid:
+            return ""
+        try:
+            bound = _bind_exec_spec_work_id(
+                state_dir, expected_domain, wid,
+                spec_sha256=expected_sha, worker=wname, idempotency_key=idem_key,
+            )
+        except Exception as err:
+            print(
+                "exec_admission: failed to bind cached spec for %s (%s); daemon will retry safely"
+                % (scrub(wname, 60), scrub(type(err).__name__, 40)),
+                file=sys.stderr,
+            )
+            return ""
+        if not bound:
+            return ""
+        if existing == wid:
+            return wid
+        fresh["work_id"] = wid
+        try:
+            D["save_record"](state_dir, fresh)
+        except Exception as err:
+            _clear_exec_spec_work_id(state_dir, expected_domain, wid)
+            print(
+                "exec_admission: failed to persist confirmed work_id for %s (%s); daemon will retry safely"
+                % (scrub(wname, 60), scrub(type(err).__name__, 40)),
+                file=sys.stderr,
+            )
+            return ""
+        return wid
+
+
+def _admission_observation(*, idem_key, lookup_status, platform_state="", work_id="", error_code="", lookup=None):
+    """Render a validated transport/submission shape through the compiled observe-state decision."""
+    from fleetkit.exec_client.kernel import decide_observe_state
+
+    status = "pending_or_unknown" if lookup_status not in ("admitted", "rejected") else lookup_status
+    decision = decide_observe_state({
+        "lookup_status": status,
+        "platform_state": platform_state,
+        "has_receipt": False,
+        "receipt_terminal_state": "",
+        "receipt_proof_satisfied": False,
+    })
+    return {
+        "lookup_status": status,
+        "status": decision["status_word"],
+        "is_terminal": decision["is_terminal"],
+        "work_id": work_id if status == "admitted" else "",
+        "idempotency_key": idem_key,
+        "platform_state": platform_state,
+        "resolved_rev": str((lookup or {}).get("resolved_rev") or ""),
+        "result_id": str((lookup or {}).get("result_id") or ""),
+        "receipt": None,
+        "lookup": lookup,
+        "error_code": str(error_code or ""),
+        "summary": "",
+    }
+
+
+def _observe_pending_exec_admission(state_dir, rec, exec_transport):
+    """Reconcile one durable exact-key admission without submitting; classify results only in Lean."""
+    from fleetkit.exec_client import ExecHttpClient, SubmissionStore
+
+    idem_key = str((rec or {}).get("exec_idempotency_key") or "").strip()
+    domain_key = str((rec or {}).get("exec_domain_key") or "").strip()
+    spec_sha256 = str((rec or {}).get("exec_spec_sha256") or "").strip()
+    if (
+        not idem_key
+        or not domain_key
+        or not re.fullmatch(r"[0-9a-f]{64}", spec_sha256)
+        or not domain_key.endswith(":%d:%s" % (len(idem_key), idem_key))
+    ):
+        return _admission_observation(idem_key=idem_key, lookup_status="pending_or_unknown", error_code="incomplete_admission_binding")
+    store = SubmissionStore(os.path.join(str(state_dir), "exec-submissions.json"))
+    prior = store.get(domain_key)
+    if not isinstance(prior, dict):
+        return _admission_observation(idem_key=idem_key, lookup_status="pending_or_unknown", error_code="missing_submission_entry")
+    prior_sha = str(prior.get("spec_sha256") or "").strip()
+    if prior_sha != spec_sha256:
+        return _admission_observation(idem_key=idem_key, lookup_status="pending_or_unknown", error_code="spec_digest_mismatch")
+    if prior.get("idempotency_key") and str(prior.get("idempotency_key")) != idem_key:
+        return _admission_observation(idem_key=idem_key, lookup_status="pending_or_unknown", error_code="idempotency_key_mismatch")
+    prior_state = str(prior.get("state") or "").strip()
+    if prior_state == "admitted":
+        stored_wid = str(prior.get("work_id") or "").strip()
+        if not stored_wid:
+            return _admission_observation(idem_key=idem_key, lookup_status="pending_or_unknown", error_code="missing_work_id")
+        return _admission_observation(idem_key=idem_key, lookup_status="admitted", platform_state="admitted", work_id=stored_wid)
+    if prior_state == "rejected":
+        return _admission_observation(
+            idem_key=idem_key, lookup_status="rejected",
+            error_code=str(prior.get("error_code") or "rejected"),
+        )
+    if prior_state == "not_submitted":
+        return _admission_observation(idem_key=idem_key, lookup_status="pending_or_unknown")
+    if prior_state not in ("transport_queued", "indeterminate"):
+        return _admission_observation(idem_key=idem_key, lookup_status="pending_or_unknown", error_code="incomplete_admission_binding")
+
+    reconciled = ExecHttpClient(transport=exec_transport, store=store).reconcile(
+        idem_key, domain_key, spec_sha256
+    )
+    decision = reconciled["decision"]
+    lookup = reconciled["lookup"]
+    lookup_status = str(lookup.get("lookup_status") or "").strip()
+    if lookup.get("idempotency_key") != idem_key:
+        return _admission_observation(idem_key=idem_key, lookup_status="pending_or_unknown", error_code="idempotency_key_mismatch")
+    if lookup_status == "admitted":
+        wid = str(decision.get("work_id") or "").strip()
+        if (
+            decision.get("next_state") != "admitted"
+            or not wid
+            or wid != str(lookup.get("work_id") or "").strip()
+            or str(lookup.get("spec_sha256") or "") != spec_sha256
+        ):
+            return _admission_observation(
+                idem_key=idem_key, lookup_status="pending_or_unknown",
+                error_code=str(decision.get("error_code") or "spec_digest_mismatch"), lookup=lookup,
+            )
+        return _admission_observation(
+            idem_key=idem_key, lookup_status="admitted", platform_state=str(lookup.get("state") or ""),
+            work_id=wid, lookup=lookup,
+        )
+    if lookup_status == "rejected" and decision.get("next_state") == "rejected":
+        return _admission_observation(
+            idem_key=idem_key, lookup_status="rejected",
+            error_code=str(decision.get("error_code") or lookup.get("error_code") or "rejected"), lookup=lookup,
+        )
+    pending_error = str(decision.get("error_code") or "")
+    if decision.get("action") == "remain_indeterminate":
+        pending_error = ""
+    return _admission_observation(
+        idem_key=idem_key, lookup_status="pending_or_unknown",
+        error_code=pending_error, lookup=lookup,
+    )
+
+
+def _persist_exec_rejection_terminal(state_dir, rec):
+    """CAS-mark the exact still-live record terminal before notifying a durable rejection."""
+    if not isinstance(rec, dict):
+        return False
+    worker = str(rec.get("worker") or "").strip()
+    idem_key = str(rec.get("exec_idempotency_key") or "").strip()
+    domain_key = str(rec.get("exec_domain_key") or "").strip()
+    spec_sha = str(rec.get("exec_spec_sha256") or "").strip()
+    if not state_dir or not D["valid_name"](worker) or not idem_key:
+        return False
+    with D["record_lock"](state_dir, worker):
+        rpath = os.path.join(str(state_dir), "cloud", worker + ".json")
+        fresh = _read_safe_json_obj(rpath, max_bytes=65536)
+        if not isinstance(fresh, dict) or str(fresh.get("worker") or "") != worker:
+            return False
+        if str(fresh.get("exec_idempotency_key") or "") != idem_key:
+            return False
+        if domain_key and str(fresh.get("exec_domain_key") or "") != domain_key:
+            return False
+        if spec_sha and str(fresh.get("exec_spec_sha256") or "") != spec_sha:
+            return False
+        if fresh.get("ended_at") or str(fresh.get("exec_cancel_state") or "") == "cancelled":
+            return False
+        if str(fresh.get("work_id") or "").strip():
+            return False
+        if str(fresh.get("exec_cancel_state") or "") == "terminal_preserved":
+            return True
+        fresh["exec_cancel_state"] = "terminal_preserved"
+        try:
+            D["save_record"](state_dir, fresh)
+        except Exception:
+            return False
+        return True
 
 
 def caretaker_admission_ended(state_dir, rec):
@@ -5476,8 +5715,7 @@ def confirm_caretaker_work_id(state_dir, rec, *, exec_transport=None):
     if tr is None or not hasattr(tr, "lookup_by_idempotency_key"):
         return ""
     try:
-        from fleetkit.exec_client import observe_http_work
-        obs = observe_http_work(transport=tr, idempotency_key=idem_key, work_id="")
+        obs = _observe_pending_exec_admission(state_dir, rec, tr)
     except Exception as err:
         _log_caretaker_lookup_error(worker, err)
         return ""
@@ -5488,7 +5726,11 @@ def confirm_caretaker_work_id(state_dir, rec, *, exec_transport=None):
         _log_caretaker_lookup_recovered(worker)
     confirmed_wid = str(obs.get("work_id") or "").strip()
     if confirmed_wid and obs.get("lookup_status") == "admitted" and obs.get("status") not in ("rejected", "unknown", ""):
-        saved_wid = _persist_confirmed_caretaker_work_id(state_dir, worker, confirmed_wid)
+        saved_wid = _persist_confirmed_exec_work_id(
+            state_dir, worker, idem_key, confirmed_wid,
+            domain_key=str(rec.get("exec_domain_key") or ""),
+            spec_sha256=str(rec.get("exec_spec_sha256") or ""),
+        )
         if saved_wid:
             rec["work_id"] = saved_wid
         return saved_wid
@@ -8165,16 +8407,14 @@ class ExecSupervisorRunner:
         return bool(cfg_owner and cfg_sup and rec_owner == cfg_owner and rec_sup == cfg_sup and rec_env == cfg_env)
 
     def _reconcile_rejected_admissions(self, exec_transport, engine=None, *, tick_deadline=None, source=None):
-        """Check unadmitted queued exec records belonging to this runner for Floor-side admission
-        rejections (`lookup_status='rejected'`, no receipt).
-        - Skips records belonging to other environments/owners/supervisors.
-        - Skips records that already have an admitted `work_id` or a saved result in exec-delivered-results.json
-          (zero extra lookups on admitted or finished records).
-        - Saves the rejection with `notice_sent=False` BEFORE calling `engine.send(...)`.
-        - Retries pending notices (`notice_sent=False`) after `engine.send` errors or crashes/restarts
-          without repeating the lookup; marks `notice_sent=True` and record terminal ONLY after send succeeds.
-        - Sends ZERO ACKs and never resends work."""
-        from fleetkit.exec_client import observe_http_work
+        """Reconcile unconfirmed queued admissions without resubmitting work.
+
+        - Binds an exact Floor-confirmed work ID for any exec role, including the durable spec and
+          Lean-backed submission store when present.
+        - Skips foreign, already admitted, terminal, or saved-result records.
+        - Saves a rejection with `notice_sent=False` before notifying and retries it without a repeat lookup.
+        - Sends zero ACKs and never submits a work item again.
+        """
         records_dir = os.path.join(self.state_dir, "cloud")
         if not os.path.isdir(records_dir):
             return []
@@ -8206,7 +8446,7 @@ class ExecSupervisorRunner:
             existing_rej = journal_doc["delivered"].get(rej_key)
             pending_retry = isinstance(existing_rej, dict) and existing_rej.get("notice_sent") is False
             if not pending_retry:
-                if str(rec.get("exec_cancel_state") or "") in ("cancelled", "terminal_preserved"):
+                if rec.get("ended_at") or str(rec.get("exec_cancel_state") or "") in ("cancelled", "terminal_preserved"):
                     continue
                 if str(rec.get("work_id") or "").strip():
                     # Already admitted by Floor -> skip lookup!
@@ -8216,14 +8456,12 @@ class ExecSupervisorRunner:
                     continue
                 worker_nm = str(rec.get("worker") or fname[:-5])
                 try:
-                    obs = observe_http_work(
-                        transport=exec_transport,
-                        idempotency_key=idem_key,
-                        work_id="",
-                    )
+                    obs = _observe_pending_exec_admission(self.state_dir, rec, exec_transport)
                 except Exception as _lerr:
                     if is_floor_caretaker(rec):
                         _log_caretaker_lookup_error(worker_nm, _lerr)
+                    else:
+                        _log_exec_admission_lookup_error(worker_nm, _lerr)
                     continue
                 obs_err = str(obs.get("error_code") or "").strip()
                 if is_floor_caretaker(rec):
@@ -8231,11 +8469,19 @@ class ExecSupervisorRunner:
                         _log_caretaker_lookup_error(worker_nm, obs_err)
                     else:
                         _log_caretaker_lookup_recovered(worker_nm)
+                elif obs_err and obs.get("lookup_status") != "rejected":
+                    _log_exec_admission_lookup_error(worker_nm, obs_err)
+                else:
+                    _log_exec_admission_lookup_recovered(worker_nm)
                 confirmed_wid = str(obs.get("work_id") or "").strip()
-                if is_floor_caretaker(rec) and confirmed_wid and obs.get("lookup_status") == "admitted" and obs.get("status") not in ("rejected", "unknown", ""):
-                    _persist_confirmed_caretaker_work_id(self.state_dir, worker_nm, confirmed_wid)
+                if confirmed_wid and obs.get("lookup_status") == "admitted":
+                    _persist_confirmed_exec_work_id(
+                        self.state_dir, worker_nm, idem_key, confirmed_wid,
+                        domain_key=str(rec.get("exec_domain_key") or ""),
+                        spec_sha256=str(rec.get("exec_spec_sha256") or ""),
+                    )
                     continue
-                if obs.get("status") != "rejected" or not obs.get("is_terminal") or obs.get("receipt") is not None:
+                if obs.get("lookup_status") != "rejected" or not obs.get("is_terminal") or obs.get("receipt") is not None:
                     continue
                 err_code = str(obs.get("error_code") or "rejected")
                 worker_name = str(rec.get("worker") or fname[:-5])
@@ -8271,6 +8517,10 @@ class ExecSupervisorRunner:
                 target = str(existing_rej.get("target") or rec.get("reports_to") or "").strip() or cos_agent
 
             # 2) Wake requester once with typed reason (NO ACK sent — there is no receipt or seq).
+            # The exact record is terminal before any outside effect; CAS/lock prevents a cancellation,
+            # removal, or same-name replacement from being resurrected by this stale tick.
+            if not _persist_exec_rejection_terminal(self.state_dir, rec):
+                continue
             # If engine.send raises (or process crashed before here), notice_sent remains False and will retry!
             send_ok = False
             if engine is not None and hasattr(engine, "send"):
@@ -8289,11 +8539,6 @@ class ExecSupervisorRunner:
                 existing_rej["notice_sent"] = True
                 try:
                     self._save_delivered_journal(journal_doc, journal_path)
-                except OSError:
-                    pass
-                try:
-                    rec["exec_cancel_state"] = "terminal_preserved"
-                    _write_private(rpath, json.dumps(rec, sort_keys=True))
                 except OSError:
                     pass
                 noticed.append({"worker": worker_name, "idempotency_key": idem_key, "error_code": err_code})

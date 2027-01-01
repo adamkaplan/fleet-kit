@@ -416,7 +416,7 @@ def decideAdmissionStep (inp : AdmissionStepInput) : AdmissionStepDecision :=
   | .durableRejected errCode =>
       let code := if errCode.isEmpty then "unknown_field" else errCode
       match inp.state with
-      | .notSubmitted | .transportQueued =>
+      | .notSubmitted | .transportQueued | .indeterminate =>
           { nextState := .rejected, action := "reject", errorCode := code, workId := "", allowNewExecution := false }
       | other =>
           { nextState := other, action := "reject", errorCode := "invalid_state_transition", workId := inp.storedWorkId, allowNewExecution := false }
@@ -931,6 +931,13 @@ theorem durable_rejected_no_execution (sha wid err : String) :
     (decideAdmissionStep { state := .notSubmitted, storedSpecSha256 := sha, storedWorkId := wid, event := .durableRejected err }).nextState = .rejected
     ∧ (decideAdmissionStep { state := .notSubmitted, storedSpecSha256 := sha, storedWorkId := wid, event := .durableRejected err }).allowNewExecution = false := by
   simp [decideAdmissionStep]
+
+theorem indeterminate_durable_rejected_is_terminal (sha err : String) :
+    decideAdmissionStep { state := .indeterminate, storedSpecSha256 := sha, storedWorkId := "", event := .durableRejected err } =
+      { nextState := .rejected, action := "reject",
+        errorCode := if err.isEmpty then "unknown_field" else err,
+        workId := "", allowNewExecution := false } := by
+  rfl
 
 /-- Retryable server rejection (e.g. quota_exceeded) returns to `notSubmitted` with zero new executions. -/
 theorem retryable_rejected_keeps_not_submitted (sha wid err : String) :

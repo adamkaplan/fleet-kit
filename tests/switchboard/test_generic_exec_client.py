@@ -137,6 +137,31 @@ class TestGenericExecClient(Base):
                 got = dispatch[vec["method"]](vec["params"])
                 self.assertEqual(got, vec["expected"])
 
+    def test_submission_store_reader_is_bounded_and_refuses_special_paths(self):
+        from fleetkit.exec_client import CodecError, SubmissionStore
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self.assertIsNone(SubmissionStore(root / "missing.json").get("key"))
+
+            good = root / "good.json"
+            good.write_text('{"entries": {"key": {"state": "transport_queued"}}}', encoding="utf-8")
+            self.assertEqual(SubmissionStore(good).get("key")["state"], "transport_queued")
+
+            oversized = root / "oversized.json"
+            oversized.write_bytes(b" " * (4 * 1024 * 1024 + 1))
+            symlink = root / "symlink.json"
+            symlink.symlink_to(good)
+            directory = root / "directory.json"
+            directory.mkdir()
+            for unsafe in (oversized, symlink, directory):
+                with self.subTest(path=unsafe.name), self.assertRaises(CodecError):
+                    SubmissionStore(unsafe).get("key")
+
+            with mock.patch("fleetkit.exec_client.client.read_bytes", side_effect=PermissionError("unreadable")):
+                with self.assertRaises(CodecError):
+                    SubmissionStore(good).get("key")
+
     def test_t1_direct_invented_roles_and_utf8_brief_digests(self):
         # Verify ASCII and Unicode shared brief digest vectors
         self.assertEqual(ec.compute_brief_digest(ASCII_BRIEF), (ASCII_SHA256, ASCII_BYTES))

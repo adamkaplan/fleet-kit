@@ -190,7 +190,7 @@ def _handle_admission_step(p):
         return {"next_state": st, "action": "reject", "error_code": "invalid_state_transition", "work_id": wid, "allow_new_execution": False}
     if ev == "durable_rejected":
         code = str(p.get("error_code") or "") or "unknown_field"
-        if st in ("not_submitted", "transport_queued"):
+        if st in ("not_submitted", "transport_queued", "indeterminate"):
             return {"next_state": "rejected", "action": "reject", "error_code": code, "work_id": "", "allow_new_execution": False}
         return {"next_state": st, "action": "reject", "error_code": "invalid_state_transition", "work_id": wid, "allow_new_execution": False}
     if ev == "retryable_rejected":
@@ -378,6 +378,8 @@ def _handle_observe_state(p):
         if rts == "cancelled":
             return {"status_word": "cancelled", "is_terminal": True}
         return {"status_word": "unknown", "is_terminal": False}
+    if ls == "rejected":
+        return {"status_word": "rejected", "is_terminal": True}
     if ls != "admitted":
         return {"status_word": "unknown", "is_terminal": False}
     if ps in ("admitted", "running", "cancelling"):

@@ -269,16 +269,81 @@ def load_record(state, name):
     return record
 
 
+_RECORD_LOCKS_GUARD = threading.Lock()
+_RECORD_LOCKS = {}
+_RECORD_LOCK_LOCAL = threading.local()
+
+
+@contextlib.contextmanager
+def record_lock(state, name):
+    """One shared per-worker record lock for save, remove, cancel and delayed admission binding."""
+    path = record_path(state, name)
+    lock_path = path.with_name(path.name + ".lock")
+    key = str(lock_path.resolve())
+    held = getattr(_RECORD_LOCK_LOCAL, "held", None)
+    if held is not None and key in held:
+        yield
+        return
+    with _RECORD_LOCKS_GUARD:
+        lock = _RECORD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _RECORD_LOCKS[key] = lock
+    with lock:
+        fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            if held is None:
+                held = set()
+                _RECORD_LOCK_LOCAL.held = held
+            held.add(key)
+            try:
+                yield
+            finally:
+                held.discard(key)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
 def save_record(state, record):
-    _write_private(record_path(state, record["worker"]), json.dumps(record, indent=1, sort_keys=True) + "\n")
+    """CAS-like write: a stale object can neither replace nor resurrect a different record generation."""
+    name = record["worker"]
+    with record_lock(state, name):
+        path = record_path(state, name)
+        current = None
+        try:
+            current_raw = _read_private(path, RECORD_MAX)
+            current = parse_bounded(current_raw)
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError):
+            raise CloudError("the existing record of %s cannot be safely replaced" % name) from None
+        marker = str(record.get("_local_record_token") or "")
+        if current is not None:
+            if not isinstance(current, dict) or current.get("worker") != name:
+                raise CloudError("the existing record of %s has changed" % name)
+            current_marker = str(current.get("_local_record_token") or "")
+            if current_marker and current_marker != marker:
+                raise CloudError("the record of %s changed before it could be saved" % name)
+            if current.get("runtime_id") != record.get("runtime_id"):
+                raise CloudError("the record of %s was replaced before it could be saved" % name)
+            if current.get("exec_idempotency_key") and current.get("exec_idempotency_key") != record.get("exec_idempotency_key"):
+                raise CloudError("the admission of %s changed before its record could be saved" % name)
+        elif marker:
+            raise CloudError("the record of %s was removed before a stale save" % name)
+        record["_local_record_token"] = secrets_module.token_hex(16)
+        _write_private(path, json.dumps(record, indent=1, sort_keys=True) + "\n")
 
 
 def remove_record(state, name):
-    for path in (record_path(state, name), password_path(state, name), cloud_launch_again.brief_path(state, name)):
-        try:
-            os.unlink(str(path))
-        except FileNotFoundError:
-            pass
+    with record_lock(state, name):
+        for path in (record_path(state, name), password_path(state, name), cloud_launch_again.brief_path(state, name)):
+            try:
+                os.unlink(str(path))
+            except FileNotFoundError:
+                pass
 
 
 def list_records(state):

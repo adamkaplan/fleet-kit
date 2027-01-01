@@ -11,9 +11,12 @@ import contextlib
 import fcntl
 import json
 import os
+import errno
 import tempfile
 import threading
 from pathlib import Path
+
+from fleetkit.core.safe_io import SafeIOError, read_bytes
 
 from fleetkit.exec_client.catalog import compute_child_ceiling, load_role_catalog, resolve_role
 from fleetkit.exec_client.codec import (
@@ -497,18 +500,36 @@ def evaluate_work_completion(
 class SubmissionStore:
     """Durable local submission state store backed by compiled Lean `exec.admission_step`."""
 
+    _MAX_BYTES = 4 * 1024 * 1024
+
     def __init__(self, path: str | Path, binary: str | None = None, expected_sha256: str | None = None):
         self.path = Path(path)
         self.binary = binary
         self.expected_sha256 = expected_sha256
 
     def _load(self) -> dict:
-        if not self.path.exists():
+        try:
+            os.lstat(self.path)
+        except FileNotFoundError:
             return {"entries": {}}
-        raw = self.path.read_text(encoding="utf-8")
+        except OSError:
+            raise CodecError("unreadable_submission_store", "submission store cannot be inspected") from None
+        try:
+            raw = read_bytes(self.path, self._MAX_BYTES).decode("utf-8")
+        except OSError as err:
+            if isinstance(err, SafeIOError):
+                raise CodecError("unsafe_submission_store", "submission store is not a bounded regular file") from None
+            if err.errno == errno.ENOENT:
+                return {"entries": {}}
+            raise CodecError("unreadable_submission_store", "submission store cannot be read") from None
+        except UnicodeDecodeError:
+            raise CodecError("unknown_field", "corrupt submission store") from None
         doc = parse_strict_json(raw)
-        if not isinstance(doc, dict) or not isinstance(doc.get("entries"), dict):
+        if not isinstance(doc, dict) or set(doc) != {"entries"} or not isinstance(doc.get("entries"), dict):
             raise CodecError("unknown_field", "corrupt submission store")
+        for domain_key, entry in doc["entries"].items():
+            if not isinstance(domain_key, str) or not isinstance(entry, dict):
+                raise CodecError("unknown_field", "corrupt submission store")
         return doc
 
     def _save(self, doc: dict) -> None:
@@ -536,12 +557,7 @@ class SubmissionStore:
         updated["state"] = dec["next_state"]
         updated["spec_sha256"] = cur["spec_sha256"]
         updated["work_id"] = dec["work_id"] or cur["work_id"]
-        if (
-            cur["state"] == "not_submitted"
-            and dec["next_state"] == "rejected"
-            and dec.get("error_code")
-            and not updated.get("error_code")
-        ):
+        if dec["next_state"] == "rejected" and dec.get("error_code"):
             updated["error_code"] = str(dec["error_code"])
         doc["entries"][domain_key] = updated
         return dec
