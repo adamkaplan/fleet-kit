@@ -37,6 +37,7 @@ private def helloJson : Json :=
       Json.str "exec.supervisor_register",
       Json.str "exec.cancel_step",
       Json.str "exec.observe_state",
+      Json.str "exec.poll_obligation",
       Json.str "exec.artifact_read_auth",
       Json.str "exec.format_summary",
       Json.str "exec.commission_check",
@@ -407,6 +408,34 @@ private def handleObserveState (p : Json) : Except String Json := do
     ("is_terminal", Json.bool dec.isTerminal)
   ])
 
+private def handlePollObligation (p : Json) : Except String Json := do
+  let objectiveRegistered ← p.getObjValAs? Bool "objective_registered"
+  let codingResultAcked ← p.getObjValAs? Bool "coding_result_acked"
+  let objectiveResultAcked ← p.getObjValAs? Bool "objective_result_acked"
+  let objectiveResultLinked ← p.getObjValAs? Bool "objective_result_linked"
+  let objectiveOutcomeRaw ← p.getObjValAs? String "objective_outcome"
+  let objectiveOutcome ← match objectiveOutcomeRaw with
+    | "" => pure PollObjectiveOutcome.unknown
+    | "met" => pure PollObjectiveOutcome.met
+    | "missed" => pure PollObjectiveOutcome.missed
+    | "could_not_run" => pure PollObjectiveOutcome.couldNotRun
+    | "not_needed" => pure PollObjectiveOutcome.notNeeded
+    | _ => throw "invalid objective_outcome"
+  let expectedLandedSha ← p.getObjValAs? String "expected_landed_sha"
+  let observedLandedSha ← p.getObjValAs? String "observed_landed_sha"
+  let parentDidNotLand ← p.getObjValAs? Bool "parent_did_not_land"
+  let admissionRejected ← p.getObjValAs? Bool "admission_rejected"
+  let codingCancelled ← p.getObjValAs? Bool "coding_cancelled"
+  let dec := decidePollObligation {
+    objectiveRegistered, codingResultAcked, objectiveResultAcked,
+    objectiveResultLinked, objectiveOutcome, expectedLandedSha,
+    observedLandedSha, parentDidNotLand, admissionRejected, codingCancelled
+  }
+  pure (Json.mkObj [
+    ("keep_polling", Json.bool dec.keepPolling),
+    ("disposition", Json.str dec.disposition)
+  ])
+
 private def handleArtifactReadAuth (p : Json) : Except String Json := do
   let workExists ← p.getObjValAs? Bool "work_exists"
   let artifactListed ← p.getObjValAs? Bool "artifact_listed"
@@ -743,6 +772,7 @@ private def dispatchMethod (method : String) (params : Json) : Except String Jso
   else if method == "exec.supervisor_register" then handleSupervisorRegister params
   else if method == "exec.cancel_step" then handleCancelStep params
   else if method == "exec.observe_state" then handleObserveState params
+  else if method == "exec.poll_obligation" then handlePollObligation params
   else if method == "exec.artifact_read_auth" then handleArtifactReadAuth params
   else if method == "exec.format_summary" then handleFormatSummary params
   else if method == "exec.commission_check" then handleCommissionCheck params
@@ -768,7 +798,8 @@ private def handleLine (line : String) : Json × Bool :=
           else if method == "exec.admit" || method == "exec.admission_step" ||
                   method == "exec.evaluate_completion" || method == "exec.delivery_ack" ||
                   method == "exec.supervisor_register" || method == "exec.cancel_step" ||
-                  method == "exec.observe_state" || method == "exec.artifact_read_auth" ||
+                  method == "exec.observe_state" || method == "exec.poll_obligation" ||
+                  method == "exec.artifact_read_auth" ||
                   method == "exec.format_summary" || method == "exec.commission_check" ||
                   method == "exec.mandate_commission_check" || method == "exec.mandate_running_action" ||
                   method == "exec.owed_duty_step" || method == "exec.bounded_wait_step" ||

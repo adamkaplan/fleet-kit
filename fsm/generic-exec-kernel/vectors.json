@@ -3983,7 +3983,7 @@
       }
     },
     {
-      "name": "caretaker_health_running_healthy",
+      "id": "caretaker_health_running_healthy",
       "method": "exec.caretaker_health_step",
       "params": {
         "retired_on_order": false,
@@ -4003,7 +4003,7 @@
       }
     },
     {
-      "name": "caretaker_health_running_deadline_passed",
+      "id": "caretaker_health_running_deadline_passed",
       "method": "exec.caretaker_health_step",
       "params": {
         "retired_on_order": false,
@@ -4023,7 +4023,7 @@
       }
     },
     {
-      "name": "caretaker_health_done_no_alarm",
+      "id": "caretaker_health_done_no_alarm",
       "method": "exec.caretaker_health_step",
       "params": {
         "retired_on_order": false,
@@ -4043,7 +4043,7 @@
       }
     },
     {
-      "name": "caretaker_health_retired_state_no_alarm",
+      "id": "caretaker_health_retired_state_no_alarm",
       "method": "exec.caretaker_health_step",
       "params": {
         "retired_on_order": false,
@@ -4063,7 +4063,7 @@
       }
     },
     {
-      "name": "caretaker_health_retired_on_order_overrides_failed",
+      "id": "caretaker_health_retired_on_order_overrides_failed",
       "method": "exec.caretaker_health_step",
       "params": {
         "retired_on_order": true,
@@ -4083,7 +4083,7 @@
       }
     },
     {
-      "name": "caretaker_health_failed_deadline_exceeded_is_time_over",
+      "id": "caretaker_health_failed_deadline_exceeded_is_time_over",
       "method": "exec.caretaker_health_step",
       "params": {
         "retired_on_order": false,
@@ -4103,7 +4103,7 @@
       }
     },
     {
-      "name": "caretaker_health_failed_max_children_is_time_over",
+      "id": "caretaker_health_failed_max_children_is_time_over",
       "method": "exec.caretaker_health_step",
       "params": {
         "retired_on_order": false,
@@ -4123,7 +4123,7 @@
       }
     },
     {
-      "name": "caretaker_health_failed_oom_is_dead",
+      "id": "caretaker_health_failed_oom_is_dead",
       "method": "exec.caretaker_health_step",
       "params": {
         "retired_on_order": false,
@@ -4143,7 +4143,7 @@
       }
     },
     {
-      "name": "caretaker_health_cancelled_without_order_is_dead",
+      "id": "caretaker_health_cancelled_without_order_is_dead",
       "method": "exec.caretaker_health_step",
       "params": {
         "retired_on_order": false,
@@ -4163,7 +4163,7 @@
       }
     },
     {
-      "name": "caretaker_health_expired_is_time_over",
+      "id": "caretaker_health_expired_is_time_over",
       "method": "exec.caretaker_health_step",
       "params": {
         "retired_on_order": false,
@@ -4183,7 +4183,7 @@
       }
     },
     {
-      "name": "caretaker_health_backoff_within_30m_silent",
+      "id": "caretaker_health_backoff_within_30m_silent",
       "method": "exec.caretaker_health_step",
       "params": {
         "retired_on_order": false,
@@ -4203,7 +4203,7 @@
       }
     },
     {
-      "name": "caretaker_health_backoff_over_30m_surfaces",
+      "id": "caretaker_health_backoff_over_30m_surfaces",
       "method": "exec.caretaker_health_step",
       "params": {
         "retired_on_order": false,
@@ -4223,7 +4223,7 @@
       }
     },
     {
-      "name": "caretaker_health_read_failed_within_10m_silent",
+      "id": "caretaker_health_read_failed_within_10m_silent",
       "method": "exec.caretaker_health_step",
       "params": {
         "retired_on_order": false,
@@ -4243,7 +4243,7 @@
       }
     },
     {
-      "name": "caretaker_health_read_failed_over_10m_unknown",
+      "id": "caretaker_health_read_failed_over_10m_unknown",
       "method": "exec.caretaker_health_step",
       "params": {
         "retired_on_order": false,
@@ -4263,7 +4263,7 @@
       }
     },
     {
-      "name": "caretaker_health_unknown_state_word_never_healthy",
+      "id": "caretaker_health_unknown_state_word_never_healthy",
       "method": "exec.caretaker_health_step",
       "params": {
         "retired_on_order": false,
@@ -4281,6 +4281,261 @@
         "action": "surface_unknown",
         "reason": "caretaker_unknown_state"
       }
+    },
+    {
+      "id": "poll_obligation_objective_waits_before_coding_terminal",
+      "method": "exec.poll_obligation",
+      "params": {
+        "objective_registered": true,
+        "coding_result_acked": false,
+        "objective_result_acked": false,
+        "objective_result_linked": false,
+        "objective_outcome": "",
+        "expected_landed_sha": "",
+        "observed_landed_sha": "",
+        "parent_did_not_land": false,
+        "admission_rejected": false,
+        "coding_cancelled": false
+      },
+      "expected": {"keep_polling": true, "disposition": "objective_waiting"}
+    },
+    {
+      "id": "poll_obligation_objective_waits_after_landed_coding_ack",
+      "method": "exec.poll_obligation",
+      "params": {
+        "objective_registered": true,
+        "coding_result_acked": true,
+        "objective_result_acked": false,
+        "objective_result_linked": false,
+        "objective_outcome": "",
+        "expected_landed_sha": "0123456789abcdef",
+        "observed_landed_sha": "",
+        "parent_did_not_land": false,
+        "admission_rejected": false,
+        "coding_cancelled": false
+      },
+      "expected": {"keep_polling": true, "disposition": "objective_waiting"}
+    },
+    {
+      "id": "poll_obligation_objective_waits_after_nonlanding_coding_terminal",
+      "method": "exec.poll_obligation",
+      "params": {
+        "objective_registered": true,
+        "coding_result_acked": true,
+        "objective_result_acked": false,
+        "objective_result_linked": false,
+        "objective_outcome": "",
+        "expected_landed_sha": "",
+        "observed_landed_sha": "",
+        "parent_did_not_land": true,
+        "admission_rejected": false,
+        "coding_cancelled": false
+      },
+      "expected": {"keep_polling": true, "disposition": "objective_waiting"}
+    },
+    {
+      "id": "poll_obligation_objective_waits_after_coding_ack",
+      "method": "exec.poll_obligation",
+      "params": {
+        "objective_registered": true,
+        "coding_result_acked": true,
+        "objective_result_acked": false,
+        "objective_result_linked": false,
+        "objective_outcome": "",
+        "expected_landed_sha": "",
+        "observed_landed_sha": "",
+        "parent_did_not_land": false,
+        "admission_rejected": false,
+        "coding_cancelled": false
+      },
+      "expected": {"keep_polling": true, "disposition": "objective_waiting"}
+    },
+    {
+      "id": "poll_obligation_exact_linked_answer_in_custody_stops",
+      "method": "exec.poll_obligation",
+      "params": {
+        "objective_registered": true,
+        "coding_result_acked": true,
+        "objective_result_acked": true,
+        "objective_result_linked": true,
+        "objective_outcome": "met",
+        "expected_landed_sha": "0123456789abcdef",
+        "observed_landed_sha": "0123456789abcdef",
+        "parent_did_not_land": false,
+        "admission_rejected": false,
+        "coding_cancelled": false
+      },
+      "expected": {"keep_polling": false, "disposition": "objective_answer"}
+    },
+    {
+      "id": "poll_obligation_wrong_landed_sha_keeps_waiting",
+      "method": "exec.poll_obligation",
+      "params": {
+        "objective_registered": true,
+        "coding_result_acked": true,
+        "objective_result_acked": true,
+        "objective_result_linked": true,
+        "objective_outcome": "met",
+        "expected_landed_sha": "0123456789abcdef",
+        "observed_landed_sha": "fedcba9876543210",
+        "parent_did_not_land": false,
+        "admission_rejected": false,
+        "coding_cancelled": false
+      },
+      "expected": {"keep_polling": true, "disposition": "objective_waiting"}
+    },
+    {
+      "id": "poll_obligation_unlinked_answer_keeps_waiting",
+      "method": "exec.poll_obligation",
+      "params": {
+        "objective_registered": true,
+        "coding_result_acked": true,
+        "objective_result_acked": true,
+        "objective_result_linked": false,
+        "objective_outcome": "met",
+        "expected_landed_sha": "0123456789abcdef",
+        "observed_landed_sha": "0123456789abcdef",
+        "parent_did_not_land": false,
+        "admission_rejected": false,
+        "coding_cancelled": false
+      },
+      "expected": {"keep_polling": true, "disposition": "objective_waiting"}
+    },
+    {
+      "id": "poll_obligation_plain_coding_result_ack_stops",
+      "method": "exec.poll_obligation",
+      "params": {
+        "objective_registered": false,
+        "coding_result_acked": true,
+        "objective_result_acked": false,
+        "objective_result_linked": false,
+        "objective_outcome": "",
+        "expected_landed_sha": "",
+        "observed_landed_sha": "",
+        "parent_did_not_land": false,
+        "admission_rejected": false,
+        "coding_cancelled": false
+      },
+      "expected": {"keep_polling": false, "disposition": "coding"}
+    },
+    {
+      "id": "poll_obligation_missed_without_sha_stops_linked",
+      "method": "exec.poll_obligation",
+      "params": {
+        "objective_registered": true,
+        "coding_result_acked": true,
+        "objective_result_acked": true,
+        "objective_result_linked": true,
+        "objective_outcome": "missed",
+        "expected_landed_sha": "",
+        "observed_landed_sha": "",
+        "parent_did_not_land": true,
+        "admission_rejected": false,
+        "coding_cancelled": false
+      },
+      "expected": {"keep_polling": false, "disposition": "objective_answer"}
+    },
+    {
+      "id": "poll_obligation_could_not_run_without_sha_stops_linked",
+      "method": "exec.poll_obligation",
+      "params": {
+        "objective_registered": true,
+        "coding_result_acked": true,
+        "objective_result_acked": true,
+        "objective_result_linked": true,
+        "objective_outcome": "could_not_run",
+        "expected_landed_sha": "",
+        "observed_landed_sha": "",
+        "parent_did_not_land": true,
+        "admission_rejected": false,
+        "coding_cancelled": false
+      },
+      "expected": {"keep_polling": false, "disposition": "objective_answer"}
+    },
+    {
+      "id": "poll_obligation_missed_after_landed_parent_without_sha_stops",
+      "method": "exec.poll_obligation",
+      "params": {
+        "objective_registered": true,
+        "coding_result_acked": true,
+        "objective_result_acked": true,
+        "objective_result_linked": true,
+        "objective_outcome": "missed",
+        "expected_landed_sha": "0123456789abcdef",
+        "observed_landed_sha": "",
+        "parent_did_not_land": false,
+        "admission_rejected": false,
+        "coding_cancelled": false
+      },
+      "expected": {"keep_polling": false, "disposition": "objective_answer"}
+    },
+    {
+      "id": "poll_obligation_could_not_run_after_landed_parent_without_sha_stops",
+      "method": "exec.poll_obligation",
+      "params": {
+        "objective_registered": true,
+        "coding_result_acked": true,
+        "objective_result_acked": true,
+        "objective_result_linked": true,
+        "objective_outcome": "could_not_run",
+        "expected_landed_sha": "0123456789abcdef",
+        "observed_landed_sha": "",
+        "parent_did_not_land": false,
+        "admission_rejected": false,
+        "coding_cancelled": false
+      },
+      "expected": {"keep_polling": false, "disposition": "objective_answer"}
+    },
+    {
+      "id": "poll_obligation_not_needed_after_nonlanding_parent_stops",
+      "method": "exec.poll_obligation",
+      "params": {
+        "objective_registered": true,
+        "coding_result_acked": true,
+        "objective_result_acked": true,
+        "objective_result_linked": true,
+        "objective_outcome": "not_needed",
+        "expected_landed_sha": "",
+        "observed_landed_sha": "",
+        "parent_did_not_land": true,
+        "admission_rejected": false,
+        "coding_cancelled": false
+      },
+      "expected": {"keep_polling": false, "disposition": "objective_not_needed"}
+    },
+    {
+      "id": "poll_obligation_admission_rejection_terminal_without_work_id",
+      "method": "exec.poll_obligation",
+      "params": {
+        "objective_registered": true,
+        "coding_result_acked": false,
+        "objective_result_acked": false,
+        "objective_result_linked": false,
+        "objective_outcome": "",
+        "expected_landed_sha": "",
+        "observed_landed_sha": "",
+        "parent_did_not_land": false,
+        "admission_rejected": true,
+        "coding_cancelled": false
+      },
+      "expected": {"keep_polling": false, "disposition": "admission_rejected"}
+    },
+    {
+      "id": "poll_obligation_coding_cancellation_terminal",
+      "method": "exec.poll_obligation",
+      "params": {
+        "objective_registered": true,
+        "coding_result_acked": false,
+        "objective_result_acked": false,
+        "objective_result_linked": false,
+        "objective_outcome": "",
+        "expected_landed_sha": "",
+        "observed_landed_sha": "",
+        "parent_did_not_land": true,
+        "admission_rejected": false,
+        "coding_cancelled": true
+      },
+      "expected": {"keep_polling": false, "disposition": "coding_cancelled"}
     }
   ]
 }

@@ -2141,6 +2141,8 @@ class TestExecCommissioningFixture(Base):
             "exec_environment": "production",
             "work_id": "",
             "exec_idempotency_key": rej_idem,
+            "exec_objective_check_status": "registered",
+            "exec_objective_check_sha256": "b" * 64,
             "exec_client_label": "mnd-rej.v1",
             "repo": REPO_NAME,
             "exec_mandate_repo": "acme-org/proj",
@@ -2423,6 +2425,396 @@ class TestExecCommissioningFixture(Base):
         finally:
             r_e2e.close()
             _fa.build_exec_transport = orig_bet
+
+    def test_global_polling_off_keeps_linked_objective_until_ack_after_restart(self):
+        """A launched record with a registered objective remains a poll obligation after its
+        coding ACK. A restart delivers one linked failed/successful/unavailable answer exactly
+        once, for the exact landed SHA, before durable ACK-confirmed custody ends polling."""
+        import base64
+        import hashlib
+        import re as _re
+
+        from fleetkit.exec_client import blob_receipt_path, compute_result_id
+        from fleetkit.exec_client import floor_adapter as _fa
+        from fleetkit.exec_client.queue_transport import ExecQueueBlobTransport
+
+        shared_answers = {
+            item["kind"]: item["receipt"]
+            for item in json.loads((TESTS_SWITCHBOARD_DIR / "fixtures" / "objective-check-answer-vectors.json").read_text(encoding="utf-8"))
+        }
+        cases = (
+            ("met", "met", True),
+            ("terminal_preserved_landed", "met", True),
+            ("missed", "open_failed", True),
+            ("could_not_run", "open_could_not_run", True),
+            ("failed_parent_resolved_rev", "open_failed", False),
+            ("unauthorized_no_parent_land", "open_unauthorized_same_owner", False),
+            ("open_unclear_no_parent_land", "open_unclear", False),
+            ("expired_orphan_no_parent_land", "expired_orphan", False),
+            ("not_needed", "closed_not_needed", False),
+            ("wrong_sha", "met", True),
+            ("unlinked", "met", True),
+        )
+        for index, (case_name, answer_kind, parent_landed) in enumerate(cases):
+            with self.subTest(case=case_name):
+                state = Path(self._td.name) / ("objective-custody-" + case_name)
+                (state / "cloud").mkdir(parents=True)
+                coding_wid = "wrk_0123456789abcdef01234567"
+                child_wid = "wrk_abcdef0123456789abcdef01"
+                owner = "owner-1"
+                supervisor = "sup-objective-%d" % index
+                idem = "idem-objective-%d" % index
+                landed_sha = "0123456789abcdef"
+                check_sha = hashlib.sha256(("check-" + case_name).encode()).hexdigest()
+                parent_evidence = hashlib.sha256(("parent-" + case_name).encode()).hexdigest()
+                child_evidence = hashlib.sha256(("child-" + case_name).encode()).hexdigest()
+                parent_state = "done" if parent_landed else "failed"
+                parent_rid = compute_result_id(coding_wid, 1, parent_state, parent_evidence)
+                child_link_parent = (coding_wid + "-other") if case_name == "unlinked" else coding_wid
+                child_wid = child_link_parent + ":objective_check"
+                child_state = str(shared_answers[answer_kind]["terminal_state"] or "failed")
+                child_rid = compute_result_id(child_wid, 2, child_state, child_evidence)
+                parent_receipt = {
+                    "schema": "workspec.result.v1",
+                    "result_id": parent_rid,
+                    "work_id": coding_wid,
+                    "operation_id": "op-parent-%d" % index,
+                    "idempotency_key": idem,
+                    "origin": "direct",
+                    "owner": owner,
+                    "parent_work_id": "",
+                    "supervisor_id": supervisor,
+                    "supervisor_generation": 1,
+                    "seq": 1,
+                    "terminal_state": parent_state,
+                    "consumed": True,
+                    "client_label": "plain.v1",
+                    "resolved_rev": landed_sha if parent_landed else ("c" * 40 if case_name == "failed_parent_resolved_rev" else ""),
+                    "proof": {
+                        "requirement": "landed_commit",
+                        "satisfied": parent_landed,
+                        "evidence_sha256": parent_evidence,
+                        "landed_sha": landed_sha if parent_landed else "",
+                    },
+                    "artifacts": [],
+                    "error_code": "" if parent_landed else "coding_failed",
+                    "summary": "coding result landed" if parent_landed else "coding did not land",
+                }
+                child_receipt = json.loads(json.dumps(shared_answers[answer_kind]))
+                child_receipt.update({
+                    "result_id": child_rid,
+                    "work_id": child_wid,
+                    "operation_id": "op-objective-%d" % index,
+                    "idempotency_key": "idem-objective-check-%d" % index,
+                    "owner": owner,
+                    "parent_work_id": child_link_parent,
+                    "supervisor_id": supervisor,
+                    "seq": 2,
+                    "consumed": True,
+                })
+                child_receipt["proof"] = dict(child_receipt["proof"], evidence_sha256=child_evidence)
+                if case_name in ("met", "terminal_preserved_landed", "wrong_sha", "unlinked"):
+                    child_sha = "fedcba9876543210" if case_name == "wrong_sha" else landed_sha
+                    child_receipt["resolved_rev"] = child_sha
+                    child_receipt["proof"]["landed_sha"] = child_sha
+                else:
+                    self.assertEqual(child_receipt["resolved_rev"], "")
+                    self.assertEqual(child_receipt["proof"]["landed_sha"], "")
+                record = {
+                    "worker": "w-obj-%d" % index,
+                    "backend": "floor",
+                    "exec_transport": "queue",
+                    "exec_owner": owner,
+                    "exec_supervisor_id": supervisor,
+                    "exec_environment": "production",
+                    "exec_idempotency_key": idem,
+                    "exec_objective_check_status": "registered",
+                    "exec_objective_check_sha256": check_sha,
+                    "exec_cancel_state": "terminal_preserved" if case_name == "terminal_preserved_landed" else "active",
+                    "work_id": coding_wid,
+                    "repo": REPO_NAME,
+                    "reports_to": "requester-1",
+                }
+                record_path = state / "cloud" / (record["worker"] + ".json")
+                record_path.write_text(json.dumps(record), encoding="utf-8")
+
+                p1 = blob_receipt_path(supervisor, 1)
+                p2 = blob_receipt_path(supervisor, 2)
+                available = [p1]
+                cursor = {
+                    "schema": "workspec.cursor.v1",
+                    "supervisor_id": supervisor,
+                    "active_generation": 1,
+                    "last_acked_seq": 0,
+                    "updated_at": "2027-01-01T00:00:00Z",
+                    "updated_epoch_s": 1900000000,
+                }
+                http_calls = []
+
+                def _http(method, url, *, body=None, headers=None, **_kw):
+                    http_calls.append((method, url))
+                    if method == "GET" and "/work/cursors/" in url:
+                        return 200, json.dumps(cursor).encode("utf-8")
+                    if method == "GET" and "comp=list" in url:
+                        names = "".join("<Blob><Name>%s</Name></Blob>" % path for path in available)
+                        return 200, (
+                            '<?xml version="1.0" encoding="utf-8"?><EnumerationResults>'
+                            '<Blobs>%s</Blobs><NextMarker /></EnumerationResults>' % names
+                        ).encode("utf-8")
+                    if method == "GET" and p1 in url:
+                        return 200, json.dumps(parent_receipt).encode("utf-8")
+                    if method == "GET" and p2 in url:
+                        return 200, json.dumps(child_receipt).encode("utf-8")
+                    if method == "POST" and "/messages" in url:
+                        match = _re.search(rb"<MessageText>([^<]+)</MessageText>", body or b"")
+                        message = json.loads(base64.b64decode(match.group(1)).decode("utf-8"))
+                        cursor["last_acked_seq"] = max(cursor["last_acked_seq"], int(message["seq"]))
+                        return 201, b""
+                    raise AssertionError("unexpected HTTP %s %s" % (method, url))
+
+                def _transport(**_kw):
+                    transport = ExecQueueBlobTransport(
+                        queue_url="https://example.queue.core.windows.net/cmd",
+                        blob_url="https://example.blob.core.windows.net/floor",
+                        azure_token_provider=lambda: "tok-objective",
+                    )
+                    transport._http_once = _http
+                    return transport
+
+                notices = []
+
+                class _Engine:
+                    def send(self, sender, target, text, **kw):
+                        notices.append((target, text, kw))
+                        return {"sent": True}
+
+                # Deliberately no CW_FLOOR_EXEC_QUEUE: only durable per-launch custody may activate polling.
+                env = {
+                    "CW_FLOOR_EXEC_QUEUE_URL": "https://example.queue.core.windows.net/cmd",
+                    "CW_FLOOR_EXEC_BLOB_URL": "https://example.blob.core.windows.net/floor",
+                    "CW_FLOOR_EXEC_OWNER": owner,
+                    "CW_FLOOR_EXEC_SUPERVISOR_ID": supervisor,
+                    "CW_FLOOR_ENVIRONMENT": "production",
+                }
+                with mock.patch.object(_fa, "build_exec_transport", side_effect=_transport), \
+                     mock.patch.object(self.cf, "_verify_exec_kernel", return_value=None):
+                    runner1 = self.cf.ExecSupervisorRunner(state, env=env)
+                    try:
+                        first = runner1.tick(engine=_Engine(), env=env)
+                        self.assertTrue(first["enabled"])
+                        self.assertEqual(cursor["last_acked_seq"], 1)
+                        self.assertTrue(runner1._has_active_exec_works(source=env))
+                    finally:
+                        runner1.close()
+
+                    # Restart the receiver after landing and only then publish the delayed linked answer.
+                    available.append(p2)
+                    runner2 = self.cf.ExecSupervisorRunner(state, env=env)
+                    try:
+                        second = runner2.tick(engine=_Engine(), env=env)
+                        self.assertTrue(second["enabled"])
+                        self.assertEqual(cursor["last_acked_seq"], 2)
+                    finally:
+                        runner2.close()
+
+                    # The remote cursor confirms seq=2 on the next restart.  Only a
+                    # compiled terminal decision may then retire objective custody.
+                    calls_before = list(http_calls)
+                    runner3 = self.cf.ExecSupervisorRunner(state, env=env)
+                    try:
+                        confirmed = runner3.tick(engine=_Engine(), env=env)
+                        self.assertEqual(confirmed["acked"], [2])
+                    finally:
+                        runner3.close()
+
+                    # A further restart is silent and makes no Queue/Blob call.
+                    calls_before = list(http_calls)
+                    runner4 = self.cf.ExecSupervisorRunner(state, env=env)
+                    try:
+                        fourth = runner4.tick(engine=_Engine(), env=env)
+                        if case_name in ("wrong_sha", "unlinked"):
+                            self.assertTrue(fourth["enabled"])
+                        else:
+                            self.assertEqual(fourth, {"enabled": False})
+                    finally:
+                        runner4.close()
+                    if case_name not in ("wrong_sha", "unlinked"):
+                        self.assertEqual(http_calls, calls_before)
+
+                    committed = json.loads(record_path.read_text(encoding="utf-8"))
+                    expected_parent_sha = landed_sha if parent_landed else ""
+                    self.assertEqual(committed.get("exec_result_landed_sha", ""), expected_parent_sha)
+                    if case_name in ("wrong_sha", "unlinked"):
+                        self.assertEqual(committed["exec_objective_check_status"], "registered")
+                    else:
+                        self.assertEqual(committed["exec_objective_check_status"], "acknowledged")
+                        self.assertEqual(committed["exec_objective_check_result_id"], child_rid)
+                        self.assertEqual(committed["exec_objective_check_landed_sha"], landed_sha if case_name in ("met", "terminal_preserved_landed") else "")
+
+                requester_notices = [text for target, text, _kw in notices if target == "requester-1"]
+                if case_name == "unlinked":
+                    self.assertEqual(len(requester_notices), 1)
+                else:
+                    self.assertEqual(len(requester_notices), 2)
+                    self.assertEqual(sum("objective" in text.lower() for text in requester_notices), 2 if parent_landed else 1)
+                    objective_wake = requester_notices[1]
+                    self.assertIn(coding_wid, objective_wake)
+                    if case_name in ("met", "terminal_preserved_landed"):
+                        self.assertIn(landed_sha, objective_wake)
+                    elif case_name == "wrong_sha":
+                        self.assertIn("commit=fedcba9876543210", objective_wake)
+                        self.assertNotIn("commit=" + landed_sha, objective_wake)
+                    else:
+                        self.assertNotIn("commit=" + landed_sha, objective_wake)
+                        self.assertIn("objective", objective_wake.lower())
+                        if case_name == "could_not_run":
+                            self.assertIn("could not run", objective_wake.lower())
+                journal = json.loads((state / "exec-delivered-results.json").read_text(encoding="utf-8"))["delivered"]
+                self.assertIn(parent_rid, journal)
+                self.assertIn(child_rid, journal)
+                self.assertEqual(journal[child_rid]["parent_work_id"], child_link_parent)
+                self.assertEqual(journal[child_rid]["work_id"], child_link_parent + ":objective_check")
+                self.assertEqual(
+                    journal[child_rid]["landed_sha"],
+                    "fedcba9876543210" if case_name == "wrong_sha" else (landed_sha if case_name in ("met", "terminal_preserved_landed", "unlinked") else ""),
+                )
+
+    def test_objective_terminal_cancellation_and_missing_policy_are_bounded(self):
+        """Registered cancellation discharges once; policy failure is visible but never ACKs."""
+        import contextlib
+        from fleetkit.exec_client.kernel import KernelError
+
+        state = Path(self._td.name) / "objective-terminal-boundaries"
+        (state / "cloud").mkdir(parents=True)
+        rec = {
+            "worker": "w-objective-terminal", "backend": "floor", "exec_transport": "queue",
+            "exec_owner": "owner-1", "exec_supervisor_id": "sup-terminal", "exec_environment": "production",
+            "work_id": "wrk_terminal", "exec_idempotency_key": "idem-terminal",
+            "exec_objective_check_status": "registered", "exec_objective_check_sha256": "c" * 64,
+            "exec_cancel_state": "cancelled", "state": "cancelled", "repo": REPO_NAME,
+        }
+        rec_path = state / "cloud" / "w-objective-terminal.json"
+        rec_path.write_text(json.dumps(rec), encoding="utf-8")
+        env = {
+            "CW_FLOOR_EXEC_OWNER": "owner-1", "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-terminal",
+            "CW_FLOOR_ENVIRONMENT": "production",
+            "CW_FLOOR_EXEC_QUEUE_URL": "https://example.queue.core.windows.net/cmd",
+            "CW_FLOOR_EXEC_BLOB_URL": "https://example.blob.core.windows.net/floor",
+        }
+        runner = self.cf.ExecSupervisorRunner(state, env=env)
+        try:
+            self.assertEqual(runner.tick(engine=types.SimpleNamespace(send=lambda *a, **k: {}), env=env), {"enabled": False})
+        finally:
+            runner.close()
+
+        rec["exec_cancel_state"] = "active"
+        rec["state"] = "running"
+        rec_path.write_text(json.dumps(rec), encoding="utf-8")
+        stderr = io.StringIO()
+        runner2 = self.cf.ExecSupervisorRunner(state, env=env)
+        try:
+            with mock.patch("fleetkit.exec_client.kernel.decide_poll_obligation", side_effect=KernelError("sha256 mismatch for test kernel")), \
+                 contextlib.redirect_stderr(stderr):
+                self.assertTrue(runner2._has_active_exec_works(source=env))
+                self.assertTrue(runner2._has_active_exec_works(source=env))
+            diagnostic = stderr.getvalue()
+            self.assertEqual(diagnostic.count("objective poll policy unavailable"), 1)
+            self.assertIn("sha256 mismatch for test kernel", diagnostic)
+            self.assertIn("next step: build/install", diagnostic)
+            self.assertEqual(json.loads(rec_path.read_text(encoding="utf-8"))["exec_objective_check_status"], "registered")
+            self.assertFalse((state / "exec-delivered-results.json").exists())
+        finally:
+            runner2.close()
+
+        # Generic indeterminate remains nonterminal outside the registered-objective boundary.
+        plain = dict(rec, exec_objective_check_status="", exec_objective_check_sha256="", state="indeterminate")
+        plain_path = state / "cloud" / "w-plain-indeterminate.json"
+        rec_path.unlink()
+        plain_path.write_text(json.dumps(plain), encoding="utf-8")
+        runner3 = self.cf.ExecSupervisorRunner(state, env=env)
+        try:
+            self.assertTrue(runner3._has_active_exec_works(source=env))
+        finally:
+            runner3.close()
+
+    def test_objective_poll_policy_has_one_raw_fact_builder(self):
+        """A source guard forbids a third Python policy/raw-shape copy."""
+        import ast
+
+        source = (REPO_ROOT / "bin" / "cloud_floor.py").read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        policy_calls = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "decide_poll_obligation":
+                policy_calls.append(node)
+        self.assertGreaterEqual(len(policy_calls), 1)
+        for call in policy_calls:
+            self.assertTrue(call.args)
+            self.assertIsInstance(call.args[0], ast.Call)
+            self.assertIsInstance(call.args[0].func, ast.Name)
+            self.assertEqual(call.args[0].func.id, "_objective_poll_raw_facts")
+
+    def test_objective_ack_record_write_failure_retries_without_overwrite(self):
+        """The receiver re-locks/re-reads the exact work and never hides an ACK write failure."""
+        import contextlib
+
+        state = Path(self._td.name) / "objective-ack-lock"
+        (state / "cloud").mkdir(parents=True)
+        record_path = state / "cloud" / "w-objective-ack.json"
+        original = {
+            "worker": "w-objective-ack", "work_id": "wrk_exact", "exec_objective_check_status": "registered",
+            "concurrent_marker": "preserved",
+        }
+        record_path.write_text(json.dumps(original), encoding="utf-8")
+        stderr = io.StringIO()
+        with mock.patch.object(self.cf, "_write_private", side_effect=OSError("injected atomic save failure")), \
+             contextlib.redirect_stderr(stderr):
+            self.assertFalse(self.cf._mark_objective_check_acknowledged(
+                state, "wrk_exact", result_id="res-objective", seq=7, outcome="missed"
+            ))
+        self.assertIn("next retry will rewrite", stderr.getvalue())
+        self.assertEqual(json.loads(record_path.read_text(encoding="utf-8")), original)
+
+        self.assertTrue(self.cf._mark_objective_check_acknowledged(
+            state, "wrk_exact", result_id="res-objective", seq=7, outcome="missed"
+        ))
+        saved = json.loads(record_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["concurrent_marker"], "preserved")
+        self.assertEqual(saved["exec_objective_check_status"], "acknowledged")
+        self.assertEqual(saved["work_id"], "wrk_exact")
+
+        concurrent_path = state / "cloud" / "w-objective-concurrent.json"
+        concurrent = dict(original, worker="w-objective-concurrent", work_id="wrk_concurrent")
+        concurrent_path.write_text(json.dumps(concurrent), encoding="utf-8")
+        barrier = threading.Barrier(3)
+        results = []
+
+        def cancel_record():
+            barrier.wait()
+            results.append(self.cf._atomic_update_cloud_record(
+                concurrent_path,
+                concurrent,
+                lambda fresh: (fresh.__setitem__("exec_cancel_state", "cancelled") or True),
+            ))
+
+        def acknowledge_objective():
+            barrier.wait()
+            results.append(self.cf._mark_objective_check_acknowledged(
+                state, "wrk_concurrent", result_id="res-concurrent", seq=8, outcome="could_not_run"
+            ))
+
+        threads = [threading.Thread(target=cancel_record), threading.Thread(target=acknowledge_objective)]
+        for thread in threads:
+            thread.start()
+        barrier.wait()
+        for thread in threads:
+            thread.join(5)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(results, [True, True])
+        saved_concurrent = json.loads(concurrent_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved_concurrent["exec_cancel_state"], "cancelled")
+        self.assertEqual(saved_concurrent["exec_objective_check_status"], "acknowledged")
+        self.assertEqual(saved_concurrent["concurrent_marker"], "preserved")
 
     def test_cluster_relay_result_delivery_known_fallback_unknown_relay_down_local_and_no_record(self):
         """Rule 1-4 (#593):

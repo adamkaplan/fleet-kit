@@ -124,6 +124,7 @@ class TestGenericExecClient(Base):
             "exec.supervisor_register": ec.decide_supervisor_register,
             "exec.cancel_step": ec.decide_cancel_step,
             "exec.observe_state": ec.decide_observe_state,
+            "exec.poll_obligation": ec.decide_poll_obligation,
             "exec.artifact_read_auth": ec.decide_artifact_read_auth,
             "exec.format_summary": ec.decide_summary,
             "exec.commission_check": ec_kernel.decide_commission_check,
@@ -132,10 +133,71 @@ class TestGenericExecClient(Base):
             "exec.owed_duty_step": ec_kernel.decide_owed_duty,
             "exec.bounded_wait_step": ec_kernel.decide_bounded_wait,
         }
+        replayed_poll_vectors = []
         for vec in vectors:
             with self.subTest(vector=vec["id"]):
+                self.assertIn(vec["method"], dispatch)
                 got = dispatch[vec["method"]](vec["params"])
                 self.assertEqual(got, vec["expected"])
+                if vec["method"] == "exec.poll_obligation":
+                    replayed_poll_vectors.append(vec["id"])
+        expected_poll_ids = [vec["id"] for vec in vectors if vec["method"] == "exec.poll_obligation"]
+        self.assertEqual(replayed_poll_vectors, expected_poll_ids)
+        self.assertTrue(expected_poll_ids)
+
+    def test_poll_obligation_fake_and_compiled_share_complete_terminal_matrix(self):
+        base = {
+            "objective_registered": True, "coding_result_acked": True,
+            "objective_result_acked": True, "objective_result_linked": True,
+            "objective_outcome": "met", "expected_landed_sha": "0123456789abcdef",
+            "observed_landed_sha": "0123456789abcdef", "parent_did_not_land": False,
+            "admission_rejected": False, "coding_cancelled": False,
+        }
+        matrix = (
+            ("met", {}, {"keep_polling": False, "disposition": "objective_answer"}),
+            ("missed", {"objective_outcome": "missed", "expected_landed_sha": "", "observed_landed_sha": ""}, {"keep_polling": False, "disposition": "objective_answer"}),
+            ("could_not_run", {"objective_outcome": "could_not_run", "expected_landed_sha": "", "observed_landed_sha": ""}, {"keep_polling": False, "disposition": "objective_answer"}),
+            ("not_needed", {"objective_outcome": "not_needed", "expected_landed_sha": "", "observed_landed_sha": "", "parent_did_not_land": True}, {"keep_polling": False, "disposition": "objective_not_needed"}),
+            ("admission_rejected", {"objective_result_acked": False, "objective_result_linked": False, "admission_rejected": True}, {"keep_polling": False, "disposition": "admission_rejected"}),
+            ("coding_cancelled", {"objective_result_acked": False, "objective_result_linked": False, "coding_cancelled": True}, {"keep_polling": False, "disposition": "coding_cancelled"}),
+            ("pending", {"objective_result_acked": False, "objective_result_linked": False}, {"keep_polling": True, "disposition": "objective_waiting"}),
+        )
+        binaries = [str(_FAKE_BIN)]
+        if _REAL_BIN.is_file() and os.access(str(_REAL_BIN), os.X_OK):
+            binaries.append(str(_REAL_BIN))
+        covered = set()
+        for name, changes, expected in matrix:
+            covered.add(name)
+            params = dict(base, **changes)
+            with self.subTest(case=name):
+                for binary in binaries:
+                    self.assertEqual(ec.decide_poll_obligation(params, binary=binary), expected)
+        self.assertTrue({"met", "missed", "could_not_run", "not_needed", "admission_rejected", "coding_cancelled", "pending"} <= covered)
+
+    def test_poll_obligation_fake_rejects_unregistered_result(self):
+        """A fake missing the method, stale vectors, or self-answering unknown facts must fail closed."""
+        vector = next(
+            vec for vec in json.loads(VECTORS_PATH.read_text(encoding="utf-8"))["vectors"]
+            if vec["id"] == "poll_obligation_not_needed_after_nonlanding_parent_stops"
+        )
+        self.assertEqual(ec.decide_poll_obligation(vector["params"]), vector["expected"])
+        plain_landed = {
+            "objective_registered": False, "coding_result_acked": True,
+            "objective_result_acked": False, "objective_result_linked": False,
+            "objective_outcome": "", "expected_landed_sha": "0123456789abcdef",
+            "observed_landed_sha": "", "parent_did_not_land": False,
+            "admission_rejected": False, "coding_cancelled": False,
+        }
+        self.assertEqual(ec.decide_poll_obligation(plain_landed), {"keep_polling": False, "disposition": "coding"})
+        plain_non_landed = dict(plain_landed, expected_landed_sha="", parent_did_not_land=True)
+        self.assertEqual(ec.decide_poll_obligation(plain_non_landed), {"keep_polling": False, "disposition": "coding"})
+        unfinished_valid_shape = dict(plain_landed, coding_result_acked=False, expected_landed_sha="different-valid-sha")
+        self.assertEqual(ec.decide_poll_obligation(unfinished_valid_shape)["keep_polling"], True)
+        unknown = dict(vector["params"], objective_outcome="unknown_new_outcome")
+        with self.assertRaises(KernelError):
+            ec.decide_poll_obligation(unknown)
+        with self.assertRaises(KernelError):
+            ec.decide_poll_obligation({"objective_registered": True})
 
     def test_t1_direct_invented_roles_and_utf8_brief_digests(self):
         # Verify ASCII and Unicode shared brief digest vectors
