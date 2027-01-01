@@ -41,6 +41,8 @@ Transition: today the Python modules under `fleetkit/fsm4` and `fleetkit/fsm/tab
 and an existing hand-written implementation is removed only after its machine passes the 0-diff gate against the kernel AND
 the owner approves the deletion. The Lean 4 toolchain is the one pinned in `fsm/lean-toolchain`.
 
+Lean 4.37.0 compiles the governance model locally with `lake build`; Python, Rust and Go remain thin shells and may not decide policy.
+
 Stateful work (a lifecycle, protocol, custody of a resource, or UI state with transitions) is Lean-first by default: its
 plan carries a `## Lean FSM` section or one `Lean exemption:` line with the reason (pure wiring, infrastructure
 configuration, one-line fixes and stateless UI, docs or refactors are exempt by default; any honest exemption is accepted).

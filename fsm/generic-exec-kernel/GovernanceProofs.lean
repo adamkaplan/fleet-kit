@@ -152,42 +152,52 @@ def baseC : ResolvedBase := {
   ancestry := []
 }
 
+def landedFactA : RequiredItemFacts := {
+  openFact itemA with
+  operationResults := [{
+    key := opA, state := .succeeded, workId := "work-A", resultId := "result-A",
+    resultDigest := "digest-A", outcome := .done [], landedCommit := landedA.landedRev,
+    landingDestination := landedA.landedDest
+  }]
+  checkedDestination := landedA.landedDest
+  checkedCommit := landedA.landedRev
+  currentDestinationContainsCommit := true
+  requiredChecksPass := true
+}
+
+def landedFacts : List RequiredItemFacts := [landedFactA, openFact itemB, openFact itemC]
+
 theorem graph_abc_valid : graphValid graphABC = true := rfl
 
 theorem initial_A_and_C_are_ready :
-    (graphABC.items.filter fun it => (readyBase graphABC [] [baseA, baseC] it).isSome).map (·.id) =
+    (graphABC.items.filter fun it => (readyBaseFromFacts graphABC openFacts [baseA, baseC] it).isSome).map (·.id) =
       ["A", "C"] ∧
     (readyAndChooseOnCommonBase graphABC [] [baseA, baseC] openFacts ["A"] ["A", "B", "C"]).map (·.1.id) =
       some "C" :=
   ⟨rfl, rfl⟩
 
-theorem worker_done_and_queued_never_unlock_B :
-    readyBase graphABC [unverifiedDoneA] [baseBWithA] itemB = none ∧
-    readyBase graphABC [queuedA] [baseBWithA] itemB = none :=
-  ⟨rfl, rfl⟩
-
-/-- Review point 1: no invented fixed landing revision.  B needs the actual A landing
-    commit and an attested ancestry proof to B's resolved base tip. -/
+/-- B needs A's actual successful fact and an ancestry proof to B's one resolved base. -/
 theorem counterexample_issue_01_actual_landing_ancestry_is_required :
-    readyBase graphABC [landedA] [baseBWithoutA] itemB = none ∧
-    readyBase graphABC [landedA] [baseBWithA] itemB = some baseBWithA ∧
-    readyBase graphABC [{ landedA with landedRev := "2222222222222222222222222222222222222222" }]
-      [baseBWithA] itemB = none :=
+    readyBaseFromFacts graphABC landedFacts [baseBWithoutA] itemB = none ∧
+    readyBaseFromFacts graphABC landedFacts [baseBWithA] itemB = some baseBWithA ∧
+    readyBaseFromFacts graphABC
+      [{ landedFactA with checkedCommit := "2222222222222222222222222222222222222222" },
+        openFact itemB, openFact itemC] [baseBWithA] itemB = none :=
   ⟨rfl, rfl, rfl⟩
 
-/-- Review point 2: evidence for the same short item id but old task revision/spec/op cannot unlock B. -/
+/-- A fact for the same short item id but an old key, operation, or digest cannot unlock B. -/
 theorem counterexample_issue_02_evidence_is_bound_to_exact_task :
-    let oldEvidence := { landedA with itemKey := { landedA.itemKey with revision := "revision-old" } }
-    readyBase graphABC [oldEvidence] [baseBWithA] itemB = none ∧
-    readyBase graphABC [{ landedA with operation := { opA with item := "B" } }] [baseBWithA] itemB = none ∧
-    readyBase graphABC [{ landedA with specSha256 := "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" }]
-      [baseBWithA] itemB = none :=
+    let oldFact := { landedFactA with key := { landedFactA.key with revision := "revision-old" } }
+    readyBaseFromFacts graphABC [oldFact, openFact itemB, openFact itemC] [baseBWithA] itemB = none ∧
+    readyBaseFromFacts graphABC
+      [{ landedFactA with operationResults := landedFactA.operationResults.map fun op =>
+          { op with key := { op.key with item := "B" } } }, openFact itemB, openFact itemC]
+      [baseBWithA] itemB = none ∧
+    readyBaseFromFacts graphABC
+      [{ landedFactA with criteriaDigest :=
+          "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" },
+        openFact itemB, openFact itemC] [baseBWithA] itemB = none :=
   ⟨rfl, rfl, rfl⟩
-
-theorem only_verified_actual_predecessor_can_unlock
-    (ev : LandingEvidence) (h : ev.verified = false) :
-    evidenceSatisfiesEdge edgeBA itemA ev = false := by
-  simp [evidenceSatisfiesEdge, evidenceSatisfiesItem, h]
 
 /-- Concrete cycle is refused. -/
 theorem concrete_cycle_refused :
@@ -232,6 +242,7 @@ def claimA7 : ExistingClaim := {
   holderId := holder7.holderId
   holderGen := holder7.generation
   operation := opA
+  resolvedBase := baseA
   ended := false
 }
 
@@ -252,6 +263,11 @@ def claimInputA8 : ClaimInput := {
   eventSeq := 2
   lastEventSeq := 1
   operation := claimA7.operation
+  failures := []
+  scheduledRetryKeys := []
+  nextFailure := none
+  temporaryPlatformFault := false
+  wakeTime := 0
 }
 
 /-- Review point 3: newer active attested generation takes over atomically, same operation id. -/
@@ -414,6 +430,7 @@ def claimB8 : ExistingClaim := {
   holderId := holder8.holderId
   holderGen := holder8.generation
   operation := opB
+  resolvedBase := baseBWithA
   ended := false
 }
 
@@ -434,7 +451,7 @@ def dispatchBOnOldBase : DispatchInput := {
 /-- Review A: the base belonging to the order, not another attested base, must contain A. -/
 theorem counterexample_A_order_base_must_contain_predecessor :
     let d := decideOrderDispatch dispatchBOnOldBase
-    d.emitOrder = false ∧ d.nextStep = .none ∧ d.errorCode = "predecessor_not_landed" :=
+    d.emitOrder = false ∧ d.nextStep = .none ∧ d.errorCode = "claim_base_mismatch" :=
   ⟨rfl, rfl, rfl⟩
 
 /-- Review point 6: fixed permission and one clock must bind to the exact task. -/

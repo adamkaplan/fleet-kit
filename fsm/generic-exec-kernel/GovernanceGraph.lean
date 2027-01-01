@@ -48,7 +48,8 @@ structure OperationKey where
   deriving DecidableEq, Repr
 
 def operationId (key : OperationKey) : String :=
-  s!"{key.assignment}/{key.item}@{key.itemRevision}/{key.role.word}/{key.runningNumber}"
+  let fields := [key.assignment, key.item, key.itemRevision, key.role.word, toString key.runningNumber]
+  String.intercalate "|" (fields.map fun field => s!"{field.length}:{field}")
 
 /-- One stable governance work identity. -/
 structure GovItem where
@@ -237,44 +238,6 @@ def evidenceSatisfiesItem (it : GovItem) (ev : LandingEvidence) : Bool :=
   ev.specSha256 == it.specSha256 &&
   ev.repo == it.repo &&
   ev.baseRef == it.requiredBaseRef
-
-/-- A verified actual predecessor landing, bound to the exact predecessor task. -/
-def evidenceSatisfiesEdge (e : LandingEdge) (pred : GovItem) (ev : LandingEvidence) : Bool :=
-  evidenceSatisfiesItem pred ev &&
-  ev.verified &&
-  ev.terminalState == "done" &&
-  ev.proofRequirement == .landedCommit &&
-  ev.proofSatisfied &&
-  !ev.landedRev.isEmpty &&
-  ev.landedDest == e.requiredLandingDest &&
-  ev.repo == e.requiredRepo
-
-/-- A verified ancestry fact binds the actual landed commit to the dependent's resolved tip. -/
-def baseSatisfiesEdge (e : LandingEdge) (dep pred : GovItem) (ev : LandingEvidence)
-    (base : ResolvedBase) : Bool :=
-  base.itemId == dep.id &&
-  base.itemKey == dep.key &&
-  base.operation.item == dep.id && base.operation.itemRevision == dep.key.revision &&
-  !base.operation.assignment.isEmpty &&
-  base.specSha256 == dep.specSha256 &&
-  base.repo == dep.repo &&
-  base.baseRef == e.requiredBaseRef &&
-  !base.tip.isEmpty &&
-  evidenceSatisfiesEdge e pred ev &&
-  base.ancestry.any (fun a =>
-    a.verified &&
-    a.repo == e.requiredRepo &&
-    a.destination == e.requiredLandingDest &&
-    a.landedCommit == ev.landedRev &&
-    a.baseTip == base.tip)
-
-def edgeSatisfied (g : PlanGraph) (evidences : List LandingEvidence)
-    (bases : List ResolvedBase) (e : LandingEdge) : Bool :=
-  match findItem g.items e.dependent, findItem g.items e.predecessor with
-  | some dep, some pred =>
-      evidences.any (fun ev =>
-        bases.any (fun base => baseSatisfiesEdge e dep pred ev base))
-  | _, _ => false
 
 def edgesFor (edges : List LandingEdge) (itemId : String) : List LandingEdge :=
   edges.filter (fun e => e.dependent == itemId)

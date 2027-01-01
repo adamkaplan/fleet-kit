@@ -71,6 +71,7 @@ structure ExistingClaim where
   holderId : String
   holderGen : Nat
   operation : OperationKey
+  resolvedBase : ResolvedBase
   ended : Bool
   deriving DecidableEq, Repr
 
@@ -91,6 +92,11 @@ structure ClaimInput where
   eventSeq : Nat
   lastEventSeq : Nat
   operation : OperationKey
+  failures : List FailureFact
+  scheduledRetryKeys : List OperationKey
+  nextFailure : Option FailureFact
+  temporaryPlatformFault : Bool
+  wakeTime : Nat
   deriving DecidableEq, Repr
 
 structure ClaimDecision where
@@ -101,6 +107,7 @@ structure ClaimDecision where
   operationId : String
   graphRevision : Nat
   eventId : String
+  resolvedBase : Option ResolvedBase
   deriving DecidableEq, Repr
 
 def refuseClaim (code : String) : ClaimDecision :=
@@ -111,9 +118,10 @@ def refuseClaim (code : String) : ClaimDecision :=
   , operationId := ""
   , graphRevision := 0
   , eventId := ""
+  , resolvedBase := none
   }
 
-def permitClaim (inp : ClaimInput) (takeover : Bool) : ClaimDecision :=
+def permitClaim (inp : ClaimInput) (bound : BoundClaim) (takeover : Bool) : ClaimDecision :=
   { granted := true
   , takeoverApplied := takeover
   , errorCode := ""
@@ -121,12 +129,29 @@ def permitClaim (inp : ClaimInput) (takeover : Bool) : ClaimDecision :=
   , operationId := operationId inp.operation
   , graphRevision := inp.graph.graphRevision
   , eventId := inp.eventId
+  , resolvedBase := some bound.resolvedBase
   }
 
 def matchingClaims (claims : List ExistingClaim) (itemId : String) : List ExistingClaim :=
   claims.filter (fun c => c.itemId == itemId)
 
-def decideClaim (inp : ClaimInput) : ClaimDecision :=
+private def claimRetryCheck (inp : ClaimInput) : Except String Unit :=
+  match inp.nextFailure with
+  | none => .ok ()
+  | some next =>
+      let decision := nextAttemptDecision {
+        failures := inp.failures
+        scheduledRetryAssignments := inp.scheduledRetryKeys.map retryIdentity
+      } inp.operation next inp.temporaryPlatformFault inp.wakeTime
+      if decision == .blockedNoProgress then .error "blocked_no_progress"
+      else if decision == .failure then .error "retry_refused"
+      else .ok ()
+
+def claimHasOtherActiveOperation (inp : ClaimInput) : Bool :=
+  inp.completionFacts.any fun f => f.stableId == inp.itemId &&
+    f.operationResults.any fun op => op.state == .active && op.key != inp.operation
+
+def decideClaimChecked (inp : ClaimInput) : ClaimDecision :=
   if inp.eventId.isEmpty then
     refuseClaim "missing_event_id"
   else if inp.eventSeq <= inp.lastEventSeq then
@@ -153,36 +178,56 @@ def decideClaim (inp : ClaimInput) : ClaimDecision :=
                     refuseClaim "choice_not_permitted"
                   else
                     let same := matchingClaims inp.existingClaims it.id
+                    let anyActive := inp.completionFacts.any fun f =>
+                      factMatchesItem it f && itemHasActiveOperation f
+                    let otherActive := inp.completionFacts.any fun f =>
+                      factMatchesItem it f && f.operationResults.any fun op =>
+                        op.state == .active && op.key != inp.operation
                     match same with
                     | [] =>
-                        if (bindClaim inp.graph inp.evidences inp.resolvedBases inp.completionFacts it
-                            inp.operation inp.holder.holderId inp.holder.generation).isNone then
-                          refuseClaim "item_not_ready"
-                        else
-                          permitClaim inp false
+                        if anyActive then
+                          refuseClaim "operation_active"
+                        else if inp.operation.runningNumber != nextRunningNumber inp.completionFacts inp.operation then
+                          refuseClaim "claim_running_number_mismatch"
+                        else match claimRetryCheck inp with
+                          | .error code => refuseClaim code
+                          | .ok () =>
+                              match bindClaim inp.graph inp.evidences inp.resolvedBases inp.completionFacts it
+                                inp.operation inp.holder.holderId inp.holder.generation with
+                              | none => refuseClaim "item_not_ready"
+                              | some bound => permitClaim inp bound false
                     | old :: rest =>
                         if !rest.isEmpty then
                           refuseClaim "duplicate_claim_state"
                         else if old.planDigest != inp.graph.planDigest || old.graphRevision != inp.graph.graphRevision then
                           refuseClaim "claim_plan_conflict"
-                        else if old.operation != inp.operation then
-                          if !old.ended || inp.operation.runningNumber !=
-                              (if old.operation.role == inp.operation.role then old.operation.runningNumber + 1 else 1) then
-                            refuseClaim "claim_operation_conflict"
-                          else if (bindClaim inp.graph inp.evidences inp.resolvedBases inp.completionFacts it
-                              inp.operation inp.holder.holderId inp.holder.generation).isNone then
-                            refuseClaim "item_not_ready"
+                        else if old.operation == inp.operation then
+                          if old.ended then
+                            refuseClaim "claim_ended"
+                          else if otherActive then
+                            refuseClaim "operation_active"
+                          else if old.holderGen < inp.holder.generation then
+                            match bindClaim inp.graph inp.evidences inp.resolvedBases inp.completionFacts it
+                              inp.operation inp.holder.holderId inp.holder.generation with
+                            | none => refuseClaim "item_not_ready"
+                            | some bound => permitClaim inp bound true
                           else
-                            permitClaim inp false
-                        else if old.holderGen < inp.holder.generation then
-                          if (bindClaim inp.graph inp.evidences inp.resolvedBases inp.completionFacts it
-                              inp.operation inp.holder.holderId inp.holder.generation).isNone then
-                            refuseClaim "item_not_ready"
-                          else
-                            -- New active attested generation takes over atomically with the SAME operation id.
-                            permitClaim inp true
-                        else
-                          refuseClaim "already_claimed"
+                            refuseClaim "already_claimed"
+                        else if !old.ended || anyActive then
+                          refuseClaim "operation_active"
+                        else if inp.operation.runningNumber != nextRunningNumber inp.completionFacts inp.operation then
+                          refuseClaim "claim_running_number_mismatch"
+                        else match claimRetryCheck inp with
+                          | .error code => refuseClaim code
+                          | .ok () =>
+                              match bindClaim inp.graph inp.evidences inp.resolvedBases inp.completionFacts it
+                                inp.operation inp.holder.holderId inp.holder.generation with
+                              | none => refuseClaim "item_not_ready"
+                              | some bound => permitClaim inp bound false
+
+def decideClaim (inp : ClaimInput) : ClaimDecision :=
+  if claimHasOtherActiveOperation inp then refuseClaim "operation_active"
+  else decideClaimChecked inp
 
 -- ---- 2. Approved Order Dispatch, Replay & Uncertainty Reconciliation ----
 
@@ -286,7 +331,10 @@ def freshDispatchCheck (inp : DispatchInput) (it : GovItem) (cl : ExistingClaim)
       cl.holderId != inp.holder.holderId || cl.holderGen != inp.holder.generation ||
       cl.operation != inp.operation then
     .error "claim_mismatch"
-  else if !(baseMatchesItem it inp.resolvedBase) then
+  else if cl.ended then
+    .error "claim_ended"
+  else if !(baseMatchesItem it inp.resolvedBase) || inp.resolvedBase.operation != inp.operation ||
+      !(baseMatchesItem it cl.resolvedBase) || cl.resolvedBase.operation != cl.operation then
     .error "resolved_base_mismatch"
   else if !(inp.resolvedBases.contains inp.resolvedBase) then
     .error "resolved_base_not_attested"
@@ -296,18 +344,13 @@ def freshDispatchCheck (inp : DispatchInput) (it : GovItem) (cl : ExistingClaim)
     .error "spec_or_operation_mismatch"
   else if (terminalIdsFromFacts inp.graph inp.completionFacts).contains it.id then
     .error "already_terminal"
-  else if !commonBaseMatchesFacts inp.graph inp.completionFacts it inp.resolvedBase then
+  else if cl.resolvedBase != inp.resolvedBase then
+    .error "claim_base_mismatch"
+  else if !commonBaseMatchesFacts inp.graph inp.completionFacts it cl.resolvedBase then
     .error "predecessor_not_landed"
   else
-    match bindClaim inp.graph inp.evidences inp.resolvedBases inp.completionFacts it inp.operation
-      cl.holderId cl.holderGen with
-    | none => .error "predecessor_not_landed"
-    | some bound =>
-        if !orderUsesClaimBase bound inp.resolvedBase inp.graph.planDigest inp.graph.graphRevision then
-          .error "claim_base_mismatch"
-        else
-          match decideMandateCommission inp.mandateInput with
-          | dec => if dec.eligible then .ok () else .error dec.errorCode
+    match decideMandateCommission inp.mandateInput with
+    | dec => if dec.eligible then .ok () else .error dec.errorCode
 
 def lookupExistingOrder (ord : SavedOrder) (code : String := "lookup_required") : DispatchDecision :=
   { emitOrder := false
@@ -556,6 +599,20 @@ def decideResultAndAck (inp : ResultAckInput) : ResultAckDecision :=
                   }
                 else
                   refuseResultAck ackDec.errorCode inp.ackInput.lastAckedSeq
+
+/-- A granted claim implies that the item has no active operation other than the granted key. -/
+theorem granted_claim_has_no_other_active_operation (inp : ClaimInput)
+    (hgrant : (decideClaim inp).granted = true) (f : RequiredItemFacts) (op : OperationFact)
+    (hf : f ∈ inp.completionFacts) (hitem : f.stableId = inp.itemId)
+    (hop : op ∈ f.operationResults) (hactive : op.state = .active) :
+    op.key = inp.operation := by
+  unfold decideClaim at hgrant
+  by_cases hother : claimHasOtherActiveOperation inp = true
+  · simp [hother, refuseClaim] at hgrant
+  · have hsafety : ∀ f ∈ inp.completionFacts, f.stableId = inp.itemId →
+        ∀ op ∈ f.operationResults, op.state = .active → op.key = inp.operation := by
+      simpa [claimHasOtherActiveOperation] using hother
+    exact hsafety f hf hitem op hop hactive
 
 -- ---- 4. Open Duties Close by Duty Id ----
 

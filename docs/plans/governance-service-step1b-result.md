@@ -1,74 +1,63 @@
-# Governance assignment completion step 1b v5 — result
+# Governance assignment completion step 1b v6 — result
 
-Base: `c34b17c3f7de80a5ebb0e2fc3018ccec87dbbdd1` (exact admitted head).
+Base: `6756d669b94b280157c8389e82c984771ebf56f6` (exact required base).
 
-This step changes Lean governance policy, replay inputs, and documentation only. It does not change `workspec.v1` or result schemas, add a second graph/work list, place policy in Go, or add `sorry`, `admit`, custom axioms, `unsafe`, `implemented_by`, or `csimp`.
+This Lean-only closing step adds the authoritative 16-row production-route acceptance and keeps the five approved step-2 Go contracts waiting. It adds no Go production implementation and changes no WorkSpec, result schema, authority, credential, egress, model, resource, or configuration policy.
 
 ## Changed rules
 
-| Rule | Old | New | Reason |
-| --- | --- | --- | --- |
-| Assignment identity | Plan digest reused as assignment | `PlanGraph.assignment` is stable and independent of `planDigest` | Plan changes do not reset attempts |
-| Operation identity | Fixed item `operationId` | Full typed `OperationKey`; wire id is `operationId` computed in Lean | Claim, order, result, ACK and lookup use one identity |
-| Parser identity and facts | Missing fields received permissive defaults | Required operation, actor, fact, wait and proof fields; `null` is explicit | Missing evidence cannot become success |
-| Item completion | One optional result and bare destination booleans | All operation results retained; checked commit/destination record must match a successful writer | Stale or superseded facts cannot close code delivery |
-| Dependency readiness | Separate landing-evidence list | The predecessor fact must remain satisfied for the landed commit contained in the one base | Reopened/disappeared landings close dependents again |
-| Authority records | Boolean acceptance/cancellation | Principal/criteria/revision binding through the saved mandate principal | Workers and Caretakers cannot impersonate the principal |
-| Active writer | Assumption of no active writer in the main law | A production start leaves state unchanged when a writer is active; next running number is checked after end | Every active state is covered |
-| Retry cap | Key included running number | Cap keyed by assignment/item/revision/role; typed failure identity ignores job/text/day | One platform retry per logical attempt stream |
-| Production route | Completion probe carried settlement, retry and writer policy | `gov.step_settle`, `gov.step_retry` and typed step routes execute production methods | Probe-only policy is removed |
-| Toolchain | 4.36.0 narrative | Lean 4.37.0 pin and zero-warning build | Matches the admitted branch and executed environment |
+- A claim answer and saved `ExistingClaim` carry the one chosen resolved base; dispatch refuses ended claims and bases different from that saved base or operation.
+- One operation is active per item across every role. The writer-only `startOperation`, `canStartOperation`, and `gov.step_writer` surface is removed; a grant admits no other active operation.
+- The next running number is calculated from all operation facts for the assignment, item, revision, and role.
+- Claim applies the retry rule. Failure identity is cause, rule, target, item, revision, and role; `evidence_digest` is stored evidence, not identity.
+- A successful landed-code operation must belong to the graph assignment.
+- Readiness uses saved facts: landed code needs the checked/landed commit in the one base, while satisfied judged or principal-accepted predecessors need no landing.
+- `operationId` length-prefixes every field.
+- Required JSON fields fail with the field name; explicit `null` is accepted for optional wait and block values.
+- The service supplies the principal from the saved mandate together with that mandate's digest. The old evidence-list readiness route is deleted.
 
-## Frozen v5 resolution table
+## Authoritative production examples: RED then GREEN
 
-| Point | File | Rule, theorem, or replay result |
+All examples use only `gov.step_claim`, `gov.step_dispatch`, `gov.step_settle`, `gov.step_retry`, or `gov.ready_and_choose` and are checked in `governance-step1b-v6-vectors.json`.
+
+| # | Named RED-first examples | Unchanged-base RED / final GREEN |
 | ---: | --- | --- |
-| 1 | `GovernanceGraph.lean` | `PlanGraph.assignment`; no plan-digest fallback |
-| 2 | `GovernanceGraph.lean`, `GovernanceStep.lean` | `OperationKey`, `operationId`; fixed `GovItem.operationId` removed |
-| 3 | `GovernanceStep.lean` | Claim and dispatch admit all roles; `OperationRole.writes` limits writer exclusivity |
-| 4 | `GovernanceStep.lean`, `GovernanceCompletion.lean` | Ended claim permits the next running number; same active key supports takeover |
-| 5 | `Main.lean`, governance completion replays | Identity/actor/fact/wait/proof fields required; 26 old examples made explicit |
-| 6 | `GovernanceCompletion.lean`, `GovernanceStep.lean` | Ready, claim and dispatch require `exactRecordsForPlan` |
-| 7 | `GovernanceCompletion.lean` | Checked commit/destination binds the successful result |
-| 8 | `GovernanceCompletion.lean` | `commonBaseMatchesFacts` derives edge satisfaction from predecessor disposition |
-| 9 | `GovernanceCompletion.lean` | Revision/criteria/principal-bound cancellation and acceptance records |
-| 10 | `GovernanceCompletion.lean` | `operationResults` retains all operations; active writer prevents terminal disposition |
-| 11 | `GovernanceCompletion.lean` | `StoredAcceptance` binds assignment, plan, graph revision and item digests |
-| 12 | `GovernanceCompletion.lean` | Retry identity excludes `runningNumber` |
-| 13 | `GovernanceCompletion.lean`, `Main.lean` | Typed failure records include cause, check/rule and target; extraneous job/text/day are not parsed |
-| 14 | `Main.lean`, `GovernanceStep.lean` | Typed `gov.step_*` production methods; no `gov.completion_probe` |
-| 15 | `GovernanceCompletion.lean`, `GovernanceStep.lean` | Claim saves base; dispatch compares only that saved base |
-| 16 | `GovernanceCompletion.lean` | `caretakerEndStep` removed; settle remains based only on facts |
-| 17 | `GovernanceGraph.lean` | Unused `allPredecessorsSatisfied` removed |
-| 18 | `GovernanceCompletion.lean` | `active_writer_blocks_new_writer` proves the active case changes nothing |
-| 19 | `GovernanceCompletion.lean` | `order_base_accepted_equals_saved_claim_base` |
-| 20 | `GovernanceCompletion.lean` | `retry_identity_ignores_running_number`, `reopened_predecessor_does_not_satisfy_edge`, `stored_acceptance_different_assignment_does_not_match`, `no_saved_principal_record_refuses_principal_acceptance_and_cancellation` |
-| 21 | `GovernanceCompletion.lean` | No prohibited proof escape; the detector completeness limit remains named in graph documentation |
-| 22 | Completion and governance replay files | Discriminating one-field failures and accepted twins; 115/115, 26/26, 18/18 |
-| 23 | `governance/internal/{journal,service,kernel}` | Six unconditional-red/shell files removed; no step-2 shell or client remains |
-| 24 | `governance-service-step1.md`, this file | Lean 4.37.0 and result/changed-rule tables corrected |
+| 1 | `v6_01_claim_returns_and_saves_ready_base` | RED missing base in answer / GREEN |
+| 2 | `v6_02_dispatch_refuses_saved_claim_base_mismatch` | RED / GREEN |
+| 3 | `v6_03_dispatch_accepts_saved_claim_base_twin` | RED only on old operation-id encoding / GREEN |
+| 4 | `v6_04_dispatch_refuses_ended_claim` | RED / GREEN |
+| 5 | `v6_05_dispatch_refuses_base_for_other_operation` | RED / GREEN |
+| 6 | `v6_06_claim_coder_after_failed_and_assessor_refused`, `...accepted_twin` | both RED (rule or answer shape) / GREEN |
+| 7 | `v6_07_first_claim_number_refused`, `...accepted_twin` | both RED (rule or answer shape) / GREEN |
+| 8 | `v6_08_one_active_operation_refused`, `...takeover_twin` | both RED for the expected v6 reason/shape / GREEN |
+| 9 | `v6_09_settle_refuses_success_from_other_assignment` | RED / GREEN |
+| 10 | `v6_10_ready_checked_commit_refused`, `...ready_twin` | already GREEN / GREEN |
+| 11 | `v6_11_ready_judged_without_landing_judged_ready`, `...not_satisfied_twin` | satisfied case RED, unsatisfied twin GREEN / both GREEN |
+| 12 | `v6_12_collision_free_operation_id_1`, `_2` | RED (colliding separator encoding) / GREEN with distinct texts |
+| 13 | `v6_13_missing_assignment`, `_role`, `_running_number`, `_completion_facts`, `_evidenced_wait`, `_principal`, `_checked_commit`; `...explicit_null_evidenced_wait_accepted` | six named field cases RED; missing `completion_facts` and explicit `null` already GREEN / all GREEN |
+| 14 | `v6_14_retry_new_evidence_digest_no_progress` | RED / GREEN |
+| 15 | `v6_15_claim_asks_retry_rule` | RED / GREEN |
+| 16 | `v6_16_principal_acceptance_requires_saved_actor` | already GREEN / GREEN |
 
-## Verification commands
+The initial production replay against unchanged `6756d669` was `passed:6,total:29` and listed 23 failures. Rows 10 and 16 and the two already-explicit parser cases were correctly identified as already green, not rewritten into false regressions.
 
-- `cd fsm/generic-exec-kernel && lake build` — exit 0, `Build completed successfully (41 jobs).`, zero warnings.
-- `.lake/build/bin/fleet-generic-exec-kernel --replay vectors.json` — exit 0, `{"failures":[],"passed":115,"total":115}`.
-- `.lake/build/bin/fleet-generic-exec-kernel --replay governance-vectors.json` — exit 0, `{"failures":[],"passed":26,"total":26}`.
-- `.lake/build/bin/fleet-generic-exec-kernel --replay governance-completion-vectors-v3.json` — exit 0, `{"failures":[],"passed":18,"total":18}`.
+## Restored step-2 contracts
 
-## Removed step-2 surface
+These are byte-identical to `5311b49c77525ecc210885e5b0659fe375e025c9`:
 
-Removed 36 unconditional-red Go tests and the support omission shells from:
+- `governance/internal/journal/store_test.go` — `7f83fa18aa623a178b8ca01a02536e9525776c1a3adefc199bbe318f154a9f88`
+- `governance/internal/kernel/client_test.go` — `402a6796762d1d7f7008da67ce7b5a4938c50232f4c4f9a4aa14ce25421d8c75`
+- `governance/internal/service/loop_test.go` — `00485be0e47b06b1a5a7422ee81806c934f49a88dfa585986b285b6d23abd3fc`
+- `governance/internal/delivery/outbox_test.go` — `cb6b65a93100ade1a86b5bc1fb4b4d45fbdf89974d5d11b9cc683f63c0b0c1be`
+- `governance/cmd/fleetkit-governance/main_test.go` — `4f3c6290353236c1e40437b8a3b4220f8227c4982961de1d8a2856051af5cc7f`
 
-- `governance/internal/journal/completion_v3_test.go`
-- `governance/internal/journal/completion_v3_support_test.go`
-- `governance/internal/journal/step2_omitted.go`
-- `governance/internal/journal/store_test.go`
-- `governance/internal/service/completion_v3_test.go`
-- `governance/internal/service/completion_v3_support_test.go`
-- `governance/internal/service/loop_test.go`
-- `governance/internal/delivery/outbox_test.go`
-- `governance/internal/kernel/client.go`
-- `governance/internal/kernel/client_test.go`
-- `governance/cmd/fleetkit-governance/main_test.go`
+They do not compile until step 2 because the approved production client, journal, loop, outbox, and command are intentionally absent.
 
-No production journal or service implementation is delivered in this step.
+## Verification
+
+- `lake build` — exit 0, `Build completed successfully (41 jobs).`, zero warnings.
+- `.lake/build/bin/fleet-generic-exec-kernel --replay vectors.json` — `{"failures":[],"passed":115,"total":115}`.
+- `.lake/build/bin/fleet-generic-exec-kernel --replay governance-vectors.json` — `{"failures":[],"passed":26,"total":26}`.
+- `.lake/build/bin/fleet-generic-exec-kernel --replay governance-completion-vectors-v3.json` — `{"failures":[],"passed":18,"total":18}`.
+- `.lake/build/bin/fleet-generic-exec-kernel --replay governance-step1b-v6-vectors.json` — `{"failures":[],"passed":29,"total":29}`.
+- Source audit: no `sorry`, `admit`, custom axiom, `unsafe`, `implemented_by`, or `csimp`; no missing acceptance item.

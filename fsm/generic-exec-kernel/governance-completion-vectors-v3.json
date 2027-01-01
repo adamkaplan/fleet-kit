@@ -427,7 +427,8 @@
           "backing_fact_recorded": false,
           "principal_decision_open": false,
           "upstream_item_finished": false,
-          "service_failure_history_recorded": false
+          "service_failure_history_recorded": false,
+          "evidenced_wait": null
         }
       },
       "expected": {
@@ -447,7 +448,8 @@
           "backing_fact_recorded": false,
           "principal_decision_open": false,
           "upstream_item_finished": false,
-          "service_failure_history_recorded": false
+          "service_failure_history_recorded": false,
+          "evidenced_wait": null
         }
       },
       "expected": {
@@ -455,39 +457,268 @@
       }
     },
     {
-      "id": "06_new_holder_does_not_duplicate_running_operation",
-      "method": "gov.step_writer",
+      "id": "06_one_active_operation_blocks_other_role",
+      "method": "gov.step_claim",
       "params": {
-        "operations": [
+        "graph": {
+          "graph_revision": 1,
+          "plan_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "items": [
+            {
+              "id": "A",
+              "goal": "goal-revision-1",
+              "commission": "commission-A",
+              "revision": "revision-1",
+              "priority": 1,
+              "repo": "acme-org/widget-service",
+              "required_base_ref": "refs/heads/main",
+              "landing_dest": "refs/heads/main",
+              "spec_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            {
+              "id": "B",
+              "goal": "goal-revision-1",
+              "commission": "commission-B",
+              "revision": "revision-1",
+              "priority": 2,
+              "repo": "acme-org/widget-service",
+              "required_base_ref": "refs/heads/main",
+              "landing_dest": "refs/heads/main",
+              "spec_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            },
+            {
+              "id": "C",
+              "goal": "goal-revision-1",
+              "commission": "commission-C",
+              "revision": "revision-1",
+              "priority": 3,
+              "repo": "acme-org/widget-service",
+              "required_base_ref": "refs/heads/main",
+              "landing_dest": "refs/heads/main",
+              "spec_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+            }
+          ],
+          "edges": [
+            {
+              "dependent": "B",
+              "predecessor": "A",
+              "required_repo": "acme-org/widget-service",
+              "required_landing_dest": "refs/heads/main",
+              "required_base_ref": "refs/heads/main"
+            }
+          ],
+          "assignment": "assignment-1"
+        },
+        "evidences": [],
+        "resolved_bases": [
           {
-            "key": {
+            "item_id": "A",
+            "goal": "goal-revision-1",
+            "commission": "commission-A",
+            "revision": "revision-1",
+            "spec_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "repo": "acme-org/widget-service",
+            "base_ref": "refs/heads/main",
+            "tip": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "ancestry": [],
+            "operation": {
               "assignment": "assignment-1",
               "item": "A",
-              "item_revision": "r1",
+              "item_revision": "revision-1",
               "role": "coder",
               "running_number": 1
-            },
-            "state": "active",
-            "work_id": "work-A-1",
-            "result_id": "result-A-1",
-            "result_digest": "digest-A-1",
-            "outcome": "done",
-            "outcome_kind": null,
-            "landed_commit": "",
-            "landing_destination": ""
+            }
           }
         ],
-        "key": {
+        "permitted_ids": [
+          "A",
+          "C"
+        ],
+        "existing_claims": [
+          {
+            "item_id": "A",
+            "plan_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+            "graph_revision": 1,
+            "holder_id": "holder-7",
+            "holder_gen": 7,
+            "operation": {
+              "assignment": "assignment-1",
+              "item": "A",
+              "item_revision": "revision-1",
+              "role": "assessor",
+              "running_number": 1
+            },
+            "ended": false,
+            "resolved_base": {
+              "item_id": "A",
+              "goal": "goal-revision-1",
+              "commission": "commission-A",
+              "revision": "revision-1",
+              "spec_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "repo": "acme-org/widget-service",
+              "base_ref": "refs/heads/main",
+              "tip": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "ancestry": [],
+              "operation": {
+                "assignment": "assignment-1",
+                "item": "A",
+                "item_revision": "revision-1",
+                "role": "assessor",
+                "running_number": 1
+              }
+            }
+          }
+        ],
+        "item_id": "A",
+        "expected_graph_revision": 1,
+        "expected_plan_digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "holder": {
+          "holder_id": "holder-8",
+          "generation": 8,
+          "attested": true,
+          "lease_expires_epoch_s": 2000
+        },
+        "active_holder": {
+          "holder_id": "holder-8",
+          "generation": 8
+        },
+        "now_epoch_s": 1000,
+        "event_id": "event-claim-A-2",
+        "event_seq": 2,
+        "last_event_seq": 1,
+        "completion_facts": [
+          {
+            "stable_id": "A",
+            "goal": "goal-revision-1",
+            "commission": "commission-A",
+            "revision": "revision-1",
+            "criteria_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "proof_kind": "landed_code",
+            "operation_results": [
+              {
+                "key": {
+                  "assignment": "assignment-1",
+                  "item": "A",
+                  "item_revision": "revision-1",
+                  "role": "assessor",
+                  "running_number": 1
+                },
+                "state": "active",
+                "work_id": "work-A-1",
+                "result_id": "result-A-1",
+                "result_digest": "digest-A-1",
+                "outcome": "done",
+                "outcome_kind": null,
+                "landed_commit": "",
+                "landing_destination": ""
+              }
+            ],
+            "landing_destination": "refs/heads/main",
+            "checked_destination": "refs/heads/main",
+            "checked_commit": "",
+            "current_destination_contains_commit": false,
+            "required_checks_pass": false,
+            "saved_judgement": false,
+            "criteria_answers_complete": false,
+            "work_actor": "",
+            "acceptance_actor": "",
+            "acceptance_item_revision": "",
+            "acceptance_criteria_digest": "",
+            "second_reader_required": false,
+            "second_reader_accepted": false,
+            "principal_acceptance": false,
+            "saved_mandate_principal": "",
+            "principal_acceptance_actor": "",
+            "principal_acceptance_item_revision": "",
+            "principal_acceptance_criteria_digest": "",
+            "cancelled_by_authority": false,
+            "cancellation_actor": "",
+            "cancellation_item_revision": "",
+            "cancellation_criteria_digest": "",
+            "blocked": null
+          },
+          {
+            "stable_id": "B",
+            "goal": "goal-revision-1",
+            "commission": "commission-B",
+            "revision": "revision-1",
+            "criteria_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "proof_kind": "landed_code",
+            "operation_results": [],
+            "landing_destination": "refs/heads/main",
+            "checked_destination": "refs/heads/main",
+            "checked_commit": "",
+            "current_destination_contains_commit": false,
+            "required_checks_pass": false,
+            "saved_judgement": false,
+            "criteria_answers_complete": false,
+            "work_actor": "",
+            "acceptance_actor": "",
+            "acceptance_item_revision": "",
+            "acceptance_criteria_digest": "",
+            "second_reader_required": false,
+            "second_reader_accepted": false,
+            "principal_acceptance": false,
+            "saved_mandate_principal": "",
+            "principal_acceptance_actor": "",
+            "principal_acceptance_item_revision": "",
+            "principal_acceptance_criteria_digest": "",
+            "cancelled_by_authority": false,
+            "cancellation_actor": "",
+            "cancellation_item_revision": "",
+            "cancellation_criteria_digest": "",
+            "blocked": null
+          },
+          {
+            "stable_id": "C",
+            "goal": "goal-revision-1",
+            "commission": "commission-C",
+            "revision": "revision-1",
+            "criteria_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "proof_kind": "landed_code",
+            "operation_results": [],
+            "landing_destination": "refs/heads/main",
+            "checked_destination": "refs/heads/main",
+            "checked_commit": "",
+            "current_destination_contains_commit": false,
+            "required_checks_pass": false,
+            "saved_judgement": false,
+            "criteria_answers_complete": false,
+            "work_actor": "",
+            "acceptance_actor": "",
+            "acceptance_item_revision": "",
+            "acceptance_criteria_digest": "",
+            "second_reader_required": false,
+            "second_reader_accepted": false,
+            "principal_acceptance": false,
+            "saved_mandate_principal": "",
+            "principal_acceptance_actor": "",
+            "principal_acceptance_item_revision": "",
+            "principal_acceptance_criteria_digest": "",
+            "cancelled_by_authority": false,
+            "cancellation_actor": "",
+            "cancellation_item_revision": "",
+            "cancellation_criteria_digest": "",
+            "blocked": null
+          }
+        ],
+        "operation": {
           "assignment": "assignment-1",
           "item": "A",
-          "item_revision": "r1",
+          "item_revision": "revision-1",
           "role": "coder",
-          "running_number": 2
+          "running_number": 1
         }
       },
       "expected": {
-        "allowed": false,
-        "active_writers": 1
+        "granted": false,
+        "takeover_applied": false,
+        "error_code": "operation_active",
+        "item_id": "",
+        "operation_id": "",
+        "graph_revision": 0,
+        "event_id": "",
+        "resolved_base": null
       }
     },
     {
@@ -1706,7 +1937,7 @@
       }
     },
     {
-      "id": "18_changed_fact_and_duplicate_wake_yields_one_attempt",
+      "id": "18_evidence_digest_does_not_change_failure_identity",
       "method": "gov.step_retry",
       "params": {
         "failures": [
@@ -1751,7 +1982,7 @@
         "wake_deliveries": 2
       },
       "expected": {
-        "decision": "next_attempt"
+        "decision": "blocked_no_progress"
       }
     }
   ]

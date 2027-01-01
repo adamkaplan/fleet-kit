@@ -1,12 +1,15 @@
-# Governance service, slice 1a — step 1 review boundary
+# Governance service, step 1b v6 — closing boundary
 
 ## Status and scope
 
-This is the corrected step-1 stop point. It defines the Lean governance model, parser contract,
-proof witnesses, JSON vectors, and red Go/PostgreSQL crash tests. It does not implement the Go
-service, journal, outbox, recipient, or deployment, and it does not change `workspec.v1`.
+This is the exact step-1b stop point. It contains the Lean governance policy, parser contract,
+proof witnesses, the 16-row production-route acceptance with twins, and documents only. It does
+not implement the Go service, journal, outbox, recipient, or deployment, and it does not change
+`workspec.v1` or a result schema.
 
-The implementation starts only after an explicit `READ` of this correction round.
+Five approved step-2 test contracts are restored byte-for-byte and intentionally wait for the step-2
+Go implementation: `store_test.go`, `client_test.go`, `loop_test.go`, `outbox_test.go`, and
+`main_test.go`. They do not compile until step 2. The five files are contracts, not production code.
 
 ## Version and extraction check
 
@@ -37,15 +40,19 @@ A predecessor's landed commit is not predicted before work starts. A landing edg
 3. Stores that exact resolved base with the logical order and checks every predecessor edge
    against that one base. Another attested base elsewhere in the list cannot satisfy the order.
 
-Only `done` with `landed_commit` proof can satisfy a landing edge. A worker `done`, queued
-answer, stale task evidence, different destination, or an uncontained landed commit does not
-unlock the dependent.
+Only a currently satisfied predecessor fact can close a landing edge. For landed code the
+successful operation's assignment, checked commit, destination and ancestry must agree. A judged
+or principal-accepted predecessor needs no landing commit once its non-landing proof is satisfied;
+an unsatisfied proof cannot unlock the dependent. The former evidence-list readiness proof route
+is deleted. The principal in completion facts comes from the saved mandate passed by the service
+with that mandate's digest.
 
 ### 2. Cycles, readiness, and selection
 
 The graph refuses empty or duplicate item identities, duplicate operation ids, invalid
 repository/ref/digest fields, unknown endpoints, self edges, incorrect edge bindings, and a
-non-empty unresolved cycle set as detected by fuel-bounded topological peeling.
+non-empty unresolved cycle set as detected by fuel-bounded topological peeling. `operationId`
+length-prefixes every field so separators inside field values cannot collide.
 
 A and C start ready in the synthetic initiative; B waits for A. C remains selectable while A is
 claimed. Once A's verified landed commit is contained in B's resolved base, B can become ready.
@@ -63,9 +70,12 @@ The kernel uses string `event_id` values for stable identity and separate natura
 event ids.
 
 A claim is bound to the exact item, operation, plan digest, graph revision, holder generation,
-and explicitly permitted choice set. Two current claims do not both win. An attested newer active
-holder generation may atomically take an existing claim over only with the same operation id and
-an unchanged plan item. The old generation is fenced by `checkHolder` and cannot dispatch.
+explicitly permitted choice set, and chosen resolved base. The answer returns that base and the
+saved claim carries it. Roles of one item run serially: one active operation is allowed for any role.
+An attested newer active holder generation may take over that same operation only; the old
+generation is fenced. The next running number is the maximum across all saved operation facts for
+the assignment, item, revision and role plus one, not the last claim. Claim also applies the retry
+failure identity, which intentionally excludes `evidence_digest`.
 
 ### 4. Permission, approval, and dispatch
 
@@ -112,8 +122,9 @@ order nobody has permission to send. The existing admission state rule is unchan
 journal writes `transport_queued` **before** any recipient send, so the test expects send, crash,
 then lookup (not a second send).
 
-Saved-order recovery compares identity and plan metadata with the graph revision stored on that
-order; the lifecycle of existing claims when the graph itself advances is left open for slice 1b.
+Dispatch refuses an ended claim and compares the order base with the exact base saved on the
+claim, including its operation key. Saved-order recovery compares identity and plan metadata with
+the graph revision stored on that order; graph-advance lifecycle remains outside this step.
 
 ### 6. Results, ACK, and open duties
 
@@ -207,7 +218,7 @@ The exact head must pass these in ACR:
 - theorem axiom audit
 - source placeholder and custom-axiom scan
 - Go formatting
-- intentionally red `go test ./...` on missing client, store, loop, and outbox implementations
+- the five restored step-2 Go contracts remaining intentionally uncompilable until implementation
 
 The process-level red tests require a disposable PostgreSQL and:
 
