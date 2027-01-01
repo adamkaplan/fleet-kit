@@ -201,13 +201,13 @@ def childCeilingRefusal (rec : MandateRecord) (inp : MandateCommissionInput) : O
   else none
 
 def sourceBindingPermits (rec : MandateRecord) (inp : MandateCommissionInput) : Bool :=
-  (inp.requestedSourceRepo.isEmpty && inp.requestedSourceIssue == 0 && inp.requestedSourceBodySha256.isEmpty) ||
-  (!rec.mandateRepo.isEmpty && rec.mandateIssue > 0 && !rec.sourceBodySha256.isEmpty &&
+  !rec.mandateRepo.isEmpty && rec.mandateIssue > 0 && !rec.sourceBodySha256.isEmpty &&
+  !inp.requestedSourceRepo.isEmpty && inp.requestedSourceIssue > 0 &&
+  !inp.requestedSourceBodySha256.isEmpty &&
   inp.requestedSourceRepo == rec.mandateRepo &&
   inp.requestedSourceIssue == rec.mandateIssue &&
-  !inp.requestedSourceBodySha256.isEmpty && inp.requestedSourceBodySha256 == rec.sourceBodySha256 &&
-  (inp.requestedSnapshotSha256.isEmpty ||
-    (!rec.snapshotSha256.isEmpty && inp.requestedSnapshotSha256 == rec.snapshotSha256)))
+  inp.requestedSourceBodySha256 == rec.sourceBodySha256 &&
+  inp.requestedSnapshotSha256 == rec.snapshotSha256
 
 def ceilingRefusal (rec : MandateRecord) (inp : MandateCommissionInput) : Option String :=
   if inp.base.delegationEnabled then

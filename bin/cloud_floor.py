@@ -1076,8 +1076,8 @@ def _load_or_save_exec_spec(state, domain_key, idem_key, build_spec_fn, default_
 
     Compares the FULL translated spec (carrying over ONLY the saved `deadline_epoch_s`).
     Never evicts potentially in-flight entries; refuses clearly when full.
-    `allow_fingerprint_reuse=True` is restricted strictly to read-only pending reconciliation of an
-    already-dispatched submission (never for existing admission return or authorizing a new effect).
+    `allow_fingerprint_reuse=True` is restricted to read-only reuse of an already-dispatched
+    submission (pending reconciliation or an exact existing-admission return), never to a new effect.
     """
     from fleetkit.exec_client.codec import canonical_spec_sha256, parse_strict_json, validate_workspec
     path = os.path.join(str(state), "exec-spec-cache.json")
@@ -1136,13 +1136,19 @@ def _load_or_save_exec_spec(state, domain_key, idem_key, build_spec_fn, default_
             entry["caller_fingerprint"] = str(caller_fingerprint)
         if isinstance(launch_meta, dict):
             lm = {}
-            for _k in ("worker", "reports_to", "repo", "issue_repo", "idempotency_key", "exec_role"):
+            for _k in (
+                "worker", "reports_to", "repo", "issue_repo", "idempotency_key", "exec_role",
+                "mandate_repo", "source_body_sha256", "snapshot_sha256",
+            ):
                 _v = launch_meta.get(_k)
                 if isinstance(_v, str) and _v.strip():
                     lm[_k] = _v.strip()
             _iss = launch_meta.get("issue")
             if isinstance(_iss, int) and not isinstance(_iss, bool) and _iss > 0:
                 lm["issue"] = _iss
+            _missue = launch_meta.get("mandate_issue")
+            if isinstance(_missue, int) and not isinstance(_missue, bool) and _missue > 0:
+                lm["mandate_issue"] = _missue
             if lm:
                 entry["launch_meta"] = lm
         doc["specs"][domain_key] = entry
@@ -1155,6 +1161,44 @@ def _load_or_save_exec_spec(state, domain_key, idem_key, build_spec_fn, default_
             )
         _write_private(path, serialized)
         return spec, spec_sha256
+
+def _cached_exec_launch_meta(state, domain_key):
+    """Return the immutable launch metadata stored beside a pending exact spec, without inventing replacements."""
+    path = os.path.join(str(state), "exec-spec-cache.json")
+    try:
+        doc = _read_safe_json_obj(path, max_bytes=_EXEC_SPEC_CACHE_MAX_BYTES)
+        entry = (doc.get("specs") or {}).get(domain_key) if isinstance(doc, dict) else None
+        meta = entry.get("launch_meta") if isinstance(entry, dict) else None
+        return dict(meta) if isinstance(meta, dict) else {}
+    except (FloorError, OSError, ValueError):
+        return {}
+
+
+def _mandate_source_binding(mandate_optin, raw_facts, snapshot_meta=None):
+    """Freeze the exact captured source identity/body/snapshot from trusted launch IO (not approval prose)."""
+    facts = raw_facts if isinstance(raw_facts, dict) else {}
+    repo = str(facts.get("source_repo") or "").strip()
+    issue_raw = facts.get("source_issue")
+    issue = int(issue_raw) if isinstance(issue_raw, int) and not isinstance(issue_raw, bool) else 0
+    if isinstance(mandate_optin, dict):
+        if not repo:
+            repo = str(mandate_optin.get("mandate_repo") or "").strip()
+        opt_issue = mandate_optin.get("mandate_issue")
+        if issue <= 0 and isinstance(opt_issue, int) and not isinstance(opt_issue, bool):
+            issue = int(opt_issue)
+    body = snapshot_meta[2] if snapshot_meta is not None else facts.get("issue_body")
+    body_sha = hashlib.sha256(body.encode("utf-8")).hexdigest() if isinstance(body, str) else ""
+    if snapshot_meta is not None:
+        snapshot_sha = str(snapshot_meta[5] or "") if len(snapshot_meta) >= 6 else ""
+    else:
+        snapshot_sha = str(facts.get("snapshot_sha256") or "").strip()
+    return {
+        "source_repo": repo,
+        "source_issue": issue,
+        "source_body_sha256": body_sha,
+        "snapshot_sha256": snapshot_sha,
+    }
+
 
 def _record_exec_spec_work_id(state, domain_key, work_id):
     """Bind the confirmed `work_id` onto the cached spec entry so it can be pruned once finished and acknowledged."""
@@ -1267,10 +1311,25 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
     exec_caller_id = (env_of().get("CW_FLOOR_EXEC_CALLER_ID") or who).strip()
     # 3-part Lean-aligned domain key: direct:<len>:<owner>:<len>:<caller_id>:<len>:<idempotency_key>
     domain_key = "direct:%d:%s:%d:%s:%d:%s" % (len(owner), owner, len(exec_caller_id), exec_caller_id, len(idem_key), idem_key)
+    fingerprint_brief = (
+        "issue-snapshot:" + str(snapshot_meta[5])
+        if snapshot_meta is not None and len(snapshot_meta) >= 6
+        else brief
+    )
     caller_fp = _raw_caller_fingerprint(
-        repo, branch, base, role_name, brief, preview, hard_s,
+        repo, branch, base, role_name, fingerprint_brief, preview, hard_s,
         issue=getattr(args, "issue", None), reports_to=getattr(args, "reports_to", None) or "",
         deliver_bundle=bool(getattr(args, "deliver_bundle", False)),
+    )
+    captured_source = _mandate_source_binding(mandate_optin, prefetched_raw_facts, snapshot_meta)
+    captured_source_body = (
+        snapshot_meta[2]
+        if snapshot_meta is not None
+        else (prefetched_raw_facts.get("issue_body") if isinstance(prefetched_raw_facts, dict) else None)
+    )
+    has_captured_mandate_source = bool(
+        captured_source["source_repo"] and captured_source["source_issue"] > 0
+        and captured_source["source_body_sha256"]
     )
 
     store_path = os.path.join(str(state), "exec-submissions.json")
@@ -1286,6 +1345,23 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
             prior_code = str(prior.get("error_code") or "commissioning_refused")
             raise D["Refusal"]("refused: commissioning refused (%s); nothing was sent" % scrub(prior_code, 80))
         if prior is not None and prior.get("state") in ("indeterminate", "transport_queued", "in_flight"):
+            cached_meta = _cached_exec_launch_meta(state, domain_key)
+            cached_issue_raw = cached_meta.get("mandate_issue")
+            cached_issue = (
+                int(cached_issue_raw)
+                if isinstance(cached_issue_raw, int) and not isinstance(cached_issue_raw, bool)
+                else 0
+            )
+            cached_source = {
+                "source_repo": str(cached_meta.get("mandate_repo") or ""),
+                "source_issue": cached_issue,
+                "source_body_sha256": str(cached_meta.get("source_body_sha256") or ""),
+                "snapshot_sha256": str(cached_meta.get("snapshot_sha256") or ""),
+            }
+            if isinstance(mandate_optin, dict) and has_captured_mandate_source and cached_source != captured_source:
+                raise D["Refusal"](
+                    "refused: pending launch cannot prove the exact captured mandate source; the original snapshot is retained; nothing was sent"
+                )
             cached_spec, cached_sha = _load_or_save_exec_spec(
                 state, domain_key, idem_key, None, int(stamp) + hard_s,
                 allow_create=False, caller_fingerprint=caller_fp, allow_fingerprint_reuse=True,
@@ -1319,12 +1395,14 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
             _record_exec_spec_work_id(state, domain_key, work_id)
             rec_deadline = int((cached_spec or {}).get("limits", {}).get("deadline_epoch_s") or (int(stamp) + hard_s))
             rec_label = str((cached_spec or {}).get("client_label") or "")
+            reconciled_source = cached_source if any(cached_source.values()) else captured_source
             rec_env = (env_of().get("CW_FLOOR_ENVIRONMENT") or "production").strip() or "production"
             _rec_queue_url = (env_of().get("CW_FLOOR_EXEC_QUEUE_URL") or env_of().get("CW_FLOOR_QUEUE_URL") or "").strip()
             _rec_blob_url = (env_of().get("CW_FLOOR_EXEC_BLOB_URL") or "").strip()
             record = {"worker": name, "backend": "floor", "exec_transport": exec_mode, "exec_role": role_name,
                       "exec_owner": owner, "exec_supervisor_id": supervisor_id, "exec_environment": rec_env,
                       "exec_idempotency_key": idem_key, "exec_spec_sha256": reconcile_sha,
+                      "exec_caller_fingerprint": caller_fp,
                       "exec_deadline_epoch_s": rec_deadline, "exec_domain_key": domain_key,
                       **({"floor_queue_url": _rec_queue_url} if _rec_queue_url else {}),
                       **({"floor_blob_url": _rec_blob_url} if _rec_blob_url else {}),
@@ -1332,6 +1410,8 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
                       **({"exec_client_label": rec_label} if rec_label else {}),
                       **({"exec_mandate_repo": str((mandate_optin or {}).get("mandate_repo") or "")} if isinstance(mandate_optin, dict) and (mandate_optin or {}).get("mandate_repo") else {}),
                       **({"exec_mandate_issue": int((mandate_optin or {}).get("mandate_issue") or 0)} if isinstance(mandate_optin, dict) and int((mandate_optin or {}).get("mandate_issue") or 0) > 0 else {}),
+                      **({"exec_mandate_source_body_sha256": reconciled_source["source_body_sha256"]} if reconciled_source["source_body_sha256"] else {}),
+                      **({"exec_mandate_snapshot_sha256": reconciled_source["snapshot_sha256"]} if reconciled_source["snapshot_sha256"] else {}),
                       "session": session_id, "work_id": work_id, "runtime_id": "floor/" + session_id, "url": ENDPOINT_URL,
                       "seq": 1, "repo": repo, "branch": branch, "base": base, "agent": args.agent, "priority_class": pclass,
                       **({"preview": True} if preview else {}),
@@ -1406,7 +1486,10 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
             return D["H"]["EXIT_OK"]
         from fleetkit.exec_client.codec import canonical_spec_sha256
         try:
-            cached_spec, _cached_sha = _load_or_save_exec_spec(state, domain_key, idem_key, _build_spec, int(stamp) + hard_s, allow_create=False)
+            cached_spec, _cached_sha = _load_or_save_exec_spec(
+                state, domain_key, idem_key, _build_spec, int(stamp) + hard_s, allow_create=False,
+                caller_fingerprint=caller_fp, allow_fingerprint_reuse=True,
+            )
         except (CodecError, FloorError, OSError) as err:
             raise D["Refusal"]("refused: could not verify existing launch spec (%s); nothing was sent" % scrub(err, 120)) from None
         if cached_spec is None:
@@ -1424,18 +1507,22 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
                     % name
                 )
             saved_dk = existing.get("exec_domain_key")
+            saved_fp = str(existing.get("exec_caller_fingerprint") or "")
+            if saved_fp and saved_fp != caller_fp:
+                raise D["Refusal"]("refused: launch inputs changed for existing submission key %s (spec_digest_mismatch); nothing was sent" % idem_key)
             if isinstance(saved_dk, str) and saved_dk and saved_dk != domain_key:
                 raise D["Refusal"]("refused: launch inputs changed for existing submission key %s (spec_digest_mismatch); nothing was sent" % idem_key)
-            try:
-                candidate = _build_spec(int(saved_deadline))
-                saved_label = str(existing.get("exec_client_label") or "")
-                if saved_label:
-                    candidate = dict(candidate)
-                    candidate["client_label"] = saved_label
-            except (CodecError, FloorError, OSError) as err:
-                raise D["Refusal"]("refused: could not verify existing launch spec (%s); nothing was sent" % scrub(err, 120)) from None
-            if canonical_spec_sha256(candidate) != saved_sha:
-                raise D["Refusal"]("refused: launch inputs changed for existing submission key %s (spec_digest_mismatch); nothing was sent" % idem_key)
+            if not saved_fp:
+                try:
+                    candidate = _build_spec(int(saved_deadline))
+                    saved_label = str(existing.get("exec_client_label") or "")
+                    if saved_label:
+                        candidate = dict(candidate)
+                        candidate["client_label"] = saved_label
+                except (CodecError, FloorError, OSError) as err:
+                    raise D["Refusal"]("refused: could not verify existing launch spec (%s); nothing was sent" % scrub(err, 120)) from None
+                if canonical_spec_sha256(candidate) != saved_sha:
+                    raise D["Refusal"]("refused: launch inputs changed for existing submission key %s (spec_digest_mismatch); nothing was sent" % idem_key)
         D["cloud_launch_again"].RETURNED.add(name)
         print("exists: returned worker %s (Floor session %s)" % (name, session_id), file=sys.stderr)
         print(_json(D["cloud_launch_again"]._launch_line(existing, existing=True)))
@@ -1494,16 +1581,6 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
         last_mandate_params = [None]
         last_raw_facts = [None]
         prefetched_slot = [prefetched_raw_facts]
-        brief_source_body = (
-            prefetched_raw_facts.get("issue_body")
-            if isinstance(prefetched_raw_facts, dict) and isinstance(prefetched_raw_facts.get("issue_body"), str)
-            else None
-        )
-        brief_source_digest = (
-            hashlib.sha256(brief_source_body.encode("utf-8")).hexdigest()
-            if brief_source_body is not None
-            else None
-        )
         def _run_commission_check():
             reused = prefetched_slot[0]
             if reused is not None:
@@ -1535,15 +1612,13 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
                     snapshot_owner_logins=_snapshot_owner_logins(m_repo, config=config, env=env_of()) if snapshot_meta is not None else (),
                 )
             last_raw_facts[0] = raw_facts
-            if brief_source_body is not None:
-                current_body = raw_facts.get("issue_body")
-                current_digest = (
-                    hashlib.sha256(current_body.encode("utf-8")).hexdigest()
-                    if isinstance(current_body, str)
-                    else ""
-                )
-                if current_body != brief_source_body or current_digest != brief_source_digest:
-                    return {"eligible": False, "error_code": "brief_issue_changed_before_send", "mandate_id": "", "grant_version": 0}
+            current_source = _mandate_source_binding(mandate_optin, raw_facts)
+            current_body = raw_facts.get("issue_body") if isinstance(raw_facts, dict) else None
+            if has_captured_mandate_source and (
+                current_source != captured_source or current_body != captured_source_body
+            ):
+                code = "snapshot_changed_before_send" if snapshot_meta is not None else "brief_issue_changed_before_send"
+                return {"eligible": False, "error_code": code, "mandate_id": "", "grant_version": 0}
             base_params = _build_commission_check_params(spec, raw_facts, int(stamp))
             mandate_facts = raw_facts.get("mandate")
             require_mandate = (
@@ -1581,10 +1656,10 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
                     "mode_chooser_id": str(mf.get("mode_chooser_id") or ""),
                     "action_held": bool(mf.get("action_held", False)),
                     "requested_goal_rev": str(mf.get("requested_goal_rev") or ""),
-                    "requested_source_repo": str(raw_facts.get("source_repo") or ""),
-                    "requested_source_issue": int(raw_facts.get("source_issue") or 0),
-                    "requested_source_body_sha256": str(raw_facts.get("source_body_sha256") or ""),
-                    "requested_snapshot_sha256": str(raw_facts.get("snapshot_sha256") or ""),
+                    "requested_source_repo": captured_source["source_repo"],
+                    "requested_source_issue": captured_source["source_issue"],
+                    "requested_source_body_sha256": captured_source["source_body_sha256"],
+                    "requested_snapshot_sha256": captured_source["snapshot_sha256"],
                     "requested_tenant_id": target_tenant,
                     "requested_environment": target_env,
                     "requested_repo": str(target.get("repo") or repo or ""),
@@ -1639,6 +1714,10 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
                 "plan_rev": str(rf.get("requested_plan_rev") or ""),
             }))
             return D["H"]["EXIT_OK"]
+        if captured_source["source_body_sha256"]:
+            mandate_meta["exec_mandate_source_body_sha256"] = captured_source["source_body_sha256"]
+        if captured_source["snapshot_sha256"]:
+            mandate_meta["exec_mandate_snapshot_sha256"] = captured_source["snapshot_sha256"]
         if pre_comm.get("mandate_id") and int(pre_comm.get("grant_version") or 0) > 0:
             # Stamp opaque approval reference in client_label (matches workspec _LABEL_RE ^[A-Za-z0-9._-]{0,64}$).
             spec = dict(spec)
@@ -1654,6 +1733,10 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
             "issue": int(_pre_issue) if (_pre_issue is not None and not isinstance(_pre_issue, bool)) else None,
             "idempotency_key": idem_key,
             "exec_role": role_name,
+            "mandate_repo": captured_source["source_repo"],
+            "mandate_issue": captured_source["source_issue"],
+            "source_body_sha256": captured_source["source_body_sha256"],
+            "snapshot_sha256": captured_source["snapshot_sha256"],
         }
         try:
             spec, spec_sha256 = _load_or_save_exec_spec(
@@ -1705,6 +1788,10 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
             "issue": int(_pre_issue) if (_pre_issue is not None and not isinstance(_pre_issue, bool)) else None,
             "idempotency_key": idem_key,
             "exec_role": role_name,
+            "mandate_repo": captured_source["source_repo"],
+            "mandate_issue": captured_source["source_issue"],
+            "source_body_sha256": captured_source["source_body_sha256"],
+            "snapshot_sha256": captured_source["snapshot_sha256"],
         }
         try:
             spec, spec_sha256 = _load_or_save_exec_spec(
@@ -1850,6 +1937,7 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
     record = {"worker": name, "backend": "floor", "exec_transport": exec_mode, "exec_role": role_name,
               "exec_owner": owner, "exec_supervisor_id": supervisor_id, "exec_environment": rec_env,
               "exec_idempotency_key": idem_key, "exec_spec_sha256": spec_sha256,
+              "exec_caller_fingerprint": caller_fp,
               "exec_deadline_epoch_s": int(spec["limits"]["deadline_epoch_s"]), "exec_domain_key": domain_key,
               **({"floor_queue_url": _rec_queue_url} if _rec_queue_url else {}),
               **({"floor_blob_url": _rec_blob_url} if _rec_blob_url else {}),
@@ -2066,6 +2154,27 @@ def launch_floor(args, runner, now, reserve, repo, branch, inner):
         snapshot_meta = (snap_repo, int(issue_val), issue_body, str(issue_updated_at or "").strip(), _snap_cids, snapshot_sha)
     else:
         brief = D["H"]["read_brief"](args.brief_file, sys.stdin)
+    if mandate_required:
+        captured_source = _mandate_source_binding(mandate_optin, prefetched_raw_facts, snapshot_meta)
+        if not (
+            captured_source["source_repo"]
+            and captured_source["source_issue"] > 0
+            and captured_source["source_body_sha256"]
+        ):
+            raise D["Refusal"]("refused: mandate source capture is incomplete; nothing was sent")
+        if snapshot_issue and not captured_source["snapshot_sha256"]:
+            raise D["Refusal"]("refused: mandate snapshot digest capture is incomplete; nothing was sent")
+        if early_existing is not None and (early_existing.get("exec_client_label") or early_existing.get("exec_mandate_repo")):
+            stored_source = {
+                "source_repo": str(early_existing.get("exec_mandate_repo") or ""),
+                "source_issue": int(early_existing.get("exec_mandate_issue") or early_existing.get("issue") or 0),
+                "source_body_sha256": str(early_existing.get("exec_mandate_source_body_sha256") or ""),
+                "snapshot_sha256": str(early_existing.get("exec_mandate_snapshot_sha256") or ""),
+            }
+            if not stored_source["source_body_sha256"] or stored_source != captured_source:
+                raise D["Refusal"](
+                    "refused: existing mandate record cannot prove the exact captured source; reissue or use the exact original snapshot; nothing was sent"
+                )
     args.brief_text = brief
     check_floor_admission(args, repo, brief, config)
     if not re.fullmatch(r"[a-z][a-z0-9]*-[0-9]+-[a-z0-9]+(?:-[a-z0-9]+){0,3}", str(name or "")):
