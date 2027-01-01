@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -547,6 +548,62 @@ _DEFAULT_PERMANENT_ARTIFACT_ERRORS = frozenset({
 })
 
 
+def receipt_artifact_save_path(*, rcpt: dict, dest_dir: str | Path, artifact: dict) -> Path:
+    """Return the deterministic private path used for a receipt artifact."""
+    result_id = str(rcpt.get("result_id") or "")
+    art_path = str(artifact.get("path") or artifact.get("name") or "")
+    prefix = artifact_result_prefix(result_id)
+    rel_name = art_path.replace("/", "__") if "/" in art_path else Path(art_path).name
+    safe_base = _SAFE_FNAME_RE.sub("_", rel_name or "artifact.txt")[:64].lstrip(".") or "artifact.txt"
+    is_unaccepted_art = (
+        rcpt.get("schema") == ARTIFACT_RESULT_SCHEMA
+        and str(rcpt.get("terminal_state") or "") != "delivered"
+    )
+    cand_tag = "not_accepted_candidate_" if is_unaccepted_art else ""
+    return Path(dest_dir) / f"{prefix}{cand_tag}{safe_base}"
+
+
+def verify_saved_receipt_artifact(*, path: str | Path, artifact: dict) -> dict:
+    """Verify a previously saved receipt artifact against its original length and digest."""
+    expected_bytes = artifact.get("bytes", -1)
+    expected_sha = str(artifact.get("sha256") or "")
+    if (
+        isinstance(expected_bytes, bool)
+        or not isinstance(expected_bytes, int)
+        or expected_bytes < 0
+        or not re.fullmatch(r"[0-9a-f]{64}", expected_sha)
+    ):
+        return {"valid": False, "error": "invalid_brief_digest"}
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        return {"valid": False, "error": "saved_artifact_unavailable"}
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return {"valid": False, "error": "saved_artifact_unavailable"}
+        if st.st_size != expected_bytes:
+            return {"valid": False, "error": "invalid_brief_size"}
+        digest = hashlib.sha256()
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, expected_bytes - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > expected_bytes:
+                return {"valid": False, "error": "invalid_brief_size"}
+            digest.update(chunk)
+        if total != expected_bytes or digest.hexdigest() != expected_sha:
+            return {"valid": False, "error": "invalid_brief_digest"}
+        return {"valid": True, "error": ""}
+    except OSError:
+        return {"valid": False, "error": "saved_artifact_unavailable"}
+    finally:
+        os.close(fd)
+
+
 def fetch_and_save_receipt_artifact(
     *,
     transport: ExecHttpTransport,
@@ -565,7 +622,6 @@ def fetch_and_save_receipt_artifact(
     if target is None:
         return {"fetched": False, "path": "", "bytes": 0, "sha256": "", "error": "no_artifact"}
     work_id = str(rcpt.get("work_id") or "")
-    result_id = str(rcpt.get("result_id") or "")
     art_path = str(target.get("path") or target.get("name") or "")
     art_blob_ref = str(target.get("blob_ref") or "").strip()
     art_sha = str(target.get("sha256") or "")
@@ -588,16 +644,7 @@ def fetch_and_save_receipt_artifact(
         return {"fetched": False, "path": "", "bytes": 0, "sha256": "", "error": getattr(err, "code", "fetch_failed")}
 
     out_dir = Path(dest_dir)
-    prefix = artifact_result_prefix(result_id)
-    rel_name = art_path.replace("/", "__") if "/" in art_path else Path(art_path).name
-    safe_base = _SAFE_FNAME_RE.sub("_", rel_name or "artifact.txt")[:64].lstrip(".") or "artifact.txt"
-    is_unaccepted_art = (
-        isinstance(rcpt, dict)
-        and rcpt.get("schema") == ARTIFACT_RESULT_SCHEMA
-        and str(rcpt.get("terminal_state") or "") != "delivered"
-    )
-    cand_tag = "not_accepted_candidate_" if is_unaccepted_art else ""
-    final_path = out_dir / f"{prefix}{cand_tag}{safe_base}"
+    final_path = receipt_artifact_save_path(rcpt=rcpt, dest_dir=out_dir, artifact=target)
     tmp_path = None
     try:
         out_dir.mkdir(parents=True, exist_ok=True)

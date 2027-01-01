@@ -69,6 +69,7 @@ class _MockArtifactBlobServer:
         self.blobs: dict[str, bytes] = {}
         self.artifact_gets: list[str] = []
         self.fail_path_transient: set[str] = set()
+        self.queue_posts: list[bytes] = []
 
         parent = self
 
@@ -124,7 +125,9 @@ class _MockArtifactBlobServer:
             def do_POST(self):
                 length = int(self.headers.get("Content-Length", "0") or "0")
                 if length > 0:
-                    self.rfile.read(length)
+                    parent.queue_posts.append(self.rfile.read(length))
+                else:
+                    parent.queue_posts.append(b"")
                 self.send_response(201)
                 self.end_headers()
                 self.wfile.write(b"<QueueMessagesList/>")
@@ -1042,6 +1045,139 @@ class TestExecMultiArtifact(Base):
             self.assertEqual(actual["bytes"], required["bytes"])
             self.assertEqual(actual["kind"], str(required.get("kind") or ""))
         self.assertNotIn("signed", json.dumps(manifest).lower())
+
+    def test_7a_restart_reverifies_saved_artifacts_before_ack_and_read_only_retrieval(self):
+        cf = _load_cf()
+        from fleetkit.exec_client.codec import blob_ack_cursor_path, blob_receipt_path
+
+        candidate = self.vec["candidate_bundle"]
+        report = self.vec["report_md"]
+        candidate_bytes = candidate["content_utf8"].encode("utf-8")
+        report_bytes = report["content_utf8"].encode("utf-8")
+        self.srv.artifact_blobs[candidate["expected_blob_path"]] = candidate_bytes
+        self.srv.artifact_blobs[report["expected_blob_path"]] = report_bytes
+        self.srv.fail_path_transient.add(report["expected_blob_path"])
+
+        rcpt = self._receipt([candidate["artifact"], report["artifact"]])
+        rcpt["client_label"] = "coder"
+        rcpt["proof"] = dict(
+            rcpt["proof"],
+            requirement="landed_commit",
+            landed_sha=candidate["artifact"]["head_sha"],
+        )
+        self.srv.blobs[blob_receipt_path("sup-laptop-main", 1)] = json.dumps(rcpt).encode("utf-8")
+        state_dir = Path(self.tmp.name) / "ordinary_restart_saved_recheck"
+        (state_dir / "cloud").mkdir(parents=True, exist_ok=True)
+        (state_dir / "cloud" / "coder.json").write_text(json.dumps({
+            "worker": "coder",
+            "backend": "floor",
+            "exec_transport": "queue",
+            "work_id": self.vec["work_id"],
+            "exec_idempotency_key": rcpt["idempotency_key"],
+            "exec_role": "coder",
+            "reports_to": "req-lane",
+            "repo": "acme-org/widget-service",
+        }) + "\n", encoding="utf-8")
+
+        def _read_records_bounded(sdir):
+            cdir = Path(str(sdir)) / "cloud"
+            return {"records": [json.loads(p.read_text(encoding="utf-8")) for p in sorted(cdir.glob("*.json"))]}
+
+        cf.D = {"parse_bounded": json.loads, "read_records_bounded": _read_records_bounded, "H": {"COS_AGENT": "chief-of-staff"}}
+        sent = []
+
+        class FakeEng:
+            audit = None
+
+            def send(self, sender, to, text, **kw):
+                sent.append((to, text))
+                return {"sent": True}
+
+        env = {
+            "CW_FLOOR_EXEC_QUEUE": "1",
+            "CW_FLOOR_QUEUE_URL": self.srv.queue_url,
+            "CW_FLOOR_BLOB_URL": self.srv.blob_url,
+            "CW_FLOOR_ARTIFACTS_BLOB_URL": self.srv.artifacts_url,
+            "CW_FLOOR_EXEC_OWNER": "owner-1",
+            "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-laptop-main",
+            "FLEET_EXEC_KERNEL_BIN": _exec_kernel_bin(),
+        }
+
+        runner = cf.ExecSupervisorRunner(str(state_dir), env=env)
+        with mock.patch("fleetkit.exec_client.floor_adapter.default_azure_storage_token_provider", return_value=lambda: "SYNTH_TOKEN"):
+            first = runner.tick(engine=FakeEng(), env=env)
+        self.assertEqual(first["delivered"], 0, first)
+        self.assertEqual(first.get("queued_acks", []), [])
+        self.assertEqual(sent, [])
+        pending_path = state_dir / "exec-pending-artifacts.json"
+        pending_doc = json.loads(pending_path.read_text(encoding="utf-8"))
+        held = pending_doc["pending"][rcpt["result_id"]]
+        self.assertEqual([item["path"] for item in held["pending_artifacts"]], [report["artifact"]["path"]])
+        self.assertEqual(len(held["saved_paths"]), 1)
+        saved_candidate = Path(held["saved_paths"][0])
+        self.assertEqual(saved_candidate.read_bytes(), candidate_bytes)
+        self.assertEqual(
+            [(item["artifact_path"], item["saved_path"]) for item in held["saved_artifacts"]],
+            [(candidate["artifact"]["path"], str(saved_candidate))],
+        )
+
+        saved_candidate.write_bytes(b"TRUNCATED")
+        gets_before_restart = list(self.srv.artifact_gets)
+        runner.close()
+        runner = cf.ExecSupervisorRunner(str(state_dir), env=env)
+        self.addCleanup(runner.close)
+        with mock.patch("fleetkit.exec_client.floor_adapter.default_azure_storage_token_provider", return_value=lambda: "SYNTH_TOKEN"):
+            damaged = runner.tick(engine=FakeEng(), env=env)
+        self.assertEqual(damaged["delivered"], 0, damaged)
+        self.assertEqual(damaged.get("queued_acks", []), [])
+        self.assertEqual(sent, [])
+        self.assertGreater(self.srv.artifact_gets.count(candidate["expected_blob_path"]), gets_before_restart.count(candidate["expected_blob_path"]))
+        self.assertEqual(saved_candidate.read_bytes(), candidate_bytes)
+        self.assertFalse((state_dir / "exec-delivered-results.json").exists())
+
+        self.srv.fail_path_transient.clear()
+        pending_doc = json.loads(pending_path.read_text(encoding="utf-8"))
+        pending_doc["pending"][rcpt["result_id"]]["next_retry_at"] = 0
+        pending_path.write_text(json.dumps(pending_doc), encoding="utf-8")
+        with mock.patch("fleetkit.exec_client.floor_adapter.default_azure_storage_token_provider", return_value=lambda: "SYNTH_TOKEN"):
+            complete = runner.tick(engine=FakeEng(), env=env)
+        self.assertEqual(complete["delivered"], 1, complete)
+        self.assertEqual(complete["queued_acks"], [1])
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(len(self.srv.queue_posts), 1)
+
+        delivered = json.loads((state_dir / "exec-delivered-results.json").read_text(encoding="utf-8"))
+        entry = delivered["delivered"][rcpt["result_id"]]
+        self.assertTrue(entry["notice_sent"])
+        self.assertEqual(len(entry["artifact_paths"]), 2)
+        self.assertIn(str(saved_candidate), entry["artifact_paths"])
+        saved_bytes = {Path(path).name: Path(path).read_bytes() for path in entry["artifact_paths"]}
+        self.assertEqual(saved_bytes[saved_candidate.name], candidate_bytes)
+        self.assertIn(report_bytes, saved_bytes.values())
+
+        self.srv.blobs[blob_ack_cursor_path("sup-laptop-main")] = json.dumps({
+            "schema": "workspec.cursor.v1",
+            "supervisor_id": "sup-laptop-main",
+            "active_generation": 1,
+            "last_acked_seq": 1,
+            "updated_at": "2026-12-31T00:00:00Z",
+            "updated_epoch_s": 1798675200,
+        }).encode("utf-8")
+        with mock.patch("fleetkit.exec_client.floor_adapter.default_azure_storage_token_provider", return_value=lambda: "SYNTH_TOKEN"):
+            confirmed = runner.tick(engine=FakeEng(), env=env)
+        self.assertEqual(confirmed["acked"], [1])
+        self.assertEqual(confirmed["last_acked_seq"], 1)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(len(self.srv.queue_posts), 1)
+
+        read_one = cf._lookup_delivered_result_for_read(state_dir, worker_name="coder")
+        read_two = cf._lookup_delivered_result_for_read(state_dir, work_id=self.vec["work_id"])
+        self.assertEqual(read_one, read_two)
+        self.assertEqual(read_one, dict(entry, result_id=rcpt["result_id"]))
+        self.assertEqual(
+            [Path(path).read_bytes() for path in read_one["artifact_paths"]],
+            [Path(path).read_bytes() for path in read_two["artifact_paths"]],
+        )
 
     def test_7b_bundle_coder_omitted_candidate_is_terminal_and_does_not_hold_later_receipts(self):
         cf = _load_cf()
