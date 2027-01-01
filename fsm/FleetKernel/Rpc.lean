@@ -14,7 +14,7 @@ open Lean
 def version : String := "0.1.0"
 
 /-- Sort object keys recursively so equality is structural. -/
-def canon : Json → Json
+partial def canon : Json → Json
   | Json.arr xs => Json.arr (xs.map canon)
   | Json.obj kvs =>
     let l := kvs.foldl (fun acc k v => acc ++ [(k, canon v)]) ([] : List (String × Json))
