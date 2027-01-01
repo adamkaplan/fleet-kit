@@ -555,12 +555,24 @@ def receipt_artifact_save_path(*, rcpt: dict, dest_dir: str | Path, artifact: di
     prefix = artifact_result_prefix(result_id)
     rel_name = art_path.replace("/", "__") if "/" in art_path else Path(art_path).name
     safe_base = _SAFE_FNAME_RE.sub("_", rel_name or "artifact.txt")[:64].lstrip(".") or "artifact.txt"
+    identity = json.dumps(
+        {
+            "result_id": result_id,
+            "artifact_path": art_path,
+            "sha256": str(artifact.get("sha256") or ""),
+            "bytes": artifact.get("bytes"),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    identity_tag = hashlib.sha256(identity).hexdigest()[:16]
     is_unaccepted_art = (
         rcpt.get("schema") == ARTIFACT_RESULT_SCHEMA
         and str(rcpt.get("terminal_state") or "") != "delivered"
     )
     cand_tag = "not_accepted_candidate_" if is_unaccepted_art else ""
-    return Path(dest_dir) / f"{prefix}{cand_tag}{safe_base}"
+    stem = safe_base[:47] if len(safe_base) > 47 else safe_base
+    return Path(dest_dir) / f"{prefix}{cand_tag}{stem}--{identity_tag}"
 
 
 def verify_saved_receipt_artifact(*, path: str | Path, artifact: dict) -> dict:
@@ -978,7 +990,19 @@ def format_exec_result_wake(
             and bool(proof.get("satisfied", False))
             and str((record or {}).get("exec_role") or "") == "bundle-coder"
         ):
-            candidate_name = artifact_result_prefix(rid) + "candidate.bundle"
+            candidate_artifact = next((
+                item for item in (rcpt.get("artifacts") or [])
+                if isinstance(item, dict)
+                and item.get("path") == "candidate.bundle"
+                and item.get("kind") == "git_bundle"
+                and item.get("omitted") is not True
+            ), None)
+            candidate_name = receipt_artifact_save_path(
+                rcpt=rcpt,
+                dest_dir=".",
+                artifact=candidate_artifact or {"path": "candidate.bundle"},
+            ).name
+            legacy_candidate_name = artifact_result_prefix(rid) + "candidate.bundle"
             candidate_declared = any(
                 isinstance(item, dict)
                 and item.get("path") == "candidate.bundle"
@@ -988,7 +1012,7 @@ def format_exec_result_wake(
                 if isinstance(item, dict)
             )
             candidate_saved = any(
-                isinstance(path, str) and Path(path).name == candidate_name
+                isinstance(path, str) and Path(path).name in (candidate_name, legacy_candidate_name)
                 for path in (artifact_paths or [])
             )
             if candidate_declared and candidate_saved:

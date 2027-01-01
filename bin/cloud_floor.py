@@ -2482,7 +2482,7 @@ def materialize_delivered_bundle(state_dir, selector, expected_base_sha, branch,
     `turn_evidence` means the bundle was delivered and verified, not that its code checks passed.
     """
     from fleetkit.core.safe_io import SafeIOError, read_bytes
-    from fleetkit.exec_client.lifecycle import MAX_BUNDLE_ARTIFACT_BYTES
+    from fleetkit.exec_client.lifecycle import MAX_BUNDLE_ARTIFACT_BYTES, artifact_result_prefix, receipt_artifact_save_path
 
     ident = str(selector or "").strip()
     if not ident or len(ident) > 128 or "/" in ident or any(ord(ch) < 32 for ch in ident):
@@ -2585,8 +2585,14 @@ def materialize_delivered_bundle(state_dir, selector, expected_base_sha, branch,
     saved_paths = entry.get("artifact_paths") if isinstance(entry.get("artifact_paths"), list) else []
     if len(saved_paths) > _EXEC_RESULT_ARTIFACT_MAX_ITEMS:
         raise FloorBundleError("stored result names too many saved artifacts")
+    expected_candidate_name = receipt_artifact_save_path(
+        rcpt={"result_id": result_id},
+        dest_dir=results_root,
+        artifact=art,
+    ).name
+    legacy_candidate_name = artifact_result_prefix(result_id) + "candidate.bundle"
     for raw_path in saved_paths:
-        if not isinstance(raw_path, str) or not raw_path.endswith("candidate.bundle"):
+        if not isinstance(raw_path, str) or Path(raw_path).name not in (expected_candidate_name, legacy_candidate_name):
             continue
         try:
             if os.path.dirname(os.path.realpath(raw_path)) != results_root:
@@ -7335,8 +7341,11 @@ class ExecSupervisorRunner:
             if not rid:
                 return ""
             prior = journal_doc["delivered"].get(rid)
-            if isinstance(prior, dict) and prior.get("disposition") and prior.get("notice_sent", True):
-                return str(prior["disposition"])
+            prior_notice_sent = bool(
+                isinstance(prior, dict)
+                and prior.get("disposition")
+                and prior.get("notice_sent", True)
+            )
             disp = _exec_outcome_to_disposition(rcpt)
             if not disp:
                 return ""
@@ -7357,7 +7366,10 @@ class ExecSupervisorRunner:
                 no_progress_reason[0] = "recipient_unresolved"
                 return ""
 
-            saved_paths = []
+            saved_paths = (
+                [str(path) for path in (prior.get("artifact_paths") or []) if isinstance(path, str) and path]
+                if prior_notice_sent else []
+            )
             damaged_arts = []
             pending_arts = []
             arts = rcpt.get("artifacts") if isinstance(rcpt.get("artifacts"), list) else []
@@ -7455,9 +7467,13 @@ class ExecSupervisorRunner:
                     if isinstance(a, dict) and a.get("omitted") is not True
                 ]
                 stored_saved_paths = [
-                    str(path) for path in (hold_entry.get("saved_paths") or [])
+                    str(path) for path in (
+                        (hold_entry.get("saved_paths") or [])
+                        if hold_entry is not None
+                        else (prior.get("artifact_paths") or []) if prior_notice_sent else []
+                    )
                     if isinstance(path, str) and path
-                ] if hold_entry is not None else []
+                ]
                 stored_saved_records = [
                     dict(item) for item in (hold_entry.get("saved_artifacts") or [])
                     if isinstance(item, dict)
@@ -7494,14 +7510,13 @@ class ExecSupervisorRunner:
                             saved_recheck_failed = True
                         arts_to_fetch.append(art)
 
-                # Permanent fetch damage stays held. Previously saved bytes are different: if
-                # their local copy changed after custody, retry from the authorized source and
-                # do not let the old retry ceiling or backoff bless damaged evidence.
+                # Permanent fetch damage and exhausted recheck failures stay held. Local
+                # corruption is retried only while the existing bounded hold remains live;
+                # it cannot reset the cap and cause an endless recheck/fetch loop.
                 if (
                     hold_entry is not None
                     and hold_entry.get("exhausted") is True
                     and not (role_hold_recovered or role_hold_terminal)
-                    and not saved_recheck_failed
                 ):
                     if hold_entry.get("alarm_sent") is not True:
                         if _send_artifact_hold_alarm(
@@ -7587,15 +7602,16 @@ class ExecSupervisorRunner:
                         dest_dir=results_dir,
                         artifact=art,
                     ))
-                    record = next((
+                    saved_record = next((
                         item for item in verified_saved_artifacts
                         if str(item.get("artifact_path") or "") == art_path
                         and str(item.get("saved_path") or "") == expected_path
                     ), None)
-                    verified = verify_saved_receipt_artifact(path=expected_path, artifact=art) if record else None
+                    verified = verify_saved_receipt_artifact(path=expected_path, artifact=art) if saved_record else None
                     if verified is not None and verified.get("valid") is True:
-                        final_saved_artifacts.append(record)
-                        final_saved_paths.append(expected_path)
+                        final_saved_artifacts.append(saved_record)
+                        if expected_path not in final_saved_paths:
+                            final_saved_paths.append(expected_path)
                     elif not any(
                         str(item.get("path") or item.get("name") or "") == art_path
                         for item in pending_arts if isinstance(item, dict)
@@ -7682,6 +7698,37 @@ class ExecSupervisorRunner:
                 damaged_arts = list(damaged_arts) + [
                     {"artifact_path": "candidate.bundle", "error": terminal_bundle_error}
                 ]
+
+            if prior_notice_sent:
+                # The already-delivered notice is never duplicated, but its ACK path is not
+                # exempt from custody: the block above had to reverify every declared file,
+                # or recover it from the authorized artifact source, before reaching here.
+                prior["artifact_paths"] = [str(path)[:4096] for path in saved_paths[:_EXEC_RESULT_ARTIFACT_MAX_ITEMS]]
+                try:
+                    runner_self._save_delivered_journal(journal_doc, journal_path)
+                except OSError as err:
+                    print(
+                        "exec_supervisor: failed to persist reverified delivered journal for %s (%s)"
+                        % (scrub(rid, 40), type(err).__name__),
+                        file=sys.stderr,
+                    )
+                    no_progress_reason[0] = "journal_write_failed"
+                    return ""
+                rec_worker = str((record or {}).get("worker") or "").strip()
+                rcpt_wid = str(rcpt.get("work_id") or "").strip()
+                rcpt_idem = str(prior.get("idempotency_key") or rcpt.get("idempotency_key") or "").strip()
+                if rec_worker and not rcpt_wid.endswith(":objective_check"):
+                    _close_cloud_record_from_result(
+                        runner_self.state_dir,
+                        rec_worker,
+                        work_id=rcpt_wid,
+                        idempotency_key=rcpt_idem,
+                        status=str(rcpt.get("terminal_state") or prior.get("status") or "done"),
+                        result_id=rid,
+                        ended_at_epoch=prior.get("delivered_at") or now_s,
+                    )
+                delivered_budget[0] += 1
+                return str(prior["disposition"])
 
             msg = _format_exec_result_wake(
                 rcpt,
