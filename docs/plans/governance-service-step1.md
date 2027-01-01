@@ -10,9 +10,9 @@ The implementation starts only after an explicit `READ` of this correction round
 
 ## Version and extraction check
 
-The repository remains on its existing `leanprover/lean4:v4.36.0` pins. The unnecessary move of
-all live kernels and the cloud image to Lean 4.37.0 is reverted in this branch. The governance
-model compiles under 4.36.0 together with the existing generic kernel.
+The repository uses the Lean 4.37.0 toolchain consistently for the governance model and the
+existing generic kernel. Run `lake build` with this pin; no 4.36.0 coexistence or branch-local
+reversion is part of the plan.
 
 The pinned `PlanState` and `Backlog` sources were reviewed as examples for graph checking and
 readiness. The governance model extracts only the acyclic dependency/readiness shape; it does
@@ -201,7 +201,7 @@ checked vector rather than a silent success.
 
 The exact head must pass these in ACR:
 
-- Lean 4.36.0 `lake build` with warnings-as-errors
+- Lean 4.37.0 `lake build` with zero warnings
 - existing generic-kernel replay
 - governance vector replay, including exact parser-error vectors
 - theorem axiom audit

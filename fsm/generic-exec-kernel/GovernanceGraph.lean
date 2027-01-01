@@ -21,6 +21,35 @@ structure ItemKey where
   revision : String
   deriving DecidableEq, Repr
 
+inductive OperationRole where
+  | proposer
+  | assessor
+  | coder
+  | repair
+  deriving DecidableEq, Repr
+
+def OperationRole.writes : OperationRole → Bool
+  | .coder | .repair => true
+  | .proposer | .assessor => false
+
+def OperationRole.word : OperationRole → String
+  | .proposer => "proposer"
+  | .assessor => "assessor"
+  | .coder => "coder"
+  | .repair => "repair"
+
+/-- Stable operation identity.  The text form is only a transport encoding. -/
+structure OperationKey where
+  assignment : String
+  item : String
+  itemRevision : String
+  role : OperationRole
+  runningNumber : Nat
+  deriving DecidableEq, Repr
+
+def operationId (key : OperationKey) : String :=
+  s!"{key.assignment}/{key.item}@{key.itemRevision}/{key.role.word}/{key.runningNumber}"
+
 /-- One stable governance work identity. -/
 structure GovItem where
   id : String
@@ -29,7 +58,6 @@ structure GovItem where
   repo : String
   requiredBaseRef : String
   landingDest : String
-  operationId : String
   specSha256 : String
   deriving DecidableEq, Repr
 
@@ -47,7 +75,7 @@ structure LandingEdge where
 structure LandingEvidence where
   itemId : String
   itemKey : ItemKey
-  operationId : String
+  operation : OperationKey
   specSha256 : String
   repo : String
   verified : Bool
@@ -72,7 +100,7 @@ structure AncestryFact where
 structure ResolvedBase where
   itemId : String
   itemKey : ItemKey
-  operationId : String
+  operation : OperationKey
   specSha256 : String
   repo : String
   baseRef : String
@@ -82,6 +110,7 @@ structure ResolvedBase where
 
 structure PlanGraph where
   graphRevision : Nat
+  assignment : String
   planDigest : String
   items : List GovItem
   edges : List LandingEdge
@@ -93,7 +122,6 @@ inductive GraphError where
   | duplicateItemId (id : String)
   | emptyItemKey (id : String)
   | duplicateItemKey (id : String)
-  | duplicateOperationId (id : String)
   | invalidRefOrRevision (id : String)
   | unknownEndpoint (dependent predecessor : String)
   | selfDependency (id : String)
@@ -107,7 +135,6 @@ def GraphError.code : GraphError → String
   | .duplicateItemId _ => "duplicate_item_id"
   | .emptyItemKey _ => "empty_item_key"
   | .duplicateItemKey _ => "duplicate_item_key"
-  | .duplicateOperationId _ => "duplicate_operation_id"
   | .invalidRefOrRevision _ => "invalid_ref_or_revision"
   | .unknownEndpoint _ _ => "unknown_endpoint"
   | .selfDependency _ => "self_dependency"
@@ -117,7 +144,7 @@ def GraphError.code : GraphError → String
 def findItem (items : List GovItem) (id : String) : Option GovItem :=
   items.find? (fun it => it.id == id)
 
-def checkItemsGo (seenIds : List String) (seenKeys : List ItemKey) (seenOperations : List String) :
+def checkItemsGo (seenIds : List String) (seenKeys : List ItemKey) :
     List GovItem → Option GraphError
   | [] => none
   | it :: rest =>
@@ -129,13 +156,11 @@ def checkItemsGo (seenIds : List String) (seenKeys : List ItemKey) (seenOperatio
         some (.emptyItemKey it.id)
       else if seenKeys.contains it.key then
         some (.duplicateItemKey it.id)
-      else if seenOperations.contains it.operationId then
-        some (.duplicateOperationId it.operationId)
       else if it.repo.isEmpty || it.requiredBaseRef.isEmpty || it.landingDest.isEmpty ||
-          it.operationId.isEmpty || !isValidSha256 it.specSha256 then
+          !isValidSha256 it.specSha256 then
         some (.invalidRefOrRevision it.id)
       else
-        checkItemsGo (it.id :: seenIds) (it.key :: seenKeys) (it.operationId :: seenOperations) rest
+        checkItemsGo (it.id :: seenIds) (it.key :: seenKeys) rest
 
 def checkEdges (items : List GovItem) : List LandingEdge → Option GraphError
   | [] => none
@@ -181,10 +206,10 @@ def cycleId (items : List GovItem) (edges : List LandingEdge) : Option String :=
   | [] => none
 
 def validateGraph (g : PlanGraph) : Except GraphError Unit :=
-  if g.planDigest.isEmpty then
+  if g.assignment.isEmpty || g.planDigest.isEmpty then
     .error .emptyPlanDigest
   else
-    match checkItemsGo [] [] [] g.items with
+    match checkItemsGo [] [] g.items with
     | some err => .error err
     | none =>
         match checkEdges g.items g.edges with
@@ -207,7 +232,8 @@ def Stuck (items : List GovItem) (edges : List LandingEdge) (s : List String) : 
 def evidenceSatisfiesItem (it : GovItem) (ev : LandingEvidence) : Bool :=
   ev.itemId == it.id &&
   ev.itemKey == it.key &&
-  ev.operationId == it.operationId &&
+  ev.operation.item == it.id && ev.operation.itemRevision == it.key.revision &&
+  !ev.operation.assignment.isEmpty &&
   ev.specSha256 == it.specSha256 &&
   ev.repo == it.repo &&
   ev.baseRef == it.requiredBaseRef
@@ -228,7 +254,8 @@ def baseSatisfiesEdge (e : LandingEdge) (dep pred : GovItem) (ev : LandingEviden
     (base : ResolvedBase) : Bool :=
   base.itemId == dep.id &&
   base.itemKey == dep.key &&
-  base.operationId == dep.operationId &&
+  base.operation.item == dep.id && base.operation.itemRevision == dep.key.revision &&
+  !base.operation.assignment.isEmpty &&
   base.specSha256 == dep.specSha256 &&
   base.repo == dep.repo &&
   base.baseRef == e.requiredBaseRef &&
@@ -252,18 +279,12 @@ def edgeSatisfied (g : PlanGraph) (evidences : List LandingEvidence)
 def edgesFor (edges : List LandingEdge) (itemId : String) : List LandingEdge :=
   edges.filter (fun e => e.dependent == itemId)
 
-def allPredecessorsSatisfied (g : PlanGraph) (evidences : List LandingEvidence)
-    (bases : List ResolvedBase) (itemId : String) : Bool :=
-  -- A root keeps the old true answer without a supplied base.  A non-root requires one
-  -- attested base to satisfy every predecessor edge; split bases are not a join.
-  if (edgesFor g.edges itemId).isEmpty then true
-  else bases.any (fun base => (edgesFor g.edges itemId).all (edgeSatisfied g evidences [base]))
-
 /-- Bind an order base to the exact task, independent of predecessor ancestry. -/
 def baseMatchesItem (it : GovItem) (base : ResolvedBase) : Bool :=
   base.itemId == it.id &&
   base.itemKey == it.key &&
-  base.operationId == it.operationId &&
+  base.operation.item == it.id && base.operation.itemRevision == it.key.revision &&
+  !base.operation.assignment.isEmpty &&
   base.specSha256 == it.specSha256 &&
   base.repo == it.repo &&
   base.baseRef == it.requiredBaseRef &&
@@ -291,7 +312,7 @@ theorem validateGraph_no_cycle_detected (g : PlanGraph) (h : validateGraph g = .
   unfold validateGraph at h
   split at h
   · simp at h
-  · cases hi : checkItemsGo [] [] [] g.items with
+  · cases hi : checkItemsGo [] [] g.items with
     | some err => simp [hi] at h
     | none =>
         cases he : checkEdges g.items g.edges with

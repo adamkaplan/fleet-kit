@@ -31,7 +31,6 @@ def itemA : GovItem := {
   repo := "acme-org/widget-service"
   requiredBaseRef := "refs/heads/main"
   landingDest := "refs/heads/main"
-  operationId := "operation-A"
   specSha256 := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 }
 
@@ -42,7 +41,6 @@ def itemB : GovItem := {
   repo := "acme-org/widget-service"
   requiredBaseRef := "refs/heads/main"
   landingDest := "refs/heads/main"
-  operationId := "operation-B"
   specSha256 := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 }
 
@@ -53,9 +51,15 @@ def itemC : GovItem := {
   repo := "acme-org/widget-service"
   requiredBaseRef := "refs/heads/main"
   landingDest := "refs/heads/main"
-  operationId := "operation-C"
   specSha256 := "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
 }
+
+def opA : OperationKey := {
+  assignment := "assignment-1", item := "A", itemRevision := itemA.key.revision,
+  role := .coder, runningNumber := 1
+}
+def opB : OperationKey := { opA with item := "B", itemRevision := itemB.key.revision }
+def opC : OperationKey := { opA with item := "C", itemRevision := itemC.key.revision }
 
 def edgeBA : LandingEdge := {
   dependent := "B"
@@ -67,15 +71,30 @@ def edgeBA : LandingEdge := {
 
 def graphABC : PlanGraph := {
   graphRevision := 1
+  assignment := "assignment-1"
   planDigest := "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
   items := [itemA, itemB, itemC]
   edges := [edgeBA]
 }
 
+def openFact (it : GovItem) : RequiredItemFacts := {
+  key := it.key, stableId := it.id, criteriaDigest := it.specSha256,
+  proofKind := .landedCode, operationResults := [], landingDestination := it.landingDest,
+  checkedDestination := it.landingDest, checkedCommit := "", currentDestinationContainsCommit := false,
+  requiredChecksPass := false, savedJudgement := false, criteriaAnswersComplete := false,
+  workActor := "", acceptanceActor := "", acceptanceItemRevision := "",
+  acceptanceCriteriaDigest := "", secondReaderRequired := false, secondReaderAccepted := false,
+  principalAcceptance := false, savedMandatePrincipal := "", principalAcceptanceActor := "",
+  principalAcceptanceItemRevision := "", principalAcceptanceCriteriaDigest := "",
+  cancelledByAuthority := false, cancellationActor := "", cancellationItemRevision := "",
+  cancellationCriteriaDigest := "", blocked := none
+}
+def openFacts : List RequiredItemFacts := graphABC.items.map openFact
+
 def landedA : LandingEvidence := {
   itemId := "A"
   itemKey := itemA.key
-  operationId := itemA.operationId
+  operation := opA
   specSha256 := itemA.specSha256
   repo := itemA.repo
   verified := true
@@ -94,7 +113,7 @@ def queuedA : LandingEvidence := { landedA with terminalState := "transport_queu
 def baseA : ResolvedBase := {
   itemId := "A"
   itemKey := itemA.key
-  operationId := itemA.operationId
+  operation := opA
   specSha256 := itemA.specSha256
   repo := itemA.repo
   baseRef := "refs/heads/main"
@@ -105,7 +124,7 @@ def baseA : ResolvedBase := {
 def baseBWithoutA : ResolvedBase := {
   itemId := "B"
   itemKey := itemB.key
-  operationId := itemB.operationId
+  operation := opB
   specSha256 := itemB.specSha256
   repo := itemB.repo
   baseRef := "refs/heads/main"
@@ -125,7 +144,7 @@ def baseBWithA : ResolvedBase :=
 def baseC : ResolvedBase := {
   itemId := "C"
   itemKey := itemC.key
-  operationId := itemC.operationId
+  operation := opC
   specSha256 := itemC.specSha256
   repo := itemC.repo
   baseRef := "refs/heads/main"
@@ -138,7 +157,7 @@ theorem graph_abc_valid : graphValid graphABC = true := rfl
 theorem initial_A_and_C_are_ready :
     (graphABC.items.filter fun it => (readyBase graphABC [] [baseA, baseC] it).isSome).map (·.id) =
       ["A", "C"] ∧
-    (readyAndChooseOnCommonBase graphABC [] [baseA, baseC] [] ["A"] ["A", "B", "C"]).map (·.1.id) =
+    (readyAndChooseOnCommonBase graphABC [] [baseA, baseC] openFacts ["A"] ["A", "B", "C"]).map (·.1.id) =
       some "C" :=
   ⟨rfl, rfl⟩
 
@@ -160,7 +179,7 @@ theorem counterexample_issue_01_actual_landing_ancestry_is_required :
 theorem counterexample_issue_02_evidence_is_bound_to_exact_task :
     let oldEvidence := { landedA with itemKey := { landedA.itemKey with revision := "revision-old" } }
     readyBase graphABC [oldEvidence] [baseBWithA] itemB = none ∧
-    readyBase graphABC [{ landedA with operationId := "operation-old" }] [baseBWithA] itemB = none ∧
+    readyBase graphABC [{ landedA with operation := { opA with item := "B" } }] [baseBWithA] itemB = none ∧
     readyBase graphABC [{ landedA with specSha256 := "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" }]
       [baseBWithA] itemB = none :=
   ⟨rfl, rfl, rfl⟩
@@ -178,9 +197,9 @@ theorem concrete_cycle_refused :
                           requiredLandingDest := itemA.landingDest,
                           requiredBaseRef := itemA.requiredBaseRef }] } = false := rfl
 
-theorem duplicate_operation_id_refused :
-    validateGraph { graphABC with items := [itemA, { itemB with operationId := itemA.operationId }, itemC] } =
-      .error (.duplicateOperationId itemA.operationId) := rfl
+theorem duplicate_item_key_refused :
+    validateGraph { graphABC with items := [itemA, { itemB with key := itemA.key }, itemC] } =
+      .error (.duplicateItemKey "B") := rfl
 
 /-- The accepted graph witness is acyclic according to the kernel's computed cycle gate. -/
 theorem accepted_graph_passes_cycle_gate :
@@ -212,20 +231,15 @@ def claimA7 : ExistingClaim := {
   graphRevision := graphABC.graphRevision
   holderId := holder7.holderId
   holderGen := holder7.generation
-  operation := {
-    assignment := graphABC.planDigest
-    item := "A"
-    itemRevision := itemA.key.revision
-    role := .coder
-    runningNumber := 1
-  }
+  operation := opA
+  ended := false
 }
 
 def claimInputA8 : ClaimInput := {
   graph := graphABC
   evidences := []
   resolvedBases := [baseA]
-  completionFacts := []
+  completionFacts := openFacts
   permittedIds := ["A", "C"]
   existingClaims := [claimA7]
   itemId := "A"
@@ -237,14 +251,13 @@ def claimInputA8 : ClaimInput := {
   eventId := "event-claim-A-2"
   eventSeq := 2
   lastEventSeq := 1
-  operationId := itemA.operationId
   operation := claimA7.operation
 }
 
 /-- Review point 3: newer active attested generation takes over atomically, same operation id. -/
 theorem counterexample_issue_03_new_generation_takes_over_same_operation :
     let d := decideClaim claimInputA8
-    d.granted = true ∧ d.takeoverApplied = true ∧ d.operationId = itemA.operationId :=
+    d.granted = true ∧ d.takeoverApplied = true ∧ d.operationId = operationId opA :=
   ⟨rfl, rfl, rfl⟩
 
 theorem old_generation_cannot_claim_after_takeover :
@@ -355,14 +368,13 @@ def dispatchA : DispatchInput := {
   evidences := []
   resolvedBases := [baseA]
   resolvedBase := baseA
-  completionFacts := []
+  completionFacts := openFacts
   permittedIds := ["A", "B", "C"]
   existingClaim := some claimA8
   existingOrder := none
   lastLookup := .notAsked
   itemId := "A"
   operation := claimA7.operation
-  operationId := itemA.operationId
   idempotencyKey := "idempotency-A"
   specSha256 := itemA.specSha256
   authorityId := "authority-1"
@@ -379,7 +391,6 @@ def dispatchA : DispatchInput := {
 
 def savedOrderA : SavedOrder := {
   operation := claimA7.operation
-  operationId := itemA.operationId
   idempotencyKey := "idempotency-A"
   itemId := "A"
   itemKey := itemA.key
@@ -402,13 +413,8 @@ def claimB8 : ExistingClaim := {
   graphRevision := graphABC.graphRevision
   holderId := holder8.holderId
   holderGen := holder8.generation
-  operation := {
-    assignment := graphABC.planDigest
-    item := "B"
-    itemRevision := itemB.key.revision
-    role := .coder
-    runningNumber := 1
-  }
+  operation := opB
+  ended := false
 }
 
 def dispatchBOnOldBase : DispatchInput := {
@@ -421,7 +427,6 @@ def dispatchBOnOldBase : DispatchInput := {
   existingClaim := some claimB8
   itemId := "B"
   operation := claimB8.operation
-  operationId := itemB.operationId
   idempotencyKey := "idempotency-B"
   specSha256 := itemB.specSha256
 }
@@ -444,7 +449,7 @@ theorem counterexample_issue_06_mandate_must_bind_task_and_clock :
 
 /-- Review point 7: same key with another operation/item/content conflicts. -/
 theorem counterexample_issue_07_replay_binds_operation_and_content :
-    let wrong := { savedOrderA with operationId := "operation-old" }
+    let wrong := { savedOrderA with operation := { opA with runningNumber := 2 } }
     (decideOrderDispatch { dispatchA with existingOrder := some wrong }).errorCode = "operation_content_conflict" ∧
     (decideOrderDispatch { dispatchA with existingOrder := some { savedOrderA with itemKey := itemB.key } }).errorCode =
       "operation_content_conflict" :=
@@ -476,7 +481,7 @@ theorem counterexample_D_confirmed_absent_retries_same_key_only_when_allowed :
     let unknown := decideOrderDispatch unknownInput
     let resend := decideOrderDispatch resendInput
     unknown.nextStep = .lookupByKey ∧ unknown.emitOrder = false ∧
-      resend.nextStep = .sendSameKey ∧ resend.operationId = savedOrderA.operationId :=
+      resend.nextStep = .sendSameKey ∧ resend.operationId = operationId savedOrderA.operation :=
   ⟨rfl, rfl, rfl, rfl⟩
 
 theorem crashed_admitted_order_is_idempotent :
@@ -539,7 +544,7 @@ def ackInput : DeliveryAckInput := {
 
 def receiptA : ReceiptBinding := {
   receiptId := "receipt-A"
-  operationId := itemA.operationId
+  operation := opA
   itemId := itemA.id
   workId := "work-A"
   resultId := "result-A"
@@ -547,7 +552,7 @@ def receiptA : ReceiptBinding := {
 
 def savedResultA : SavedResult := {
   receiptId := "receipt-A"
-  operationId := itemA.operationId
+  operation := opA
   itemId := itemA.id
   workId := "work-A"
   resultId := "result-A"
@@ -560,7 +565,7 @@ def resultA : ResultAckInput := {
   holder := holder8
   activeHolder := active8
   nowEpochS := 1000
-  operationId := itemA.operationId
+  operation := opA
   receiptId := "receipt-A"
   itemId := "A"
   workId := "work-A"
@@ -624,7 +629,7 @@ theorem recovery_acks_with_stored_proof_fact_when_new_check_is_unavailable :
 
 /-- Review point 7: receipt/result key bindings cannot be substituted. -/
 theorem counterexample_issue_07_result_and_receipt_must_match_operation_work_and_result :
-    (decideResultAndAck { resultA with receipt := { receiptA with operationId := "operation-old" } }).errorCode =
+    (decideResultAndAck { resultA with receipt := { receiptA with operation := { opA with runningNumber := 2 } } }).errorCode =
       "receipt_binding_mismatch" ∧
     (decideResultAndAck { resultA with existingResult := some { savedResultA with resultDigest := "0" } }).errorCode =
       "result_content_conflict" :=
@@ -634,7 +639,7 @@ def openDispatchDuty : Duty := {
   dutyId := "duty-dispatch-A"
   kind := .dispatchOrder
   itemId := "A"
-  operationId := itemA.operationId
+  operation := opA
   status := .openDuty
 }
 

@@ -71,6 +71,7 @@ structure ExistingClaim where
   holderId : String
   holderGen : Nat
   operation : OperationKey
+  ended : Bool
   deriving DecidableEq, Repr
 
 structure ClaimInput where
@@ -89,7 +90,6 @@ structure ClaimInput where
   eventId : String
   eventSeq : Nat
   lastEventSeq : Nat
-  operationId : String
   operation : OperationKey
   deriving DecidableEq, Repr
 
@@ -118,7 +118,7 @@ def permitClaim (inp : ClaimInput) (takeover : Bool) : ClaimDecision :=
   , takeoverApplied := takeover
   , errorCode := ""
   , itemId := inp.itemId
-  , operationId := inp.operationId
+  , operationId := operationId inp.operation
   , graphRevision := inp.graph.graphRevision
   , eventId := inp.eventId
   }
@@ -131,8 +131,6 @@ def decideClaim (inp : ClaimInput) : ClaimDecision :=
     refuseClaim "missing_event_id"
   else if inp.eventSeq <= inp.lastEventSeq then
     refuseClaim "non_monotonic_event_sequence"
-  else if inp.operationId.isEmpty then
-    refuseClaim "missing_operation_id"
   else
     match checkHolder inp.holder inp.activeHolder inp.nowEpochS with
     | .error code => refuseClaim code
@@ -148,8 +146,8 @@ def decideClaim (inp : ClaimInput) : ClaimDecision :=
               match findItem inp.graph.items inp.itemId with
               | none => refuseClaim "unknown_item"
               | some it =>
-                  if inp.operation.item != it.id || inp.operation.itemRevision != it.key.revision ||
-                      !inp.operation.role.writes then
+                  if inp.operation.assignment != inp.graph.assignment ||
+                      inp.operation.item != it.id || inp.operation.itemRevision != it.key.revision then
                     refuseClaim "operation_mismatch"
                   else if !inp.permittedIds.contains it.id then
                     refuseClaim "choice_not_permitted"
@@ -168,7 +166,14 @@ def decideClaim (inp : ClaimInput) : ClaimDecision :=
                         else if old.planDigest != inp.graph.planDigest || old.graphRevision != inp.graph.graphRevision then
                           refuseClaim "claim_plan_conflict"
                         else if old.operation != inp.operation then
-                          refuseClaim "claim_operation_conflict"
+                          if !old.ended || inp.operation.runningNumber !=
+                              (if old.operation.role == inp.operation.role then old.operation.runningNumber + 1 else 1) then
+                            refuseClaim "claim_operation_conflict"
+                          else if (bindClaim inp.graph inp.evidences inp.resolvedBases inp.completionFacts it
+                              inp.operation inp.holder.holderId inp.holder.generation).isNone then
+                            refuseClaim "item_not_ready"
+                          else
+                            permitClaim inp false
                         else if old.holderGen < inp.holder.generation then
                           if (bindClaim inp.graph inp.evidences inp.resolvedBases inp.completionFacts it
                               inp.operation inp.holder.holderId inp.holder.generation).isNone then
@@ -183,7 +188,6 @@ def decideClaim (inp : ClaimInput) : ClaimDecision :=
 
 structure SavedOrder where
   operation : OperationKey
-  operationId : String
   idempotencyKey : String
   itemId : String
   itemKey : ItemKey
@@ -207,7 +211,6 @@ structure DispatchInput where
   lastLookup : LastLookup
   itemId : String
   operation : OperationKey
-  operationId : String
   idempotencyKey : String
   specSha256 : String
   authorityId : String
@@ -244,7 +247,6 @@ def refuseDispatch (code : String) : DispatchDecision :=
 
 def orderIdentityMatches (inp : DispatchInput) (it : GovItem) (ord : SavedOrder) : Bool :=
   ord.operation == inp.operation &&
-  ord.operationId == inp.operationId &&
   ord.idempotencyKey == inp.idempotencyKey &&
   ord.itemId == inp.itemId &&
   ord.itemKey == it.key &&
@@ -288,12 +290,13 @@ def freshDispatchCheck (inp : DispatchInput) (it : GovItem) (cl : ExistingClaim)
     .error "resolved_base_mismatch"
   else if !(inp.resolvedBases.contains inp.resolvedBase) then
     .error "resolved_base_not_attested"
-  else if inp.operation.item != it.id || inp.operation.itemRevision != it.key.revision ||
-      !inp.operation.role.writes || it.specSha256 != inp.specSha256 then
+  else if inp.operation.assignment != inp.graph.assignment ||
+      inp.operation.item != it.id || inp.operation.itemRevision != it.key.revision ||
+      it.specSha256 != inp.specSha256 then
     .error "spec_or_operation_mismatch"
   else if (terminalIdsFromFacts inp.graph inp.completionFacts).contains it.id then
     .error "already_terminal"
-  else if !commonBaseMatchesItem inp.graph inp.evidences it inp.resolvedBase then
+  else if !commonBaseMatchesFacts inp.graph inp.completionFacts it inp.resolvedBase then
     .error "predecessor_not_landed"
   else
     match bindClaim inp.graph inp.evidences inp.resolvedBases inp.completionFacts it inp.operation
@@ -311,7 +314,7 @@ def lookupExistingOrder (ord : SavedOrder) (code : String := "lookup_required") 
   , idempotentReplay := false
   , nextStep := .lookupByKey
   , errorCode := code
-  , operationId := ord.operationId
+  , operationId := operationId ord.operation
   , workId := ""
   , resolvedBase := some ord.resolvedBase
   }
@@ -321,13 +324,13 @@ def sendExistingOrder (ord : SavedOrder) : DispatchDecision :=
   , idempotentReplay := false
   , nextStep := .sendSameKey
   , errorCode := ""
-  , operationId := ord.operationId
+  , operationId := operationId ord.operation
   , workId := ""
   , resolvedBase := some ord.resolvedBase
   }
 
 def decideOrderDispatch (inp : DispatchInput) : DispatchDecision :=
-  if inp.operationId.isEmpty || inp.idempotencyKey.isEmpty || inp.specSha256.isEmpty then
+  if inp.idempotencyKey.isEmpty || inp.specSha256.isEmpty then
     refuseDispatch "missing_operation_fields"
   else
     match checkHolder inp.holder inp.activeHolder inp.nowEpochS with
@@ -356,7 +359,7 @@ def decideOrderDispatch (inp : DispatchInput) : DispatchDecision :=
                           , idempotentReplay := true
                           , nextStep := .none
                           , errorCode := ""
-                          , operationId := ord.operationId
+                          , operationId := operationId ord.operation
                           , workId := admission.workId
                           , resolvedBase := some ord.resolvedBase
                           }
@@ -384,7 +387,7 @@ def decideOrderDispatch (inp : DispatchInput) : DispatchDecision :=
                           , idempotentReplay := false
                           , nextStep := .surfaceRejectedOrder
                           , errorCode := "invalid_state_transition"
-                          , operationId := ord.operationId
+                          , operationId := operationId ord.operation
                           , workId := ord.workId
                           , resolvedBase := some ord.resolvedBase
                           }
@@ -399,7 +402,7 @@ def decideOrderDispatch (inp : DispatchInput) : DispatchDecision :=
                             , idempotentReplay := false
                             , nextStep := .sendSameKey
                             , errorCode := ""
-                            , operationId := inp.operationId
+                            , operationId := operationId inp.operation
                             , workId := ""
                             , resolvedBase := some inp.resolvedBase
                             }
@@ -423,7 +426,7 @@ def ResultEndState.word : ResultEndState → String
 
 structure ReceiptBinding where
   receiptId : String
-  operationId : String
+  operation : OperationKey
   itemId : String
   workId : String
   resultId : String
@@ -431,7 +434,7 @@ structure ReceiptBinding where
 
 structure SavedResult where
   receiptId : String
-  operationId : String
+  operation : OperationKey
   itemId : String
   workId : String
   resultId : String
@@ -444,7 +447,7 @@ structure ResultAckInput where
   holder : HolderState
   activeHolder : ActiveHolder
   nowEpochS : Nat
-  operationId : String
+  operation : OperationKey
   receiptId : String
   itemId : String
   workId : String
@@ -486,7 +489,7 @@ def completionBindingValid (inp : ResultAckInput) : Bool :=
 
 def resultIdentityMatches (inp : ResultAckInput) (res : SavedResult) : Bool :=
   res.receiptId == inp.receiptId &&
-  res.operationId == inp.operationId &&
+  res.operation == inp.operation &&
   res.itemId == inp.itemId &&
   res.workId == inp.workId &&
   res.resultId == inp.resultId &&
@@ -495,20 +498,21 @@ def resultIdentityMatches (inp : ResultAckInput) (res : SavedResult) : Bool :=
 
 def receiptBound (inp : ResultAckInput) : Bool :=
   inp.receipt.receiptId == inp.receiptId &&
-  inp.receipt.operationId == inp.operationId &&
+  inp.receipt.operation == inp.operation &&
   inp.receipt.itemId == inp.itemId &&
   inp.receipt.workId == inp.workId &&
   inp.receipt.resultId == inp.resultId &&
   inp.ackInput.receiptWorkId == inp.workId &&
   inp.ackInput.receiptResultId == inp.resultId &&
-  inp.savedOrder.operationId == inp.operationId &&
+  inp.savedOrder.operation == inp.operation &&
   inp.savedOrder.itemId == inp.itemId &&
   inp.savedOrder.specSha256 == inp.specSha256 &&
   inp.savedOrder.workId == inp.workId &&
   inp.savedOrder.submissionState == .admitted
 
 def decideResultAndAck (inp : ResultAckInput) : ResultAckDecision :=
-  if inp.operationId.isEmpty || inp.receiptId.isEmpty || inp.itemId.isEmpty ||
+  if inp.operation.item.isEmpty || inp.operation.assignment.isEmpty ||
+      inp.receiptId.isEmpty || inp.itemId.isEmpty ||
       inp.workId.isEmpty || inp.resultId.isEmpty || inp.resultDigest.isEmpty then
     refuseResultAck "missing_result_identity" inp.ackInput.lastAckedSeq
   else
@@ -571,7 +575,7 @@ structure Duty where
   dutyId : String
   kind : DutyKind
   itemId : String
-  operationId : String
+  operation : OperationKey
   status : DutyStatus
   deriving DecidableEq, Repr
 

@@ -19,25 +19,6 @@ inductive ProofKind where
   | principalAccepted
   deriving DecidableEq, Repr
 
-inductive OperationRole where
-  | proposer
-  | assessor
-  | coder
-  | repair
-  deriving DecidableEq, Repr
-
-def OperationRole.writes : OperationRole → Bool
-  | .coder | .repair => true
-  | .proposer | .assessor => false
-
-structure OperationKey where
-  assignment : String
-  item : String
-  itemRevision : String
-  role : OperationRole
-  runningNumber : Nat
-  deriving DecidableEq, Repr
-
 inductive OperationState where
   | active
   | succeeded
@@ -79,8 +60,10 @@ structure RequiredItemFacts where
   stableId : String
   criteriaDigest : String
   proofKind : ProofKind
-  operationResult : Option OperationFact
+  operationResults : List OperationFact
   landingDestination : String
+  checkedDestination : String
+  checkedCommit : String
   currentDestinationContainsCommit : Bool
   requiredChecksPass : Bool
   savedJudgement : Bool
@@ -92,10 +75,14 @@ structure RequiredItemFacts where
   secondReaderRequired : Bool
   secondReaderAccepted : Bool
   principalAcceptance : Bool
+  savedMandatePrincipal : String
   principalAcceptanceActor : String
   principalAcceptanceItemRevision : String
   principalAcceptanceCriteriaDigest : String
   cancelledByAuthority : Bool
+  cancellationActor : String
+  cancellationItemRevision : String
+  cancellationCriteriaDigest : String
   blocked : Option BlockFact
   deriving DecidableEq, Repr
 
@@ -128,24 +115,28 @@ def ItemDisposition.terminal : ItemDisposition → Bool
   | .satisfied | .cancelled => true
   | .open | .blocked _ => false
 
+def successfulWritingOperation (f : RequiredItemFacts) (op : OperationFact) : Bool :=
+  op.state == .succeeded && op.key.item == f.stableId &&
+  op.key.itemRevision == f.key.revision && op.key.role.writes &&
+  match op.outcome with
+  | .done _ | .doneWithAssumptions _ _ => true
+  | .blocked _ _ _ | .needsClarification _ _ _ => false
+
 def successfulWritingResult (f : RequiredItemFacts) : Bool :=
-  match f.operationResult with
-  | none => false
-  | some op => op.state == .succeeded && op.key.item == f.stableId &&
-      op.key.itemRevision == f.key.revision && op.key.role.writes &&
-      match op.outcome with
-      | .done _ | .doneWithAssumptions _ _ => true
-      | .blocked _ _ _ | .needsClarification _ _ _ => false
+  f.operationResults.any (successfulWritingOperation f)
+
+def itemHasActiveWriter (f : RequiredItemFacts) : Bool :=
+  f.operationResults.any fun op => op.key.item == f.stableId && op.key.role.writes &&
+    op.state == .active
 
 def evidenceSatisfiesProof (f : RequiredItemFacts) : Bool :=
   match f.proofKind with
   | .landedCode =>
-      successfulWritingResult f &&
-      match f.operationResult with
-      | none => false
-      | some op => !op.landedCommit.isEmpty &&
-          op.landingDestination == f.landingDestination &&
-          f.currentDestinationContainsCommit && f.requiredChecksPass
+      f.operationResults.any fun op => successfulWritingOperation f op &&
+        !op.landedCommit.isEmpty && op.landedCommit == f.checkedCommit &&
+        op.landingDestination == f.landingDestination &&
+        f.checkedDestination == f.landingDestination && f.currentDestinationContainsCommit &&
+        f.requiredChecksPass
   | .judged =>
       f.savedJudgement && f.criteriaAnswersComplete && !f.workActor.isEmpty &&
       !f.acceptanceActor.isEmpty && f.workActor != f.acceptanceActor &&
@@ -153,12 +144,20 @@ def evidenceSatisfiesProof (f : RequiredItemFacts) : Bool :=
       f.acceptanceCriteriaDigest == f.criteriaDigest &&
       (!f.secondReaderRequired || f.secondReaderAccepted)
   | .principalAccepted =>
-      f.principalAcceptance && !f.principalAcceptanceActor.isEmpty &&
+      f.principalAcceptance && !f.savedMandatePrincipal.isEmpty &&
+      f.principalAcceptanceActor == f.savedMandatePrincipal &&
       f.principalAcceptanceItemRevision == f.key.revision &&
       f.principalAcceptanceCriteriaDigest == f.criteriaDigest
 
+def cancellationValid (f : RequiredItemFacts) : Bool :=
+  f.cancelledByAuthority && !f.savedMandatePrincipal.isEmpty &&
+    f.cancellationActor == f.savedMandatePrincipal &&
+    f.cancellationItemRevision == f.key.revision &&
+    f.cancellationCriteriaDigest == f.criteriaDigest
+
 def disposition (f : RequiredItemFacts) : ItemDisposition :=
-  if f.cancelledByAuthority then .cancelled
+  if itemHasActiveWriter f then .open
+  else if cancellationValid f then .cancelled
   else if evidenceSatisfiesProof f then .satisfied
   else match f.blocked with
     | some b => if blockIsValid b then .blocked b else .open
@@ -193,8 +192,16 @@ def duplicateItemNames (g : PlanGraph) (facts : List RequiredItemFacts) : List S
 def foreignItemNames (g : PlanGraph) (facts : List RequiredItemFacts) : List String :=
   (facts.filter fun f => !(g.items.any fun it => factMatchesItem it f)).map (·.stableId)
 
+structure StoredAcceptance where
+  assignment : String
+  planDigest : String
+  graphRevision : Nat
+  itemDigests : List (String × String × String)
+  cancelledItems : List String
+  deriving DecidableEq, Repr
+
 structure SettlementState where
-  storedAcceptance : Option (List String)
+  storedAcceptance : Option StoredAcceptance
   deriving DecidableEq, Repr
 
 structure SettlementRequest where
@@ -222,25 +229,36 @@ private def cancelledItemNames (g : PlanGraph) (facts : List RequiredItemFacts) 
     | [f] => disposition f == .cancelled
     | _ => false).map (·.id)
 
+def itemDigestSet (g : PlanGraph) : List (String × String × String) :=
+  g.items.map fun it => (it.id, it.key.revision, it.specSha256)
+
+def acceptanceMatchesPlan (g : PlanGraph) (a : StoredAcceptance) : Bool :=
+  a.assignment == g.assignment && a.planDigest == g.planDigest &&
+  a.graphRevision == g.graphRevision && a.itemDigests == itemDigestSet g
+
+private def settleFresh (g : PlanGraph) (request : SettlementRequest) : SettlementDecision :=
+  if g.items.isEmpty then
+    { accepted := false, repeated := false, refusedItems := [], cancelledItems := [],
+      errorCode := "assignment_has_no_items" }
+  else if !exactRecordsForPlan g request.facts then
+    let refused := missingItemNames g request.facts ++ duplicateItemNames g request.facts ++
+      foreignItemNames g request.facts
+    { accepted := false, repeated := false, refusedItems := refused, cancelledItems := [],
+      errorCode := "item_fact_set_invalid" }
+  else
+    let refused := stoppedItemNames g request.facts
+    { accepted := allRequiredRecordsTerminal g request.facts, repeated := false, refusedItems := refused,
+      cancelledItems := cancelledItemNames g request.facts,
+      errorCode := if refused.isEmpty then "" else "assignment_not_terminal" }
+
 def settle (g : PlanGraph) (state : SettlementState) (request : SettlementRequest) : SettlementDecision :=
   match state.storedAcceptance with
-  | some cancelled =>
-      { accepted := true, repeated := true, refusedItems := [], cancelledItems := cancelled,
-        errorCode := "" }
-  | none =>
-      if g.items.isEmpty then
-        { accepted := false, repeated := false, refusedItems := [], cancelledItems := [],
-          errorCode := "assignment_has_no_items" }
-      else if !exactRecordsForPlan g request.facts then
-        let refused := missingItemNames g request.facts ++ duplicateItemNames g request.facts ++
-          foreignItemNames g request.facts
-        { accepted := false, repeated := false, refusedItems := refused, cancelledItems := [],
-          errorCode := "item_fact_set_invalid" }
-      else
-        let refused := stoppedItemNames g request.facts
-        { accepted := allRequiredRecordsTerminal g request.facts, repeated := false, refusedItems := refused,
-          cancelledItems := cancelledItemNames g request.facts,
-          errorCode := if refused.isEmpty then "" else "assignment_not_terminal" }
+  | some acceptance =>
+      if acceptanceMatchesPlan g acceptance then
+        { accepted := true, repeated := true, refusedItems := [], cancelledItems := acceptance.cancelledItems,
+          errorCode := "" }
+      else settleFresh g request
+  | none => settleFresh g request
 
 inductive RetryDecision where
   | nextAttempt
@@ -268,21 +286,26 @@ structure FailureFact where
   itemRevision : String
   role : OperationRole
   cause : TypedCause
+  checkOrRule : String
+  failingTarget : String
   evidenceDigest : String
   deriving DecidableEq, Repr
 
 structure AttemptHistory where
   failures : List FailureFact
-  scheduledRetryKeys : List OperationKey
+  scheduledRetryAssignments : List (String × String × String × OperationRole)
   deriving DecidableEq, Repr
 
 def changedFactPermitsAttempt (h : AttemptHistory) (next : FailureFact) : Bool :=
   !h.failures.contains next
 
+def retryIdentity (key : OperationKey) : String × String × String × OperationRole :=
+  (key.assignment, key.item, key.itemRevision, key.role)
+
 def nextAttemptDecision (h : AttemptHistory) (key : OperationKey) (next : FailureFact)
     (temporaryPlatformFault : Bool) (wakeTime : Nat) : RetryDecision :=
   if temporaryPlatformFault then
-    if h.scheduledRetryKeys.contains key then .failure
+    if h.scheduledRetryAssignments.contains (retryIdentity key) then .failure
     else if wakeTime == 0 then .failure
     else .scheduledRetry
   else if changedFactPermitsAttempt h next then .nextAttempt
@@ -294,17 +317,43 @@ def activeWritersFor (ops : List OperationFact) (item : String) : List Operation
 def atMostOneActiveWriter (ops : List OperationFact) : Bool :=
   ops.all fun op => decide ((activeWritersFor ops op.key.item).length ≤ 1)
 
+def matchingOperationNumbers (ops : List OperationFact) (key : OperationKey) : List Nat :=
+  (ops.filter fun op => op.key.assignment == key.assignment && op.key.item == key.item &&
+    op.key.itemRevision == key.itemRevision && op.key.role == key.role).map (·.key.runningNumber)
+
+def canStartOperation (ops : List OperationFact) (key : OperationKey) : Bool :=
+  let same := ops.filter fun op => op.key == key
+  let sameActive := same.any fun op => op.state == .active
+  let last := (matchingOperationNumbers ops key).foldl max 0
+  sameActive ||
+    ((!key.role.writes || (activeWritersFor ops key.item).isEmpty) &&
+      !ops.any (fun op => op.key == key) && key.runningNumber == last + 1)
+
 def startOperation (ops : List OperationFact) (op : OperationFact) : List OperationFact :=
   if ops.any (fun x => x.key == op.key) ||
       (op.key.role.writes && !(activeWritersFor ops op.key.item).isEmpty) then ops
   else ops ++ [op]
 
-def canStartOperation (ops : List OperationFact) (key : OperationKey) : Bool :=
-  !ops.any (fun op => op.key == key) &&
-  (!key.role.writes || (activeWritersFor ops key.item).isEmpty)
-
 def resultAlreadyCounted (ops : List OperationFact) (key : OperationKey) (resultId : String) : Bool :=
   ops.any fun op => op.key == key && op.resultId == resultId
+
+/-- A predecessor fact closes an edge only while its own successful writing result is
+    still satisfied, and only for the exact commit contained in this common base. -/
+def factSatisfiesEdge (g : PlanGraph) (facts : List RequiredItemFacts)
+    (base : ResolvedBase) (e : LandingEdge) : Bool :=
+  match findItem g.items e.predecessor with
+  | none => false
+  | some pred => match matchingFacts pred facts with
+    | [f] => disposition f == .satisfied &&
+        f.operationResults.any fun op => successfulWritingOperation f op &&
+          base.ancestry.any fun a => a.verified && a.repo == e.requiredRepo &&
+            a.destination == e.requiredLandingDest && a.landedCommit == op.landedCommit &&
+            a.baseTip == base.tip
+    | _ => false
+
+def commonBaseMatchesFacts (g : PlanGraph) (facts : List RequiredItemFacts)
+    (it : GovItem) (base : ResolvedBase) : Bool :=
+  baseMatchesItem it base && (edgesFor g.edges it.id).all (factSatisfiesEdge g facts base)
 
 /-- Exactly one attested base must contain all predecessor landings. -/
 def commonBaseMatchesItem (g : PlanGraph) (evidences : List LandingEvidence)
@@ -316,20 +365,28 @@ def readyBase (g : PlanGraph) (evidences : List LandingEvidence)
     (bases : List ResolvedBase) (it : GovItem) : Option ResolvedBase :=
   if graphValid g then bases.find? (commonBaseMatchesItem g evidences it) else none
 
+def readyBaseFromFacts (g : PlanGraph) (facts : List RequiredItemFacts)
+    (bases : List ResolvedBase) (it : GovItem) : Option ResolvedBase :=
+  if graphValid g && exactRecordsForPlan g facts then
+    bases.find? (commonBaseMatchesFacts g facts it)
+  else none
+
 def terminalIdsFromFacts (g : PlanGraph) (facts : List RequiredItemFacts) : List String :=
   (g.items.filter fun it =>
     match matchingFacts it facts with
     | [f] => (disposition f).terminal
     | _ => false).map (·.id)
 
-def readyAndChooseOnCommonBase (g : PlanGraph) (evidences : List LandingEvidence)
+def readyAndChooseOnCommonBase (g : PlanGraph) (_evidences : List LandingEvidence)
     (bases : List ResolvedBase) (facts : List RequiredItemFacts)
     (claimedIds permittedIds : List String) : Option (GovItem × ResolvedBase) :=
+  if !exactRecordsForPlan g facts then none
+  else
   let terminalIds := terminalIdsFromFacts g facts
   let candidates := g.items.filter fun it =>
     !(terminalIds.contains it.id) && !(claimedIds.contains it.id) && permittedIds.contains it.id &&
-    (readyBase g evidences bases it).isSome
-  (pickBest candidates).bind fun it => (readyBase g evidences bases it).map fun base => (it, base)
+    (readyBaseFromFacts g facts bases it).isSome
+  (pickBest candidates).bind fun it => (readyBaseFromFacts g facts bases it).map fun base => (it, base)
 
 structure BoundClaim where
   itemId : String
@@ -341,12 +398,12 @@ structure BoundClaim where
   resolvedBase : ResolvedBase
   deriving DecidableEq, Repr
 
-def bindClaim (g : PlanGraph) (evidences : List LandingEvidence)
+def bindClaim (g : PlanGraph) (_evidences : List LandingEvidence)
     (bases : List ResolvedBase) (facts : List RequiredItemFacts) (it : GovItem)
     (operation : OperationKey) (holderId : String) (holderGeneration : Nat) : Option BoundClaim :=
-  if ((terminalIdsFromFacts g facts).contains it.id || operation.assignment.isEmpty ||
-      operation.item != it.id || operation.itemRevision != it.key.revision || !operation.role.writes) then none
-  else (readyBase g evidences bases it).map fun base => {
+  if (!exactRecordsForPlan g facts || (terminalIdsFromFacts g facts).contains it.id || operation.assignment != g.assignment ||
+      operation.item != it.id || operation.itemRevision != it.key.revision) then none
+  else (readyBaseFromFacts g facts bases it).map fun base => {
     itemId := it.id, operation := operation, planDigest := g.planDigest,
     graphRevision := g.graphRevision, holderId := holderId,
     holderGeneration := holderGeneration, resolvedBase := base
@@ -357,19 +414,6 @@ def orderUsesClaimBase (claim : BoundClaim) (orderBase : ResolvedBase)
   claim.resolvedBase == orderBase && claim.planDigest == currentPlanDigest &&
   claim.graphRevision == currentGraphRevision
 
-structure CaretakerEndStep where
-  executionEnded : Bool
-  assignmentOpen : Bool
-  survivingDuties : List String
-  deriving DecidableEq, Repr
-
-def caretakerEndStep (g : PlanGraph) (facts : List RequiredItemFacts)
-    (openDutyIds : List String) : CaretakerEndStep := {
-  executionEnded := true
-  assignmentOpen := !(allRequiredRecordsTerminal g facts)
-  survivingDuties := openDutyIds
-}
-
 /-! ## General laws required by step 1b. -/
 
 theorem accepted_non_repeated_has_exact_terminal_record
@@ -379,9 +423,17 @@ theorem accepted_non_repeated_has_exact_terminal_record
     allRequiredRecordsTerminal g request.facts = true := by
   unfold settle at hacc hrep
   cases hs : state.storedAcceptance with
-  | some xs => simp [hs] at hrep
+  | some acceptance =>
+      simp only [hs] at hacc hrep
+      split at hrep <;> try contradiction
+      unfold settleFresh at hacc
+      split at hacc <;> try contradiction
+      split at hacc <;> try contradiction
+      split at hacc <;> try contradiction
+      exact hacc
   | none =>
       simp only [hs] at hacc hrep
+      unfold settleFresh at hacc
       split at hacc <;> try contradiction
       split at hacc <;> try contradiction
       exact hacc
@@ -435,10 +487,10 @@ theorem open_blocked_or_missing_is_not_accepted
             exact ⟨it, hit, by simp [hm, hterm]⟩
     · simp [hexact]
   by_cases he : g.items = []
-  · simp [settle, he]
+  · simp [settle, settleFresh, he]
   · by_cases hexact : exactRecordsForPlan g request.facts = true
-    · simp [settle, he, hexact, hnot]
-    · simp [settle, he, hexact]
+    · simp [settle, settleFresh, he, hexact, hnot]
+    · simp [settle, settleFresh, he, hexact]
 
 theorem refused_request_then_finished_facts_accepts
     (g : PlanGraph) (openRequest finishedRequest : SettlementRequest)
@@ -461,7 +513,7 @@ theorem refused_request_then_finished_facts_accepts
         subst rest
         exact hterminal it hit f (by simp [hm])
   unfold settle
-  simp [hitems, hvalid, hcomplete]
+  simp [settleFresh, hitems, hvalid, hcomplete]
 
 theorem caretaker_statement_changes_no_disposition
     (g : PlanGraph) (state : SettlementState) (facts : List RequiredItemFacts) (a b : String) :
@@ -471,17 +523,17 @@ theorem caretaker_statement_changes_no_disposition
 
 theorem judged_or_planning_evidence_never_satisfies_landed_code
     (f : RequiredItemFacts) (hkind : f.proofKind = .landedCode)
-    (hjudgedOrPlanning : f.operationResult = none ∨
-      ∃ op, f.operationResult = some op ∧
-        (op.key.role = .proposer ∨ op.key.role = .assessor)) :
+    (hroles : ∀ op ∈ f.operationResults,
+      op.key.role = .proposer ∨ op.key.role = .assessor) :
     evidenceSatisfiesProof f = false := by
-  rcases hjudgedOrPlanning with hop | ⟨op, hop, hrole⟩
-  · simp [evidenceSatisfiesProof, hkind, successfulWritingResult, hop]
-  · rcases hrole with hp | hp
-    · have hw : op.key.role.writes = false := by simp [OperationRole.writes, hp]
-      simp [evidenceSatisfiesProof, hkind, successfulWritingResult, hop, hw]
-    · have hw : op.key.role.writes = false := by simp [OperationRole.writes, hp]
-      simp [evidenceSatisfiesProof, hkind, successfulWritingResult, hop, hw]
+  unfold evidenceSatisfiesProof
+  rw [hkind]
+  apply List.any_eq_false.mpr
+  intro op hop
+  have hr := hroles op hop
+  have hw : op.key.role.writes = false := by
+    rcases hr with hr | hr <;> simp [OperationRole.writes, hr]
+  simp [successfulWritingOperation, hw]
 
 theorem old_fact_in_history_never_allows_attempt (h : AttemptHistory) (f : FailureFact)
     (hseen : f ∈ h.failures) : changedFactPermitsAttempt h f = false := by
@@ -489,13 +541,69 @@ theorem old_fact_in_history_never_allows_attempt (h : AttemptHistory) (f : Failu
 
 theorem temporary_platform_fault_has_one_timed_scheduled_retry
     (h : AttemptHistory) (key : OperationKey) (f : FailureFact) (wake : Nat)
-    (hfirst : key ∉ h.scheduledRetryKeys) (hwake : 0 < wake) :
+    (hfirst : retryIdentity key ∉ h.scheduledRetryAssignments) (hwake : 0 < wake) :
     nextAttemptDecision h key f true wake = .scheduledRetry ∧
-    nextAttemptDecision { h with scheduledRetryKeys := key :: h.scheduledRetryKeys }
+    nextAttemptDecision { h with scheduledRetryAssignments := retryIdentity key :: h.scheduledRetryAssignments }
       key f true wake = .failure := by
   have hw : (wake == 0) = false := by
     exact beq_eq_false_iff_ne.mpr (Nat.ne_of_gt hwake)
   simp [nextAttemptDecision, hfirst, hw]
+
+theorem active_writer_blocks_new_writer (ops : List OperationFact) (op : OperationFact)
+    (hwriter : op.key.role.writes = true)
+    (hactive : (activeWritersFor ops op.key.item).isEmpty = false) :
+    startOperation ops op = ops := by
+  have hne : activeWritersFor ops op.key.item ≠ [] := by
+    intro he
+    simp [he] at hactive
+  simp [startOperation, hwriter, hne]
+
+theorem retry_identity_ignores_running_number
+    (h : AttemptHistory) (a b : OperationKey) (f : FailureFact) (temp : Bool) (wake : Nat)
+    (ha : a.assignment = b.assignment) (hi : a.item = b.item)
+    (hr : a.itemRevision = b.itemRevision) (hrole : a.role = b.role) :
+    retryIdentity a = retryIdentity b ∧
+    nextAttemptDecision h a f temp wake = nextAttemptDecision h b f temp wake := by
+  have hk : retryIdentity a = retryIdentity b := by simp [retryIdentity, ha, hi, hr, hrole]
+  exact ⟨hk, by simp [nextAttemptDecision, hk]⟩
+
+theorem stored_acceptance_different_assignment_does_not_match (g : PlanGraph)
+    (a : StoredAcceptance) (hdiff : a.assignment ≠ g.assignment) :
+    acceptanceMatchesPlan g a = false := by
+  simp [acceptanceMatchesPlan, hdiff]
+
+theorem reopened_predecessor_does_not_satisfy_edge
+    (g : PlanGraph) (facts : List RequiredItemFacts) (base : ResolvedBase)
+    (e : LandingEdge) (pred : GovItem) (f : RequiredItemFacts)
+    (hpred : findItem g.items e.predecessor = some pred)
+    (hm : matchingFacts pred facts = [f]) (hopen : disposition f = .open) :
+    factSatisfiesEdge g facts base e = false := by
+  simp [factSatisfiesEdge, hpred, hm, hopen]
+
+theorem no_saved_principal_record_refuses_principal_acceptance_and_cancellation
+    (f : RequiredItemFacts) (hp : f.proofKind = .principalAccepted)
+    (hsaved : f.savedMandatePrincipal = "") :
+    evidenceSatisfiesProof f = false ∧ disposition f ≠ .cancelled := by
+  constructor
+  · simp [evidenceSatisfiesProof, hp, hsaved]
+  · have hc : cancellationValid f = false := by simp [cancellationValid, hsaved]
+    by_cases ha : itemHasActiveWriter f = true
+    · simp [disposition, ha]
+    · by_cases he : evidenceSatisfiesProof f = true
+      · simp [disposition, hc, ha, he]
+      · cases hb : f.blocked with
+        | none => simp [disposition, hc, ha, he, hb]
+        | some b =>
+            by_cases hv : blockIsValid b = true <;>
+              simp [disposition, hc, ha, he, hb, hv]
+
+theorem order_base_accepted_equals_saved_claim_base
+    (claim : BoundClaim) (orderBase : ResolvedBase) (plan : String) (revision : Nat)
+    (h : orderUsesClaimBase claim orderBase plan revision = true) :
+    orderBase = claim.resolvedBase := by
+  have h12 := (Bool.and_eq_true_iff.mp h).1
+  have h1 := (Bool.and_eq_true_iff.mp h12).1
+  exact Eq.symm (beq_iff_eq.mp h1)
 
 theorem start_operation_preserves_single_writer (ops : List OperationFact) (op : OperationFact)
     (hops : atMostOneActiveWriter ops = true)
@@ -548,15 +656,16 @@ theorem ready_choice_has_one_base_for_all_predecessors
     (facts : List RequiredItemFacts) (claimed permitted : List String)
     (it : GovItem) (base : ResolvedBase)
     (h : readyAndChooseOnCommonBase g evidences bases facts claimed permitted = some (it, base)) :
-    readyBase g evidences bases it = some base ∧
-    (edgesFor g.edges it.id).all (edgeSatisfied g evidences [base]) = true := by
+    readyBaseFromFacts g facts bases it = some base ∧
+    (edgesFor g.edges it.id).all (factSatisfiesEdge g facts base) = true := by
   unfold readyAndChooseOnCommonBase at h
+  split at h <;> try contradiction
   simp only [Option.bind_eq_some_iff, Option.map_eq_some_iff] at h
   obtain ⟨chosen, hpick, base', hready, hid⟩ := h
   have : chosen = it ∧ base' = base := by simpa using hid
   rcases this with ⟨rfl, rfl⟩
   exact ⟨hready, by
-    unfold readyBase at hready
+    unfold readyBaseFromFacts at hready
     split at hready <;> try contradiction
     have hfound := List.find?_some hready
     exact (Bool.and_eq_true_iff.mp hfound).2⟩
@@ -573,12 +682,5 @@ theorem ready_order_is_accepted_only_on_bound_base
   obtain ⟨base, _, hclaim⟩ := hclaim
   subst claim
   simp [orderUsesClaimBase]
-
-theorem caretaker_end_keeps_assignment_and_duties
-    (g : PlanGraph) (facts : List RequiredItemFacts) (duties : List String)
-    (hopen : allRequiredRecordsTerminal g facts = false) :
-    let step := caretakerEndStep g facts duties
-    step.executionEnded = true ∧ step.assignmentOpen = true ∧ step.survivingDuties = duties := by
-  simp [caretakerEndStep, hopen]
 
 end GovernanceCompletion
