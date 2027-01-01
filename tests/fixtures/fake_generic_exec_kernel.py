@@ -226,6 +226,35 @@ def _handle_admission_step(p):
         if st in ("indeterminate", "transport_queued"):
             return {"next_state": "indeterminate", "action": "remain_indeterminate", "error_code": "ambiguous_dispatch_no_replay", "work_id": "", "allow_new_execution": False}
         return {"next_state": st, "action": "unchanged", "error_code": "", "work_id": wid, "allow_new_execution": False}
+    if ev == "stored_observation":
+        expected_idem = str(p.get("expected_idempotency_key") or "")
+        lookup_status = str(p.get("lookup_status") or "not_requested")
+        lookup_idem = str(p.get("lookup_idempotency_key") or "")
+        lookup_wid = str(p.get("work_id") or "")
+        found_sha = str(p.get("found_spec_sha256") or "")
+        if st == "rejected":
+            code = str(p.get("stored_error_code") or "rejected")
+            return {"next_state": "rejected", "action": "stored_rejected", "error_code": code, "work_id": "", "allow_new_execution": False}
+        if st == "admitted":
+            if not wid:
+                return {"next_state": "admitted", "action": "reject", "error_code": "missing_work_id", "work_id": "", "allow_new_execution": False}
+            return {"next_state": "admitted", "action": "stored_admitted", "error_code": "", "work_id": wid, "allow_new_execution": False}
+        if st == "not_submitted":
+            return {"next_state": "not_submitted", "action": "remain_not_submitted", "error_code": "", "work_id": "", "allow_new_execution": False}
+        if lookup_status == "not_requested":
+            return {"next_state": st, "action": "lookup_required", "error_code": "", "work_id": "", "allow_new_execution": False}
+        if expected_idem and lookup_idem != expected_idem:
+            return {"next_state": "indeterminate", "action": "reject", "error_code": "idempotency_key_mismatch", "work_id": "", "allow_new_execution": False}
+        if lookup_status == "admitted":
+            if not lookup_wid:
+                return {"next_state": "indeterminate", "action": "reject", "error_code": "missing_work_id", "work_id": "", "allow_new_execution": False}
+            if found_sha != sha:
+                return {"next_state": "indeterminate", "action": "reject", "error_code": "spec_digest_mismatch", "work_id": "", "allow_new_execution": False}
+            return {"next_state": "admitted", "action": "recovered_admitted", "error_code": "", "work_id": lookup_wid, "allow_new_execution": False}
+        if lookup_status == "rejected":
+            code = str(p.get("lookup_error_code") or "rejected")
+            return {"next_state": "rejected", "action": "stored_lookup_rejected", "error_code": code, "work_id": "", "allow_new_execution": False}
+        return {"next_state": "indeterminate", "action": "remain_indeterminate", "error_code": "ambiguous_dispatch_no_replay", "work_id": "", "allow_new_execution": False}
     raise ValueError(f"invalid event: {ev}")
 
 

@@ -131,6 +131,7 @@ class TestGenericExecClient(Base):
             "exec.mandate_running_action": ec_kernel.decide_mandate_running_action,
             "exec.owed_duty_step": ec_kernel.decide_owed_duty,
             "exec.bounded_wait_step": ec_kernel.decide_bounded_wait,
+            "exec.caretaker_health_step": ec_kernel.decide_caretaker_health,
         }
         for vec in vectors:
             with self.subTest(vector=vec["id"]):
@@ -161,6 +162,30 @@ class TestGenericExecClient(Base):
             with mock.patch("fleetkit.exec_client.client.read_bytes", side_effect=PermissionError("unreadable")):
                 with self.assertRaises(CodecError):
                     SubmissionStore(good).get("key")
+
+    def test_submission_store_writer_refuses_valid_json_past_capacity_atomically(self):
+        from fleetkit.exec_client import CodecError, SubmissionStore
+
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "submissions.json"
+            store = SubmissionStore(path)
+            below = {"entries": {"key": {
+                "state": "admitted", "spec_sha256": "a", "work_id": "wrk_ok",
+                "valid_json_padding": "",
+            }}}
+            empty_size = len(json.dumps(below, sort_keys=True, indent=2, ensure_ascii=False).encode("utf-8"))
+            below["entries"]["key"]["valid_json_padding"] = "x" * (store._MAX_BYTES - empty_size)
+            self.assertEqual(len(json.dumps(below, sort_keys=True, indent=2, ensure_ascii=False).encode("utf-8")), store._MAX_BYTES)
+            store._save(below)
+            self.assertEqual(store.get("key")["work_id"], "wrk_ok")
+            old_bytes = path.read_bytes()
+            oversized = {"entries": {"key": dict(below["entries"]["key"])}}
+            oversized["entries"]["key"]["valid_json_padding"] += "x"
+            with self.assertRaises(CodecError) as raised:
+                store._save(oversized)
+            self.assertEqual(raised.exception.code, "store_capacity_exceeded")
+            self.assertEqual(path.read_bytes(), old_bytes)
+            self.assertEqual(store.get("key")["work_id"], "wrk_ok")
 
     def test_t1_direct_invented_roles_and_utf8_brief_digests(self):
         # Verify ASCII and Unicode shared brief digest vectors
@@ -338,8 +363,13 @@ class TestGenericExecClient(Base):
         )
         self.assertEqual((r["decision"], r["error_code"]), ("reject", "delegation_forbidden"))
 
-        # 6b. github_api_access widening above missing/read ceiling refused
-        r = ec.admit_workspec(ct_spec, _origin("direct", grant_ceiling=_base_ceiling(github_api_access="read")))
+        # 6b. github_api_access widening above a read ceiling refused (isolate that dimension)
+        github_spec = json.loads(json.dumps(ct_spec))
+        github_spec["authority"]["github_api_access"] = "write"
+        r = ec.admit_workspec(github_spec, _origin("direct", grant_ceiling=_base_ceiling(
+            github_api_access="read",
+            delegation={"allowed": True, "remaining_depth": 10, "remaining_children": 1_000_000},
+        )))
         self.assertEqual((r["decision"], r["error_code"]), ("reject", "authority_widening"))
 
         # 7. Proof requirement downgrade below ceiling floor

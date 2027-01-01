@@ -372,6 +372,9 @@ inductive AdmissionEvent where
   | submitRetry (incomingSpecSha256 : String)
   | lookupConfirmed (workId : String) (foundSpecSha256 : String)
   | lookupAbsentOrUnknown
+  | storedObservation (expectedIdempotencyKey : String) (storedErrorCode : String)
+      (lookupStatus : String) (lookupIdempotencyKey : String) (workId : String)
+      (foundSpecSha256 : String) (lookupErrorCode : String)
   deriving DecidableEq, Repr
 
 structure AdmissionStepInput where
@@ -472,6 +475,35 @@ def decideAdmissionStep (inp : AdmissionStepInput) : AdmissionStepDecision :=
           { nextState := .indeterminate, action := "remain_indeterminate", errorCode := "ambiguous_dispatch_no_replay", workId := "", allowNewExecution := false }
       | other =>
           { nextState := other, action := "unchanged", errorCode := "", workId := inp.storedWorkId, allowNewExecution := false }
+  | .storedObservation expectedIdem storedError lookupStatus lookupIdem wid foundSha lookupError =>
+      match inp.state with
+      | .rejected =>
+          let code := if storedError.isEmpty then "rejected" else storedError
+          { nextState := .rejected, action := "stored_rejected", errorCode := code, workId := "", allowNewExecution := false }
+      | .admitted =>
+          if inp.storedWorkId.isEmpty then
+            { nextState := .admitted, action := "reject", errorCode := "missing_work_id", workId := "", allowNewExecution := false }
+          else
+            { nextState := .admitted, action := "stored_admitted", errorCode := "", workId := inp.storedWorkId, allowNewExecution := false }
+      | .notSubmitted =>
+          { nextState := .notSubmitted, action := "remain_not_submitted", errorCode := "", workId := "", allowNewExecution := false }
+      | .transportQueued | .indeterminate =>
+          if lookupStatus == "not_requested" then
+            { nextState := inp.state, action := "lookup_required", errorCode := "", workId := "", allowNewExecution := false }
+          else if !expectedIdem.isEmpty && lookupIdem != expectedIdem then
+            { nextState := .indeterminate, action := "reject", errorCode := "idempotency_key_mismatch", workId := "", allowNewExecution := false }
+          else if lookupStatus == "admitted" then
+            if wid.isEmpty then
+              { nextState := .indeterminate, action := "reject", errorCode := "missing_work_id", workId := "", allowNewExecution := false }
+            else if foundSha != inp.storedSpecSha256 then
+              { nextState := .indeterminate, action := "reject", errorCode := "spec_digest_mismatch", workId := "", allowNewExecution := false }
+            else
+              { nextState := .admitted, action := "recovered_admitted", errorCode := "", workId := wid, allowNewExecution := false }
+          else if lookupStatus == "rejected" then
+            let code := if lookupError.isEmpty then "rejected" else lookupError
+            { nextState := .rejected, action := "stored_lookup_rejected", errorCode := code, workId := "", allowNewExecution := false }
+          else
+            { nextState := .indeterminate, action := "remain_indeterminate", errorCode := "ambiguous_dispatch_no_replay", workId := "", allowNewExecution := false }
 
 -- ---- 3. Completion & task-proof evaluation (never exit-0 alone) ----
 

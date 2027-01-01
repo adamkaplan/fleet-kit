@@ -2197,6 +2197,11 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
             disk = json.loads((state / "cloud" / "same-name.json").read_text(encoding="utf-8"))
             self.assertEqual(disk["work_id"], "wrk_current")
             self.assertNotEqual(str(disk.get("exec_cancel_state") or ""), "cancelled")
+            saved, reason = self.cf._persist_exec_cancel_state(state, original, "cancelled")
+            self.assertTrue(saved, reason)
+            disk = json.loads((state / "cloud" / "same-name.json").read_text(encoding="utf-8"))
+            self.assertEqual(disk["work_id"], "wrk_current")
+            self.assertEqual(disk["exec_cancel_state"], "cancelled")
             self.cw.remove_record(state, "same-name")
             with self.assertRaises(self.cw.CloudError):
                 self.cw.save_record(state, stale_cancel)

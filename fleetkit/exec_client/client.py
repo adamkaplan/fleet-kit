@@ -69,12 +69,21 @@ def _file_lock(path: Path):
             os.close(fd)
 
 
-def _atomic_write_json(path: Path, data: dict) -> None:
+def _atomic_write_json(path: Path, data: dict, *, max_bytes: int | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    if max_bytes is None:
+        encoded = None
+    else:
+        encoded = json.dumps(data, sort_keys=True, indent=2, ensure_ascii=False).encode("utf-8")
+        if len(encoded) > max_bytes:
+            raise CodecError("store_capacity_exceeded", "submission store capacity exceeded")
     fd, tmp = tempfile.mkstemp(prefix=".exec-", dir=str(path.parent))
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(data, handle, sort_keys=True, indent=2, ensure_ascii=False)
+        with os.fdopen(fd, "wb" if encoded is not None else "w", **({} if encoded is not None else {"encoding": "utf-8"})) as handle:
+            if encoded is not None:
+                handle.write(encoded)
+            else:
+                json.dump(data, handle, sort_keys=True, indent=2, ensure_ascii=False)
             handle.flush()
             os.fsync(handle.fileno())
         os.chmod(tmp, 0o600)
@@ -533,7 +542,7 @@ class SubmissionStore:
         return doc
 
     def _save(self, doc: dict) -> None:
-        _atomic_write_json(self.path, doc)
+        _atomic_write_json(self.path, doc, max_bytes=self._MAX_BYTES)
 
     def get(self, domain_key: str) -> dict | None:
         with _file_lock(self.path):
