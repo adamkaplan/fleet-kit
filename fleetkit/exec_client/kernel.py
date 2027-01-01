@@ -193,6 +193,14 @@ def decide_observe_state(params: dict, binary: str | None = None, expected_sha25
     return dict(res)
 
 
+def decide_poll_obligation(params: dict, binary: str | None = None, expected_sha256: str | None = None) -> dict:
+    """Call compiled Lean `exec.poll_obligation` and validate the response strictly."""
+    res = _call_serialized("exec.poll_obligation", params, binary=binary, expected_sha256=expected_sha256)
+    if set(res.keys()) != {"keep_polling"} or not isinstance(res.get("keep_polling"), bool):
+        raise KernelError("invalid exec.poll_obligation response shape")
+    return dict(res)
+
+
 def decide_artifact_read_auth(params: dict, binary: str | None = None, expected_sha256: str | None = None) -> dict:
     """Call compiled Lean `exec.artifact_read_auth` and validate the response shape strictly."""
     res = _call_serialized("exec.artifact_read_auth", params, binary=binary, expected_sha256=expected_sha256)

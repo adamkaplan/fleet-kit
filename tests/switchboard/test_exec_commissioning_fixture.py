@@ -2424,6 +2424,213 @@ class TestExecCommissioningFixture(Base):
             r_e2e.close()
             _fa.build_exec_transport = orig_bet
 
+    def test_global_polling_off_keeps_linked_objective_until_ack_after_restart(self):
+        """A launched record with a registered objective remains a poll obligation after its
+        coding ACK. A restart delivers one linked failed/successful/unavailable answer exactly
+        once, for the exact landed SHA, before durable ACK-confirmed custody ends polling."""
+        import base64
+        import hashlib
+        import re as _re
+
+        from fleetkit.exec_client import blob_receipt_path, compute_result_id
+        from fleetkit.exec_client import floor_adapter as _fa
+        from fleetkit.exec_client.queue_transport import ExecQueueBlobTransport
+
+        cases = (
+            ("failed", "failed", "objective_failed", False),
+            ("success", "done", "", True),
+            ("unavailable", "indeterminate", "objective_check_could_not_run", False),
+        )
+        for index, (case_name, child_state, child_error, child_satisfied) in enumerate(cases):
+            with self.subTest(case=case_name):
+                state = Path(self._td.name) / ("objective-custody-" + case_name)
+                (state / "cloud").mkdir(parents=True)
+                coding_wid = "wrk_0123456789abcdef01234567"
+                child_wid = "wrk_abcdef0123456789abcdef01"
+                owner = "owner-1"
+                supervisor = "sup-objective-%d" % index
+                idem = "idem-objective-%d" % index
+                landed_sha = ("%040x" % (index + 0xAB1))[-40:]
+                check_sha = hashlib.sha256(("check-" + case_name).encode()).hexdigest()
+                parent_evidence = hashlib.sha256(("parent-" + case_name).encode()).hexdigest()
+                child_evidence = hashlib.sha256(("child-" + case_name).encode()).hexdigest()
+                parent_rid = compute_result_id(coding_wid, 1, "done", parent_evidence)
+                child_rid = compute_result_id(child_wid, 2, child_state, child_evidence)
+                parent_receipt = {
+                    "schema": "workspec.result.v1",
+                    "result_id": parent_rid,
+                    "work_id": coding_wid,
+                    "operation_id": "op-parent-%d" % index,
+                    "idempotency_key": idem,
+                    "origin": "direct",
+                    "owner": owner,
+                    "parent_work_id": "",
+                    "supervisor_id": supervisor,
+                    "supervisor_generation": 1,
+                    "seq": 1,
+                    "terminal_state": "done",
+                    "consumed": True,
+                    "client_label": "plain.v1",
+                    "resolved_rev": landed_sha,
+                    "proof": {
+                        "requirement": "landed_commit",
+                        "satisfied": True,
+                        "evidence_sha256": parent_evidence,
+                        "landed_sha": landed_sha,
+                    },
+                    "artifacts": [],
+                    "error_code": "",
+                    "summary": "coding result landed",
+                }
+                child_receipt = {
+                    "schema": "workspec.result.v1",
+                    "result_id": child_rid,
+                    "work_id": child_wid,
+                    "operation_id": "op-objective-%d" % index,
+                    "idempotency_key": "idem-objective-check-%d" % index,
+                    "origin": "direct",
+                    "owner": owner,
+                    "parent_work_id": coding_wid,
+                    "supervisor_id": supervisor,
+                    "supervisor_generation": 1,
+                    "seq": 2,
+                    "terminal_state": child_state,
+                    "consumed": True,
+                    "client_label": "objective_check.v1",
+                    "resolved_rev": landed_sha,
+                    "proof": {
+                        "requirement": "verify_verdict",
+                        "satisfied": child_satisfied,
+                        "evidence_sha256": child_evidence,
+                        "landed_sha": landed_sha,
+                    },
+                    "artifacts": [],
+                    "error_code": child_error,
+                    "summary": "objective %s for exact landed SHA" % case_name,
+                }
+                record = {
+                    "worker": "w-objective-%s" % case_name,
+                    "backend": "floor",
+                    "exec_transport": "queue",
+                    "exec_owner": owner,
+                    "exec_supervisor_id": supervisor,
+                    "exec_environment": "production",
+                    "exec_idempotency_key": idem,
+                    "exec_objective_check_status": "registered",
+                    "exec_objective_check_sha256": check_sha,
+                    "work_id": coding_wid,
+                    "repo": REPO_NAME,
+                    "reports_to": "requester-1",
+                }
+                record_path = state / "cloud" / (record["worker"] + ".json")
+                record_path.write_text(json.dumps(record), encoding="utf-8")
+
+                p1 = blob_receipt_path(supervisor, 1)
+                p2 = blob_receipt_path(supervisor, 2)
+                available = [p1]
+                cursor = {
+                    "schema": "workspec.cursor.v1",
+                    "supervisor_id": supervisor,
+                    "active_generation": 1,
+                    "last_acked_seq": 0,
+                    "updated_at": "2027-01-01T00:00:00Z",
+                    "updated_epoch_s": 1900000000,
+                }
+                http_calls = []
+
+                def _http(method, url, *, body=None, headers=None, **_kw):
+                    http_calls.append((method, url))
+                    if method == "GET" and "/work/cursors/" in url:
+                        return 200, json.dumps(cursor).encode("utf-8")
+                    if method == "GET" and "comp=list" in url:
+                        names = "".join("<Blob><Name>%s</Name></Blob>" % path for path in available)
+                        return 200, (
+                            '<?xml version="1.0" encoding="utf-8"?><EnumerationResults>'
+                            '<Blobs>%s</Blobs><NextMarker /></EnumerationResults>' % names
+                        ).encode("utf-8")
+                    if method == "GET" and p1 in url:
+                        return 200, json.dumps(parent_receipt).encode("utf-8")
+                    if method == "GET" and p2 in url:
+                        return 200, json.dumps(child_receipt).encode("utf-8")
+                    if method == "POST" and "/messages" in url:
+                        match = _re.search(rb"<MessageText>([^<]+)</MessageText>", body or b"")
+                        message = json.loads(base64.b64decode(match.group(1)).decode("utf-8"))
+                        cursor["last_acked_seq"] = max(cursor["last_acked_seq"], int(message["seq"]))
+                        return 201, b""
+                    raise AssertionError("unexpected HTTP %s %s" % (method, url))
+
+                def _transport(**_kw):
+                    transport = ExecQueueBlobTransport(
+                        queue_url="https://example.queue.core.windows.net/cmd",
+                        blob_url="https://example.blob.core.windows.net/floor",
+                        azure_token_provider=lambda: "tok-objective",
+                    )
+                    transport._http_once = _http
+                    return transport
+
+                notices = []
+
+                class _Engine:
+                    def send(self, sender, target, text, **kw):
+                        notices.append((target, text, kw))
+                        return {"sent": True}
+
+                # Deliberately no CW_FLOOR_EXEC_QUEUE: only durable per-launch custody may activate polling.
+                env = {
+                    "CW_FLOOR_EXEC_QUEUE_URL": "https://example.queue.core.windows.net/cmd",
+                    "CW_FLOOR_EXEC_BLOB_URL": "https://example.blob.core.windows.net/floor",
+                    "CW_FLOOR_EXEC_OWNER": owner,
+                    "CW_FLOOR_EXEC_SUPERVISOR_ID": supervisor,
+                    "CW_FLOOR_ENVIRONMENT": "production",
+                }
+                with mock.patch.object(_fa, "build_exec_transport", side_effect=_transport), \
+                     mock.patch.object(self.cf, "_verify_exec_kernel", return_value=None):
+                    runner1 = self.cf.ExecSupervisorRunner(state, env=env)
+                    try:
+                        first = runner1.tick(engine=_Engine(), env=env)
+                        self.assertTrue(first["enabled"])
+                        self.assertEqual(cursor["last_acked_seq"], 1)
+                        self.assertTrue(runner1._has_active_exec_works(source=env))
+                    finally:
+                        runner1.close()
+
+                    # Restart the receiver after landing and only then publish the delayed linked answer.
+                    available.append(p2)
+                    runner2 = self.cf.ExecSupervisorRunner(state, env=env)
+                    try:
+                        second = runner2.tick(engine=_Engine(), env=env)
+                        self.assertTrue(second["enabled"])
+                        self.assertEqual(cursor["last_acked_seq"], 2)
+                    finally:
+                        runner2.close()
+
+                    committed = json.loads(record_path.read_text(encoding="utf-8"))
+                    self.assertEqual(committed["exec_result_landed_sha"], landed_sha)
+                    self.assertEqual(committed["exec_objective_check_status"], "acknowledged")
+                    self.assertEqual(committed["exec_objective_check_result_id"], child_rid)
+                    self.assertEqual(committed["exec_objective_check_landed_sha"], landed_sha)
+
+                    # A second restart is silent: the exact linked answer is in durable requester custody.
+                    calls_before = list(http_calls)
+                    runner3 = self.cf.ExecSupervisorRunner(state, env=env)
+                    try:
+                        self.assertEqual(runner3.tick(engine=_Engine(), env=env), {"enabled": False})
+                    finally:
+                        runner3.close()
+                    self.assertEqual(http_calls, calls_before)
+
+                requester_notices = [text for target, text, _kw in notices if target == "requester-1"]
+                self.assertEqual(len(requester_notices), 2)
+                self.assertEqual(sum("objective" in text.lower() for text in requester_notices), 2)
+                objective_wake = requester_notices[1]
+                self.assertIn(coding_wid, objective_wake)
+                self.assertIn(landed_sha, objective_wake)
+                journal = json.loads((state / "exec-delivered-results.json").read_text(encoding="utf-8"))["delivered"]
+                self.assertIn(parent_rid, journal)
+                self.assertIn(child_rid, journal)
+                self.assertEqual(journal[child_rid]["parent_work_id"], coding_wid)
+                self.assertEqual(journal[child_rid]["landed_sha"], landed_sha)
+
     def test_cluster_relay_result_delivery_known_fallback_unknown_relay_down_local_and_no_record(self):
         """Rule 1-4 (#593):
         1) Cluster authority + known recipient -> /v1/send to recipient, saved durably BEFORE send, then ACKed.

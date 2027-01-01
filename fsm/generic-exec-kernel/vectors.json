@@ -4281,6 +4281,66 @@
         "action": "surface_unknown",
         "reason": "caretaker_unknown_state"
       }
+    },
+    {
+      "name": "poll_obligation_objective_waits_after_coding_ack",
+      "method": "exec.poll_obligation",
+      "params": {
+        "objective_registered": true,
+        "coding_result_acked": true,
+        "objective_result_acked": false,
+        "objective_result_linked": false,
+        "landed_sha_matches": false
+      },
+      "expected": {"keep_polling": true}
+    },
+    {
+      "name": "poll_obligation_exact_linked_answer_in_custody_stops",
+      "method": "exec.poll_obligation",
+      "params": {
+        "objective_registered": true,
+        "coding_result_acked": true,
+        "objective_result_acked": true,
+        "objective_result_linked": true,
+        "landed_sha_matches": true
+      },
+      "expected": {"keep_polling": false}
+    },
+    {
+      "name": "poll_obligation_wrong_landed_sha_keeps_waiting",
+      "method": "exec.poll_obligation",
+      "params": {
+        "objective_registered": true,
+        "coding_result_acked": true,
+        "objective_result_acked": true,
+        "objective_result_linked": true,
+        "landed_sha_matches": false
+      },
+      "expected": {"keep_polling": true}
+    },
+    {
+      "name": "poll_obligation_unlinked_answer_keeps_waiting",
+      "method": "exec.poll_obligation",
+      "params": {
+        "objective_registered": true,
+        "coding_result_acked": true,
+        "objective_result_acked": true,
+        "objective_result_linked": false,
+        "landed_sha_matches": true
+      },
+      "expected": {"keep_polling": true}
+    },
+    {
+      "name": "poll_obligation_plain_coding_result_ack_stops",
+      "method": "exec.poll_obligation",
+      "params": {
+        "objective_registered": false,
+        "coding_result_acked": true,
+        "objective_result_acked": false,
+        "objective_result_linked": false,
+        "landed_sha_matches": false
+      },
+      "expected": {"keep_polling": false}
     }
   ]
 }

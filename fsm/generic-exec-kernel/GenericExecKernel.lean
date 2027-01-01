@@ -768,6 +768,38 @@ theorem observe_receipt_wins_over_rejected_lookup (ps : String) :
                          receiptTerminalState := "done", receiptProofSatisfied := true } =
       { statusWord := "finished", isTerminal := true } := rfl
 
+-- A registered objective remains a durable requester polling obligation until its own linked
+-- answer is ACK-confirmed in requester custody.  A coding-receipt ACK alone cannot discharge it.
+structure PollObligationInput where
+  objectiveRegistered : Bool
+  codingResultAcked : Bool
+  objectiveResultAcked : Bool
+  objectiveResultLinked : Bool
+  landedShaMatches : Bool
+  deriving DecidableEq, Repr
+
+structure PollObligationDecision where
+  keepPolling : Bool
+  deriving DecidableEq, Repr
+
+def decidePollObligation (inp : PollObligationInput) : PollObligationDecision :=
+  if inp.objectiveRegistered then
+    { keepPolling := !(inp.objectiveResultAcked && inp.objectiveResultLinked && inp.landedShaMatches) }
+  else
+    { keepPolling := !inp.codingResultAcked }
+
+theorem registered_objective_survives_coding_ack (linked sha : Bool) :
+    decidePollObligation { objectiveRegistered := true, codingResultAcked := true,
+                           objectiveResultAcked := false,
+                           objectiveResultLinked := linked, landedShaMatches := sha } =
+      { keepPolling := true } := rfl
+
+theorem linked_acked_objective_ends_polling :
+    decidePollObligation { objectiveRegistered := true, codingResultAcked := true,
+                           objectiveResultAcked := true, objectiveResultLinked := true,
+                           landedShaMatches := true } =
+      { keepPolling := false } := rfl
+
 -- ---- 8. Artifact read permission & summary formatting (fullresult Rules 2, 4, 8) ----
 
 structure ArtifactReadAuthInput where

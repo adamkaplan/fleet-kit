@@ -3008,7 +3008,7 @@ _REV_LINE_RE = re.compile(r"^\s*(goal_rev|plan_rev|criteria_rev|delivery_rev)\s*
 
 _GH_MANDATE_READ_TIMEOUT_S = 3.0
 _MANDATE_ISSUE_POLL_MIN_GAP_S = 30.0
-_TERMINAL_DELIVERED_STATES = frozenset({"done", "failed", "cancelled"})
+_TERMINAL_DELIVERED_STATES = frozenset({"done", "failed", "cancelled", "indeterminate"})
 
 
 def _normalize_gh_comment(item):
@@ -7621,7 +7621,11 @@ class ExecSupervisorRunner:
             # Rule 3: Save result durably FIRST (notice_sent=False), then send notice, then mark
             # notice_sent=True and save BEFORE any GitHub comment call, then post objective-check
             # comment (if needed) and save again, then return disposition for ACK.
-            from fleetkit.exec_client.lifecycle import format_failed_objective_issue_comment, is_failed_objective_check
+            from fleetkit.exec_client.lifecycle import (
+                classify_objective_check_outcome,
+                format_failed_objective_issue_comment,
+                is_failed_objective_check,
+            )
             proof_obj = rcpt.get("proof") if isinstance(rcpt.get("proof"), dict) else {}
             artifact_manifest, artifact_manifest_truncated = _result_artifact_manifest(arts)
             journal_entry = {
@@ -7636,12 +7640,16 @@ class ExecSupervisorRunner:
                 "status": _bounded_journal_text(rcpt.get("terminal_state") or "", 64),
                 "notice_sent": False,
                 "resolved_rev": _bounded_journal_text(rcpt.get("resolved_rev") or "", 128),
-                "landed_sha": _bounded_journal_text(proof_obj.get("landed_sha") or "", 128),
+                "landed_sha": _bounded_journal_text(
+                    proof_obj.get("landed_sha") or rcpt.get("resolved_rev") or "", 128
+                ),
                 "proof_requirement": _bounded_journal_text(proof_obj.get("requirement") or "", 64),
                 "proof_satisfied": bool(proof_obj.get("satisfied", False)),
                 "summary": _bounded_journal_text(rcpt.get("summary") or "", 4096),
                 "error_code": _bounded_journal_text(rcpt.get("error_code") or "", 256),
                 "client_label": _bounded_journal_text(rcpt.get("client_label") or "", 128),
+                "parent_work_id": _bounded_journal_text(rcpt.get("parent_work_id") or "", 128),
+                "objective_check_outcome": classify_objective_check_outcome(rcpt, record),
                 "exec_role": _bounded_journal_text((record or {}).get("exec_role") or "", 64),
                 "artifact_paths": [str(path)[:4096] for path in saved_paths[:_EXEC_RESULT_ARTIFACT_MAX_ITEMS]],
                 "artifact_manifest": artifact_manifest,
@@ -7824,6 +7832,7 @@ class ExecSupervisorRunner:
                     status=str(rcpt.get("terminal_state") or journal_entry.get("status") or "done"),
                     result_id=rid,
                     ended_at_epoch=journal_entry.get("delivered_at") or now_s,
+                    landed_sha=proof_obj.get("landed_sha") or rcpt.get("resolved_rev") or "",
                 )
 
             delivered_budget[0] += 1
@@ -8104,12 +8113,67 @@ class ExecSupervisorRunner:
             pass
         acked_seqs = set(summary.get("acked") or ())
         if acked_seqs:
+            acked_entries = [
+                (rid, entry)
+                for rid, entry in (journal_doc.get("delivered") or {}).items()
+                if isinstance(entry, dict) and entry.get("seq") in acked_seqs
+            ]
             acked_wids = [
                 str(entry.get("work_id") or "")
-                for entry in (journal_doc.get("delivered") or {}).values()
-                if isinstance(entry, dict) and entry.get("seq") in acked_seqs and entry.get("work_id")
+                for _rid, entry in acked_entries
+                if entry.get("work_id")
             ]
             _prune_acked_exec_specs(self.state_dir, acked_wids)
+            from fleetkit.exec_client.kernel import decide_poll_obligation
+
+            for result_id, entry in acked_entries:
+                parent_wid = str(entry.get("parent_work_id") or "").strip()
+                outcome = str(entry.get("objective_check_outcome") or "").strip()
+                if not parent_wid or outcome not in ("met", "missed", "could_not_run", "not_needed"):
+                    continue
+                parent_record = runner_self._lookup_record_for_work(parent_wid)
+                if not isinstance(parent_record, dict):
+                    continue
+                linked = str(parent_record.get("work_id") or "").strip() == parent_wid
+                expected_sha = str(parent_record.get("exec_result_landed_sha") or "").strip()
+                if not expected_sha:
+                    expected_sha = next(
+                        (
+                            str(j_ent.get("landed_sha") or "").strip()
+                            for j_ent in (journal_doc.get("delivered") or {}).values()
+                            if isinstance(j_ent, dict)
+                            and str(j_ent.get("work_id") or "").strip() == parent_wid
+                            and str(j_ent.get("landed_sha") or "").strip()
+                        ),
+                        "",
+                    )
+                parent_did_not_land = not expected_sha and str(parent_record.get("state") or "").strip().lower() in (
+                    "failed", "cancelled", "indeterminate"
+                )
+                landed_sha = str(entry.get("landed_sha") or "").strip()
+                sha_matches = bool(
+                    (parent_did_not_land and outcome == "not_needed")
+                    or (expected_sha and landed_sha == expected_sha)
+                )
+                try:
+                    obligation = decide_poll_obligation({
+                        "objective_registered": True,
+                        "coding_result_acked": True,
+                        "objective_result_acked": True,
+                        "objective_result_linked": linked,
+                        "landed_sha_matches": sha_matches,
+                    }, binary=kernel_key[0] or None, expected_sha256=kernel_key[1] or None)
+                except Exception:
+                    continue
+                if not obligation["keep_polling"]:
+                    _mark_objective_check_acknowledged(
+                        self.state_dir,
+                        parent_wid,
+                        result_id=str(result_id),
+                        seq=int(entry.get("seq") or 0),
+                        outcome=outcome,
+                        landed_sha=landed_sha,
+                    )
         if "stale_supervisor_generation" in (summary.get("errors") or ()):
             self._disabled_reason = "stale_supervisor_generation"
             self._report_disabled(engine, "stale_supervisor_generation")
@@ -8300,9 +8364,11 @@ class ExecSupervisorRunner:
         return noticed
 
     def _confirmed_acked_keys(self):
-        """Return `(confirmed_work_ids, confirmed_idem_keys)` for terminal results that are BOTH
-        saved locally in exec-delivered-results.json AND ACK-confirmed by the remote cursor
-        (`seq <= last_acked_seq`). Never matches by worker name (which can be reused)."""
+        """Return confirmed coding keys plus ACKed linked objective answers.
+
+        Every item is present locally in exec-delivered-results.json AND ACK-confirmed by the
+        remote cursor (`seq <= last_acked_seq`). Never matches by worker name (which can be reused).
+        """
         from fleetkit.exec_client import SupervisorReceiptStore
         store_path = os.path.join(self.state_dir, EXEC_SUPERVISOR_RECEIPTS_FILENAME)
         confirmed_seq = 0
@@ -8313,9 +8379,10 @@ class ExecSupervisorRunner:
                 confirmed_seq = 0
         confirmed_wids = set()
         confirmed_idems = set()
+        confirmed_objective_answers = {}
         delivered_doc = _read_safe_json_obj(os.path.join(self.state_dir, "exec-delivered-results.json"), max_bytes=2 * 1024 * 1024)
         if isinstance(delivered_doc, dict) and isinstance(delivered_doc.get("delivered"), dict):
-            for ent in delivered_doc["delivered"].values():
+            for result_id, ent in delivered_doc["delivered"].items():
                 if isinstance(ent, dict) and str(ent.get("status") or "") in _TERMINAL_DELIVERED_STATES:
                     wid_done = str(ent.get("work_id") or "").strip()
                     idem_done = str(ent.get("idempotency_key") or "").strip()
@@ -8325,7 +8392,16 @@ class ExecSupervisorRunner:
                             confirmed_wids.add(wid_done)
                         if idem_done:
                             confirmed_idems.add(idem_done)
-        return confirmed_wids, confirmed_idems
+                        parent_wid = str(ent.get("parent_work_id") or "").strip()
+                        objective_outcome = str(ent.get("objective_check_outcome") or "").strip()
+                        if parent_wid and objective_outcome in ("met", "missed", "could_not_run", "not_needed"):
+                            confirmed_objective_answers.setdefault(parent_wid, []).append({
+                                "result_id": str(result_id),
+                                "seq": seq_done,
+                                "outcome": objective_outcome,
+                                "landed_sha": str(ent.get("landed_sha") or "").strip(),
+                            })
+        return confirmed_wids, confirmed_idems, confirmed_objective_answers
 
     def _pending_artifact_belongs_to_runner(self, ent, source=None):
         """True iff a pending artifact entry in exec-pending-artifacts.json belongs to THIS
@@ -8350,9 +8426,10 @@ class ExecSupervisorRunner:
 
     def _has_active_exec_works(self, source=None):
         """True iff at least one exec_transport=queue/http record belonging to THIS runner's
-        (owner, supervisor_id, environment) is not yet saved AND ACK-confirmed, OR an unacked
-        receipt remains in SupervisorReceiptStore, OR a pending artifact of THIS runner awaits retry."""
+        (owner, supervisor_id, environment) still has a coding or linked-objective custody
+        obligation, OR a receipt/artifact remains unacked."""
         from fleetkit.exec_client import SupervisorReceiptStore
+        source_map = self._env if source is None else source
         store_path = os.path.join(self.state_dir, EXEC_SUPERVISOR_RECEIPTS_FILENAME)
         if os.path.isfile(store_path):
             try:
@@ -8368,7 +8445,7 @@ class ExecSupervisorRunner:
         records_dir = os.path.join(self.state_dir, "cloud")
         if not os.path.isdir(records_dir):
             return False
-        confirmed_wids, confirmed_idems = self._confirmed_acked_keys()
+        confirmed_wids, confirmed_idems, confirmed_objective_answers = self._confirmed_acked_keys()
         delivered_doc = _read_safe_json_obj(os.path.join(self.state_dir, "exec-delivered-results.json"), max_bytes=2 * 1024 * 1024)
         delivered_map = delivered_doc.get("delivered") if isinstance(delivered_doc, dict) and isinstance(delivered_doc.get("delivered"), dict) else {}
         for ent in delivered_map.values():
@@ -8388,12 +8465,83 @@ class ExecSupervisorRunner:
             rej_ent = delivered_map.get("rejected:" + idem_key) if idem_key else None
             if isinstance(rej_ent, dict) and rej_ent.get("notice_sent") is False:
                 return True
-            if str(rec.get("exec_cancel_state") or "") in ("cancelled", "terminal_preserved"):
+            objective_registered = bool(
+                str(rec.get("exec_objective_check_status") or "") in ("registered", "acknowledged")
+                or str(rec.get("exec_objective_check_sha256") or "").strip()
+            )
+            if str(rec.get("exec_cancel_state") or "") in ("cancelled", "terminal_preserved") and not objective_registered:
                 continue
             rec_wid = str(rec.get("work_id") or "").strip()
-            if (rec_wid and rec_wid in confirmed_wids) or (idem_key and idem_key in confirmed_idems):
-                continue
-            return True
+            coding_acked = bool(
+                (rec_wid and rec_wid in confirmed_wids)
+                or (idem_key and idem_key in confirmed_idems)
+            )
+            answers = list(confirmed_objective_answers.get(rec_wid) or []) if rec_wid else []
+            answer_acked = bool(answers) or str(rec.get("exec_objective_check_status") or "") == "acknowledged"
+            linked = bool(answers) or str(rec.get("exec_objective_check_status") or "") == "acknowledged"
+            expected_sha = str(rec.get("exec_result_landed_sha") or "").strip()
+            if not expected_sha and rec_wid:
+                expected_sha = next(
+                    (
+                        str(ent.get("landed_sha") or "").strip()
+                        for ent in delivered_map.values()
+                        if isinstance(ent, dict)
+                        and str(ent.get("work_id") or "").strip() == rec_wid
+                        and str(ent.get("landed_sha") or "").strip()
+                    ),
+                    "",
+                )
+            parent_did_not_land = not expected_sha and str(rec.get("state") or "").strip().lower() in (
+                "failed", "cancelled", "indeterminate"
+            )
+            sha_matches = str(rec.get("exec_objective_check_status") or "") == "acknowledged"
+            if answers:
+                sha_matches = any(
+                    (parent_did_not_land and item.get("outcome") == "not_needed")
+                    or bool(expected_sha and str(item.get("landed_sha") or "") == expected_sha)
+                    for item in answers
+                )
+            try:
+                from fleetkit.exec_client.kernel import decide_poll_obligation
+
+                decision = decide_poll_obligation(
+                    {
+                        "objective_registered": objective_registered,
+                        "coding_result_acked": coding_acked,
+                        "objective_result_acked": answer_acked,
+                        "objective_result_linked": linked,
+                        "landed_sha_matches": sha_matches,
+                    },
+                    binary=(source_map.get("FLEET_EXEC_KERNEL_BIN") or "").strip() or None,
+                    expected_sha256=(source_map.get("FLEET_EXEC_KERNEL_SHA256") or "").strip() or None,
+                )
+                keep_polling = bool(decision["keep_polling"])
+            except Exception:
+                # Policy unavailable means fail closed: never retire the durable polling obligation.
+                keep_polling = True
+            if keep_polling:
+                return True
+            if answers and str(rec.get("exec_objective_check_status") or "") == "registered":
+                chosen = next(
+                    (
+                        item for item in answers
+                        if (
+                            (parent_did_not_land and item.get("outcome") == "not_needed")
+                            or bool(expected_sha and str(item.get("landed_sha") or "") == expected_sha)
+                        )
+                    ),
+                    None,
+                )
+                if chosen is not None:
+                    _mark_objective_check_acknowledged(
+                        self.state_dir,
+                        rec_wid,
+                        result_id=str(chosen.get("result_id") or ""),
+                        seq=int(chosen.get("seq") or 0),
+                        outcome=str(chosen.get("outcome") or ""),
+                        landed_sha=str(chosen.get("landed_sha") or ""),
+                    )
+            continue
         return False
 
     def _reconcile_mandate_works(self, exec_transport, source, now_epoch_s, *, tick_deadline=None, gh_runner=None, engine=None, min_poll_gap_s=_MANDATE_ISSUE_POLL_MIN_GAP_S, monotonic_fn=None):
@@ -8412,7 +8560,7 @@ class ExecSupervisorRunner:
             return []
         # Skip ONLY records whose terminal result is BOTH saved AND ACK-confirmed by the cursor
         # (if no receipt store exists yet, fall back to saved terminal status only when confirmed_seq > 0).
-        terminal_work_ids, terminal_idem_keys = self._confirmed_acked_keys()
+        terminal_work_ids, terminal_idem_keys, _confirmed_objective_answers = self._confirmed_acked_keys()
         if not os.path.isfile(os.path.join(self.state_dir, EXEC_SUPERVISOR_RECEIPTS_FILENAME)):
             # Backward-compatible for unit tests without a SupervisorReceiptStore file:
             delivered_doc = _read_safe_json_obj(os.path.join(self.state_dir, "exec-delivered-results.json"), max_bytes=2 * 1024 * 1024)
@@ -8642,7 +8790,49 @@ def _utc_iso_from_epoch(epoch):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
 
 
-def _close_cloud_record_from_result(state_dir, worker, *, work_id="", idempotency_key="", status="done", result_id="", ended_at_epoch=None):
+def _mark_objective_check_acknowledged(state_dir, parent_work_id, *, result_id, seq, outcome, landed_sha=""):
+    """Persist that a linked objective result was both delivered and ACK-confirmed.
+
+    The caller has already evaluated linkage and exact landed-SHA custody through the compiled
+    Lean poll-obligation rule. This shell only performs the exact-record, write-atomic IO update.
+    """
+    parent_work_id = str(parent_work_id or "").strip()
+    if not parent_work_id:
+        return False
+    cloud_dir = os.path.join(str(state_dir), "cloud")
+    if not os.path.isdir(cloud_dir):
+        return False
+    try:
+        names = sorted(os.listdir(cloud_dir))
+    except OSError:
+        return False
+    for fname in names:
+        if not fname.endswith(".json"):
+            continue
+        path = os.path.join(cloud_dir, fname)
+        try:
+            rec = _read_safe_json_obj(path, max_bytes=65536)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(rec, dict) or str(rec.get("work_id") or "").strip() != parent_work_id:
+            continue
+        if str(rec.get("exec_objective_check_status") or "") != "registered":
+            return str(rec.get("exec_objective_check_status") or "") == "acknowledged"
+        rec["exec_objective_check_status"] = "acknowledged"
+        rec["exec_objective_check_result_id"] = str(result_id or "")
+        rec["exec_objective_check_result_seq"] = int(seq or 0)
+        rec["exec_objective_check_outcome"] = str(outcome or "")
+        rec["exec_objective_check_landed_sha"] = str(landed_sha or "")
+        rec["exec_objective_check_acknowledged_at"] = int(time.time())
+        try:
+            _write_private(path, json.dumps(rec, sort_keys=True))
+        except OSError:
+            return False
+        return True
+    return False
+
+
+def _close_cloud_record_from_result(state_dir, worker, *, work_id="", idempotency_key="", status="done", result_id="", ended_at_epoch=None, landed_sha=""):
     """Idempotently write ended_at, state, floor_state, result_id, and work_id onto `<state_dir>/cloud/<worker>.json`
     once a final result is accepted. Refuses if the record on disk belongs to another run (work_id or
     exec_idempotency_key mismatch). Returns True when the file was updated, False otherwise."""
@@ -8687,6 +8877,10 @@ def _close_cloud_record_from_result(state_dir, worker, *, work_id="", idempotenc
     rid = str(result_id or "").strip()
     if rid and not str(disk_rec.get("result_id") or "").strip():
         disk_rec["result_id"] = rid
+        changed = True
+    landed_sha = str(landed_sha or "").strip()
+    if landed_sha and str(disk_rec.get("exec_result_landed_sha") or "").strip() != landed_sha:
+        disk_rec["exec_result_landed_sha"] = landed_sha
         changed = True
     if not changed:
         return False
@@ -8768,6 +8962,7 @@ def reconcile_closed_cloud_records(state_dir, delivered_doc=None):
             status=str(entry.get("status") or "done"),
             result_id=rid,
             ended_at_epoch=entry.get("delivered_at"),
+            landed_sha=entry.get("landed_sha") or "",
         ):
             closed += 1
     return closed
