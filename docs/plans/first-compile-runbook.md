@@ -6,7 +6,7 @@ statement below is read from the repository; anything not read from it is marked
 
 ## 1. Preconditions
 
-- elan, then the toolchain pinned in `fsm/lean-toolchain`: `leanprover/lean4:v4.36.0` (elan installs it on first `lake` call).
+- elan, then the toolchain pinned in `fsm/lean-toolchain`: `leanprover/lean4:v4.37.0` (elan installs it on first `lake` call).
 - Network to github.com: `fsm/lakefile.toml` requires `vbm-jsonrpc` and `vbm-dispatcher` from one git repository, both at
   commit `cb48de4475445ad1e37b4fcc19839614cb9ba78f` (`docs/plans/fleet-kernel-toolchain.md`). No `lake-manifest.json` is committed.
 - Rust: `unpinned` (no `rust-toolchain` file; `mise.toml` only says "a recent stable release", not enforced). Python 3 for the gate.

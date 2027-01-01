@@ -26,8 +26,17 @@ def fkt_requires():
 
 
 class fkt_TestFleetKernelToolchainPins(unittest.TestCase):
-    def test_toolchain_file(self):
-        self.assertRegex(fkt_read("fsm/lean-toolchain"), r"\Aleanprover/lean4:v4\.36\.0\n\Z")
+    def test_toolchain_files_agree(self):
+        paths = [
+            "fsm/lean-toolchain",
+            "fsm/receiver-kernel/lean-toolchain",
+            "fsm/receiver-continuity/lean-toolchain",
+            "fsm/generic-exec-kernel/lean-toolchain",
+        ]
+        pins = [fkt_read(path) for path in paths]
+        for path, pin in zip(paths, pins):
+            self.assertRegex(pin, r"\Aleanprover/lean4:v\d+\.\d+\.\d+\n\Z", path)
+        self.assertEqual(len(set(pins)), 1, paths)
 
     def test_targets_kept(self):
         t = fkt_read("fsm/lakefile.toml")

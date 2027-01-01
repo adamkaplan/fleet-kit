@@ -1,6 +1,6 @@
 module
 
--- Machine-checked Lean 4.36.0 receiver continuity model for FleetKit `ca-cloud-switchboard` (#74).
+-- Machine-checked Lean 4.37.0 receiver continuity model for FleetKit `ca-cloud-switchboard` (#74).
 -- Models:
 --   1. Authenticated durable idempotent report receipt with write-ahead intent + deterministic fact-key deduplication.
 --   2. Crash-safe deduplication: write-ahead store fault emits 0 effects; crash between effect and final commit
