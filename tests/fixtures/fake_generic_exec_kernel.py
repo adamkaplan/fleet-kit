@@ -7,6 +7,7 @@ production code (`fleetkit/exec_client/kernel.py`) NEVER falls back to this fixt
 import json
 import re
 import sys
+from pathlib import Path
 
 _SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 _EFFECT_RANK = {"read_only": 0, "artifact_only": 1, "workspace_write": 2, "land_gated": 3}
@@ -391,6 +392,19 @@ def _handle_observe_state(p):
     return {"status_word": "unknown", "is_terminal": False}
 
 
+def _handle_poll_obligation(p):
+    """Strict golden lookup: never self-compare or improvise policy in the fake."""
+    vectors_path = Path(__file__).resolve().parents[2] / "fsm" / "generic-exec-kernel" / "vectors.json"
+    vectors = json.loads(vectors_path.read_text(encoding="utf-8"))["vectors"]
+    matches = [
+        vec for vec in vectors
+        if vec.get("method") == "exec.poll_obligation" and vec.get("params") == p
+    ]
+    if len(matches) != 1 or not isinstance(matches[0].get("id"), str):
+        raise ValueError("exec.poll_obligation params do not match exactly one checked-in vector")
+    return matches[0]["expected"]
+
+
 def _handle_artifact_read_auth(p):
     ok = (
         bool(p["work_exists"])
@@ -424,6 +438,7 @@ _HANDLERS = {
     "exec.supervisor_register": _handle_supervisor_register,
     "exec.cancel_step": _handle_cancel_step,
     "exec.observe_state": _handle_observe_state,
+    "exec.poll_obligation": _handle_poll_obligation,
     "exec.artifact_read_auth": _handle_artifact_read_auth,
     "exec.format_summary": _handle_format_summary,
 }

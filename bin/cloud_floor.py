@@ -2924,12 +2924,32 @@ def _retire_floor(args, runner, now, record):
             raise LaunchError("%s: %s" % (args.name, scrub(err, 120))) from None
         if not dec["allow_remove_record"]:
             record["exec_cancel_state"] = dec["next_state"]
-            D["save_record"](state, record)
+            expected = _read_safe_json_obj(os.path.join(str(state), "cloud", args.name + ".json"), max_bytes=65536) or {}
+            if not _atomic_update_cloud_record(
+                os.path.join(str(state), "cloud", args.name + ".json"),
+                expected,
+                lambda fresh: (fresh.__setitem__("exec_cancel_state", dec["next_state"]) or True),
+            ):
+                raise LaunchError("%s: cancellation state changed concurrently; the record is unchanged" % args.name)
             D["_audit"](engine, "cloud.cancel_recorded", args.name, {"state": dec["next_state"], "backend": "floor", "exec_transport": "http"})
             print("%s: cancellation state is %s (not confirmed cancelled): record kept; `%s retire %s` again to check" % (args.name, dec["label"], H["PROG"], args.name))
             return H["EXIT_ERROR"]
-        if dec["mark_record_cancelled"]:
-            record["exec_cancel_state"] = "cancelled"
+        record["exec_cancel_state"] = dec["next_state"]
+        objective_registered = bool(
+            str(record.get("exec_objective_check_status") or "") in ("registered", "acknowledged")
+            or str(record.get("exec_objective_check_sha256") or "").strip()
+        )
+        if dec["next_state"] == "terminal_preserved" and objective_registered:
+            expected = _read_safe_json_obj(os.path.join(str(state), "cloud", args.name + ".json"), max_bytes=65536) or {}
+            kept = _atomic_update_cloud_record(
+                os.path.join(str(state), "cloud", args.name + ".json"),
+                expected,
+                lambda fresh: (fresh.__setitem__("exec_cancel_state", "terminal_preserved") or True),
+            )
+            if not kept:
+                raise LaunchError("%s: terminal result is finished, but the objective-owned record could not be retained atomically" % args.name)
+            print("%s is finished; the record is retained for its registered objective result" % args.name)
+            return H["EXIT_OK"]
         D["_audit"](engine, "cloud.stopped", args.name, {"exit": 0, "reason": reason, "runtime_id": record.get("runtime_id"), "backend": "floor", "exec_transport": "http", "final_state": dec["label"]})
         D["_final_message"](engine, state, record, args.name, reason, None)
         D["_registry_note"](engine, "retire", state, args.name, reason)
@@ -3010,6 +3030,53 @@ _GH_MANDATE_READ_TIMEOUT_S = 3.0
 _MANDATE_ISSUE_POLL_MIN_GAP_S = 30.0
 _TERMINAL_DELIVERED_STATES = frozenset({"done", "failed", "cancelled"})
 _OBJECTIVE_OUTCOMES = frozenset({"met", "missed", "could_not_run", "not_needed"})
+_PARENT_TERMINAL_STATES = frozenset({"done", "failed", "cancelled", "indeterminate"})
+
+
+def _objective_poll_raw_facts(record, *, coding_result_acked, parent_result, answer, answer_acked,
+                              objective_result_linked, admission_rejected):
+    """Build the sole receiver-to-Lean raw-fact shape for objective polling.
+
+    This helper performs no outcome decision.  A landing is evidence only when a terminal
+    coding receipt has a satisfied ``landed_commit`` proof; arbitrary ``resolved_rev`` values
+    are deliberately excluded.  Both receiver call sites use this exact builder.
+    """
+    rec = record if isinstance(record, dict) else {}
+    parent = parent_result if isinstance(parent_result, dict) else {}
+    item = answer if isinstance(answer, dict) else {}
+
+    registered = bool(
+        str(rec.get("exec_objective_check_status") or "") in ("registered", "acknowledged")
+        or str(rec.get("exec_objective_check_sha256") or "").strip()
+    )
+    parent_state = str(parent.get("status") or rec.get("state") or "").strip().lower()
+    parent_terminal = parent_state in _PARENT_TERMINAL_STATES
+    proof_requirement = str(parent.get("proof_requirement") or rec.get("exec_result_proof_requirement") or "").strip()
+    proof_satisfied = bool(parent.get("proof_satisfied", rec.get("exec_result_proof_satisfied", False)))
+    journal_sha = str(parent.get("landed_sha") or "").strip()
+    record_sha = str(rec.get("exec_result_landed_sha") or "").strip()
+    proof_sha = journal_sha or record_sha
+    matching_landed_sha = bool(
+        parent_terminal
+        and parent_state == "done"
+        and proof_requirement == "landed_commit"
+        and proof_satisfied is True
+        and proof_sha
+        and (not journal_sha or not record_sha or journal_sha == record_sha)
+    )
+    expected_sha = proof_sha if matching_landed_sha else ""
+    return {
+        "objective_registered": registered,
+        "coding_result_acked": bool(coding_result_acked),
+        "objective_result_acked": bool(answer_acked),
+        "objective_result_linked": bool(objective_result_linked and answer_acked),
+        "objective_outcome": str(item.get("outcome") or ""),
+        "expected_landed_sha": expected_sha,
+        "observed_landed_sha": str(item.get("landed_sha") or ""),
+        "parent_did_not_land": bool(parent_terminal and not matching_landed_sha),
+        "admission_rejected": bool(admission_rejected),
+        "coding_cancelled": bool(str(rec.get("exec_cancel_state") or "") == "cancelled" and not admission_rejected),
+    }
 
 
 def _terminal_delivered_at_boundary(entry):
@@ -3808,7 +3875,14 @@ def rollback_to_pane(state, name, pane_id, cancel_fn=None):
         if not isinstance(dec, dict) or not dec.get("allow_remove_record"):
             if isinstance(dec, dict) and dec.get("next_state"):
                 record["exec_cancel_state"] = dec["next_state"]
-                D["save_record"](state, record)
+                rpath = os.path.join(str(state), "cloud", name + ".json")
+                expected = _read_safe_json_obj(rpath, max_bytes=65536) or {}
+                if not _atomic_update_cloud_record(
+                    rpath,
+                    expected,
+                    lambda fresh: (fresh.__setitem__("exec_cancel_state", dec["next_state"]) or True),
+                ):
+                    return {"worker": name, "pane": pane_id, "rolled_back": False, "state": "unknown", "error": "record_changed_concurrently"}
             return {
                 "worker": name,
                 "pane": pane_id,
@@ -3816,6 +3890,20 @@ def rollback_to_pane(state, name, pane_id, cancel_fn=None):
                 "state": (dec or {}).get("label", "unknown"),
                 "error": (dec or {}).get("error_code", "cancel_outcome_unknown"),
             }
+        objective_registered = bool(
+            str(record.get("exec_objective_check_status") or "") in ("registered", "acknowledged")
+            or str(record.get("exec_objective_check_sha256") or "").strip()
+        )
+        if dec.get("next_state") == "terminal_preserved" and objective_registered:
+            record["exec_cancel_state"] = "terminal_preserved"
+            expected = _read_safe_json_obj(os.path.join(str(state), "cloud", name + ".json"), max_bytes=65536) or {}
+            if not _atomic_update_cloud_record(
+                os.path.join(str(state), "cloud", name + ".json"),
+                expected,
+                lambda fresh: (fresh.__setitem__("exec_cancel_state", "terminal_preserved") or True),
+            ):
+                return {"worker": name, "pane": pane_id, "rolled_back": False, "state": "finished", "error": "record_retention_failed"}
+            return {"worker": name, "pane": pane_id, "rolled_back": False, "state": "finished", "error": "objective_result_pending"}
         D["remove_record"](state, name)
         return {"worker": name, "pane": pane_id, "rolled_back": True, "state": dec.get("label", "cancelled")}
     if record is not None and is_floor(record):
@@ -5410,20 +5498,24 @@ def _persist_confirmed_caretaker_work_id(state_dir, worker_name, confirmed_wid):
     if not state_dir or not wname or not wid:
         return ""
     rpath = os.path.join(str(state_dir), "cloud", wname + ".json")
-    fresh = _read_safe_json_obj(rpath, max_bytes=65536)
-    if not isinstance(fresh, dict):
+    expected = _read_safe_json_obj(rpath, max_bytes=65536)
+    if not isinstance(expected, dict):
         return ""
-    if str(fresh.get("exec_cancel_state") or "") in ("cancelled", "terminal_preserved"):
+    if str(expected.get("exec_cancel_state") or "") in ("cancelled", "terminal_preserved"):
         return ""
-    existing = str(fresh.get("work_id") or "").strip()
+    existing = str(expected.get("work_id") or "").strip()
     if existing:
         return existing
-    fresh["work_id"] = wid
-    try:
-        D["save_record"](state_dir, fresh)
-    except Exception:
-        return ""
-    return wid
+
+    def bind_work(fresh):
+        if str(fresh.get("exec_cancel_state") or "") in ("cancelled", "terminal_preserved"):
+            return False
+        if str(fresh.get("work_id") or "").strip():
+            return False
+        fresh["work_id"] = wid
+        return True
+
+    return wid if _atomic_update_cloud_record(rpath, expected, bind_work) else ""
 
 
 def caretaker_admission_ended(state_dir, rec):
@@ -7673,8 +7765,11 @@ class ExecSupervisorRunner:
                 "notice_sent": False,
                 "resolved_rev": _bounded_journal_text(rcpt.get("resolved_rev") or "", 128),
                 "landed_sha": _bounded_journal_text(
-                    proof_obj.get("landed_sha") or rcpt.get("resolved_rev") or "", 128
-                ),
+                    proof_obj.get("landed_sha") or "", 128
+                ) if (
+                    bool(proof_obj.get("satisfied", False))
+                    and str(proof_obj.get("requirement") or "") in ("landed_commit", "verify_verdict")
+                ) else "",
                 "proof_requirement": _bounded_journal_text(proof_obj.get("requirement") or "", 64),
                 "proof_satisfied": bool(proof_obj.get("satisfied", False)),
                 "summary": _bounded_journal_text(rcpt.get("summary") or "", 4096),
@@ -7864,7 +7959,13 @@ class ExecSupervisorRunner:
                     status=str(rcpt.get("terminal_state") or journal_entry.get("status") or "done"),
                     result_id=rid,
                     ended_at_epoch=journal_entry.get("delivered_at") or now_s,
-                    landed_sha=proof_obj.get("landed_sha") or rcpt.get("resolved_rev") or "",
+                    landed_sha=(
+                        proof_obj.get("landed_sha") or ""
+                        if proof_obj.get("requirement") == "landed_commit" and proof_obj.get("satisfied") is True
+                        else ""
+                    ),
+                    proof_requirement=proof_obj.get("requirement") or "",
+                    proof_satisfied=proof_obj.get("satisfied") is True,
                 )
 
             delivered_budget[0] += 1
@@ -8167,35 +8268,29 @@ class ExecSupervisorRunner:
                 if not isinstance(parent_record, dict):
                     continue
                 linked = str(parent_record.get("work_id") or "").strip() == parent_wid
-                expected_sha = str(parent_record.get("exec_result_landed_sha") or "").strip()
-                if not expected_sha:
-                    expected_sha = next(
-                        (
-                            str(j_ent.get("landed_sha") or "").strip()
-                            for j_ent in (journal_doc.get("delivered") or {}).values()
-                            if isinstance(j_ent, dict)
-                            and str(j_ent.get("work_id") or "").strip() == parent_wid
-                            and str(j_ent.get("landed_sha") or "").strip()
-                        ),
-                        "",
-                    )
-                parent_did_not_land = not expected_sha and str(parent_record.get("state") or "").strip().lower() in (
-                    "failed", "cancelled", "indeterminate"
+                parent_result = next(
+                    (
+                        j_ent
+                        for j_ent in (journal_doc.get("delivered") or {}).values()
+                        if isinstance(j_ent, dict)
+                        and str(j_ent.get("work_id") or "").strip() == parent_wid
+                    ),
+                    None,
                 )
-                landed_sha = str(entry.get("landed_sha") or "").strip()
                 try:
-                    obligation = decide_poll_obligation({
-                        "objective_registered": True,
-                        "coding_result_acked": True,
-                        "objective_result_acked": True,
-                        "objective_result_linked": linked,
-                        "objective_outcome": outcome,
-                        "expected_landed_sha": expected_sha,
-                        "observed_landed_sha": landed_sha,
-                        "parent_did_not_land": parent_did_not_land,
-                        "admission_rejected": False,
-                        "coding_cancelled": str(parent_record.get("exec_cancel_state") or "") in ("cancelled", "terminal_preserved"),
-                    }, binary=kernel_key[0] or None, expected_sha256=kernel_key[1] or None)
+                    obligation = decide_poll_obligation(
+                        _objective_poll_raw_facts(
+                            parent_record,
+                            coding_result_acked=True,
+                            parent_result=parent_result,
+                            answer={"outcome": outcome, "landed_sha": str(entry.get("landed_sha") or "")},
+                            answer_acked=True,
+                            objective_result_linked=linked,
+                            admission_rejected=False,
+                        ),
+                        binary=kernel_key[0] or None,
+                        expected_sha256=kernel_key[1] or None,
+                    )
                 except Exception as err:
                     self._log_objective_policy_error_rate_limited(err)
                     continue
@@ -8206,7 +8301,7 @@ class ExecSupervisorRunner:
                         result_id=str(result_id),
                         seq=int(entry.get("seq") or 0),
                         outcome=outcome,
-                        landed_sha=landed_sha,
+                        landed_sha=str(entry.get("landed_sha") or "").strip(),
                     )
         if "stale_supervisor_generation" in (summary.get("errors") or ()):
             self._disabled_reason = "stale_supervisor_generation"
@@ -8389,11 +8484,13 @@ class ExecSupervisorRunner:
                     self._save_delivered_journal(journal_doc, journal_path)
                 except OSError:
                     pass
-                try:
-                    rec["exec_cancel_state"] = "terminal_preserved"
-                    _write_private(rpath, json.dumps(rec, sort_keys=True))
-                except OSError:
-                    pass
+                def preserve_rejection(fresh):
+                    if str(fresh.get("work_id") or "").strip():
+                        return False
+                    fresh["exec_cancel_state"] = "terminal_preserved"
+                    return True
+
+                _atomic_update_cloud_record(rpath, rec, preserve_rejection)
                 noticed.append({"worker": worker_name, "idempotency_key": idem_key, "error_code": err_code})
         return noticed
 
@@ -8513,25 +8610,16 @@ class ExecSupervisorRunner:
             answers = list(confirmed_objective_answers.get(rec_wid) or []) if rec_wid else []
             answer_acked = bool(answers) or str(rec.get("exec_objective_check_status") or "") == "acknowledged"
             linked = bool(answers) or str(rec.get("exec_objective_check_status") or "") == "acknowledged"
-            expected_sha = str(rec.get("exec_result_landed_sha") or "").strip()
-            if not expected_sha and rec_wid:
-                expected_sha = next(
-                    (
-                        str(ent.get("landed_sha") or "").strip()
-                        for ent in delivered_map.values()
-                        if isinstance(ent, dict)
-                        and str(ent.get("work_id") or "").strip() == rec_wid
-                        and str(ent.get("landed_sha") or "").strip()
-                    ),
-                    "",
-                )
-            parent_did_not_land = not expected_sha and str(rec.get("state") or "").strip().lower() in (
-                "failed", "cancelled", "indeterminate"
-            )
             admission_rejected = bool(isinstance(rej_ent, dict) and rej_ent.get("notice_sent") is True)
-            coding_cancelled = bool(
-                str(rec.get("exec_cancel_state") or "") in ("cancelled", "terminal_preserved")
-                and not admission_rejected
+            parent_result = next(
+                (
+                    ent
+                    for ent in delivered_map.values()
+                    if isinstance(ent, dict)
+                    and str(ent.get("work_id") or "").strip() == rec_wid
+                    and not str(ent.get("parent_work_id") or "").strip()
+                ),
+                None,
             )
             candidates = list(answers)
             if str(rec.get("exec_objective_check_status") or "") == "acknowledged":
@@ -8551,18 +8639,15 @@ class ExecSupervisorRunner:
                 for item in candidates:
                     has_answer = bool(answers or answer_acked)
                     decision = decide_poll_obligation(
-                        {
-                            "objective_registered": objective_registered,
-                            "coding_result_acked": coding_acked,
-                            "objective_result_acked": has_answer,
-                            "objective_result_linked": bool(linked and has_answer),
-                            "objective_outcome": str(item.get("outcome") or ""),
-                            "expected_landed_sha": expected_sha,
-                            "observed_landed_sha": str(item.get("landed_sha") or ""),
-                            "parent_did_not_land": parent_did_not_land,
-                            "admission_rejected": admission_rejected,
-                            "coding_cancelled": coding_cancelled,
-                        },
+                        _objective_poll_raw_facts(
+                            rec,
+                            coding_result_acked=coding_acked,
+                            parent_result=parent_result,
+                            answer=item,
+                            answer_acked=has_answer,
+                            objective_result_linked=linked,
+                            admission_rejected=admission_rejected,
+                        ),
                         binary=(source_map.get("FLEET_EXEC_KERNEL_BIN") or "").strip() or None,
                         expected_sha256=(source_map.get("FLEET_EXEC_KERNEL_SHA256") or "").strip() or None,
                     )
@@ -8708,6 +8793,30 @@ class ExecSupervisorRunner:
                 self._mandate_unreadable_counts.pop(u_key, None)
                 self._mandate_unreadable_alerted.discard(u_key)
             try:
+                record_snapshot = dict(rec)
+
+                def save_record_atomic(updated, p=rpath):
+                    changed = {
+                        key: updated.get(key)
+                        for key in set(updated) | set(record_snapshot)
+                        if updated.get(key) != record_snapshot.get(key)
+                    }
+                    removed = set(record_snapshot) - set(updated)
+
+                    def merge(fresh):
+                        for key in set(changed) | removed:
+                            if fresh.get(key) != record_snapshot.get(key):
+                                return False
+                        for key in removed:
+                            fresh.pop(key, None)
+                        fresh.update(changed)
+                        return True
+
+                    if not _atomic_update_cloud_record(p, record_snapshot, merge):
+                        raise OSError("cloud record changed concurrently")
+                    record_snapshot.clear()
+                    record_snapshot.update(updated)
+
                 out = reconcile_mandate_running_work(
                     rec,
                     lookup=lookup,
@@ -8716,7 +8825,7 @@ class ExecSupervisorRunner:
                     grant_version=ver,
                     now_epoch_s=now_epoch_s,
                     transport=exec_transport,
-                    save_record=lambda updated, p=rpath: _write_private(p, json.dumps(updated, sort_keys=True)),
+                    save_record=save_record_atomic,
                 )
                 self._mandate_cancel_alerted.discard((str(rec.get("worker") or ""), mid, ver))
                 results.append({"worker": rec.get("worker"), "mandate_id": mid, "grant_version": ver, "confirmed": out["confirmed"], "issue_cancel": out["action"]["issue_cancel"]})
@@ -8838,96 +8947,107 @@ def _utc_iso_from_epoch(epoch):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
 
 
-def _mark_objective_check_acknowledged(state_dir, parent_work_id, *, result_id, seq, outcome, landed_sha=""):
-    """Persist that a linked objective result was both delivered and ACK-confirmed.
+_CLOUD_RECORD_IDENTITY_FIELDS = (
+    "worker", "work_id", "exec_idempotency_key", "exec_owner", "exec_supervisor_id", "exec_environment",
+)
 
-    The caller has already evaluated linkage and exact landed-SHA custody through the compiled
-    Lean poll-obligation rule. This shell only performs the exact-record, write-atomic IO update.
-    """
-    parent_work_id = str(parent_work_id or "").strip()
-    if not parent_work_id:
-        return False
-    cloud_dir = os.path.join(str(state_dir), "cloud")
+
+def _atomic_update_cloud_record(path, expected_record, mutate):
+    """Apply one shared-lock, fresh-read, conditional atomic update to a cloud record."""
+    path = os.fspath(path)
+    cloud_dir = os.path.dirname(path)
     if not os.path.isdir(cloud_dir):
         return False
+    expected = expected_record if isinstance(expected_record, dict) else {}
+    expected_identity = {field: expected.get(field) for field in _CLOUD_RECORD_IDENTITY_FIELDS}
     lock_path = os.path.join(cloud_dir, ".cloud-records.lock")
     try:
         lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
-    except OSError as err:
-        print(
-            "exec_supervisor: failed to lock objective ACK record for %s (%s); next retry will recheck identity"
-            % (scrub(parent_work_id, 80), scrub(str(err) or type(err).__name__, 120)),
-            file=sys.stderr,
-        )
+    except OSError:
         return False
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        names = sorted(os.listdir(cloud_dir))
-        for fname in names:
-            if not fname.endswith(".json"):
-                continue
-            path = os.path.join(cloud_dir, fname)
-            try:
-                rec = _read_safe_json_obj(path, max_bytes=65536)
-            except (OSError, ValueError):
-                continue
-            if not isinstance(rec, dict) or str(rec.get("work_id") or "").strip() != parent_work_id:
-                continue
-            if str(rec.get("exec_objective_check_status") or "") != "registered":
-                return str(rec.get("exec_objective_check_status") or "") == "acknowledged"
-            # Re-read is deliberately inside the effect lock: a concurrent launch/rename
-            # must not receive an ACK record belonging to the formerly matching work.
-            rec = _read_safe_json_obj(path, max_bytes=65536)
-            if not isinstance(rec, dict) or str(rec.get("work_id") or "").strip() != parent_work_id:
-                return False
-            rec["exec_objective_check_status"] = "acknowledged"
-            rec["exec_objective_check_result_id"] = str(result_id or "")
-            rec["exec_objective_check_result_seq"] = int(seq or 0)
-            rec["exec_objective_check_outcome"] = str(outcome or "")
-            rec["exec_objective_check_landed_sha"] = str(landed_sha or "")
-            rec["exec_objective_check_acknowledged_at"] = int(time.time())
-            try:
-                _write_private(path, json.dumps(rec, sort_keys=True))
-            except OSError as err:
-                print(
-                    "exec_supervisor: failed to persist objective ACK for %s (%s); custody remains owned and next retry will rewrite"
-                    % (scrub(parent_work_id, 80), scrub(str(err) or type(err).__name__, 120)),
-                    file=sys.stderr,
-                )
-                return False
-            return True
-    except OSError as err:
-        print(
-            "exec_supervisor: failed to update objective ACK record for %s (%s); next retry will recheck identity"
-            % (scrub(parent_work_id, 80), scrub(str(err) or type(err).__name__, 120)),
-            file=sys.stderr,
-        )
+        fresh = _read_safe_json_obj(path, max_bytes=65536)
+        if not isinstance(fresh, dict):
+            return False
+        if any(fresh.get(field) != value for field, value in expected_identity.items()):
+            return False
+        updated = dict(fresh)
+        if mutate(updated) is not True:
+            return False
+        _write_private(path, json.dumps(updated, sort_keys=True))
+        return True
+    except (FloorError, OSError, TypeError, ValueError):
         return False
     finally:
         os.close(lock_fd)
+
+
+def _mark_objective_check_acknowledged(state_dir, parent_work_id, *, result_id, seq, outcome, landed_sha=""):
+    """Persist a compiled-terminal objective answer by exact fresh record identity."""
+    parent_work_id = str(parent_work_id or "").strip()
+    cloud_dir = os.path.join(str(state_dir), "cloud")
+    if not parent_work_id or not os.path.isdir(cloud_dir):
+        return False
+    try:
+        names = sorted(os.listdir(cloud_dir))
+    except OSError:
+        return False
+    for fname in names:
+        if not fname.endswith(".json"):
+            continue
+        path = os.path.join(cloud_dir, fname)
+        try:
+            expected = _read_safe_json_obj(path, max_bytes=65536)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(expected, dict) or str(expected.get("work_id") or "").strip() != parent_work_id:
+            continue
+        if str(expected.get("exec_objective_check_status") or "") != "registered":
+            return str(expected.get("exec_objective_check_status") or "") == "acknowledged"
+
+        def acknowledge(fresh):
+            if str(fresh.get("work_id") or "").strip() != parent_work_id:
+                return False
+            if str(fresh.get("exec_objective_check_status") or "") != "registered":
+                return str(fresh.get("exec_objective_check_status") or "") == "acknowledged"
+            fresh["exec_objective_check_status"] = "acknowledged"
+            fresh["exec_objective_check_result_id"] = str(result_id or "")
+            fresh["exec_objective_check_result_seq"] = int(seq or 0)
+            fresh["exec_objective_check_outcome"] = str(outcome or "")
+            fresh["exec_objective_check_landed_sha"] = str(landed_sha or "")
+            fresh["exec_objective_check_acknowledged_at"] = int(time.time())
+            return True
+
+        ok = _atomic_update_cloud_record(path, expected, acknowledge)
+        if not ok:
+            print(
+                "exec_supervisor: failed to persist objective ACK for %s; custody remains owned and the next retry will rewrite after identity recheck"
+                % scrub(parent_work_id, 80),
+                file=sys.stderr,
+            )
+        return ok
     return False
 
 
-def _close_cloud_record_from_result(state_dir, worker, *, work_id="", idempotency_key="", status="done", result_id="", ended_at_epoch=None, landed_sha=""):
-    """Idempotently write ended_at, state, floor_state, result_id, and work_id onto `<state_dir>/cloud/<worker>.json`
-    once a final result is accepted. Refuses if the record on disk belongs to another run (work_id or
-    exec_idempotency_key mismatch). Returns True when the file was updated, False otherwise."""
+def _close_cloud_record_from_result(state_dir, worker, *, work_id="", idempotency_key="", status="done",
+                                    result_id="", ended_at_epoch=None, landed_sha="",
+                                    proof_requirement="", proof_satisfied=False):
+    """Conditionally close the exact cloud record without replacing concurrent fields."""
     worker = str(worker or "").strip()
     if not worker or "/" in worker or "\\" in worker or worker in (".", ".."):
         return False
     rec_path = os.path.join(str(state_dir), "cloud", worker + ".json")
-    if not os.path.isfile(rec_path):
-        return False
     try:
-        disk_rec = _read_safe_json_obj(rec_path, max_bytes=65536)
+        expected = _read_safe_json_obj(rec_path, max_bytes=65536)
     except (OSError, ValueError):
         return False
-    if not isinstance(disk_rec, dict):
+    if not isinstance(expected, dict):
         return False
     wid = str(work_id or "").strip()
     idem = str(idempotency_key or "").strip()
-    disk_wid = str(disk_rec.get("work_id") or "").strip()
-    disk_idem = str(disk_rec.get("exec_idempotency_key") or "").strip()
+    disk_wid = str(expected.get("work_id") or "").strip()
+    disk_idem = str(expected.get("exec_idempotency_key") or "").strip()
     if disk_wid and wid and disk_wid != wid:
         return False
     if disk_idem and idem and disk_idem != idem:
@@ -8936,35 +9056,42 @@ def _close_cloud_record_from_result(state_dir, worker, *, work_id="", idempotenc
         return False
     if disk_wid and not wid and (not disk_idem or idem != disk_idem):
         return False
-    changed = False
-    if wid and not disk_wid:
-        disk_rec["work_id"] = wid
-        changed = True
     term = str(status or "done").strip().lower() or "done"
-    if not disk_rec.get("ended_at"):
-        disk_rec["ended_at"] = _utc_iso_from_epoch(ended_at_epoch)
-        changed = True
-    if str(disk_rec.get("state") or "").strip().lower() != term:
-        disk_rec["state"] = term
-        changed = True
-    if str(disk_rec.get("floor_state") or "").strip().lower() != term:
-        disk_rec["floor_state"] = term
-        changed = True
-    rid = str(result_id or "").strip()
-    if rid and not str(disk_rec.get("result_id") or "").strip():
-        disk_rec["result_id"] = rid
-        changed = True
-    landed_sha = str(landed_sha or "").strip()
-    if landed_sha and str(disk_rec.get("exec_result_landed_sha") or "").strip() != landed_sha:
-        disk_rec["exec_result_landed_sha"] = landed_sha
-        changed = True
-    if not changed:
-        return False
-    try:
-        _write_private(rec_path, json.dumps(disk_rec, sort_keys=True))
-    except OSError:
-        return False
-    return True
+
+    def close(fresh):
+        changed = False
+        if wid and not str(fresh.get("work_id") or "").strip():
+            fresh["work_id"] = wid
+            changed = True
+        if not fresh.get("ended_at"):
+            fresh["ended_at"] = _utc_iso_from_epoch(ended_at_epoch)
+            changed = True
+        for field in ("state", "floor_state"):
+            if str(fresh.get(field) or "").strip().lower() != term:
+                fresh[field] = term
+                changed = True
+        rid = str(result_id or "").strip()
+        if rid and not str(fresh.get("result_id") or "").strip():
+            fresh["result_id"] = rid
+            changed = True
+        evidence = (
+            str(landed_sha or "").strip()
+            if str(proof_requirement or "") == "landed_commit" and proof_satisfied is True
+            else ""
+        )
+        if str(fresh.get("exec_result_landed_sha") or "").strip() != evidence:
+            fresh["exec_result_landed_sha"] = evidence
+            changed = True
+        requirement = str(proof_requirement or "")
+        if str(fresh.get("exec_result_proof_requirement") or "") != requirement:
+            fresh["exec_result_proof_requirement"] = requirement
+            changed = True
+        if bool(fresh.get("exec_result_proof_satisfied", False)) != bool(proof_satisfied):
+            fresh["exec_result_proof_satisfied"] = bool(proof_satisfied)
+            changed = True
+        return changed
+
+    return _atomic_update_cloud_record(rec_path, expected, close)
 
 
 def reconcile_closed_cloud_records(state_dir, delivered_doc=None):
@@ -9039,6 +9166,8 @@ def reconcile_closed_cloud_records(state_dir, delivered_doc=None):
             result_id=rid,
             ended_at_epoch=entry.get("delivered_at"),
             landed_sha=entry.get("landed_sha") or "",
+            proof_requirement=entry.get("proof_requirement") or "",
+            proof_satisfied=entry.get("proof_satisfied") is True,
         ):
             closed += 1
     return closed

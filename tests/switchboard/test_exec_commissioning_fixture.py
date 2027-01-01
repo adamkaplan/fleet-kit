@@ -2443,14 +2443,19 @@ class TestExecCommissioningFixture(Base):
             for item in json.loads((TESTS_SWITCHBOARD_DIR / "fixtures" / "objective-check-answer-vectors.json").read_text(encoding="utf-8"))
         }
         cases = (
-            ("met", "met"),
-            ("missed", "open_failed"),
-            ("could_not_run", "open_could_not_run"),
-            ("not_needed", "closed_not_needed"),
-            ("wrong_sha", "met"),
-            ("unlinked", "met"),
+            ("met", "met", True),
+            ("terminal_preserved_landed", "met", True),
+            ("missed", "open_failed", True),
+            ("could_not_run", "open_could_not_run", True),
+            ("failed_parent_resolved_rev", "open_failed", False),
+            ("unauthorized_no_parent_land", "open_unauthorized_same_owner", False),
+            ("open_unclear_no_parent_land", "open_unclear", False),
+            ("expired_orphan_no_parent_land", "expired_orphan", False),
+            ("not_needed", "closed_not_needed", False),
+            ("wrong_sha", "met", True),
+            ("unlinked", "met", True),
         )
-        for index, (case_name, answer_kind) in enumerate(cases):
+        for index, (case_name, answer_kind, parent_landed) in enumerate(cases):
             with self.subTest(case=case_name):
                 state = Path(self._td.name) / ("objective-custody-" + case_name)
                 (state / "cloud").mkdir(parents=True)
@@ -2459,11 +2464,11 @@ class TestExecCommissioningFixture(Base):
                 owner = "owner-1"
                 supervisor = "sup-objective-%d" % index
                 idem = "idem-objective-%d" % index
-                landed_sha = ("%040x" % (index + 0xAB1))[-40:]
+                landed_sha = "0123456789abcdef"
                 check_sha = hashlib.sha256(("check-" + case_name).encode()).hexdigest()
                 parent_evidence = hashlib.sha256(("parent-" + case_name).encode()).hexdigest()
                 child_evidence = hashlib.sha256(("child-" + case_name).encode()).hexdigest()
-                parent_state = "failed" if case_name == "not_needed" else "done"
+                parent_state = "done" if parent_landed else "failed"
                 parent_rid = compute_result_id(coding_wid, 1, parent_state, parent_evidence)
                 child_link_parent = (coding_wid + "-other") if case_name == "unlinked" else coding_wid
                 child_wid = child_link_parent + ":objective_check"
@@ -2484,18 +2489,18 @@ class TestExecCommissioningFixture(Base):
                     "terminal_state": parent_state,
                     "consumed": True,
                     "client_label": "plain.v1",
-                    "resolved_rev": "" if case_name == "not_needed" else landed_sha,
+                    "resolved_rev": landed_sha if parent_landed else ("c" * 40 if case_name == "failed_parent_resolved_rev" else ""),
                     "proof": {
                         "requirement": "landed_commit",
-                        "satisfied": case_name != "not_needed",
+                        "satisfied": parent_landed,
                         "evidence_sha256": parent_evidence,
-                        "landed_sha": "" if case_name == "not_needed" else landed_sha,
+                        "landed_sha": landed_sha if parent_landed else "",
                     },
                     "artifacts": [],
-                    "error_code": "coding_failed" if case_name == "not_needed" else "",
-                    "summary": "coding did not land" if case_name == "not_needed" else "coding result landed",
+                    "error_code": "" if parent_landed else "coding_failed",
+                    "summary": "coding result landed" if parent_landed else "coding did not land",
                 }
-                child_receipt = dict(shared_answers[answer_kind])
+                child_receipt = json.loads(json.dumps(shared_answers[answer_kind]))
                 child_receipt.update({
                     "result_id": child_rid,
                     "work_id": child_wid,
@@ -2508,15 +2513,15 @@ class TestExecCommissioningFixture(Base):
                     "consumed": True,
                 })
                 child_receipt["proof"] = dict(child_receipt["proof"], evidence_sha256=child_evidence)
-                if case_name in ("met", "wrong_sha", "unlinked"):
-                    child_sha = ("f" * 40) if case_name == "wrong_sha" else landed_sha
+                if case_name in ("met", "terminal_preserved_landed", "wrong_sha", "unlinked"):
+                    child_sha = "fedcba9876543210" if case_name == "wrong_sha" else landed_sha
                     child_receipt["resolved_rev"] = child_sha
                     child_receipt["proof"]["landed_sha"] = child_sha
                 else:
                     self.assertEqual(child_receipt["resolved_rev"], "")
                     self.assertEqual(child_receipt["proof"]["landed_sha"], "")
                 record = {
-                    "worker": "w-objective-%s" % case_name,
+                    "worker": "w-obj-%d" % index,
                     "backend": "floor",
                     "exec_transport": "queue",
                     "exec_owner": owner,
@@ -2525,6 +2530,7 @@ class TestExecCommissioningFixture(Base):
                     "exec_idempotency_key": idem,
                     "exec_objective_check_status": "registered",
                     "exec_objective_check_sha256": check_sha,
+                    "exec_cancel_state": "terminal_preserved" if case_name == "terminal_preserved_landed" else "active",
                     "work_id": coding_wid,
                     "repo": REPO_NAME,
                     "reports_to": "requester-1",
@@ -2636,30 +2642,30 @@ class TestExecCommissioningFixture(Base):
                         self.assertEqual(http_calls, calls_before)
 
                     committed = json.loads(record_path.read_text(encoding="utf-8"))
-                    expected_parent_sha = "" if case_name == "not_needed" else landed_sha
+                    expected_parent_sha = landed_sha if parent_landed else ""
                     self.assertEqual(committed.get("exec_result_landed_sha", ""), expected_parent_sha)
                     if case_name in ("wrong_sha", "unlinked"):
                         self.assertEqual(committed["exec_objective_check_status"], "registered")
                     else:
                         self.assertEqual(committed["exec_objective_check_status"], "acknowledged")
                         self.assertEqual(committed["exec_objective_check_result_id"], child_rid)
-                        self.assertEqual(committed["exec_objective_check_landed_sha"], landed_sha if case_name in ("met",) else "")
+                        self.assertEqual(committed["exec_objective_check_landed_sha"], landed_sha if case_name in ("met", "terminal_preserved_landed") else "")
 
                 requester_notices = [text for target, text, _kw in notices if target == "requester-1"]
                 if case_name == "unlinked":
                     self.assertEqual(len(requester_notices), 1)
                 else:
                     self.assertEqual(len(requester_notices), 2)
-                    self.assertEqual(sum("objective" in text.lower() for text in requester_notices), 2)
+                    self.assertEqual(sum("objective" in text.lower() for text in requester_notices), 2 if parent_landed else 1)
                     objective_wake = requester_notices[1]
                     self.assertIn(coding_wid, objective_wake)
-                    if case_name == "met":
+                    if case_name in ("met", "terminal_preserved_landed"):
                         self.assertIn(landed_sha, objective_wake)
                     elif case_name == "wrong_sha":
-                        self.assertIn("f" * 40, objective_wake)
-                        self.assertNotIn(landed_sha, objective_wake)
+                        self.assertIn("commit=fedcba9876543210", objective_wake)
+                        self.assertNotIn("commit=" + landed_sha, objective_wake)
                     else:
-                        self.assertNotIn(landed_sha, objective_wake)
+                        self.assertNotIn("commit=" + landed_sha, objective_wake)
                         self.assertIn("objective", objective_wake.lower())
                         if case_name == "could_not_run":
                             self.assertIn("could not run", objective_wake.lower())
@@ -2670,7 +2676,7 @@ class TestExecCommissioningFixture(Base):
                 self.assertEqual(journal[child_rid]["work_id"], child_link_parent + ":objective_check")
                 self.assertEqual(
                     journal[child_rid]["landed_sha"],
-                    ("f" * 40) if case_name == "wrong_sha" else (landed_sha if case_name in ("met", "unlinked") else ""),
+                    "fedcba9876543210" if case_name == "wrong_sha" else (landed_sha if case_name in ("met", "terminal_preserved_landed", "unlinked") else ""),
                 )
 
     def test_objective_terminal_cancellation_and_missing_policy_are_bounded(self):
@@ -2731,6 +2737,23 @@ class TestExecCommissioningFixture(Base):
         finally:
             runner3.close()
 
+    def test_objective_poll_policy_has_one_raw_fact_builder(self):
+        """A source guard forbids a third Python policy/raw-shape copy."""
+        import ast
+
+        source = (REPO_ROOT / "bin" / "cloud_floor.py").read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        policy_calls = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "decide_poll_obligation":
+                policy_calls.append(node)
+        self.assertEqual(len(policy_calls), 2)
+        for call in policy_calls:
+            self.assertTrue(call.args)
+            self.assertIsInstance(call.args[0], ast.Call)
+            self.assertIsInstance(call.args[0].func, ast.Name)
+            self.assertEqual(call.args[0].func.id, "_objective_poll_raw_facts")
+
     def test_objective_ack_record_write_failure_retries_without_overwrite(self):
         """The receiver re-locks/re-reads the exact work and never hides an ACK write failure."""
         import contextlib
@@ -2759,6 +2782,39 @@ class TestExecCommissioningFixture(Base):
         self.assertEqual(saved["concurrent_marker"], "preserved")
         self.assertEqual(saved["exec_objective_check_status"], "acknowledged")
         self.assertEqual(saved["work_id"], "wrk_exact")
+
+        concurrent_path = state / "cloud" / "w-objective-concurrent.json"
+        concurrent = dict(original, worker="w-objective-concurrent", work_id="wrk_concurrent")
+        concurrent_path.write_text(json.dumps(concurrent), encoding="utf-8")
+        barrier = threading.Barrier(3)
+        results = []
+
+        def cancel_record():
+            barrier.wait()
+            results.append(self.cf._atomic_update_cloud_record(
+                concurrent_path,
+                concurrent,
+                lambda fresh: (fresh.__setitem__("exec_cancel_state", "cancelled") or True),
+            ))
+
+        def acknowledge_objective():
+            barrier.wait()
+            results.append(self.cf._mark_objective_check_acknowledged(
+                state, "wrk_concurrent", result_id="res-concurrent", seq=8, outcome="could_not_run"
+            ))
+
+        threads = [threading.Thread(target=cancel_record), threading.Thread(target=acknowledge_objective)]
+        for thread in threads:
+            thread.start()
+        barrier.wait()
+        for thread in threads:
+            thread.join(5)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(results, [True, True])
+        saved_concurrent = json.loads(concurrent_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved_concurrent["exec_cancel_state"], "cancelled")
+        self.assertEqual(saved_concurrent["exec_objective_check_status"], "acknowledged")
+        self.assertEqual(saved_concurrent["concurrent_marker"], "preserved")
 
     def test_cluster_relay_result_delivery_known_fallback_unknown_relay_down_local_and_no_record(self):
         """Rule 1-4 (#593):

@@ -770,12 +770,20 @@ theorem observe_receipt_wins_over_rejected_lookup (ps : String) :
 
 -- A registered objective remains a durable requester polling obligation until its own linked
 -- answer is ACK-confirmed in requester custody.  A coding-receipt ACK alone cannot discharge it.
+inductive PollObjectiveOutcome where
+  | met
+  | missed
+  | couldNotRun
+  | notNeeded
+  | unknown
+  deriving DecidableEq, Repr
+
 structure PollObligationInput where
   objectiveRegistered : Bool
   codingResultAcked : Bool
   objectiveResultAcked : Bool
   objectiveResultLinked : Bool
-  objectiveOutcome : String
+  objectiveOutcome : PollObjectiveOutcome
   expectedLandedSha : String
   observedLandedSha : String
   parentDidNotLand : Bool
@@ -797,24 +805,24 @@ def decidePollObligation (inp : PollObligationInput) : PollObligationDecision :=
     { keepPolling := false, disposition := "coding_cancelled" }
   else if !(inp.objectiveResultAcked && inp.objectiveResultLinked) then
     { keepPolling := true, disposition := "objective_waiting" }
-  else if inp.objectiveOutcome == "met" then
-    let exact := inp.expectedLandedSha != "" && inp.observedLandedSha == inp.expectedLandedSha
-    { keepPolling := !exact, disposition := if exact then "objective_answer" else "objective_waiting" }
-  else if inp.objectiveOutcome == "missed" || inp.objectiveOutcome == "could_not_run" then
-    -- These shared answer shapes intentionally have no revision.  They remain linked
-    -- answers to a coding result that actually landed, and therefore have terminal custody.
-    let terminal := inp.expectedLandedSha != ""
-    { keepPolling := !terminal, disposition := if terminal then "objective_answer" else "objective_waiting" }
-  else if inp.objectiveOutcome == "not_needed" then
-    let terminal := inp.expectedLandedSha == "" && inp.parentDidNotLand
-    { keepPolling := !terminal, disposition := if terminal then "objective_not_needed" else "objective_waiting" }
-  else
-    { keepPolling := true, disposition := "objective_waiting" }
+  else match inp.objectiveOutcome with
+  | .met =>
+      let exact := inp.expectedLandedSha != "" && inp.observedLandedSha == inp.expectedLandedSha
+      { keepPolling := !exact, disposition := if exact then "objective_answer" else "objective_waiting" }
+  | .missed | .couldNotRun =>
+      -- These typed terminal answers intentionally carry no fabricated revision.
+      let terminal := inp.observedLandedSha == ""
+      { keepPolling := !terminal, disposition := if terminal then "objective_answer" else "objective_waiting" }
+  | .notNeeded =>
+      let terminal := inp.expectedLandedSha == "" && inp.parentDidNotLand
+      { keepPolling := !terminal, disposition := if terminal then "objective_not_needed" else "objective_waiting" }
+  | .unknown =>
+      { keepPolling := true, disposition := "objective_waiting" }
 
 theorem registered_objective_survives_coding_ack (linked : Bool) (sha : String) :
     decidePollObligation { objectiveRegistered := true, codingResultAcked := true,
                            objectiveResultAcked := false, objectiveResultLinked := linked,
-                           objectiveOutcome := "met", expectedLandedSha := sha,
+                           objectiveOutcome := .met, expectedLandedSha := sha,
                            observedLandedSha := sha, parentDidNotLand := false,
                            admissionRejected := false, codingCancelled := false } =
       { keepPolling := true, disposition := "objective_waiting" } := rfl
@@ -822,26 +830,34 @@ theorem registered_objective_survives_coding_ack (linked : Bool) (sha : String) 
 theorem linked_acked_exact_objective_ends_polling (sha : String) (h : sha ≠ "") :
     decidePollObligation { objectiveRegistered := true, codingResultAcked := true,
                            objectiveResultAcked := true, objectiveResultLinked := true,
-                           objectiveOutcome := "met", expectedLandedSha := sha,
+                           objectiveOutcome := .met, expectedLandedSha := sha,
                            observedLandedSha := sha, parentDidNotLand := false,
                            admissionRejected := false, codingCancelled := false } =
       { keepPolling := false, disposition := "objective_answer" } := by
   simp [decidePollObligation, h]
 
-theorem linked_negative_without_sha_ends_polling (outcome : String)
-    (h : outcome = "missed" ∨ outcome = "could_not_run") :
+theorem linked_negative_without_sha_ends_polling (outcome : PollObjectiveOutcome)
+    (h : outcome = .missed ∨ outcome = .couldNotRun) :
     decidePollObligation { objectiveRegistered := true, codingResultAcked := true,
                            objectiveResultAcked := true, objectiveResultLinked := true,
-                           objectiveOutcome := outcome, expectedLandedSha := "abcdef",
-                           observedLandedSha := "", parentDidNotLand := false,
+                           objectiveOutcome := outcome, expectedLandedSha := "",
+                           observedLandedSha := "", parentDidNotLand := true,
                            admissionRejected := false, codingCancelled := false } =
       { keepPolling := false, disposition := "objective_answer" } := by
   rcases h with rfl | rfl <;> rfl
 
+theorem linked_not_needed_requires_a_nonlanding_parent :
+    decidePollObligation { objectiveRegistered := true, codingResultAcked := true,
+                           objectiveResultAcked := true, objectiveResultLinked := true,
+                           objectiveOutcome := .notNeeded, expectedLandedSha := "",
+                           observedLandedSha := "", parentDidNotLand := true,
+                           admissionRejected := false, codingCancelled := false } =
+      { keepPolling := false, disposition := "objective_not_needed" } := rfl
+
 theorem terminal_parent_rejection_discards_only_objective_wait :
     decidePollObligation { objectiveRegistered := true, codingResultAcked := false,
                            objectiveResultAcked := false, objectiveResultLinked := false,
-                           objectiveOutcome := "", expectedLandedSha := "",
+                           objectiveOutcome := .unknown, expectedLandedSha := "",
                            observedLandedSha := "", parentDidNotLand := false,
                            admissionRejected := true, codingCancelled := false } =
       { keepPolling := false, disposition := "admission_rejected" } := rfl

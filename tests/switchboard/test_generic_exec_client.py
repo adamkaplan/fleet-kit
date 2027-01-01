@@ -124,6 +124,7 @@ class TestGenericExecClient(Base):
             "exec.supervisor_register": ec.decide_supervisor_register,
             "exec.cancel_step": ec.decide_cancel_step,
             "exec.observe_state": ec.decide_observe_state,
+            "exec.poll_obligation": ec.decide_poll_obligation,
             "exec.artifact_read_auth": ec.decide_artifact_read_auth,
             "exec.format_summary": ec.decide_summary,
             "exec.commission_check": ec_kernel.decide_commission_check,
@@ -132,10 +133,28 @@ class TestGenericExecClient(Base):
             "exec.owed_duty_step": ec_kernel.decide_owed_duty,
             "exec.bounded_wait_step": ec_kernel.decide_bounded_wait,
         }
+        replayed_poll_vectors = []
         for vec in vectors:
             with self.subTest(vector=vec["id"]):
+                self.assertIn(vec["method"], dispatch)
                 got = dispatch[vec["method"]](vec["params"])
                 self.assertEqual(got, vec["expected"])
+                if vec["method"] == "exec.poll_obligation":
+                    replayed_poll_vectors.append(vec["id"])
+        expected_poll_ids = [vec["id"] for vec in vectors if vec["method"] == "exec.poll_obligation"]
+        self.assertEqual(replayed_poll_vectors, expected_poll_ids)
+        self.assertTrue(expected_poll_ids)
+
+    def test_poll_obligation_fake_rejects_unregistered_result(self):
+        """A fake missing the method, stale vectors, or self-answering unknown facts must fail closed."""
+        vector = next(
+            vec for vec in json.loads(VECTORS_PATH.read_text(encoding="utf-8"))["vectors"]
+            if vec["id"] == "poll_obligation_not_needed_after_nonlanding_parent_stops"
+        )
+        self.assertEqual(ec.decide_poll_obligation(vector["params"]), vector["expected"])
+        unknown = dict(vector["params"], objective_outcome="unknown_new_outcome")
+        with self.assertRaises(KernelError):
+            ec.decide_poll_obligation(unknown)
 
     def test_t1_direct_invented_roles_and_utf8_brief_digests(self):
         # Verify ASCII and Unicode shared brief digest vectors

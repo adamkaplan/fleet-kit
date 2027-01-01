@@ -413,12 +413,19 @@ private def handlePollObligation (p : Json) : Except String Json := do
   let codingResultAcked ← p.getObjValAs? Bool "coding_result_acked"
   let objectiveResultAcked ← p.getObjValAs? Bool "objective_result_acked"
   let objectiveResultLinked ← p.getObjValAs? Bool "objective_result_linked"
-  let objectiveOutcome := (p.getObjValAs? String "objective_outcome").toOption.getD ""
-  let expectedLandedSha := (p.getObjValAs? String "expected_landed_sha").toOption.getD ""
-  let observedLandedSha := (p.getObjValAs? String "observed_landed_sha").toOption.getD ""
-  let parentDidNotLand := (p.getObjValAs? Bool "parent_did_not_land").toOption.getD false
-  let admissionRejected := (p.getObjValAs? Bool "admission_rejected").toOption.getD false
-  let codingCancelled := (p.getObjValAs? Bool "coding_cancelled").toOption.getD false
+  let objectiveOutcomeRaw ← p.getObjValAs? String "objective_outcome"
+  let objectiveOutcome ← match objectiveOutcomeRaw with
+    | "" => pure PollObjectiveOutcome.unknown
+    | "met" => pure PollObjectiveOutcome.met
+    | "missed" => pure PollObjectiveOutcome.missed
+    | "could_not_run" => pure PollObjectiveOutcome.couldNotRun
+    | "not_needed" => pure PollObjectiveOutcome.notNeeded
+    | _ => throw "invalid objective_outcome"
+  let expectedLandedSha ← p.getObjValAs? String "expected_landed_sha"
+  let observedLandedSha ← p.getObjValAs? String "observed_landed_sha"
+  let parentDidNotLand ← p.getObjValAs? Bool "parent_did_not_land"
+  let admissionRejected ← p.getObjValAs? Bool "admission_rejected"
+  let codingCancelled ← p.getObjValAs? Bool "coding_cancelled"
   let dec := decidePollObligation {
     objectiveRegistered, codingResultAcked, objectiveResultAcked,
     objectiveResultLinked, objectiveOutcome, expectedLandedSha,
