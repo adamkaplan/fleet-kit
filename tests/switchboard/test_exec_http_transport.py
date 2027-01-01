@@ -1,7 +1,7 @@
 """Real-HTTP + compiled-Lean-kernel tests for `fleetkit.exec_client` HTTP transport and supervisor loop.
 
 Exercises every requirement of #2589 over a real local loopback `ThreadingHTTPServer`
-(zero urllib mocks, zero skips) backed by the compiled Lean 4.36.0 `fleet-generic-exec-kernel`:
+(zero urllib mocks, zero skips) backed by the compiled Lean 4.37.0 `fleet-generic-exec-kernel`:
   - `make_ack_envelope`, `validate_ack_envelope`, `validate_lookup_response`, `validate_result_receipt`.
   - Safety: trusted base URL validation (HTTPS required except loopback), no redirects,
     bounded timeouts, request/response sizes, idempotent retries with exponential backoff,

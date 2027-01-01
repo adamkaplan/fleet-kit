@@ -203,7 +203,7 @@ def decodeOpenCounts (j : Json) : Except String (List (String × Nat)) :=
   match optField j "open_in_initiative" with
   | none => .ok []
   | some (Json.obj kvs) =>
-    kvs.fold (fun acc k v => do
+    kvs.foldl (fun acc k v => do
       let l ← acc
       match v.getNat? with
       | .ok n => return l ++ [(k, n)]
