@@ -19,6 +19,15 @@ _DEFAULT_BIN = _REPO / "fsm" / "generic-exec-kernel" / ".lake" / "build" / "bin"
 _LOCK = threading.Lock()
 _CLIENTS: dict[str, tuple[KernelClient, threading.Lock]] = {}
 
+EXEC_KERNEL_PROTOCOL_VERSION = "0.2.0"
+MANDATE_CHILD_HOLD_REASONS = frozenset({
+    "mandate_unreadable",
+    "mandate_absent",
+    "mandate_withdrawn",
+    "mandate_superseded",
+    "mandate_expired",
+})
+
 _ADMIT_DECISIONS = frozenset({"admit", "reject"})
 _SUBMISSION_STATES = frozenset({"not_submitted", "transport_queued", "admitted", "indeterminate", "rejected"})
 _TERMINAL_STATES = frozenset({"done", "failed", "cancelled", "indeterminate"})
@@ -63,7 +72,21 @@ def _client_and_lock(binary: str | None = None, expected_sha256: str | None = No
     with _LOCK:
         entry = _CLIENTS.get(path)
         if entry is None:
-            entry = (KernelClient(binary=path, timeout=5.0), threading.Lock())
+            client = KernelClient(binary=path, timeout=5.0)
+            hello = client.hello()
+            if not isinstance(hello, dict) or hello.get("kernel") not in (
+                "fleet-generic-exec-kernel",
+                "fake-generic-exec-kernel",
+            ):
+                client.close()
+                raise KernelError("incompatible generic exec kernel identity")
+            if hello.get("version") != EXEC_KERNEL_PROTOCOL_VERSION:
+                client.close()
+                raise KernelError(
+                    "incompatible generic exec kernel protocol version: "
+                    f"expected {EXEC_KERNEL_PROTOCOL_VERSION}, got {hello.get('version')!r}"
+                )
+            entry = (client, threading.Lock())
             _CLIENTS[path] = entry
         return entry
 
@@ -250,14 +273,20 @@ def decide_mandate_commission(params: dict, binary: str | None = None, expected_
 def decide_mandate_running_action(params: dict, binary: str | None = None, expected_sha256: str | None = None) -> dict:
     """Call compiled Lean `exec.mandate_running_action` and validate the response shape strictly."""
     res = _call_serialized("exec.mandate_running_action", params, binary=binary, expected_sha256=expected_sha256)
-    if set(res.keys()) != {"issue_cancel", "allow_new_children", "allow_landing"}:
+    if set(res.keys()) != {"issue_cancel", "allow_new_children", "allow_landing", "new_children_hold_reason"}:
         raise KernelError("unexpected keys in exec.mandate_running_action response")
     if (
         not isinstance(res.get("issue_cancel"), bool)
         or not isinstance(res.get("allow_new_children"), bool)
         or not isinstance(res.get("allow_landing"), bool)
+        or not isinstance(res.get("new_children_hold_reason"), str)
     ):
         raise KernelError("invalid exec.mandate_running_action response shape")
+    reason = res["new_children_hold_reason"]
+    if res["allow_new_children"] and reason:
+        raise KernelError("eligible new-child mandate action carries a hold reason")
+    if not res["allow_new_children"] and reason not in MANDATE_CHILD_HOLD_REASONS:
+        raise KernelError("held new-child mandate action has invalid reason")
     return dict(res)
 
 

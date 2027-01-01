@@ -208,6 +208,7 @@ structure RunningActionDecision where
   issueCancel : Bool
   allowNewChildren : Bool
   allowLanding : Bool
+  newChildrenHoldReason : String
   deriving DecidableEq, Repr
 
 /-- Choice A for running work:
@@ -220,18 +221,18 @@ structure RunningActionDecision where
 def decideRunningAction (lookup : MandateLookupState) (events : List MandateEvent)
     (mid : String) (ver : Nat) (nowEpochS : Nat) : RunningActionDecision :=
   match lookup with
-  | .unreadable => { issueCancel := false, allowNewChildren := false, allowLanding := true }
-  | .absent => { issueCancel := true, allowNewChildren := false, allowLanding := false }
+  | .unreadable => { issueCancel := false, allowNewChildren := false, allowLanding := true, newChildrenHoldReason := "mandate_unreadable" }
+  | .absent => { issueCancel := true, allowNewChildren := false, allowLanding := false, newChildrenHoldReason := "mandate_absent" }
   | .present =>
       match foldMandate events mid ver with
       | .active rec =>
           if rec.ceiling.deadlineEpochS <= nowEpochS then
-            { issueCancel := true, allowNewChildren := false, allowLanding := false }
+            { issueCancel := true, allowNewChildren := false, allowLanding := false, newChildrenHoldReason := "mandate_expired" }
           else
-            { issueCancel := false, allowNewChildren := true, allowLanding := true }
-      | .withdrawn => { issueCancel := true, allowNewChildren := false, allowLanding := false }
-      | .superseded => { issueCancel := true, allowNewChildren := false, allowLanding := false }
-      | .absent => { issueCancel := true, allowNewChildren := false, allowLanding := false }
+            { issueCancel := false, allowNewChildren := true, allowLanding := true, newChildrenHoldReason := "" }
+      | .withdrawn => { issueCancel := true, allowNewChildren := false, allowLanding := false, newChildrenHoldReason := "mandate_withdrawn" }
+      | .superseded => { issueCancel := true, allowNewChildren := false, allowLanding := false, newChildrenHoldReason := "mandate_superseded" }
+      | .absent => { issueCancel := true, allowNewChildren := false, allowLanding := false, newChildrenHoldReason := "mandate_absent" }
 
 /-! ### Helper Lemmas -/
 
@@ -631,24 +632,24 @@ theorem mandate_report_refuses_write (inp : MandateCommissionInput)
 /-- Rule 7a (Choice A): Absent, withdrawn, expired, or superseded mandates trigger Floor cancel. -/
 theorem running_absent_lookup_issues_cancel (events : List MandateEvent) (mid : String) (ver nowEpochS : Nat) :
     decideRunningAction .absent events mid ver nowEpochS =
-      { issueCancel := true, allowNewChildren := false, allowLanding := false } := rfl
+      { issueCancel := true, allowNewChildren := false, allowLanding := false, newChildrenHoldReason := "mandate_absent" } := rfl
 
 theorem running_absent_fold_issues_cancel (events : List MandateEvent) (mid : String) (ver nowEpochS : Nat)
     (hA : foldMandate events mid ver = .absent) :
     decideRunningAction .present events mid ver nowEpochS =
-      { issueCancel := true, allowNewChildren := false, allowLanding := false } := by
+      { issueCancel := true, allowNewChildren := false, allowLanding := false, newChildrenHoldReason := "mandate_absent" } := by
   unfold decideRunningAction; simp [hA]
 
 theorem running_withdrawn_issues_cancel (events : List MandateEvent) (mid : String) (ver nowEpochS : Nat)
     (hW : foldMandate events mid ver = .withdrawn) :
     decideRunningAction .present events mid ver nowEpochS =
-      { issueCancel := true, allowNewChildren := false, allowLanding := false } := by
+      { issueCancel := true, allowNewChildren := false, allowLanding := false, newChildrenHoldReason := "mandate_withdrawn" } := by
   unfold decideRunningAction; simp [hW]
 
 theorem running_superseded_issues_cancel (events : List MandateEvent) (mid : String) (ver nowEpochS : Nat)
     (hS : foldMandate events mid ver = .superseded) :
     decideRunningAction .present events mid ver nowEpochS =
-      { issueCancel := true, allowNewChildren := false, allowLanding := false } := by
+      { issueCancel := true, allowNewChildren := false, allowLanding := false, newChildrenHoldReason := "mandate_superseded" } := by
   unfold decideRunningAction; simp [hS]
 
 theorem running_expired_issues_cancel (events : List MandateEvent) (mid : String) (ver nowEpochS : Nat)
@@ -656,14 +657,14 @@ theorem running_expired_issues_cancel (events : List MandateEvent) (mid : String
     (hAct : foldMandate events mid ver = .active rec)
     (hExp : rec.ceiling.deadlineEpochS <= nowEpochS) :
     decideRunningAction .present events mid ver nowEpochS =
-      { issueCancel := true, allowNewChildren := false, allowLanding := false } := by
+      { issueCancel := true, allowNewChildren := false, allowLanding := false, newChildrenHoldReason := "mandate_expired" } := by
   unfold decideRunningAction; simp [hAct, hExp]
 
 /-- Rule 7b (Option A): Unreadable approval state blocks new starts and new children without
     issuing a Floor cancel, and honestly allows an already-running job to finish and land. -/
 theorem running_unreadable_blocks_without_cancel (events : List MandateEvent) (mid : String) (ver nowEpochS : Nat) :
     decideRunningAction .unreadable events mid ver nowEpochS =
-      { issueCancel := false, allowNewChildren := false, allowLanding := true } := rfl
+      { issueCancel := false, allowNewChildren := false, allowLanding := true, newChildrenHoldReason := "mandate_unreadable" } := rfl
 
 /-! ### Non-Vacuity Witness & Counterexample Tests (Items 1 to 6) -/
 

@@ -213,6 +213,45 @@ def _require_nat(obj: dict, key: str) -> int:
     return val
 
 
+def _mandate_child_action(auth_origin: dict) -> tuple[bool, str]:
+    """Read the optional authenticated mandate-bound child action fail closed.
+
+    A missing action is the legacy/not-mandate-bound state. Once any representation is
+    present, both fields must be present, correctly typed, and jointly valid; malformed
+    server or kernel facts never turn into an allow.
+    """
+    from fleetkit.exec_client.kernel import MANDATE_CHILD_HOLD_REASONS
+
+    action_keys = ("mandate_action", "exec_mandate_action")
+    present = [(key, auth_origin[key]) for key in action_keys if key in auth_origin]
+    flat_present = "allow_new_children" in auth_origin or "new_children_hold_reason" in auth_origin
+    if present and flat_present:
+        raise CodecError("malformed_mandate_action", "ambiguous authenticated mandate action")
+    if present:
+        if len(present) != 1:
+            raise CodecError("malformed_mandate_action", "ambiguous authenticated mandate action")
+        action = present[0][1]
+    elif flat_present:
+        action = auth_origin
+    else:
+        return True, ""
+
+    if not isinstance(action, dict) or not {"allow_new_children", "new_children_hold_reason"}.issubset(action):
+        raise CodecError("malformed_mandate_action", "incomplete authenticated mandate action")
+    nested_keys = set(action)
+    if not flat_present and nested_keys != {"allow_new_children", "new_children_hold_reason"}:
+        raise CodecError("malformed_mandate_action", "invalid authenticated mandate action fields")
+    allow = action.get("allow_new_children")
+    reason = action.get("new_children_hold_reason")
+    if not isinstance(allow, bool) or not isinstance(reason, str):
+        raise CodecError("malformed_mandate_action", "invalid authenticated mandate action types")
+    if allow and reason:
+        raise CodecError("malformed_mandate_action", "eligible mandate action cannot carry a hold reason")
+    if not allow and reason not in MANDATE_CHILD_HOLD_REASONS:
+        raise CodecError("malformed_mandate_action", "invalid authenticated mandate hold reason")
+    return allow, reason
+
+
 def _parse_optional_github_api_access(obj: dict, label: str) -> str:
     """Only a missing `github_api_access` means `"none"`; any present non-enum value is refused."""
     if "github_api_access" not in obj:
@@ -235,6 +274,7 @@ def _admit_params_from_spec(spec: dict, auth_origin: dict, has_unknown: bool = F
         raise CodecError("unauthorized_origin", "authenticated grant_ceiling.delegation is required")
     origin_val = _require_str(auth_origin, "origin")
     parent_state = _require_str(auth_origin, "parent_state") if origin_val == "delegated" else str(auth_origin.get("parent_state") or "running")
+    allow_new_children, hold_reason = _mandate_child_action(auth_origin)
     target = spec["target"]
     brief = spec["brief"]
     auth = spec["authority"]
@@ -278,6 +318,8 @@ def _admit_params_from_spec(spec: dict, auth_origin: dict, has_unknown: bool = F
         "owner": _require_str(auth_origin, "owner"),
         "parent_work_id": str(auth_origin.get("parent_work_id") or ""),
         "parent_state": parent_state,
+        "allow_new_children": allow_new_children,
+        "new_children_hold_reason": hold_reason,
         "allowed_supervisors": list(auth_origin.get("allowed_supervisors") or []),
         "allowed_repos": list(auth_origin.get("allowed_repos") or []),
         "allowed_landing_destinations": list(auth_origin.get("allowed_landing_destinations") or []),
@@ -379,12 +421,25 @@ def check_delegated_child_against_parent(
         if parent_grant.get("max_brief_bytes") is not None
         else int(child_spec["limits"]["max_brief_bytes"])
     )
+    action_context = {
+        key: parent_context[key]
+        for key in (
+            "mandate_action",
+            "exec_mandate_action",
+            "allow_new_children",
+            "new_children_hold_reason",
+        )
+        if key in parent_context
+    }
+    allow_new_children, hold_reason = _mandate_child_action(action_context)
     auth_origin = {
         "origin": "delegated",
         "caller_id": str(parent_context.get("caller_id") or ""),
         "owner": str(parent_context.get("owner") or "local-parent"),
         "parent_work_id": str(parent_context.get("parent_work_id") or parent_context.get("work_id") or "wrk_parent"),
         "parent_state": str(parent_context.get("parent_state") or "running"),
+        "allow_new_children": allow_new_children,
+        "new_children_hold_reason": hold_reason,
         "allowed_supervisors": list(parent_context["allowed_supervisors"]) if parent_context.get("allowed_supervisors") is not None else [],
         "allowed_repos": allowed_repos,
         "allowed_landing_destinations": list(eff["allowed_landing_destinations"]),

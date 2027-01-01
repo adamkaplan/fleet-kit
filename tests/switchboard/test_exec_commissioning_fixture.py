@@ -29,6 +29,7 @@ for _p in (TESTS_SWITCHBOARD_DIR, REPO_ROOT, REPO_ROOT / "bin"):
         sys.path.insert(0, str(_p))
 
 from support.core import Base, sb
+from fleetkit import exec_client as ec
 from fleetkit.exec_client import SubmissionStore, TransportError
 from fleetkit.exec_client.codec import LOOKUP_SCHEMA, canonical_spec_sha256, validate_lookup_response, validate_workspec
 from fleetkit.exec_client.kernel import decide_commission_check
@@ -700,7 +701,7 @@ class TestExecCommissioningFixture(Base):
         r7b = self.cf.reconcile_mandate_running_work(
             record, lookup="unreadable", events=[], mandate_id="mnd-issue-580", grant_version=1, now_epoch_s=1900000100, transport=tr
         )
-        self.assertEqual(r7b["action"], {"issue_cancel": False, "allow_new_children": False, "allow_landing": True})
+        self.assertEqual(r7b["action"], {"issue_cancel": False, "allow_new_children": False, "allow_landing": True, "new_children_hold_reason": "mandate_unreadable"})
         self.assertEqual(tr.cancel_calls, 0)
         self.assertEqual(record["exec_cancel_state"], "active")
 
@@ -731,7 +732,7 @@ class TestExecCommissioningFixture(Base):
             "grant_version": 1,
             "now_epoch_s": 2000000000,
         })
-        self.assertEqual(exp, {"issue_cancel": True, "allow_new_children": False, "allow_landing": False})
+        self.assertEqual(exp, {"issue_cancel": True, "allow_new_children": False, "allow_landing": False, "new_children_hold_reason": "mandate_expired"})
 
     def test_issue_comment_approval_and_exact_plan_rev_end_to_end(self):
         """#581 + #582: issue-comment approval record + exact plan revision hashing -> compiled Lean kernel."""
@@ -1082,6 +1083,152 @@ class TestExecCommissioningFixture(Base):
         finally:
             os.environ.clear()
             os.environ.update(orig_env)
+
+    def test_running_mandate_reconcile_reaches_durable_delegated_child_admission(self):
+        """The real provider -> durable parent record -> prepare_delegated_launch path fails closed."""
+        parent_cc = ec.compute_child_ceiling("caretaker", ec.load_role_catalog(), landing_destinations=["refs/heads/main"])
+        mandate_id, grant_version = "mnd-running-child", 7
+        issued = {
+            "mandate_id": mandate_id,
+            "grant_version": grant_version,
+            "principal_id": "owner-1",
+            "tenant_id": "tenant-1",
+            "environment": "staging",
+            "goal_rev": "goal-r1",
+            "criteria_rev": "criteria-r1",
+            "delivery_rev": "delivery-r1",
+            "deliverable_kind": "required_landed_code",
+            "granted_approve_actor": "owner-1",
+            "granted_commission_actor": "owner-1",
+            "granted_choose_mode_actor": "owner-1",
+            "ceiling": {
+                "effect_class": "land_gated", "repo_access": "write", "landing_policy": "main_gated",
+                "preview_access": "none", "egress_profile": "standard", "github_api_access": "none",
+                "delegation_allowed": True, "remaining_depth": 2, "remaining_children": 10,
+                "min_proof_requirement": "turn_evidence", "deadline_epoch_s": 1900900000,
+                "remaining_timeout_seconds": 20000, "remaining_seats": 4, "max_inflight": 10,
+                "current_inflight": 0, "max_brief_bytes": 65536,
+            },
+            "allowed_repos": [REPO_NAME], "allowed_source_refs": ["main"],
+            "allowed_landing_destinations": ["refs/heads/main"],
+        }
+        record = {
+            "worker": "w-mandate-parent", "backend": "floor", "exec_transport": "http",
+            "exec_owner": "owner-1", "exec_supervisor_id": "sup-1", "exec_environment": "staging",
+            "exec_client_label": f"{mandate_id}.v{grant_version}", "exec_idempotency_key": "idem-parent",
+            "work_id": "wrk_parent_running", "exec_cancel_state": "active", "repo": REPO_NAME,
+        }
+        record_path = self.state / "cloud" / "w-mandate-parent.json"
+        record_path.write_text(json.dumps(record, sort_keys=True), encoding="utf-8")
+        env = {"CW_FLOOR_EXEC_OWNER": "owner-1", "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-1", "CW_FLOOR_ENVIRONMENT": "staging"}
+        runner = self.cf.ExecSupervisorRunner(self.state, env=env)
+
+        class _CancelTransport:
+            def __init__(self):
+                self.cancel_calls = 0
+            def cancel_admission(self, work_id, operation_id=None, idempotency_key=""):
+                self.cancel_calls += 1
+                return {"outcome": "confirmed", "work_id": work_id, "state": "cancelled", "terminal_preserved": False}
+
+        transport = _CancelTransport()
+        provider_state = [ {"lookup": "present", "events": [{"kind": "issued", "record": issued}]} ]
+        old_provider = self.cf.MANDATE_EVENTS_PROVIDER
+        starts = {}
+        admissions = []
+
+        def _parent_context():
+            durable = json.loads(record_path.read_text(encoding="utf-8"))
+            durable.update({
+                "owner": "owner-1", "parent_work_id": durable["work_id"], "parent_state": "running",
+                "allowed_supervisors": ["sup-1"], "allowed_repos": [REPO_NAME], "now_epoch_s": 1900000000,
+                "effective_grant": {
+                    "repo": REPO_NAME, "effect_class": "artifact_only", "repo_access": "read",
+                    "landing_policy": "none", "allowed_landing_destinations": [], "preview_access": "none",
+                    "egress_profile": "standard", "github_api_access": "write",
+                    "delegation": {"allowed": True, "max_depth": 2, "max_children": 10, "child_ceiling": parent_cc},
+                    "deadline_epoch_s": 1900900000, "max_seats": 4, "max_brief_bytes": 65536,
+                },
+            })
+            return durable
+
+        def _observe(spec, context, **kwargs):
+            decision = original_check(spec, context, **kwargs)
+            admissions.append(decision)
+            return decision
+
+        def _child(key, context=None):
+            spec, envelope = ec.prepare_delegated_launch(
+                role_name="coder", operation_id="op_" + key, idempotency_key=key,
+                repo=REPO_NAME, ref="main", branch="work/fix", landing_destination="refs/heads/main",
+                brief_text="Implement bounded fix.", deadline_epoch_s=1900008000,
+                parent_context=context or _parent_context(),
+            )
+            self.assertEqual(envelope["launches"], [spec])
+            return spec, envelope
+
+        original_check = ec.check_delegated_child_against_parent
+        try:
+            self.cf.MANDATE_EVENTS_PROVIDER = lambda _record, _source: provider_state[0]
+            with mock.patch("fleetkit.exec_client.client.check_delegated_child_against_parent", side_effect=_observe):
+                active = runner._reconcile_mandate_works(transport, env, 1900000000)[0]
+                self.assertTrue(active["allow_new_children"])
+                old_spec, old_env = _child("idem-already-started")
+                starts.setdefault(admissions[-1]["domain_key"], old_env)
+                self.assertEqual(len(starts), 1)
+
+                provider_state[0] = {"lookup": "unreadable", "events": []}
+                held = runner._reconcile_mandate_works(transport, env, 1900000010)[0]
+                self.assertEqual(held["new_children_hold_reason"], "mandate_unreadable")
+                self.assertFalse(held["issue_cancel"])
+                self.assertEqual(json.loads(record_path.read_text())["exec_cancel_state"], "active")
+                for wake in range(2):
+                    with self.assertRaises(ec.CodecError) as refused:
+                        _child("idem-held-%d" % wake)
+                    self.assertEqual(refused.exception.code, "mandate_unreadable")
+                self.assertEqual(len(starts), 1)
+
+                provider_state[0] = {"lookup": "present", "events": [{"kind": "issued", "record": issued}]}
+                restored = runner._reconcile_mandate_works(transport, env, 1900000020)[0]
+                self.assertTrue(restored["allow_new_children"])
+                for _ in range(2):
+                    spec, envelope = _child("idem-held-restore")
+                    starts.setdefault(admissions[-1]["domain_key"], envelope)
+                self.assertEqual(len(starts), 2)
+                self.assertEqual(admissions[-1], admissions[-2])
+
+            # All other policy-closed reasons are durably named and refuse a child envelope.
+            superseding = dict(issued)
+            superseding["grant_version"] = grant_version + 1
+            expired = dict(issued)
+            expired["ceiling"] = dict(issued["ceiling"], deadline_epoch_s=1900000030)
+            cases = (
+                ("mandate_absent", {"lookup": "absent", "events": []}),
+                ("mandate_withdrawn", {"lookup": "present", "events": [{"kind": "issued", "record": issued}, {"kind": "withdrawn", "mandate_id": mandate_id, "grant_version": grant_version}]}),
+                ("mandate_superseded", {"lookup": "present", "events": [{"kind": "issued", "record": issued}, {"kind": "issued", "record": superseding}]}),
+                ("mandate_expired", {"lookup": "present", "events": [{"kind": "issued", "record": expired}]}),
+            )
+            for reason, provider_result in cases:
+                current = json.loads(record_path.read_text(encoding="utf-8"))
+                current["exec_cancel_state"] = "active"
+                record_path.write_text(json.dumps(current, sort_keys=True), encoding="utf-8")
+                provider_state[0] = provider_result
+                out = runner._reconcile_mandate_works(transport, env, 1900000040)[0]
+                self.assertEqual(out["new_children_hold_reason"], reason)
+                self.assertEqual(json.loads(record_path.read_text())["exec_mandate_action"]["new_children_hold_reason"], reason)
+                with self.assertRaises(ec.CodecError) as refused:
+                    _child("idem-closed-" + reason)
+                self.assertEqual(refused.exception.code, reason)
+
+            # A present malformed durable action cannot be mistaken for the absent legacy state.
+            malformed_ctx = _parent_context()
+            malformed_ctx["exec_mandate_action"] = {"allow_new_children": False}
+            with self.assertRaises(ec.CodecError) as malformed:
+                _child("idem-malformed-durable", malformed_ctx)
+            self.assertEqual(malformed.exception.code, "malformed_mandate_action")
+            self.assertGreater(transport.cancel_calls, 0)
+        finally:
+            self.cf.MANDATE_EVENTS_PROVIDER = old_provider
+            runner.close()
 
     def test_github_mandate_assessment_reader_off_by_default_and_per_job_isolation(self):
         """Items (a), (b), (c):

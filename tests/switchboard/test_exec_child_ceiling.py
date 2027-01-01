@@ -16,8 +16,10 @@ import copy
 import hashlib
 import json
 import os
+import re
 import sys
 from pathlib import Path
+from unittest import mock
 
 TESTS_SWITCHBOARD_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TESTS_SWITCHBOARD_DIR.parents[1]
@@ -28,6 +30,8 @@ if str(REPO_ROOT) not in sys.path:
 
 from support.core import Base
 from fleetkit import exec_client as ec
+from fleetkit.core.kernel_client import KernelError
+from fleetkit.exec_client.kernel import MANDATE_CHILD_HOLD_REASONS
 
 _REAL_BIN = REPO_ROOT / "fsm" / "generic-exec-kernel" / ".lake" / "build" / "bin" / "fleet-generic-exec-kernel"
 _FAKE_BIN = REPO_ROOT / "tests" / "fixtures" / "fake_generic_exec_kernel.py"
@@ -51,10 +55,10 @@ def _auth_origin(origin="direct", *, ceiling_override=None, allowed_landing_dest
         "preview_access": "none",
         "egress_profile": "standard",
         "github_api_access": "write",
-        "delegation": {"allowed": True, "remaining_depth": 2, "remaining_children": 20},
+        "delegation": {"allowed": True, "remaining_depth": 2, "remaining_children": 1000000},
         "min_proof_requirement": "turn_evidence",
         "deadline_epoch_s": 1797900000,
-        "remaining_timeout_seconds": 3600,
+        "remaining_timeout_seconds": 10000,
         "remaining_seats": 4,
         "max_inflight": 10,
         "current_inflight": 0,
@@ -72,7 +76,7 @@ def _auth_origin(origin="direct", *, ceiling_override=None, allowed_landing_dest
         "allowed_repos": ["acme-org/widget-service"],
         "allowed_landing_destinations": list(allowed_landing_destinations if allowed_landing_destinations is not None else ["refs/heads/main"]),
         "grant_ceiling": ceiling,
-        "now_epoch_s": 1797870000,
+        "now_epoch_s": 1797868000,
     }
 
 
@@ -340,7 +344,7 @@ class TestExecChildCeiling(Base):
             "parent_state": "running",
             "allowed_supervisors": ["supervisor-alpha"],
             "allowed_repos": ["acme-org/widget-service"],
-            "now_epoch_s": 1797870000,
+            "now_epoch_s": 1797868000,
             "effective_grant": {
                 "repo": "acme-org/widget-service",
                 "effect_class": "artifact_only",
@@ -405,6 +409,83 @@ class TestExecChildCeiling(Base):
         )
         self.assertEqual(len(env_unknown["launches"]), 1)
 
+        # Optional mandate action is tri-state: absent is the legacy/not-mandate-bound path;
+        # a present complete action is enforced; every present malformed value refuses.
+        admissions = []
+        real_check = ec.check_delegated_child_against_parent
+
+        def _observed_check(child_spec, child_ctx, **kwargs):
+            decision = real_check(child_spec, child_ctx, **kwargs)
+            admissions.append(decision)
+            return decision
+
+        def _child(key, action_marker=...):
+            ctx = copy.deepcopy(parent_ctx)
+            if action_marker is not ...:
+                ctx["mandate_action"] = action_marker
+            return ec.prepare_delegated_launch(
+                role_name="coder",
+                operation_id="op_" + key,
+                idempotency_key=key,
+                repo="acme-org/widget-service",
+                ref="main",
+                branch="work/fix",
+                landing_destination="refs/heads/main",
+                brief_text="Implement fix.",
+                deadline_epoch_s=1797876000,
+                parent_context=ctx,
+                kernel_bin=self.kbin,
+            )
+
+        with mock.patch("fleetkit.exec_client.client.check_delegated_child_against_parent", side_effect=_observed_check):
+            # Legacy absent action still admits exactly once.
+            legacy_spec, legacy_env = _child("idem_legacy_absent")
+            self.assertEqual(legacy_env["launches"], [legacy_spec])
+            self.assertEqual(admissions[-1]["decision"], "admit")
+
+            # Every Lean closed reason is the exact delegated rejection reason.
+            for reason in sorted(MANDATE_CHILD_HOLD_REASONS):
+                with self.assertRaises(ec.CodecError) as held:
+                    _child("idem_held_" + reason, {"allow_new_children": False, "new_children_hold_reason": reason})
+                self.assertEqual(held.exception.code, reason)
+
+            malformed = (
+                None, [], "unreadable", {},
+                {"allow_new_children": False},
+                {"new_children_hold_reason": "mandate_expired"},
+                {"allow_new_children": False, "new_children_hold_reason": "unknown_reason"},
+                {"allow_new_children": True, "new_children_hold_reason": "mandate_expired"},
+                {"allow_new_children": "false", "new_children_hold_reason": "mandate_unreadable"},
+            )
+            for index, action in enumerate(malformed):
+                with self.subTest(action=index):
+                    with self.assertRaises(ec.CodecError) as bad:
+                        _child("idem_bad_%d" % index, action)
+                    self.assertEqual(bad.exception.code, "malformed_mandate_action")
+
+            unreadable = {"allow_new_children": False, "new_children_hold_reason": "mandate_unreadable"}
+            for wake in range(2):
+                with self.assertRaises(ec.CodecError) as held:
+                    _child("idem_deferred_%d" % wake, unreadable)
+                self.assertEqual(held.exception.code, "mandate_unreadable")
+
+            restored = {"allow_new_children": True, "new_children_hold_reason": ""}
+            first_spec, first_env = _child("idem_deferred", restored)
+            second_spec, second_env = _child("idem_deferred", restored)
+
+        self.assertEqual(first_env["launches"], [first_spec])
+        self.assertEqual(second_env["launches"], [second_spec])
+        restored_admissions = admissions[-2:]
+        self.assertEqual(len(restored_admissions), 2)
+        self.assertEqual(restored_admissions[0], restored_admissions[1])
+        # Model the real idempotent submission boundary with the kernel's own returned domain,
+        # not a test-populated set of (parent, idempotency-key) tuples.
+        started_by_domain = {}
+        for spec, envelope, admission in ((first_spec, first_env, restored_admissions[0]), (second_spec, second_env, restored_admissions[1])):
+            self.assertEqual(envelope["launches"], [spec])
+            started_by_domain.setdefault(admission["domain_key"], envelope)
+        self.assertEqual(len(started_by_domain), 1)
+
         # Decision 3: circular delegatable_roles of length 2 (A->B->A) and length 3 (A->B->C->A) are refused!
         raw_cat = json.loads((REPO_ROOT / "agents" / "role-catalog.json").read_text(encoding="utf-8"))
         for cyc_name, edges in (
@@ -434,6 +515,61 @@ class TestExecChildCeiling(Base):
         bad_mismatch["child_ceiling"] = parent_cc
         with self.assertRaises(KernelError):
             ec.decide_admit(bad_mismatch, binary=self.kbin)
+
+    def test_mandate_action_kernel_shape_parity_and_version_skew(self):
+        lean_text = (REPO_ROOT / "fsm" / "generic-exec-kernel" / "GenericExecKernel.lean").read_text(encoding="utf-8")
+        helper = lean_text.split("def isMandateChildHoldReason", 1)[1].split("def decideAdmit", 1)[0]
+        lean_reasons = frozenset(re.findall(r'"(mandate_[a-z_]+)"', helper))
+        self.assertEqual(lean_reasons, MANDATE_CHILD_HOLD_REASONS)
+
+        doc = json.loads((REPO_ROOT / "fsm" / "generic-exec-kernel" / "vectors.json").read_text(encoding="utf-8"))
+        delegated = next(v for v in doc["vectors"] if v["method"] == "exec.admit" and v["params"].get("origin") == "delegated" and v["expected"]["decision"] == "admit")
+        base_params = copy.deepcopy(delegated["params"])
+        for reason in sorted(MANDATE_CHILD_HOLD_REASONS):
+            with self.subTest(reason=reason):
+                held = copy.deepcopy(base_params)
+                held["allow_new_children"] = False
+                held["new_children_hold_reason"] = reason
+                self.assertEqual(ec.decide_admit(held, binary=self.kbin)["error_code"], reason)
+                ignored_allow = copy.deepcopy(held)
+                ignored_allow["allow_new_children"] = True
+                with self.assertRaises(KernelError):
+                    ec.decide_admit(ignored_allow, binary=self.kbin)
+
+        for broken in (
+            ("allow_new_children", True),
+            ("new_children_hold_reason", "mandate_unreadable"),
+        ):
+            malformed = copy.deepcopy(base_params)
+            malformed.pop("allow_new_children", None)
+            malformed.pop("new_children_hold_reason", None)
+            malformed[broken[0]] = broken[1]
+            with self.assertRaises(KernelError):
+                ec.decide_admit(malformed, binary=self.kbin)
+
+        running = next(v for v in doc["vectors"] if v["id"] == "mnd_14_running_unreadable_option_a")
+        from fleetkit.exec_client import kernel as exec_kernel
+        fake_path = str(_FAKE_BIN)
+        for row in doc["vectors"]:
+            if row.get("id", "").startswith("mnd_1") and row.get("method") == "exec.mandate_running_action":
+                real = exec_kernel.decide_mandate_running_action(row["params"], binary=self.kbin)
+                fake = exec_kernel.decide_mandate_running_action(row["params"], binary=fake_path)
+                self.assertEqual(real, row["expected"], row["id"])
+                self.assertEqual(fake, real, row["id"])
+        entry = exec_kernel._CLIENTS.pop(fake_path, None)
+        if entry is not None:
+            entry[0].close()
+        with mock.patch.dict(os.environ, {"FLEET_FAKE_MANDATE_ACTION_SHAPE": "three-key"}):
+            with self.assertRaises(KernelError):
+                exec_kernel.decide_mandate_running_action(running["params"], binary=fake_path)
+        entry = exec_kernel._CLIENTS.pop(fake_path, None)
+        if entry is not None:
+            entry[0].close()
+
+        with mock.patch.dict(os.environ, {"FLEET_FAKE_GENERIC_EXEC_VERSION": "0.1.0"}):
+            with self.assertRaises(KernelError) as incompatible:
+                exec_kernel.decide_mandate_running_action(running["params"], binary=fake_path)
+            self.assertIn("incompatible generic exec kernel protocol version", str(incompatible.exception))
 
     def test_shared_child_ceiling_vectors_hash_parity(self):
         raw_bytes = _SHARED_VECTORS.read_bytes()

@@ -3652,6 +3652,15 @@ def reconcile_mandate_running_work(record, *, lookup, events, mandate_id, grant_
         "grant_version": int(grant_version),
         "now_epoch_s": int(now_epoch_s),
     })
+    # This is the authenticated server fact consumed at the delegated child-admission
+    # boundary. Persist it before any early return/cancel attempt so a deferred wake or a
+    # process restart cannot fall back to the old allow-by-default behaviour.
+    record["exec_mandate_action"] = {
+        "allow_new_children": action["allow_new_children"],
+        "new_children_hold_reason": action["new_children_hold_reason"],
+    }
+    if save_record is not None:
+        save_record(record)
     if not action["issue_cancel"]:
         return {"action": action, "cancel_decision": None, "confirmed": False}
 
@@ -8482,8 +8491,14 @@ class ExecSupervisorRunner:
                             self._mandate_issue_cache[cache_key] = (now_m, m_state)
                             fresh_read = True
                         tick_issue_cache[cache_key] = (m_state, fresh_read)
-                lookup = str((m_state or {}).get("lookup") or "unreadable")
-                events = list((m_state or {}).get("events") or [])
+                if not isinstance(m_state, dict):
+                    raise ValueError("mandate provider result must be an object")
+                raw_lookup = m_state.get("lookup")
+                raw_events = m_state.get("events")
+                if raw_lookup not in ("absent", "unreadable", "present") or not isinstance(raw_events, list):
+                    raise ValueError("malformed mandate provider result")
+                lookup = str(raw_lookup)
+                events = list(raw_events)
             except Exception:
                 lookup, events, fresh_read = "unreadable", [], True
             u_key = (str(rec.get("worker") or ""), mid, ver)
@@ -8523,8 +8538,25 @@ class ExecSupervisorRunner:
                     save_record=lambda updated, p=rpath: _write_private(p, json.dumps(updated, sort_keys=True)),
                 )
                 self._mandate_cancel_alerted.discard((str(rec.get("worker") or ""), mid, ver))
-                results.append({"worker": rec.get("worker"), "mandate_id": mid, "grant_version": ver, "confirmed": out["confirmed"], "issue_cancel": out["action"]["issue_cancel"]})
+                results.append({
+                    "worker": rec.get("worker"),
+                    "mandate_id": mid,
+                    "grant_version": ver,
+                    "confirmed": out["confirmed"],
+                    "issue_cancel": out["action"]["issue_cancel"],
+                    "allow_new_children": out["action"]["allow_new_children"],
+                    "new_children_hold_reason": out["action"]["new_children_hold_reason"],
+                })
             except Exception as err:
+                # Never retain a previous allow action after malformed provider/kernel facts or a
+                # protocol-shape skew. The intentionally incomplete object is itself refused by
+                # the child adapter and remains visible as an incompatibility until a good
+                # reconcile replaces it.
+                rec["exec_mandate_action"] = {"incompatibility": "mandate_running_action_unreadable"}
+                try:
+                    _write_private(rpath, json.dumps(rec, sort_keys=True))
+                except Exception:
+                    pass
                 err_txt = scrub(err, 140)
                 print("exec_supervisor: mandate reconcile failed for %s (%s)" % (scrub(rec.get("worker"), 40), err_txt), file=sys.stderr)
                 alert_key = (str(rec.get("worker") or ""), mid, ver)

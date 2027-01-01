@@ -27,7 +27,7 @@ private def errResp (id : Json) (code : Int) (msg : String) (data : Option Strin
 private def helloJson : Json :=
   Json.mkObj [
     ("kernel", Json.str "fleet-generic-exec-kernel"),
-    ("version", Json.str "0.1.0"),
+    ("version", Json.str "0.2.0"),
     ("lean", Json.str Lean.versionString),
     ("methods", Json.arr #[
       Json.str "exec.admit",
@@ -199,6 +199,15 @@ private def handleAdmit (p : Json) : Except String Json := do
   let owner ← p.getObjValAs? String "owner"
   let parentWorkId := (p.getObjValAs? String "parent_work_id").toOption.getD ""
   let parentState ← parseParentState ((p.getObjValAs? String "parent_state").toOption.getD "running")
+  let (allowNewChildren, newChildrenHoldReason) ← match p.getObjVal? "allow_new_children", p.getObjVal? "new_children_hold_reason" with
+    | .error _, .error _ => pure (true, "")
+    | .ok (.bool allow), .ok (.str reason) => pure (allow, reason)
+    | .ok _, .ok _ => throw "mandate child-action fields have invalid types"
+    | _, _ => throw "mandate child-action fields must be present together"
+  if allowNewChildren && !newChildrenHoldReason.isEmpty then
+    throw "new_children_hold_reason requires allow_new_children=false"
+  if !allowNewChildren && !isMandateChildHoldReason newChildrenHoldReason then
+    throw "invalid new_children_hold_reason"
   let allowedSupervisors ← parseStrList p "allowed_supervisors"
   let allowedRepos ← parseStrList p "allowed_repos"
   let allowedLandingDestinations ← parseStrList p "allowed_landing_destinations"
@@ -231,6 +240,7 @@ private def handleAdmit (p : Json) : Except String Json := do
     deadlineEpochS, timeoutSeconds, maxSeats, maxBriefBytes,
     proofRequirement, supervisorHintTarget,
     origin, callerId, owner, parentWorkId, parentState,
+    allowNewChildren, newChildrenHoldReason,
     allowedSupervisors, allowedRepos, allowedLandingDestinations, ceiling, nowEpochS
   }
   match dec with
@@ -649,7 +659,8 @@ private def handleMandateRunningAction (p : Json) : Except String Json := do
   pure (Json.mkObj [
     ("issue_cancel", Json.bool dec.issueCancel),
     ("allow_new_children", Json.bool dec.allowNewChildren),
-    ("allow_landing", Json.bool dec.allowLanding)
+    ("allow_landing", Json.bool dec.allowLanding),
+    ("new_children_hold_reason", Json.str dec.newChildrenHoldReason)
   ])
 
 private def owedDutyActionStr : OwedDutyAction → String

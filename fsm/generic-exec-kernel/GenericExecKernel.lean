@@ -220,6 +220,8 @@ structure AdmitInput where
   owner : String
   parentWorkId : String
   parentState : ParentState
+  allowNewChildren : Bool := true
+  newChildrenHoldReason : String := ""
   allowedSupervisors : List String
   allowedRepos : List String
   allowedLandingDestinations : List String
@@ -268,6 +270,11 @@ def isGatedLanding (lp : LandingPolicy) : Bool :=
 
 def isReadLikeEffect (ec : EffectClass) : Bool :=
   ec == .readOnly || ec == .artifactOnly
+
+/-- Closed reasons emitted by mandate governance. Keep this as the Lean policy set consumed by
+    both JSON parsing and admission; Python and the fake kernel are parity-tested against it. -/
+def isMandateChildHoldReason (reason : String) : Bool :=
+  ["mandate_unreadable", "mandate_absent", "mandate_withdrawn", "mandate_superseded", "mandate_expired"].contains reason
 
 def decideAdmit (inp : AdmitInput) : AdmitDecision :=
   if inp.schema != "workspec.v1" then
@@ -346,6 +353,12 @@ def decideAdmit (inp : AdmitInput) : AdmitDecision :=
     .reject "landing_gate_bypass_forbidden"
   else if inp.hasChildCeiling && !childCeilingFits inp.childCeiling (ceilingAsChildCeiling inp) then
     .reject "authority_widening"
+  else if inp.origin == .delegated && inp.allowNewChildren && !inp.newChildrenHoldReason.isEmpty then
+    .reject "malformed_mandate_action"
+  else if inp.origin == .delegated && !inp.allowNewChildren && !isMandateChildHoldReason inp.newChildrenHoldReason then
+    .reject "malformed_mandate_action"
+  else if inp.origin == .delegated && !inp.allowNewChildren then
+    .reject inp.newChildrenHoldReason
   else
     let scopeKey := match inp.origin with
       | .direct => inp.callerId

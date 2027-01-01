@@ -5,8 +5,14 @@ Used ONLY by unit tests when no compiled Lean `fleet-generic-exec-kernel` binary
 production code (`fleetkit/exec_client/kernel.py`) NEVER falls back to this fixture.
 """
 import json
+import os
 import re
 import sys
+from pathlib import Path
+
+if str(Path(__file__).resolve().parents[2]) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from fleetkit.exec_client.kernel import MANDATE_CHILD_HOLD_REASONS
 
 _SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 _EFFECT_RANK = {"read_only": 0, "artifact_only": 1, "workspace_write": 2, "land_gated": 3}
@@ -35,6 +41,18 @@ def _handle_admit(p):
     pa, ep, pr = p["preview_access"], p["egress_profile"], p["proof_requirement"]
     gh_api = p.get("github_api_access", "none")
     pstate = p.get("parent_state", "running")
+    allow_present = "allow_new_children" in p
+    reason_present = "new_children_hold_reason" in p
+    if allow_present != reason_present:
+        raise ValueError("mandate child-action fields must be present together")
+    allow_new_children = p.get("allow_new_children", True)
+    hold_reason = p.get("new_children_hold_reason", "")
+    if not isinstance(allow_new_children, bool) or not isinstance(hold_reason, str):
+        raise ValueError("mandate child-action fields have invalid types")
+    if allow_new_children and hold_reason:
+        raise ValueError("new_children_hold_reason requires allow_new_children=false")
+    if not allow_new_children and hold_reason not in MANDATE_CHILD_HOLD_REASONS:
+        raise ValueError("invalid new_children_hold_reason")
     c = p["ceiling"]
     c_gh_api = c.get("github_api_access", "none")
     for val, tbl, name in (
@@ -163,9 +181,45 @@ def _handle_admit(p):
             or _GH_API_RANK[cc_gh] > _GH_API_RANK[c.get("github_api_access", "none")]
         ):
             return rej("authority_widening")
+    if origin == "delegated" and not allow_new_children:
+        return rej(hold_reason)
     scope_key = p["caller_id"] if origin == "direct" else p["parent_work_id"]
     dk = f"{origin}:{_lp(p['owner'])}:{_lp(scope_key)}:{_lp(p['idempotency_key'])}"
     return {"decision": "admit", "domain_key": dk, "error_code": ""}
+
+
+def _handle_mandate_running_action(p):
+    lookup = p.get("lookup")
+    events = p.get("events")
+    if lookup not in ("absent", "unreadable", "present") or not isinstance(events, list):
+        raise ValueError("invalid mandate running-action request")
+    mid, ver, now_s = str(p.get("mandate_id") or ""), int(p.get("grant_version") or 0), int(p.get("now_epoch_s") or 0)
+    if lookup == "unreadable":
+        action = {"issue_cancel": False, "allow_new_children": False, "allow_landing": True, "new_children_hold_reason": "mandate_unreadable"}
+    elif lookup == "absent":
+        action = {"issue_cancel": True, "allow_new_children": False, "allow_landing": False, "new_children_hold_reason": "mandate_absent"}
+    else:
+        withdrawn = any(ev.get("kind") == "withdrawn" and ev.get("mandate_id") == mid and ev.get("grant_version") == ver for ev in events if isinstance(ev, dict))
+        issued = [ev.get("record") for ev in events if isinstance(ev, dict) and ev.get("kind") == "issued" and isinstance(ev.get("record"), dict)]
+        exact = next((rec for rec in issued if rec.get("mandate_id") == mid and rec.get("grant_version") == ver), None)
+        latest = max([int(rec.get("grant_version") or 0) for rec in issued if rec.get("mandate_id") == mid] or [0])
+        if withdrawn:
+            reason = "mandate_withdrawn"
+        elif exact is None:
+            reason = "mandate_absent"
+        elif latest > ver:
+            reason = "mandate_superseded"
+        elif int(((exact.get("ceiling") or {}).get("deadline_epoch_s") or 0)) <= now_s:
+            reason = "mandate_expired"
+        else:
+            reason = ""
+        if reason:
+            action = {"issue_cancel": True, "allow_new_children": False, "allow_landing": False, "new_children_hold_reason": reason}
+        else:
+            action = {"issue_cancel": False, "allow_new_children": True, "allow_landing": True, "new_children_hold_reason": ""}
+    if os.environ.get("FLEET_FAKE_MANDATE_ACTION_SHAPE") == "three-key":
+        action.pop("new_children_hold_reason", None)
+    return action
 
 
 def _handle_admission_step(p):
@@ -426,6 +480,7 @@ _HANDLERS = {
     "exec.observe_state": _handle_observe_state,
     "exec.artifact_read_auth": _handle_artifact_read_auth,
     "exec.format_summary": _handle_format_summary,
+    "exec.mandate_running_action": _handle_mandate_running_action,
 }
 
 
@@ -444,7 +499,10 @@ def main():
         method = req.get("method")
         params = req.get("params") or {}
         if method == "kernel.hello":
-            resp = {"jsonrpc": "2.0", "id": rid, "result": {"kernel": "fake-generic-exec-kernel", "version": "0.1.0"}}
+            resp = {"jsonrpc": "2.0", "id": rid, "result": {
+                "kernel": "fake-generic-exec-kernel",
+                "version": os.environ.get("FLEET_FAKE_GENERIC_EXEC_VERSION", "0.2.0"),
+            }}
         elif method == "kernel.shutdown":
             sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid, "result": None}) + "\n")
             sys.stdout.flush()
