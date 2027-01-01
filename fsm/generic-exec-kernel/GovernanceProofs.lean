@@ -297,16 +297,76 @@ def nextFailureA : FailureFact :=
 def foreignFailureA : FailureFact :=
   { nextFailureA with operationItem := "C", failingTarget := "C" }
 
+def failedOperationA (n : Nat) : OperationFact := {
+  key := { opA with runningNumber := n }, state := .failed,
+  workId := s!"work-A-{n}", resultId := s!"result-A-{n}", resultDigest := s!"digest-A-{n}",
+  outcome := .blocked .runFailed "failed" [], landedCommit := "", landingDestination := ""
+}
+
+def failureXA (n : Nat) : FailureFact :=
+  { oldFailureA with runningNumber := n, evidenceDigest := s!"failure-X-{n}" }
+
+def failureYA (n : Nat) : FailureFact :=
+  { failureXA n with cause := .reviewFailure, checkOrRule := "review", failingTarget := "A-review" }
+
+def retryClaimInput (n : Nat) (completed : List Nat) (failures : List FailureFact)
+    (next : Option FailureFact) : ClaimInput :=
+  { claimInputA8 with
+      existingClaims := []
+      operation := { opA with runningNumber := n }
+      resolvedBases := [{ baseA with operation := { opA with runningNumber := n } }]
+      completionFacts :=
+        [{ openFact itemA with operationResults := completed.map failedOperationA },
+          openFact itemB, openFact itemC]
+      failures := failures
+      nextFailure := next
+  }
+
+theorem failure_identity_ignores_attempt_evidence
+    (n m : Nat) (digestX digestY : String) :
+    failureIdentity { failureXA n with evidenceDigest := digestX } =
+      failureIdentity { failureXA m with evidenceDigest := digestY } := rfl
+
+theorem failure_identity_retains_typed_failure_fields :
+    failureIdentity (failureXA 1) ≠ failureIdentity (failureYA 2) := by decide
+
+theorem claim_next_running_number_allows_first_repair :
+    (decideClaim (retryClaimInput 2 [1] [failureXA 1] (some (failureXA 1)))).granted = true := rfl
+
+theorem repeated_failure_identity_at_any_earlier_running_number_blocks :
+    (decideClaim (retryClaimInput 3 [1, 2] [failureXA 1, failureXA 2]
+      (some (failureXA 2)))).errorCode = "blocked_no_progress" := rfl
+
+theorem all_history_x_y_x_blocks_latest_only_fold :
+    (decideClaim (retryClaimInput 4 [1, 2, 3]
+      [failureXA 1, failureYA 2, failureXA 3] (some (failureXA 3)))).errorCode =
+      "blocked_no_progress" := rfl
+
+theorem different_typed_previous_failure_allows_next_repair :
+    (decideClaim (retryClaimInput 3 [1, 2] [failureXA 1, failureYA 2]
+      (some (failureYA 2)))).granted = true := rfl
+
+theorem explicit_null_cannot_omit_required_next_failure :
+    (decideClaim (retryClaimInput 2 [1] [failureXA 1] none)).errorCode =
+      "missing_next_failure" := rfl
+
+theorem claim_reuses_logical_stream_for_platform_retry_cap :
+    (decideClaim { (retryClaimInput 3 [1, 2] [failureXA 1, failureYA 2]
+      (some (failureYA 2))) with
+        scheduledRetryKeys := [opA]
+        temporaryPlatformFault := true
+        wakeTime := 10 }).errorCode = "retry_refused" := rfl
+
 theorem foreign_failure_cannot_grant_claim :
     (decideClaim { claimInputA8 with failures := [foreignFailureA], nextFailure := some foreignFailureA }).granted = false ∧
     (decideClaim { claimInputA8 with failures := [foreignFailureA], nextFailure := some foreignFailureA }).errorCode =
       "failure_operation_mismatch" :=
   ⟨rfl, rfl⟩
 
-theorem same_failure_identity_with_new_evidence_blocks_claim_retry :
+theorem current_operation_failure_history_is_not_next_attempt_evidence :
     (decideClaim { claimInputA8 with failures := [oldFailureA], nextFailure := some nextFailureA }).granted = false ∧
     (decideClaim { claimInputA8 with failures := [oldFailureA], nextFailure := some nextFailureA }).errorCode =
-      "blocked_no_progress" :=
+      "failure_operation_order_invalid" :=
   ⟨rfl, rfl⟩
 
 theorem counterexample_issue_10_unpermitted_choice_cannot_claim :

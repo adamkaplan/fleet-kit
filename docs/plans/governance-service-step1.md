@@ -24,10 +24,11 @@ There is one rule kernel: `fleet-generic-exec-kernel`.
 
 ## Stable identities and laws
 
-The work item key remains `(goal, commission, revision)`. Each item also has an operation id and
-spec digest; operation ids are unique across one graph. Each graph has a revision and digest.
-Permission, resolved base/tree, holder, and plan are separate bindings; no combined digest
-substitutes for one of them.
+The work item key remains `(goal, commission, revision)`. Each item has a stable item key and
+spec digest. Operations have a dynamic full `OperationKey` `(assignment, item, item revision,
+role, running number)`; there is no fixed `GovItem.operationId` field and no graph-level duplicate
+operation-id rule. Each graph has a revision and digest. Permission, resolved base/tree, holder,
+and plan are separate bindings; no combined digest substitutes for one of them.
 
 ### 1. Actual landing and resolved base ancestry
 
@@ -51,10 +52,10 @@ with that mandate's digest.
 
 ### 2. Cycles, readiness, and selection
 
-The graph refuses empty or duplicate item identities, duplicate operation ids, invalid
-repository/ref/digest fields, unknown endpoints, self edges, incorrect edge bindings, and a
-non-empty unresolved cycle set as detected by fuel-bounded topological peeling. `operationId`
-length-prefixes every field so separators inside field values cannot collide.
+The graph refuses empty or duplicate item identities, invalid repository/ref/digest fields,
+unknown endpoints, self edges, incorrect edge bindings, and a non-empty unresolved cycle set as
+detected by fuel-bounded topological peeling. Dynamic operation text IDs length-prefix every full
+`OperationKey` field so separators inside field values cannot collide.
 
 A and C start ready in the synthetic initiative; B waits for A. C remains selectable while A is
 claimed. Once A's verified landed commit is contained in B's resolved base, B can become ready.
@@ -77,11 +78,14 @@ saved claim carries it. Roles of one item run serially: one active operation is 
 An attested newer active holder generation may take over that same operation only; the old
 generation is fenced. The next running number is the maximum across all saved operation facts for
 the assignment, item, revision and role plus one, not the last claim. Claim also applies the retry
-failure identity, which is exactly assignment, item, item revision, role, running number, cause,
-check-or-rule and target; it intentionally excludes `evidence_digest`. The claim production
-parser requires closed `failures` and `scheduled_retry_keys` arrays and an explicit `next_failure`
-(`null` means none). Every supplied failure must be bound to the claimed operation; a foreign
-failure is a typed mismatch, and changed evidence cannot bypass a matching no-progress identity.
+failure identity, which is exactly assignment, item, item revision, role, cause, check-or-rule
+and target; running number and `evidence_digest` are evidence, not identity. The claim production
+parser requires closed `failures` and `scheduled_retry_keys` arrays and an explicit `next_failure`.
+Every supplied failure must belong to the claimed logical stream and have an earlier running
+number. When facts contain a failed `n-1` operation, `next_failure` is mandatory and must exactly
+identify that `n-1` failure; explicit `null` refuses with a distinct typed code. Progress compares
+its identity with failures strictly earlier than `n-1`, while the scheduled platform-retry cap is
+stream-wide across running numbers. Omission remains a parser error, distinct from explicit `null`.
 
 ### 4. Permission, approval, and dispatch
 
@@ -195,7 +199,7 @@ checked vector rather than a silent success.
 | E: immutable stored proof fact | `recovery_acks_with_stored_proof_fact_when_new_check_is_unavailable` | `finding_E_recovery_uses_stored_proof_fact` |
 | Missing fields | Go kernel caller requires the parser refusal vector | `finding_09_missing_existing_order_refused` |
 | Typed decision and permitted claim | `counterexample_issue_10_*` witnesses | `finding_10_unknown_decision_class_refused`, `finding_10_claim_must_be_permitted` |
-| Duplicate operation id | `duplicate_operation_id_refused` | `duplicate_operation_id_refused` |
+| Dynamic operation keys do not create a graph duplicate rule | `accepted_graph_passes_cycle_gate` | `dynamic_operation_keys_validate_without_fixed_id` |
 | Rejected order ownership | `rejected_order_requires_visible_duty` | `rejected_order_surfaces_visible_duty` |
 
 ## Inputs, outside calls, and adversarial checks

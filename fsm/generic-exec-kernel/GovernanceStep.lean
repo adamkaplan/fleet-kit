@@ -135,20 +135,43 @@ def permitClaim (inp : ClaimInput) (bound : BoundClaim) (takeover : Bool) : Clai
 def matchingClaims (claims : List ExistingClaim) (itemId : String) : List ExistingClaim :=
   claims.filter (fun c => c.itemId == itemId)
 
+private def failedPreviousOperation (inp : ClaimInput) : Bool :=
+  inp.operation.runningNumber > 0 &&
+    (inp.completionFacts.any (fun fact => fact.operationResults.any fun op =>
+        retryIdentity op.key == retryIdentity inp.operation &&
+        op.key.runningNumber == inp.operation.runningNumber - 1 && op.state == .failed) ||
+      inp.failures.any fun failure =>
+        failureMatchesOperation inp.operation failure &&
+        failure.runningNumber == inp.operation.runningNumber - 1)
+
 private def claimRetryCheck (inp : ClaimInput) : Except String Unit :=
   if !(inp.failures.all (failureMatchesOperation inp.operation)) then
     .error "failure_operation_mismatch"
-  else match inp.nextFailure with
-  | none => .ok ()
-  | some next =>
-      let decision := nextAttemptDecision {
-        failures := inp.failures
-        scheduledRetryAssignments := inp.scheduledRetryKeys.map retryIdentity
-      } inp.operation next inp.temporaryPlatformFault inp.wakeTime
-      if decision == .operationMismatch then .error "failure_operation_mismatch"
-      else if decision == .blockedNoProgress then .error "blocked_no_progress"
-      else if decision == .failure then .error "retry_refused"
-      else .ok ()
+  else if !(inp.failures.all fun f => f.runningNumber < inp.operation.runningNumber) then
+    .error "failure_operation_order_invalid"
+  else if inp.temporaryPlatformFault &&
+      (inp.scheduledRetryKeys.map retryIdentity).contains (retryIdentity inp.operation) then
+    .error "retry_refused"
+  else match inp.nextFailure, failedPreviousOperation inp with
+  | none, true => .error "missing_next_failure"
+  | none, false => .ok ()
+  | some _, false => .error "next_failure_mismatch"
+  | some next, true =>
+      if next.runningNumber != inp.operation.runningNumber - 1 ||
+          !(inp.failures.any fun f =>
+            f.runningNumber == next.runningNumber && failureIdentity f == failureIdentity next) then
+        .error "next_failure_mismatch"
+      else
+        let earlier := inp.failures.filter fun f => f.runningNumber < next.runningNumber
+        let decision := nextAttemptDecision {
+          failures := earlier
+          scheduledRetryAssignments := inp.scheduledRetryKeys.map retryIdentity
+        } inp.operation next inp.temporaryPlatformFault inp.wakeTime
+        if decision == .operationMismatch then .error "failure_operation_mismatch"
+        else if decision == .operationOrderInvalid then .error "failure_operation_order_invalid"
+        else if decision == .blockedNoProgress then .error "blocked_no_progress"
+        else if decision == .failure then .error "retry_refused"
+        else .ok ()
 
 def claimHasOtherActiveOperation (inp : ClaimInput) : Bool :=
   inp.completionFacts.any fun f => f.stableId == inp.itemId &&

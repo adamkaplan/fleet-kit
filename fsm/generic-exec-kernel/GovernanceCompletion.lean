@@ -285,6 +285,7 @@ inductive RetryDecision where
   | failure
   | blockedNoProgress
   | operationMismatch
+  | operationOrderInvalid
   deriving DecidableEq, Repr
 
 def RetryDecision.word : RetryDecision → String
@@ -293,6 +294,7 @@ def RetryDecision.word : RetryDecision → String
   | .failure => "failure"
   | .blockedNoProgress => "blocked_no_progress"
   | .operationMismatch => "operation_mismatch"
+  | .operationOrderInvalid => "failure_operation_order_invalid"
 
 inductive TypedCause where
   | executionFailure
@@ -316,28 +318,32 @@ structure FailureFact where
 
 structure AttemptHistory where
   failures : List FailureFact
-  scheduledRetryAssignments : List (String × String × String × OperationRole × Nat)
+  scheduledRetryAssignments : List (String × String × String × OperationRole)
   deriving DecidableEq, Repr
 
+/-- Logical failure identity. Running number and evidence digest are attempt evidence, not identity. -/
 def failureIdentity (f : FailureFact) :
-    String × String × String × OperationRole × Nat × TypedCause × String × String :=
-  (f.operationAssignment, f.operationItem, f.itemRevision, f.role, f.runningNumber,
+    String × String × String × OperationRole × TypedCause × String × String :=
+  (f.operationAssignment, f.operationItem, f.itemRevision, f.role,
     f.cause, f.checkOrRule, f.failingTarget)
 
 def changedFactPermitsAttempt (h : AttemptHistory) (next : FailureFact) : Bool :=
   !h.failures.any (fun old => failureIdentity old == failureIdentity next)
 
-def retryIdentity (key : OperationKey) : String × String × String × OperationRole × Nat :=
-  (key.assignment, key.item, key.itemRevision, key.role, key.runningNumber)
+def retryIdentity (key : OperationKey) : String × String × String × OperationRole :=
+  (key.assignment, key.item, key.itemRevision, key.role)
 
 def failureMatchesOperation (key : OperationKey) (f : FailureFact) : Bool :=
   f.operationAssignment == key.assignment && f.operationItem == key.item &&
-    f.itemRevision == key.itemRevision && f.role == key.role &&
-    f.runningNumber == key.runningNumber
+    f.itemRevision == key.itemRevision && f.role == key.role
+
+def failurePrecedesOperation (key : OperationKey) (f : FailureFact) : Bool :=
+  f.runningNumber <= key.runningNumber
 
 def nextAttemptDecision (h : AttemptHistory) (key : OperationKey) (next : FailureFact)
     (temporaryPlatformFault : Bool) (wakeTime : Nat) : RetryDecision :=
   if !failureMatchesOperation key next then .operationMismatch
+  else if !failurePrecedesOperation key next then .operationOrderInvalid
   else if temporaryPlatformFault then
     if h.scheduledRetryAssignments.contains (retryIdentity key) then .failure
     else if wakeTime == 0 then .failure
@@ -562,26 +568,44 @@ theorem old_fact_in_history_never_allows_attempt (h : AttemptHistory) (f : Failu
   simp [changedFactPermitsAttempt]
   exact ⟨f, hseen, rfl⟩
 
+theorem same_identity_in_history_blocks_next_attempt
+    (h : AttemptHistory) (key : OperationKey) (next old : FailureFact)
+    (hseen : old ∈ h.failures) (hsame : failureIdentity old = failureIdentity next)
+    (hbound : failureMatchesOperation key next = true)
+    (horder : failurePrecedesOperation key next = true) :
+    nextAttemptDecision h key next false 0 = .blockedNoProgress := by
+  have hchanged : changedFactPermitsAttempt h next = false := by
+    simp [changedFactPermitsAttempt]
+    exact ⟨old, hseen, hsame⟩
+  simp [nextAttemptDecision, hbound, horder, hchanged]
+
 theorem temporary_platform_fault_has_one_timed_scheduled_retry
     (h : AttemptHistory) (key : OperationKey) (f : FailureFact) (wake : Nat)
     (hbound : failureMatchesOperation key f = true)
+    (horder : failurePrecedesOperation key f = true)
     (hfirst : retryIdentity key ∉ h.scheduledRetryAssignments) (hwake : 0 < wake) :
     nextAttemptDecision h key f true wake = .scheduledRetry ∧
     nextAttemptDecision { h with scheduledRetryAssignments := retryIdentity key :: h.scheduledRetryAssignments }
       key f true wake = .failure := by
   have hw : (wake == 0) = false := by
     exact beq_eq_false_iff_ne.mpr (Nat.ne_of_gt hwake)
-  simp [nextAttemptDecision, hbound, hfirst, hw]
+  simp [nextAttemptDecision, hbound, horder, hfirst, hw]
 
-theorem retry_identity_includes_running_number
-    (h : AttemptHistory) (a b : OperationKey) (f : FailureFact) (temp : Bool) (wake : Nat)
+theorem retry_identity_ignores_running_number
+    (a b : OperationKey)
     (ha : a.assignment = b.assignment) (hi : a.item = b.item)
-    (hr : a.itemRevision = b.itemRevision) (hrole : a.role = b.role)
-    (hrun : a.runningNumber = b.runningNumber) :
-    retryIdentity a = retryIdentity b ∧
-    nextAttemptDecision h a f temp wake = nextAttemptDecision h b f temp wake := by
-  have hk : retryIdentity a = retryIdentity b := by simp [retryIdentity, ha, hi, hr, hrole, hrun]
-  exact ⟨hk, by simp [nextAttemptDecision, failureMatchesOperation, hk, ha, hi, hr, hrole, hrun]⟩
+    (hr : a.itemRevision = b.itemRevision) (hrole : a.role = b.role) :
+    retryIdentity a = retryIdentity b := by
+  simp [retryIdentity, ha, hi, hr, hrole]
+
+theorem scheduled_retry_cap_survives_running_number_change
+    (h : AttemptHistory) (a b : OperationKey) (f : FailureFact) (wake : Nat)
+    (hs : retryIdentity a = retryIdentity b)
+    (hbound : failureMatchesOperation b f = true)
+    (horder : failurePrecedesOperation b f = true) :
+    nextAttemptDecision { h with scheduledRetryAssignments := retryIdentity a :: h.scheduledRetryAssignments }
+      b f true wake = .failure := by
+  simp [nextAttemptDecision, hbound, horder, hs]
 
 theorem stored_acceptance_different_assignment_does_not_match (g : PlanGraph)
     (a : StoredAcceptance) (hdiff : a.assignment ≠ g.assignment) :
