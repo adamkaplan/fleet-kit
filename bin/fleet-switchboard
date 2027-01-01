@@ -7019,8 +7019,8 @@ def floor_limit(text):
 
 
 def add_floor_parsers(sub):
-    """`floor status [--repo REPO]` and `floor findings SESSION_ID`: read-only views of the Floor author sessions (bin/floor_status.py)."""
-    floor = sub.add_parser("floor", allow_abbrev=False, help="Read-only: `floor status [--repo REPO]` lists author sessions; `floor findings SESSION_ID` prints a session's redacted findings")
+    """Floor inspection plus fail-closed materialization of one already delivered bundle-coder result."""
+    floor = sub.add_parser("floor", allow_abbrev=False, help="Inspect Floor sessions, or materialize a verified delivered candidate bundle without pushing or running checks")
     floor_sub = floor.add_subparsers(dest="floor_action", required=True)
     status = floor_sub.add_parser("status", allow_abbrev=False, help="Active and recent author sessions, one per line")
     status.add_argument("--repo", help="Only this repository (OWNER/REPO)")
@@ -7030,6 +7030,12 @@ def add_floor_parsers(sub):
     status.add_argument("--active", action="store_true", help="Only active sessions")
     findings = floor_sub.add_parser("findings", allow_abbrev=False, help="A session's redacted findings and check failures")
     findings.add_argument("session_id")
+    bundle = floor_sub.add_parser("bundle", allow_abbrev=False, help="Materialize one verified bundle-coder result into a new clean branch; never pushes or runs checks")
+    bundle.add_argument("selector", help="Worker name or admitted wrk_... id")
+    bundle.add_argument("--base-sha", required=True, help="The exact 40-hex base commit named in the order")
+    bundle.add_argument("--branch", required=True, help="New branch to create in the isolated output worktree")
+    bundle.add_argument("--out", required=True, help="New output directory; it must not already exist")
+    bundle.add_argument("--source-repo", required=True, help="Existing local clone used only as a read-only bundle/source checkout")
     floor_sub.add_parser("console", allow_abbrev=False, help="A session's console text").add_argument("session_id")
 
 
@@ -7198,6 +7204,22 @@ def cmd_floor(args, runner, now, get=None):
         return mod.status(get or floor_get, args.repo, out, limit=limit, active_only=args.active)
     if args.floor_action == "console":
         return mod.console(get or floor_get, args.session_id, out)
+    if args.floor_action == "bundle":
+        cloud_floor = load_module("cloud_worker").bind(globals()).cloud_floor
+        try:
+            result = cloud_floor.materialize_delivered_bundle(
+                state_dir=state_dir_path(),
+                selector=args.selector,
+                expected_base_sha=args.base_sha,
+                branch=args.branch,
+                out_dir=args.out,
+                source_repo=args.source_repo,
+            )
+        except cloud_floor.FloorBundleError as err:
+            print("%s: floor bundle: %s" % (PROG, _one_line(str(err), 240)), file=sys.stderr)
+            return 1
+        print(json.dumps(result, sort_keys=True))
+        return EXIT_OK
     return mod.findings(get or floor_get, args.session_id, out)
 
 
@@ -14535,6 +14557,16 @@ def _cmd_launch(args, runner, now, socket_call=None):
         return EXIT_USAGE
     if getattr(args, "check", False) and not getattr(args, "cloud", False):
         sys.stderr.write("%s: --check needs --cloud; nothing was sent\n" % PROG)
+        return EXIT_USAGE
+    deliver_bundle = bool(getattr(args, "deliver_bundle", False))
+    if deliver_bundle and not getattr(args, "cloud", False):
+        sys.stderr.write("%s: --deliver-bundle needs --cloud; nothing was sent\n" % PROG)
+        return EXIT_USAGE
+    if deliver_bundle and getattr(args, "role", None) != "bundle-coder":
+        sys.stderr.write("%s: --deliver-bundle requires --role bundle-coder; nothing was sent\n" % PROG)
+        return EXIT_USAGE
+    if getattr(args, "role", None) == "bundle-coder" and not deliver_bundle:
+        sys.stderr.write("%s: --role bundle-coder requires explicit --deliver-bundle; nothing was sent\n" % PROG)
         return EXIT_USAGE
     if getattr(args, "role", None) == "tester" and getattr(args, "agent", None):   # #1963: before every route; the allowed agents are read from the checkout's agents/roles.tsv
         problem = load_module("tester_agent").line_for(args.agent, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
@@ -24289,6 +24321,7 @@ def add_core_parsers(sub):
     launch.add_argument("--stack", action="store_true", help="With --cloud: a pod that can run a nested Docker stack (the Sysbox runtime class, its own user namespace, no capability added, no privileged mode). Off by default; the launch without it is unchanged. The first pod on a fresh node may wait for the node's runtime: the launcher retries")
     launch.add_argument("--no-wait", dest="no_wait", action="store_true", help="With --cloud: request the pod and return at once (state starting); run the same launch command again to finish it (the session and the brief, once) when the pod is ready. Not with --stack")
     launch.add_argument("--no-commit", action="store_true", help="With --cloud (legacy pods only; refused on Floor): this pod is launched NOT to commit (a measure or a read). Implied by --role tester and --role reviewer on pods.")
+    launch.add_argument("--deliver-bundle", dest="deliver_bundle", action="store_true", help="With --cloud and --role bundle-coder: explicitly permit non-landing workspace_write delivery as a verified candidate.bundle; ordinary coder roles still require gated Land")
     launch.add_argument("--pr-label", dest="pr_label", action="append", default=None, metavar="LABEL", help="With --cloud: a label the pull requests this pod opens get (repeatable); the launcher's reaper adds it to each pull request the pod recorded, and never creates a label")
     launch.add_argument("--child-landing-destination", dest="child_landing_destinations", action="append", default=None, metavar="REF", help="With --cloud and CW_FLOOR_EXEC_HTTP=1: allowed landing destination ref for delegated child work (repeatable)")
     launch.add_argument("--no-child-landing", dest="no_child_landing", action="store_true", help="With --cloud and a delegating caretaker role: explicitly forbid delegated child landing (mutually exclusive with --child-landing-destination)")

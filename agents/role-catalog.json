@@ -19,7 +19,31 @@
       "proof_requirement": "landed_commit",
       "require_task_output": true,
       "default_limits": {
-        "timeout_seconds": 1800,
+        "timeout_seconds": 7200,
+        "max_seats": 1,
+        "max_brief_bytes": 65536
+      }
+    },
+    "bundle-coder": {
+      "client_label": "bundle-coder",
+      "description": "Implements a bounded repository change and delivers a verified candidate bundle without landing it.",
+      "authority": {
+        "effect_class": "workspace_write",
+        "repo_access": "write",
+        "landing_policy": "none",
+        "preview_access": "none",
+        "egress_profile": "standard",
+        "github_api_access": "none",
+        "delegation": {
+          "allowed": false,
+          "max_depth": 0,
+          "max_children": 0
+        }
+      },
+      "proof_requirement": "turn_evidence",
+      "require_task_output": true,
+      "default_limits": {
+        "timeout_seconds": 7200,
         "max_seats": 1,
         "max_brief_bytes": 65536
       }
@@ -60,7 +84,7 @@
         "delegation": {
           "allowed": true,
           "max_depth": 1,
-          "max_children": 20,
+          "max_children": 1000000,
           "delegatable_roles": [
             "coder",
             "tester",
@@ -71,7 +95,7 @@
       "proof_requirement": "turn_evidence",
       "require_task_output": false,
       "default_limits": {
-        "timeout_seconds": 1800,
+        "timeout_seconds": 7200,
         "max_seats": 1,
         "max_brief_bytes": 65536
       }

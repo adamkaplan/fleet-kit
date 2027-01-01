@@ -4488,7 +4488,10 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
         }
         self.cf._load_or_save_exec_spec(
             st, dkey1, idem1, None, 2000000000, allow_create=True, prebuilt_spec=spec1,
-            launch_meta={"worker": "w-killed-mid-launch", "reports_to": "widget-lead", "repo": REPO_NAME, "issue": 613, "idempotency_key": idem1},
+            launch_meta={
+                "worker": "w-killed-mid-launch", "reports_to": "widget-lead", "repo": REPO_NAME,
+                "issue": 613, "idempotency_key": idem1, "exec_role": "policy-auditor",
+            },
         )
         self.assertFalse((st / "cloud" / "w-killed-mid-launch.json").exists())
 
@@ -4588,6 +4591,8 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
             runner.close()
 
         self.assertEqual(cur_doc["last_acked_seq"], 3)
+        delivered = json.loads((st / "exec-delivered-results.json").read_text(encoding="utf-8"))
+        self.assertEqual(delivered["delivered"][rid1]["exec_role"], "policy-auditor")
         # 1) w-killed-mid-launch reached widget-lead via exec-spec-cache.json fallback!
         seq1_sends = [t for rcpt, t in delivered_sends if rcpt == "widget-lead" and "w-killed-mid-launch" in t]
         self.assertEqual(len(seq1_sends), 1)

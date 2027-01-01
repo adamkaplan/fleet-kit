@@ -16,6 +16,7 @@ import os
 import time
 import re
 import signal
+import shutil
 import stat
 import subprocess
 import sys
@@ -24,6 +25,7 @@ import types
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 
 
 def _load_local_owed_items():
@@ -80,6 +82,11 @@ class UnavailableArtifactError(FloorError):
     def __init__(self, artifact, status=503):
         super().__init__("the artifact %s is unavailable" % artifact, status)
         self.artifact = artifact
+
+
+class FloorBundleError(FloorError):
+    """A stored candidate bundle could not be verified and checked out safely."""
+
 
 def env_of():
     return os.environ
@@ -628,8 +635,8 @@ def _verify_exec_kernel(binary=None, expected_sha256=None, require_pin=None):
 AGENT_MODES = ("research-assistant", "orchestrator", "caretaker")
 COMMISSION_FACTS_PROVIDER = None   # test-only trusted module dependency (None in production; never set via CLI or env)
 
-def _raw_caller_fingerprint(repo, branch, base, role_name, brief, preview, hard_s, *, issue=None, reports_to=""):
-    """SHA-256 of raw caller inputs (including issue & reports_to), independent of role catalog drift and regenerated wall-clock deadlines."""
+def _raw_caller_fingerprint(repo, branch, base, role_name, brief, preview, hard_s, *, issue=None, reports_to="", deliver_bundle=False):
+    """SHA-256 of raw caller inputs, including the explicit non-landing delivery choice."""
     payload = {
         "repo": str(repo or ""),
         "branch": str(branch or ""),
@@ -641,6 +648,8 @@ def _raw_caller_fingerprint(repo, branch, base, role_name, brief, preview, hard_
         "issue": None if issue is None else int(issue),
         "reports_to": str(reports_to or ""),
     }
+    if deliver_bundle:
+        payload["deliver_bundle"] = True
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 def _build_commission_check_params(spec, raw_facts, now_epoch_s):
@@ -695,6 +704,19 @@ def _role_skips_land(role):
     proof = str((role or {}).get("proof_requirement") or "")
     return policy not in ("main_gated", "branch_gated") or proof != "landed_commit"
 
+
+def _bundle_delivery_allowed(args, role_name, role):
+    """Admit only the shipped, exact `bundle-coder` catalog entry as the explicit no-Land exception."""
+    if not bool(getattr(args, "deliver_bundle", False)) or str(role_name or "") != "bundle-coder" or not isinstance(role, dict):
+        return False
+    from fleetkit.exec_client import RoleCatalogError, resolve_role
+    try:
+        canonical = resolve_role("bundle-coder")
+    except RoleCatalogError:
+        return False
+    return role == canonical
+
+
 def verify_mode(args, brief):
     """`research-assistant` or `orchestrator` for those profiles (agents enabled), `verify-only` for a tester, else None (an author launch)."""
     if agents_enabled():
@@ -704,18 +726,32 @@ def verify_mode(args, brief):
     return None
 
 def check_floor_admission(args, repo, brief, config):
-    """Refuse (exit 2, nothing created) what Floor cannot work: a repository outside `land_repos`, any option/brief/role that skips Land, and unmapped roles."""
-    if route_repo(repo, config) != "floor": return
+    """Refuse what Floor cannot work, except the exact explicit non-landing `bundle-coder` capability."""
     Refusal = D["Refusal"]
-    if not D["H"]["uses_spire_land"](config, repo):
+    routed_floor = route_repo(repo, config) == "floor"
+    agent = getattr(args, "agent", None)
+    role_name = getattr(args, "role", None) or agent or ""
+    deliver_bundle = bool(getattr(args, "deliver_bundle", False))
+    if str(role_name) == "bundle-coder" and not deliver_bundle:
+        raise Refusal("refused: role bundle-coder requires explicit --deliver-bundle; nothing was created")
+    if deliver_bundle and str(role_name) != "bundle-coder":
+        raise Refusal("refused: --deliver-bundle is allowed only for role bundle-coder; nothing was created")
+    if not routed_floor:
+        if deliver_bundle:
+            raise Refusal("refused: --deliver-bundle requires a repository routed to Floor; nothing was created")
+        return
+    uses_land = bool(D["H"]["uses_spire_land"](config, repo))
+    if not uses_land and not (deliver_bundle and str(role_name) == "bundle-coder"):
         raise Refusal("refused: %s lands through pull requests and gates (not in land_repos): Floor only supports spire land repositories until a "
                       "PR-and-gates workflow exists; nothing was created" % repo)
-    agent, text = getattr(args, "agent", None), str(brief or "")
+    text = str(brief or "")
     if getattr(args, "no_commit", False):
         raise Refusal("refused: %s routes to Floor: --no-commit skips Land and is not allowed on Floor; nothing was created" % repo)
     if text.lstrip().startswith("REHEARSAL BRIEF"):
         raise Refusal("refused: %s routes to Floor: REHEARSAL BRIEF skips Land and is not allowed on Floor; nothing was created" % repo)
     exec_mode = exec_transport_mode()
+    if (deliver_bundle or str(role_name) == "bundle-coder") and exec_mode not in ("http", "queue"):
+        raise Refusal("refused: %s bundle-coder delivery requires CW_FLOOR_EXEC_HTTP=1 or CW_FLOOR_EXEC_QUEUE=1; nothing was created" % repo)
     if generic_roles_enabled() and exec_mode == "legacy":
         raise Refusal(
             "refused: %s routes to Floor with CW_FLOOR_GENERIC_ROLES=1 without CW_FLOOR_EXEC_HTTP=1 or CW_FLOOR_EXEC_QUEUE=1 "
@@ -726,7 +762,6 @@ def check_floor_admission(args, repo, brief, config):
         if getattr(args, "stack", False) or re.search(r"^\s*NEEDS:\s*docker\s*$", text, re.I | re.M):
             raise Refusal("refused: %s routes to Floor: --stack and NEEDS: docker are not valid for an ACA sandbox; nothing was created" % repo)
         from fleetkit.exec_client import RoleCatalogError, resolve_role
-        role_name = getattr(args, "role", None) or agent or ""
         cat_path = (env_of().get("CW_ROLE_CATALOG_PATH") or "").strip() or None
         try:
             role_def = resolve_role(str(role_name), path=cat_path)
@@ -746,7 +781,14 @@ def check_floor_admission(args, repo, brief, config):
                     if _prior is not None and _prior.get("state") in ("rejected", "indeterminate", "transport_queued", "in_flight"):
                         return   # allow terminal refusal retrieval or read-only pending reconciliation
             raise Refusal("refused: %s routes to Floor: role could not be resolved (%s); nothing was created" % (repo, err.code)) from None
-        if _role_skips_land(role_def) and COMMISSION_FACTS_PROVIDER is None:
+        if str(role_name) == "bundle-coder" and not deliver_bundle:
+            raise Refusal("refused: %s role bundle-coder requires explicit --deliver-bundle; nothing was created" % repo)
+        if deliver_bundle and not _bundle_delivery_allowed(args, role_name, role_def):
+            raise Refusal("refused: %s --deliver-bundle is allowed only for the exact catalog role bundle-coder; nothing was created" % repo)
+        bundle_allowed = _bundle_delivery_allowed(args, role_name, role_def)
+        if not uses_land and not bundle_allowed:
+            raise Refusal("refused: %s lands through pull requests and gates (not in land_repos): only explicit bundle-coder delivery may skip Land; nothing was created" % repo)
+        if _role_skips_land(role_def) and not bundle_allowed and COMMISSION_FACTS_PROVIDER is None:
             raise Refusal("refused: %s routes to Floor: role %s writes to the repository without gated landing (coding work must enter Land); nothing was created" % (repo, scrub(role_name, 48)))
         deleg = (role_def.get("authority") or {}).get("delegation") if isinstance(role_def, dict) else None
         if isinstance(deleg, dict) and deleg.get("allowed") and (deleg.get("delegatable_roles") or []):
@@ -957,6 +999,20 @@ def check_priority_tier(args, engine, runner, now, repo=None, config=None):
     return pclass
 
 _EXEC_DEADLINE_MARGIN_S = 30
+
+
+def _exec_turn_timeout(role, hard_s):
+    """Clamp the catalog's per-turn default to the explicit whole-job hard deadline, never raise it."""
+    max_timeout = int(hard_s) - _EXEC_DEADLINE_MARGIN_S
+    if max_timeout < 1:
+        raise D["Refusal"](
+            "refused: launch hard deadline (%ds) is too short for clock margin (%ds); nothing was sent"
+            % (int(hard_s), _EXEC_DEADLINE_MARGIN_S)
+        )
+    default_timeout = int((role.get("default_limits") or {}).get("timeout_seconds") or 600)
+    return min(default_timeout, max_timeout)
+
+
 _EXEC_SPEC_CACHE_MAX_BYTES = 4 * 1024 * 1024
 _EXEC_SPEC_CACHE_DEFAULT_MAX_ENTRIES = 128
 
@@ -1080,7 +1136,7 @@ def _load_or_save_exec_spec(state, domain_key, idem_key, build_spec_fn, default_
             entry["caller_fingerprint"] = str(caller_fingerprint)
         if isinstance(launch_meta, dict):
             lm = {}
-            for _k in ("worker", "reports_to", "repo", "issue_repo", "idempotency_key"):
+            for _k in ("worker", "reports_to", "repo", "issue_repo", "idempotency_key", "exec_role"):
                 _v = launch_meta.get(_k)
                 if isinstance(_v, str) and _v.strip():
                     lm[_k] = _v.strip()
@@ -1214,6 +1270,7 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
     caller_fp = _raw_caller_fingerprint(
         repo, branch, base, role_name, brief, preview, hard_s,
         issue=getattr(args, "issue", None), reports_to=getattr(args, "reports_to", None) or "",
+        deliver_bundle=bool(getattr(args, "deliver_bundle", False)),
     )
 
     store_path = os.path.join(str(state), "exec-submissions.json")
@@ -1295,17 +1352,16 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
         role_def = resolve_role(role_name, path=cat_path)
     except RoleCatalogError as err:
         raise D["Refusal"]("refused: generic role translation failed (%s); nothing was sent" % err.code) from None
-    if _role_skips_land(role_def) and COMMISSION_FACTS_PROVIDER is None:
+    bundle_allowed = _bundle_delivery_allowed(args, role_name, role_def)
+    if _role_skips_land(role_def) and not bundle_allowed and COMMISSION_FACTS_PROVIDER is None:
         raise D["Refusal"]("refused: role %s writes to the repository without gated landing (coding work must enter Land); nothing was sent" % scrub(role_name, 48))
     if preview and (role_def.get("authority") or {}).get("preview_access") != "read":
         raise D["Refusal"]("refused: --preview requires a role grant with preview_access=read; nothing was sent")
     effective_branch = branch if _role_allows_repo_write(role_def) else ""
     landing_destination = (env_of().get("CW_FLOOR_LANDING_DESTINATION") or "").strip() or _exec_landing_destination(role_def, base, branch)
-    max_timeout = hard_s - _EXEC_DEADLINE_MARGIN_S
-    if max_timeout < 1:
-        raise D["Refusal"]("refused: launch hard deadline (%ds) is too short for clock margin (%ds); nothing was sent" % (hard_s, _EXEC_DEADLINE_MARGIN_S))
-    default_timeout = int((role_def.get("default_limits") or {}).get("timeout_seconds") or 600)
-    clamped_timeout = min(default_timeout, max_timeout)
+    if bundle_allowed and landing_destination:
+        raise D["Refusal"]("refused: bundle-coder cannot name a landing destination; candidate.bundle is the only delivery path")
+    clamped_timeout = _exec_turn_timeout(role_def, hard_s)
 
     spec_args = types.SimpleNamespace(**dict(vars(args), reports_to=supervisor_id))
 
@@ -1566,6 +1622,7 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
             **({"issue_repo": _pre_ask_repo} if (_pre_issue is not None and _pre_ask_repo and "/" in _pre_ask_repo) else {}),
             "issue": int(_pre_issue) if (_pre_issue is not None and not isinstance(_pre_issue, bool)) else None,
             "idempotency_key": idem_key,
+            "exec_role": role_name,
         }
         try:
             spec, spec_sha256 = _load_or_save_exec_spec(
@@ -1616,6 +1673,7 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
             **({"issue_repo": _pre_ask_repo} if (_pre_issue is not None and _pre_ask_repo and "/" in _pre_ask_repo) else {}),
             "issue": int(_pre_issue) if (_pre_issue is not None and not isinstance(_pre_issue, bool)) else None,
             "idempotency_key": idem_key,
+            "exec_role": role_name,
         }
         try:
             spec, spec_sha256 = _load_or_save_exec_spec(
@@ -2223,6 +2281,452 @@ def _lookup_delivered_result_for_read(state, worker_name="", work_id=""):
     Never mutates state, never sends an ACK, and returns None if not found."""
     matches = _lookup_delivered_results_for_read(state, worker_name=worker_name, work_id=work_id)
     return matches[-1] if matches else None
+
+
+_BUNDLE_SHA1_RE = re.compile(r"^[0-9a-f]{40}$")
+_BUNDLE_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_BUNDLE_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_BUNDLE_GIT_TIMEOUT_SECONDS = 60
+_BUNDLE_GIT_OUTPUT_MAX_BYTES = 8 * 1024 * 1024
+
+
+def _bundle_git(args, cwd, operation, *, timeout=_BUNDLE_GIT_TIMEOUT_SECONDS):
+    """Run one bounded Git command with a clean repository-selection environment and capped output."""
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(
+        GIT_TERMINAL_PROMPT="0",
+        GCM_INTERACTIVE="never",
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_CONFIG_GLOBAL=os.devnull,
+    )
+    try:
+        with tempfile.TemporaryFile() as stdout_file, tempfile.TemporaryFile() as stderr_file:
+            proc = None
+            try:
+                proc = subprocess.Popen(
+                    ["git", "-C", str(cwd), *list(args)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=stdout_file,
+                    stderr=stderr_file,
+                    env=env,
+                    start_new_session=True,
+                )
+                deadline = time.monotonic() + float(timeout)
+                rc = None
+                while rc is None:
+                    try:
+                        rc = proc.wait(timeout=0.1)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    too_large = (
+                        os.fstat(stdout_file.fileno()).st_size > _BUNDLE_GIT_OUTPUT_MAX_BYTES
+                        or os.fstat(stderr_file.fileno()).st_size > _BUNDLE_GIT_OUTPUT_MAX_BYTES
+                    )
+                    if rc is None and (too_large or time.monotonic() >= deadline):
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        except OSError:
+                            pass
+                        try:
+                            proc.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            pass
+                        if too_large:
+                            raise FloorBundleError("%s output exceeded its bound" % operation)
+                        raise FloorBundleError("%s timed out" % operation)
+                out_size = os.fstat(stdout_file.fileno()).st_size
+                err_size = os.fstat(stderr_file.fileno()).st_size
+                if out_size > _BUNDLE_GIT_OUTPUT_MAX_BYTES or err_size > _BUNDLE_GIT_OUTPUT_MAX_BYTES:
+                    raise FloorBundleError("%s output exceeded its bound" % operation)
+                stdout_file.seek(0)
+                out = stdout_file.read()
+            except BaseException:
+                if proc is not None and proc.poll() is None:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        pass
+                raise
+    except FloorBundleError:
+        raise
+    except (OSError, subprocess.SubprocessError) as err:
+        raise FloorBundleError("%s failed (%s)" % (operation, type(err).__name__)) from None
+    if rc != 0:
+        raise FloorBundleError("%s failed (git exit %d)" % (operation, int(rc)))
+    return out
+
+
+def _bundle_decode(raw, operation, *, encoding="utf-8"):
+    try:
+        return bytes(raw).decode(encoding, "strict")
+    except UnicodeDecodeError:
+        raise FloorBundleError("%s returned invalid text" % operation) from None
+
+
+def _bundle_publish_no_replace(source, destination):
+    """Atomically publish a directory only when the destination is still absent."""
+    import ctypes
+    import errno
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    src_b = os.fsencode(str(source))
+    dst_b = os.fsencode(str(destination))
+    if sys.platform == "darwin":
+        rename_excl = getattr(libc, "renamex_np", None)
+        if rename_excl is None:
+            raise OSError(errno.ENOTSUP, "no-replace directory rename is unavailable")
+        rename_excl.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+        rename_excl.restype = ctypes.c_int
+        rc = rename_excl(src_b, dst_b, 0x00000004)  # RENAME_EXCL
+    elif sys.platform.startswith("linux"):
+        rename_noreplace = getattr(libc, "renameat2", None)
+        if rename_noreplace is None:
+            raise OSError(errno.ENOTSUP, "no-replace directory rename is unavailable")
+        rename_noreplace.argtypes = (
+            ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint,
+        )
+        rename_noreplace.restype = ctypes.c_int
+        rc = rename_noreplace(-100, src_b, -100, dst_b, 0x00000001)  # AT_FDCWD, RENAME_NOREPLACE
+    else:
+        raise OSError(errno.ENOTSUP, "no-replace directory rename is unavailable on %s" % sys.platform)
+    if rc != 0:
+        err_no = ctypes.get_errno()
+        raise OSError(err_no, os.strerror(err_no), str(destination))
+
+
+def _github_repo_from_git_url(raw_url):
+    """Normalize one HTTPS or SSH GitHub remote to owner/repo; never returns a URL containing credentials."""
+    text = str(raw_url or "").strip()
+    if not text or len(text) > 512 or any(ord(ch) < 32 for ch in text):
+        raise FloorBundleError("source repository origin is invalid")
+    ssh = re.fullmatch(r"git@github\.com:([^/]+)/([^/]+?)(?:\.git)?", text, re.I)
+    if ssh:
+        repo = "%s/%s" % (ssh.group(1), ssh.group(2))
+    else:
+        try:
+            parts = urllib.parse.urlsplit(text)
+        except ValueError:
+            raise FloorBundleError("source repository origin is invalid") from None
+        if (
+            parts.scheme != "https"
+            or str(parts.hostname or "").lower() != "github.com"
+            or parts.username
+            or parts.password
+            or parts.query
+            or parts.fragment
+        ):
+            raise FloorBundleError("source repository origin must be a credential-free GitHub HTTPS or SSH URL")
+        path = parts.path.strip("/")
+        if path.endswith(".git"):
+            path = path[:-4]
+        repo = path
+    if not _BUNDLE_REPO_RE.fullmatch(repo):
+        raise FloorBundleError("source repository origin is not owner/repo")
+    return repo.lower()
+
+
+def _delivered_bundle_artifact(entry):
+    if str(entry.get("exec_role") or "") != "bundle-coder":
+        raise FloorBundleError("stored result was not delivered by the bundle-coder role")
+    if str(entry.get("status") or "") != "done" or entry.get("disposition") != "accepted" or entry.get("notice_sent") is not True:
+        raise FloorBundleError("stored result is not durably delivered")
+    if entry.get("checks") != "not_run" or entry.get("push") != "not_performed":
+        raise FloorBundleError("stored bundle result delivery accounting is invalid")
+    if str(entry.get("proof_requirement") or "") != "turn_evidence" or entry.get("proof_satisfied") is not True:
+        raise FloorBundleError("stored result is not satisfied turn_evidence")
+    if entry.get("artifact_manifest_truncated") is True:
+        raise FloorBundleError("stored artifact manifest is truncated")
+    manifest = entry.get("artifact_manifest")
+    if not isinstance(manifest, list):
+        raise FloorBundleError("stored result has no durable bundle artifact manifest")
+    candidates = [
+        art for art in manifest
+        if isinstance(art, dict) and str(art.get("path") or "") == "candidate.bundle"
+    ]
+    if len(candidates) != 1:
+        raise FloorBundleError("stored result must contain exactly one candidate.bundle artifact")
+    art = candidates[0]
+    if art.get("omitted") is True:
+        raise FloorBundleError("candidate.bundle was omitted from the delivered result")
+    if str(art.get("kind") or "") != "git_bundle":
+        raise FloorBundleError("candidate.bundle is not declared as a git_bundle")
+    sha = str(art.get("sha256") or "")
+    base_sha = str(art.get("base_sha") or "")
+    head_sha = str(art.get("head_sha") or "")
+    size = art.get("bytes")
+    if not _BUNDLE_SHA256_RE.fullmatch(sha):
+        raise FloorBundleError("candidate.bundle sha256 is invalid")
+    if not _BUNDLE_SHA1_RE.fullmatch(base_sha) or not _BUNDLE_SHA1_RE.fullmatch(head_sha):
+        raise FloorBundleError("candidate.bundle base_sha or head_sha is invalid")
+    if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+        raise FloorBundleError("candidate.bundle declared byte size is invalid")
+    return {
+        "path": "candidate.bundle",
+        "kind": "git_bundle",
+        "sha256": sha,
+        "bytes": size,
+        "base_sha": base_sha,
+        "head_sha": head_sha,
+    }
+
+
+def materialize_delivered_bundle(state_dir, selector, expected_base_sha, branch, out_dir, source_repo, *, transport=None):
+    """Fetch one delivered turn-evidence candidate bundle and create it in a NEW isolated worktree.
+
+    The command reads only the durable delivered-result journal plus the artifact store through the
+    existing queue/Blob transport. It never consumes a signed URL, never pushes, and never runs checks.
+    `turn_evidence` means the bundle was delivered and verified, not that its code checks passed.
+    """
+    from fleetkit.core.safe_io import SafeIOError, read_bytes
+    from fleetkit.exec_client.lifecycle import MAX_BUNDLE_ARTIFACT_BYTES
+
+    ident = str(selector or "").strip()
+    if not ident or len(ident) > 128 or "/" in ident or any(ord(ch) < 32 for ch in ident):
+        raise FloorBundleError("bundle selector is invalid")
+    base_arg = str(expected_base_sha or "").strip().lower()
+    if not _BUNDLE_SHA1_RE.fullmatch(base_arg):
+        raise FloorBundleError("--base-sha must be one 40-hex commit")
+    branch_name = str(branch or "").strip()
+    if not branch_name or len(branch_name) > 200 or branch_name.startswith("-"):
+        raise FloorBundleError("--branch is invalid")
+
+    try:
+        if ident.startswith("wrk_"):
+            matches = _lookup_delivered_results_for_read(state_dir, work_id=ident)
+        else:
+            matches = _lookup_delivered_results_for_read(state_dir, worker_name=ident)
+    except Exception as err:
+        raise FloorBundleError("stored delivered-result journal is unreadable (%s)" % type(err).__name__) from None
+    if not matches:
+        raise FloorBundleError("no durably delivered result was found for that selector")
+    entry = matches[-1]
+    art = _delivered_bundle_artifact(entry)
+    if art["base_sha"] != base_arg:
+        raise FloorBundleError("candidate.bundle base_sha does not equal the ordered base commit")
+    if art["bytes"] > MAX_BUNDLE_ARTIFACT_BYTES:
+        raise FloorBundleError("candidate.bundle declared byte size exceeds the bundle limit")
+    repo = str(entry.get("repo") or "").strip()
+    if not _BUNDLE_REPO_RE.fullmatch(repo):
+        raise FloorBundleError("stored result has no valid repository")
+    work_id = str(entry.get("work_id") or "")
+    result_id = str(entry.get("result_id") or "")
+    if not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", work_id) or all(ch == "." for ch in work_id):
+        raise FloorBundleError("stored result work identity is invalid")
+    if not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", result_id) or all(ch == "." for ch in result_id):
+        raise FloorBundleError("stored result identity is invalid")
+    if not work_id or not result_id:
+        raise FloorBundleError("stored result identity is incomplete")
+
+    source_arg = os.fspath(source_repo)
+    if not isinstance(source_arg, str) or not source_arg or len(source_arg) > 4096 or "\x00" in source_arg:
+        raise FloorBundleError("--source-repo path is invalid")
+    source_abs = os.path.abspath(source_arg)
+    try:
+        source_stat = os.lstat(source_abs)
+    except OSError:
+        raise FloorBundleError("--source-repo is not a real directory") from None
+    if not stat.S_ISDIR(source_stat.st_mode) or stat.S_ISLNK(source_stat.st_mode):
+        raise FloorBundleError("--source-repo must be a real directory, not a link")
+    source = os.path.realpath(source_abs)
+    if not stat.S_ISDIR(os.lstat(source).st_mode):
+        raise FloorBundleError("--source-repo must be a real directory, not a link")
+    _bundle_git(["rev-parse", "--git-dir"], source, "source git repository check")
+    origin_raw = _bundle_decode(
+        _bundle_git(["remote", "get-url", "origin"], source, "source origin read"),
+        "source origin read",
+    ).strip()
+    source_repo_slug = _github_repo_from_git_url(origin_raw)
+    if source_repo_slug != repo.lower():
+        raise FloorBundleError("source repository does not match the delivered result")
+    _bundle_git(["cat-file", "-e", base_arg + "^{commit}"], source, "ordered base commit check")
+    checked_branch = _bundle_decode(
+        _bundle_git(["check-ref-format", "--branch", branch_name], source, "branch validation"),
+        "branch validation",
+    ).strip()
+    if checked_branch != branch_name:
+        raise FloorBundleError("--branch is not a stable git branch name")
+    existing_ref = _bundle_decode(
+        _bundle_git(
+            ["for-each-ref", "--format=%(refname)", "refs/heads/" + branch_name],
+            source,
+            "existing local branch check",
+        ),
+        "existing local branch check",
+    ).strip()
+    if existing_ref:
+        raise FloorBundleError("--branch already exists in the source worktree; refusing to overwrite it")
+
+    out_arg = os.fspath(out_dir)
+    if not isinstance(out_arg, str) or not out_arg or len(out_arg) > 4096 or "\x00" in out_arg:
+        raise FloorBundleError("--out path is invalid")
+    out_path = Path(os.path.abspath(out_arg))
+    parent = out_path.parent
+    try:
+        parent_stat = os.lstat(str(parent))
+    except OSError:
+        raise FloorBundleError("output parent directory does not exist") from None
+    if not stat.S_ISDIR(parent_stat.st_mode) or stat.S_ISLNK(parent_stat.st_mode):
+        raise FloorBundleError("output parent must be a real directory")
+    if os.path.lexists(str(out_path)):
+        raise FloorBundleError("output path already exists; refusing to overwrite a worktree")
+    try:
+        out_path.resolve(strict=False).relative_to(Path(source).resolve(strict=True))
+    except ValueError:
+        pass
+    else:
+        raise FloorBundleError("output worktree must be outside the source worktree")
+
+    raw_bytes = None
+    results_root = os.path.realpath(os.path.join(str(state_dir), "exec-results"))
+    saved_paths = entry.get("artifact_paths") if isinstance(entry.get("artifact_paths"), list) else []
+    if len(saved_paths) > _EXEC_RESULT_ARTIFACT_MAX_ITEMS:
+        raise FloorBundleError("stored result names too many saved artifacts")
+    for raw_path in saved_paths:
+        if not isinstance(raw_path, str) or not raw_path.endswith("candidate.bundle"):
+            continue
+        try:
+            if os.path.dirname(os.path.realpath(raw_path)) != results_root:
+                continue
+            candidate = read_bytes(raw_path, min(MAX_BUNDLE_ARTIFACT_BYTES, art["bytes"]))
+        except SafeIOError:
+            continue
+        if len(candidate) == art["bytes"] and hashlib.sha256(candidate).hexdigest() == art["sha256"]:
+            raw_bytes = candidate
+            break
+    if raw_bytes is None:
+        try:
+            if transport is None:
+                transport, _store, _owner, _supervisor_id = _exec_http_lifecycle_transport(record_mode="queue")
+            raw = transport.fetch_work_artifact(
+                work_id=work_id,
+                artifact_path=art["path"],
+                expected_sha256=art["sha256"],
+                expected_bytes=art["bytes"],
+                max_bytes=MAX_BUNDLE_ARTIFACT_BYTES,
+            )
+        except Exception as err:
+            from fleetkit.exec_client import CodecError, TransportError
+            if isinstance(err, (CodecError, TransportError)):
+                code = scrub(getattr(err, "code", type(err).__name__), 80)
+                raise FloorBundleError("candidate.bundle fetch failed (%s); run az login if required and retry" % code) from None
+            raise FloorBundleError("candidate.bundle fetch failed (%s)" % type(err).__name__) from None
+        if not isinstance(raw, (bytes, bytearray)):
+            raise FloorBundleError("candidate.bundle fetch returned invalid bytes")
+        raw_bytes = bytes(raw)
+    if len(raw_bytes) != art["bytes"] or hashlib.sha256(raw_bytes).hexdigest() != art["sha256"]:
+        raise FloorBundleError("candidate.bundle bytes or sha256 do not match the delivered manifest")
+
+    temp_root = None
+    temp_out = None
+    bundle_tmp = None
+    try:
+        temp_root = Path(tempfile.mkdtemp(prefix=".fleet-bundle-worktree-", dir=str(parent)))
+        temp_root.chmod(0o700)
+        temp_out = temp_root / "checkout"
+        _bundle_git(["clone", "--no-hardlinks", "--no-checkout", source, str(temp_out)], temp_root, "isolated checkout clone", timeout=120)
+        os.chmod(str(temp_out), 0o700)
+        _bundle_git(["remote", "set-url", "origin", origin_raw], temp_out, "isolated checkout origin")
+        fd, bundle_tmp = tempfile.mkstemp(prefix=".fleet-bundle-", dir=str(temp_root))
+        try:
+            handle = os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with handle:
+            handle.write(raw_bytes)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(bundle_tmp, 0o600)
+
+        _bundle_git(["bundle", "verify", bundle_tmp], temp_out, "git bundle verify")
+        refs_raw = _bundle_decode(
+            _bundle_git(["bundle", "list-heads", bundle_tmp], temp_out, "git bundle ref count"),
+            "git bundle ref count",
+        )
+        lines = [line for line in refs_raw.splitlines() if line.strip()]
+        if len(lines) != 1:
+            raise FloorBundleError("candidate.bundle must contain exactly one ref")
+        ref_parts = lines[0].split(maxsplit=1)
+        if len(ref_parts) != 2:
+            raise FloorBundleError("candidate.bundle ref line is invalid")
+        bundle_head, source_ref = ref_parts
+        if not _BUNDLE_SHA1_RE.fullmatch(bundle_head) or bundle_head != art["head_sha"]:
+            raise FloorBundleError("candidate.bundle ref does not match the declared head_sha")
+        if source_ref == "HEAD":
+            pass
+        elif source_ref.startswith("refs/heads/") and len(source_ref) <= 256:
+            _bundle_git(["check-ref-format", source_ref], temp_out, "candidate bundle ref validation")
+        else:
+            raise FloorBundleError("candidate.bundle ref is neither HEAD nor one valid branch ref")
+
+        temp_ref = "refs/fleetkit-bundle/" + hashlib.sha256(raw_bytes).hexdigest()[:24]
+        _bundle_git(["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", bundle_tmp, source_ref + ":" + temp_ref], temp_out, "candidate bundle fetch", timeout=120)
+        fetched_head = _bundle_decode(
+            _bundle_git(["rev-parse", temp_ref + "^{commit}"], temp_out, "candidate head read"),
+            "candidate head read",
+            encoding="ascii",
+        ).strip()
+        if fetched_head != art["head_sha"]:
+            raise FloorBundleError("fetched candidate head changed")
+        _bundle_git(["merge-base", "--is-ancestor", base_arg, fetched_head], temp_out, "base ancestry check")
+        target_ref = "refs/heads/" + branch_name
+        _bundle_git(["update-ref", target_ref, fetched_head, "0" * 40], temp_out, "new branch creation")
+        _bundle_git(["update-ref", "-d", temp_ref], temp_out, "temporary ref cleanup")
+        _bundle_git(["switch", "--quiet", branch_name], temp_out, "new branch checkout")
+        final_head = _bundle_decode(
+            _bundle_git(["rev-parse", "HEAD"], temp_out, "final head check"),
+            "final head check",
+            encoding="ascii",
+        ).strip()
+        if final_head != fetched_head:
+            raise FloorBundleError("new worktree HEAD does not match the verified candidate")
+        if _bundle_git(["status", "--porcelain"], temp_out, "new worktree cleanliness check").strip():
+            raise FloorBundleError("new worktree is not clean after bundle materialization")
+        if os.path.lexists(str(out_path)):
+            raise FloorBundleError("output path appeared during materialization; refusing to overwrite it")
+        try:
+            _bundle_publish_no_replace(temp_out, out_path)
+        except OSError as err:
+            import errno
+            if err.errno in (errno.EEXIST, errno.ENOTEMPTY):
+                raise FloorBundleError("output path appeared during materialization; refusing to overwrite it") from None
+            raise FloorBundleError("verified worktree could not be installed (%s)" % type(err).__name__) from None
+        temp_out = None
+    finally:
+        if bundle_tmp:
+            try:
+                os.unlink(bundle_tmp)
+            except OSError:
+                pass
+        if temp_root is not None:
+            try:
+                shutil.rmtree(str(temp_root))
+            except OSError as err:
+                print(
+                    "floor bundle: private checkout cleanup failed (%s); remove the .fleet-bundle-worktree-* sibling before retrying"
+                    % type(err).__name__,
+                    file=sys.stderr,
+                )
+
+    return {
+        "work_id": work_id,
+        "result_id": result_id,
+        "repo": repo.lower(),
+        "base_sha": base_arg,
+        "head_sha": art["head_sha"],
+        "bundle_sha256": art["sha256"],
+        "bundle_bytes": art["bytes"],
+        "branch": branch_name,
+        "out": str(out_path),
+        "delivery": "candidate_bundle_verified",
+        "proof_requirement": "turn_evidence",
+        "checks": "not_run",
+        "push": "not_performed",
+    }
 
 
 def _print_saved_result_history(entries):
@@ -5962,6 +6466,55 @@ _EXEC_OUTCOME_DISPOSITION = {
     "indeterminate": "escalated",
 }
 _EXEC_DELIVERED_MAX_ENTRIES = 2000
+_EXEC_DELIVERED_MAX_BYTES = 2 * 1024 * 1024
+_EXEC_RESULT_ARTIFACT_MAX_ITEMS = 64
+
+
+def _bounded_journal_text(value, limit):
+    """Keep untrusted receipt/local-record text from making the single-entry journal unwritable."""
+    return str(value or "")[:limit]
+
+
+def _result_artifact_manifest(artifacts):
+    """Return a bounded allow-list of receipt metadata; never retain URLs or arbitrary fields."""
+    if not isinstance(artifacts, list):
+        return [], True
+    items = []
+    truncated = len(artifacts) > _EXEC_RESULT_ARTIFACT_MAX_ITEMS
+    for art in artifacts[:_EXEC_RESULT_ARTIFACT_MAX_ITEMS]:
+        if not isinstance(art, dict):
+            truncated = True
+            continue
+        raw_size = art.get("bytes")
+        if isinstance(raw_size, bool) or not isinstance(raw_size, int):
+            size = -1
+            truncated = True
+        else:
+            size = raw_size
+        values = {
+            key: str(art.get(key) or "")
+            for key in ("path", "kind", "sha256", "base_sha", "head_sha")
+        }
+        limits = {"path": 256, "kind": 32, "sha256": 64, "base_sha": 40, "head_sha": 40}
+        if any(len(value) > limits[key] for key, value in values.items()):
+            truncated = True
+        item = {
+            "path": values["path"][:limits["path"]],
+            "kind": values["kind"][:limits["kind"]],
+            "sha256": values["sha256"][:limits["sha256"]],
+            "bytes": size,
+            "base_sha": values["base_sha"][:limits["base_sha"]],
+            "head_sha": values["head_sha"][:limits["head_sha"]],
+        }
+        if art.get("omitted") is True:
+            reason = str(art.get("omitted_reason") or "omitted")
+            if len(reason) > 160:
+                truncated = True
+            item["omitted"] = True
+            item["omitted_reason"] = reason[:160]
+        items.append(item)
+    return items, truncated
+
 
 def _bounded_int_env(source, key, default, lo, hi):
     try:
@@ -5998,7 +6551,13 @@ def _read_safe_json_obj(path, max_bytes=2 * 1024 * 1024):
             chunks.append(chunk)
     finally:
         os.close(fd)
-    data = D["parse_bounded"](b"".join(chunks).decode("utf-8"))
+    text = b"".join(chunks).decode("utf-8")
+    try:
+        parser = D["parse_bounded"]
+    except (NameError, KeyError, TypeError):
+        from fleetkit.exec_client.codec import parse_strict_json
+        parser = parse_strict_json
+    data = parser(text)
     if not isinstance(data, dict):
         raise FloorError("state file is not a JSON object")
     return data
@@ -6308,11 +6867,49 @@ class ExecSupervisorRunner:
         return doc, path
 
     def _save_delivered_journal(self, doc, path):
-        delivered = doc.get("delivered") or {}
-        if len(delivered) > _EXEC_DELIVERED_MAX_ENTRIES:
-            ordered = sorted(delivered.items(), key=lambda kv: int((kv[1] or {}).get("delivered_at", 0)))
-            doc["delivered"] = dict(ordered[-_EXEC_DELIVERED_MAX_ENTRIES:])
-        _write_private(path, json.dumps(doc, sort_keys=True))
+        delivered = doc.get("delivered") if isinstance(doc.get("delivered"), dict) else {}
+
+        def order_key(item):
+            key, entry = item
+            try:
+                stamp = int((entry or {}).get("delivered_at", 0)) if isinstance(entry, dict) else 0
+            except (TypeError, ValueError):
+                stamp = 0
+            return stamp, str(key)
+
+        ordered = sorted(delivered.items(), key=order_key)
+
+        def protected(item):
+            _key, entry = item
+            return not (
+                isinstance(entry, dict)
+                and entry.get("notice_sent", True) is True
+                and entry.get("objective_issue_comment_pending") is not True
+            )
+
+        bounded = dict(doc)
+        bounded["delivered"] = dict(ordered)
+        payload = json.dumps(bounded, sort_keys=True)
+
+        def evict_oldest_settled():
+            for index, item in enumerate(ordered):
+                if not protected(item):
+                    ordered.pop(index)
+                    return True
+            return False
+
+        while len(ordered) > _EXEC_DELIVERED_MAX_ENTRIES and evict_oldest_settled():
+            bounded["delivered"] = dict(ordered)
+            payload = json.dumps(bounded, sort_keys=True)
+        while len(payload.encode("utf-8")) > _EXEC_DELIVERED_MAX_BYTES and evict_oldest_settled():
+            bounded["delivered"] = dict(ordered)
+            payload = json.dumps(bounded, sort_keys=True)
+        if len(ordered) > _EXEC_DELIVERED_MAX_ENTRIES:
+            raise OSError("delivered journal protected entries exceed count limit")
+        if len(payload.encode("utf-8")) > _EXEC_DELIVERED_MAX_BYTES:
+            raise OSError("delivered journal protected entries exceed maximum byte limit")
+        _write_private(path, payload)
+        doc["delivered"] = bounded["delivered"]
 
     def _load_pending_artifacts(self):
         path = os.path.join(self.state_dir, "exec-pending-artifacts.json")
@@ -6348,15 +6945,24 @@ class ExecSupervisorRunner:
         try:
             reader = D["read_records_bounded"]
             records = (reader(self.state_dir) or {}).get("records") or []
-        except Exception:
+        except Exception as err:
             records = []
+            print(
+                "exec_supervisor: local work record scan failed for %s (%s); trying durable spec fallback"
+                % (scrub(work_id or idempotency_key or "unknown", 64), type(err).__name__),
+                file=sys.stderr,
+            )
+        matched = None
         for rec in records:
             if not isinstance(rec, dict):
                 continue
-            if work_id and rec.get("work_id") == work_id:
-                return rec
-            if idempotency_key and rec.get("exec_idempotency_key") == idempotency_key:
-                return rec
+            if (work_id and rec.get("work_id") == work_id) or (
+                idempotency_key and rec.get("exec_idempotency_key") == idempotency_key
+            ):
+                matched = rec
+                if str(rec.get("exec_role") or "").strip():
+                    return rec
+                break
         if work_id or idempotency_key:
             try:
                 spec_doc = _read_safe_json_obj(os.path.join(self.state_dir, "exec-spec-cache.json"), max_bytes=_EXEC_SPEC_CACHE_MAX_BYTES)
@@ -6373,7 +6979,7 @@ class ExecSupervisorRunner:
                         or str(dkey).endswith(":" + str(idempotency_key))
                     )
                     if match_wid or match_idem:
-                        return {
+                        fallback = {
                             "worker": str(lm.get("worker") or ""),
                             "reports_to": str(lm.get("reports_to") or ""),
                             "repo": str(lm.get("repo") or ""),
@@ -6381,10 +6987,21 @@ class ExecSupervisorRunner:
                             "issue": lm.get("issue"),
                             "work_id": str(ent.get("work_id") or work_id or ""),
                             "exec_idempotency_key": str(lm.get("idempotency_key") or idempotency_key or ""),
+                            "exec_role": str(lm.get("exec_role") or ""),
                         }
-            except Exception:
-                pass
-        return None
+                        if isinstance(matched, dict):
+                            for key, value in matched.items():
+                                if value is None or (isinstance(value, str) and not value.strip()):
+                                    continue
+                                fallback[key] = value
+                        return fallback
+            except Exception as err:
+                print(
+                    "exec_supervisor: durable spec fallback failed for %s (%s)"
+                    % (scrub(work_id or idempotency_key or "unknown", 64), type(err).__name__),
+                    file=sys.stderr,
+                )
+        return matched
 
     def _report_disabled(self, engine, reason, detail=""):
         if self._refusal_reported:
@@ -6752,6 +7369,35 @@ class ExecSupervisorRunner:
                 for a in arts if isinstance(a, dict) and a.get("omitted") is True
             ]
             has_fetchable_arts = any(not (isinstance(a, dict) and a.get("omitted") is True) for a in arts)
+            bundle_guard_error = ""
+            bundle_role_unavailable = False
+            proof_obj = rcpt.get("proof") if isinstance(rcpt.get("proof"), dict) else {}
+            names_bundle_candidate = any(
+                isinstance(a, dict) and str(a.get("path") or "") == "candidate.bundle"
+                for a in arts
+            )
+            local_role = str((record or {}).get("exec_role") or "")
+            bundle_result = local_role == "bundle-coder"
+            if (
+                str(rcpt.get("terminal_state") or "") == "done"
+                and names_bundle_candidate
+                and proof_obj.get("requirement") == "turn_evidence"
+                and not local_role
+            ):
+                bundle_role_unavailable = True
+            if bundle_result and str(rcpt.get("terminal_state") or "") == "done":
+                if proof_obj.get("requirement") != "turn_evidence" or proof_obj.get("satisfied") is not True:
+                    bundle_guard_error = "bundle_proof_not_satisfied"
+                candidates = [
+                    a for a in arts
+                    if isinstance(a, dict) and str(a.get("path") or "") == "candidate.bundle"
+                ]
+                if not bundle_guard_error and len(candidates) != 1:
+                    bundle_guard_error = "bundle_candidate_missing_or_duplicate"
+                if not bundle_guard_error and candidates[0].get("omitted") is True:
+                    bundle_guard_error = "bundle_candidate_omitted"
+                if not bundle_guard_error and candidates[0].get("kind") != "git_bundle":
+                    bundle_guard_error = "bundle_candidate_wrong_kind"
             commit_sha = ""
             base_sha = ""
             for a in arts:
@@ -6765,9 +7411,9 @@ class ExecSupervisorRunner:
                 commit_sha = str(proof_obj_pre.get("landed_sha") or rcpt.get("resolved_rev") or "")
 
             now_s = int(time.time())
-            if has_fetchable_arts:
-                raw_hold = pending_art_doc["pending"].get(rid)
-                hold_entry = raw_hold if isinstance(raw_hold, dict) and raw_hold.get("ack_held") is True else None
+            raw_hold = pending_art_doc["pending"].get(rid)
+            hold_entry = raw_hold if isinstance(raw_hold, dict) and raw_hold.get("ack_held") is True else None
+            if has_fetchable_arts or bundle_role_unavailable or hold_entry is not None:
 
                 def _send_artifact_hold_alarm(err_code, failed_items):
                     worker_lbl = str((record or {}).get("worker") or rcpt.get("work_id") or "worker")
@@ -6789,8 +7435,23 @@ class ExecSupervisorRunner:
                     )
                     return _send_and_confirm(primary_target, alarm_msg, issue, repo, dedup_key="alarm:" + rid)
 
-                # Already permanently failed or retries exhausted: keep ACK held, send alarm at most once, never skip.
-                if hold_entry is not None and hold_entry.get("exhausted") is True:
+                role_hold_recovered = (
+                    hold_entry is not None
+                    and hold_entry.get("custody_error") == "bundle_local_role_record_unavailable"
+                    and not bundle_role_unavailable
+                )
+                role_hold_terminal = (
+                    hold_entry is not None
+                    and hold_entry.get("custody_error") == "bundle_local_role_record_unavailable"
+                    and hold_entry.get("exhausted") is True
+                    and hold_entry.get("all_artifacts_saved") is True
+                    and bundle_role_unavailable
+                )
+
+                # Permanent artifact damage stays held. A recovered local role record may unblock
+                # a custody-only hold, including one that already reached its retry ceiling. If
+                # it never recovers, settle non-delivery only after all listed artifacts are saved.
+                if hold_entry is not None and hold_entry.get("exhausted") is True and not (role_hold_recovered or role_hold_terminal):
                     if hold_entry.get("alarm_sent") is not True:
                         if _send_artifact_hold_alarm(
                             str(hold_entry.get("last_error") or "fetch_failed"),
@@ -6802,8 +7463,13 @@ class ExecSupervisorRunner:
                     no_progress_reason[0] = "artifact_ack_held_exhausted"
                     return ""
 
-                # Backoff window not yet elapsed (survives daemon restarts via exec-pending-artifacts.json).
-                if hold_entry is not None and now_s < int(hold_entry.get("next_retry_at") or 0):
+                # Backoff survives daemon restarts, except that a newly readable role record
+                # must be allowed to settle the recovered custody hold immediately.
+                if (
+                    hold_entry is not None
+                    and now_s < int(hold_entry.get("next_retry_at") or 0)
+                    and not (role_hold_recovered or role_hold_terminal)
+                ):
                     no_progress_reason[0] = "artifact_ack_held_backoff"
                     return ""
 
@@ -6811,11 +7477,14 @@ class ExecSupervisorRunner:
                     p for p in (hold_entry.get("saved_paths") or [])
                     if isinstance(p, str) and p and os.path.isfile(p)
                 ] if hold_entry is not None else []
-                if (
+                saved_paths_intact = hold_entry is not None and len(prev_saved) == len(hold_entry.get("saved_paths") or [])
+                if hold_entry is not None and saved_paths_intact and hold_entry.get("all_artifacts_saved") is True:
+                    arts_to_fetch = []
+                elif (
                     hold_entry is not None
+                    and saved_paths_intact
                     and isinstance(hold_entry.get("pending_artifacts"), list)
                     and hold_entry.get("pending_artifacts")
-                    and len(prev_saved) == len(hold_entry.get("saved_paths") or [])
                 ):
                     arts_to_fetch = list(hold_entry["pending_artifacts"])
                 else:
@@ -6854,21 +7523,33 @@ class ExecSupervisorRunner:
                 else:
                     print("exec_supervisor: artifact fetch deferred for %s (tick_budget_exhausted); ACK held" % scrub(rid, 40), file=sys.stderr)
                     saved_paths = list(prev_saved)
+                    damaged_arts = []
                     pending_arts = [a for a in arts_to_fetch if not (isinstance(a, dict) and a.get("omitted") is True)]
                     fetch_errors = [
                         {"artifact_path": str(a.get("path") or "") if isinstance(a, dict) else "<invalid>", "error": "tick_budget_exhausted"}
                         for a in pending_arts
                     ]
 
-                # #587 custody rule: NO ACK and NO completion notice until EVERY non-omitted file is saved and verified.
-                if damaged_arts or pending_arts:
+                # #587 custody rule: NO ACK and NO completion notice until EVERY non-omitted
+                # file is saved and verified. An unavailable local role is a retryable custody
+                # fact: preserve all saved sidecars, then wait for the authoritative role record.
+                custody_error = (
+                    "bundle_local_role_record_unavailable"
+                    if bundle_role_unavailable and not role_hold_terminal
+                    else ""
+                )
+                if damaged_arts or pending_arts or custody_error:
                     prev_attempts = int(hold_entry.get("attempts") or 0) if hold_entry is not None else 0
                     attempts = prev_attempts + 1
                     queued_at = int(hold_entry.get("queued_at") or now_s) if hold_entry is not None else now_s
                     first_err = (
                         str(damaged_arts[0].get("error") or "damaged")
                         if damaged_arts
-                        else (str(fetch_errors[0].get("error") or "fetch_failed") if fetch_errors else "fetch_failed")
+                        else (
+                            str(fetch_errors[0].get("error") or "fetch_failed")
+                            if fetch_errors
+                            else custody_error or "fetch_failed"
+                        )
                     )
                     is_permanent = bool(damaged_arts) or (first_err in _PERMANENT_ARTIFACT_ERRORS)
                     expired = (now_s - queued_at) >= _EXEC_ARTIFACT_MAX_AGE_S
@@ -6883,7 +7564,12 @@ class ExecSupervisorRunner:
                         "saved_paths": saved_paths,
                         "pending_artifacts": pending_arts,
                         "damaged_artifacts": damaged_arts,
-                        "record": {"worker": (record or {}).get("worker") or rcpt.get("work_id") or "worker"},
+                        "all_artifacts_saved": not damaged_arts and not pending_arts,
+                        "custody_error": custody_error,
+                        "record": {
+                            "worker": (record or {}).get("worker") or rcpt.get("work_id") or "worker",
+                            "exec_role": local_role,
+                        },
                         "owner": runner_self.owner,
                         "supervisor_id": runner_self.supervisor_id,
                         "environment": runner_env_name,
@@ -6901,17 +7587,32 @@ class ExecSupervisorRunner:
                     no_progress_reason[0] = "artifact_ack_held:" + first_err
                     return ""
 
-                # All non-omitted files are now saved & verified: clear any prior hold entry.
+                # All non-omitted files are saved and any local role record is now readable.
                 if hold_entry is not None:
                     pending_art_doc["pending"].pop(rid, None)
                     runner_self._save_pending_artifacts(pending_art_doc, pending_art_path)
+
+            if bundle_guard_error or (
+                hold_entry is not None
+                and hold_entry.get("custody_error") == "bundle_local_role_record_unavailable"
+                and hold_entry.get("exhausted") is True
+                and bundle_role_unavailable
+            ):
+                # The bundle verdict is terminally wrong, but every fetchable sidecar/artifact
+                # above has already satisfied normal custody. ACK only the receipt after the
+                # truthful non-delivery wake; a later receipt may then move forward.
+                terminal_bundle_error = bundle_guard_error or "bundle_local_role_record_unavailable"
+                bundle_guard_error = terminal_bundle_error
+                damaged_arts = list(damaged_arts) + [
+                    {"artifact_path": "candidate.bundle", "error": terminal_bundle_error}
+                ]
 
             msg = _format_exec_result_wake(
                 rcpt,
                 record,
                 artifact_paths=saved_paths,
                 artifact_pending=False,
-                damaged_artifacts=[],
+                damaged_artifacts=damaged_arts,
                 omitted_artifacts=omitted_arts,
                 commit_sha=commit_sha,
                 base_sha=base_sha,
@@ -6922,24 +7623,34 @@ class ExecSupervisorRunner:
             # comment (if needed) and save again, then return disposition for ACK.
             from fleetkit.exec_client.lifecycle import format_failed_objective_issue_comment, is_failed_objective_check
             proof_obj = rcpt.get("proof") if isinstance(rcpt.get("proof"), dict) else {}
+            artifact_manifest, artifact_manifest_truncated = _result_artifact_manifest(arts)
             journal_entry = {
                 "disposition": disp,
-                "work_id": str(rcpt.get("work_id") or ""),
-                "idempotency_key": str(rcpt.get("idempotency_key") or (record or {}).get("exec_idempotency_key") or ""),
-                "worker": str((record or {}).get("worker") or ""),
+                "work_id": _bounded_journal_text(rcpt.get("work_id") or "", 128),
+                "idempotency_key": _bounded_journal_text(rcpt.get("idempotency_key") or (record or {}).get("exec_idempotency_key") or "", 128),
+                "worker": _bounded_journal_text((record or {}).get("worker") or "", 128),
+                "repo": _bounded_journal_text((record or {}).get("repo") or "", 256),
                 "seq": int(rcpt.get("seq") or 0),
-                "target": primary_target,
+                "target": _bounded_journal_text(primary_target, 128),
                 "delivered_at": now_s,
-                "status": str(rcpt.get("terminal_state") or ""),
+                "status": _bounded_journal_text(rcpt.get("terminal_state") or "", 64),
                 "notice_sent": False,
-                "resolved_rev": str(rcpt.get("resolved_rev") or ""),
-                "landed_sha": str(proof_obj.get("landed_sha") or ""),
+                "resolved_rev": _bounded_journal_text(rcpt.get("resolved_rev") or "", 128),
+                "landed_sha": _bounded_journal_text(proof_obj.get("landed_sha") or "", 128),
+                "proof_requirement": _bounded_journal_text(proof_obj.get("requirement") or "", 64),
                 "proof_satisfied": bool(proof_obj.get("satisfied", False)),
-                "summary": str(rcpt.get("summary") or ""),
-                "error_code": str(rcpt.get("error_code") or ""),
-                "client_label": str(rcpt.get("client_label") or ""),
-                "artifact_paths": list(saved_paths),
+                "summary": _bounded_journal_text(rcpt.get("summary") or "", 4096),
+                "error_code": _bounded_journal_text(rcpt.get("error_code") or "", 256),
+                "client_label": _bounded_journal_text(rcpt.get("client_label") or "", 128),
+                "exec_role": _bounded_journal_text((record or {}).get("exec_role") or "", 64),
+                "artifact_paths": [str(path)[:4096] for path in saved_paths[:_EXEC_RESULT_ARTIFACT_MAX_ITEMS]],
+                "artifact_manifest": artifact_manifest,
+                "artifact_manifest_truncated": artifact_manifest_truncated,
+                "checks": "not_run" if (str((record or {}).get("exec_role") or "") == "bundle-coder" or bundle_guard_error) else "as_reported",
+                "push": "not_performed" if (str((record or {}).get("exec_role") or "") == "bundle-coder" or bundle_guard_error) else "landing_managed",
             }
+            if bundle_guard_error:
+                journal_entry["bundle_delivery_error"] = bundle_guard_error
             for _fk in ("resolves_work_id", "resolves_result_id", "resolves_terminal_state", "resolution_kind"):
                 if rcpt.get(_fk):
                     journal_entry[_fk] = str(rcpt[_fk])
@@ -7869,7 +8580,11 @@ def _caretaker_runner_envs(state_dir, base_source):
     delivered_wids = set()
     delivered_idems = set()
     jpath = os.path.join(str(state_dir), "exec-delivered-results.json")
-    jdoc = _read_safe_json_obj(jpath, max_bytes=4 * 1024 * 1024) if os.path.exists(jpath) else None
+    try:
+        jdoc = _read_safe_json_obj(jpath, max_bytes=_EXEC_DELIVERED_MAX_BYTES) if os.path.exists(jpath) else None
+    except (FloorError, OSError, ValueError, UnicodeError) as err:
+        print("exec_supervisor: caretaker discovery skipped unreadable delivered journal (%s)" % scrub(type(err).__name__, 40), file=sys.stderr)
+        return []
     if isinstance(jdoc, dict) and isinstance(jdoc.get("delivered"), dict):
         for ent in jdoc["delivered"].values():
             if not isinstance(ent, dict):
@@ -7887,7 +8602,11 @@ def _caretaker_runner_envs(state_dir, base_source):
     for fname in sorted(os.listdir(records_dir)):
         if not fname.endswith(".json"):
             continue
-        rec = _read_safe_json_obj(os.path.join(records_dir, fname), max_bytes=65536)
+        try:
+            rec = _read_safe_json_obj(os.path.join(records_dir, fname), max_bytes=65536)
+        except (FloorError, OSError, ValueError, UnicodeError) as err:
+            print("exec_supervisor: caretaker discovery skipped unreadable record %s (%s)" % (scrub(fname, 80), scrub(type(err).__name__, 40)), file=sys.stderr)
+            continue
         if not isinstance(rec, dict) or not is_floor_caretaker(rec) or not is_exec_http(rec):
             continue
         cstate = str(rec.get("exec_cancel_state") or "")

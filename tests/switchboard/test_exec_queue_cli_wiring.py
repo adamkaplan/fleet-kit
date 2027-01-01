@@ -40,6 +40,7 @@ from fleetkit.exec_client import (
     ExecQueueBlobTransport,
     SupervisorReceiptStore,
     TransportError,
+    resolve_role,
 )
 from fleetkit.exec_client.codec import blob_ack_cursor_path, blob_receipt_path, compute_result_id
 from fleetkit.exec_client.floor_adapter import (
@@ -216,6 +217,95 @@ class TestExecQueueCliWiring(Base):
         self.assertIn("FLEET_EXEC_KERNEL_BIN", msg)
         self.assertIn("FLEET_EXEC_KERNEL_SHA256", msg)
         self.assertIn("lake build", msg)
+
+    def test_ordinary_caller_fingerprint_matches_previous_install_and_bundle_optin_changes_it(self):
+        args = (
+            "acme-org/widget-service",
+            "main",
+            "main",
+            "coder",
+            "ISSUE: acme/api#2\nGOAL: synthetic",
+            False,
+            7200,
+        )
+        ordinary = self.cf._raw_caller_fingerprint(*args, issue=2, reports_to="kit-exec-wiring")
+        self.assertEqual(ordinary, "b09b6ae3bd4c43589f2c20838b22199fa52d2197658dcfe52788904be9be52cf")
+        bundle = self.cf._raw_caller_fingerprint(
+            *args,
+            issue=2,
+            reports_to="kit-exec-wiring",
+            deliver_bundle=True,
+        )
+        self.assertNotEqual(bundle, ordinary)
+
+    def test_coder_and_bundle_coder_keep_current_turn_default_and_hard_only_narrows(self):
+        coder = resolve_role("coder")
+        bundle_coder = resolve_role("bundle-coder")
+        coder_default = coder["default_limits"]["timeout_seconds"]
+        bundle_default = bundle_coder["default_limits"]["timeout_seconds"]
+        self.assertGreater(coder_default, 0)
+        self.assertEqual(bundle_default, coder_default)
+        self.assertEqual(self.cf._exec_turn_timeout(coder, coder_default + 3600), coder_default)
+        self.assertEqual(self.cf._exec_turn_timeout(coder, coder_default + 45 * 60), coder_default)
+        self.assertEqual(self.cf._exec_turn_timeout(bundle_coder, bundle_default + 3600), bundle_default)
+        narrow_hard = max(31, bundle_default - 60)
+        self.assertEqual(self.cf._exec_turn_timeout(bundle_coder, narrow_hard), narrow_hard - 30)
+
+    def test_bundle_coder_admitted_by_current_prod_queue_ceiling_without_landing(self):
+        from fleetkit.exec_client.client import admit_workspec, translate_role_to_workspec
+
+        if not self.kernel_bin:
+            self.skipTest("compiled fleet-generic-exec-kernel binary not present")
+        now_s = 1893450000
+        repo = "acme-org/widget-service"
+        spec = translate_role_to_workspec(
+            role_name="bundle-coder",
+            operation_id="op_bundle_prod_ceiling",
+            idempotency_key="idem_bundle_prod_ceiling",
+            repo=repo,
+            ref="main",
+            branch="main",
+            landing_destination="",
+            brief_text="Implement a bounded FleetKit change and attach candidate.bundle.",
+            deadline_epoch_s=now_s + 8 * 3600,
+            supervisor_delivery_target="sup-laptop-main",
+        )
+        self.assertEqual(spec["authority"]["effect_class"], "workspace_write")
+        self.assertEqual(spec["authority"]["repo_access"], "write")
+        self.assertEqual(spec["authority"]["landing_policy"], "none")
+        self.assertEqual(spec["proof_requirement"], "turn_evidence")
+        role_default = resolve_role("bundle-coder")["default_limits"]["timeout_seconds"]
+        self.assertEqual(spec["limits"]["timeout_seconds"], role_default)
+        origin = {
+            "origin": "direct",
+            "now_epoch_s": now_s,
+            "owner": "acme-prod-acceptance",
+            "caller_id": "caller-prod-bundle",
+            "supervisor_id": "sup-laptop-main",
+            "supervisor_generation": 1,
+            "allowed_supervisors": ["sup-prod-acceptance", "sup-laptop-main"],
+            "allowed_repos": [repo],
+            "allowed_landing_destinations": [],
+            "grant_ceiling": {
+                "effect_class": "workspace_write",
+                "repo_access": "write",
+                "landing_policy": "none",
+                "preview_access": "none",
+                "egress_profile": "standard",
+                "github_api_access": "none",
+                "delegation": {"allowed": True, "remaining_depth": 1, "remaining_children": 8},
+                "min_proof_requirement": "turn_evidence",
+                "deadline_epoch_s": 1893480000,
+                "remaining_timeout_seconds": 21600,
+                "remaining_seats": 8,
+                "max_inflight": 4,
+                "current_inflight": 0,
+                "max_brief_bytes": 65536,
+            },
+        }
+        with mock.patch.dict(os.environ, {"FLEET_EXEC_KERNEL_BIN": self.kernel_bin}, clear=False):
+            decision = admit_workspec(spec, origin)
+        self.assertEqual(decision["decision"], "admit", decision)
 
     def test_launch_wakes_requester_sleep_1h_expired_signin_and_daemon_restart(self):
         if not self.kernel_bin:
