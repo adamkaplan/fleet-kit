@@ -17,7 +17,7 @@ def version : String := "0.1.0"
 def canon : Json → Json
   | Json.arr xs => Json.arr (xs.map canon)
   | Json.obj kvs =>
-    let l := kvs.fold (fun acc k v => acc ++ [(k, canon v)]) ([] : List (String × Json))
+    let l := kvs.foldl (fun acc k v => acc ++ [(k, canon v)]) ([] : List (String × Json))
     let s := l.toArray.qsort (fun a b => a.1 < b.1)
     Json.mkObj s.toList
   | j => j
