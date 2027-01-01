@@ -230,6 +230,6 @@ theorem vectors_count : vectors.length = 30 := by decide
 theorem thread_bound_to_single_entity (s : State) (i e : Nat) :
     (step s (.retarget i e)).1 = s := by
   unfold step
-  cases findDraft s i <;> simp
+  split <;> rfl
 
 end FleetCommandFsm.ScopedCosThread
