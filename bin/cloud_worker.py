@@ -274,11 +274,44 @@ _RECORD_LOCKS = {}
 _RECORD_LOCK_LOCAL = threading.local()
 
 
+def _clean_legacy_record_locks(state, limit=64):
+    """Best-effort removal of obsolete per-worker artifacts, never unlink a held lock."""
+    base = Path(state) / CLOUD_DIR
+    removed = 0
+    try:
+        entries = sorted(base.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return
+    for lock_path in entries:
+        if removed >= limit or not lock_path.name.endswith(".json.lock"):
+            continue
+        fd = None
+        try:
+            fd = os.open(str(lock_path), os.O_RDWR | os.O_NOFOLLOW)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # The filename is obsolete in this protocol. The held-inode probe above
+            # preserves any lock still actively held by an older process.
+            os.unlink(str(lock_path))
+            removed += 1
+        except (OSError, ValueError):
+            pass
+        finally:
+            if fd is not None:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                os.close(fd)
+
+
 @contextlib.contextmanager
 def record_lock(state, name):
     """One shared per-worker record lock for save, remove, cancel and delayed admission binding."""
-    path = record_path(state, name)
-    lock_path = path.with_name(path.name + ".lock")
+    # One fixed lock serializes all cloud-record generations. This is deliberately
+    # conservative: exact-identity writers may contend, but lock artifacts cannot grow
+    # with worker churn. Legacy per-worker locks are never used or guessed at for cleanup.
+    path = Path(state) / CLOUD_DIR / ".records.lock"
+    lock_path = path
     key = str(lock_path.resolve())
     held = getattr(_RECORD_LOCK_LOCAL, "held", None)
     if held is not None and key in held:
@@ -294,6 +327,7 @@ def record_lock(state, name):
         try:
             os.fchmod(fd, 0o600)
             fcntl.flock(fd, fcntl.LOCK_EX)
+            _clean_legacy_record_locks(state)
             if held is None:
                 held = set()
                 _RECORD_LOCK_LOCAL.held = held

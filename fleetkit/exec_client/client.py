@@ -510,6 +510,10 @@ class SubmissionStore:
     """Durable local submission state store backed by compiled Lean `exec.admission_step`."""
 
     _MAX_BYTES = 4 * 1024 * 1024
+    # Production terminal states are explicit here once. Active admitted/queued/
+    # indeterminate/not-submitted entries are never eviction candidates.
+    _SETTLED_TERMINAL_STATES = frozenset({"rejected"})
+    _MAX_PRUNE_PER_WRITE = 64
 
     def __init__(self, path: str | Path, binary: str | None = None, expected_sha256: str | None = None):
         self.path = Path(path)
@@ -541,8 +545,37 @@ class SubmissionStore:
                 raise CodecError("unknown_field", "corrupt submission store")
         return doc
 
-    def _save(self, doc: dict) -> None:
-        _atomic_write_json(self.path, doc, max_bytes=self._MAX_BYTES)
+    def _save(self, doc: dict, *, protect_key: str | None = None) -> None:
+        """Save atomically, recovering capacity only by bounded settled eviction."""
+        encoded = json.dumps(doc, sort_keys=True, indent=2, ensure_ascii=False).encode("utf-8")
+        if len(encoded) <= self._MAX_BYTES:
+            _atomic_write_json(self.path, doc, max_bytes=self._MAX_BYTES)
+            return
+        entries = doc.get("entries") if isinstance(doc, dict) else None
+        if not isinstance(entries, dict):
+            raise CodecError("store_capacity_exceeded", "submission store capacity exceeded")
+        settled = []
+        for key, entry in entries.items():
+            if key == protect_key or not isinstance(entry, dict):
+                continue
+            if str(entry.get("state") or "") in self._SETTLED_TERMINAL_STATES:
+                try:
+                    age = int(entry.get("settled_at_epoch_s") or entry.get("deadline_epoch_s") or 0)
+                except (TypeError, ValueError):
+                    age = 0
+                settled.append((age, str(key)))
+        settled.sort()
+        candidate = dict(doc)
+        candidate_entries = dict(entries)
+        candidate["entries"] = candidate_entries
+        for _age, key in settled[:self._MAX_PRUNE_PER_WRITE]:
+            candidate_entries.pop(key, None)
+            size = len(json.dumps(candidate, sort_keys=True, indent=2, ensure_ascii=False).encode("utf-8"))
+            if size <= self._MAX_BYTES:
+                _atomic_write_json(self.path, candidate, max_bytes=self._MAX_BYTES)
+                doc["entries"] = candidate_entries
+                return
+        raise CodecError("store_capacity_exceeded", "submission store capacity exceeded without safe settled entries")
 
     def get(self, domain_key: str) -> dict | None:
         with _file_lock(self.path):
@@ -575,7 +608,7 @@ class SubmissionStore:
         with _file_lock(self.path):
             doc = self._load()
             dec = self._step_unlocked(doc, domain_key, spec_sha256, event, **event_fields)
-            self._save(doc)
+            self._save(doc, protect_key=domain_key)
             return dec
 
     def try_begin_submit(self, domain_key: str, spec_sha256: str) -> dict:
@@ -585,7 +618,7 @@ class SubmissionStore:
             pre = self._step_unlocked(doc, domain_key, spec_sha256, "submit_retry", incoming_spec_sha256=spec_sha256)
             if pre["action"] == "allow_initial_submit":
                 self._step_unlocked(doc, domain_key, spec_sha256, "queue_enqueued")
-            self._save(doc)
+            self._save(doc, protect_key=domain_key)
             return pre
 
     def _attach_refusal_meta(self, entry: dict, meta: dict | None) -> None:
@@ -660,7 +693,7 @@ class SubmissionStore:
                 return dict(dec, preserved_existing=True)
             dec = self._step_unlocked(doc, domain_key, spec_sha256, "local_pre_send_rejected", error_code=error_code)
             self._attach_refusal_meta(doc["entries"][domain_key], refusal_meta)
-            self._save(doc)
+            self._save(doc, protect_key=domain_key)
             return dec
 
     def try_commission_and_begin_submit(
@@ -680,17 +713,17 @@ class SubmissionStore:
             pre = self._step_unlocked(doc, domain_key, spec_sha256, "submit_retry", incoming_spec_sha256=spec_sha256)
             if pre["action"] != "allow_initial_submit":
                 if cur is None or cur.get("state") == "not_submitted":
-                    self._save(doc)
+                    self._save(doc, protect_key=domain_key)
                 return pre
             comm = commission_check_fn()
             if not comm.get("eligible"):
                 code = str(comm.get("error_code") or "commissioning_refused")
                 dec = self._step_unlocked(doc, domain_key, spec_sha256, "local_pre_send_rejected", error_code=code)
                 self._attach_refusal_meta(doc["entries"][domain_key], refusal_meta)
-                self._save(doc)
+                self._save(doc, protect_key=domain_key)
                 return dec
             self._step_unlocked(doc, domain_key, spec_sha256, "queue_enqueued")
-            self._save(doc)
+            self._save(doc, protect_key=domain_key)
             return pre
 
     def list_authorized_refusals(
