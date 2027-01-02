@@ -196,12 +196,13 @@ def permissionValid (p : SavedPermission) (b : PermissionBinding) : Bool :=
   p.expiresEpochS > b.nowEpochS && areasSubset b.approvedAreas p.approvedAreas &&
   !b.endpoint.isEmpty && !b.repository.isEmpty && !b.landingDestination.isEmpty &&
   !b.queueName.isEmpty && !b.blobNamespace.isEmpty && !b.supervisorId.isEmpty &&
-  !b.charterId.isEmpty && !b.epicId.isEmpty && !b.childLanding.isEmpty &&
+  !b.charterId.isEmpty && !b.childLanding.isEmpty &&
   p.allowedEndpoints.contains b.endpoint && p.allowedRepos.contains b.repository &&
   p.allowedLandingDestinations.contains b.landingDestination &&
   p.allowedQueues.contains b.queueName && p.allowedBlobs.contains b.blobNamespace &&
   p.allowedSupervisors.contains b.supervisorId && p.allowedCharters.contains b.charterId &&
-  p.allowedEpics.contains b.epicId && p.allowedChildLandings.contains b.childLanding
+  (b.epicId.isEmpty || p.allowedEpics.contains b.epicId) &&
+  p.allowedChildLandings.contains b.childLanding
 
 def leaseValid (l : SavedLease) (s : ServiceIsolation)
     (identity : CaretakerIdentity) (now : Nat) : Bool :=
@@ -217,14 +218,14 @@ def validRoleAndKey (x : LaunchInput) : Bool :=
   | .lane => x.key == x.identity.repo ++ "#" ++ x.itemKey
 
 def launchScopeComplete (x : LaunchInput) : Bool :=
-  validRoleAndKey x && identityComplete x.identity && sameScope x.grantIdentity x.identity &&
+  validRoleAndKey x && identityComplete x.identity &&
   x.charter.valid && !x.initiativeId.isEmpty && !x.itemKey.isEmpty && !x.planDigest.isEmpty &&
   !x.operationId.isEmpty && x.graphRevision > 0 && !x.requestKey.isEmpty &&
   !x.approvedAreas.isEmpty && !x.service.serviceId.isEmpty && !x.service.holderId.isEmpty && x.service.holderGeneration > 0 &&
   !x.service.endpoint.isEmpty && !x.service.repository.isEmpty && !x.service.landingDestination.isEmpty &&
-  !x.service.epicId.isEmpty && !x.service.registrationId.isEmpty &&
+  !x.service.registrationId.isEmpty &&
   !x.caretakerRegistrationId.isEmpty && x.caretakerRegistrationId != x.service.registrationId &&
-  x.approvedAreas.all pathCanonical && x.savedPermission.approvedAreas.all pathCanonical
+  x.approvedAreas.all pathCanonical
 
 def launchBinding (x : LaunchInput) : PermissionBinding := {
   initiativeId := x.initiativeId, itemKey := x.itemKey, planDigest := x.planDigest,
@@ -245,17 +246,19 @@ def serviceIsolationValid (x : LaunchInput) : Bool :=
 
 def isLive (c : LiveCaretaker) : Bool := c.status == .live
 
+-- Request keys are closed within a tenant so a same-key foreign-tenant row cannot hide the local replay.
 def replayScope (x : LaunchInput) (c : LiveCaretaker) : Bool :=
-  c.requestKey == x.requestKey && sameScope c.identity x.identity && c.role == x.role &&
-  c.initiativeId == x.initiativeId && c.itemKey == x.itemKey && c.graphRevision == x.graphRevision
+  c.requestKey == x.requestKey && c.identity.tenant == x.identity.tenant
 
-/-- Request content is immutable. Holder/registration are saved outputs, while the current lease is checked later. -/
+/-- Request content is immutable. Holder/service lease identity is current state, not saved request content. -/
 def exactSavedContent (x : LaunchInput) (c : LiveCaretaker) : Bool :=
-  replayScope x c && c.planDigest == x.planDigest && c.operationId == x.operationId &&
+  replayScope x c && c.role == x.role && sameScope c.identity x.identity &&
+  sameScope c.identity x.grantIdentity && c.initiativeId == x.initiativeId &&
+  c.itemKey == x.itemKey && c.graphRevision == x.graphRevision &&
+  c.planDigest == x.planDigest && c.operationId == x.operationId &&
   c.approvedAreas == x.approvedAreas && c.charter == x.charter &&
   c.permissionId == x.expectedPermissionId && c.grantVersion == x.expectedGrantVersion &&
-  c.serviceId == x.service.serviceId && c.serviceRegistrationId == x.service.registrationId &&
-  c.endpoint == x.service.endpoint &&
+  c.serviceId == x.service.serviceId && c.endpoint == x.service.endpoint &&
   c.repository == x.service.repository && c.landingDestination == x.service.landingDestination &&
   c.queueName == x.service.queueName && c.blobNamespace == x.service.blobNamespace &&
   c.supervisorId == x.service.supervisorId && c.charterId == x.service.charterId &&
@@ -269,6 +272,10 @@ def sameLiveCoordinate (x : LaunchInput) (c : LiveCaretaker) : Bool :=
 
 def conflictingLiveArea (x : LaunchInput) (c : LiveCaretaker) : Bool :=
   isLive c && sameScope c.identity x.identity && areasOverlap c.approvedAreas x.approvedAreas
+
+def malformedLiveArea (x : LaunchInput) (c : LiveCaretaker) : Bool :=
+  isLive c && sameScope c.identity x.identity &&
+    (c.approvedAreas.isEmpty || !c.approvedAreas.all pathCanonical)
 
 def scopedHistoryMax (x : LaunchInput) : Nat :=
   x.registry.foldl (fun n c => if sameScope c.identity x.identity && c.initiativeId == x.initiativeId &&
@@ -284,7 +291,10 @@ def decideCaretakerLaunch (x : LaunchInput) : LaunchDecision :=
       if exactSavedContent x old then .replayed old.generation old.registrationId old.status
       else .refused "request_key_content_conflict"
   | none =>
-      if !serviceIsolationValid x then .refused "caretaker_environment_mismatch"
+      if x.registry.any (malformedLiveArea x) then .refused "registry_integrity_failure"
+      else if !sameScope x.grantIdentity x.identity || x.savedPermission.approvedAreas.isEmpty ||
+          !x.savedPermission.approvedAreas.all pathCanonical then .refused "malformed_launch"
+      else if !serviceIsolationValid x then .refused "caretaker_environment_mismatch"
       else if !savedPermissionValid x then .refused "permission_refused"
       else if !x.savedLease.readable then .refused "lease_unreadable"
       else if !launchLeaseValid x then .refused "lease_refused"
@@ -400,11 +410,9 @@ def replacementScopeComplete (x : ReplacementInput) : Bool :=
   identityComplete x.recordIdentity &&
   !x.initiativeId.isEmpty && !x.itemKey.isEmpty && !x.planDigest.isEmpty && !x.operationId.isEmpty &&
   x.graphRevision > 0 && !x.approvedAreas.isEmpty && x.approvedAreas.all pathCanonical &&
-  x.savedPermission.approvedAreas.all pathCanonical &&
   !x.charterKey.isEmpty && !x.requestKey.isEmpty && !x.sourceEvent.isEmpty &&
   !x.runtimeIdentity.isEmpty && x.runtimeIdentity != x.service.registrationId &&
-  !x.currentRegistrationId.isEmpty && x.currentRegistrationId != x.service.registrationId &&
-  !x.replacedRegistrationIds.contains x.currentRegistrationId
+  !x.currentRegistrationId.isEmpty && x.currentRegistrationId != x.service.registrationId
 
 def replacementBinding (x : ReplacementInput) : PermissionBinding := {
   initiativeId := x.initiativeId, itemKey := x.itemKey, planDigest := x.planDigest,
@@ -423,13 +431,14 @@ def replacementLeaseValid (x : ReplacementInput) : Bool :=
 
 def matchingReplacementReplay (x : ReplacementInput) (s : ReplacementRecord) : Bool :=
   s.requestKey == x.requestKey && sameScope s.identity x.recordIdentity &&
+  sameScope s.identity x.identity && sameScope s.identity x.requestedIdentity &&
   s.sourceEvent == x.sourceEvent && s.currentGeneration == x.currentGeneration &&
   s.successorGeneration == x.currentGeneration + 1 && s.initiativeId == x.initiativeId &&
   s.itemKey == x.itemKey && s.planDigest == x.planDigest && s.operationId == x.operationId &&
   s.graphRevision == x.graphRevision && s.charterKey == x.charterKey &&
   s.approvedAreas == x.approvedAreas && s.permissionId == x.expectedPermissionId &&
   s.grantVersion == x.expectedGrantVersion && s.serviceId == x.service.serviceId &&
-  s.serviceRegistrationId == x.service.registrationId && s.endpoint == x.service.endpoint && s.repository == x.service.repository &&
+  s.endpoint == x.service.endpoint && s.repository == x.service.repository &&
   s.landingDestination == x.service.landingDestination &&
   s.queueName == x.service.queueName && s.blobNamespace == x.service.blobNamespace &&
   s.supervisorId == x.service.supervisorId && s.charterId == x.service.charterId &&
@@ -439,8 +448,7 @@ def matchingReplacementReplay (x : ReplacementInput) (s : ReplacementRecord) : B
 
 def sameReplacementCoordinate (x : ReplacementInput) (s : ReplacementRecord) : Bool :=
   sameScope s.identity x.recordIdentity && s.initiativeId == x.initiativeId &&
-  s.itemKey == x.itemKey && s.planDigest == x.planDigest && s.operationId == x.operationId &&
-  s.graphRevision == x.graphRevision && s.currentGeneration == x.currentGeneration &&
+  s.itemKey == x.itemKey && s.currentGeneration == x.currentGeneration &&
   s.successorGeneration == x.currentGeneration + 1
 
 def replacementReplayKey (x : ReplacementInput) (s : ReplacementRecord) : Bool :=
@@ -450,8 +458,8 @@ def decideCaretakerReplacement (x : ReplacementInput) : ReplacementDecision :=
   if !x.enabled then .refused "replacement_disabled"
   else if !x.factsReadable then .refused "replacement_facts_unreadable"
   else if !x.reconciled then .refused "replacement_unreconciled"
-  else if !sameScope x.identity x.recordIdentity || !sameScope x.requestedIdentity x.recordIdentity then
-    .refused "caretaker_environment_mismatch"
+  else if !identityComplete x.identity || !identityComplete x.recordIdentity ||
+      !identityComplete x.requestedIdentity then .refused "caretaker_environment_mismatch"
   else if !replacementScopeComplete x then .refused "malformed_replacement"
   else match x.successor.filter (fun old => sameReplacementCoordinate x old || old.requestKey == x.requestKey) with
   | some old =>
@@ -461,8 +469,13 @@ def decideCaretakerReplacement (x : ReplacementInput) : ReplacementDecision :=
         else .refused "successor_already_exists"
       else .refused "replacement_replay_conflict"
   | none =>
-      if !sameScope x.service.identity x.recordIdentity || x.service.repository != x.recordIdentity.repo then
+      if !sameScope x.identity x.recordIdentity || !sameScope x.requestedIdentity x.recordIdentity ||
+          !sameScope x.service.identity x.recordIdentity || x.service.repository != x.recordIdentity.repo then
         .refused "caretaker_environment_mismatch"
+      else if x.replacedRegistrationIds.contains x.currentRegistrationId ||
+          x.savedPermission.approvedAreas.isEmpty ||
+          !x.savedPermission.approvedAreas.all pathCanonical then
+        .refused "malformed_replacement"
       else if x.runtimeIdentity == x.currentRegistrationId ||
           x.caretakerRegistrationHistory.contains x.runtimeIdentity ||
           x.replacedRegistrationIds.contains x.runtimeIdentity then
@@ -681,11 +694,15 @@ theorem launch_success_uses_next_scoped_generation_and_registration (x : LaunchI
     (hr : x.factsReadable = true) (hs : launchScopeComplete x = true)
     (hn : x.registry.find? (replayScope x) = none) (hi : serviceIsolationValid x = true)
     (hp : savedPermissionValid x = true) (hlr : x.savedLease.readable = true)
-    (hl : launchLeaseValid x = true) (hc : x.registry.any (sameLiveCoordinate x) = false)
+    (hl : launchLeaseValid x = true) (hm : x.registry.any (malformedLiveArea x) = false)
+    (hpa : x.savedPermission.approvedAreas.isEmpty = false)
+    (hpc : x.savedPermission.approvedAreas.all pathCanonical = true)
+    (hg : sameScope x.grantIdentity x.identity = true)
+    (hc : x.registry.any (sameLiveCoordinate x) = false)
     (ho : x.registry.any (conflictingLiveArea x) = false)
     (hu : x.registry.any (fun c => c.registrationId == x.caretakerRegistrationId) = false) :
     decideCaretakerLaunch x = .launched (scopedHistoryMax x + 1) x.caretakerRegistrationId := by
-  simp [decideCaretakerLaunch, hr, hs, hn, hi, hp, hlr, hl, hc, ho, hu]
+  simp [decideCaretakerLaunch, hr, hs, hn, hm, hpa, hpc, hg, hi, hp, hlr, hl, hc, ho, hu]
 
 theorem replay_precedes_expired_permission (x : LaunchInput) (c : LiveCaretaker)
     (hr : x.factsReadable = true) (hs : launchScopeComplete x = true)
@@ -698,10 +715,14 @@ theorem duplicate_live_exact_coordinate_refuses (x : LaunchInput) (c : LiveCaret
     (hr : x.factsReadable = true) (hs : launchScopeComplete x = true)
     (hn : x.registry.find? (replayScope x) = none) (hi : serviceIsolationValid x = true)
     (hp : savedPermissionValid x = true) (hlr : x.savedLease.readable = true)
-    (hl : launchLeaseValid x = true) (hc : sameLiveCoordinate x c = true) (hm : c ∈ x.registry) :
+    (hl : launchLeaseValid x = true) (hmal : x.registry.any (malformedLiveArea x) = false)
+    (hpa : x.savedPermission.approvedAreas.isEmpty = false)
+    (hpc : x.savedPermission.approvedAreas.all pathCanonical = true)
+    (hg : sameScope x.grantIdentity x.identity = true)
+    (hc : sameLiveCoordinate x c = true) (hm : c ∈ x.registry) :
     decideCaretakerLaunch x = .refused "initiative_item_revision_live" := by
   have ha : x.registry.any (sameLiveCoordinate x) = true := List.any_eq_true.mpr ⟨c, hm, hc⟩
-  simp [decideCaretakerLaunch, hr, hs, hn, hi, hp, hlr, hl, ha]
+  simp [decideCaretakerLaunch, hr, hs, hn, hmal, hpa, hpc, hg, hi, hp, hlr, hl, ha]
 
 theorem permission_valid_binds_areas_id_and_version (p : SavedPermission) (b : PermissionBinding)
     (h : permissionValid p b = true) :

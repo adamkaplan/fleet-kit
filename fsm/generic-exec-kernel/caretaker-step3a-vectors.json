@@ -18961,7 +18961,7 @@
       }
     },
     {
-      "id": "launch_empty_epic_refused",
+      "id": "launch_empty_epic_allowed",
       "method": "exec.caretaker_launch_step",
       "params": {
         "role": "repo",
@@ -19082,11 +19082,11 @@
         "caretaker_registration_id": "caretaker-launch-1"
       },
       "expected": {
-        "decision": "refused",
-        "generation": 0,
-        "registration_id": "",
-        "status": "",
-        "error_code": "malformed_launch"
+        "decision": "launched",
+        "generation": 1,
+        "registration_id": "caretaker-launch-1",
+        "status": "live",
+        "error_code": ""
       }
     },
     {
@@ -21347,7 +21347,7 @@
       }
     },
     {
-      "id": "launch_replay_changed_service_registration_conflicts",
+      "id": "launch_replay_service_registration_takeover",
       "method": "exec.caretaker_launch_step",
       "params": {
         "role": "repo",
@@ -21510,11 +21510,5555 @@
         "caretaker_registration_id": "rid-2"
       },
       "expected": {
+        "decision": "replayed",
+        "generation": 2,
+        "registration_id": "rid-2",
+        "status": "live",
+        "error_code": ""
+      }
+    },
+    {
+      "id": "replacement_empty_epic_spawns",
+      "method": "exec.caretaker_replacement_step",
+      "params": {
+        "enabled": true,
+        "replacement_count": 1,
+        "current_generation": 2,
+        "observed_generation": 2,
+        "live": true,
+        "successor": null,
+        "health_action": "surface_dead",
+        "replacement_trigger": true,
+        "facts_readable": true,
+        "reconciled": true,
+        "saved_permission": {
+          "readable": true,
+          "present": true,
+          "permission_id": "permission-1",
+          "state": "active",
+          "initiative_id": "initiative-1",
+          "item_key": "item-A",
+          "plan_digest": "plan-1",
+          "operation_id": "operation-1",
+          "graph_revision": 4,
+          "grant_version": 2,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "expires_epoch_s": 100,
+          "allowed_endpoints": [
+            "staging-api"
+          ],
+          "allowed_repos": [
+            "acme-org/widget-service"
+          ],
+          "allowed_landing_destinations": [
+            "refs/heads/staging"
+          ],
+          "approved_areas": [
+            "api"
+          ],
+          "max_replacements": 3,
+          "allowed_queues": [
+            "queue-1"
+          ],
+          "allowed_blobs": [
+            "blob-1"
+          ],
+          "allowed_supervisors": [
+            "supervisor-1"
+          ],
+          "allowed_charters": [
+            "charter-1"
+          ],
+          "allowed_epics": [
+            "epic-1"
+          ],
+          "allowed_child_landings": [
+            "refs/heads/child"
+          ]
+        },
+        "record_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "requested_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "charter_key": "charter-1",
+        "source_event": "event-1",
+        "runtime_identity": "caretaker-successor-29",
+        "service": {
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "endpoint": "staging-api",
+          "repository": "acme-org/widget-service",
+          "landing_destination": "refs/heads/staging",
+          "registration_id": "runtime-2",
+          "service_id": "caretaker-service",
+          "queue_name": "queue-1",
+          "blob_namespace": "blob-1",
+          "supervisor_id": "supervisor-1",
+          "charter_id": "charter-1",
+          "epic_id": "",
+          "child_landing": "refs/heads/child"
+        },
+        "now_epoch_s": 10,
+        "saved_lease": {
+          "readable": true,
+          "present": true,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "expires_epoch_s": 100,
+          "service_registration_id": "runtime-2"
+        },
+        "identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "expected_permission_id": "permission-1",
+        "expected_grant_version": 2,
+        "initiative_id": "initiative-1",
+        "item_key": "item-A",
+        "plan_digest": "plan-1",
+        "operation_id": "operation-1",
+        "graph_revision": 4,
+        "approved_areas": [
+          "api"
+        ],
+        "request_key": "replace-event-1",
+        "current_registration_id": "caretaker-current-29",
+        "replaced_registration_ids": [],
+        "caretaker_registration_history": [
+          "caretaker-current-29"
+        ]
+      },
+      "expected": {
+        "decision": "spawn",
+        "source_event": "event-1",
+        "generation": 3,
+        "count": 2,
+        "tenant": "acme",
+        "environment": "staging",
+        "repo": "acme-org/widget-service",
+        "charter_key": "charter-1",
+        "error_code": "",
+        "registration_id": "caretaker-successor-29"
+      }
+    },
+    {
+      "id": "isolation_empty_epic_allowed",
+      "method": "exec.caretaker_environment_isolation",
+      "params": {
+        "service": {
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "endpoint": "staging-api",
+          "repository": "acme-org/widget-service",
+          "landing_destination": "refs/heads/staging",
+          "registration_id": "rid-2",
+          "service_id": "caretaker-service",
+          "queue_name": "queue-1",
+          "blob_namespace": "blob-1",
+          "supervisor_id": "supervisor-1",
+          "charter_id": "charter-1",
+          "epic_id": "",
+          "child_landing": "refs/heads/child"
+        },
+        "requested": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "granted": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "saved_permission": {
+          "readable": true,
+          "present": true,
+          "permission_id": "permission-1",
+          "state": "active",
+          "initiative_id": "initiative-1",
+          "item_key": "item-A",
+          "plan_digest": "plan-1",
+          "operation_id": "operation-1",
+          "graph_revision": 4,
+          "grant_version": 2,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "expires_epoch_s": 100,
+          "allowed_endpoints": [
+            "staging-api"
+          ],
+          "allowed_repos": [
+            "acme-org/widget-service"
+          ],
+          "allowed_landing_destinations": [
+            "refs/heads/staging"
+          ],
+          "approved_areas": [
+            "api"
+          ],
+          "max_replacements": 3,
+          "allowed_queues": [
+            "queue-1"
+          ],
+          "allowed_blobs": [
+            "blob-1"
+          ],
+          "allowed_supervisors": [
+            "supervisor-1"
+          ],
+          "allowed_charters": [
+            "charter-1"
+          ],
+          "allowed_epics": [
+            "epic-1"
+          ],
+          "allowed_child_landings": [
+            "refs/heads/child"
+          ]
+        },
+        "generation": 2,
+        "registration": "caretaker-isolation-48",
+        "saved_lease": {
+          "readable": true,
+          "present": true,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "expires_epoch_s": 100,
+          "service_registration_id": "rid-2"
+        },
+        "expected_permission_id": "permission-1",
+        "expected_grant_version": 2,
+        "initiative_id": "initiative-1",
+        "item_key": "item-A",
+        "plan_digest": "plan-1",
+        "operation_id": "operation-1",
+        "graph_revision": 4,
+        "approved_areas": [
+          "api"
+        ],
+        "now_epoch_s": 10,
+        "saved_caretaker_generation": 2,
+        "saved_caretaker_registration": "caretaker-isolation-48"
+      },
+      "expected": {
+        "decision": "allowed",
+        "key": "(\"acme\", \"staging\", \"acme-org/widget-service\", 2, \"caretaker-isolation-48\")",
+        "error_code": ""
+      }
+    },
+    {
+      "id": "replacement_successor_changed_plan_conflicts",
+      "method": "exec.caretaker_replacement_step",
+      "params": {
+        "enabled": true,
+        "replacement_count": 1,
+        "current_generation": 2,
+        "observed_generation": 2,
+        "live": true,
+        "successor": {
+          "source_event": "event-1",
+          "current_generation": 2,
+          "successor_generation": 3,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "charter_key": "charter-1",
+          "request_key": "replace-event-1",
+          "initiative_id": "initiative-1",
+          "item_key": "item-A",
+          "plan_digest": "plan-1",
+          "operation_id": "operation-1",
+          "graph_revision": 4,
+          "approved_areas": [
+            "api"
+          ],
+          "permission_id": "permission-1",
+          "grant_version": 2,
+          "service_id": "caretaker-service",
+          "holder_id": "holder-2",
+          "endpoint": "staging-api",
+          "repository": "acme-org/widget-service",
+          "landing_destination": "refs/heads/staging",
+          "registration_id": "caretaker-successor-39",
+          "queue_name": "queue-1",
+          "blob_namespace": "blob-1",
+          "supervisor_id": "supervisor-1",
+          "charter_id": "charter-1",
+          "epic_id": "epic-1",
+          "child_landing": "refs/heads/child",
+          "replacement_count": 1,
+          "service_registration_id": "runtime-2"
+        },
+        "health_action": "surface_dead",
+        "replacement_trigger": true,
+        "facts_readable": true,
+        "reconciled": true,
+        "saved_permission": {
+          "readable": true,
+          "present": true,
+          "permission_id": "permission-1",
+          "state": "active",
+          "initiative_id": "initiative-1",
+          "item_key": "item-A",
+          "plan_digest": "plan-1",
+          "operation_id": "operation-1",
+          "graph_revision": 4,
+          "grant_version": 2,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "expires_epoch_s": 100,
+          "allowed_endpoints": [
+            "staging-api"
+          ],
+          "allowed_repos": [
+            "acme-org/widget-service"
+          ],
+          "allowed_landing_destinations": [
+            "refs/heads/staging"
+          ],
+          "approved_areas": [
+            "api"
+          ],
+          "max_replacements": 3,
+          "allowed_queues": [
+            "queue-1"
+          ],
+          "allowed_blobs": [
+            "blob-1"
+          ],
+          "allowed_supervisors": [
+            "supervisor-1"
+          ],
+          "allowed_charters": [
+            "charter-1"
+          ],
+          "allowed_epics": [
+            "epic-1"
+          ],
+          "allowed_child_landings": [
+            "refs/heads/child"
+          ]
+        },
+        "record_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "requested_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "charter_key": "charter-1",
+        "source_event": "event-1",
+        "runtime_identity": "caretaker-successor-39",
+        "service": {
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "endpoint": "staging-api",
+          "repository": "acme-org/widget-service",
+          "landing_destination": "refs/heads/staging",
+          "registration_id": "runtime-2",
+          "service_id": "caretaker-service",
+          "queue_name": "queue-1",
+          "blob_namespace": "blob-1",
+          "supervisor_id": "supervisor-1",
+          "charter_id": "charter-1",
+          "epic_id": "epic-1",
+          "child_landing": "refs/heads/child"
+        },
+        "now_epoch_s": 10,
+        "saved_lease": {
+          "readable": true,
+          "present": true,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "expires_epoch_s": 100,
+          "service_registration_id": "runtime-2"
+        },
+        "identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "expected_permission_id": "permission-1",
+        "expected_grant_version": 2,
+        "initiative_id": "initiative-1",
+        "item_key": "item-A",
+        "plan_digest": "plan-other",
+        "operation_id": "operation-1",
+        "graph_revision": 4,
+        "approved_areas": [
+          "api"
+        ],
+        "request_key": "replace-event-1",
+        "current_registration_id": "caretaker-current-39",
+        "replaced_registration_ids": [],
+        "caretaker_registration_history": [
+          "caretaker-current-39"
+        ]
+      },
+      "expected": {
+        "decision": "refused",
+        "source_event": "",
+        "generation": 0,
+        "count": 0,
+        "tenant": "",
+        "environment": "",
+        "repo": "",
+        "charter_key": "",
+        "error_code": "successor_already_exists",
+        "registration_id": ""
+      }
+    },
+    {
+      "id": "replacement_successor_changed_operation_conflicts",
+      "method": "exec.caretaker_replacement_step",
+      "params": {
+        "enabled": true,
+        "replacement_count": 1,
+        "current_generation": 2,
+        "observed_generation": 2,
+        "live": true,
+        "successor": {
+          "source_event": "event-1",
+          "current_generation": 2,
+          "successor_generation": 3,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "charter_key": "charter-1",
+          "request_key": "replace-event-1",
+          "initiative_id": "initiative-1",
+          "item_key": "item-A",
+          "plan_digest": "plan-1",
+          "operation_id": "operation-1",
+          "graph_revision": 4,
+          "approved_areas": [
+            "api"
+          ],
+          "permission_id": "permission-1",
+          "grant_version": 2,
+          "service_id": "caretaker-service",
+          "holder_id": "holder-2",
+          "endpoint": "staging-api",
+          "repository": "acme-org/widget-service",
+          "landing_destination": "refs/heads/staging",
+          "registration_id": "caretaker-successor-39",
+          "queue_name": "queue-1",
+          "blob_namespace": "blob-1",
+          "supervisor_id": "supervisor-1",
+          "charter_id": "charter-1",
+          "epic_id": "epic-1",
+          "child_landing": "refs/heads/child",
+          "replacement_count": 1,
+          "service_registration_id": "runtime-2"
+        },
+        "health_action": "surface_dead",
+        "replacement_trigger": true,
+        "facts_readable": true,
+        "reconciled": true,
+        "saved_permission": {
+          "readable": true,
+          "present": true,
+          "permission_id": "permission-1",
+          "state": "active",
+          "initiative_id": "initiative-1",
+          "item_key": "item-A",
+          "plan_digest": "plan-1",
+          "operation_id": "operation-1",
+          "graph_revision": 4,
+          "grant_version": 2,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "expires_epoch_s": 100,
+          "allowed_endpoints": [
+            "staging-api"
+          ],
+          "allowed_repos": [
+            "acme-org/widget-service"
+          ],
+          "allowed_landing_destinations": [
+            "refs/heads/staging"
+          ],
+          "approved_areas": [
+            "api"
+          ],
+          "max_replacements": 3,
+          "allowed_queues": [
+            "queue-1"
+          ],
+          "allowed_blobs": [
+            "blob-1"
+          ],
+          "allowed_supervisors": [
+            "supervisor-1"
+          ],
+          "allowed_charters": [
+            "charter-1"
+          ],
+          "allowed_epics": [
+            "epic-1"
+          ],
+          "allowed_child_landings": [
+            "refs/heads/child"
+          ]
+        },
+        "record_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "requested_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "charter_key": "charter-1",
+        "source_event": "event-1",
+        "runtime_identity": "caretaker-successor-39",
+        "service": {
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "endpoint": "staging-api",
+          "repository": "acme-org/widget-service",
+          "landing_destination": "refs/heads/staging",
+          "registration_id": "runtime-2",
+          "service_id": "caretaker-service",
+          "queue_name": "queue-1",
+          "blob_namespace": "blob-1",
+          "supervisor_id": "supervisor-1",
+          "charter_id": "charter-1",
+          "epic_id": "epic-1",
+          "child_landing": "refs/heads/child"
+        },
+        "now_epoch_s": 10,
+        "saved_lease": {
+          "readable": true,
+          "present": true,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "expires_epoch_s": 100,
+          "service_registration_id": "runtime-2"
+        },
+        "identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "expected_permission_id": "permission-1",
+        "expected_grant_version": 2,
+        "initiative_id": "initiative-1",
+        "item_key": "item-A",
+        "plan_digest": "plan-1",
+        "operation_id": "operation-other",
+        "graph_revision": 4,
+        "approved_areas": [
+          "api"
+        ],
+        "request_key": "replace-event-1",
+        "current_registration_id": "caretaker-current-39",
+        "replaced_registration_ids": [],
+        "caretaker_registration_history": [
+          "caretaker-current-39"
+        ]
+      },
+      "expected": {
+        "decision": "refused",
+        "source_event": "",
+        "generation": 0,
+        "count": 0,
+        "tenant": "",
+        "environment": "",
+        "repo": "",
+        "charter_key": "",
+        "error_code": "successor_already_exists",
+        "registration_id": ""
+      }
+    },
+    {
+      "id": "replacement_successor_changed_graph_revision_conflicts",
+      "method": "exec.caretaker_replacement_step",
+      "params": {
+        "enabled": true,
+        "replacement_count": 1,
+        "current_generation": 2,
+        "observed_generation": 2,
+        "live": true,
+        "successor": {
+          "source_event": "event-1",
+          "current_generation": 2,
+          "successor_generation": 3,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "charter_key": "charter-1",
+          "request_key": "replace-event-1",
+          "initiative_id": "initiative-1",
+          "item_key": "item-A",
+          "plan_digest": "plan-1",
+          "operation_id": "operation-1",
+          "graph_revision": 4,
+          "approved_areas": [
+            "api"
+          ],
+          "permission_id": "permission-1",
+          "grant_version": 2,
+          "service_id": "caretaker-service",
+          "holder_id": "holder-2",
+          "endpoint": "staging-api",
+          "repository": "acme-org/widget-service",
+          "landing_destination": "refs/heads/staging",
+          "registration_id": "caretaker-successor-39",
+          "queue_name": "queue-1",
+          "blob_namespace": "blob-1",
+          "supervisor_id": "supervisor-1",
+          "charter_id": "charter-1",
+          "epic_id": "epic-1",
+          "child_landing": "refs/heads/child",
+          "replacement_count": 1,
+          "service_registration_id": "runtime-2"
+        },
+        "health_action": "surface_dead",
+        "replacement_trigger": true,
+        "facts_readable": true,
+        "reconciled": true,
+        "saved_permission": {
+          "readable": true,
+          "present": true,
+          "permission_id": "permission-1",
+          "state": "active",
+          "initiative_id": "initiative-1",
+          "item_key": "item-A",
+          "plan_digest": "plan-1",
+          "operation_id": "operation-1",
+          "graph_revision": 4,
+          "grant_version": 2,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "expires_epoch_s": 100,
+          "allowed_endpoints": [
+            "staging-api"
+          ],
+          "allowed_repos": [
+            "acme-org/widget-service"
+          ],
+          "allowed_landing_destinations": [
+            "refs/heads/staging"
+          ],
+          "approved_areas": [
+            "api"
+          ],
+          "max_replacements": 3,
+          "allowed_queues": [
+            "queue-1"
+          ],
+          "allowed_blobs": [
+            "blob-1"
+          ],
+          "allowed_supervisors": [
+            "supervisor-1"
+          ],
+          "allowed_charters": [
+            "charter-1"
+          ],
+          "allowed_epics": [
+            "epic-1"
+          ],
+          "allowed_child_landings": [
+            "refs/heads/child"
+          ]
+        },
+        "record_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "requested_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "charter_key": "charter-1",
+        "source_event": "event-1",
+        "runtime_identity": "caretaker-successor-39",
+        "service": {
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "endpoint": "staging-api",
+          "repository": "acme-org/widget-service",
+          "landing_destination": "refs/heads/staging",
+          "registration_id": "runtime-2",
+          "service_id": "caretaker-service",
+          "queue_name": "queue-1",
+          "blob_namespace": "blob-1",
+          "supervisor_id": "supervisor-1",
+          "charter_id": "charter-1",
+          "epic_id": "epic-1",
+          "child_landing": "refs/heads/child"
+        },
+        "now_epoch_s": 10,
+        "saved_lease": {
+          "readable": true,
+          "present": true,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "expires_epoch_s": 100,
+          "service_registration_id": "runtime-2"
+        },
+        "identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "expected_permission_id": "permission-1",
+        "expected_grant_version": 2,
+        "initiative_id": "initiative-1",
+        "item_key": "item-A",
+        "plan_digest": "plan-1",
+        "operation_id": "operation-1",
+        "graph_revision": 5,
+        "approved_areas": [
+          "api"
+        ],
+        "request_key": "replace-event-1",
+        "current_registration_id": "caretaker-current-39",
+        "replaced_registration_ids": [],
+        "caretaker_registration_history": [
+          "caretaker-current-39"
+        ]
+      },
+      "expected": {
+        "decision": "refused",
+        "source_event": "",
+        "generation": 0,
+        "count": 0,
+        "tenant": "",
+        "environment": "",
+        "repo": "",
+        "charter_key": "",
+        "error_code": "successor_already_exists",
+        "registration_id": ""
+      }
+    },
+    {
+      "id": "replacement_replay_survives_holder_takeover",
+      "method": "exec.caretaker_replacement_step",
+      "params": {
+        "enabled": true,
+        "replacement_count": 1,
+        "current_generation": 2,
+        "observed_generation": 2,
+        "live": true,
+        "successor": {
+          "source_event": "event-1",
+          "current_generation": 2,
+          "successor_generation": 3,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "charter_key": "charter-1",
+          "request_key": "replace-event-1",
+          "initiative_id": "initiative-1",
+          "item_key": "item-A",
+          "plan_digest": "plan-1",
+          "operation_id": "operation-1",
+          "graph_revision": 4,
+          "approved_areas": [
+            "api"
+          ],
+          "permission_id": "permission-1",
+          "grant_version": 2,
+          "service_id": "caretaker-service",
+          "holder_id": "holder-2",
+          "endpoint": "staging-api",
+          "repository": "acme-org/widget-service",
+          "landing_destination": "refs/heads/staging",
+          "registration_id": "caretaker-successor-39",
+          "queue_name": "queue-1",
+          "blob_namespace": "blob-1",
+          "supervisor_id": "supervisor-1",
+          "charter_id": "charter-1",
+          "epic_id": "epic-1",
+          "child_landing": "refs/heads/child",
+          "replacement_count": 1,
+          "service_registration_id": "runtime-2"
+        },
+        "health_action": "surface_dead",
+        "replacement_trigger": true,
+        "facts_readable": true,
+        "reconciled": true,
+        "saved_permission": {
+          "readable": true,
+          "present": true,
+          "permission_id": "permission-1",
+          "state": "active",
+          "initiative_id": "initiative-1",
+          "item_key": "item-A",
+          "plan_digest": "plan-1",
+          "operation_id": "operation-1",
+          "graph_revision": 4,
+          "grant_version": 2,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "expires_epoch_s": 100,
+          "allowed_endpoints": [
+            "staging-api"
+          ],
+          "allowed_repos": [
+            "acme-org/widget-service"
+          ],
+          "allowed_landing_destinations": [
+            "refs/heads/staging"
+          ],
+          "approved_areas": [
+            "api"
+          ],
+          "max_replacements": 3,
+          "allowed_queues": [
+            "queue-1"
+          ],
+          "allowed_blobs": [
+            "blob-1"
+          ],
+          "allowed_supervisors": [
+            "supervisor-1"
+          ],
+          "allowed_charters": [
+            "charter-1"
+          ],
+          "allowed_epics": [
+            "epic-1"
+          ],
+          "allowed_child_landings": [
+            "refs/heads/child"
+          ]
+        },
+        "record_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "requested_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "charter_key": "charter-1",
+        "source_event": "event-1",
+        "runtime_identity": "caretaker-successor-39",
+        "service": {
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-3",
+          "holder_generation": 3,
+          "endpoint": "staging-api",
+          "repository": "acme-org/widget-service",
+          "landing_destination": "refs/heads/staging",
+          "registration_id": "runtime-3",
+          "service_id": "caretaker-service",
+          "queue_name": "queue-1",
+          "blob_namespace": "blob-1",
+          "supervisor_id": "supervisor-1",
+          "charter_id": "charter-1",
+          "epic_id": "epic-1",
+          "child_landing": "refs/heads/child"
+        },
+        "now_epoch_s": 10,
+        "saved_lease": {
+          "readable": true,
+          "present": true,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-3",
+          "holder_generation": 3,
+          "expires_epoch_s": 100,
+          "service_registration_id": "runtime-3"
+        },
+        "identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "expected_permission_id": "permission-1",
+        "expected_grant_version": 2,
+        "initiative_id": "initiative-1",
+        "item_key": "item-A",
+        "plan_digest": "plan-1",
+        "operation_id": "operation-1",
+        "graph_revision": 4,
+        "approved_areas": [
+          "api"
+        ],
+        "request_key": "replace-event-1",
+        "current_registration_id": "caretaker-current-39",
+        "replaced_registration_ids": [],
+        "caretaker_registration_history": [
+          "caretaker-current-39"
+        ]
+      },
+      "expected": {
+        "decision": "replayed",
+        "source_event": "",
+        "generation": 3,
+        "count": 1,
+        "tenant": "",
+        "environment": "",
+        "repo": "",
+        "charter_key": "",
+        "error_code": "",
+        "registration_id": "caretaker-successor-39"
+      }
+    },
+    {
+      "id": "replacement_replay_changed_service_id_conflicts",
+      "method": "exec.caretaker_replacement_step",
+      "params": {
+        "enabled": true,
+        "replacement_count": 1,
+        "current_generation": 2,
+        "observed_generation": 2,
+        "live": true,
+        "successor": {
+          "source_event": "event-1",
+          "current_generation": 2,
+          "successor_generation": 3,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "charter_key": "charter-1",
+          "request_key": "replace-event-1",
+          "initiative_id": "initiative-1",
+          "item_key": "item-A",
+          "plan_digest": "plan-1",
+          "operation_id": "operation-1",
+          "graph_revision": 4,
+          "approved_areas": [
+            "api"
+          ],
+          "permission_id": "permission-1",
+          "grant_version": 2,
+          "service_id": "caretaker-service",
+          "holder_id": "holder-2",
+          "endpoint": "staging-api",
+          "repository": "acme-org/widget-service",
+          "landing_destination": "refs/heads/staging",
+          "registration_id": "caretaker-successor-39",
+          "queue_name": "queue-1",
+          "blob_namespace": "blob-1",
+          "supervisor_id": "supervisor-1",
+          "charter_id": "charter-1",
+          "epic_id": "epic-1",
+          "child_landing": "refs/heads/child",
+          "replacement_count": 1,
+          "service_registration_id": "runtime-2"
+        },
+        "health_action": "surface_dead",
+        "replacement_trigger": true,
+        "facts_readable": true,
+        "reconciled": true,
+        "saved_permission": {
+          "readable": true,
+          "present": true,
+          "permission_id": "permission-1",
+          "state": "active",
+          "initiative_id": "initiative-1",
+          "item_key": "item-A",
+          "plan_digest": "plan-1",
+          "operation_id": "operation-1",
+          "graph_revision": 4,
+          "grant_version": 2,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "expires_epoch_s": 100,
+          "allowed_endpoints": [
+            "staging-api"
+          ],
+          "allowed_repos": [
+            "acme-org/widget-service"
+          ],
+          "allowed_landing_destinations": [
+            "refs/heads/staging"
+          ],
+          "approved_areas": [
+            "api"
+          ],
+          "max_replacements": 3,
+          "allowed_queues": [
+            "queue-1"
+          ],
+          "allowed_blobs": [
+            "blob-1"
+          ],
+          "allowed_supervisors": [
+            "supervisor-1"
+          ],
+          "allowed_charters": [
+            "charter-1"
+          ],
+          "allowed_epics": [
+            "epic-1"
+          ],
+          "allowed_child_landings": [
+            "refs/heads/child"
+          ]
+        },
+        "record_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "requested_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "charter_key": "charter-1",
+        "source_event": "event-1",
+        "runtime_identity": "caretaker-successor-39",
+        "service": {
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "endpoint": "staging-api",
+          "repository": "acme-org/widget-service",
+          "landing_destination": "refs/heads/staging",
+          "registration_id": "runtime-2",
+          "service_id": "service-other",
+          "queue_name": "queue-1",
+          "blob_namespace": "blob-1",
+          "supervisor_id": "supervisor-1",
+          "charter_id": "charter-1",
+          "epic_id": "epic-1",
+          "child_landing": "refs/heads/child"
+        },
+        "now_epoch_s": 10,
+        "saved_lease": {
+          "readable": true,
+          "present": true,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "expires_epoch_s": 100,
+          "service_registration_id": "runtime-2"
+        },
+        "identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "expected_permission_id": "permission-1",
+        "expected_grant_version": 2,
+        "initiative_id": "initiative-1",
+        "item_key": "item-A",
+        "plan_digest": "plan-1",
+        "operation_id": "operation-1",
+        "graph_revision": 4,
+        "approved_areas": [
+          "api"
+        ],
+        "request_key": "replace-event-1",
+        "current_registration_id": "caretaker-current-39",
+        "replaced_registration_ids": [],
+        "caretaker_registration_history": [
+          "caretaker-current-39"
+        ]
+      },
+      "expected": {
+        "decision": "refused",
+        "source_event": "",
+        "generation": 0,
+        "count": 0,
+        "tenant": "",
+        "environment": "",
+        "repo": "",
+        "charter_key": "",
+        "error_code": "successor_already_exists",
+        "registration_id": ""
+      }
+    },
+    {
+      "id": "launch_same_key_changed_role_conflicts",
+      "method": "exec.caretaker_launch_step",
+      "params": {
+        "role": "lane",
+        "identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "grant_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "key": "acme-org/widget-service#item-A",
+        "initiative_id": "initiative-1",
+        "item_key": "item-A",
+        "plan_digest": "plan-1",
+        "operation_id": "operation-1",
+        "graph_revision": 4,
+        "approved_areas": [
+          "api"
+        ],
+        "charter": {
+          "objective": "ship",
+          "key_results": [
+            "open"
+          ],
+          "readable": true
+        },
+        "facts_readable": true,
+        "registry": [
+          {
+            "role": "repo",
+            "identity": {
+              "tenant": "acme",
+              "environment": "staging",
+              "repo": "acme-org/widget-service"
+            },
+            "initiative_id": "initiative-1",
+            "item_key": "item-A",
+            "plan_digest": "plan-1",
+            "operation_id": "operation-1",
+            "graph_revision": 4,
+            "approved_areas": [
+              "api"
+            ],
+            "registration_id": "rid-2",
+            "generation": 2,
+            "status": "live",
+            "request_key": "request-1",
+            "charter": {
+              "objective": "ship",
+              "key_results": [
+                "open"
+              ],
+              "readable": true
+            },
+            "permission_id": "permission-1",
+            "grant_version": 2,
+            "service_id": "caretaker-service",
+            "holder_id": "holder-2",
+            "endpoint": "staging-api",
+            "repository": "acme-org/widget-service",
+            "landing_destination": "refs/heads/staging",
+            "queue_name": "queue-1",
+            "blob_namespace": "blob-1",
+            "supervisor_id": "supervisor-1",
+            "charter_id": "charter-1",
+            "epic_id": "epic-1",
+            "child_landing": "refs/heads/child",
+            "service_registration_id": "runtime-2"
+          }
+        ],
+        "saved_permission": {
+          "readable": true,
+          "present": true,
+          "permission_id": "permission-1",
+          "state": "active",
+          "initiative_id": "initiative-1",
+          "item_key": "item-A",
+          "plan_digest": "plan-1",
+          "operation_id": "operation-1",
+          "graph_revision": 4,
+          "grant_version": 2,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "expires_epoch_s": 100,
+          "allowed_endpoints": [
+            "staging-api"
+          ],
+          "allowed_repos": [
+            "acme-org/widget-service"
+          ],
+          "allowed_landing_destinations": [
+            "refs/heads/staging"
+          ],
+          "approved_areas": [
+            "api"
+          ],
+          "max_replacements": 3,
+          "allowed_queues": [
+            "queue-1"
+          ],
+          "allowed_blobs": [
+            "blob-1"
+          ],
+          "allowed_supervisors": [
+            "supervisor-1"
+          ],
+          "allowed_charters": [
+            "charter-1"
+          ],
+          "allowed_epics": [
+            "epic-1"
+          ],
+          "allowed_child_landings": [
+            "refs/heads/child"
+          ]
+        },
+        "service": {
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "endpoint": "staging-api",
+          "repository": "acme-org/widget-service",
+          "landing_destination": "refs/heads/staging",
+          "registration_id": "runtime-2",
+          "service_id": "caretaker-service",
+          "queue_name": "queue-1",
+          "blob_namespace": "blob-1",
+          "supervisor_id": "supervisor-1",
+          "charter_id": "charter-1",
+          "epic_id": "epic-1",
+          "child_landing": "refs/heads/child"
+        },
+        "request_key": "request-1",
+        "now_epoch_s": 10,
+        "expected_permission_id": "permission-1",
+        "expected_grant_version": 2,
+        "saved_lease": {
+          "readable": true,
+          "present": true,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "expires_epoch_s": 100,
+          "service_registration_id": "runtime-2"
+        },
+        "caretaker_registration_id": "rid-2"
+      },
+      "expected": {
         "decision": "refused",
         "generation": 0,
         "registration_id": "",
         "status": "",
         "error_code": "request_key_content_conflict"
+      }
+    },
+    {
+      "id": "launch_same_key_changed_initiative_conflicts",
+      "method": "exec.caretaker_launch_step",
+      "params": {
+        "role": "repo",
+        "identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "grant_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "key": "acme-org/widget-service",
+        "initiative_id": "initiative-other",
+        "item_key": "item-A",
+        "plan_digest": "plan-1",
+        "operation_id": "operation-1",
+        "graph_revision": 4,
+        "approved_areas": [
+          "api"
+        ],
+        "charter": {
+          "objective": "ship",
+          "key_results": [
+            "open"
+          ],
+          "readable": true
+        },
+        "facts_readable": true,
+        "registry": [
+          {
+            "role": "repo",
+            "identity": {
+              "tenant": "acme",
+              "environment": "staging",
+              "repo": "acme-org/widget-service"
+            },
+            "initiative_id": "initiative-1",
+            "item_key": "item-A",
+            "plan_digest": "plan-1",
+            "operation_id": "operation-1",
+            "graph_revision": 4,
+            "approved_areas": [
+              "api"
+            ],
+            "registration_id": "rid-2",
+            "generation": 2,
+            "status": "live",
+            "request_key": "request-1",
+            "charter": {
+              "objective": "ship",
+              "key_results": [
+                "open"
+              ],
+              "readable": true
+            },
+            "permission_id": "permission-1",
+            "grant_version": 2,
+            "service_id": "caretaker-service",
+            "holder_id": "holder-2",
+            "endpoint": "staging-api",
+            "repository": "acme-org/widget-service",
+            "landing_destination": "refs/heads/staging",
+            "queue_name": "queue-1",
+            "blob_namespace": "blob-1",
+            "supervisor_id": "supervisor-1",
+            "charter_id": "charter-1",
+            "epic_id": "epic-1",
+            "child_landing": "refs/heads/child",
+            "service_registration_id": "runtime-2"
+          }
+        ],
+        "saved_permission": {
+          "readable": true,
+          "present": true,
+          "permission_id": "permission-1",
+          "state": "active",
+          "initiative_id": "initiative-1",
+          "item_key": "item-A",
+          "plan_digest": "plan-1",
+          "operation_id": "operation-1",
+          "graph_revision": 4,
+          "grant_version": 2,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "expires_epoch_s": 100,
+          "allowed_endpoints": [
+            "staging-api"
+          ],
+          "allowed_repos": [
+            "acme-org/widget-service"
+          ],
+          "allowed_landing_destinations": [
+            "refs/heads/staging"
+          ],
+          "approved_areas": [
+            "api"
+          ],
+          "max_replacements": 3,
+          "allowed_queues": [
+            "queue-1"
+          ],
+          "allowed_blobs": [
+            "blob-1"
+          ],
+          "allowed_supervisors": [
+            "supervisor-1"
+          ],
+          "allowed_charters": [
+            "charter-1"
+          ],
+          "allowed_epics": [
+            "epic-1"
+          ],
+          "allowed_child_landings": [
+            "refs/heads/child"
+          ]
+        },
+        "service": {
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "endpoint": "staging-api",
+          "repository": "acme-org/widget-service",
+          "landing_destination": "refs/heads/staging",
+          "registration_id": "runtime-2",
+          "service_id": "caretaker-service",
+          "queue_name": "queue-1",
+          "blob_namespace": "blob-1",
+          "supervisor_id": "supervisor-1",
+          "charter_id": "charter-1",
+          "epic_id": "epic-1",
+          "child_landing": "refs/heads/child"
+        },
+        "request_key": "request-1",
+        "now_epoch_s": 10,
+        "expected_permission_id": "permission-1",
+        "expected_grant_version": 2,
+        "saved_lease": {
+          "readable": true,
+          "present": true,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "expires_epoch_s": 100,
+          "service_registration_id": "runtime-2"
+        },
+        "caretaker_registration_id": "rid-2"
+      },
+      "expected": {
+        "decision": "refused",
+        "generation": 0,
+        "registration_id": "",
+        "status": "",
+        "error_code": "request_key_content_conflict"
+      }
+    },
+    {
+      "id": "launch_same_key_changed_item_conflicts",
+      "method": "exec.caretaker_launch_step",
+      "params": {
+        "role": "repo",
+        "identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "grant_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "key": "acme-org/widget-service",
+        "initiative_id": "initiative-1",
+        "item_key": "item-other",
+        "plan_digest": "plan-1",
+        "operation_id": "operation-1",
+        "graph_revision": 4,
+        "approved_areas": [
+          "api"
+        ],
+        "charter": {
+          "objective": "ship",
+          "key_results": [
+            "open"
+          ],
+          "readable": true
+        },
+        "facts_readable": true,
+        "registry": [
+          {
+            "role": "repo",
+            "identity": {
+              "tenant": "acme",
+              "environment": "staging",
+              "repo": "acme-org/widget-service"
+            },
+            "initiative_id": "initiative-1",
+            "item_key": "item-A",
+            "plan_digest": "plan-1",
+            "operation_id": "operation-1",
+            "graph_revision": 4,
+            "approved_areas": [
+              "api"
+            ],
+            "registration_id": "rid-2",
+            "generation": 2,
+            "status": "live",
+            "request_key": "request-1",
+            "charter": {
+              "objective": "ship",
+              "key_results": [
+                "open"
+              ],
+              "readable": true
+            },
+            "permission_id": "permission-1",
+            "grant_version": 2,
+            "service_id": "caretaker-service",
+            "holder_id": "holder-2",
+            "endpoint": "staging-api",
+            "repository": "acme-org/widget-service",
+            "landing_destination": "refs/heads/staging",
+            "queue_name": "queue-1",
+            "blob_namespace": "blob-1",
+            "supervisor_id": "supervisor-1",
+            "charter_id": "charter-1",
+            "epic_id": "epic-1",
+            "child_landing": "refs/heads/child",
+            "service_registration_id": "runtime-2"
+          }
+        ],
+        "saved_permission": {
+          "readable": true,
+          "present": true,
+          "permission_id": "permission-1",
+          "state": "active",
+          "initiative_id": "initiative-1",
+          "item_key": "item-A",
+          "plan_digest": "plan-1",
+          "operation_id": "operation-1",
+          "graph_revision": 4,
+          "grant_version": 2,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "expires_epoch_s": 100,
+          "allowed_endpoints": [
+            "staging-api"
+          ],
+          "allowed_repos": [
+            "acme-org/widget-service"
+          ],
+          "allowed_landing_destinations": [
+            "refs/heads/staging"
+          ],
+          "approved_areas": [
+            "api"
+          ],
+          "max_replacements": 3,
+          "allowed_queues": [
+            "queue-1"
+          ],
+          "allowed_blobs": [
+            "blob-1"
+          ],
+          "allowed_supervisors": [
+            "supervisor-1"
+          ],
+          "allowed_charters": [
+            "charter-1"
+          ],
+          "allowed_epics": [
+            "epic-1"
+          ],
+          "allowed_child_landings": [
+            "refs/heads/child"
+          ]
+        },
+        "service": {
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "endpoint": "staging-api",
+          "repository": "acme-org/widget-service",
+          "landing_destination": "refs/heads/staging",
+          "registration_id": "runtime-2",
+          "service_id": "caretaker-service",
+          "queue_name": "queue-1",
+          "blob_namespace": "blob-1",
+          "supervisor_id": "supervisor-1",
+          "charter_id": "charter-1",
+          "epic_id": "epic-1",
+          "child_landing": "refs/heads/child"
+        },
+        "request_key": "request-1",
+        "now_epoch_s": 10,
+        "expected_permission_id": "permission-1",
+        "expected_grant_version": 2,
+        "saved_lease": {
+          "readable": true,
+          "present": true,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "expires_epoch_s": 100,
+          "service_registration_id": "runtime-2"
+        },
+        "caretaker_registration_id": "rid-2"
+      },
+      "expected": {
+        "decision": "refused",
+        "generation": 0,
+        "registration_id": "",
+        "status": "",
+        "error_code": "request_key_content_conflict"
+      }
+    },
+    {
+      "id": "launch_same_key_changed_graph_revision_conflicts",
+      "method": "exec.caretaker_launch_step",
+      "params": {
+        "role": "repo",
+        "identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "grant_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "key": "acme-org/widget-service",
+        "initiative_id": "initiative-1",
+        "item_key": "item-A",
+        "plan_digest": "plan-1",
+        "operation_id": "operation-1",
+        "graph_revision": 5,
+        "approved_areas": [
+          "api"
+        ],
+        "charter": {
+          "objective": "ship",
+          "key_results": [
+            "open"
+          ],
+          "readable": true
+        },
+        "facts_readable": true,
+        "registry": [
+          {
+            "role": "repo",
+            "identity": {
+              "tenant": "acme",
+              "environment": "staging",
+              "repo": "acme-org/widget-service"
+            },
+            "initiative_id": "initiative-1",
+            "item_key": "item-A",
+            "plan_digest": "plan-1",
+            "operation_id": "operation-1",
+            "graph_revision": 4,
+            "approved_areas": [
+              "api"
+            ],
+            "registration_id": "rid-2",
+            "generation": 2,
+            "status": "live",
+            "request_key": "request-1",
+            "charter": {
+              "objective": "ship",
+              "key_results": [
+                "open"
+              ],
+              "readable": true
+            },
+            "permission_id": "permission-1",
+            "grant_version": 2,
+            "service_id": "caretaker-service",
+            "holder_id": "holder-2",
+            "endpoint": "staging-api",
+            "repository": "acme-org/widget-service",
+            "landing_destination": "refs/heads/staging",
+            "queue_name": "queue-1",
+            "blob_namespace": "blob-1",
+            "supervisor_id": "supervisor-1",
+            "charter_id": "charter-1",
+            "epic_id": "epic-1",
+            "child_landing": "refs/heads/child",
+            "service_registration_id": "runtime-2"
+          }
+        ],
+        "saved_permission": {
+          "readable": true,
+          "present": true,
+          "permission_id": "permission-1",
+          "state": "active",
+          "initiative_id": "initiative-1",
+          "item_key": "item-A",
+          "plan_digest": "plan-1",
+          "operation_id": "operation-1",
+          "graph_revision": 4,
+          "grant_version": 2,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "expires_epoch_s": 100,
+          "allowed_endpoints": [
+            "staging-api"
+          ],
+          "allowed_repos": [
+            "acme-org/widget-service"
+          ],
+          "allowed_landing_destinations": [
+            "refs/heads/staging"
+          ],
+          "approved_areas": [
+            "api"
+          ],
+          "max_replacements": 3,
+          "allowed_queues": [
+            "queue-1"
+          ],
+          "allowed_blobs": [
+            "blob-1"
+          ],
+          "allowed_supervisors": [
+            "supervisor-1"
+          ],
+          "allowed_charters": [
+            "charter-1"
+          ],
+          "allowed_epics": [
+            "epic-1"
+          ],
+          "allowed_child_landings": [
+            "refs/heads/child"
+          ]
+        },
+        "service": {
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "endpoint": "staging-api",
+          "repository": "acme-org/widget-service",
+          "landing_destination": "refs/heads/staging",
+          "registration_id": "runtime-2",
+          "service_id": "caretaker-service",
+          "queue_name": "queue-1",
+          "blob_namespace": "blob-1",
+          "supervisor_id": "supervisor-1",
+          "charter_id": "charter-1",
+          "epic_id": "epic-1",
+          "child_landing": "refs/heads/child"
+        },
+        "request_key": "request-1",
+        "now_epoch_s": 10,
+        "expected_permission_id": "permission-1",
+        "expected_grant_version": 2,
+        "saved_lease": {
+          "readable": true,
+          "present": true,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "expires_epoch_s": 100,
+          "service_registration_id": "runtime-2"
+        },
+        "caretaker_registration_id": "rid-2"
+      },
+      "expected": {
+        "decision": "refused",
+        "generation": 0,
+        "registration_id": "",
+        "status": "",
+        "error_code": "request_key_content_conflict"
+      }
+    },
+    {
+      "id": "launch_same_key_changed_scope_conflicts",
+      "method": "exec.caretaker_launch_step",
+      "params": {
+        "role": "repo",
+        "identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-other"
+        },
+        "grant_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-other"
+        },
+        "key": "acme-org/widget-other",
+        "initiative_id": "initiative-1",
+        "item_key": "item-A",
+        "plan_digest": "plan-1",
+        "operation_id": "operation-1",
+        "graph_revision": 4,
+        "approved_areas": [
+          "api"
+        ],
+        "charter": {
+          "objective": "ship",
+          "key_results": [
+            "open"
+          ],
+          "readable": true
+        },
+        "facts_readable": true,
+        "registry": [
+          {
+            "role": "repo",
+            "identity": {
+              "tenant": "acme",
+              "environment": "staging",
+              "repo": "acme-org/widget-service"
+            },
+            "initiative_id": "initiative-1",
+            "item_key": "item-A",
+            "plan_digest": "plan-1",
+            "operation_id": "operation-1",
+            "graph_revision": 4,
+            "approved_areas": [
+              "api"
+            ],
+            "registration_id": "rid-2",
+            "generation": 2,
+            "status": "live",
+            "request_key": "request-1",
+            "charter": {
+              "objective": "ship",
+              "key_results": [
+                "open"
+              ],
+              "readable": true
+            },
+            "permission_id": "permission-1",
+            "grant_version": 2,
+            "service_id": "caretaker-service",
+            "holder_id": "holder-2",
+            "endpoint": "staging-api",
+            "repository": "acme-org/widget-service",
+            "landing_destination": "refs/heads/staging",
+            "queue_name": "queue-1",
+            "blob_namespace": "blob-1",
+            "supervisor_id": "supervisor-1",
+            "charter_id": "charter-1",
+            "epic_id": "epic-1",
+            "child_landing": "refs/heads/child",
+            "service_registration_id": "runtime-2"
+          }
+        ],
+        "saved_permission": {
+          "readable": true,
+          "present": true,
+          "permission_id": "permission-1",
+          "state": "active",
+          "initiative_id": "initiative-1",
+          "item_key": "item-A",
+          "plan_digest": "plan-1",
+          "operation_id": "operation-1",
+          "graph_revision": 4,
+          "grant_version": 2,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "expires_epoch_s": 100,
+          "allowed_endpoints": [
+            "staging-api"
+          ],
+          "allowed_repos": [
+            "acme-org/widget-service"
+          ],
+          "allowed_landing_destinations": [
+            "refs/heads/staging"
+          ],
+          "approved_areas": [
+            "api"
+          ],
+          "max_replacements": 3,
+          "allowed_queues": [
+            "queue-1"
+          ],
+          "allowed_blobs": [
+            "blob-1"
+          ],
+          "allowed_supervisors": [
+            "supervisor-1"
+          ],
+          "allowed_charters": [
+            "charter-1"
+          ],
+          "allowed_epics": [
+            "epic-1"
+          ],
+          "allowed_child_landings": [
+            "refs/heads/child"
+          ]
+        },
+        "service": {
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "endpoint": "staging-api",
+          "repository": "acme-org/widget-service",
+          "landing_destination": "refs/heads/staging",
+          "registration_id": "runtime-2",
+          "service_id": "caretaker-service",
+          "queue_name": "queue-1",
+          "blob_namespace": "blob-1",
+          "supervisor_id": "supervisor-1",
+          "charter_id": "charter-1",
+          "epic_id": "epic-1",
+          "child_landing": "refs/heads/child"
+        },
+        "request_key": "request-1",
+        "now_epoch_s": 10,
+        "expected_permission_id": "permission-1",
+        "expected_grant_version": 2,
+        "saved_lease": {
+          "readable": true,
+          "present": true,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "expires_epoch_s": 100,
+          "service_registration_id": "runtime-2"
+        },
+        "caretaker_registration_id": "rid-2"
+      },
+      "expected": {
+        "decision": "refused",
+        "generation": 0,
+        "registration_id": "",
+        "status": "",
+        "error_code": "request_key_content_conflict"
+      }
+    },
+    {
+      "id": "launch_same_key_changed_grant_conflicts",
+      "method": "exec.caretaker_launch_step",
+      "params": {
+        "role": "repo",
+        "identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "grant_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "key": "acme-org/widget-service",
+        "initiative_id": "initiative-1",
+        "item_key": "item-A",
+        "plan_digest": "plan-1",
+        "operation_id": "operation-1",
+        "graph_revision": 4,
+        "approved_areas": [
+          "api"
+        ],
+        "charter": {
+          "objective": "ship",
+          "key_results": [
+            "open"
+          ],
+          "readable": true
+        },
+        "facts_readable": true,
+        "registry": [
+          {
+            "role": "repo",
+            "identity": {
+              "tenant": "acme",
+              "environment": "staging",
+              "repo": "acme-org/widget-service"
+            },
+            "initiative_id": "initiative-1",
+            "item_key": "item-A",
+            "plan_digest": "plan-1",
+            "operation_id": "operation-1",
+            "graph_revision": 4,
+            "approved_areas": [
+              "api"
+            ],
+            "registration_id": "rid-2",
+            "generation": 2,
+            "status": "live",
+            "request_key": "request-1",
+            "charter": {
+              "objective": "ship",
+              "key_results": [
+                "open"
+              ],
+              "readable": true
+            },
+            "permission_id": "permission-1",
+            "grant_version": 2,
+            "service_id": "caretaker-service",
+            "holder_id": "holder-2",
+            "endpoint": "staging-api",
+            "repository": "acme-org/widget-service",
+            "landing_destination": "refs/heads/staging",
+            "queue_name": "queue-1",
+            "blob_namespace": "blob-1",
+            "supervisor_id": "supervisor-1",
+            "charter_id": "charter-1",
+            "epic_id": "epic-1",
+            "child_landing": "refs/heads/child",
+            "service_registration_id": "runtime-2"
+          }
+        ],
+        "saved_permission": {
+          "readable": true,
+          "present": true,
+          "permission_id": "permission-1",
+          "state": "active",
+          "initiative_id": "initiative-1",
+          "item_key": "item-A",
+          "plan_digest": "plan-1",
+          "operation_id": "operation-1",
+          "graph_revision": 4,
+          "grant_version": 2,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "expires_epoch_s": 100,
+          "allowed_endpoints": [
+            "staging-api"
+          ],
+          "allowed_repos": [
+            "acme-org/widget-service"
+          ],
+          "allowed_landing_destinations": [
+            "refs/heads/staging"
+          ],
+          "approved_areas": [
+            "api"
+          ],
+          "max_replacements": 3,
+          "allowed_queues": [
+            "queue-1"
+          ],
+          "allowed_blobs": [
+            "blob-1"
+          ],
+          "allowed_supervisors": [
+            "supervisor-1"
+          ],
+          "allowed_charters": [
+            "charter-1"
+          ],
+          "allowed_epics": [
+            "epic-1"
+          ],
+          "allowed_child_landings": [
+            "refs/heads/child"
+          ]
+        },
+        "service": {
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "endpoint": "staging-api",
+          "repository": "acme-org/widget-service",
+          "landing_destination": "refs/heads/staging",
+          "registration_id": "runtime-2",
+          "service_id": "caretaker-service",
+          "queue_name": "queue-1",
+          "blob_namespace": "blob-1",
+          "supervisor_id": "supervisor-1",
+          "charter_id": "charter-1",
+          "epic_id": "epic-1",
+          "child_landing": "refs/heads/child"
+        },
+        "request_key": "request-1",
+        "now_epoch_s": 10,
+        "expected_permission_id": "permission-other",
+        "expected_grant_version": 2,
+        "saved_lease": {
+          "readable": true,
+          "present": true,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "expires_epoch_s": 100,
+          "service_registration_id": "runtime-2"
+        },
+        "caretaker_registration_id": "rid-2"
+      },
+      "expected": {
+        "decision": "refused",
+        "generation": 0,
+        "registration_id": "",
+        "status": "",
+        "error_code": "request_key_content_conflict"
+      }
+    },
+    {
+      "id": "launch_same_key_changed_grant_version_conflicts",
+      "method": "exec.caretaker_launch_step",
+      "params": {
+        "role": "repo",
+        "identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "grant_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "key": "acme-org/widget-service",
+        "initiative_id": "initiative-1",
+        "item_key": "item-A",
+        "plan_digest": "plan-1",
+        "operation_id": "operation-1",
+        "graph_revision": 4,
+        "approved_areas": [
+          "api"
+        ],
+        "charter": {
+          "objective": "ship",
+          "key_results": [
+            "open"
+          ],
+          "readable": true
+        },
+        "facts_readable": true,
+        "registry": [
+          {
+            "role": "repo",
+            "identity": {
+              "tenant": "acme",
+              "environment": "staging",
+              "repo": "acme-org/widget-service"
+            },
+            "initiative_id": "initiative-1",
+            "item_key": "item-A",
+            "plan_digest": "plan-1",
+            "operation_id": "operation-1",
+            "graph_revision": 4,
+            "approved_areas": [
+              "api"
+            ],
+            "registration_id": "rid-2",
+            "generation": 2,
+            "status": "live",
+            "request_key": "request-1",
+            "charter": {
+              "objective": "ship",
+              "key_results": [
+                "open"
+              ],
+              "readable": true
+            },
+            "permission_id": "permission-1",
+            "grant_version": 2,
+            "service_id": "caretaker-service",
+            "holder_id": "holder-2",
+            "endpoint": "staging-api",
+            "repository": "acme-org/widget-service",
+            "landing_destination": "refs/heads/staging",
+            "queue_name": "queue-1",
+            "blob_namespace": "blob-1",
+            "supervisor_id": "supervisor-1",
+            "charter_id": "charter-1",
+            "epic_id": "epic-1",
+            "child_landing": "refs/heads/child",
+            "service_registration_id": "runtime-2"
+          }
+        ],
+        "saved_permission": {
+          "readable": true,
+          "present": true,
+          "permission_id": "permission-1",
+          "state": "active",
+          "initiative_id": "initiative-1",
+          "item_key": "item-A",
+          "plan_digest": "plan-1",
+          "operation_id": "operation-1",
+          "graph_revision": 4,
+          "grant_version": 2,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "expires_epoch_s": 100,
+          "allowed_endpoints": [
+            "staging-api"
+          ],
+          "allowed_repos": [
+            "acme-org/widget-service"
+          ],
+          "allowed_landing_destinations": [
+            "refs/heads/staging"
+          ],
+          "approved_areas": [
+            "api"
+          ],
+          "max_replacements": 3,
+          "allowed_queues": [
+            "queue-1"
+          ],
+          "allowed_blobs": [
+            "blob-1"
+          ],
+          "allowed_supervisors": [
+            "supervisor-1"
+          ],
+          "allowed_charters": [
+            "charter-1"
+          ],
+          "allowed_epics": [
+            "epic-1"
+          ],
+          "allowed_child_landings": [
+            "refs/heads/child"
+          ]
+        },
+        "service": {
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "endpoint": "staging-api",
+          "repository": "acme-org/widget-service",
+          "landing_destination": "refs/heads/staging",
+          "registration_id": "runtime-2",
+          "service_id": "caretaker-service",
+          "queue_name": "queue-1",
+          "blob_namespace": "blob-1",
+          "supervisor_id": "supervisor-1",
+          "charter_id": "charter-1",
+          "epic_id": "epic-1",
+          "child_landing": "refs/heads/child"
+        },
+        "request_key": "request-1",
+        "now_epoch_s": 10,
+        "expected_permission_id": "permission-1",
+        "expected_grant_version": 3,
+        "saved_lease": {
+          "readable": true,
+          "present": true,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "expires_epoch_s": 100,
+          "service_registration_id": "runtime-2"
+        },
+        "caretaker_registration_id": "rid-2"
+      },
+      "expected": {
+        "decision": "refused",
+        "generation": 0,
+        "registration_id": "",
+        "status": "",
+        "error_code": "request_key_content_conflict"
+      }
+    },
+    {
+      "id": "launch_same_key_changed_plan_conflicts",
+      "method": "exec.caretaker_launch_step",
+      "params": {
+        "role": "repo",
+        "identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "grant_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "key": "acme-org/widget-service",
+        "initiative_id": "initiative-1",
+        "item_key": "item-A",
+        "plan_digest": "plan-other",
+        "operation_id": "operation-1",
+        "graph_revision": 4,
+        "approved_areas": [
+          "api"
+        ],
+        "charter": {
+          "objective": "ship",
+          "key_results": [
+            "open"
+          ],
+          "readable": true
+        },
+        "facts_readable": true,
+        "registry": [
+          {
+            "role": "repo",
+            "identity": {
+              "tenant": "acme",
+              "environment": "staging",
+              "repo": "acme-org/widget-service"
+            },
+            "initiative_id": "initiative-1",
+            "item_key": "item-A",
+            "plan_digest": "plan-1",
+            "operation_id": "operation-1",
+            "graph_revision": 4,
+            "approved_areas": [
+              "api"
+            ],
+            "registration_id": "rid-2",
+            "generation": 2,
+            "status": "live",
+            "request_key": "request-1",
+            "charter": {
+              "objective": "ship",
+              "key_results": [
+                "open"
+              ],
+              "readable": true
+            },
+            "permission_id": "permission-1",
+            "grant_version": 2,
+            "service_id": "caretaker-service",
+            "holder_id": "holder-2",
+            "endpoint": "staging-api",
+            "repository": "acme-org/widget-service",
+            "landing_destination": "refs/heads/staging",
+            "queue_name": "queue-1",
+            "blob_namespace": "blob-1",
+            "supervisor_id": "supervisor-1",
+            "charter_id": "charter-1",
+            "epic_id": "epic-1",
+            "child_landing": "refs/heads/child",
+            "service_registration_id": "runtime-2"
+          }
+        ],
+        "saved_permission": {
+          "readable": true,
+          "present": true,
+          "permission_id": "permission-1",
+          "state": "active",
+          "initiative_id": "initiative-1",
+          "item_key": "item-A",
+          "plan_digest": "plan-1",
+          "operation_id": "operation-1",
+          "graph_revision": 4,
+          "grant_version": 2,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "expires_epoch_s": 100,
+          "allowed_endpoints": [
+            "staging-api"
+          ],
+          "allowed_repos": [
+            "acme-org/widget-service"
+          ],
+          "allowed_landing_destinations": [
+            "refs/heads/staging"
+          ],
+          "approved_areas": [
+            "api"
+          ],
+          "max_replacements": 3,
+          "allowed_queues": [
+            "queue-1"
+          ],
+          "allowed_blobs": [
+            "blob-1"
+          ],
+          "allowed_supervisors": [
+            "supervisor-1"
+          ],
+          "allowed_charters": [
+            "charter-1"
+          ],
+          "allowed_epics": [
+            "epic-1"
+          ],
+          "allowed_child_landings": [
+            "refs/heads/child"
+          ]
+        },
+        "service": {
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "endpoint": "staging-api",
+          "repository": "acme-org/widget-service",
+          "landing_destination": "refs/heads/staging",
+          "registration_id": "runtime-2",
+          "service_id": "caretaker-service",
+          "queue_name": "queue-1",
+          "blob_namespace": "blob-1",
+          "supervisor_id": "supervisor-1",
+          "charter_id": "charter-1",
+          "epic_id": "epic-1",
+          "child_landing": "refs/heads/child"
+        },
+        "request_key": "request-1",
+        "now_epoch_s": 10,
+        "expected_permission_id": "permission-1",
+        "expected_grant_version": 2,
+        "saved_lease": {
+          "readable": true,
+          "present": true,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "expires_epoch_s": 100,
+          "service_registration_id": "runtime-2"
+        },
+        "caretaker_registration_id": "rid-2"
+      },
+      "expected": {
+        "decision": "refused",
+        "generation": 0,
+        "registration_id": "",
+        "status": "",
+        "error_code": "request_key_content_conflict"
+      }
+    },
+    {
+      "id": "launch_same_key_changed_operation_conflicts",
+      "method": "exec.caretaker_launch_step",
+      "params": {
+        "role": "repo",
+        "identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "grant_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "key": "acme-org/widget-service",
+        "initiative_id": "initiative-1",
+        "item_key": "item-A",
+        "plan_digest": "plan-1",
+        "operation_id": "operation-other",
+        "graph_revision": 4,
+        "approved_areas": [
+          "api"
+        ],
+        "charter": {
+          "objective": "ship",
+          "key_results": [
+            "open"
+          ],
+          "readable": true
+        },
+        "facts_readable": true,
+        "registry": [
+          {
+            "role": "repo",
+            "identity": {
+              "tenant": "acme",
+              "environment": "staging",
+              "repo": "acme-org/widget-service"
+            },
+            "initiative_id": "initiative-1",
+            "item_key": "item-A",
+            "plan_digest": "plan-1",
+            "operation_id": "operation-1",
+            "graph_revision": 4,
+            "approved_areas": [
+              "api"
+            ],
+            "registration_id": "rid-2",
+            "generation": 2,
+            "status": "live",
+            "request_key": "request-1",
+            "charter": {
+              "objective": "ship",
+              "key_results": [
+                "open"
+              ],
+              "readable": true
+            },
+            "permission_id": "permission-1",
+            "grant_version": 2,
+            "service_id": "caretaker-service",
+            "holder_id": "holder-2",
+            "endpoint": "staging-api",
+            "repository": "acme-org/widget-service",
+            "landing_destination": "refs/heads/staging",
+            "queue_name": "queue-1",
+            "blob_namespace": "blob-1",
+            "supervisor_id": "supervisor-1",
+            "charter_id": "charter-1",
+            "epic_id": "epic-1",
+            "child_landing": "refs/heads/child",
+            "service_registration_id": "runtime-2"
+          }
+        ],
+        "saved_permission": {
+          "readable": true,
+          "present": true,
+          "permission_id": "permission-1",
+          "state": "active",
+          "initiative_id": "initiative-1",
+          "item_key": "item-A",
+          "plan_digest": "plan-1",
+          "operation_id": "operation-1",
+          "graph_revision": 4,
+          "grant_version": 2,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "expires_epoch_s": 100,
+          "allowed_endpoints": [
+            "staging-api"
+          ],
+          "allowed_repos": [
+            "acme-org/widget-service"
+          ],
+          "allowed_landing_destinations": [
+            "refs/heads/staging"
+          ],
+          "approved_areas": [
+            "api"
+          ],
+          "max_replacements": 3,
+          "allowed_queues": [
+            "queue-1"
+          ],
+          "allowed_blobs": [
+            "blob-1"
+          ],
+          "allowed_supervisors": [
+            "supervisor-1"
+          ],
+          "allowed_charters": [
+            "charter-1"
+          ],
+          "allowed_epics": [
+            "epic-1"
+          ],
+          "allowed_child_landings": [
+            "refs/heads/child"
+          ]
+        },
+        "service": {
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "endpoint": "staging-api",
+          "repository": "acme-org/widget-service",
+          "landing_destination": "refs/heads/staging",
+          "registration_id": "runtime-2",
+          "service_id": "caretaker-service",
+          "queue_name": "queue-1",
+          "blob_namespace": "blob-1",
+          "supervisor_id": "supervisor-1",
+          "charter_id": "charter-1",
+          "epic_id": "epic-1",
+          "child_landing": "refs/heads/child"
+        },
+        "request_key": "request-1",
+        "now_epoch_s": 10,
+        "expected_permission_id": "permission-1",
+        "expected_grant_version": 2,
+        "saved_lease": {
+          "readable": true,
+          "present": true,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "expires_epoch_s": 100,
+          "service_registration_id": "runtime-2"
+        },
+        "caretaker_registration_id": "rid-2"
+      },
+      "expected": {
+        "decision": "refused",
+        "generation": 0,
+        "registration_id": "",
+        "status": "",
+        "error_code": "request_key_content_conflict"
+      }
+    },
+    {
+      "id": "launch_same_key_changed_approved_areas_conflicts",
+      "method": "exec.caretaker_launch_step",
+      "params": {
+        "role": "repo",
+        "identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "grant_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "key": "acme-org/widget-service",
+        "initiative_id": "initiative-1",
+        "item_key": "item-A",
+        "plan_digest": "plan-1",
+        "operation_id": "operation-1",
+        "graph_revision": 4,
+        "approved_areas": [
+          "api/other"
+        ],
+        "charter": {
+          "objective": "ship",
+          "key_results": [
+            "open"
+          ],
+          "readable": true
+        },
+        "facts_readable": true,
+        "registry": [
+          {
+            "role": "repo",
+            "identity": {
+              "tenant": "acme",
+              "environment": "staging",
+              "repo": "acme-org/widget-service"
+            },
+            "initiative_id": "initiative-1",
+            "item_key": "item-A",
+            "plan_digest": "plan-1",
+            "operation_id": "operation-1",
+            "graph_revision": 4,
+            "approved_areas": [
+              "api"
+            ],
+            "registration_id": "rid-2",
+            "generation": 2,
+            "status": "live",
+            "request_key": "request-1",
+            "charter": {
+              "objective": "ship",
+              "key_results": [
+                "open"
+              ],
+              "readable": true
+            },
+            "permission_id": "permission-1",
+            "grant_version": 2,
+            "service_id": "caretaker-service",
+            "holder_id": "holder-2",
+            "endpoint": "staging-api",
+            "repository": "acme-org/widget-service",
+            "landing_destination": "refs/heads/staging",
+            "queue_name": "queue-1",
+            "blob_namespace": "blob-1",
+            "supervisor_id": "supervisor-1",
+            "charter_id": "charter-1",
+            "epic_id": "epic-1",
+            "child_landing": "refs/heads/child",
+            "service_registration_id": "runtime-2"
+          }
+        ],
+        "saved_permission": {
+          "readable": true,
+          "present": true,
+          "permission_id": "permission-1",
+          "state": "active",
+          "initiative_id": "initiative-1",
+          "item_key": "item-A",
+          "plan_digest": "plan-1",
+          "operation_id": "operation-1",
+          "graph_revision": 4,
+          "grant_version": 2,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "expires_epoch_s": 100,
+          "allowed_endpoints": [
+            "staging-api"
+          ],
+          "allowed_repos": [
+            "acme-org/widget-service"
+          ],
+          "allowed_landing_destinations": [
+            "refs/heads/staging"
+          ],
+          "approved_areas": [
+            "api"
+          ],
+          "max_replacements": 3,
+          "allowed_queues": [
+            "queue-1"
+          ],
+          "allowed_blobs": [
+            "blob-1"
+          ],
+          "allowed_supervisors": [
+            "supervisor-1"
+          ],
+          "allowed_charters": [
+            "charter-1"
+          ],
+          "allowed_epics": [
+            "epic-1"
+          ],
+          "allowed_child_landings": [
+            "refs/heads/child"
+          ]
+        },
+        "service": {
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "endpoint": "staging-api",
+          "repository": "acme-org/widget-service",
+          "landing_destination": "refs/heads/staging",
+          "registration_id": "runtime-2",
+          "service_id": "caretaker-service",
+          "queue_name": "queue-1",
+          "blob_namespace": "blob-1",
+          "supervisor_id": "supervisor-1",
+          "charter_id": "charter-1",
+          "epic_id": "epic-1",
+          "child_landing": "refs/heads/child"
+        },
+        "request_key": "request-1",
+        "now_epoch_s": 10,
+        "expected_permission_id": "permission-1",
+        "expected_grant_version": 2,
+        "saved_lease": {
+          "readable": true,
+          "present": true,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "expires_epoch_s": 100,
+          "service_registration_id": "runtime-2"
+        },
+        "caretaker_registration_id": "rid-2"
+      },
+      "expected": {
+        "decision": "refused",
+        "generation": 0,
+        "registration_id": "",
+        "status": "",
+        "error_code": "request_key_content_conflict"
+      }
+    },
+    {
+      "id": "launch_same_key_changed_charter_conflicts",
+      "method": "exec.caretaker_launch_step",
+      "params": {
+        "role": "repo",
+        "identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "grant_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "key": "acme-org/widget-service",
+        "initiative_id": "initiative-1",
+        "item_key": "item-A",
+        "plan_digest": "plan-1",
+        "operation_id": "operation-1",
+        "graph_revision": 4,
+        "approved_areas": [
+          "api"
+        ],
+        "charter": {
+          "objective": "different-objective",
+          "key_results": [
+            "open"
+          ],
+          "readable": true
+        },
+        "facts_readable": true,
+        "registry": [
+          {
+            "role": "repo",
+            "identity": {
+              "tenant": "acme",
+              "environment": "staging",
+              "repo": "acme-org/widget-service"
+            },
+            "initiative_id": "initiative-1",
+            "item_key": "item-A",
+            "plan_digest": "plan-1",
+            "operation_id": "operation-1",
+            "graph_revision": 4,
+            "approved_areas": [
+              "api"
+            ],
+            "registration_id": "rid-2",
+            "generation": 2,
+            "status": "live",
+            "request_key": "request-1",
+            "charter": {
+              "objective": "ship",
+              "key_results": [
+                "open"
+              ],
+              "readable": true
+            },
+            "permission_id": "permission-1",
+            "grant_version": 2,
+            "service_id": "caretaker-service",
+            "holder_id": "holder-2",
+            "endpoint": "staging-api",
+            "repository": "acme-org/widget-service",
+            "landing_destination": "refs/heads/staging",
+            "queue_name": "queue-1",
+            "blob_namespace": "blob-1",
+            "supervisor_id": "supervisor-1",
+            "charter_id": "charter-1",
+            "epic_id": "epic-1",
+            "child_landing": "refs/heads/child",
+            "service_registration_id": "runtime-2"
+          }
+        ],
+        "saved_permission": {
+          "readable": true,
+          "present": true,
+          "permission_id": "permission-1",
+          "state": "active",
+          "initiative_id": "initiative-1",
+          "item_key": "item-A",
+          "plan_digest": "plan-1",
+          "operation_id": "operation-1",
+          "graph_revision": 4,
+          "grant_version": 2,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "expires_epoch_s": 100,
+          "allowed_endpoints": [
+            "staging-api"
+          ],
+          "allowed_repos": [
+            "acme-org/widget-service"
+          ],
+          "allowed_landing_destinations": [
+            "refs/heads/staging"
+          ],
+          "approved_areas": [
+            "api"
+          ],
+          "max_replacements": 3,
+          "allowed_queues": [
+            "queue-1"
+          ],
+          "allowed_blobs": [
+            "blob-1"
+          ],
+          "allowed_supervisors": [
+            "supervisor-1"
+          ],
+          "allowed_charters": [
+            "charter-1"
+          ],
+          "allowed_epics": [
+            "epic-1"
+          ],
+          "allowed_child_landings": [
+            "refs/heads/child"
+          ]
+        },
+        "service": {
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "endpoint": "staging-api",
+          "repository": "acme-org/widget-service",
+          "landing_destination": "refs/heads/staging",
+          "registration_id": "runtime-2",
+          "service_id": "caretaker-service",
+          "queue_name": "queue-1",
+          "blob_namespace": "blob-1",
+          "supervisor_id": "supervisor-1",
+          "charter_id": "charter-1",
+          "epic_id": "epic-1",
+          "child_landing": "refs/heads/child"
+        },
+        "request_key": "request-1",
+        "now_epoch_s": 10,
+        "expected_permission_id": "permission-1",
+        "expected_grant_version": 2,
+        "saved_lease": {
+          "readable": true,
+          "present": true,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "expires_epoch_s": 100,
+          "service_registration_id": "runtime-2"
+        },
+        "caretaker_registration_id": "rid-2"
+      },
+      "expected": {
+        "decision": "refused",
+        "generation": 0,
+        "registration_id": "",
+        "status": "",
+        "error_code": "request_key_content_conflict"
+      }
+    },
+    {
+      "id": "launch_same_key_changed_endpoint_conflicts",
+      "method": "exec.caretaker_launch_step",
+      "params": {
+        "role": "repo",
+        "identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "grant_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "key": "acme-org/widget-service",
+        "initiative_id": "initiative-1",
+        "item_key": "item-A",
+        "plan_digest": "plan-1",
+        "operation_id": "operation-1",
+        "graph_revision": 4,
+        "approved_areas": [
+          "api"
+        ],
+        "charter": {
+          "objective": "ship",
+          "key_results": [
+            "open"
+          ],
+          "readable": true
+        },
+        "facts_readable": true,
+        "registry": [
+          {
+            "role": "repo",
+            "identity": {
+              "tenant": "acme",
+              "environment": "staging",
+              "repo": "acme-org/widget-service"
+            },
+            "initiative_id": "initiative-1",
+            "item_key": "item-A",
+            "plan_digest": "plan-1",
+            "operation_id": "operation-1",
+            "graph_revision": 4,
+            "approved_areas": [
+              "api"
+            ],
+            "registration_id": "rid-2",
+            "generation": 2,
+            "status": "live",
+            "request_key": "request-1",
+            "charter": {
+              "objective": "ship",
+              "key_results": [
+                "open"
+              ],
+              "readable": true
+            },
+            "permission_id": "permission-1",
+            "grant_version": 2,
+            "service_id": "caretaker-service",
+            "holder_id": "holder-2",
+            "endpoint": "staging-api",
+            "repository": "acme-org/widget-service",
+            "landing_destination": "refs/heads/staging",
+            "queue_name": "queue-1",
+            "blob_namespace": "blob-1",
+            "supervisor_id": "supervisor-1",
+            "charter_id": "charter-1",
+            "epic_id": "epic-1",
+            "child_landing": "refs/heads/child",
+            "service_registration_id": "runtime-2"
+          }
+        ],
+        "saved_permission": {
+          "readable": true,
+          "present": true,
+          "permission_id": "permission-1",
+          "state": "active",
+          "initiative_id": "initiative-1",
+          "item_key": "item-A",
+          "plan_digest": "plan-1",
+          "operation_id": "operation-1",
+          "graph_revision": 4,
+          "grant_version": 2,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "expires_epoch_s": 100,
+          "allowed_endpoints": [
+            "staging-api"
+          ],
+          "allowed_repos": [
+            "acme-org/widget-service"
+          ],
+          "allowed_landing_destinations": [
+            "refs/heads/staging"
+          ],
+          "approved_areas": [
+            "api"
+          ],
+          "max_replacements": 3,
+          "allowed_queues": [
+            "queue-1"
+          ],
+          "allowed_blobs": [
+            "blob-1"
+          ],
+          "allowed_supervisors": [
+            "supervisor-1"
+          ],
+          "allowed_charters": [
+            "charter-1"
+          ],
+          "allowed_epics": [
+            "epic-1"
+          ],
+          "allowed_child_landings": [
+            "refs/heads/child"
+          ]
+        },
+        "service": {
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "endpoint": "endpoint-other",
+          "repository": "acme-org/widget-service",
+          "landing_destination": "refs/heads/staging",
+          "registration_id": "runtime-2",
+          "service_id": "caretaker-service",
+          "queue_name": "queue-1",
+          "blob_namespace": "blob-1",
+          "supervisor_id": "supervisor-1",
+          "charter_id": "charter-1",
+          "epic_id": "epic-1",
+          "child_landing": "refs/heads/child"
+        },
+        "request_key": "request-1",
+        "now_epoch_s": 10,
+        "expected_permission_id": "permission-1",
+        "expected_grant_version": 2,
+        "saved_lease": {
+          "readable": true,
+          "present": true,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "expires_epoch_s": 100,
+          "service_registration_id": "runtime-2"
+        },
+        "caretaker_registration_id": "rid-2"
+      },
+      "expected": {
+        "decision": "refused",
+        "generation": 0,
+        "registration_id": "",
+        "status": "",
+        "error_code": "request_key_content_conflict"
+      }
+    },
+    {
+      "id": "launch_same_key_changed_queue_conflicts",
+      "method": "exec.caretaker_launch_step",
+      "params": {
+        "role": "repo",
+        "identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "grant_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "key": "acme-org/widget-service",
+        "initiative_id": "initiative-1",
+        "item_key": "item-A",
+        "plan_digest": "plan-1",
+        "operation_id": "operation-1",
+        "graph_revision": 4,
+        "approved_areas": [
+          "api"
+        ],
+        "charter": {
+          "objective": "ship",
+          "key_results": [
+            "open"
+          ],
+          "readable": true
+        },
+        "facts_readable": true,
+        "registry": [
+          {
+            "role": "repo",
+            "identity": {
+              "tenant": "acme",
+              "environment": "staging",
+              "repo": "acme-org/widget-service"
+            },
+            "initiative_id": "initiative-1",
+            "item_key": "item-A",
+            "plan_digest": "plan-1",
+            "operation_id": "operation-1",
+            "graph_revision": 4,
+            "approved_areas": [
+              "api"
+            ],
+            "registration_id": "rid-2",
+            "generation": 2,
+            "status": "live",
+            "request_key": "request-1",
+            "charter": {
+              "objective": "ship",
+              "key_results": [
+                "open"
+              ],
+              "readable": true
+            },
+            "permission_id": "permission-1",
+            "grant_version": 2,
+            "service_id": "caretaker-service",
+            "holder_id": "holder-2",
+            "endpoint": "staging-api",
+            "repository": "acme-org/widget-service",
+            "landing_destination": "refs/heads/staging",
+            "queue_name": "queue-1",
+            "blob_namespace": "blob-1",
+            "supervisor_id": "supervisor-1",
+            "charter_id": "charter-1",
+            "epic_id": "epic-1",
+            "child_landing": "refs/heads/child",
+            "service_registration_id": "runtime-2"
+          }
+        ],
+        "saved_permission": {
+          "readable": true,
+          "present": true,
+          "permission_id": "permission-1",
+          "state": "active",
+          "initiative_id": "initiative-1",
+          "item_key": "item-A",
+          "plan_digest": "plan-1",
+          "operation_id": "operation-1",
+          "graph_revision": 4,
+          "grant_version": 2,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "expires_epoch_s": 100,
+          "allowed_endpoints": [
+            "staging-api"
+          ],
+          "allowed_repos": [
+            "acme-org/widget-service"
+          ],
+          "allowed_landing_destinations": [
+            "refs/heads/staging"
+          ],
+          "approved_areas": [
+            "api"
+          ],
+          "max_replacements": 3,
+          "allowed_queues": [
+            "queue-1"
+          ],
+          "allowed_blobs": [
+            "blob-1"
+          ],
+          "allowed_supervisors": [
+            "supervisor-1"
+          ],
+          "allowed_charters": [
+            "charter-1"
+          ],
+          "allowed_epics": [
+            "epic-1"
+          ],
+          "allowed_child_landings": [
+            "refs/heads/child"
+          ]
+        },
+        "service": {
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "endpoint": "staging-api",
+          "repository": "acme-org/widget-service",
+          "landing_destination": "refs/heads/staging",
+          "registration_id": "runtime-2",
+          "service_id": "caretaker-service",
+          "queue_name": "queue-other",
+          "blob_namespace": "blob-1",
+          "supervisor_id": "supervisor-1",
+          "charter_id": "charter-1",
+          "epic_id": "epic-1",
+          "child_landing": "refs/heads/child"
+        },
+        "request_key": "request-1",
+        "now_epoch_s": 10,
+        "expected_permission_id": "permission-1",
+        "expected_grant_version": 2,
+        "saved_lease": {
+          "readable": true,
+          "present": true,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "expires_epoch_s": 100,
+          "service_registration_id": "runtime-2"
+        },
+        "caretaker_registration_id": "rid-2"
+      },
+      "expected": {
+        "decision": "refused",
+        "generation": 0,
+        "registration_id": "",
+        "status": "",
+        "error_code": "request_key_content_conflict"
+      }
+    },
+    {
+      "id": "launch_same_key_changed_epic_conflicts",
+      "method": "exec.caretaker_launch_step",
+      "params": {
+        "role": "repo",
+        "identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "grant_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "key": "acme-org/widget-service",
+        "initiative_id": "initiative-1",
+        "item_key": "item-A",
+        "plan_digest": "plan-1",
+        "operation_id": "operation-1",
+        "graph_revision": 4,
+        "approved_areas": [
+          "api"
+        ],
+        "charter": {
+          "objective": "ship",
+          "key_results": [
+            "open"
+          ],
+          "readable": true
+        },
+        "facts_readable": true,
+        "registry": [
+          {
+            "role": "repo",
+            "identity": {
+              "tenant": "acme",
+              "environment": "staging",
+              "repo": "acme-org/widget-service"
+            },
+            "initiative_id": "initiative-1",
+            "item_key": "item-A",
+            "plan_digest": "plan-1",
+            "operation_id": "operation-1",
+            "graph_revision": 4,
+            "approved_areas": [
+              "api"
+            ],
+            "registration_id": "rid-2",
+            "generation": 2,
+            "status": "live",
+            "request_key": "request-1",
+            "charter": {
+              "objective": "ship",
+              "key_results": [
+                "open"
+              ],
+              "readable": true
+            },
+            "permission_id": "permission-1",
+            "grant_version": 2,
+            "service_id": "caretaker-service",
+            "holder_id": "holder-2",
+            "endpoint": "staging-api",
+            "repository": "acme-org/widget-service",
+            "landing_destination": "refs/heads/staging",
+            "queue_name": "queue-1",
+            "blob_namespace": "blob-1",
+            "supervisor_id": "supervisor-1",
+            "charter_id": "charter-1",
+            "epic_id": "epic-1",
+            "child_landing": "refs/heads/child",
+            "service_registration_id": "runtime-2"
+          }
+        ],
+        "saved_permission": {
+          "readable": true,
+          "present": true,
+          "permission_id": "permission-1",
+          "state": "active",
+          "initiative_id": "initiative-1",
+          "item_key": "item-A",
+          "plan_digest": "plan-1",
+          "operation_id": "operation-1",
+          "graph_revision": 4,
+          "grant_version": 2,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "expires_epoch_s": 100,
+          "allowed_endpoints": [
+            "staging-api"
+          ],
+          "allowed_repos": [
+            "acme-org/widget-service"
+          ],
+          "allowed_landing_destinations": [
+            "refs/heads/staging"
+          ],
+          "approved_areas": [
+            "api"
+          ],
+          "max_replacements": 3,
+          "allowed_queues": [
+            "queue-1"
+          ],
+          "allowed_blobs": [
+            "blob-1"
+          ],
+          "allowed_supervisors": [
+            "supervisor-1"
+          ],
+          "allowed_charters": [
+            "charter-1"
+          ],
+          "allowed_epics": [
+            "epic-1"
+          ],
+          "allowed_child_landings": [
+            "refs/heads/child"
+          ]
+        },
+        "service": {
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "endpoint": "staging-api",
+          "repository": "acme-org/widget-service",
+          "landing_destination": "refs/heads/staging",
+          "registration_id": "runtime-2",
+          "service_id": "caretaker-service",
+          "queue_name": "queue-1",
+          "blob_namespace": "blob-1",
+          "supervisor_id": "supervisor-1",
+          "charter_id": "charter-1",
+          "epic_id": "epic-other",
+          "child_landing": "refs/heads/child"
+        },
+        "request_key": "request-1",
+        "now_epoch_s": 10,
+        "expected_permission_id": "permission-1",
+        "expected_grant_version": 2,
+        "saved_lease": {
+          "readable": true,
+          "present": true,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "expires_epoch_s": 100,
+          "service_registration_id": "runtime-2"
+        },
+        "caretaker_registration_id": "rid-2"
+      },
+      "expected": {
+        "decision": "refused",
+        "generation": 0,
+        "registration_id": "",
+        "status": "",
+        "error_code": "request_key_content_conflict"
+      }
+    },
+    {
+      "id": "replacement_replay_after_current_marked_replaced",
+      "method": "exec.caretaker_replacement_step",
+      "params": {
+        "enabled": true,
+        "replacement_count": 1,
+        "current_generation": 2,
+        "observed_generation": 2,
+        "live": true,
+        "successor": {
+          "source_event": "event-1",
+          "current_generation": 2,
+          "successor_generation": 3,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "charter_key": "charter-1",
+          "request_key": "replace-event-1",
+          "initiative_id": "initiative-1",
+          "item_key": "item-A",
+          "plan_digest": "plan-1",
+          "operation_id": "operation-1",
+          "graph_revision": 4,
+          "approved_areas": [
+            "api"
+          ],
+          "permission_id": "permission-1",
+          "grant_version": 2,
+          "service_id": "caretaker-service",
+          "holder_id": "holder-2",
+          "endpoint": "staging-api",
+          "repository": "acme-org/widget-service",
+          "landing_destination": "refs/heads/staging",
+          "registration_id": "caretaker-successor-39",
+          "queue_name": "queue-1",
+          "blob_namespace": "blob-1",
+          "supervisor_id": "supervisor-1",
+          "charter_id": "charter-1",
+          "epic_id": "epic-1",
+          "child_landing": "refs/heads/child",
+          "replacement_count": 1,
+          "service_registration_id": "runtime-2"
+        },
+        "health_action": "surface_dead",
+        "replacement_trigger": true,
+        "facts_readable": true,
+        "reconciled": true,
+        "saved_permission": {
+          "readable": true,
+          "present": true,
+          "permission_id": "permission-1",
+          "state": "active",
+          "initiative_id": "initiative-1",
+          "item_key": "item-A",
+          "plan_digest": "plan-1",
+          "operation_id": "operation-1",
+          "graph_revision": 4,
+          "grant_version": 2,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "expires_epoch_s": 100,
+          "allowed_endpoints": [
+            "staging-api"
+          ],
+          "allowed_repos": [
+            "acme-org/widget-service"
+          ],
+          "allowed_landing_destinations": [
+            "refs/heads/staging"
+          ],
+          "approved_areas": [
+            "api"
+          ],
+          "max_replacements": 3,
+          "allowed_queues": [
+            "queue-1"
+          ],
+          "allowed_blobs": [
+            "blob-1"
+          ],
+          "allowed_supervisors": [
+            "supervisor-1"
+          ],
+          "allowed_charters": [
+            "charter-1"
+          ],
+          "allowed_epics": [
+            "epic-1"
+          ],
+          "allowed_child_landings": [
+            "refs/heads/child"
+          ]
+        },
+        "record_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "requested_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "charter_key": "charter-1",
+        "source_event": "event-1",
+        "runtime_identity": "caretaker-successor-39",
+        "service": {
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "endpoint": "staging-api",
+          "repository": "acme-org/widget-service",
+          "landing_destination": "refs/heads/staging",
+          "registration_id": "runtime-2",
+          "service_id": "caretaker-service",
+          "queue_name": "queue-1",
+          "blob_namespace": "blob-1",
+          "supervisor_id": "supervisor-1",
+          "charter_id": "charter-1",
+          "epic_id": "epic-1",
+          "child_landing": "refs/heads/child"
+        },
+        "now_epoch_s": 10,
+        "saved_lease": {
+          "readable": true,
+          "present": true,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "expires_epoch_s": 100,
+          "service_registration_id": "runtime-2"
+        },
+        "identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "expected_permission_id": "permission-1",
+        "expected_grant_version": 2,
+        "initiative_id": "initiative-1",
+        "item_key": "item-A",
+        "plan_digest": "plan-1",
+        "operation_id": "operation-1",
+        "graph_revision": 4,
+        "approved_areas": [
+          "api"
+        ],
+        "request_key": "replace-event-1",
+        "current_registration_id": "caretaker-current-39",
+        "replaced_registration_ids": [
+          "caretaker-current-39"
+        ],
+        "caretaker_registration_history": [
+          "caretaker-current-39"
+        ]
+      },
+      "expected": {
+        "decision": "replayed",
+        "source_event": "",
+        "generation": 3,
+        "count": 1,
+        "tenant": "",
+        "environment": "",
+        "repo": "",
+        "charter_key": "",
+        "error_code": "",
+        "registration_id": "caretaker-successor-39"
+      }
+    },
+    {
+      "id": "replacement_new_spawn_after_current_marked_replaced",
+      "method": "exec.caretaker_replacement_step",
+      "params": {
+        "enabled": true,
+        "replacement_count": 1,
+        "current_generation": 2,
+        "observed_generation": 2,
+        "live": true,
+        "successor": null,
+        "health_action": "surface_dead",
+        "replacement_trigger": true,
+        "facts_readable": true,
+        "reconciled": true,
+        "saved_permission": {
+          "readable": true,
+          "present": true,
+          "permission_id": "permission-1",
+          "state": "active",
+          "initiative_id": "initiative-1",
+          "item_key": "item-A",
+          "plan_digest": "plan-1",
+          "operation_id": "operation-1",
+          "graph_revision": 4,
+          "grant_version": 2,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "expires_epoch_s": 100,
+          "allowed_endpoints": [
+            "staging-api"
+          ],
+          "allowed_repos": [
+            "acme-org/widget-service"
+          ],
+          "allowed_landing_destinations": [
+            "refs/heads/staging"
+          ],
+          "approved_areas": [
+            "api"
+          ],
+          "max_replacements": 3,
+          "allowed_queues": [
+            "queue-1"
+          ],
+          "allowed_blobs": [
+            "blob-1"
+          ],
+          "allowed_supervisors": [
+            "supervisor-1"
+          ],
+          "allowed_charters": [
+            "charter-1"
+          ],
+          "allowed_epics": [
+            "epic-1"
+          ],
+          "allowed_child_landings": [
+            "refs/heads/child"
+          ]
+        },
+        "record_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "requested_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "charter_key": "charter-1",
+        "source_event": "event-1",
+        "runtime_identity": "caretaker-successor-29",
+        "service": {
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "endpoint": "staging-api",
+          "repository": "acme-org/widget-service",
+          "landing_destination": "refs/heads/staging",
+          "registration_id": "runtime-2",
+          "service_id": "caretaker-service",
+          "queue_name": "queue-1",
+          "blob_namespace": "blob-1",
+          "supervisor_id": "supervisor-1",
+          "charter_id": "charter-1",
+          "epic_id": "epic-1",
+          "child_landing": "refs/heads/child"
+        },
+        "now_epoch_s": 10,
+        "saved_lease": {
+          "readable": true,
+          "present": true,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "expires_epoch_s": 100,
+          "service_registration_id": "runtime-2"
+        },
+        "identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "expected_permission_id": "permission-1",
+        "expected_grant_version": 2,
+        "initiative_id": "initiative-1",
+        "item_key": "item-A",
+        "plan_digest": "plan-1",
+        "operation_id": "operation-1",
+        "graph_revision": 4,
+        "approved_areas": [
+          "api"
+        ],
+        "request_key": "replace-event-1",
+        "current_registration_id": "caretaker-current-29",
+        "replaced_registration_ids": [
+          "caretaker-current-29"
+        ],
+        "caretaker_registration_history": [
+          "caretaker-current-29"
+        ]
+      },
+      "expected": {
+        "decision": "refused",
+        "source_event": "",
+        "generation": 0,
+        "count": 0,
+        "tenant": "",
+        "environment": "",
+        "repo": "",
+        "charter_key": "",
+        "error_code": "malformed_replacement",
+        "registration_id": ""
+      }
+    },
+    {
+      "id": "launch_live_saved_area_empty_refused",
+      "method": "exec.caretaker_launch_step",
+      "params": {
+        "role": "repo",
+        "identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "grant_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "key": "acme-org/widget-service",
+        "initiative_id": "initiative-1",
+        "item_key": "item-A",
+        "plan_digest": "plan-1",
+        "operation_id": "operation-1",
+        "graph_revision": 4,
+        "approved_areas": [
+          "api"
+        ],
+        "charter": {
+          "objective": "ship",
+          "key_results": [
+            "open"
+          ],
+          "readable": true
+        },
+        "facts_readable": true,
+        "registry": [
+          {
+            "role": "repo",
+            "identity": {
+              "tenant": "acme",
+              "environment": "staging",
+              "repo": "acme-org/widget-service"
+            },
+            "initiative_id": "initiative-1",
+            "item_key": "item-A",
+            "plan_digest": "plan-1",
+            "operation_id": "operation-1",
+            "graph_revision": 4,
+            "approved_areas": [],
+            "registration_id": "rid-2",
+            "generation": 2,
+            "status": "live",
+            "request_key": "different-request",
+            "charter": {
+              "objective": "ship",
+              "key_results": [
+                "open"
+              ],
+              "readable": true
+            },
+            "permission_id": "permission-1",
+            "grant_version": 2,
+            "service_id": "caretaker-service",
+            "holder_id": "holder-2",
+            "endpoint": "staging-api",
+            "repository": "acme-org/widget-service",
+            "landing_destination": "refs/heads/staging",
+            "queue_name": "queue-1",
+            "blob_namespace": "blob-1",
+            "supervisor_id": "supervisor-1",
+            "charter_id": "charter-1",
+            "epic_id": "epic-1",
+            "child_landing": "refs/heads/child",
+            "service_registration_id": "runtime-2"
+          }
+        ],
+        "saved_permission": {
+          "readable": true,
+          "present": true,
+          "permission_id": "permission-1",
+          "state": "active",
+          "initiative_id": "initiative-1",
+          "item_key": "item-A",
+          "plan_digest": "plan-1",
+          "operation_id": "operation-1",
+          "graph_revision": 4,
+          "grant_version": 2,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "expires_epoch_s": 100,
+          "allowed_endpoints": [
+            "staging-api"
+          ],
+          "allowed_repos": [
+            "acme-org/widget-service"
+          ],
+          "allowed_landing_destinations": [
+            "refs/heads/staging"
+          ],
+          "approved_areas": [
+            "api"
+          ],
+          "max_replacements": 3,
+          "allowed_queues": [
+            "queue-1"
+          ],
+          "allowed_blobs": [
+            "blob-1"
+          ],
+          "allowed_supervisors": [
+            "supervisor-1"
+          ],
+          "allowed_charters": [
+            "charter-1"
+          ],
+          "allowed_epics": [
+            "epic-1"
+          ],
+          "allowed_child_landings": [
+            "refs/heads/child"
+          ]
+        },
+        "service": {
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "endpoint": "staging-api",
+          "repository": "acme-org/widget-service",
+          "landing_destination": "refs/heads/staging",
+          "registration_id": "runtime-2",
+          "service_id": "caretaker-service",
+          "queue_name": "queue-1",
+          "blob_namespace": "blob-1",
+          "supervisor_id": "supervisor-1",
+          "charter_id": "charter-1",
+          "epic_id": "epic-1",
+          "child_landing": "refs/heads/child"
+        },
+        "request_key": "request-1",
+        "now_epoch_s": 10,
+        "expected_permission_id": "permission-1",
+        "expected_grant_version": 2,
+        "saved_lease": {
+          "readable": true,
+          "present": true,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "expires_epoch_s": 100,
+          "service_registration_id": "runtime-2"
+        },
+        "caretaker_registration_id": "rid-2"
+      },
+      "expected": {
+        "decision": "refused",
+        "generation": 0,
+        "registration_id": "",
+        "status": "",
+        "error_code": "registry_integrity_failure"
+      }
+    },
+    {
+      "id": "launch_live_saved_area_trailing_refused",
+      "method": "exec.caretaker_launch_step",
+      "params": {
+        "role": "repo",
+        "identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "grant_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "key": "acme-org/widget-service",
+        "initiative_id": "initiative-1",
+        "item_key": "item-A",
+        "plan_digest": "plan-1",
+        "operation_id": "operation-1",
+        "graph_revision": 4,
+        "approved_areas": [
+          "api"
+        ],
+        "charter": {
+          "objective": "ship",
+          "key_results": [
+            "open"
+          ],
+          "readable": true
+        },
+        "facts_readable": true,
+        "registry": [
+          {
+            "role": "repo",
+            "identity": {
+              "tenant": "acme",
+              "environment": "staging",
+              "repo": "acme-org/widget-service"
+            },
+            "initiative_id": "initiative-1",
+            "item_key": "item-A",
+            "plan_digest": "plan-1",
+            "operation_id": "operation-1",
+            "graph_revision": 4,
+            "approved_areas": [
+              "api/"
+            ],
+            "registration_id": "rid-2",
+            "generation": 2,
+            "status": "live",
+            "request_key": "different-request",
+            "charter": {
+              "objective": "ship",
+              "key_results": [
+                "open"
+              ],
+              "readable": true
+            },
+            "permission_id": "permission-1",
+            "grant_version": 2,
+            "service_id": "caretaker-service",
+            "holder_id": "holder-2",
+            "endpoint": "staging-api",
+            "repository": "acme-org/widget-service",
+            "landing_destination": "refs/heads/staging",
+            "queue_name": "queue-1",
+            "blob_namespace": "blob-1",
+            "supervisor_id": "supervisor-1",
+            "charter_id": "charter-1",
+            "epic_id": "epic-1",
+            "child_landing": "refs/heads/child",
+            "service_registration_id": "runtime-2"
+          }
+        ],
+        "saved_permission": {
+          "readable": true,
+          "present": true,
+          "permission_id": "permission-1",
+          "state": "active",
+          "initiative_id": "initiative-1",
+          "item_key": "item-A",
+          "plan_digest": "plan-1",
+          "operation_id": "operation-1",
+          "graph_revision": 4,
+          "grant_version": 2,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "expires_epoch_s": 100,
+          "allowed_endpoints": [
+            "staging-api"
+          ],
+          "allowed_repos": [
+            "acme-org/widget-service"
+          ],
+          "allowed_landing_destinations": [
+            "refs/heads/staging"
+          ],
+          "approved_areas": [
+            "api"
+          ],
+          "max_replacements": 3,
+          "allowed_queues": [
+            "queue-1"
+          ],
+          "allowed_blobs": [
+            "blob-1"
+          ],
+          "allowed_supervisors": [
+            "supervisor-1"
+          ],
+          "allowed_charters": [
+            "charter-1"
+          ],
+          "allowed_epics": [
+            "epic-1"
+          ],
+          "allowed_child_landings": [
+            "refs/heads/child"
+          ]
+        },
+        "service": {
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "endpoint": "staging-api",
+          "repository": "acme-org/widget-service",
+          "landing_destination": "refs/heads/staging",
+          "registration_id": "runtime-2",
+          "service_id": "caretaker-service",
+          "queue_name": "queue-1",
+          "blob_namespace": "blob-1",
+          "supervisor_id": "supervisor-1",
+          "charter_id": "charter-1",
+          "epic_id": "epic-1",
+          "child_landing": "refs/heads/child"
+        },
+        "request_key": "request-1",
+        "now_epoch_s": 10,
+        "expected_permission_id": "permission-1",
+        "expected_grant_version": 2,
+        "saved_lease": {
+          "readable": true,
+          "present": true,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "expires_epoch_s": 100,
+          "service_registration_id": "runtime-2"
+        },
+        "caretaker_registration_id": "rid-2"
+      },
+      "expected": {
+        "decision": "refused",
+        "generation": 0,
+        "registration_id": "",
+        "status": "",
+        "error_code": "registry_integrity_failure"
+      }
+    },
+    {
+      "id": "launch_live_saved_area_traversal_refused",
+      "method": "exec.caretaker_launch_step",
+      "params": {
+        "role": "repo",
+        "identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "grant_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "key": "acme-org/widget-service",
+        "initiative_id": "initiative-1",
+        "item_key": "item-A",
+        "plan_digest": "plan-1",
+        "operation_id": "operation-1",
+        "graph_revision": 4,
+        "approved_areas": [
+          "api"
+        ],
+        "charter": {
+          "objective": "ship",
+          "key_results": [
+            "open"
+          ],
+          "readable": true
+        },
+        "facts_readable": true,
+        "registry": [
+          {
+            "role": "repo",
+            "identity": {
+              "tenant": "acme",
+              "environment": "staging",
+              "repo": "acme-org/widget-service"
+            },
+            "initiative_id": "initiative-1",
+            "item_key": "item-A",
+            "plan_digest": "plan-1",
+            "operation_id": "operation-1",
+            "graph_revision": 4,
+            "approved_areas": [
+              "api/../secret"
+            ],
+            "registration_id": "rid-2",
+            "generation": 2,
+            "status": "live",
+            "request_key": "different-request",
+            "charter": {
+              "objective": "ship",
+              "key_results": [
+                "open"
+              ],
+              "readable": true
+            },
+            "permission_id": "permission-1",
+            "grant_version": 2,
+            "service_id": "caretaker-service",
+            "holder_id": "holder-2",
+            "endpoint": "staging-api",
+            "repository": "acme-org/widget-service",
+            "landing_destination": "refs/heads/staging",
+            "queue_name": "queue-1",
+            "blob_namespace": "blob-1",
+            "supervisor_id": "supervisor-1",
+            "charter_id": "charter-1",
+            "epic_id": "epic-1",
+            "child_landing": "refs/heads/child",
+            "service_registration_id": "runtime-2"
+          }
+        ],
+        "saved_permission": {
+          "readable": true,
+          "present": true,
+          "permission_id": "permission-1",
+          "state": "active",
+          "initiative_id": "initiative-1",
+          "item_key": "item-A",
+          "plan_digest": "plan-1",
+          "operation_id": "operation-1",
+          "graph_revision": 4,
+          "grant_version": 2,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "expires_epoch_s": 100,
+          "allowed_endpoints": [
+            "staging-api"
+          ],
+          "allowed_repos": [
+            "acme-org/widget-service"
+          ],
+          "allowed_landing_destinations": [
+            "refs/heads/staging"
+          ],
+          "approved_areas": [
+            "api"
+          ],
+          "max_replacements": 3,
+          "allowed_queues": [
+            "queue-1"
+          ],
+          "allowed_blobs": [
+            "blob-1"
+          ],
+          "allowed_supervisors": [
+            "supervisor-1"
+          ],
+          "allowed_charters": [
+            "charter-1"
+          ],
+          "allowed_epics": [
+            "epic-1"
+          ],
+          "allowed_child_landings": [
+            "refs/heads/child"
+          ]
+        },
+        "service": {
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "endpoint": "staging-api",
+          "repository": "acme-org/widget-service",
+          "landing_destination": "refs/heads/staging",
+          "registration_id": "runtime-2",
+          "service_id": "caretaker-service",
+          "queue_name": "queue-1",
+          "blob_namespace": "blob-1",
+          "supervisor_id": "supervisor-1",
+          "charter_id": "charter-1",
+          "epic_id": "epic-1",
+          "child_landing": "refs/heads/child"
+        },
+        "request_key": "request-1",
+        "now_epoch_s": 10,
+        "expected_permission_id": "permission-1",
+        "expected_grant_version": 2,
+        "saved_lease": {
+          "readable": true,
+          "present": true,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "expires_epoch_s": 100,
+          "service_registration_id": "runtime-2"
+        },
+        "caretaker_registration_id": "rid-2"
+      },
+      "expected": {
+        "decision": "refused",
+        "generation": 0,
+        "registration_id": "",
+        "status": "",
+        "error_code": "registry_integrity_failure"
+      }
+    },
+    {
+      "id": "launch_replay_malformed_current_permission_areas",
+      "method": "exec.caretaker_launch_step",
+      "params": {
+        "role": "repo",
+        "identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "grant_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "key": "acme-org/widget-service",
+        "initiative_id": "initiative-1",
+        "item_key": "item-A",
+        "plan_digest": "plan-1",
+        "operation_id": "operation-1",
+        "graph_revision": 4,
+        "approved_areas": [
+          "api"
+        ],
+        "charter": {
+          "objective": "ship",
+          "key_results": [
+            "open"
+          ],
+          "readable": true
+        },
+        "facts_readable": true,
+        "registry": [
+          {
+            "role": "repo",
+            "identity": {
+              "tenant": "acme",
+              "environment": "staging",
+              "repo": "acme-org/widget-service"
+            },
+            "initiative_id": "initiative-1",
+            "item_key": "item-A",
+            "plan_digest": "plan-1",
+            "operation_id": "operation-1",
+            "graph_revision": 4,
+            "approved_areas": [
+              "api"
+            ],
+            "registration_id": "rid-2",
+            "generation": 2,
+            "status": "live",
+            "request_key": "request-1",
+            "charter": {
+              "objective": "ship",
+              "key_results": [
+                "open"
+              ],
+              "readable": true
+            },
+            "permission_id": "permission-1",
+            "grant_version": 2,
+            "service_id": "caretaker-service",
+            "holder_id": "holder-2",
+            "endpoint": "staging-api",
+            "repository": "acme-org/widget-service",
+            "landing_destination": "refs/heads/staging",
+            "queue_name": "queue-1",
+            "blob_namespace": "blob-1",
+            "supervisor_id": "supervisor-1",
+            "charter_id": "charter-1",
+            "epic_id": "epic-1",
+            "child_landing": "refs/heads/child",
+            "service_registration_id": "runtime-2"
+          }
+        ],
+        "saved_permission": {
+          "readable": true,
+          "present": true,
+          "permission_id": "permission-1",
+          "state": "active",
+          "initiative_id": "initiative-1",
+          "item_key": "item-A",
+          "plan_digest": "plan-1",
+          "operation_id": "operation-1",
+          "graph_revision": 4,
+          "grant_version": 2,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "expires_epoch_s": 100,
+          "allowed_endpoints": [
+            "staging-api"
+          ],
+          "allowed_repos": [
+            "acme-org/widget-service"
+          ],
+          "allowed_landing_destinations": [
+            "refs/heads/staging"
+          ],
+          "approved_areas": [
+            "api/"
+          ],
+          "max_replacements": 3,
+          "allowed_queues": [
+            "queue-1"
+          ],
+          "allowed_blobs": [
+            "blob-1"
+          ],
+          "allowed_supervisors": [
+            "supervisor-1"
+          ],
+          "allowed_charters": [
+            "charter-1"
+          ],
+          "allowed_epics": [
+            "epic-1"
+          ],
+          "allowed_child_landings": [
+            "refs/heads/child"
+          ]
+        },
+        "service": {
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "endpoint": "staging-api",
+          "repository": "acme-org/widget-service",
+          "landing_destination": "refs/heads/staging",
+          "registration_id": "runtime-2",
+          "service_id": "caretaker-service",
+          "queue_name": "queue-1",
+          "blob_namespace": "blob-1",
+          "supervisor_id": "supervisor-1",
+          "charter_id": "charter-1",
+          "epic_id": "epic-1",
+          "child_landing": "refs/heads/child"
+        },
+        "request_key": "request-1",
+        "now_epoch_s": 10,
+        "expected_permission_id": "permission-1",
+        "expected_grant_version": 2,
+        "saved_lease": {
+          "readable": true,
+          "present": true,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "expires_epoch_s": 100,
+          "service_registration_id": "runtime-2"
+        },
+        "caretaker_registration_id": "rid-2"
+      },
+      "expected": {
+        "decision": "replayed",
+        "generation": 2,
+        "registration_id": "rid-2",
+        "status": "live",
+        "error_code": ""
+      }
+    },
+    {
+      "id": "launch_new_malformed_current_permission_areas_refused",
+      "method": "exec.caretaker_launch_step",
+      "params": {
+        "role": "repo",
+        "identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "grant_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "key": "acme-org/widget-service",
+        "initiative_id": "initiative-1",
+        "item_key": "item-A",
+        "plan_digest": "plan-1",
+        "operation_id": "operation-1",
+        "graph_revision": 4,
+        "approved_areas": [
+          "api"
+        ],
+        "charter": {
+          "objective": "ship",
+          "key_results": [
+            "open"
+          ],
+          "readable": true
+        },
+        "facts_readable": true,
+        "registry": [],
+        "saved_permission": {
+          "readable": true,
+          "present": true,
+          "permission_id": "permission-1",
+          "state": "active",
+          "initiative_id": "initiative-1",
+          "item_key": "item-A",
+          "plan_digest": "plan-1",
+          "operation_id": "operation-1",
+          "graph_revision": 4,
+          "grant_version": 2,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "expires_epoch_s": 100,
+          "allowed_endpoints": [
+            "staging-api"
+          ],
+          "allowed_repos": [
+            "acme-org/widget-service"
+          ],
+          "allowed_landing_destinations": [
+            "refs/heads/staging"
+          ],
+          "approved_areas": [
+            "api/"
+          ],
+          "max_replacements": 3,
+          "allowed_queues": [
+            "queue-1"
+          ],
+          "allowed_blobs": [
+            "blob-1"
+          ],
+          "allowed_supervisors": [
+            "supervisor-1"
+          ],
+          "allowed_charters": [
+            "charter-1"
+          ],
+          "allowed_epics": [
+            "epic-1"
+          ],
+          "allowed_child_landings": [
+            "refs/heads/child"
+          ]
+        },
+        "service": {
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "endpoint": "staging-api",
+          "repository": "acme-org/widget-service",
+          "landing_destination": "refs/heads/staging",
+          "registration_id": "runtime-2",
+          "service_id": "caretaker-service",
+          "queue_name": "queue-1",
+          "blob_namespace": "blob-1",
+          "supervisor_id": "supervisor-1",
+          "charter_id": "charter-1",
+          "epic_id": "epic-1",
+          "child_landing": "refs/heads/child"
+        },
+        "request_key": "request-1",
+        "now_epoch_s": 10,
+        "expected_permission_id": "permission-1",
+        "expected_grant_version": 2,
+        "saved_lease": {
+          "readable": true,
+          "present": true,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "expires_epoch_s": 100,
+          "service_registration_id": "runtime-2"
+        },
+        "caretaker_registration_id": "caretaker-launch-1"
+      },
+      "expected": {
+        "decision": "refused",
+        "generation": 0,
+        "registration_id": "",
+        "status": "",
+        "error_code": "malformed_launch"
+      }
+    },
+    {
+      "id": "replacement_replay_malformed_current_permission_areas",
+      "method": "exec.caretaker_replacement_step",
+      "params": {
+        "enabled": true,
+        "replacement_count": 1,
+        "current_generation": 2,
+        "observed_generation": 2,
+        "live": true,
+        "successor": {
+          "source_event": "event-1",
+          "current_generation": 2,
+          "successor_generation": 3,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "charter_key": "charter-1",
+          "request_key": "replace-event-1",
+          "initiative_id": "initiative-1",
+          "item_key": "item-A",
+          "plan_digest": "plan-1",
+          "operation_id": "operation-1",
+          "graph_revision": 4,
+          "approved_areas": [
+            "api"
+          ],
+          "permission_id": "permission-1",
+          "grant_version": 2,
+          "service_id": "caretaker-service",
+          "holder_id": "holder-2",
+          "endpoint": "staging-api",
+          "repository": "acme-org/widget-service",
+          "landing_destination": "refs/heads/staging",
+          "registration_id": "caretaker-successor-39",
+          "queue_name": "queue-1",
+          "blob_namespace": "blob-1",
+          "supervisor_id": "supervisor-1",
+          "charter_id": "charter-1",
+          "epic_id": "epic-1",
+          "child_landing": "refs/heads/child",
+          "replacement_count": 1,
+          "service_registration_id": "runtime-2"
+        },
+        "health_action": "surface_dead",
+        "replacement_trigger": true,
+        "facts_readable": true,
+        "reconciled": true,
+        "saved_permission": {
+          "readable": true,
+          "present": true,
+          "permission_id": "permission-1",
+          "state": "active",
+          "initiative_id": "initiative-1",
+          "item_key": "item-A",
+          "plan_digest": "plan-1",
+          "operation_id": "operation-1",
+          "graph_revision": 4,
+          "grant_version": 2,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "expires_epoch_s": 100,
+          "allowed_endpoints": [
+            "staging-api"
+          ],
+          "allowed_repos": [
+            "acme-org/widget-service"
+          ],
+          "allowed_landing_destinations": [
+            "refs/heads/staging"
+          ],
+          "approved_areas": [
+            "api/"
+          ],
+          "max_replacements": 3,
+          "allowed_queues": [
+            "queue-1"
+          ],
+          "allowed_blobs": [
+            "blob-1"
+          ],
+          "allowed_supervisors": [
+            "supervisor-1"
+          ],
+          "allowed_charters": [
+            "charter-1"
+          ],
+          "allowed_epics": [
+            "epic-1"
+          ],
+          "allowed_child_landings": [
+            "refs/heads/child"
+          ]
+        },
+        "record_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "requested_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "charter_key": "charter-1",
+        "source_event": "event-1",
+        "runtime_identity": "caretaker-successor-39",
+        "service": {
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "endpoint": "staging-api",
+          "repository": "acme-org/widget-service",
+          "landing_destination": "refs/heads/staging",
+          "registration_id": "runtime-2",
+          "service_id": "caretaker-service",
+          "queue_name": "queue-1",
+          "blob_namespace": "blob-1",
+          "supervisor_id": "supervisor-1",
+          "charter_id": "charter-1",
+          "epic_id": "epic-1",
+          "child_landing": "refs/heads/child"
+        },
+        "now_epoch_s": 10,
+        "saved_lease": {
+          "readable": true,
+          "present": true,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "expires_epoch_s": 100,
+          "service_registration_id": "runtime-2"
+        },
+        "identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "expected_permission_id": "permission-1",
+        "expected_grant_version": 2,
+        "initiative_id": "initiative-1",
+        "item_key": "item-A",
+        "plan_digest": "plan-1",
+        "operation_id": "operation-1",
+        "graph_revision": 4,
+        "approved_areas": [
+          "api"
+        ],
+        "request_key": "replace-event-1",
+        "current_registration_id": "caretaker-current-39",
+        "replaced_registration_ids": [],
+        "caretaker_registration_history": [
+          "caretaker-current-39"
+        ]
+      },
+      "expected": {
+        "decision": "replayed",
+        "source_event": "",
+        "generation": 3,
+        "count": 1,
+        "tenant": "",
+        "environment": "",
+        "repo": "",
+        "charter_key": "",
+        "error_code": "",
+        "registration_id": "caretaker-successor-39"
+      }
+    },
+    {
+      "id": "replacement_new_malformed_current_permission_areas_refused",
+      "method": "exec.caretaker_replacement_step",
+      "params": {
+        "enabled": true,
+        "replacement_count": 1,
+        "current_generation": 2,
+        "observed_generation": 2,
+        "live": true,
+        "successor": null,
+        "health_action": "surface_dead",
+        "replacement_trigger": true,
+        "facts_readable": true,
+        "reconciled": true,
+        "saved_permission": {
+          "readable": true,
+          "present": true,
+          "permission_id": "permission-1",
+          "state": "active",
+          "initiative_id": "initiative-1",
+          "item_key": "item-A",
+          "plan_digest": "plan-1",
+          "operation_id": "operation-1",
+          "graph_revision": 4,
+          "grant_version": 2,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "expires_epoch_s": 100,
+          "allowed_endpoints": [
+            "staging-api"
+          ],
+          "allowed_repos": [
+            "acme-org/widget-service"
+          ],
+          "allowed_landing_destinations": [
+            "refs/heads/staging"
+          ],
+          "approved_areas": [
+            "api/"
+          ],
+          "max_replacements": 3,
+          "allowed_queues": [
+            "queue-1"
+          ],
+          "allowed_blobs": [
+            "blob-1"
+          ],
+          "allowed_supervisors": [
+            "supervisor-1"
+          ],
+          "allowed_charters": [
+            "charter-1"
+          ],
+          "allowed_epics": [
+            "epic-1"
+          ],
+          "allowed_child_landings": [
+            "refs/heads/child"
+          ]
+        },
+        "record_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "requested_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "charter_key": "charter-1",
+        "source_event": "event-1",
+        "runtime_identity": "caretaker-successor-29",
+        "service": {
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "endpoint": "staging-api",
+          "repository": "acme-org/widget-service",
+          "landing_destination": "refs/heads/staging",
+          "registration_id": "runtime-2",
+          "service_id": "caretaker-service",
+          "queue_name": "queue-1",
+          "blob_namespace": "blob-1",
+          "supervisor_id": "supervisor-1",
+          "charter_id": "charter-1",
+          "epic_id": "epic-1",
+          "child_landing": "refs/heads/child"
+        },
+        "now_epoch_s": 10,
+        "saved_lease": {
+          "readable": true,
+          "present": true,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "expires_epoch_s": 100,
+          "service_registration_id": "runtime-2"
+        },
+        "identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "expected_permission_id": "permission-1",
+        "expected_grant_version": 2,
+        "initiative_id": "initiative-1",
+        "item_key": "item-A",
+        "plan_digest": "plan-1",
+        "operation_id": "operation-1",
+        "graph_revision": 4,
+        "approved_areas": [
+          "api"
+        ],
+        "request_key": "replace-event-1",
+        "current_registration_id": "caretaker-current-29",
+        "replaced_registration_ids": [],
+        "caretaker_registration_history": [
+          "caretaker-current-29"
+        ]
+      },
+      "expected": {
+        "decision": "refused",
+        "source_event": "",
+        "generation": 0,
+        "count": 0,
+        "tenant": "",
+        "environment": "",
+        "repo": "",
+        "charter_key": "",
+        "error_code": "malformed_replacement",
+        "registration_id": ""
+      }
+    },
+    {
+      "id": "launch_empty_epic_exact_replay",
+      "method": "exec.caretaker_launch_step",
+      "params": {
+        "role": "repo",
+        "identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "grant_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "key": "acme-org/widget-service",
+        "initiative_id": "initiative-1",
+        "item_key": "item-A",
+        "plan_digest": "plan-1",
+        "operation_id": "operation-1",
+        "graph_revision": 4,
+        "approved_areas": [
+          "api"
+        ],
+        "charter": {
+          "objective": "ship",
+          "key_results": [
+            "open"
+          ],
+          "readable": true
+        },
+        "facts_readable": true,
+        "registry": [
+          {
+            "role": "repo",
+            "identity": {
+              "tenant": "acme",
+              "environment": "staging",
+              "repo": "acme-org/widget-service"
+            },
+            "initiative_id": "initiative-1",
+            "item_key": "item-A",
+            "plan_digest": "plan-1",
+            "operation_id": "operation-1",
+            "graph_revision": 4,
+            "approved_areas": [
+              "api"
+            ],
+            "registration_id": "rid-2",
+            "generation": 2,
+            "status": "live",
+            "request_key": "request-1",
+            "charter": {
+              "objective": "ship",
+              "key_results": [
+                "open"
+              ],
+              "readable": true
+            },
+            "permission_id": "permission-1",
+            "grant_version": 2,
+            "service_id": "caretaker-service",
+            "holder_id": "holder-2",
+            "endpoint": "staging-api",
+            "repository": "acme-org/widget-service",
+            "landing_destination": "refs/heads/staging",
+            "queue_name": "queue-1",
+            "blob_namespace": "blob-1",
+            "supervisor_id": "supervisor-1",
+            "charter_id": "charter-1",
+            "epic_id": "",
+            "child_landing": "refs/heads/child",
+            "service_registration_id": "runtime-2"
+          }
+        ],
+        "saved_permission": {
+          "readable": true,
+          "present": true,
+          "permission_id": "permission-1",
+          "state": "active",
+          "initiative_id": "initiative-1",
+          "item_key": "item-A",
+          "plan_digest": "plan-1",
+          "operation_id": "operation-1",
+          "graph_revision": 4,
+          "grant_version": 2,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "expires_epoch_s": 100,
+          "allowed_endpoints": [
+            "staging-api"
+          ],
+          "allowed_repos": [
+            "acme-org/widget-service"
+          ],
+          "allowed_landing_destinations": [
+            "refs/heads/staging"
+          ],
+          "approved_areas": [
+            "api"
+          ],
+          "max_replacements": 3,
+          "allowed_queues": [
+            "queue-1"
+          ],
+          "allowed_blobs": [
+            "blob-1"
+          ],
+          "allowed_supervisors": [
+            "supervisor-1"
+          ],
+          "allowed_charters": [
+            "charter-1"
+          ],
+          "allowed_epics": [
+            "epic-1"
+          ],
+          "allowed_child_landings": [
+            "refs/heads/child"
+          ]
+        },
+        "service": {
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "endpoint": "staging-api",
+          "repository": "acme-org/widget-service",
+          "landing_destination": "refs/heads/staging",
+          "registration_id": "runtime-2",
+          "service_id": "caretaker-service",
+          "queue_name": "queue-1",
+          "blob_namespace": "blob-1",
+          "supervisor_id": "supervisor-1",
+          "charter_id": "charter-1",
+          "epic_id": "",
+          "child_landing": "refs/heads/child"
+        },
+        "request_key": "request-1",
+        "now_epoch_s": 10,
+        "expected_permission_id": "permission-1",
+        "expected_grant_version": 2,
+        "saved_lease": {
+          "readable": true,
+          "present": true,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "expires_epoch_s": 100,
+          "service_registration_id": "runtime-2"
+        },
+        "caretaker_registration_id": "rid-2"
+      },
+      "expected": {
+        "decision": "replayed",
+        "generation": 2,
+        "registration_id": "rid-2",
+        "status": "live",
+        "error_code": ""
+      }
+    },
+    {
+      "id": "launch_empty_epic_replay_changed_epic_conflicts",
+      "method": "exec.caretaker_launch_step",
+      "params": {
+        "role": "repo",
+        "identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "grant_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "key": "acme-org/widget-service",
+        "initiative_id": "initiative-1",
+        "item_key": "item-A",
+        "plan_digest": "plan-1",
+        "operation_id": "operation-1",
+        "graph_revision": 4,
+        "approved_areas": [
+          "api"
+        ],
+        "charter": {
+          "objective": "ship",
+          "key_results": [
+            "open"
+          ],
+          "readable": true
+        },
+        "facts_readable": true,
+        "registry": [
+          {
+            "role": "repo",
+            "identity": {
+              "tenant": "acme",
+              "environment": "staging",
+              "repo": "acme-org/widget-service"
+            },
+            "initiative_id": "initiative-1",
+            "item_key": "item-A",
+            "plan_digest": "plan-1",
+            "operation_id": "operation-1",
+            "graph_revision": 4,
+            "approved_areas": [
+              "api"
+            ],
+            "registration_id": "rid-2",
+            "generation": 2,
+            "status": "live",
+            "request_key": "request-1",
+            "charter": {
+              "objective": "ship",
+              "key_results": [
+                "open"
+              ],
+              "readable": true
+            },
+            "permission_id": "permission-1",
+            "grant_version": 2,
+            "service_id": "caretaker-service",
+            "holder_id": "holder-2",
+            "endpoint": "staging-api",
+            "repository": "acme-org/widget-service",
+            "landing_destination": "refs/heads/staging",
+            "queue_name": "queue-1",
+            "blob_namespace": "blob-1",
+            "supervisor_id": "supervisor-1",
+            "charter_id": "charter-1",
+            "epic_id": "",
+            "child_landing": "refs/heads/child",
+            "service_registration_id": "runtime-2"
+          }
+        ],
+        "saved_permission": {
+          "readable": true,
+          "present": true,
+          "permission_id": "permission-1",
+          "state": "active",
+          "initiative_id": "initiative-1",
+          "item_key": "item-A",
+          "plan_digest": "plan-1",
+          "operation_id": "operation-1",
+          "graph_revision": 4,
+          "grant_version": 2,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "expires_epoch_s": 100,
+          "allowed_endpoints": [
+            "staging-api"
+          ],
+          "allowed_repos": [
+            "acme-org/widget-service"
+          ],
+          "allowed_landing_destinations": [
+            "refs/heads/staging"
+          ],
+          "approved_areas": [
+            "api"
+          ],
+          "max_replacements": 3,
+          "allowed_queues": [
+            "queue-1"
+          ],
+          "allowed_blobs": [
+            "blob-1"
+          ],
+          "allowed_supervisors": [
+            "supervisor-1"
+          ],
+          "allowed_charters": [
+            "charter-1"
+          ],
+          "allowed_epics": [
+            "epic-1"
+          ],
+          "allowed_child_landings": [
+            "refs/heads/child"
+          ]
+        },
+        "service": {
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "endpoint": "staging-api",
+          "repository": "acme-org/widget-service",
+          "landing_destination": "refs/heads/staging",
+          "registration_id": "runtime-2",
+          "service_id": "caretaker-service",
+          "queue_name": "queue-1",
+          "blob_namespace": "blob-1",
+          "supervisor_id": "supervisor-1",
+          "charter_id": "charter-1",
+          "epic_id": "epic-1",
+          "child_landing": "refs/heads/child"
+        },
+        "request_key": "request-1",
+        "now_epoch_s": 10,
+        "expected_permission_id": "permission-1",
+        "expected_grant_version": 2,
+        "saved_lease": {
+          "readable": true,
+          "present": true,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "expires_epoch_s": 100,
+          "service_registration_id": "runtime-2"
+        },
+        "caretaker_registration_id": "rid-2"
+      },
+      "expected": {
+        "decision": "refused",
+        "generation": 0,
+        "registration_id": "",
+        "status": "",
+        "error_code": "request_key_content_conflict"
+      }
+    },
+    {
+      "id": "replacement_empty_epic_exact_replay",
+      "method": "exec.caretaker_replacement_step",
+      "params": {
+        "enabled": true,
+        "replacement_count": 1,
+        "current_generation": 2,
+        "observed_generation": 2,
+        "live": true,
+        "successor": {
+          "source_event": "event-1",
+          "current_generation": 2,
+          "successor_generation": 3,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "charter_key": "charter-1",
+          "request_key": "replace-event-1",
+          "initiative_id": "initiative-1",
+          "item_key": "item-A",
+          "plan_digest": "plan-1",
+          "operation_id": "operation-1",
+          "graph_revision": 4,
+          "approved_areas": [
+            "api"
+          ],
+          "permission_id": "permission-1",
+          "grant_version": 2,
+          "service_id": "caretaker-service",
+          "holder_id": "holder-2",
+          "endpoint": "staging-api",
+          "repository": "acme-org/widget-service",
+          "landing_destination": "refs/heads/staging",
+          "registration_id": "caretaker-successor-39",
+          "queue_name": "queue-1",
+          "blob_namespace": "blob-1",
+          "supervisor_id": "supervisor-1",
+          "charter_id": "charter-1",
+          "epic_id": "",
+          "child_landing": "refs/heads/child",
+          "replacement_count": 1,
+          "service_registration_id": "runtime-2"
+        },
+        "health_action": "surface_dead",
+        "replacement_trigger": true,
+        "facts_readable": true,
+        "reconciled": true,
+        "saved_permission": {
+          "readable": true,
+          "present": true,
+          "permission_id": "permission-1",
+          "state": "active",
+          "initiative_id": "initiative-1",
+          "item_key": "item-A",
+          "plan_digest": "plan-1",
+          "operation_id": "operation-1",
+          "graph_revision": 4,
+          "grant_version": 2,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "expires_epoch_s": 100,
+          "allowed_endpoints": [
+            "staging-api"
+          ],
+          "allowed_repos": [
+            "acme-org/widget-service"
+          ],
+          "allowed_landing_destinations": [
+            "refs/heads/staging"
+          ],
+          "approved_areas": [
+            "api"
+          ],
+          "max_replacements": 3,
+          "allowed_queues": [
+            "queue-1"
+          ],
+          "allowed_blobs": [
+            "blob-1"
+          ],
+          "allowed_supervisors": [
+            "supervisor-1"
+          ],
+          "allowed_charters": [
+            "charter-1"
+          ],
+          "allowed_epics": [
+            "epic-1"
+          ],
+          "allowed_child_landings": [
+            "refs/heads/child"
+          ]
+        },
+        "record_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "requested_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "charter_key": "charter-1",
+        "source_event": "event-1",
+        "runtime_identity": "caretaker-successor-39",
+        "service": {
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "endpoint": "staging-api",
+          "repository": "acme-org/widget-service",
+          "landing_destination": "refs/heads/staging",
+          "registration_id": "runtime-2",
+          "service_id": "caretaker-service",
+          "queue_name": "queue-1",
+          "blob_namespace": "blob-1",
+          "supervisor_id": "supervisor-1",
+          "charter_id": "charter-1",
+          "epic_id": "",
+          "child_landing": "refs/heads/child"
+        },
+        "now_epoch_s": 10,
+        "saved_lease": {
+          "readable": true,
+          "present": true,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "holder_id": "holder-2",
+          "holder_generation": 2,
+          "expires_epoch_s": 100,
+          "service_registration_id": "runtime-2"
+        },
+        "identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "expected_permission_id": "permission-1",
+        "expected_grant_version": 2,
+        "initiative_id": "initiative-1",
+        "item_key": "item-A",
+        "plan_digest": "plan-1",
+        "operation_id": "operation-1",
+        "graph_revision": 4,
+        "approved_areas": [
+          "api"
+        ],
+        "request_key": "replace-event-1",
+        "current_registration_id": "caretaker-current-39",
+        "replaced_registration_ids": [],
+        "caretaker_registration_history": [
+          "caretaker-current-39"
+        ]
+      },
+      "expected": {
+        "decision": "replayed",
+        "source_event": "",
+        "generation": 3,
+        "count": 1,
+        "tenant": "",
+        "environment": "",
+        "repo": "",
+        "charter_key": "",
+        "error_code": "",
+        "registration_id": "caretaker-successor-39"
       }
     }
   ]

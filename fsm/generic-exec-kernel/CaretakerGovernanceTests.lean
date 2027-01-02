@@ -193,7 +193,7 @@ private def permissionWithoutEndpoint (p : SavedPermission) (b : PermissionBindi
   areasSubset b.approvedAreas p.approvedAreas && p.allowedRepos.contains b.repository &&
   p.allowedLandingDestinations.contains b.landingDestination && p.allowedQueues.contains b.queueName &&
   p.allowedBlobs.contains b.blobNamespace && p.allowedSupervisors.contains b.supervisorId &&
-  p.allowedCharters.contains b.charterId && p.allowedEpics.contains b.epicId &&
+  p.allowedCharters.contains b.charterId && (b.epicId.isEmpty || p.allowedEpics.contains b.epicId) &&
   p.allowedChildLandings.contains b.childLanding
 private def permissionWithoutRepo (p : SavedPermission) (b : PermissionBinding) : Bool :=
   p.readable && p.present && p.state == "active" && !p.permissionId.isEmpty &&
@@ -204,7 +204,7 @@ private def permissionWithoutRepo (p : SavedPermission) (b : PermissionBinding) 
   p.allowedEndpoints.contains b.endpoint && p.allowedLandingDestinations.contains b.landingDestination &&
   p.allowedQueues.contains b.queueName && p.allowedBlobs.contains b.blobNamespace &&
   p.allowedSupervisors.contains b.supervisorId && p.allowedCharters.contains b.charterId &&
-  p.allowedEpics.contains b.epicId && p.allowedChildLandings.contains b.childLanding
+  (b.epicId.isEmpty || p.allowedEpics.contains b.epicId) && p.allowedChildLandings.contains b.childLanding
 private def permissionWithoutDestination (p : SavedPermission) (b : PermissionBinding) : Bool :=
   p.readable && p.present && p.state == "active" && !p.permissionId.isEmpty &&
   p.permissionId == b.expectedPermissionId && p.grantVersion > 0 && p.grantVersion == b.expectedGrantVersion &&
@@ -214,7 +214,7 @@ private def permissionWithoutDestination (p : SavedPermission) (b : PermissionBi
   p.allowedEndpoints.contains b.endpoint && p.allowedRepos.contains b.repository &&
   p.allowedQueues.contains b.queueName && p.allowedBlobs.contains b.blobNamespace &&
   p.allowedSupervisors.contains b.supervisorId && p.allowedCharters.contains b.charterId &&
-  p.allowedEpics.contains b.epicId && p.allowedChildLandings.contains b.childLanding
+  (b.epicId.isEmpty || p.allowedEpics.contains b.epicId) && p.allowedChildLandings.contains b.childLanding
 
 private def isolateWithPermission (valid : SavedPermission → PermissionBinding → Bool)
     (x : EnvironmentIsolationInput) : IsolationDecision :=
@@ -280,12 +280,14 @@ private def renewedLaunch := { launch with
 private theorem lease_survives_independent_grant_renewal :
     decideCaretakerLaunch renewedLaunch = .launched 1 "caretaker-1" := by native_decide
 
-private theorem canonical_paths_and_epic_are_required :
+private theorem canonical_paths_are_required_and_epic_is_optional :
     pathCanonical "cmd/floor-controller" = true ∧ pathPrefix "cmd" "cmdline" = false ∧
     pathCanonical "cmd/../internal" = false ∧ pathCanonical "../cmd" = false ∧
     pathCanonical "cmd/.." = false ∧ pathCanonical "/cmd" = false ∧
     decideCaretakerLaunch { launch with service := { service with epicId := "" } } =
-      .refused "malformed_launch" := by native_decide
+      .launched 1 launch.caretakerRegistrationId ∧
+    decideCaretakerLaunch { launch with service := { service with epicId := "epic-other" } } =
+      .refused "permission_refused" := by native_decide
 
 private theorem replay_binds_all_resources :
     let changed := { oldLive with queueName := "queue-other" }
@@ -315,6 +317,77 @@ private def successorExact := { replacement with successor := some successor, re
 private theorem one_successor_and_saved_count_are_exact :
     decideCaretakerReplacement successorDifferentKey = .refused "successor_already_exists" ∧
     decideCaretakerReplacement successorExact = .replayed 3 7 replacement.runtimeIdentity := by native_decide
+
+private theorem B1_empty_epic_launch_and_replacement_are_valid :
+    decideCaretakerLaunch { launch with service := { service with epicId := "" } } =
+      .launched 1 "caretaker-1" ∧
+    decideCaretakerReplacement { replacement with service := { service with epicId := "" } } =
+      .spawn "event-1" 3 2 ident "charter-1" "caretaker-3" := by native_decide
+
+private theorem B2_generation_slot_ignores_revision_content :
+    let changedPlan := { successorExact with planDigest := "plan-2" }
+    let changedOperation := { successorExact with operationId := "operation-2" }
+    let changedRevision := { successorExact with graphRevision := 5 }
+    decideCaretakerReplacement changedPlan = .refused "successor_already_exists" ∧
+    decideCaretakerReplacement changedOperation = .refused "successor_already_exists" ∧
+    decideCaretakerReplacement changedRevision = .refused "successor_already_exists" := by native_decide
+
+private theorem B3_holder_takeover_preserves_exact_launch_and_replacement_replay :
+    let takeoverService := { service with holderId := "holder-10", holderGeneration := 10, registrationId := "runtime-10" }
+    let takeoverLease := { lease with holderId := "holder-10", holderGeneration := 10, serviceRegistrationId := "runtime-10" }
+    decideCaretakerLaunch { launch with registry := [oldLive], service := takeoverService, savedLease := takeoverLease } =
+      .replayed 1 "caretaker-1" .live ∧
+    decideCaretakerReplacement { successorExact with service := takeoverService, savedLease := takeoverLease } =
+      .replayed 3 7 "caretaker-3" ∧
+    decideCaretakerLaunch { launch with registry := [oldLive], service := { service with serviceId := "other" } } =
+      .refused "request_key_content_conflict" := by native_decide
+
+private theorem B4_launch_request_key_matrix_conflicts_before_new_action :
+    let saved := [oldLive]
+    decideCaretakerLaunch { launch with registry := saved, role := .lane, key := ident.repo ++ "#" ++ launch.itemKey } =
+      .refused "request_key_content_conflict" ∧
+    decideCaretakerLaunch { launch with registry := saved, initiativeId := "initiative-2" } =
+      .refused "request_key_content_conflict" ∧
+    decideCaretakerLaunch { launch with registry := saved, itemKey := "item-B" } =
+      .refused "request_key_content_conflict" ∧
+    decideCaretakerLaunch { launch with registry := saved, graphRevision := 5 } =
+      .refused "request_key_content_conflict" ∧
+    decideCaretakerLaunch { launch with registry := saved, planDigest := "plan-2" } =
+      .refused "request_key_content_conflict" ∧
+    decideCaretakerLaunch { launch with registry := saved, operationId := "operation-2" } =
+      .refused "request_key_content_conflict" ∧
+    decideCaretakerLaunch { launch with registry := saved, expectedPermissionId := "permission-2" } =
+      .refused "request_key_content_conflict" ∧
+    decideCaretakerLaunch { launch with registry := saved, grantIdentity := { ident with repo := "acme-org/other" } } =
+      .refused "request_key_content_conflict" := by native_decide
+
+private theorem B5_replaced_current_replays_but_cannot_spawn :
+    let replay := { successorExact with replacedRegistrationIds := [replacement.currentRegistrationId] }
+    let fresh := { replacement with replacedRegistrationIds := [replacement.currentRegistrationId] }
+    decideCaretakerReplacement replay = .replayed 3 7 replacement.runtimeIdentity ∧
+    decideCaretakerReplacement fresh = .refused "malformed_replacement" := by native_decide
+
+private theorem B6_live_malformed_saved_areas_fail_closed :
+    let empty := { oldLive with approvedAreas := [], requestKey := "other" }
+    let trailing := { oldLive with approvedAreas := ["cmd/"], requestKey := "other" }
+    let traversal := { oldLive with approvedAreas := ["cmd/../secret"], requestKey := "other" }
+    decideCaretakerLaunch { launch with requestKey := "new", registry := [empty] } =
+      .refused "registry_integrity_failure" ∧
+    decideCaretakerLaunch { launch with requestKey := "new", registry := [trailing] } =
+      .refused "registry_integrity_failure" ∧
+    decideCaretakerLaunch { launch with requestKey := "new", registry := [traversal] } =
+      .refused "registry_integrity_failure" := by native_decide
+
+private theorem B7_exact_replay_precedes_current_permission_area_shape :
+    let malformedPermission := { permission with approvedAreas := ["cmd/"] }
+    decideCaretakerLaunch { launch with registry := [oldLive], savedPermission := malformedPermission } =
+      .replayed 1 "caretaker-1" .live ∧
+    decideCaretakerLaunch { launch with savedPermission := malformedPermission } =
+      .refused "malformed_launch" ∧
+    decideCaretakerReplacement { successorExact with savedPermission := malformedPermission } =
+      .replayed 3 7 "caretaker-3" ∧
+    decideCaretakerReplacement { replacement with savedPermission := malformedPermission } =
+      .refused "malformed_replacement" := by native_decide
 
 private theorem isolation_binds_saved_caretaker_generation_and_registration :
     decideEnvironmentIsolation { isolation with savedCaretakerGeneration := 3 } =

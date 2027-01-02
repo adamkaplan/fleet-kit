@@ -113,6 +113,15 @@ def main() -> int:
     assert_nested_refuses(launch, "exec.caretaker_launch_step", ["saved_permission"], permission_fields)
     assert_nested_refuses(launch, "exec.caretaker_launch_step", ["saved_lease"], lease_fields)
     assert_nested_refuses(launch, "exec.caretaker_launch_step", ["service"], service_fields)
+    empty_epic = copy.deepcopy(launch)
+    empty_epic["service"]["epic_id"] = ""
+    request = {"jsonrpc": "2.0", "id": 1,
+               "method": "exec.caretaker_launch_step", "params": empty_epic}
+    run = subprocess.run([str(BIN)], input=json.dumps(request) + "\n", text=True,
+                         capture_output=True, check=True)
+    response = json.loads(run.stdout)
+    assert response.get("result", {}).get("decision") == "launched", \
+        "required epic_id field rejected an otherwise valid empty epic"
     assert_nested_refuses(launch, "exec.caretaker_launch_step", ["saved_permission", "identity"],
                           ["tenant", "environment", "repo"])
     assert_nested_refuses(launch, "exec.caretaker_launch_step", ["saved_lease", "identity"],
