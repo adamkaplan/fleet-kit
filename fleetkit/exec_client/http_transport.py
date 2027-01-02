@@ -891,7 +891,7 @@ class ExecHttpClient:
                 domain_key, spec_sha, commission_check, refusal_meta=refusal_meta
             )
         else:
-            pre = self.store.try_begin_submit(domain_key, spec_sha)
+            pre = self.store.try_begin_submit(domain_key, spec_sha, submission_meta=refusal_meta)
         if pre["action"] != "allow_initial_submit":
             return {
                 "decision": pre,

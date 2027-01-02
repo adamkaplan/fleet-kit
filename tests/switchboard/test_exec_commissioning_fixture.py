@@ -184,6 +184,8 @@ def _valid_raw_facts(**overrides) -> dict:
 class TestExecCommissioningFixture(Base):
     def setUp(self):
         super().setUp()
+        old_umask = os.umask(0o077)
+        self.addCleanup(os.umask, old_umask)
         self.cw = sb.load_module("cloud_worker").bind(vars(sb))
         self.cf = self.cw.cloud_floor
         self._td = tempfile.TemporaryDirectory(prefix="comm-fix-")
@@ -5065,8 +5067,8 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
             "launch_meta": {"worker": "w-bind-lag", "idempotency_key": idem, "exec_role": "caretaker"},
         }}}), encoding="utf-8")
         (st / "exec-submissions.json").write_text(json.dumps({"entries": {domain: {
-            "state": "admitted", "spec_sha256": spec_sha, "work_id": "", "idempotency_key": "",
-            "owner": "owner-1", "supervisor_id": "sup-bind", "worker": "w-bind-lag",
+            "state": "admitted", "spec_sha256": spec_sha, "work_id": "", "idempotency_key": idem,
+            "owner": "owner-1", "supervisor_id": "sup-bind", "environment": "production", "worker": "w-bind-lag",
         }}}), encoding="utf-8")
         observation = {"lookup_status": "admitted", "status": "admitted", "work_id": wid, "error_code": ""}
         transport = types.SimpleNamespace(lookup_by_idempotency_key=lambda _key: None)
@@ -5174,6 +5176,197 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
         self.assertEqual(len(saves), 1)
         self.assertEqual(self.cw.load_record(state, "w-cancel-owned")["exec_cancel_state"], "cancelled")
         self.assertEqual(self.cw.load_record(state, "w-cancel-owned")["exec_cancel_stale_reason"], "active")
+
+def test_unsatisfied_observed_landed_sha_is_durable_and_conflict_fenced(self):
+        """Observed commit evidence survives retries independently of objective proof."""
+        st = Path(self._td.name) / "observed-land-durable"
+        (st / "cloud").mkdir(parents=True)
+        idem = "c-observed-land-0001"
+        wid = "wrk_observed_land_0001"
+        sha = "a" * 40
+        rec = {
+            "worker": "w-observed-land", "runtime_id": "floor/w-observed-land",
+            "backend": "floor", "work_id": wid, "exec_idempotency_key": idem,
+            "exec_owner": "owner-1", "exec_supervisor_id": "sup-observed-land",
+            "exec_environment": "production",
+        }
+        self.cw.save_record(st, dict(rec))
+        kwargs = {
+            "work_id": wid, "idempotency_key": idem, "status": "done",
+            "result_id": "res-observed-land", "ended_at_epoch": 2000000000,
+            "proof_requirement": "landed_commit", "proof_satisfied": False,
+        }
+        self.assertTrue(self.cf._close_cloud_record_from_result(
+            st, rec["worker"], landed_sha=sha, **kwargs,
+        ))
+        committed = json.loads((st / "cloud" / (rec["worker"] + ".json")).read_text(encoding="utf-8"))
+        self.assertEqual(committed["exec_result_landed_sha"], sha)
+        self.assertFalse(committed["exec_result_proof_satisfied"])
+        first_bytes = (st / "cloud" / (rec["worker"] + ".json")).read_bytes()
+
+        self.assertTrue(self.cf._close_cloud_record_from_result(
+            st, rec["worker"], landed_sha="", **kwargs,
+        ))
+        self.assertEqual((st / "cloud" / (rec["worker"] + ".json")).read_bytes(), first_bytes)
+        for refused in ("b" * 40, "g" * 40, "f" * 129):
+            self.assertFalse(self.cf._close_cloud_record_from_result(
+                st, rec["worker"], landed_sha=refused, **kwargs,
+            ))
+            self.assertEqual((st / "cloud" / (rec["worker"] + ".json")).read_bytes(), first_bytes)
+        self.assertEqual(self.cf._durable_observed_landed_sha(sha), sha)
+        self.assertEqual(self.cf._durable_observed_landed_sha("g" * 40), "")
+        self.assertEqual(self.cf._durable_observed_landed_sha("f" * 129), "")
+
+    def test_admission_observation_requires_complete_exact_identity_before_store_step(self):
+        """A queued row advances only after every exact record/store/lookup fact is proven."""
+        st = Path(self._td.name) / "admission-exact-before-step"
+        (st / "cloud").mkdir(parents=True)
+        worker = "w-admission-exact"
+        idem = "c-admission-exact-0001"
+        wid = "wrk_admission_exact_0001"
+        spec_sha = "d" * 64
+        domain = "direct:7:owner-1:8:caller-1:%d:%s" % (len(idem), idem)
+        rec = {
+            "worker": worker, "runtime_id": "floor/" + worker, "backend": "floor",
+            "exec_owner": "owner-1", "exec_supervisor_id": "sup-admission",
+            "exec_environment": "production", "work_id": "",
+            "exec_idempotency_key": idem, "exec_domain_key": domain,
+            "exec_spec_sha256": spec_sha,
+        }
+        entry = {
+            "state": "transport_queued", "spec_sha256": spec_sha, "work_id": "",
+            "idempotency_key": idem, "owner": "owner-1", "worker": worker,
+            "supervisor_id": "sup-admission", "environment": "production",
+        }
+        lookup = {
+            "lookup_status": "admitted", "idempotency_key": idem, "work_id": wid,
+            "spec_sha256": spec_sha, "first_operation_id": "op-admission-1",
+            "last_operation_id": "op-admission-1", "state": "running", "error_code": "",
+        }
+
+        self.cw.save_record(st, dict(rec))
+        (st / "exec-spec-cache.json").write_text(json.dumps({"specs": {domain: {
+            "spec_sha256": spec_sha, "work_id": "",
+            "launch_meta": {"worker": worker, "idempotency_key": idem},
+        }}}), encoding="utf-8")
+        store_path = st / "exec-submissions.json"
+        store_path.write_text(json.dumps({"entries": {domain: dict(entry)}}), encoding="utf-8")
+
+        real_step = SubmissionStore.step
+        step_rows = []
+        def instrumented_step(store, *args, **kwargs):
+            step_rows.append((args, kwargs, store.get(args[0])))
+            return real_step(store, *args, **kwargs)
+
+        with mock.patch.object(SubmissionStore, "step", instrumented_step):
+            refusal = []
+            self.assertEqual(self.cf._persist_confirmed_exec_work_id(
+                st, worker, idem, wid, domain_key=domain, spec_sha256=spec_sha,
+                admitted_lookup=lookup, expected_record=rec, refusal_out=refusal,
+            ), wid)
+            self.assertEqual(refusal, [])
+            self.assertEqual(len(step_rows), 1)
+            bound = json.loads((st / "cloud" / (worker + ".json")).read_text(encoding="utf-8"))
+            self.assertEqual(bound["work_id"], wid)
+            first_record = (st / "cloud" / (worker + ".json")).read_bytes()
+            first_store = store_path.read_bytes()
+            self.assertEqual(self.cf._persist_confirmed_exec_work_id(
+                st, worker, idem, wid, domain_key=domain, spec_sha256=spec_sha,
+                admitted_lookup=lookup, expected_record=bound,
+            ), wid)
+            self.assertEqual(len(step_rows), 1)
+            self.assertEqual((st / "cloud" / (worker + ".json")).read_bytes(), first_record)
+            self.assertEqual(store_path.read_bytes(), first_store)
+
+        cases = (
+            ("lookup_status", "absent", "admission_lookup_status_mismatch"),
+            ("idempotency_key", "c-foreign", "admission_lookup_idempotency_mismatch"),
+            ("work_id", "wrk_foreign", "admission_lookup_work_id_mismatch"),
+            ("spec_sha256", "e" * 64, "admission_lookup_spec_mismatch"),
+            ("first_operation_id", "", "admission_lookup_source_mismatch"),
+        )
+        for field, wrong, expected_code in cases:
+            with self.subTest(source="lookup", field=field):
+                bad_path = Path(self._td.name) / ("admission-bad-lookup-" + field)
+                (bad_path / "cloud").mkdir(parents=True)
+                bad_rec = dict(rec, worker=worker + "-lookup")
+                bad_rec["runtime_id"] = "floor/" + bad_rec["worker"]
+                bad_domain = "direct:7:owner-1:8:caller-1:%d:%s" % (len(idem), idem)
+                bad_entry = dict(entry, worker=bad_rec["worker"])
+                self.cw.save_record(bad_path, bad_rec)
+                (bad_path / "exec-spec-cache.json").write_text(json.dumps({"specs": {bad_domain: {
+                    "spec_sha256": spec_sha, "work_id": "",
+                    "launch_meta": {"worker": bad_rec["worker"], "idempotency_key": idem},
+                }}}), encoding="utf-8")
+                bad_store = bad_path / "exec-submissions.json"
+                bad_store.write_text(json.dumps({"entries": {bad_domain: bad_entry}}), encoding="utf-8")
+                record_before = (bad_path / "cloud" / (bad_rec["worker"] + ".json")).read_bytes()
+                store_before = bad_store.read_bytes()
+                bad_lookup = dict(lookup, **{field: wrong})
+                refusal = []
+                with mock.patch.object(SubmissionStore, "step", side_effect=AssertionError("step called before identity proof")):
+                    self.assertEqual(self.cf._persist_confirmed_exec_work_id(
+                        bad_path, bad_rec["worker"], idem, wid, domain_key=bad_domain,
+                        spec_sha256=spec_sha, admitted_lookup=bad_lookup,
+                        expected_record=bad_rec, refusal_out=refusal,
+                    ), "")
+                self.assertEqual(refusal, [expected_code])
+                self.assertEqual((bad_path / "cloud" / (bad_rec["worker"] + ".json")).read_bytes(), record_before)
+                self.assertEqual(bad_store.read_bytes(), store_before)
+                self.assertTrue(self.cf._persist_admission_recovery_duty(bad_path, bad_rec, expected_code))
+                duty_values = json.loads((bad_path / "exec-admission-recovery-duties.json").read_text(encoding="utf-8"))["duties"].values()
+                self.assertEqual([x["error_code"] for x in duty_values], [expected_code])
+
+        for source, field, wrong, expected_code in (
+            ("record", "worker", "w-foreign", "worker_mismatch"),
+            ("record", "exec_idempotency_key", "c-foreign", "idempotency_key_mismatch"),
+            ("record", "exec_domain_key", domain + "-foreign", "domain_key_mismatch"),
+            ("record", "exec_spec_sha256", "e" * 64, "spec_digest_mismatch"),
+            ("record", "exec_owner", "owner-foreign", "owner_mismatch"),
+            ("record", "exec_supervisor_id", "sup-foreign", "supervisor_mismatch"),
+            ("record", "exec_environment", "staging", "environment_mismatch"),
+            ("record", "runtime_id", "floor/replaced", "runtime_generation_mismatch"),
+            ("store", "spec_sha256", "e" * 64, "stored_spec_digest_mismatch"),
+            ("store", "idempotency_key", "c-foreign", "stored_idempotency_key_mismatch"),
+            ("store", "owner", "owner-foreign", "stored_owner_mismatch"),
+            ("store", "worker", "w-foreign", "stored_worker_mismatch"),
+            ("store", "supervisor_id", "sup-foreign", "stored_supervisor_mismatch"),
+            ("store", "environment", "staging", "stored_environment_mismatch"),
+            ("store", "state", "indeterminate", "stored_submission_state_mismatch"),
+            ("store", "work_id", "wrk_foreign", "stored_work_id_state_mismatch"),
+        ):
+            with self.subTest(source=source, field=field):
+                bad_path = Path(self._td.name) / ("admission-bad-" + source + "-" + field)
+                (bad_path / "cloud").mkdir(parents=True)
+                bad_rec = dict(rec)
+                bad_entry = dict(entry)
+                if source == "record":
+                    bad_disk = dict(rec, **{field: wrong})
+                else:
+                    bad_disk = dict(rec)
+                    bad_entry[field] = wrong
+                if source == "record" and field == "worker":
+                    (bad_path / "cloud" / (worker + ".json")).write_text(json.dumps(bad_disk), encoding="utf-8")
+                else:
+                    self.cw.save_record(bad_path, bad_disk)
+                (bad_path / "exec-spec-cache.json").write_text(json.dumps({"specs": {domain: {
+                    "spec_sha256": spec_sha, "work_id": "",
+                    "launch_meta": {"worker": worker, "idempotency_key": idem},
+                }}}), encoding="utf-8")
+                bad_store = bad_path / "exec-submissions.json"
+                bad_store.write_text(json.dumps({"entries": {domain: bad_entry}}), encoding="utf-8")
+                record_before = (bad_path / "cloud" / (worker + ".json")).read_bytes()
+                store_before = bad_store.read_bytes()
+                refusal = []
+                with mock.patch.object(SubmissionStore, "step", side_effect=AssertionError("step called before identity proof")):
+                    self.assertEqual(self.cf._persist_confirmed_exec_work_id(
+                        bad_path, worker, idem, wid, domain_key=domain,
+                        spec_sha256=spec_sha, admitted_lookup=lookup,
+                        expected_record=bad_rec, refusal_out=refusal,
+                    ), "")
+                self.assertEqual(refusal, [expected_code])
+                self.assertEqual((bad_path / "cloud" / (worker + ".json")).read_bytes(), record_before)
+                self.assertEqual(bad_store.read_bytes(), store_before)
 
     def test_s6b_mandate_reconcile_uses_engine_intents_env_for_repo_with_queue_unset(self):
         """Regression (S6b / #614):
@@ -5701,12 +5894,13 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
         ev3 = hashlib.sha256(b"later-done").hexdigest()
         wid3 = "wrk_fedcba9876543210fedcba98"
         rid3 = compute_result_id(wid3, 3, "done", ev3)
+        later_landed = "d" * 40
         rcpt3 = {
             "schema": "workspec.result.v1", "result_id": rid3, "work_id": wid3, "operation_id": "op-3",
             "idempotency_key": "c-fu-3", "origin": "direct", "owner": "owner-1", "parent_work_id": "",
             "supervisor_id": "sup-fu", "supervisor_generation": 1, "seq": 3, "terminal_state": "done",
             "consumed": True, "client_label": "mnd-fu.v1", "resolved_rev": "b" * 40,
-            "proof": {"requirement": "turn_evidence", "satisfied": True, "evidence_sha256": ev3, "landed_sha": ""},
+            "proof": {"requirement": "landed_commit", "satisfied": False, "evidence_sha256": ev3, "landed_sha": later_landed},
             "artifacts": [], "error_code": "", "summary": "later job ok",
         }
         st = Path(self._td.name) / "fu-e2e"
@@ -5761,9 +5955,16 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
         self.assertIn(rid1, jdoc)
         self.assertIn(rid2, jdoc)
         self.assertIn(rid3, jdoc)
+        self.assertEqual(jdoc[rid3]["landed_sha"], later_landed)
+        self.assertFalse(jdoc[rid3]["proof_satisfied"])
         self.assertEqual(jdoc[rid1]["status"], "cancelled")
         self.assertEqual(jdoc[rid2]["resolves_result_id"], rid1)
         self.assertEqual(jdoc[rid2]["resolution_kind"], "late_observed_land")
+        self.assertEqual(jdoc[rid2]["landed_sha"], landed)
+        self.assertFalse(jdoc[rid2]["proof_satisfied"])
+        closed_followup = json.loads((st / "cloud" / "w-fu.json").read_text(encoding="utf-8"))
+        self.assertEqual(closed_followup["exec_result_landed_sha"], landed)
+        self.assertFalse(closed_followup["exec_result_proof_satisfied"])
         fu_notices = [t for _rcpt, t in notices if f"follow-up to {rid1}" in t]
         self.assertEqual(len(fu_notices), 1)
         self.assertIn(f"change is on the branch as {landed}", fu_notices[0])

@@ -520,7 +520,7 @@ class SubmissionStore:
     _MAX_PRUNE_PER_WRITE = 64
     _ENTRY_FIELDS = frozenset({
         "state", "spec_sha256", "work_id", "error_code", "owner", "supervisor_id",
-        "worker", "idempotency_key", "caller_fingerprint", "deadline_epoch_s",
+        "environment", "worker", "idempotency_key", "caller_fingerprint", "deadline_epoch_s",
         "settled_at_epoch_s", "settlement_ack", "settlement_kind", "tombstone",
         # Kept for bounded one-time readers of stores written by earlier releases.
         "valid_json_padding",
@@ -570,7 +570,7 @@ class SubmissionStore:
             key: entry[key]
             for key in (
                 "state", "spec_sha256", "work_id", "error_code", "owner", "supervisor_id",
-                "worker", "idempotency_key", "caller_fingerprint", "settled_at_epoch_s",
+                "environment", "worker", "idempotency_key", "caller_fingerprint", "settled_at_epoch_s",
                 "settlement_ack",
             )
             if key in entry
@@ -668,13 +668,16 @@ class SubmissionStore:
             self._save(doc, protect_key=domain_key)
             return dec
 
-    def try_begin_submit(self, domain_key: str, spec_sha256: str) -> dict:
-        """Atomically check `submit_retry` and transition `not_submitted -> transport_queued` under lock."""
+    def try_begin_submit(
+        self, domain_key: str, spec_sha256: str, *, submission_meta: dict | None = None
+    ) -> dict:
+        """Atomically check `submit_retry` and claim a fully identified queued submission."""
         with _file_lock(self.path):
             doc = self._load()
             pre = self._step_unlocked(doc, domain_key, spec_sha256, "submit_retry", incoming_spec_sha256=spec_sha256)
             if pre["action"] == "allow_initial_submit":
                 self._step_unlocked(doc, domain_key, spec_sha256, "queue_enqueued")
+                self._attach_refusal_meta(doc["entries"][domain_key], submission_meta)
             self._save(doc, protect_key=domain_key)
             return pre
 
@@ -688,6 +691,7 @@ class SubmissionStore:
         owner: str = "",
         worker: str = "",
         supervisor_id: str = "",
+        environment: str = "",
     ) -> dict:
         """Validate an exact admitted store bind without writing any byte."""
         wid = str(work_id or "").strip()
@@ -710,13 +714,13 @@ class SubmissionStore:
             stored_wid = str(entry.get("work_id") or "").strip()
             if stored_wid and stored_wid != wid:
                 return {"ok": False, "created": False, "refusal": "work_id_conflict"}
-            for field, wanted in (("owner", owner), ("worker", worker), ("supervisor_id", supervisor_id)):
+            for field, wanted in (("owner", owner), ("worker", worker), ("supervisor_id", supervisor_id), ("environment", environment)):
                 stored = str(entry.get(field) or "").strip()
                 if wanted and stored and stored != str(wanted).strip():
                     return {"ok": False, "created": False, "refusal": field + "_mismatch"}
             needs_meta = any(
                 str(wanted or "").strip() and not str(entry.get(field) or "").strip()
-                for field, wanted in (("owner", owner), ("worker", worker), ("supervisor_id", supervisor_id))
+                for field, wanted in (("owner", owner), ("worker", worker), ("supervisor_id", supervisor_id), ("environment", environment))
             )
             return {"ok": True, "created": not stored_wid or stored_idem != idem or needs_meta, "refusal": ""}
 
@@ -730,6 +734,7 @@ class SubmissionStore:
         owner: str = "",
         worker: str = "",
         supervisor_id: str = "",
+        environment: str = "",
     ) -> dict:
         """Idempotently bind one Lean-admitted store identity to an exact confirmed work ID."""
         wid = str(work_id or "").strip()
@@ -737,7 +742,7 @@ class SubmissionStore:
         sha = str(spec_sha256 or "").strip()
         preflight = self.check_confirmed_work_id(
             str(domain_key), sha, idem, wid,
-            owner=owner, worker=worker, supervisor_id=supervisor_id,
+            owner=owner, worker=worker, supervisor_id=supervisor_id, environment=environment,
         )
         if not preflight.get("ok"):
             return preflight
@@ -757,13 +762,13 @@ class SubmissionStore:
             if stored_wid and stored_wid != wid:
                 return {"ok": False, "created": False, "refusal": "work_id_conflict"}
             created = not stored_wid
-            for field, wanted in (("owner", owner), ("worker", worker), ("supervisor_id", supervisor_id)):
+            for field, wanted in (("owner", owner), ("worker", worker), ("supervisor_id", supervisor_id), ("environment", environment)):
                 stored = str(entry.get(field) or "").strip()
                 if wanted and stored and stored != str(wanted).strip():
                     return {"ok": False, "created": False, "refusal": field + "_mismatch"}
             needed_meta = any(
                 str(wanted or "").strip() and not str(entry.get(field) or "").strip()
-                for field, wanted in (("owner", owner), ("worker", worker), ("supervisor_id", supervisor_id))
+                for field, wanted in (("owner", owner), ("worker", worker), ("supervisor_id", supervisor_id), ("environment", environment))
             )
             if stored_wid == wid and stored_idem == idem and not needed_meta:
                 return {"ok": True, "created": False, "refusal": ""}
@@ -776,6 +781,8 @@ class SubmissionStore:
                 updated["worker"] = str(worker)
             if supervisor_id:
                 updated["supervisor_id"] = str(supervisor_id)
+            if environment:
+                updated["environment"] = str(environment)
             doc["entries"][str(domain_key)] = updated
             self._save(doc, protect_key=str(domain_key))
             return {"ok": True, "created": created, "refusal": ""}
@@ -816,7 +823,7 @@ class SubmissionStore:
     def _attach_refusal_meta(self, entry: dict, meta: dict | None) -> None:
         if not isinstance(meta, dict):
             return
-        for k in ("owner", "supervisor_id", "worker", "idempotency_key", "caller_fingerprint"):
+        for k in ("owner", "supervisor_id", "environment", "worker", "idempotency_key", "caller_fingerprint"):
             val = str(meta.get(k) or "").strip()
             if val and not entry.get(k):
                 entry[k] = val
@@ -915,6 +922,7 @@ class SubmissionStore:
                 self._save(doc, protect_key=domain_key)
                 return dec
             self._step_unlocked(doc, domain_key, spec_sha256, "queue_enqueued")
+            self._attach_refusal_meta(doc["entries"][domain_key], refusal_meta)
             self._save(doc, protect_key=domain_key)
             return pre
 
