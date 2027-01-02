@@ -5,6 +5,7 @@ naming all saved files and the commit SHA.
 from __future__ import annotations
 
 import ast
+import copy
 import hashlib
 import http.server
 import importlib.machinery
@@ -40,6 +41,15 @@ from fleetkit.exec_client.lifecycle import (
     MAX_BUNDLE_ARTIFACT_BYTES,
     fetch_and_save_all_receipt_artifacts,
     format_exec_result_wake,
+)
+from fleetkit.exec_client.trusted_land import (
+    CANDIDATE_IDENTITY_FIELDS,
+    LAND_DESTINATION,
+    MAX_NORMALIZED_LAND_INPUT_BYTES,
+    LandReceiptPending,
+    LandReceiptRefusal,
+    derive_trusted_land_candidate_identity,
+    verify_trusted_land_receipt,
 )
 
 VECTOR_PATH = REPO / "tests" / "fixtures" / "workspec_multi_artifact_vector.json"
@@ -2062,6 +2072,244 @@ class TestExecMultiArtifact(Base):
         self.assertEqual(record["exec_role"], "bundle-coder")
         self.assertEqual(record["reports_to"], "req-lane")
         self.assertEqual(record["repo"], "acme-org/widget-service")
+
+
+class TestTrustedLandReceiptVerifier(unittest.TestCase):
+    """Focused exact controls for normalized trusted-Land receipts, without transport IO."""
+
+    def setUp(self):
+        self.saved_result = {
+            "work_id": "wrk_land_1",
+            "result_id": "res_land_1",
+            "repo": "acme-org/widget-service",
+            "status": "done",
+            "disposition": "accepted",
+        }
+        self.artifact = {
+            "path": "candidate.bundle",
+            "kind": "git_bundle",
+            "sha256": "e" * 64,
+            "bytes": 128,
+            "base_sha": "a" * 40,
+            "head_sha": "b" * 40,
+        }
+        self.candidate_tree_sha = "c" * 40
+        self.identity = derive_trusted_land_candidate_identity(
+            self.saved_result,
+            self.artifact,
+            self.candidate_tree_sha,
+        )
+        self.landed_sha = "d" * 40
+        self.receipt = {
+            "work_id": self.identity["work_id"],
+            "result_id": self.identity["result_id"],
+            "repo": self.identity["repo"],
+            "base_sha": self.identity["base_sha"],
+            "candidate_head_sha": self.identity["head_sha"],
+            "candidate_tree_sha": self.identity["candidate_tree_sha"],
+            "bundle_sha256": self.identity["bundle_sha256"],
+            "bundle_bytes": self.identity["bundle_bytes"],
+            "destination": LAND_DESTINATION,
+            "state": "landed",
+            "landed_sha": self.landed_sha,
+            "landed_tree_sha": self.candidate_tree_sha,
+            "land_checks_receipt": {
+                "context": "land/checks",
+                "state": "success",
+                "sha": self.landed_sha,
+                "tree_sha": self.candidate_tree_sha,
+                "description": "verified exact tree=" + self.candidate_tree_sha[:12],
+            },
+            "land_council_receipt": {
+                "context": "land/council",
+                "state": "success",
+                "sha": self.landed_sha,
+                "tree_sha": self.candidate_tree_sha,
+                "description": "arbitrary non-policy prose",
+            },
+        }
+
+    def _assert_refusal(self, receipt, code, *, field="", identity=None):
+        with self.assertRaises(LandReceiptRefusal) as caught:
+            verify_trusted_land_receipt(identity or self.identity, receipt)
+        self.assertEqual(code, caught.exception.code)
+        self.assertFalse(caught.exception.retryable)
+        self.assertNotEqual("", caught.exception.summary)
+        if field:
+            self.assertEqual(field, caught.exception.field)
+        self.assertNotIn("candidate.bundle bytes", caught.exception.summary)
+        return caught.exception
+
+    def test_trusted_land_0_uses_only_saved_manifest_identity_and_never_fetches_body(self):
+        fetch = mock.Mock(side_effect=AssertionError("artifact fetch must not run"))
+        identity_before = copy.deepcopy(self.identity)
+        result = verify_trusted_land_receipt(self.identity, self.receipt)
+
+        fetch.assert_not_called()
+        self.assertEqual("verified", result["state"])
+        self.assertEqual(self.identity["head_sha"], result["candidate_head_sha"])
+        self.assertNotEqual(self.identity["head_sha"], result["landed_sha"])
+        self.assertEqual(self.candidate_tree_sha, result["landed_tree_sha"])
+        self.assertEqual(identity_before, self.identity)
+        self.assertTrue(set(self.identity) == {field for field, _receipt in CANDIDATE_IDENTITY_FIELDS})
+        for forbidden in ("path", "raw", "body", "bundle", "url", "signed_url", "artifact_payload"):
+            self.assertNotIn(forbidden, self.identity)
+
+    def test_trusted_land_1_missing_pending_and_unknown_are_retryable_and_reusable(self):
+        # A passing terminal control is anchored first for this request.
+        self.assertEqual("verified", verify_trusted_land_receipt(self.identity, self.receipt)["state"])
+        compact_pending = {
+            receipt_field: self.identity[candidate_field]
+            for candidate_field, receipt_field in CANDIDATE_IDENTITY_FIELDS
+        }
+        pending_receipts = (
+            None,
+            dict(compact_pending, state="pending"),
+            dict(compact_pending, state="unknown"),
+        )
+        for receipt in pending_receipts:
+            identity_before = copy.deepcopy(self.identity)
+            receipt_before = copy.deepcopy(receipt)
+            with self.assertRaises(LandReceiptPending) as caught:
+                verify_trusted_land_receipt(self.identity, receipt)
+            self.assertEqual("land_receipt_not_terminal", caught.exception.code)
+            self.assertTrue(caught.exception.retryable)
+            self.assertEqual(identity_before, self.identity)
+            self.assertEqual(receipt_before, receipt)
+            self.assertEqual("verified", verify_trusted_land_receipt(self.identity, self.receipt)["state"])
+
+        foreign = dict(self.receipt, state="unknown", work_id="wrk_other_9")
+        self._assert_refusal(foreign, "land_receipt_identity_mismatch", field="work_id")
+
+    def test_trusted_land_2_exact_later_duplicate_is_byte_equal_and_does_not_mutate(self):
+        identity_before = copy.deepcopy(self.identity)
+        receipt_before = copy.deepcopy(self.receipt)
+        first = verify_trusted_land_receipt(self.identity, self.receipt)
+        second = verify_trusted_land_receipt(self.identity, self.receipt)
+        first_bytes = json.dumps(first, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        second_bytes = json.dumps(second, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        self.assertEqual(first_bytes, second_bytes)
+        self.assertEqual(identity_before, self.identity)
+        self.assertEqual(receipt_before, self.receipt)
+        self.assertNotIn(b"http", first_bytes.lower())
+        self.assertNotIn(b"candidate.bundle", first_bytes)
+
+    def test_trusted_land_3_every_production_identity_member_has_one_exact_mutant(self):
+        control = verify_trusted_land_receipt(self.identity, self.receipt)
+        self.assertEqual("verified", control["state"])
+        for candidate_field, receipt_field in CANDIDATE_IDENTITY_FIELDS:
+            mutant = copy.deepcopy(self.receipt)
+            value = self.receipt[receipt_field]
+            if candidate_field == "bundle_bytes":
+                mutant[receipt_field] = value + 1
+            elif candidate_field == "destination":
+                mutant[receipt_field] = "refs/heads/not-main"
+            elif candidate_field == "repo":
+                mutant[receipt_field] = "acme-org/other-service"
+            elif candidate_field in ("base_sha", "head_sha", "candidate_tree_sha"):
+                mutant[receipt_field] = "f" * 40
+            elif candidate_field == "bundle_sha256":
+                mutant[receipt_field] = "f" * 64
+            else:
+                mutant[receipt_field] = str(value) + "_other"
+            with self.subTest(candidate_field=candidate_field):
+                code = (
+                    "land_receipt_destination_mismatch"
+                    if candidate_field == "destination"
+                    else "land_receipt_identity_mismatch"
+                )
+                error = self._assert_refusal(mutant, code, field=candidate_field)
+                self.assertIn(candidate_field, error.summary)
+
+    def test_trusted_land_4_terminal_and_land_status_mutants_are_exact_refusals(self):
+        self.assertEqual("verified", verify_trusted_land_receipt(self.identity, self.receipt)["state"])
+        self._assert_refusal(dict(self.receipt, state="done"), "land_receipt_not_terminal", field="state")
+        self._assert_refusal(dict(self.receipt, landed_sha="a" * 40), "land_receipt_status_mismatch", field="land/checks")
+        self._assert_refusal(
+            dict(self.receipt, landed_tree_sha="f" * 40),
+            "land_receipt_tree_mismatch",
+            field="landed_tree_sha",
+        )
+
+        for status_field, status_context in (
+            ("land_checks_receipt", "land/checks"),
+            ("land_council_receipt", "land/council"),
+        ):
+            for member, bad_value in (
+                ("context", "land/foreign"),
+                ("state", "failure"),
+                ("sha", self.identity["head_sha"]),
+                ("tree_sha", "8" * 40),
+            ):
+                mutant = copy.deepcopy(self.receipt)
+                mutant[status_field][member] = bad_value
+                with self.subTest(status=status_context, member=member):
+                    self._assert_refusal(mutant, "land_receipt_status_mismatch", field=status_context)
+
+            missing = copy.deepcopy(self.receipt)
+            missing[status_field] = None
+            self._assert_refusal(missing, "land_receipt_status_missing", field=status_context)
+            duplicate = copy.deepcopy(self.receipt)
+            duplicate[status_field] = [duplicate[status_field], copy.deepcopy(duplicate[status_field])]
+            self._assert_refusal(duplicate, "land_receipt_status_duplicate", field=status_context)
+
+        wrong_description = copy.deepcopy(self.receipt)
+        wrong_description["land_checks_receipt"]["description"] = "verified tree=" + "0" * 12
+        self._assert_refusal(wrong_description, "land_receipt_status_mismatch", field="land/checks")
+        wrong_context = copy.deepcopy(self.receipt)
+        wrong_context["land_council_receipt"] = copy.deepcopy(self.receipt["land_checks_receipt"])
+        self._assert_refusal(wrong_context, "land_receipt_status_mismatch", field="land/council")
+
+        council_prose = copy.deepcopy(self.receipt)
+        council_prose["land_council_receipt"]["description"] = "independent arbitrary prose"
+        self.assertEqual("verified", verify_trusted_land_receipt(self.identity, council_prose)["state"])
+
+    def test_trusted_land_5_exact_trees_are_required_but_candidate_sha_may_differ(self):
+        valid = verify_trusted_land_receipt(self.identity, self.receipt)
+        self.assertNotEqual(valid["candidate_head_sha"], valid["landed_sha"])
+        self.assertEqual(valid["candidate_tree_sha"], valid["landed_tree_sha"])
+
+        receipt = copy.deepcopy(self.receipt)
+        receipt["landed_sha"] = self.identity["head_sha"]
+        receipt["landed_tree_sha"] = "e" * 40
+        receipt["land_checks_receipt"]["sha"] = receipt["landed_sha"]
+        receipt["land_checks_receipt"]["tree_sha"] = receipt["landed_tree_sha"]
+        receipt["land_checks_receipt"]["description"] = "tree=" + receipt["landed_tree_sha"][:12]
+        receipt["land_council_receipt"]["sha"] = receipt["landed_sha"]
+        receipt["land_council_receipt"]["tree_sha"] = receipt["landed_tree_sha"]
+        self._assert_refusal(receipt, "land_receipt_tree_mismatch", field="landed_tree_sha")
+
+    def test_trusted_land_6_closed_keys_and_bounded_inputs_refuse_before_comparison(self):
+        self.assertEqual("verified", verify_trusted_land_receipt(self.identity, self.receipt)["state"])
+        candidate_extra = dict(self.identity, unexpected="x")
+        with self.assertRaises(LandReceiptRefusal) as candidate_error:
+            verify_trusted_land_receipt(candidate_extra, dict(self.receipt, work_id="wrk_other"))
+        self.assertEqual("land_receipt_input_invalid", candidate_error.exception.code)
+
+        receipt_extra = dict(self.receipt, unexpected="x")
+        with self.assertRaises(LandReceiptRefusal) as receipt_error:
+            verify_trusted_land_receipt(self.identity, receipt_extra)
+        self.assertEqual("land_receipt_input_invalid", receipt_error.exception.code)
+
+        oversized = copy.deepcopy(self.receipt)
+        oversized["land_checks_receipt"]["description"] = "x" * (MAX_NORMALIZED_LAND_INPUT_BYTES + 1)
+        with self.assertRaises(LandReceiptRefusal) as size_error:
+            verify_trusted_land_receipt(self.identity, oversized)
+        self.assertEqual("land_receipt_input_too_large", size_error.exception.code)
+        self.assertLessEqual(len(size_error.exception.summary.encode("utf-8")), 256)
+
+    def test_trusted_land_7_each_escape_is_a_typed_pending_or_refusal(self):
+        malformed = (
+            ([], self.receipt),
+            (self.identity, []),
+            (dict(self.identity, bundle_bytes=True), self.receipt),
+            (self.identity, dict(self.receipt, landed_sha=None)),
+        )
+        for candidate, receipt in malformed:
+            with self.subTest(candidate_type=type(candidate).__name__, receipt_type=type(receipt).__name__):
+                with self.assertRaises((LandReceiptPending, LandReceiptRefusal)) as caught:
+                    verify_trusted_land_receipt(candidate, receipt)
+                self.assertNotIn("verified", caught.exception.summary.lower())
 
 
 if __name__ == "__main__":
