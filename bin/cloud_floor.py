@@ -635,6 +635,19 @@ def _verify_exec_kernel(binary=None, expected_sha256=None, require_pin=None):
 AGENT_MODES = ("research-assistant", "orchestrator", "caretaker")
 COMMISSION_FACTS_PROVIDER = None   # test-only trusted module dependency (None in production; never set via CLI or env)
 
+# The one production table for complete approved-order membership. It drives creation,
+# canonical hashing, exact cache comparison order, and bounded record validation.
+_APPROVED_ORDER_FIELDS = (
+    "delegated_child_inputs",
+    "launch_control",
+    "source_binding",
+    "role_grant",
+    "environment_grant",
+    "canonical_spec",
+    "approved_commission_request",
+)
+
+
 def _raw_caller_fingerprint(repo, branch, base, role_name, brief, preview, hard_s, *, issue=None, reports_to="", deliver_bundle=False):
     """SHA-256 fast negative-path hint; never positive proof of an existing launch identity."""
     payload = {
@@ -684,7 +697,7 @@ def _approved_order(
     role_grant.pop("description", None)
     target_env, target_tenant = _resolve_target_floor_env_and_tenant(env_of())
     delegation_supported = (env_of().get("CW_FLOOR_DELEGATION_SUPPORTED") or "").strip().lower() in ("1", "true", "yes")
-    return {
+    members = {
         "delegated_child_inputs": _canonical_delegated_inputs(args),
         "canonical_spec": _canonical_spec_order(spec),
         "role_grant": role_grant,
@@ -712,6 +725,61 @@ def _approved_order(
             approved_commission_request, sort_keys=True, separators=(",", ":"), ensure_ascii=False
         )) if isinstance(approved_commission_request, dict) else None,
     }
+    return {field: members[field] for field in _APPROVED_ORDER_FIELDS}
+
+
+def _canonical_order_member_sha256(value):
+    encoded = json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _approved_order_sha256_map(approved_order):
+    """Hash every and only every required top-level approved-order member."""
+    if not isinstance(approved_order, dict):
+        raise ValueError("approved order is not an object")
+    missing = [field for field in _APPROVED_ORDER_FIELDS if field not in approved_order]
+    extra = sorted(set(approved_order) - set(_APPROVED_ORDER_FIELDS))
+    if missing or extra:
+        raise ValueError("approved order members are incomplete")
+    return {
+        field: _canonical_order_member_sha256(approved_order[field])
+        for field in _APPROVED_ORDER_FIELDS
+    }
+
+
+def _approved_order_digest_refusal(idem_key, field):
+    raise D["Refusal"](
+        "refused: launch inputs changed for existing submission key %s (field=%s; spec_digest_mismatch); nothing was sent"
+        % (idem_key, field)
+    )
+
+
+def _validated_approved_order_sha256_map(saved_digests, idem_key):
+    """Refuse missing, extra, or malformed bounded record proof, naming its top-level field."""
+    if not isinstance(saved_digests, dict):
+        return _approved_order_digest_refusal(idem_key, _APPROVED_ORDER_FIELDS[0])
+    for field in _APPROVED_ORDER_FIELDS:
+        value = saved_digests.get(field)
+        if field not in saved_digests or not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+            return _approved_order_digest_refusal(idem_key, field)
+    extra = sorted(set(saved_digests) - set(_APPROVED_ORDER_FIELDS))
+    if extra:
+        return _approved_order_digest_refusal(idem_key, extra[0])
+    return dict(saved_digests)
+
+
+def _require_same_approved_order_digests(saved_digests, candidate_order, idem_key):
+    """Compare the bounded record proof field-by-field without accepting a subset fingerprint."""
+    actual = _validated_approved_order_sha256_map(saved_digests, idem_key)
+    try:
+        expected = _approved_order_sha256_map(candidate_order)
+    except (TypeError, ValueError):
+        return _approved_order_digest_refusal(idem_key, "canonical_spec")
+    for field in _APPROVED_ORDER_FIELDS:
+        if actual[field] != expected[field]:
+            return _approved_order_digest_refusal(idem_key, field)
 
 
 def _first_order_difference(saved, candidate, path=""):
@@ -719,7 +787,7 @@ def _first_order_difference(saved, candidate, path=""):
     if isinstance(saved, dict) and isinstance(candidate, dict):
         saved_keys = set(saved)
         candidate_keys = set(candidate)
-        preferred = ("delegated_child_inputs", "launch_control", "source_binding", "role_grant", "environment_grant", "canonical_spec") if not path else ()
+        preferred = _APPROVED_ORDER_FIELDS if not path else ()
         ordered = [key for key in preferred if key in saved_keys or key in candidate_keys]
         ordered.extend(sorted((saved_keys | candidate_keys) - set(ordered)))
         for key in ordered:
@@ -796,6 +864,54 @@ def _build_commission_check_params(spec, raw_facts, now_epoch_s):
         "selected_branch": str(target.get("branch") or ""),
         "selected_landing_destination": str(target.get("landing_destination") or ""),
     }
+
+def _build_mandate_commission_request(spec, raw_facts, captured_source, now_epoch_s, repo):
+    """Build the exact approved mandate request member from trusted current observations."""
+    mandate_facts = raw_facts.get("mandate")
+    mf = mandate_facts if isinstance(mandate_facts, dict) else {}
+    target_env, target_tenant = _resolve_target_floor_env_and_tenant(env_of())
+    auth = spec.get("authority") if isinstance(spec.get("authority"), dict) else {}
+    target = spec.get("target") if isinstance(spec.get("target"), dict) else {}
+    deleg = auth.get("delegation") if isinstance(auth.get("delegation"), dict) else {}
+    limits = spec.get("limits") if isinstance(spec.get("limits"), dict) else {}
+    brief_obj = spec.get("brief")
+    brief_bytes = (
+        int(brief_obj.get("bytes") or 0)
+        if isinstance(brief_obj, dict)
+        else len(str(brief_obj or "").encode("utf-8"))
+    )
+    params = {
+        "lookup": str(mf.get("lookup") or "absent"),
+        "events": list(mf.get("events") or []),
+        "mandate_id": str(mf.get("mandate_id") or ""),
+        "grant_version": int(mf.get("grant_version") or 0),
+        "commissioner_id": str(mf.get("commissioner_id") or ""),
+        "mode_chooser_id": str(mf.get("mode_chooser_id") or ""),
+        "action_held": bool(mf.get("action_held", False)),
+        "requested_goal_rev": str(mf.get("requested_goal_rev") or ""),
+        "requested_source_repo": captured_source["source_repo"],
+        "requested_source_issue": captured_source["source_issue"],
+        "requested_source_body_sha256": captured_source["source_body_sha256"],
+        "requested_snapshot_sha256": captured_source["snapshot_sha256"],
+        "requested_tenant_id": target_tenant,
+        "requested_environment": target_env,
+        "requested_repo": str(target.get("repo") or repo or ""),
+        "requested_source_ref": str(target.get("ref") or ""),
+        "requested_preview_access": str(auth.get("preview_access") or "none"),
+        "requested_egress_profile": str(auth.get("egress_profile") or "standard"),
+        "requested_github_api_access": str(auth.get("github_api_access") or "none"),
+        "requested_deadline_epoch_s": int(limits.get("deadline_epoch_s") or 0),
+        "requested_timeout_seconds": int(limits.get("timeout_seconds") or 0),
+        "requested_seats": int(limits.get("max_seats") or 1),
+        "requested_brief_bytes": brief_bytes,
+        "requested_deleg_depth": int(deleg.get("max_depth") or 0),
+        "requested_deleg_children": int(deleg.get("max_children") or 0),
+        "base": _build_commission_check_params(spec, raw_facts, int(now_epoch_s)),
+    }
+    if isinstance(deleg.get("child_ceiling"), dict):
+        params["child_ceiling"] = dict(deleg["child_ceiling"])
+    return json.loads(json.dumps(params, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
+
 
 def _role_skips_land(role):
     """True when a role writes to the repository without gated landing (`main_gated`/`branch_gated` + `landed_commit`)."""
@@ -1482,6 +1598,10 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
         if prior is not None and prior.get("state") in ("indeterminate", "transport_queued", "in_flight"):
             cached_meta = _cached_exec_launch_meta(state, domain_key)
             cached_approved_order = _cached_exec_approved_order(state, domain_key)
+            if not isinstance(cached_approved_order, dict):
+                raise D["Refusal"](
+                    "refused: pending launch cannot prove its complete approved order without exec-spec-cache.json (field=canonical_spec); nothing was sent"
+                )
             cached_issue_raw = cached_meta.get("mandate_issue")
             cached_issue = (
                 int(cached_issue_raw)
@@ -1539,7 +1659,7 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
                       "exec_owner": owner, "exec_supervisor_id": supervisor_id, "exec_environment": rec_env,
                       "exec_idempotency_key": idem_key, "exec_spec_sha256": reconcile_sha,
                       "exec_caller_fingerprint": caller_fp,
-                      **({"exec_approved_order": cached_approved_order} if cached_approved_order is not None else {}),
+                      "exec_approved_order_sha256": _approved_order_sha256_map(cached_approved_order),
                       "exec_deadline_epoch_s": rec_deadline, "exec_domain_key": domain_key,
                       **({"floor_queue_url": _rec_queue_url} if _rec_queue_url else {}),
                       **({"floor_blob_url": _rec_blob_url} if _rec_blob_url else {}),
@@ -1553,7 +1673,7 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
                       "seq": 1, "repo": repo, "branch": branch, "base": base, "agent": args.agent, "priority_class": pclass,
                       **({"preview": True} if preview else {}),
                       "idle_deadline": _stamp(idle_s, stamp), "hard_deadline": _stamp(hard_s, stamp),
-                      "started_at": int(stamp), "summary": brief_summary(brief, name)}
+                      "started_at": int(stamp), "summary": brief_summary("", name)}
             if getattr(args, "reports_to", None): record.update(reports_to=args.reports_to)
             if isinstance(getattr(args, "shape", None), str) and args.shape: record["shape"] = args.shape
             issue = getattr(args, "issue", None)
@@ -1652,16 +1772,37 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
         candidate_sha = canonical_spec_sha256(candidate)
         if cached_spec is not None and cached_sha != saved_sha:
             raise D["Refusal"]("refused: existing exec_transport=http cache for %s disagrees with its record (field=exec_spec_sha256); nothing was sent" % name)
-        saved_order = existing.get("exec_approved_order")
-        if not isinstance(saved_order, dict):
-            saved_order = _cached_exec_approved_order(state, domain_key)
-        if isinstance(saved_order, dict):
-            candidate_order = _approved_order(
-                args, candidate, role_name, role_def, captured_source,
-                priority_class=pclass, exec_mode=exec_mode,
-                approved_commission_request=saved_order.get("approved_commission_request"),
+        saved_order = _cached_exec_approved_order(state, domain_key)
+        candidate_commission_request = None
+        if isinstance(prefetched_raw_facts, dict):
+            mandate_facts = prefetched_raw_facts.get("mandate")
+            mandate_requested = (
+                isinstance(mandate_facts, dict)
+                or bool(prefetched_raw_facts.get("require_mandate"))
+                or MANDATE_EVENTS_PROVIDER is not None
+                or bool(mandate_optin)
+                or (env_of().get("CW_FLOOR_REQUIRE_MANDATE") or "").strip().lower() in ("1", "true", "yes")
             )
+            if mandate_requested:
+                candidate_commission_request = _build_mandate_commission_request(
+                    candidate, prefetched_raw_facts, captured_source, int(stamp), repo,
+                )
+        candidate_order = _approved_order(
+            args, candidate, role_name, role_def, captured_source,
+            priority_class=pclass, exec_mode=exec_mode,
+            approved_commission_request=(
+                saved_order.get("approved_commission_request")
+                if isinstance(saved_order, dict)
+                else candidate_commission_request
+            ),
+        )
+        saved_digests = existing.get("exec_approved_order_sha256")
+        if isinstance(saved_order, dict):
+            _validated_approved_order_sha256_map(saved_digests, idem_key)
             _require_same_approved_order(saved_order, candidate_order, idem_key)
+            _require_same_approved_order_digests(saved_digests, saved_order, idem_key)
+        else:
+            _require_same_approved_order_digests(saved_digests, candidate_order, idem_key)
         if candidate_sha != saved_sha:
             raise D["Refusal"](
                 "refused: launch inputs changed for existing submission key %s (field=canonical_spec; spec_digest_mismatch); nothing was sent"
@@ -1773,7 +1914,6 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
                 or mandate_required_by_env
             )
             if require_mandate:
-                target_env, target_tenant = _resolve_target_floor_env_and_tenant(env_of())
                 mf = mandate_facts if isinstance(mandate_facts, dict) else {}
                 if mf.get("mandate_repo"):
                     mandate_meta["exec_mandate_repo"] = str(mf["mandate_repo"])
@@ -1783,45 +1923,9 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
                     mandate_meta["exec_mandate_source_body_sha256"] = str(raw_facts["source_body_sha256"])
                 if isinstance(raw_facts.get("snapshot_sha256"), str) and raw_facts["snapshot_sha256"]:
                     mandate_meta["exec_mandate_snapshot_sha256"] = str(raw_facts["snapshot_sha256"])
-                limits = spec.get("limits") or {}
-                deleg = (spec.get("authority") or {}).get("delegation") or {}
-                target = spec.get("target") or {}
-                brief_obj = spec.get("brief")
-                brief_bytes = (
-                    int(brief_obj.get("bytes") or 0)
-                    if isinstance(brief_obj, dict)
-                    else len(str(brief_obj or "").encode("utf-8"))
+                m_params = _build_mandate_commission_request(
+                    spec, raw_facts, captured_source, int(stamp), repo,
                 )
-                m_params = {
-                    "lookup": str(mf.get("lookup") or "absent"),
-                    "events": list(mf.get("events") or []),
-                    "mandate_id": str(mf.get("mandate_id") or ""),
-                    "grant_version": int(mf.get("grant_version") or 0),
-                    "commissioner_id": str(mf.get("commissioner_id") or ""),
-                    "mode_chooser_id": str(mf.get("mode_chooser_id") or ""),
-                    "action_held": bool(mf.get("action_held", False)),
-                    "requested_goal_rev": str(mf.get("requested_goal_rev") or ""),
-                    "requested_source_repo": captured_source["source_repo"],
-                    "requested_source_issue": captured_source["source_issue"],
-                    "requested_source_body_sha256": captured_source["source_body_sha256"],
-                    "requested_snapshot_sha256": captured_source["snapshot_sha256"],
-                    "requested_tenant_id": target_tenant,
-                    "requested_environment": target_env,
-                    "requested_repo": str(target.get("repo") or repo or ""),
-                    "requested_source_ref": str(target.get("ref") or ""),
-                    "requested_preview_access": str((spec.get("authority") or {}).get("preview_access") or "none"),
-                    "requested_egress_profile": str((spec.get("authority") or {}).get("egress_profile") or "standard"),
-                    "requested_github_api_access": str((spec.get("authority") or {}).get("github_api_access") or "none"),
-                    "requested_deadline_epoch_s": int(limits.get("deadline_epoch_s") or 0),
-                    "requested_timeout_seconds": int(limits.get("timeout_seconds") or 0),
-                    "requested_seats": int(limits.get("max_seats") or 1),
-                    "requested_brief_bytes": brief_bytes,
-                    "requested_deleg_depth": int(deleg.get("max_depth") or 0),
-                    "requested_deleg_children": int(deleg.get("max_children") or 0),
-                    "base": base_params,
-                }
-                if isinstance(deleg.get("child_ceiling"), dict):
-                    m_params["child_ceiling"] = dict(deleg["child_ceiling"])
                 last_mandate_params[0] = m_params
                 return decide_mandate_commission(m_params)
             return decide_commission_check(base_params)
@@ -2104,7 +2208,7 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
               "exec_owner": owner, "exec_supervisor_id": supervisor_id, "exec_environment": rec_env,
               "exec_idempotency_key": idem_key, "exec_spec_sha256": spec_sha256,
               "exec_caller_fingerprint": caller_fp,
-              "exec_approved_order": saved_approved_order,
+              "exec_approved_order_sha256": _approved_order_sha256_map(saved_approved_order),
               "exec_deadline_epoch_s": int(spec["limits"]["deadline_epoch_s"]), "exec_domain_key": domain_key,
               **({"floor_queue_url": _rec_queue_url} if _rec_queue_url else {}),
               **({"floor_blob_url": _rec_blob_url} if _rec_blob_url else {}),
@@ -2116,7 +2220,7 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
               "seq": 1, "repo": repo, "branch": branch, "base": base, "agent": args.agent, "priority_class": pclass,
               **({"preview": True} if preview else {}),
               "idle_deadline": _stamp(idle_s, stamp), "hard_deadline": _stamp(hard_s, stamp),
-              "started_at": int(stamp), "summary": brief_summary(brief, name)}
+              "started_at": int(stamp), "summary": brief_summary("", name)}
     if getattr(args, "reports_to", None): record.update(reports_to=args.reports_to)
     if isinstance(getattr(args, "shape", None), str) and args.shape: record["shape"] = args.shape
     issue = getattr(args, "issue", None)
@@ -2142,8 +2246,8 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
         if snapshot_meta is not None:
             record_caretaker_initial_body_sha(state, name, snapshot_meta[0], snapshot_meta[1], snapshot_meta[2], now=stamp)
         if switchboard_authority() == "cluster":
-            # Exact approved bytes stay local verification state, not a new remote-record or egress schema.
-            remote_record = {k: v for k, v in record.items() if k != "exec_approved_order"}
+            # Approved-order proof remains local verification state, never a relay schema or egress addition.
+            remote_record = {k: v for k, v in record.items() if k != "exec_approved_order_sha256"}
             call_switchboard_v1("/v1/cloud-record", {"worker": record["worker"], "record": remote_record})
     except (D["CloudError"], FloorError, OSError) as err:
         raise LaunchError("Floor accepted the work %s but its record could not be stored (%s); launch again to finish: the same work is returned" % (work_id, scrub(err, 80))) from None
@@ -2260,6 +2364,17 @@ def launch_floor(args, runner, now, reserve, repo, branch, inner):
         )
     prefetched_raw_facts = None
     snapshot_meta = None
+    if snapshot_issue and early_existing is not None:
+        saved_dk = early_existing.get("exec_domain_key")
+        saved_snapshot_order = (
+            _cached_exec_approved_order(state, saved_dk)
+            if isinstance(saved_dk, str) and saved_dk
+            else None
+        )
+        if not isinstance(saved_snapshot_order, dict):
+            raise D["Refusal"](
+                "refused: existing mandate snapshot cannot prove its saved approved bytes without exec-spec-cache.json (field=canonical_spec); nothing was sent"
+            )
     if brief_from_issue:
         issue_val = getattr(args, "issue", None)
         if not isinstance(issue_val, int) or isinstance(issue_val, bool) or issue_val <= 0:
@@ -2326,10 +2441,8 @@ def launch_floor(args, runner, now, reserve, repo, branch, inner):
         brief = D["H"]["read_brief"](args.brief_file, sys.stdin)
     if mandate_required:
         if early_existing is not None and (early_existing.get("exec_client_label") or early_existing.get("exec_mandate_repo")):
-            saved_order = early_existing.get("exec_approved_order")
-            if not isinstance(saved_order, dict):
-                saved_dk = early_existing.get("exec_domain_key")
-                saved_order = _cached_exec_approved_order(state, saved_dk) if isinstance(saved_dk, str) and saved_dk else None
+            saved_dk = early_existing.get("exec_domain_key")
+            saved_order = _cached_exec_approved_order(state, saved_dk) if isinstance(saved_dk, str) and saved_dk else None
             current_source = _mandate_source_binding(mandate_optin, prefetched_raw_facts, snapshot_meta)
             if isinstance(saved_order, dict) and isinstance(saved_order.get("source_binding"), dict):
                 stored_source = saved_order["source_binding"]
@@ -2374,10 +2487,8 @@ def launch_floor(args, runner, now, reserve, repo, branch, inner):
         if snapshot_issue and not captured_source["snapshot_sha256"]:
             raise D["Refusal"]("refused: mandate snapshot digest capture is incomplete; nothing was sent")
         if early_existing is not None and (early_existing.get("exec_client_label") or early_existing.get("exec_mandate_repo")):
-            saved_order = early_existing.get("exec_approved_order")
-            if not isinstance(saved_order, dict):
-                saved_dk = early_existing.get("exec_domain_key")
-                saved_order = _cached_exec_approved_order(state, saved_dk) if isinstance(saved_dk, str) and saved_dk else None
+            saved_dk = early_existing.get("exec_domain_key")
+            saved_order = _cached_exec_approved_order(state, saved_dk) if isinstance(saved_dk, str) and saved_dk else None
             stored_source = saved_order.get("source_binding") if isinstance(saved_order, dict) else None
             if not isinstance(stored_source, dict):
                 stored_source = {

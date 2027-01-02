@@ -30,7 +30,7 @@ for _p in (TESTS_SWITCHBOARD_DIR, REPO_ROOT, REPO_ROOT / "bin"):
         sys.path.insert(0, str(_p))
 
 from support.core import Base, sb
-from fleetkit.exec_client import SubmissionStore, TransportError
+from fleetkit.exec_client import ExecHttpClient, SubmissionStore, TransportError
 from fleetkit.exec_client.codec import LOOKUP_SCHEMA, canonical_spec_sha256, validate_lookup_response, validate_workspec
 from fleetkit.exec_client.kernel import decide_commission_check
 
@@ -175,6 +175,7 @@ class TestExecCommissioningFixture(Base):
         env=None,
         transport=None,
         who="requester-1",
+        real_records=False,
     ):
         """Drive outer `cloud_floor.launch_floor` with isolated state and synthetic transport."""
         tr = self.transport if transport is None else transport
@@ -221,6 +222,9 @@ class TestExecCommissioningFixture(Base):
             p = Path(st) / "cloud" / f"{wname}.json"
             return json.loads(p.read_text(encoding="utf-8")) if p.is_file() else None
 
+        real_save, real_load = self.cw.save_record, self.cw.load_record
+        save_impl, load_impl = (real_save, real_load) if real_records else (_fake_save, _fake_load)
+
         mandate_build_patch = (
             mock.patch.object(self.cf, "build_github_mandate_facts", side_effect=lambda *a, **k: effective_facts_provider(a[0], a[1] if len(a) > 1 else args.issue, None))
             if real_mandate and facts_provider is not None else mock.patch.object(self.cf, "build_github_mandate_facts", wraps=self.cf.build_github_mandate_facts)
@@ -238,8 +242,8 @@ class TestExecCommissioningFixture(Base):
                  "uses_spire_land": lambda _c, _r: True,
                  "read_brief": _fake_read_brief,
              }), \
-             mock.patch.object(self.cw, "save_record", _fake_save), \
-             mock.patch.object(self.cw, "load_record", _fake_load), \
+             mock.patch.object(self.cw, "save_record", save_impl), \
+             mock.patch.object(self.cw, "load_record", load_impl), \
              mock.patch.object(self.cw, "route", lambda wname: _fake_load(self.state, wname)), \
              mock.patch.object(self.cw, "_audit", lambda *a, **k: None), \
              mock.patch.object(self.cw, "_registry_note", lambda *a, **k: None):
@@ -256,6 +260,101 @@ class TestExecCommissioningFixture(Base):
         sid = self.cf.session_key(who, worker_name, REPO_NAME)
         ikey = self.cf.launch_key(who, sid)
         return "direct:%d:%s:%d:%s:%d:%s" % (len(owner), owner, len(who), who, len(ikey), ikey)
+
+    def test_60kb_brief_record_stays_readable_and_cache_missing_uses_bounded_digests(self):
+        """A normal large brief keeps exact cache state but only seven digests in the cloud record."""
+        args = self._args(name="w-order-large", role="caretaker", reports_to="lead-ops", issue=0)
+        args.child_landing_destinations = ["refs/heads/main"]
+        brief = "Large approved brief:\n" + ("x" * 60000)
+        facts = None
+
+        def _launch(launch_args, launch_brief):
+            def _submit(_client, spec, *_a, **_kw):
+                self.transport.queue_posts.append(dict(spec))
+                return {
+                    "decision": {"next_state": "transport_queued", "action": "allow_initial_submit", "error_code": ""},
+                    "work_id": "",
+                    "http_called": True,
+                }
+            with mock.patch.object(ExecHttpClient, "submit", _submit):
+                return self._launch_outer(
+                    launch_args, facts_provider=facts, brief=launch_brief, real_records=True,
+                )
+
+        self.assertEqual(_launch(args, brief), 0)
+        self.assertEqual(len(self.transport.queue_posts), 1)
+        self.assertEqual(self.cw.RECORD_MAX, 8192)
+        record_path = self.state / "cloud" / "w-order-large.json"
+        first_bytes = record_path.read_bytes()
+        self.assertLess(len(first_bytes), self.cw.RECORD_MAX)
+        loaded = self.cw.load_record(str(self.state), args.name)
+        self.assertIsNotNone(loaded)
+        digest_fields = loaded["exec_approved_order_sha256"]
+        self.assertEqual(
+            set(digest_fields),
+            {
+                "delegated_child_inputs", "launch_control", "source_binding", "role_grant",
+                "environment_grant", "canonical_spec", "approved_commission_request",
+            },
+        )
+        self.assertTrue(all(len(value) == 64 for value in digest_fields.values()))
+        self.assertNotIn("exec_approved_order", loaded)
+        self.assertNotIn("brief", record_path.read_text(encoding="utf-8").lower())
+        cache_doc = json.loads((self.state / "exec-spec-cache.json").read_text(encoding="utf-8"))
+        saved_order = next(iter(cache_doc["specs"].values()))["approved_order"]
+        self.assertEqual(saved_order["canonical_spec"]["brief"]["text"], brief)
+
+        oversized_control = dict(loaded, exec_approved_order=saved_order)
+        with self.assertRaises(self.cw.CloudError) as oversized:
+            self.cw.save_record(str(self.state), oversized_control)
+        self.assertIn(str(self.cw.RECORD_MAX), str(oversized.exception))
+        self.assertEqual(record_path.read_bytes(), first_bytes)
+
+        self.assertEqual(_launch(types.SimpleNamespace(**vars(args)), brief), 0)
+        self.assertEqual(len(self.transport.queue_posts), 1)
+        self.assertEqual(record_path.read_bytes(), first_bytes)
+
+        (self.state / "exec-spec-cache.json").unlink()
+        self.assertEqual(_launch(types.SimpleNamespace(**vars(args)), brief), 0)
+        self.assertEqual(len(self.transport.queue_posts), 1)
+        self.assertEqual(record_path.read_bytes(), first_bytes)
+
+        original_record = json.loads(first_bytes.decode("utf-8"))
+        for field in original_record["exec_approved_order_sha256"]:
+            with self.subTest(mutant=field):
+                self.assertEqual(_launch(types.SimpleNamespace(**vars(args)), brief), 0)
+                self.assertEqual(len(self.transport.queue_posts), 1)
+                self.assertEqual(record_path.read_bytes(), first_bytes)
+                damaged_digest = dict(original_record)
+                damaged_digest["exec_approved_order_sha256"] = dict(original_record["exec_approved_order_sha256"])
+                damaged_digest["exec_approved_order_sha256"][field] = "0" * 64
+                record_path.write_text(json.dumps(damaged_digest), encoding="utf-8")
+                with self.assertRaises(self.cf.D["Refusal"]) as digest_mutant:
+                    _launch(types.SimpleNamespace(**vars(args)), brief)
+                self.assertIn("field=" + field, str(digest_mutant.exception))
+                self.assertEqual(len(self.transport.queue_posts), 1)
+                record_path.write_bytes(first_bytes)
+
+        changed_dest = types.SimpleNamespace(**vars(args))
+        changed_dest.child_landing_destinations = ["refs/heads/other"]
+        with self.assertRaises(self.cf.D["Refusal"]) as refused:
+            _launch(changed_dest, brief)
+        self.assertIn("field=delegated_child_inputs", str(refused.exception))
+        self.assertEqual(len(self.transport.queue_posts), 1)
+
+        with self.assertRaises(self.cf.D["Refusal"]) as changed_brief:
+            _launch(types.SimpleNamespace(**vars(args)), brief + " changed")
+        self.assertIn("field=canonical_spec", str(changed_brief.exception))
+        self.assertEqual(len(self.transport.queue_posts), 1)
+
+        damaged = json.loads(record_path.read_text(encoding="utf-8"))
+        del damaged["exec_approved_order_sha256"]["environment_grant"]
+        record_path.write_text(json.dumps(damaged), encoding="utf-8")
+        with self.assertRaises(self.cf.D["Refusal"]) as missing:
+            _launch(types.SimpleNamespace(**vars(args)), brief)
+        self.assertIn("field=environment_grant", str(missing.exception))
+        self.assertEqual(len(self.transport.queue_posts), 1)
+        record_path.write_bytes(first_bytes)
 
     def test_existing_launch_compares_complete_approved_order_before_exists(self):
         """RED matrix at ba7d3664: positive fingerprints accepted delegated and grant drift as exists."""
@@ -285,7 +384,7 @@ class TestExecCommissioningFixture(Base):
             changed = types.SimpleNamespace(**vars(args))
             changed.child_landing_destinations = ["refs/heads/other"]
             return changed, env
-        _control_then_mutant("w-order-dest", base_dest, _change_dest, "child_landing_destinations", prune=True)
+        _control_then_mutant("w-order-dest", base_dest, _change_dest, "delegated_child_inputs", prune=True)
 
         base_roles = self._args(name="w-order-roles", role="caretaker", reports_to="lead-ops", issue=0, no_child_landing=True)
         base_roles.child_delegatable_roles = ["coder", "tester"]
@@ -337,7 +436,7 @@ class TestExecCommissioningFixture(Base):
         posts = len(self.transport.queue_posts)
         future_path = self.state / "cloud" / "w-order-complete.json"
         future_record = json.loads(future_path.read_text(encoding="utf-8"))
-        future_record["exec_approved_order"]["future_grant_member"] = {"scope": "exact"}
+        future_record["exec_approved_order_sha256"]["future_grant_member"] = "0" * 64
         future_path.write_text(json.dumps(future_record), encoding="utf-8")
         with self.assertRaises(self.cf.D["Refusal"]) as future_refusal:
             self._launch_outer(types.SimpleNamespace(**vars(future_args)), facts_provider=facts)
@@ -411,6 +510,14 @@ class TestExecCommissioningFixture(Base):
             snapshot["title"] = "Post-approval title drift"
             self.assertEqual(self._launch_outer(types.SimpleNamespace(**vars(args)), facts_provider=facts, env=env), 0)
 
+        self.assertEqual(len(self.transport.queue_posts), 1)
+        self.assertEqual(record_path.read_bytes(), saved_record)
+
+        (self.state / "exec-spec-cache.json").unlink()
+        with mock.patch.object(self.cf, "_fetch_github_issue_snapshot", side_effect=AssertionError("snapshot text fetched")):
+            with self.assertRaises(self.cf.D["Refusal"]) as unprovable:
+                self._launch_outer(types.SimpleNamespace(**vars(args)), facts_provider=facts, env=env)
+        self.assertIn("field=canonical_spec", str(unprovable.exception))
         self.assertEqual(len(self.transport.queue_posts), 1)
         self.assertEqual(record_path.read_bytes(), saved_record)
 

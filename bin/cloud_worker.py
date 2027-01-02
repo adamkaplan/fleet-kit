@@ -270,7 +270,12 @@ def load_record(state, name):
 
 
 def save_record(state, record):
-    _write_private(record_path(state, record["worker"]), json.dumps(record, indent=1, sort_keys=True) + "\n")
+    text = json.dumps(record, indent=1, sort_keys=True) + "\n"
+    if len(text.encode("utf-8")) > RECORD_MAX:
+        raise CloudError("the record of %s is too large to save (%d bytes; limit %d)" % (
+            record.get("worker") or "unknown", len(text.encode("utf-8")), RECORD_MAX,
+        ))
+    _write_private(record_path(state, record["worker"]), text)
 
 
 def remove_record(state, name):
