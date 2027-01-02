@@ -148,22 +148,29 @@ func Run(ctx context.Context, cfg Config, src Sources) error {
 	}
 	store := loop.Journal()
 	var last error
+	var tickFailed bool
 	report := newErrorReporter(cfg.ErrorReporter)
 	observe := func(err error) {
 		if err == nil {
 			return
 		}
 		last = err
+		tickFailed = true
 		report(err)
 	}
 	observe(rehydrateResults(ctx, loop, store, src.Results))
 	for step := 0; cfg.MaxTicks <= 0 || step < cfg.MaxTicks; step++ {
+		// A prior tick's repaired error is not a permanent fence. Any error in
+		// this tick, however, always blocks a success return for that tick.
+		if step > 0 {
+			tickFailed = false
+		}
 		if ctx.Err() != nil {
-			return nil
+			return ctx.Err()
 		}
 		blocked, eventErr := readEvents(ctx, cfg, loop, src.Events)
 		if ctx.Err() != nil {
-			return nil
+			return ctx.Err()
 		}
 		observe(eventErr)
 		observe(reconcileUnackedResultsWithHook(ctx, cfg, loop, store, src.Results, blocked, src.CrashHook))
@@ -189,11 +196,11 @@ func Run(ctx context.Context, cfg Config, src Sources) error {
 		if dutyErr != nil {
 			return fmt.Errorf("read completion result duties: %w", dutyErr)
 		}
-		if complete && len(unacked) == 0 && !pending {
+		if complete && len(unacked) == 0 && !pending && !tickFailed {
 			return nil
 		}
 		if err := waitTick(ctx, cfg.PollInterval); err != nil {
-			return nil
+			return err
 		}
 	}
 	if last != nil {
@@ -382,7 +389,7 @@ func deliverPending(ctx context.Context, cfg Config, loop *Loop, store *journal.
 				continue
 			}
 			if work == "" {
-				dutyErr := loop.visibleDuty(ctx, order.OperationID, "reconcile_result", order.IdempotencyKey)
+				dutyErr := visibleResultDuty(ctx, loop, order.OperationID, "reconcile_result", order.IdempotencyKey)
 				failures = append(failures, errors.Join(errors.New("admission omitted work id"), dutyErr))
 				continue
 			}
@@ -398,18 +405,18 @@ func readAndSaveResult(ctx context.Context, cfg Config, loop *Loop, store *journ
 	order.WorkID = work
 	record, err := src.Results.Result(ctx, order)
 	if err != nil {
-		dutyErr := loop.visibleDuty(ctx, order.OperationID, "result_source_unknown", order.IdempotencyKey)
+		dutyErr := visibleResultDuty(ctx, loop, order.OperationID, "result_source_unknown", order.IdempotencyKey)
 		return errors.Join(fmt.Errorf("result %s: %w", order.ItemID, err), dutyErr)
 	}
 	if record.State == ResultStateRunning {
 		return nil
 	}
 	if record.State != "" && record.State != ResultStateResult {
-		dutyErr := loop.visibleDuty(ctx, order.OperationID, "result_source_unknown", order.IdempotencyKey)
+		dutyErr := visibleResultDuty(ctx, loop, order.OperationID, "result_source_unknown", order.IdempotencyKey)
 		return errors.Join(fmt.Errorf("result %s has unknown state %q", order.ItemID, record.State), dutyErr)
 	}
 	if record.Result.OperationID != order.OperationID || record.Result.ItemID != order.ItemID || record.Result.WorkID == "" || record.Result.WorkID != work {
-		dutyErr := loop.visibleDuty(ctx, order.OperationID, "result_source_mismatch", order.IdempotencyKey)
+		dutyErr := visibleResultDuty(ctx, loop, order.OperationID, "result_source_mismatch", order.IdempotencyKey)
 		return errors.Join(fmt.Errorf("result %s identity mismatch", order.ItemID), dutyErr)
 	}
 	out, classifyErr := loop.kernel.Call(ctx, "gov.result_terminal", mustJSON(map[string]any{
@@ -419,32 +426,32 @@ func readAndSaveResult(ctx context.Context, cfg Config, loop *Loop, store *journ
 		"end_state": record.Result.EndState,
 	}))
 	if classifyErr != nil {
-		return fmt.Errorf("classify received result %s: %w", order.ItemID, classifyErr)
+		return errors.Join(fmt.Errorf("classify received result %s: %w", order.ItemID, classifyErr), visibleResultDuty(ctx, loop, order.OperationID, "reconcile_result", order.IdempotencyKey))
 	}
 	terminal, terminalState, decodeErr := decodeKernelTerminalResult(out)
 	if decodeErr != nil {
-		dutyErr := loop.visibleDuty(ctx, order.OperationID, "result_source_mismatch", order.IdempotencyKey)
+		dutyErr := visibleResultDuty(ctx, loop, order.OperationID, "result_source_mismatch", order.IdempotencyKey)
 		return errors.Join(fmt.Errorf("classify result %s: %w", order.ItemID, decodeErr), dutyErr)
 	}
 	if !terminal {
-		dutyErr := loop.visibleDuty(ctx, order.OperationID, "result_source_mismatch", order.IdempotencyKey)
+		dutyErr := visibleResultDuty(ctx, loop, order.OperationID, "result_source_mismatch", order.IdempotencyKey)
 		return errors.Join(fmt.Errorf("result %s is not terminal", order.ItemID), dutyErr)
 	}
 	record.Result.EndState = terminalState
 	if srcIsNotExactInitiative(loop, order) {
-		return fmt.Errorf("result %s order is outside the saved initiative", order.ItemID)
+		return errors.Join(fmt.Errorf("result %s order is outside the saved initiative", order.ItemID), visibleResultDuty(ctx, loop, order.OperationID, "result_source_mismatch", order.IdempotencyKey))
 	}
 	if src.CrashHook != nil {
 		src.CrashHook.Reach("before_result_saved", loop)
 	}
 	if _, err := store.SaveResult(ctx, record.Result); err != nil {
-		return err
+		return errors.Join(err, visibleResultDuty(ctx, loop, order.OperationID, "reconcile_result", order.IdempotencyKey+"::"+record.Result.ReceiptID))
 	}
 	// Readiness consumes the exact durable result even when the following event
 	// marker or ACK is fenced. This is the recovery input for later ticks.
 	applyResult(loop, record)
 	if err := store.RecordResultSaveEvent(ctx, cfg.DutyAggregate, order.ItemID, record.Result.ReceiptID); err != nil {
-		dutyErr := loop.visibleDuty(ctx, order.OperationID, "reconcile_result", order.IdempotencyKey+"::"+record.Result.ReceiptID)
+		dutyErr := visibleResultDuty(ctx, loop, order.OperationID, "reconcile_result", order.IdempotencyKey+"::"+record.Result.ReceiptID)
 		return errors.Join(fmt.Errorf("record result save event %s: %w", order.ItemID, err), dutyErr)
 	}
 	if src.CrashHook != nil {
@@ -452,13 +459,13 @@ func readAndSaveResult(ctx context.Context, cfg Config, loop *Loop, store *journ
 	}
 	if record.Result.EndState == "failed" || record.Result.EndState == "cancelled" {
 		stable := order.IdempotencyKey + "::" + order.OperationID + "::" + record.Result.EndState + "::" + record.Result.ResultID + "::" + record.Result.ReceiptID
-		if err := loop.visibleDuty(ctx, order.OperationID, "result_"+record.Result.EndState, stable); err != nil {
+		if err := visibleResultDuty(ctx, loop, order.OperationID, resultOutcomeDutyKind(record.Result.EndState), stable); err != nil {
 			return fmt.Errorf("record %s visible duty: %w", record.Result.EndState, err)
 		}
 	}
 	if ack {
 		if err := loop.RecordAck(ctx, cfg.DutyAggregate, order.ItemID, record.Result.ReceiptID); err != nil {
-			dutyErr := loop.visibleDuty(ctx, order.OperationID, dispatchErrorCode(err), order.IdempotencyKey+"::"+record.Result.ReceiptID)
+			dutyErr := visibleAckRecoveryDuty(ctx, loop, order.OperationID, err, order.IdempotencyKey+"::"+record.Result.ReceiptID)
 			return errors.Join(fmt.Errorf("record ack %s: %w", order.ItemID, err), dutyErr)
 		}
 		if src.CrashHook != nil {
@@ -468,7 +475,7 @@ func readAndSaveResult(ctx context.Context, cfg Config, loop *Loop, store *journ
 			return err
 		}
 	} else {
-		if err := loop.visibleDuty(ctx, order.OperationID, "result_event_blocked", order.IdempotencyKey+"::"+record.Result.ReceiptID); err != nil {
+		if err := visibleResultDuty(ctx, loop, order.OperationID, "result_event_blocked", order.IdempotencyKey+"::"+record.Result.ReceiptID); err != nil {
 			return fmt.Errorf("record event-blocked duty %s: %w", order.ItemID, err)
 		}
 	}
@@ -484,15 +491,54 @@ func srcIsNotExactInitiative(loop *Loop, order journal.Order) bool {
 	return true
 }
 
+func resultOutcomeDutyKind(state string) string {
+	switch state {
+	case "failed":
+		return "result_failed"
+	case "cancelled":
+		return "result_cancelled"
+	default:
+		return "result_source_mismatch"
+	}
+}
+
+func visibleResultDuty(ctx context.Context, loop *Loop, operationID, kind, stable string) error {
+	if !journal.IsResultRecoveryDutyKind(kind) {
+		return fmt.Errorf("result recovery duty kind is not in the closed family: %q", kind)
+	}
+	return loop.visibleDuty(ctx, operationID, kind, stable)
+}
+
+func visibleAckRecoveryDuty(ctx context.Context, loop *Loop, operationID string, cause error, stable string) error {
+	code := dispatchErrorCode(cause)
+	if code == "governance_unknown" {
+		switch {
+		case errors.Is(cause, context.DeadlineExceeded):
+			code = "command_deadline_exceeded"
+		case errors.Is(cause, delivery.ErrPolicyUnknown):
+			code = "policy_unknown"
+		default:
+			code = "ack_io_unknown"
+		}
+	} else {
+		var policyUnknown *delivery.PolicyUnknownError
+		if errors.As(cause, &policyUnknown) && policyUnknown.Kind != "" {
+			code = policyUnknown.Kind
+		}
+	}
+	kind, err := journal.ResultAckRecoveryDutyKind(code)
+	if err != nil {
+		kind, _ = journal.ResultAckRecoveryDutyKind("governance_unknown")
+	}
+	return errors.Join(loop.visibleDuty(ctx, operationID, kind, stable), err)
+}
+
 func closeResultDuties(ctx context.Context, cfg Config, loop *Loop, order journal.Order, receipt string) error {
-	// Closing is intentionally restricted to the recovery kinds emitted by the
-	// result/ACK path. A duty for the same aggregate with another authority or
-	// event cause is never consumed as collateral.
+	// Stable aggregates and stable keys are exact. No aggregate, event, approval
+	// or transport duty is consumed outside these receipt recovery identities.
 	for _, stable := range []string{order.IdempotencyKey, order.IdempotencyKey + "::" + receipt} {
-		for _, kind := range journal.ResultRecoveryDutyKinds() {
-			if err := loop.Journal().CloseDuties(ctx, cfg.Options.Namespace+"::run-duty::"+stable, kind); err != nil {
-				return fmt.Errorf("close result recovery duties %s: %w", order.ItemID, err)
-			}
+		if err := loop.Journal().CloseResultRecoveryDuties(ctx, cfg.Options.Namespace+"::run-duty::"+stable, stable); err != nil {
+			return fmt.Errorf("close result recovery duties %s: %w", order.ItemID, err)
 		}
 	}
 	return nil
@@ -524,26 +570,26 @@ func reconcileUnackedResultsWithHook(ctx context.Context, cfg Config, loop *Loop
 	for _, row := range rows {
 		record, rehydrateErr := source.Rehydrate(ctx, row.Result)
 		if rehydrateErr != nil {
-			failures = append(failures, errors.Join(fmt.Errorf("rehydrate result %s: %w", row.Result.ReceiptID, rehydrateErr), loop.visibleDuty(ctx, row.Order.OperationID, "reconcile_result", row.Order.IdempotencyKey+"::"+row.Result.ReceiptID)))
+			failures = append(failures, errors.Join(fmt.Errorf("rehydrate result %s: %w", row.Result.ReceiptID, rehydrateErr), visibleResultDuty(ctx, loop, row.Order.OperationID, "reconcile_result", row.Order.IdempotencyKey+"::"+row.Result.ReceiptID)))
 			continue
 		}
 		if record.Result != row.Result {
-			failures = append(failures, errors.Join(fmt.Errorf("rehydrated result %s changed", row.Result.ReceiptID), loop.visibleDuty(ctx, row.Order.OperationID, "result_source_mismatch", row.Order.IdempotencyKey+"::"+row.Result.ReceiptID)))
+			failures = append(failures, errors.Join(fmt.Errorf("rehydrated result %s changed", row.Result.ReceiptID), visibleResultDuty(ctx, loop, row.Order.OperationID, "result_source_mismatch", row.Order.IdempotencyKey+"::"+row.Result.ReceiptID)))
 			continue
 		}
 		applyResult(loop, record)
 		if saveErr := store.RecordResultSaveEvent(ctx, cfg.DutyAggregate, row.Result.ItemID, row.Result.ReceiptID); saveErr != nil {
-			failures = append(failures, errors.Join(fmt.Errorf("record result save event %s: %w", row.Result.ItemID, saveErr), loop.visibleDuty(ctx, row.Order.OperationID, "reconcile_result", row.Order.IdempotencyKey+"::"+row.Result.ReceiptID)))
+			failures = append(failures, errors.Join(fmt.Errorf("record result save event %s: %w", row.Result.ItemID, saveErr), visibleResultDuty(ctx, loop, row.Order.OperationID, "reconcile_result", row.Order.IdempotencyKey+"::"+row.Result.ReceiptID)))
 			continue
 		}
 		if blocked.Blocks(row.Result.ItemID) {
-			if dutyErr := loop.visibleDuty(ctx, row.Order.OperationID, "result_event_blocked", row.Order.IdempotencyKey+"::"+row.Result.ReceiptID); dutyErr != nil {
+			if dutyErr := visibleResultDuty(ctx, loop, row.Order.OperationID, "result_event_blocked", row.Order.IdempotencyKey+"::"+row.Result.ReceiptID); dutyErr != nil {
 				failures = append(failures, dutyErr)
 			}
 			continue
 		}
 		if ackErr := loop.RecordAck(ctx, cfg.DutyAggregate, row.Result.ItemID, row.Result.ReceiptID); ackErr != nil {
-			failures = append(failures, errors.Join(fmt.Errorf("record ack %s: %w", row.Result.ItemID, ackErr), loop.visibleDuty(ctx, row.Order.OperationID, dispatchErrorCode(ackErr), row.Order.IdempotencyKey+"::"+row.Result.ReceiptID)))
+			failures = append(failures, errors.Join(fmt.Errorf("record ack %s: %w", row.Result.ItemID, ackErr), visibleAckRecoveryDuty(ctx, loop, row.Order.OperationID, ackErr, row.Order.IdempotencyKey+"::"+row.Result.ReceiptID)))
 			continue
 		}
 		if hook != nil {

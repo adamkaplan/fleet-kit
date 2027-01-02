@@ -44,6 +44,8 @@ func TestStrictProductionJSONRejectsMissingAndNullMembers(t *testing.T) {
 		strings.Replace(valid, `,"grant_version":1`, "", 1),
 		strings.Replace(valid, `"approved_areas":[]`, `"approved_areas":null`, 1),
 		strings.Replace(valid, `"identity":{"tenant":"acme","environment":"production","repo":"widget"}`, `"identity":null`, 1),
+		strings.TrimSuffix(valid, "}") + `,"unexpected":true}`,
+		valid + ` {}`,
 	} {
 		if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
 			t.Fatal(err)

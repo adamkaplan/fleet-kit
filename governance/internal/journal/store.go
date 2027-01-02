@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -62,13 +63,40 @@ func ItemKey(i ItemKeyIdentity) string {
 	return i.Namespace + "::item::" + hex.EncodeToString(sum[:])
 }
 
-func (s *Store) psql(ctx context.Context, sql string) (string, error) {
-	cmd := exec.CommandContext(ctx, "psql", s.dsn, "-X", "-q", "-v", "ON_ERROR_STOP=1", "-At", "-F", "\t", "-c", sql)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return "", fmt.Errorf("psql: %w: %s", err, strings.TrimSpace(string(out)))
+const maxDatabaseResultBytes = 256 << 10
+
+type boundedOutput struct{ b []byte }
+
+func (b *boundedOutput) Write(p []byte) (int, error) {
+	if len(b.b)+len(p) > maxDatabaseResultBytes {
+		return 0, errors.New("database result exceeds production limit")
 	}
-	return strings.TrimRight(string(out), "\n"), nil
+	b.b = append(b.b, p...)
+	return len(p), nil
+}
+
+func (s *Store) psql(ctx context.Context, sql string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if len(sql) > maxDatabaseResultBytes {
+		return "", errors.New("database command exceeds production limit")
+	}
+	cmd := exec.CommandContext(ctx, "psql", s.dsn, "-X", "-q", "-v", "ON_ERROR_STOP=1", "-At", "-F", "\t", "-c", sql)
+	var stdout, stderr boundedOutput
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		for _, marker := range []string{"governance_revision_conflict", "governance_event_replay", "governance_event_conflict", "governance_operation_failure_conflict", "saved caretaker launch conflict", "saved caretaker registry conflict", "caretaker retirement not exact", "c3_control_save_error"} {
+			if strings.Contains(string(stderr.b), marker) || strings.Contains(string(stdout.b), marker) {
+				return "", fmt.Errorf("psql: %w: %s", err, marker)
+			}
+		}
+		if ctx.Err() != nil {
+			return "", fmt.Errorf("database call bounded: %w", ctx.Err())
+		}
+		return "", fmt.Errorf("psql command failed: %w", err)
+	}
+	return strings.TrimRight(string(stdout.b), "\n"), nil
 }
 func q(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
 func b(v bool) string {
@@ -853,12 +881,14 @@ func (s *Store) UpdateDuty(ctx context.Context, aggregate string, d Duty) (Duty,
 	return Duty{DutyID: p[0], OperationID: p[1], Kind: p[2], AvailableAt: at, Owner: p[4], StableKey: p[5]}, nil
 }
 
-// ResultRecoveryDutyKinds is the closed set emitted by result read, save and
-// ACK reconciliation. Keeping it next to OpenResultDuties prevents a terminal
-// ACK from closing unrelated approval, event or transport duties.
+// ResultRecoveryDutyKinds is the fixed half of the closed result-recovery
+// family. Typed ACK failures use result_ack_<code>.
 var resultRecoveryDutyKinds = [...]string{
 	"result_source_unknown", "result_source_mismatch", "reconcile_result", "result_event_blocked",
+	"result_failed", "result_cancelled",
 }
+
+var recoveryCodePattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,62}$`)
 
 func ResultRecoveryDutyKinds() []string {
 	out := make([]string, len(resultRecoveryDutyKinds))
@@ -866,28 +896,52 @@ func ResultRecoveryDutyKinds() []string {
 	return out
 }
 
-// OpenResultDuties reports exact readiness/ACK recovery work for the supplied
-// item keys. It is consulted only at completion so a committed ACK cannot hide
-// a still-visible save/reconcile duty.
+func ResultAckRecoveryDutyKind(code string) (string, error) {
+	if !recoveryCodePattern.MatchString(code) {
+		return "", errors.New("ACK recovery code is not a typed identifier")
+	}
+	return "result_ack_" + code, nil
+}
+
+func IsResultRecoveryDutyKind(kind string) bool {
+	for _, fixed := range resultRecoveryDutyKinds {
+		if kind == fixed {
+			return true
+		}
+	}
+	return strings.HasPrefix(kind, "result_ack_") && recoveryCodePattern.MatchString(strings.TrimPrefix(kind, "result_ack_"))
+}
+
+func resultRecoveryKindPredicate() string {
+	return `(kind IN (` + quotedList(ResultRecoveryDutyKinds()) + `) OR (kind LIKE 'result_ack_%' AND substring(kind FROM 12) ~ '^[a-z][a-z0-9_]{0,62}$'))`
+}
+
+// OpenResultDuties matches only exact item, receipt, or outcome stable keys for
+// this initiative's saved results. It never treats another receipt as collateral.
 func (s *Store) OpenResultDuties(ctx context.Context, itemKeys ...string) (bool, error) {
 	if len(itemKeys) == 0 {
 		return false, nil
 	}
-	predicates := make([]string, 0, len(itemKeys))
-	for _, key := range itemKeys {
-		predicates = append(predicates, `(stable_key=`+q(key)+` OR left(stable_key,length(`+q(key)+`)+2)=`+q(key+"::")+`)`)
-	}
-	kinds := quotedList(ResultRecoveryDutyKinds())
-	out, err := s.psql(ctx, `SELECT EXISTS(SELECT 1 FROM governance_duties WHERE NOT closed AND kind IN (`+kinds+`) AND (`+strings.Join(predicates, " OR ")+`))`)
+	where := `o.item_key IN (` + quotedList(itemKeys) + `)`
+	out, err := s.psql(ctx, `WITH exact_saved AS (
+ SELECT o.item_key,r.receipt_id,r.operation_id,r.end_state,r.result_id,
+        o.item_key||'::'||r.receipt_id AS receipt_key,
+        o.item_key||'::'||r.operation_id||'::'||r.end_state||'::'||r.result_id||'::'||r.receipt_id AS outcome_key
+ FROM governance_results r JOIN governance_orders o ON o.operation_id=r.operation_id AND o.item_id=r.item_id AND o.work_id=r.work_id WHERE `+where+`
+) SELECT EXISTS(
+ SELECT 1 FROM governance_duties d WHERE NOT d.closed AND `+resultRecoveryKindPredicate()+`
+ AND (d.stable_key IN (`+quotedList(itemKeys)+`)
+ OR EXISTS (SELECT 1 FROM exact_saved s WHERE d.stable_key=s.receipt_key OR d.stable_key=s.outcome_key)))`)
 	return out == "t", err
 }
 
-func (s *Store) CloseDuties(ctx context.Context, aggregate, kind string) error {
-	where := `aggregate_id=` + q(aggregate)
-	if kind != "" {
-		where += ` AND kind=` + q(kind)
+// CloseResultRecoveryDuties closes only exact supplied stable keys. It is safe
+// to retry after a crash between ACK commit and recovery-duty close.
+func (s *Store) CloseResultRecoveryDuties(ctx context.Context, aggregate, stableKey string) error {
+	if aggregate == "" || stableKey == "" || !strings.HasSuffix(aggregate, "::run-duty::"+stableKey) {
+		return errors.New("exact result duty close identity is incomplete")
 	}
-	_, err := s.psql(ctx, `UPDATE governance_duties SET closed=true WHERE `+where)
+	_, err := s.psql(ctx, `UPDATE governance_duties SET closed=true WHERE aggregate_id=`+q(aggregate)+` AND stable_key=`+q(stableKey)+` AND NOT closed AND `+resultRecoveryKindPredicate())
 	return err
 }
 

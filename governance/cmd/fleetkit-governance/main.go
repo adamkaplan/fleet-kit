@@ -104,38 +104,58 @@ func main() {
 }
 
 func caretakerLaunch() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	type completed struct {
+		out kernel.CaretakerLaunchResult
+		err error
+	}
+	done := make(chan completed, 1)
+	go func() {
+		out, err := caretakerLaunchBounded(ctx)
+		done <- completed{out: out, err: err}
+	}()
+	select {
+	case result := <-done:
+		if result.err != nil {
+			// Refusal and backend failure are commands, not partial launch output.
+			return errors.New("caretaker launch failed")
+		}
+		return json.NewEncoder(os.Stdout).Encode(result.out)
+	case <-ctx.Done():
+		// The worker may be blocked in the kernel's line read. Returning here
+		// lets the short-lived command exit; it never leaks a body on stdout.
+		return errors.New("caretaker launch deadline exceeded")
+	}
+}
+
+func caretakerLaunchBounded(ctx context.Context) (kernel.CaretakerLaunchResult, error) {
 	requestPath := os.Getenv("GOVERNANCE_CARETAKER_REQUEST_FILE")
 	kernelPath := os.Getenv("GOVERNANCE_KERNEL")
 	databaseURL := os.Getenv("GOVERNANCE_DATABASE_URL")
 	namespace := os.Getenv("GOVERNANCE_CARETAKER_NAMESPACE")
 	if requestPath == "" || kernelPath == "" || databaseURL == "" || namespace == "" {
-		return errors.New("caretaker launch requires GOVERNANCE_CARETAKER_REQUEST_FILE, GOVERNANCE_KERNEL, GOVERNANCE_DATABASE_URL and GOVERNANCE_CARETAKER_NAMESPACE")
+		return kernel.CaretakerLaunchResult{}, errors.New("caretaker launch requires exact production configuration")
 	}
 	var request service.LaunchRequest
 	if err := readStrictJSON(requestPath, &request); err != nil {
-		return fmt.Errorf("read caretaker request: %w", err)
+		return kernel.CaretakerLaunchResult{}, fmt.Errorf("read caretaker request: %w", err)
 	}
 	kc, err := kernel.NewClient(kernelPath)
 	if err != nil {
-		return err
+		return kernel.CaretakerLaunchResult{}, err
 	}
 	defer kc.Close()
-	store, err := journal.Open(context.Background(), databaseURL)
+	store, err := journal.Open(ctx, databaseURL)
 	if err != nil {
-		return err
+		return kernel.CaretakerLaunchResult{}, err
 	}
 	defer store.Close()
 	caretaker, err := service.NewCaretakerService(kc, store, namespace)
 	if err != nil {
-		return err
+		return kernel.CaretakerLaunchResult{}, err
 	}
-	out, launchErr := caretaker.Launch(context.Background(), request)
-	if out.Decision != "" {
-		if err := json.NewEncoder(os.Stdout).Encode(out); err != nil {
-			return err
-		}
-	}
-	return launchErr
+	return caretaker.Launch(ctx, request)
 }
 
 func run() error {
@@ -210,7 +230,9 @@ func (r *configuredRecipient) Deliver(ctx context.Context, order journal.Order) 
 	return r.outbox.Deliver(ctx, order)
 }
 
-func readStrictJSON(path string, value any) error {
+func readStrictJSON(path string, value any) error { return readProductionJSON(path, value, true) }
+
+func readProductionJSON(path string, value any, exact bool) error {
 	clean, err := filepath.Abs(path)
 	if err != nil {
 		return err
@@ -230,12 +252,20 @@ func readStrictJSON(path string, value any) error {
 	if len(raw) > maxProductionJSON {
 		return errors.New("production JSON exceeds 1 MiB")
 	}
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return errors.New("production JSON is null")
+	}
 	if err := rejectDuplicateJSON(raw); err != nil {
 		return err
 	}
-	if typ := reflect.TypeOf(value); typ.Kind() == reflect.Pointer {
-		if err := exactProductionShape(raw, typ.Elem()); err != nil {
+	if exact {
+		if err := rejectJSONNulls(raw); err != nil {
 			return err
+		}
+		if typ := reflect.TypeOf(value); typ.Kind() == reflect.Pointer {
+			if err := exactProductionShape(raw, typ.Elem()); err != nil {
+				return err
+			}
 		}
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
@@ -315,6 +345,35 @@ func rejectDuplicateJSON(raw []byte) error {
 	return nil
 }
 
+func rejectJSONNulls(raw []byte) error {
+	var value any
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return err
+	}
+	var walk func(any) error
+	walk = func(current any) error {
+		if current == nil {
+			return errors.New("production JSON contains null")
+		}
+		switch values := current.(type) {
+		case []any:
+			for _, member := range values {
+				if err := walk(member); err != nil {
+					return err
+				}
+			}
+		case map[string]any:
+			for _, member := range values {
+				if err := walk(member); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	return walk(value)
+}
+
 func exactProductionShape(raw []byte, typ reflect.Type) error {
 	for typ.Kind() == reflect.Pointer {
 		typ = typ.Elem()
@@ -364,14 +423,4 @@ func exactProductionShape(raw []byte, typ reflect.Type) error {
 	return nil
 }
 
-func readJSON(path string, value any) error {
-	clean, err := filepath.Abs(path)
-	if err != nil {
-		return err
-	}
-	raw, err := os.ReadFile(clean)
-	if err != nil {
-		return err
-	}
-	return json.Unmarshal(raw, value)
-}
+func readJSON(path string, value any) error { return readProductionJSON(path, value, false) }
