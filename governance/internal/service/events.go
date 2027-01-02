@@ -1,0 +1,408 @@
+package service
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"time"
+
+	"example.com/acme-org/fleet-kit/governance/internal/journal"
+)
+
+var ErrEventConflict = journal.ErrEventConflict
+var ErrUnknownEventKind = errors.New("unknown event effect kind")
+var ErrMalformedEventDecision = errors.New("malformed gov.step_event output")
+
+// DecisionEvent is the exact transport fact presented to the ordered-event kernel step.
+type DecisionEvent struct {
+	EventID, InitiativeID, Source, ContentDigest, Answer string
+	Sequence                                             int64
+	Kind, ItemID                                         string
+}
+
+// EventDecision is the durable answer returned by the service. Result is the kernel's
+// opaque stored_answer; it is never synthesized by the Go shell.
+type EventDecision struct {
+	EventID, InitiativeID, Source, ContentDigest string
+	Kind, ItemID, Decision, Result, ErrorCode    string
+	Sequence, LastApplied, NextSequence          int64
+	AppliedEvents, WaitingEvents                 []journal.Event
+}
+
+type kernelStreamEvent struct {
+	Sequence      *int64  `json:"sequence"`
+	ContentDigest *string `json:"content_digest"`
+	StoredAnswer  *string `json:"stored_answer"`
+}
+
+type kernelEventDecision struct {
+	InitiativeID  *string              `json:"initiative_id"`
+	Source        *string              `json:"source"`
+	Decision      *string              `json:"decision"`
+	ErrorCode     *string              `json:"error_code"`
+	LastApplied   *int64               `json:"last_applied"`
+	NextSequence  *int64               `json:"next_sequence"`
+	StoredAnswer  *string              `json:"stored_answer"`
+	AppliedEvents *[]kernelStreamEvent `json:"applied_events"`
+	WaitingEvents *[]kernelStreamEvent `json:"waiting_events"`
+}
+
+func validateEvent(e DecisionEvent) error {
+	if e.EventID == "" || e.InitiativeID == "" || e.Source == "" {
+		return errors.New("event stream identity is incomplete")
+	}
+	if e.Sequence < 1 {
+		return errors.New("event sequence must be positive")
+	}
+	if strings.TrimSpace(e.ContentDigest) == "" {
+		return errors.New("event content digest is required")
+	}
+	if strings.TrimSpace(e.Kind) == "" || strings.TrimSpace(e.ItemID) == "" {
+		return errors.New("event effect kind and item are required")
+	}
+	_, err := eventEffect(e.Kind)
+	return err
+}
+
+func eventEffect(kind string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "permission_withdrawal", "permission_withdrawn", "withdraw_permission", "withdrawal", "permission_revoked":
+		return "permission_withdrawal", nil
+	case "holder_change", "holder_changed", "change_holder":
+		return "holder_change", nil
+	case "choice", "claim", "order", "none", "no_effect":
+		return "none", nil
+	default:
+		return "", ErrUnknownEventKind
+	}
+}
+
+func (l *Loop) ApplyEvent(ctx context.Context, incoming DecisionEvent) (EventDecision, error) {
+	if err := validateEvent(incoming); err != nil {
+		return EventDecision{}, err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	cursor, waiting, err := l.store.ReadEventStream(ctx, incoming.InitiativeID, incoming.Source)
+	if err != nil {
+		return EventDecision{}, fmt.Errorf("read event stream: %w", err)
+	}
+	stored, readErr := l.store.ReadEvent(ctx, incoming.InitiativeID, incoming.Source, incoming.EventID)
+	if readErr == nil {
+		if !sameIncomingEvent(stored, incoming) {
+			return EventDecision{}, ErrEventConflict
+		}
+		decision := decisionFromStoredEvent(stored)
+		if stored.Decision == "applied" {
+			if err := l.applyEventEffectLocked(stored); err != nil {
+				return EventDecision{}, err
+			}
+		}
+		return decision, nil
+	}
+	if !errors.Is(readErr, journal.ErrEventNotFound) {
+		return EventDecision{}, fmt.Errorf("read durable event: %w", readErr)
+	}
+	for _, event := range waiting {
+		if event.Sequence == incoming.Sequence {
+			return EventDecision{}, ErrEventConflict
+		}
+	}
+
+	appliedFacts, err := l.store.ReadAppliedEvents(ctx, incoming.InitiativeID)
+	if err != nil {
+		return EventDecision{}, fmt.Errorf("read known event facts: %w", err)
+	}
+	known := make([]any, 0)
+	for _, event := range appliedFacts {
+		if event.Source == incoming.Source {
+			known = append(known, eventKernelFact(event))
+		}
+	}
+	waitingFacts := make([]any, 0, len(waiting))
+	for _, event := range waiting {
+		waitingFacts = append(waitingFacts, eventKernelFact(event))
+	}
+	params := map[string]any{
+		"initiative_id":  incoming.InitiativeID,
+		"source":         incoming.Source,
+		"last_applied":   cursor,
+		"sequence":       incoming.Sequence,
+		"content_digest": incoming.ContentDigest,
+		"known_events":   known,
+		"waiting_events": waitingFacts,
+	}
+	if incoming.Answer != "" {
+		params["incoming_answer"] = incoming.Answer
+	}
+	out, err := l.kernel.Call(ctx, "gov.step_event", mustJSON(params))
+	if err != nil {
+		return EventDecision{}, err
+	}
+	kernelDecision, err := parseKernelEventDecision(out)
+	if err != nil {
+		return EventDecision{}, err
+	}
+	transition, applied, held, err := buildEventTransition(incoming, cursor, waiting, kernelDecision)
+	if err != nil {
+		return EventDecision{}, err
+	}
+	transition.NextDuty = l.eventGapDutyLocked(incoming, kernelDecision)
+	saved, err := l.store.ApplyEventTransition(ctx, transition)
+	if err != nil {
+		return EventDecision{}, err
+	}
+	if saved.Replay {
+		stored, err := l.store.ReadEvent(ctx, incoming.InitiativeID, incoming.Source, incoming.EventID)
+		if err != nil {
+			return EventDecision{}, err
+		}
+		if !sameIncomingEvent(stored, incoming) {
+			return EventDecision{}, ErrEventConflict
+		}
+		if stored.Decision == "applied" {
+			if err := l.applyEventEffectLocked(stored); err != nil {
+				return EventDecision{}, err
+			}
+		}
+		return decisionFromStoredEvent(stored), nil
+	}
+
+	// Save is the side-effect boundary. Only the exact kernel-applied effects below
+	// are exposed to dispatch, send and ACK after the atomic journal commit.
+	for _, event := range applied {
+		if err := l.applyEventEffectLocked(event); err != nil {
+			return EventDecision{}, err
+		}
+	}
+	if len(applied) == 0 {
+		applied = nil
+	}
+	if len(held) == 0 {
+		held = nil
+	}
+	return EventDecision{
+		EventID: incoming.EventID, InitiativeID: incoming.InitiativeID, Source: incoming.Source,
+		ContentDigest: incoming.ContentDigest, Kind: incoming.Kind, ItemID: incoming.ItemID,
+		Decision: *kernelDecision.Decision, Result: *kernelDecision.StoredAnswer,
+		ErrorCode: *kernelDecision.ErrorCode, Sequence: incoming.Sequence,
+		LastApplied: *kernelDecision.LastApplied, NextSequence: *kernelDecision.NextSequence,
+		AppliedEvents: applied, WaitingEvents: held,
+	}, nil
+}
+
+func parseKernelEventDecision(raw []byte) (*kernelEventDecision, error) {
+	var decision kernelEventDecision
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&decision); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrMalformedEventDecision, err)
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		if err == nil {
+			return nil, fmt.Errorf("%w: trailing value", ErrMalformedEventDecision)
+		}
+		return nil, fmt.Errorf("%w: trailing value: %v", ErrMalformedEventDecision, err)
+	}
+	if decision.InitiativeID == nil || decision.Source == nil || decision.Decision == nil || decision.ErrorCode == nil ||
+		decision.LastApplied == nil || decision.NextSequence == nil || decision.StoredAnswer == nil ||
+		decision.AppliedEvents == nil || decision.WaitingEvents == nil ||
+		*decision.InitiativeID == "" || *decision.Source == "" {
+		return nil, fmt.Errorf("%w: incomplete output", ErrMalformedEventDecision)
+	}
+	if *decision.LastApplied < 0 || *decision.NextSequence < 1 || *decision.NextSequence != *decision.LastApplied+1 {
+		return nil, fmt.Errorf("%w: invalid cursor", ErrMalformedEventDecision)
+	}
+	switch *decision.Decision {
+	case "applied", "stored_answer", "waiting", "refused":
+	default:
+		return nil, fmt.Errorf("%w: unknown decision %q", ErrMalformedEventDecision, *decision.Decision)
+	}
+	for _, events := range []*[]kernelStreamEvent{decision.AppliedEvents, decision.WaitingEvents} {
+		for _, event := range *events {
+			if event.Sequence == nil || *event.Sequence < 1 || event.ContentDigest == nil || *event.ContentDigest == "" || event.StoredAnswer == nil {
+				return nil, fmt.Errorf("%w: incomplete stream event", ErrMalformedEventDecision)
+			}
+		}
+	}
+	return &decision, nil
+}
+
+func buildEventTransition(incoming DecisionEvent, cursor int64, waiting []journal.Event, out *kernelEventDecision) (journal.EventTransition, []journal.Event, []journal.Event, error) {
+	if *out.InitiativeID != incoming.InitiativeID || *out.Source != incoming.Source {
+		return journal.EventTransition{}, nil, nil, fmt.Errorf("%w: initiative/source echo mismatch", ErrMalformedEventDecision)
+	}
+	known := append([]journal.Event(nil), waiting...)
+	materialize := func(raw kernelStreamEvent) (journal.Event, error) {
+		if *raw.Sequence == incoming.Sequence && *raw.ContentDigest == incoming.ContentDigest {
+			if *raw.StoredAnswer != *out.StoredAnswer {
+				return journal.Event{}, fmt.Errorf("%w: incoming answer mismatch", ErrMalformedEventDecision)
+			}
+			return eventFromIncoming(incoming, *raw.StoredAnswer), nil
+		}
+		for _, event := range known {
+			if event.Sequence == *raw.Sequence && event.ContentDigest == *raw.ContentDigest {
+				if event.Answer != *raw.StoredAnswer {
+					return journal.Event{}, fmt.Errorf("%w: waiting answer mismatch", ErrMalformedEventDecision)
+				}
+				return event, nil
+			}
+		}
+		return journal.Event{}, fmt.Errorf("%w: event output was not an input fact", ErrMalformedEventDecision)
+	}
+	applied := make([]journal.Event, 0, len(*out.AppliedEvents))
+	for _, raw := range *out.AppliedEvents {
+		event, err := materialize(raw)
+		if err != nil {
+			return journal.EventTransition{}, nil, nil, err
+		}
+		applied = append(applied, event)
+	}
+	held := make([]journal.Event, 0, len(*out.WaitingEvents))
+	for _, raw := range *out.WaitingEvents {
+		event, err := materialize(raw)
+		if err != nil {
+			return journal.EventTransition{}, nil, nil, err
+		}
+		held = append(held, event)
+	}
+
+	switch *out.Decision {
+	case "applied":
+		if len(applied) == 0 || *out.LastApplied != cursor+int64(len(applied)) || *out.StoredAnswer != incoming.Answer {
+			return journal.EventTransition{}, nil, nil, fmt.Errorf("%w: invalid applied transition", ErrMalformedEventDecision)
+		}
+		found := false
+		for i, event := range applied {
+			if event.Sequence != cursor+int64(i)+1 {
+				return journal.EventTransition{}, nil, nil, fmt.Errorf("%w: applied events are not contiguous", ErrMalformedEventDecision)
+			}
+			found = found || event.EventID == incoming.EventID
+		}
+		if !found {
+			return journal.EventTransition{}, nil, nil, fmt.Errorf("%w: applied transition omitted incoming event", ErrMalformedEventDecision)
+		}
+		if *out.ErrorCode != "" {
+			return journal.EventTransition{}, nil, nil, fmt.Errorf("%w: applied transition has error", ErrMalformedEventDecision)
+		}
+	case "waiting":
+		if len(applied) != 0 || *out.LastApplied != cursor || *out.StoredAnswer != incoming.Answer {
+			return journal.EventTransition{}, nil, nil, fmt.Errorf("%w: invalid waiting transition", ErrMalformedEventDecision)
+		}
+		found := false
+		for _, event := range held {
+			found = found || event.EventID == incoming.EventID
+		}
+		if !found || *out.ErrorCode != "event_gap" {
+			return journal.EventTransition{}, nil, nil, fmt.Errorf("%w: waiting transition omitted event or gap", ErrMalformedEventDecision)
+		}
+	case "refused":
+		if len(applied) != 0 || *out.LastApplied != cursor || *out.ErrorCode == "" {
+			return journal.EventTransition{}, nil, nil, fmt.Errorf("%w: invalid refused transition", ErrMalformedEventDecision)
+		}
+	case "stored_answer":
+		// A positive read should make this unreachable, but accept it only when the
+		// journal race inserted the exact event between reads; never apply an effect.
+		if len(applied) != 0 || *out.LastApplied != cursor {
+			return journal.EventTransition{}, nil, nil, fmt.Errorf("%w: invalid stored answer transition", ErrMalformedEventDecision)
+		}
+	}
+
+	transitionEvent := eventFromIncoming(incoming, *out.StoredAnswer)
+	transitionEvent.Decision = *out.Decision
+	transitionEvent.ErrorCode = *out.ErrorCode
+	transitionEvent.LastApplied = *out.LastApplied
+	transitionEvent.NextSequence = *out.NextSequence
+	return journal.EventTransition{
+		Event: transitionEvent, ExpectedLastApplied: cursor,
+		LastApplied: *out.LastApplied, NextSequence: *out.NextSequence,
+		Decision: *out.Decision, ErrorCode: *out.ErrorCode,
+		AppliedEvents: applied, WaitingEvents: held,
+	}, applied, held, nil
+}
+
+func (l *Loop) eventGapDutyLocked(event DecisionEvent, out *kernelEventDecision) *journal.Duty {
+	if *out.Decision != "waiting" || *out.ErrorCode != "event_gap" {
+		return nil
+	}
+	operationID := event.ItemID
+	if l.initiative != nil {
+		for _, item := range l.initiative.Items {
+			if item.ID == event.ItemID && item.OperationID != "" {
+				operationID = item.OperationID
+				break
+			}
+		}
+	}
+	stable := event.InitiativeID + "::" + event.Source + "::" + fmt.Sprint(*out.NextSequence)
+	return &journal.Duty{
+		DutyID: "event-gap::" + stable, OperationID: operationID, Kind: "reconcile_event_order",
+		AvailableAt: time.Now().UTC(), Owner: "governance-service", StableKey: stable,
+	}
+}
+
+func eventKernelFact(event journal.Event) any {
+	return map[string]any{"sequence": event.Sequence, "content_digest": event.ContentDigest, "stored_answer": event.Answer}
+}
+
+func eventFromIncoming(event DecisionEvent, answer string) journal.Event {
+	return journal.Event{EventID: event.EventID, InitiativeID: event.InitiativeID, Source: event.Source,
+		Sequence: event.Sequence, ContentDigest: event.ContentDigest, Kind: event.Kind, ItemID: event.ItemID, Answer: answer}
+}
+
+func sameIncomingEvent(stored journal.Event, incoming DecisionEvent) bool {
+	return stored.EventID == incoming.EventID && stored.InitiativeID == incoming.InitiativeID && stored.Source == incoming.Source &&
+		stored.Sequence == incoming.Sequence && stored.ContentDigest == incoming.ContentDigest &&
+		stored.Kind == incoming.Kind && stored.ItemID == incoming.ItemID && stored.Answer == incoming.Answer
+}
+
+func decisionFromStoredEvent(event journal.Event) EventDecision {
+	fact := journal.Event{EventID: event.EventID, InitiativeID: event.InitiativeID, Source: event.Source,
+		Sequence: event.Sequence, ContentDigest: event.ContentDigest, Kind: event.Kind, ItemID: event.ItemID, Answer: event.Answer}
+	decision := EventDecision{EventID: event.EventID, InitiativeID: event.InitiativeID, Source: event.Source,
+		ContentDigest: event.ContentDigest, Kind: event.Kind, ItemID: event.ItemID,
+		Decision: event.Decision, Result: event.Answer, ErrorCode: event.ErrorCode, Sequence: event.Sequence,
+		LastApplied: event.LastApplied, NextSequence: event.NextSequence}
+	if event.Decision == "applied" {
+		decision.AppliedEvents = []journal.Event{fact}
+	} else if event.Decision == "waiting" {
+		decision.WaitingEvents = []journal.Event{fact}
+	}
+	return decision
+}
+
+func (l *Loop) applyEventEffectLocked(event journal.Event) error {
+	effect, err := eventEffect(event.Kind)
+	if err != nil {
+		return err
+	}
+	switch effect {
+	case "permission_withdrawal":
+		l.permissionRevoked[event.ItemID] = true
+	case "holder_change":
+		l.holderFenced[event.ItemID] = true
+	}
+	return nil
+}
+
+func (l *Loop) eventBlocksItemLocked(itemID string) bool {
+	return l.permissionRevoked[itemID] || l.permissionRevoked["*"] || l.permissionRevoked["all"] ||
+		l.holderFenced[itemID] || l.holderFenced["*"] || l.holderFenced["all"]
+}
+
+// RecordAck is the service ACK boundary. It observes the same durable event effects as dispatch
+// and outbox recheck, preventing an old holder from recording an ACK after holder change.
+func (l *Loop) RecordAck(ctx context.Context, aggregate, itemID, receipt string) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.eventBlocksItemLocked(itemID) {
+		return errors.New("ack holder or permission is fenced by an applied event")
+	}
+	return l.store.RecordAck(ctx, aggregate, itemID, receipt)
+}

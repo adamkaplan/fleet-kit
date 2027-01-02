@@ -58,13 +58,31 @@ CREATE TABLE IF NOT EXISTS governance_event_streams (
 CREATE TABLE IF NOT EXISTS governance_stream_events (
   stream_key text NOT NULL,
   sequence bigint NOT NULL,
-  event_id text NOT NULL UNIQUE,
+  event_id text NOT NULL,
   content_digest text NOT NULL,
+  kind text NOT NULL DEFAULT '',
+  item_id text NOT NULL DEFAULT '',
   stored_answer text NOT NULL,
-  state text NOT NULL CHECK (state IN ('applied', 'waiting')),
+  state text NOT NULL CHECK (state IN ('applied', 'waiting', 'refused')),
+  decision text NOT NULL DEFAULT '',
+  error_code text NOT NULL DEFAULT '',
+  last_applied bigint NOT NULL DEFAULT 0,
+  next_sequence bigint NOT NULL DEFAULT 1,
   committed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   PRIMARY KEY (stream_key, sequence)
 );
+ALTER TABLE governance_stream_events ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT '';
+ALTER TABLE governance_stream_events ADD COLUMN IF NOT EXISTS item_id text NOT NULL DEFAULT '';
+ALTER TABLE governance_stream_events ADD COLUMN IF NOT EXISTS decision text NOT NULL DEFAULT '';
+ALTER TABLE governance_stream_events ADD COLUMN IF NOT EXISTS error_code text NOT NULL DEFAULT '';
+ALTER TABLE governance_stream_events ADD COLUMN IF NOT EXISTS last_applied bigint NOT NULL DEFAULT 0;
+ALTER TABLE governance_stream_events ADD COLUMN IF NOT EXISTS next_sequence bigint NOT NULL DEFAULT 1;
+ALTER TABLE governance_stream_events DROP CONSTRAINT IF EXISTS governance_stream_events_event_id_key;
+ALTER TABLE governance_stream_events DROP CONSTRAINT IF EXISTS governance_stream_events_state_check;
+ALTER TABLE governance_stream_events ADD CONSTRAINT governance_stream_events_state_check
+  CHECK (state IN ('applied', 'waiting', 'refused'));
+CREATE UNIQUE INDEX IF NOT EXISTS governance_stream_events_stream_event_id
+  ON governance_stream_events(stream_key, event_id);
 
 -- Step-2 Rule C.  The operation and the failure are one durability boundary, not two calls.
 CREATE TABLE IF NOT EXISTS governance_operations (

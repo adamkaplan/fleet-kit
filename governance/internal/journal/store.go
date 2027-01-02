@@ -372,15 +372,16 @@ func (s *Store) CloseDuty(ctx context.Context, id string) error {
 // Event is the exact typed output crossing from the compiled kernel to the journal.  The
 // answer is deliberately opaque: the journal stores the kernel answer but never invents one.
 type Event struct {
-	EventID, InitiativeID, Source, ContentDigest, Answer string
-	Sequence                                             int64
+	EventID, InitiativeID, Source, ContentDigest, Kind, ItemID, Answer string
+	Decision, ErrorCode                                                string
+	Sequence, LastApplied, NextSequence                                int64
 }
 
 type EventTransition struct {
 	Event                            Event
 	ExpectedLastApplied, LastApplied int64
 	NextSequence                     int64
-	Decision                         string
+	Decision, ErrorCode              string
 	AppliedEvents, WaitingEvents     []Event
 	NextDuty                         *Duty
 }
@@ -391,50 +392,78 @@ type EventTransitionResult struct {
 	StoredAnswer              string
 }
 
-func upsertStreamEvent(key string, event Event, state string) string {
-	return fmt.Sprintf(`INSERT INTO governance_stream_events(stream_key,sequence,event_id,content_digest,stored_answer,state) VALUES (%s,%d,%s,%s,%s,%s) ON CONFLICT(stream_key,sequence) DO UPDATE SET event_id=EXCLUDED.event_id,stored_answer=EXCLUDED.stored_answer,state=EXCLUDED.state WHERE governance_stream_events.event_id=EXCLUDED.event_id AND governance_stream_events.content_digest=EXCLUDED.content_digest; IF NOT EXISTS (SELECT 1 FROM governance_stream_events WHERE stream_key=%s AND sequence=%d AND event_id=%s AND content_digest=%s AND stored_answer=%s) THEN RAISE EXCEPTION 'governance_event_conflict'; END IF;`, q(key), event.Sequence, q(event.EventID), q(event.ContentDigest), q(event.Answer), q(state), q(key), event.Sequence, q(event.EventID), q(event.ContentDigest), q(event.Answer))
+func upsertStreamEvent(key string, event Event, state, decision, errorCode string, lastApplied, nextSequence int64) string {
+	return fmt.Sprintf(`INSERT INTO governance_stream_events(stream_key,sequence,event_id,content_digest,kind,item_id,stored_answer,state,decision,error_code,last_applied,next_sequence) VALUES (%s,%d,%s,%s,%s,%s,%s,%s,%s,%s,%d,%d) ON CONFLICT(stream_key,sequence) DO UPDATE SET event_id=EXCLUDED.event_id,kind=EXCLUDED.kind,item_id=EXCLUDED.item_id,stored_answer=EXCLUDED.stored_answer,state=EXCLUDED.state,decision=EXCLUDED.decision,error_code=EXCLUDED.error_code,last_applied=EXCLUDED.last_applied,next_sequence=EXCLUDED.next_sequence WHERE governance_stream_events.event_id=EXCLUDED.event_id AND governance_stream_events.content_digest=EXCLUDED.content_digest AND governance_stream_events.kind=EXCLUDED.kind AND governance_stream_events.item_id=EXCLUDED.item_id; IF NOT EXISTS (SELECT 1 FROM governance_stream_events WHERE stream_key=%s AND sequence=%d AND event_id=%s AND content_digest=%s AND kind=%s AND item_id=%s AND stored_answer=%s) THEN RAISE EXCEPTION 'governance_event_conflict'; END IF;`, q(key), event.Sequence, q(event.EventID), q(event.ContentDigest), q(event.Kind), q(event.ItemID), q(event.Answer), q(state), q(decision), q(errorCode), lastApplied, nextSequence, q(key), event.Sequence, q(event.EventID), q(event.ContentDigest), q(event.Kind), q(event.ItemID), q(event.Answer))
+}
+
+func parseEventRow(initiativeID, source, out string) (Event, error) {
+	parts := strings.Split(out, "\t")
+	if len(parts) != 11 {
+		return Event{}, fmt.Errorf("bad event row %q", out)
+	}
+	sequence, e1 := strconv.ParseInt(parts[1], 10, 64)
+	lastApplied, e2 := strconv.ParseInt(parts[9], 10, 64)
+	nextSequence, e3 := strconv.ParseInt(parts[10], 10, 64)
+	if e1 != nil || e2 != nil || e3 != nil {
+		return Event{}, fmt.Errorf("bad event row %q", out)
+	}
+	return Event{EventID: parts[0], InitiativeID: initiativeID, Source: source, Sequence: sequence,
+		ContentDigest: parts[2], Kind: parts[3], ItemID: parts[4], Answer: parts[5],
+		Decision: parts[7], ErrorCode: parts[8], LastApplied: lastApplied, NextSequence: nextSequence}, nil
+}
+
+// ErrEventNotFound is intentionally distinct from a journal read failure.
+var ErrEventNotFound = errors.New("event not found")
+
+// ReadEvent performs the positive, exact replay read before policy is consulted.
+func (s *Store) ReadEvent(ctx context.Context, initiativeID, source, eventID string) (Event, error) {
+	if initiativeID == "" || source == "" || eventID == "" {
+		return Event{}, errors.New("event replay identity is incomplete")
+	}
+	out, err := s.psql(ctx, `SELECT event_id,sequence,content_digest,kind,item_id,stored_answer,state,decision,error_code,last_applied,next_sequence FROM governance_stream_events WHERE stream_key=`+q(eventStreamKey(initiativeID, source))+` AND event_id=`+q(eventID))
+	if err != nil {
+		return Event{}, err
+	}
+	if out == "" {
+		return Event{}, ErrEventNotFound
+	}
+	return parseEventRow(initiativeID, source, out)
 }
 
 // ApplyEventTransition atomically stores the per-stream cursor, exact content answer and all
-// waiting/applied event rows.  ExpectedLastApplied is checked only after the event-id replay
-// lookup, so a durable answer remains replayable even after a newer transition.
+// waiting/applied event rows. ExpectedLastApplied is checked only after a positive replay read.
 func (s *Store) ApplyEventTransition(ctx context.Context, t EventTransition) (EventTransitionResult, error) {
 	e := t.Event
-	if e.EventID == "" || e.InitiativeID == "" || e.Source == "" {
+	if e.EventID == "" || e.InitiativeID == "" || e.Source == "" || e.Sequence < 1 || e.ContentDigest == "" {
 		return EventTransitionResult{}, errors.New("event stream identity is incomplete")
 	}
 	key := eventStreamKey(e.InitiativeID, e.Source)
-	replay, err := s.psql(ctx, `SELECT last_applied,stored_answer FROM governance_stream_events e JOIN governance_event_streams s USING(stream_key) WHERE event_id=`+q(e.EventID))
-	if err != nil {
-		return EventTransitionResult{}, err
-	}
-	if replay != "" {
-		row := strings.Split(replay, "\t")
-		if len(row) != 2 {
-			return EventTransitionResult{}, fmt.Errorf("bad event replay %q", replay)
-		}
-		match, err := s.psql(ctx, fmt.Sprintf(`SELECT EXISTS(SELECT 1 FROM governance_stream_events WHERE event_id=%s AND stream_key=%s AND sequence=%d AND content_digest=%s AND stored_answer=%s)`, q(e.EventID), q(key), e.Sequence, q(e.ContentDigest), q(e.Answer)))
-		if err != nil {
-			return EventTransitionResult{}, err
-		}
-		if match != "t" {
+	stored, err := s.ReadEvent(ctx, e.InitiativeID, e.Source, e.EventID)
+	if err == nil {
+		if stored.Sequence != e.Sequence || stored.ContentDigest != e.ContentDigest || stored.Kind != e.Kind || stored.ItemID != e.ItemID || stored.Answer != e.Answer {
 			return EventTransitionResult{}, ErrEventConflict
 		}
-		cursor, _ := strconv.ParseInt(row[0], 10, 64)
-		return EventTransitionResult{Replay: true, LastApplied: cursor, NextSequence: cursor + 1, StoredAnswer: row[1]}, nil
+		return EventTransitionResult{Replay: true, LastApplied: stored.LastApplied, NextSequence: stored.NextSequence, StoredAnswer: stored.Answer}, nil
+	}
+	if !errors.Is(err, ErrEventNotFound) {
+		return EventTransitionResult{}, err
 	}
 
-	statements := fmt.Sprintf(`BEGIN; SELECT pg_advisory_xact_lock(hashtext(%s)); DO $apply$ BEGIN IF EXISTS (SELECT 1 FROM governance_stream_events WHERE event_id=%s) THEN IF NOT EXISTS (SELECT 1 FROM governance_stream_events WHERE event_id=%s AND stream_key=%s AND sequence=%d AND content_digest=%s AND stored_answer=%s) THEN RAISE EXCEPTION 'governance_event_conflict'; END IF; RETURN; END IF; INSERT INTO governance_event_streams(stream_key,initiative_id,source,last_applied) VALUES (%s,%s,%s,%d) ON CONFLICT(stream_key) DO NOTHING; IF (SELECT last_applied FROM governance_event_streams WHERE stream_key=%s) <> %d THEN RAISE EXCEPTION 'governance_revision_conflict'; END IF;`,
-		q(key), q(e.EventID), q(e.EventID), q(key), e.Sequence, q(e.ContentDigest), q(e.Answer),
+	statements := fmt.Sprintf(`BEGIN; SELECT pg_advisory_xact_lock(hashtext(%s)); DO $apply$ BEGIN IF EXISTS (SELECT 1 FROM governance_stream_events WHERE stream_key=%s AND event_id=%s) THEN IF NOT EXISTS (SELECT 1 FROM governance_stream_events WHERE stream_key=%s AND event_id=%s AND sequence=%d AND content_digest=%s AND kind=%s AND item_id=%s AND stored_answer=%s) THEN RAISE EXCEPTION 'governance_event_conflict'; END IF; RAISE EXCEPTION 'governance_event_replay'; END IF; INSERT INTO governance_event_streams(stream_key,initiative_id,source,last_applied) VALUES (%s,%s,%s,%d) ON CONFLICT(stream_key) DO NOTHING; IF (SELECT last_applied FROM governance_event_streams WHERE stream_key=%s) <> %d THEN RAISE EXCEPTION 'governance_revision_conflict'; END IF;`,
+		q(key), q(key), q(e.EventID), q(key), q(e.EventID), e.Sequence, q(e.ContentDigest), q(e.Kind), q(e.ItemID), q(e.Answer),
 		q(key), q(e.InitiativeID), q(e.Source), t.ExpectedLastApplied, q(key), t.ExpectedLastApplied)
 	for _, applied := range t.AppliedEvents {
-		statements += upsertStreamEvent(key, applied, "applied")
+		statements += upsertStreamEvent(key, applied, "applied", "applied", "", t.LastApplied, t.NextSequence)
 	}
 	for _, waiting := range t.WaitingEvents {
-		statements += upsertStreamEvent(key, waiting, "waiting")
+		if waiting.EventID == e.EventID {
+			statements += upsertStreamEvent(key, waiting, "waiting", t.Decision, t.ErrorCode, t.LastApplied, t.NextSequence)
+		} else {
+			statements += upsertStreamEvent(key, waiting, "waiting", "waiting", "event_gap", t.LastApplied, t.NextSequence)
+		}
 	}
-	if t.Decision == "waiting" {
-		statements += upsertStreamEvent(key, e, "waiting")
+	if t.Decision == "refused" {
+		statements += upsertStreamEvent(key, e, "refused", "refused", t.ErrorCode, t.LastApplied, t.NextSequence)
 	}
 	statements += fmt.Sprintf(`UPDATE governance_event_streams SET last_applied=%d WHERE stream_key=%s;`, t.LastApplied, q(key))
 	if t.NextDuty != nil {
@@ -443,6 +472,12 @@ func (s *Store) ApplyEventTransition(ctx context.Context, t EventTransition) (Ev
 	statements += `END $apply$; COMMIT;`
 	if _, err := s.psql(ctx, statements); err != nil {
 		switch {
+		case strings.Contains(err.Error(), "governance_event_replay"):
+			stored, readErr := s.ReadEvent(ctx, e.InitiativeID, e.Source, e.EventID)
+			if readErr != nil {
+				return EventTransitionResult{}, readErr
+			}
+			return EventTransitionResult{Replay: true, LastApplied: stored.LastApplied, NextSequence: stored.NextSequence, StoredAnswer: stored.Answer}, nil
 		case strings.Contains(err.Error(), "governance_revision_conflict"):
 			return EventTransitionResult{}, ErrRevisionConflict
 		case strings.Contains(err.Error(), "governance_event_conflict"):
@@ -455,13 +490,19 @@ func (s *Store) ApplyEventTransition(ctx context.Context, t EventTransition) (Ev
 }
 
 func (s *Store) ReadEventStream(ctx context.Context, initiativeID, source string) (int64, []Event, error) {
+	if initiativeID == "" || source == "" {
+		return 0, nil, errors.New("event stream identity is incomplete")
+	}
 	key := eventStreamKey(initiativeID, source)
 	cursor, err := s.psql(ctx, `SELECT COALESCE((SELECT last_applied FROM governance_event_streams WHERE stream_key=`+q(key)+`),0)`)
 	if err != nil {
 		return 0, nil, err
 	}
-	last, _ := strconv.ParseInt(cursor, 10, 64)
-	out, err := s.psql(ctx, `SELECT event_id,sequence,content_digest,stored_answer FROM governance_stream_events WHERE stream_key=`+q(key)+` AND state='waiting' ORDER BY sequence`)
+	last, err := strconv.ParseInt(cursor, 10, 64)
+	if err != nil {
+		return 0, nil, fmt.Errorf("bad event cursor %q", cursor)
+	}
+	out, err := s.psql(ctx, `SELECT event_id,sequence,content_digest,kind,item_id,stored_answer,state,decision,error_code,last_applied,next_sequence FROM governance_stream_events WHERE stream_key=`+q(key)+` AND state='waiting' ORDER BY sequence`)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -470,15 +511,40 @@ func (s *Store) ReadEventStream(ctx context.Context, initiativeID, source string
 		if line == "" {
 			continue
 		}
-		parts := strings.SplitN(line, "\t", 4)
-		if len(parts) != 4 {
-			return 0, nil, fmt.Errorf("bad waiting event %q", line)
+		event, err := parseEventRow(initiativeID, source, line)
+		if err != nil {
+			return 0, nil, err
 		}
-		seq, _ := strconv.ParseInt(parts[1], 10, 64)
-		waiting = append(waiting, Event{EventID: parts[0], InitiativeID: initiativeID, Source: source,
-			Sequence: seq, ContentDigest: parts[2], Answer: parts[3]})
+		waiting = append(waiting, event)
 	}
 	return last, waiting, nil
+}
+
+// ReadAppliedEvents returns durable effects in commit order for service restart hydration.
+func (s *Store) ReadAppliedEvents(ctx context.Context, initiativeID string) ([]Event, error) {
+	if initiativeID == "" {
+		return nil, errors.New("initiative identity is incomplete")
+	}
+	out, err := s.psql(ctx, `SELECT stream.source,event_id,sequence,content_digest,kind,item_id,stored_answer,state,decision,error_code,last_applied,next_sequence FROM governance_stream_events event JOIN governance_event_streams stream USING(stream_key) WHERE stream.initiative_id=`+q(initiativeID)+` AND event.state='applied' ORDER BY stream.source,event.sequence,event_id`)
+	if err != nil {
+		return nil, err
+	}
+	var applied []Event
+	for _, line := range strings.Split(out, "\n") {
+		if line == "" {
+			continue
+		}
+		parts := strings.SplitN(line, "\t", 2)
+		if len(parts) != 2 {
+			return nil, fmt.Errorf("bad applied event %q", line)
+		}
+		event, err := parseEventRow(initiativeID, parts[0], parts[1])
+		if err != nil {
+			return nil, err
+		}
+		applied = append(applied, event)
+	}
+	return applied, nil
 }
 
 // OperationFailure is the complete typed operation/failure pair owned by one revision.
