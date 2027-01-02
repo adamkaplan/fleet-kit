@@ -14,6 +14,7 @@ import os
 import errno
 import tempfile
 import threading
+import stat
 import time
 from pathlib import Path
 
@@ -513,6 +514,8 @@ class SubmissionStore:
     _MAX_BYTES = 4 * 1024 * 1024
     _MAX_LEGACY_BYTES = 16 * 1024 * 1024
     _MAX_ENTRIES = 2048
+    _ARCHIVE_MAX_ENTRIES = 2048
+    _ARCHIVE_MAX_BYTES = 4 * 1024 * 1024
     # One production classification table. Active and unknown states are never compacted.
     _ACTIVE_STATES = frozenset({"not_submitted", "transport_queued", "indeterminate", "admitted"})
     _SETTLED_TERMINAL_STATES = frozenset({"rejected"})
@@ -535,8 +538,6 @@ class SubmissionStore:
         if not isinstance(doc, dict) or set(doc) != {"entries"} or not isinstance(doc.get("entries"), dict):
             raise CodecError("unknown_field", "corrupt submission store")
         entries = doc["entries"]
-        if len(entries) > self._MAX_ENTRIES:
-            raise CodecError("store_capacity_exceeded", "submission store contains too many entries")
         for domain_key, entry in entries.items():
             if not isinstance(domain_key, str) or not domain_key or not isinstance(entry, dict):
                 raise CodecError("unknown_field", "corrupt submission store")
@@ -547,6 +548,57 @@ class SubmissionStore:
             if not isinstance(entry.get("spec_sha256", ""), str) or not isinstance(entry.get("work_id", ""), str):
                 raise CodecError("unknown_field", "corrupt submission identity")
         return doc
+
+    @property
+    def archive_path(self) -> Path:
+        return self.path.with_name(self.path.stem + "-settlement-archive" + self.path.suffix)
+
+    def _load_archive(self) -> dict:
+        try:
+            info = os.lstat(self.archive_path)
+            if not isinstance(info.st_mode, int) or info.st_size > self._ARCHIVE_MAX_BYTES:
+                raise CodecError("submission_settlement_archive_full", "submission settlement archive capacity exceeded")
+            if not stat.S_ISREG(info.st_mode):
+                raise CodecError("unsafe_submission_settlement_archive", "submission settlement archive is not a regular file")
+        except FileNotFoundError:
+            return {"entries": {}}
+        except OSError:
+            raise CodecError("unreadable_submission_settlement_archive", "submission settlement archive cannot be inspected") from None
+        try:
+            raw = read_bytes(self.archive_path, self._ARCHIVE_MAX_BYTES)
+        except OSError as err:
+            if isinstance(err, SafeIOError):
+                raise CodecError("unsafe_submission_settlement_archive", "submission settlement archive is not a bounded regular file") from None
+            raise CodecError("unreadable_submission_settlement_archive", "submission settlement archive cannot be read") from None
+        if len(raw) > self._ARCHIVE_MAX_BYTES:
+            raise CodecError("submission_settlement_archive_full", "submission settlement archive capacity exceeded")
+        try:
+            doc = parse_strict_json(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, CodecError):
+            raise CodecError("corrupt_submission_settlement_archive", "submission settlement archive is corrupt") from None
+        if not isinstance(doc, dict) or set(doc) != {"entries"} or not isinstance(doc["entries"], dict):
+            raise CodecError("corrupt_submission_settlement_archive", "submission settlement archive is corrupt")
+        if len(doc["entries"]) > self._ARCHIVE_MAX_ENTRIES:
+            raise CodecError("submission_settlement_archive_full", "submission settlement archive capacity exceeded")
+        try:
+            self._validate_entries(doc["entries"])
+        except CodecError:
+            raise CodecError("corrupt_submission_settlement_archive", "submission settlement archive is corrupt") from None
+        for entry in doc["entries"].values():
+            if not isinstance(entry, dict) or entry.get("state") != "rejected" or not str(entry.get("settlement_ack") or "").strip():
+                raise CodecError("corrupt_submission_settlement_archive", "submission settlement archive lacks exact settlement proof")
+        return doc
+
+    def _validate_entries(self, entries: dict) -> None:
+        for domain_key, entry in entries.items():
+            if not isinstance(domain_key, str) or not domain_key or not isinstance(entry, dict):
+                raise CodecError("unknown_field", "corrupt submission identity")
+            if set(entry) - self._ENTRY_FIELDS:
+                raise CodecError("unknown_field", "corrupt submission entry")
+            if not isinstance(entry.get("state"), str) or not entry.get("state"):
+                raise CodecError("unknown_field", "invalid submission state")
+            if not isinstance(entry.get("spec_sha256", ""), str) or not isinstance(entry.get("work_id", ""), str):
+                raise CodecError("unknown_field", "corrupt submission identity")
 
     def _load_bytes(self, limit: int) -> bytes | None:
         try:
@@ -587,15 +639,53 @@ class SubmissionStore:
             doc = self._validate_doc(parse_strict_json(raw_bytes.decode("utf-8")))
         except UnicodeDecodeError:
             raise CodecError("unknown_field", "corrupt submission store") from None
-        if len(raw_bytes) <= self._MAX_BYTES:
+        if len(doc["entries"]) <= self._MAX_ENTRIES and len(raw_bytes) <= self._MAX_BYTES:
             return doc
-        # A prior valid store gets one bounded recovery opportunity. Only a refusal with
-        # an explicit external-consumption proof can be compacted; active bytes survive.
+        # Legacy recovery is proof-driven only. Move settled exact identities to the
+        # bounded read-through archive and leave every active/malformed byte untouched
+        # if one excess identity cannot be proven.
         recovered = {"entries": dict(doc["entries"])}
-        if self._compact_to_limit(recovered, protect_key=None):
-            _atomic_write_json(self.path, recovered, max_bytes=self._MAX_BYTES)
+        if self._archive_settled_excess(recovered, required=True):
+            try:
+                _atomic_write_json(self.path, recovered, max_bytes=self._MAX_BYTES)
+            except CodecError:
+                raise CodecError("store_capacity_exceeded", "legacy submission store recovery cannot fit safely") from None
             return recovered
-        raise CodecError("store_capacity_exceeded", "oversized submission store has no proven-settled recovery path")
+        raise CodecError("store_capacity_exceeded", "oversized submission store has unproved active entries")
+
+    def _archive_settled_excess(self, doc: dict, *, required: bool) -> bool:
+        entries = doc.get("entries") if isinstance(doc, dict) else None
+        if not isinstance(entries, dict):
+            return False
+        archive = self._load_archive()
+        candidates = [
+            (str(entry.get("settled_at_epoch_s") or entry.get("deadline_epoch_s") or 0), key, entry)
+            for key, entry in entries.items()
+            if isinstance(entry, dict) and self._settled_candidate(entry)
+        ]
+        candidates.sort(key=lambda row: (row[0], row[1]))
+        needed_count = max(0, len(entries) - self._MAX_ENTRIES)
+        needed_bytes = max(0, len(json.dumps(doc, sort_keys=True, indent=2, ensure_ascii=False).encode("utf-8")) - self._MAX_BYTES)
+        moved = 0
+        for _age, key, entry in candidates:
+            if key in archive["entries"] and archive["entries"][key] != self._tombstone(entry):
+                raise CodecError("settlement_archive_identity_conflict", "settled submission identity conflicts with archive")
+            archive["entries"][key] = self._tombstone(entry)
+            del entries[key]
+            moved += 1
+            if len(entries) <= self._MAX_ENTRIES and len(json.dumps(doc, sort_keys=True, indent=2, ensure_ascii=False).encode("utf-8")) <= self._MAX_BYTES:
+                break
+        if (needed_count and len(entries) > self._MAX_ENTRIES) or (needed_bytes and len(json.dumps(doc, sort_keys=True, indent=2, ensure_ascii=False).encode("utf-8")) > self._MAX_BYTES):
+            return False
+        if not moved:
+            return len(entries) <= self._MAX_ENTRIES and len(json.dumps(doc, sort_keys=True, indent=2, ensure_ascii=False).encode("utf-8")) <= self._MAX_BYTES
+        if len(archive["entries"]) > self._ARCHIVE_MAX_ENTRIES:
+            raise CodecError("submission_settlement_archive_full", "submission settlement archive entry capacity exceeded")
+        try:
+            _atomic_write_json(self.archive_path, archive, max_bytes=self._ARCHIVE_MAX_BYTES)
+        except CodecError:
+            raise CodecError("submission_settlement_archive_full", "submission settlement archive capacity exceeded") from None
+        return True
 
     def _settled_candidate(self, entry: dict) -> bool:
         return (
@@ -628,15 +718,19 @@ class SubmissionStore:
         return len(json.dumps(doc, sort_keys=True, indent=2, ensure_ascii=False).encode("utf-8")) <= self._MAX_BYTES
 
     def _save(self, doc: dict, *, protect_key: str | None = None) -> None:
-        """Save atomically, compacting only acknowledged refused identities to tombstones."""
+        """Save atomically, archiving only externally acknowledged refused identities."""
         candidate = self._validate_doc(doc)
+        if len(candidate["entries"]) > self._MAX_ENTRIES or len(json.dumps(candidate, sort_keys=True, indent=2, ensure_ascii=False).encode("utf-8")) > self._MAX_BYTES:
+            if not self._archive_settled_excess(candidate, required=True):
+                raise CodecError("store_capacity_exceeded", "submission store has unproved active entries at capacity")
         if not self._compact_to_limit(candidate, protect_key=protect_key):
             raise CodecError("store_capacity_exceeded", "submission store capacity exceeded without proven-settled entries")
         _atomic_write_json(self.path, candidate, max_bytes=self._MAX_BYTES)
 
     def get(self, domain_key: str) -> dict | None:
         with _file_lock(self.path):
-            return self._load()["entries"].get(domain_key)
+            live = self._load()["entries"].get(domain_key)
+            return live if live is not None else self._load_archive()["entries"].get(domain_key)
 
     def _step_unlocked(self, doc: dict, domain_key: str, spec_sha256: str, event: str, **event_fields) -> dict:
         cur = doc["entries"].get(domain_key) or {
@@ -676,6 +770,9 @@ class SubmissionStore:
         """Run one compiled transition, optionally upgrading only exact legacy identity metadata."""
         with _file_lock(self.path):
             doc = self._load()
+            archived = self._load_archive()["entries"].get(str(domain_key))
+            if isinstance(archived, dict):
+                return self._existing_rejection_reply(archived, spec_sha256, None)
             if exact_identity is not None:
                 if not isinstance(exact_identity, dict):
                     raise CodecError("incomplete_admission_binding", "exact admission identity is invalid")
@@ -720,6 +817,9 @@ class SubmissionStore:
         """Atomically check `submit_retry` and claim a fully identified queued submission."""
         with _file_lock(self.path):
             doc = self._load()
+            archived = self._load_archive()["entries"].get(str(domain_key))
+            if isinstance(archived, dict):
+                return self._existing_rejection_reply(archived, spec_sha256, submission_meta)
             pre = self._step_unlocked(doc, domain_key, spec_sha256, "submit_retry", incoming_spec_sha256=spec_sha256)
             if pre["action"] == "allow_initial_submit":
                 self._step_unlocked(doc, domain_key, spec_sha256, "queue_enqueued")
@@ -848,6 +948,14 @@ class SubmissionStore:
             return False
         with _file_lock(self.path):
             doc = self._load()
+            archived = self._load_archive()["entries"].get(str(domain_key))
+            if isinstance(archived, dict):
+                return (
+                    str(archived.get("spec_sha256") or "") == str(spec_sha256 or "")
+                    and str(archived.get("idempotency_key") or "") == str(idempotency_key or "")
+                    and str(archived.get("settlement_ack") or "") == ack
+                    and (not error_code or str(archived.get("error_code") or "") == str(error_code))
+                )
             entry = doc["entries"].get(str(domain_key))
             if not isinstance(entry, dict) or str(entry.get("state") or "") != "rejected":
                 return False
@@ -920,6 +1028,9 @@ class SubmissionStore:
         """Atomically record a compiled `local_pre_send_rejected` refusal ONLY from `not_submitted` under one lock."""
         with _file_lock(self.path):
             doc = self._load()
+            archived = self._load_archive()["entries"].get(str(domain_key))
+            if isinstance(archived, dict):
+                return self._existing_rejection_reply(archived, spec_sha256, refusal_meta)
             cur = doc["entries"].get(domain_key)
             if cur is not None and cur.get("state") != "not_submitted":
                 if cur.get("state") == "rejected":
@@ -952,6 +1063,9 @@ class SubmissionStore:
         """Atomically check state, re-evaluate compiled commissioning check, and either refuse or claim `transport_queued` under one lock."""
         with _file_lock(self.path):
             doc = self._load()
+            archived = self._load_archive()["entries"].get(str(domain_key))
+            if isinstance(archived, dict):
+                return self._existing_rejection_reply(archived, spec_sha256, refusal_meta)
             cur = doc["entries"].get(domain_key)
             if cur is not None and cur.get("state") == "rejected":
                 return self._existing_rejection_reply(cur, spec_sha256, refusal_meta)
@@ -985,7 +1099,10 @@ class SubmissionStore:
             return {}
         by_worker: dict[str, list[dict]] = {}
         with _file_lock(self.path):
-            entries = self._load().get("entries") or {}
+            entries = dict(self._load().get("entries") or {})
+            archive = self._load_archive().get("entries") or {}
+            for dk, ent in archive.items():
+                entries.setdefault(dk, ent)
             for dk, ent in entries.items():
                 if not isinstance(ent, dict) or ent.get("state") != "rejected":
                     continue
@@ -1015,7 +1132,10 @@ class SubmissionStore:
         if not own or not sup or (not wrk and not ikey):
             return None, ""
         with _file_lock(self.path):
-            entries = self._load().get("entries") or {}
+            entries = dict(self._load().get("entries") or {})
+            archive = self._load_archive().get("entries") or {}
+            for dk, ent in archive.items():
+                entries.setdefault(dk, ent)
             matches = []
             for dk, ent in entries.items():
                 if not isinstance(ent, dict) or ent.get("state") != "rejected":

@@ -705,6 +705,47 @@ structure CancelStepDecision where
   errorCode : String
   deriving DecidableEq, Repr
 
+def cancelRank : CancelState -> Nat
+  | .active => 0
+  | .cancelling => 1
+  | .cancelUnknown => 1
+  | .cancelled => 2
+  | .terminalPreserved => 2
+
+def cancelStateName : CancelState -> String
+  | .active => "active"
+  | .cancelling => "cancelling"
+  | .cancelUnknown => "cancel_unknown"
+  | .cancelled => "cancelled"
+  | .terminalPreserved => "terminal_preserved"
+
+structure CancelMergeInput where
+  current : CancelState
+  observed : CancelState
+  staleMarker : String
+  deriving DecidableEq, Repr
+
+structure CancelMergeDecision where
+  nextState : CancelState
+  writeState : Bool
+  staleMarker : String
+  writeStaleMarker : Bool
+  terminal : Bool
+  deriving DecidableEq, Repr
+
+/-- The single authority for merging an exact observed cancel decision into durable state. -/
+def decideCancelMerge (inp : CancelMergeInput) : CancelMergeDecision :=
+  if cancelRank inp.current > cancelRank inp.observed then
+    { nextState := inp.current, writeState := false, staleMarker := cancelStateName inp.observed,
+      writeStaleMarker := inp.staleMarker != cancelStateName inp.observed,
+      terminal := cancelRank inp.current == 2 }
+  else if cancelRank inp.observed > cancelRank inp.current then
+    { nextState := inp.observed, writeState := true, staleMarker := "", writeStaleMarker := !inp.staleMarker.isEmpty,
+      terminal := cancelRank inp.observed == 2 }
+  else
+    { nextState := inp.current, writeState := false, staleMarker := inp.staleMarker, writeStaleMarker := false,
+      terminal := cancelRank inp.current == 2 }
+
 def decideCancelStep (inp : CancelStepInput) : CancelStepDecision :=
   match inp.state with
   | .cancelled =>

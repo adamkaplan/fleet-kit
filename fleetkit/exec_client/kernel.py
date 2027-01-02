@@ -184,6 +184,22 @@ def decide_cancel_step(params: dict, binary: str | None = None, expected_sha256:
     return dict(res)
 
 
+def decide_cancel_merge(params: dict, binary: str | None = None, expected_sha256: str | None = None) -> dict:
+    """Merge one exact observed cancel state into durable state using compiled policy."""
+    res = _call_serialized("exec.cancel_merge", params, binary=binary, expected_sha256=expected_sha256)
+    keys = {"next_state", "write_state", "stale_marker", "write_stale_marker", "terminal"}
+    if set(res) != keys or res.get("next_state") not in _CANCEL_STATES:
+        raise KernelError("invalid exec.cancel_merge response shape")
+    if (
+        not isinstance(res.get("write_state"), bool)
+        or not isinstance(res.get("stale_marker"), str)
+        or not isinstance(res.get("write_stale_marker"), bool)
+        or not isinstance(res.get("terminal"), bool)
+    ):
+        raise KernelError("invalid exec.cancel_merge response shape")
+    return dict(res)
+
+
 def decide_observe_state(params: dict, binary: str | None = None, expected_sha256: str | None = None) -> dict:
     """Call compiled Lean `exec.observe_state` and validate the response shape strictly."""
     res = _call_serialized("exec.observe_state", params, binary=binary, expected_sha256=expected_sha256)

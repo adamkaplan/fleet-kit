@@ -1,0 +1,436 @@
+{
+  "vectors": [
+    {
+      "id": "cancel-merge-active-active",
+      "method": "exec.cancel_merge",
+      "params": {
+        "current_state": "active",
+        "observed_state": "active",
+        "stale_marker": ""
+      },
+      "expected": {
+        "next_state": "active",
+        "write_state": false,
+        "stale_marker": "",
+        "write_stale_marker": false,
+        "terminal": false
+      }
+    },
+    {
+      "id": "cancel-merge-active-cancelling",
+      "method": "exec.cancel_merge",
+      "params": {
+        "current_state": "active",
+        "observed_state": "cancelling",
+        "stale_marker": ""
+      },
+      "expected": {
+        "next_state": "cancelling",
+        "write_state": true,
+        "stale_marker": "",
+        "write_stale_marker": false,
+        "terminal": false
+      }
+    },
+    {
+      "id": "cancel-merge-active-cancel_unknown",
+      "method": "exec.cancel_merge",
+      "params": {
+        "current_state": "active",
+        "observed_state": "cancel_unknown",
+        "stale_marker": ""
+      },
+      "expected": {
+        "next_state": "cancel_unknown",
+        "write_state": true,
+        "stale_marker": "",
+        "write_stale_marker": false,
+        "terminal": false
+      }
+    },
+    {
+      "id": "cancel-merge-active-cancelled",
+      "method": "exec.cancel_merge",
+      "params": {
+        "current_state": "active",
+        "observed_state": "cancelled",
+        "stale_marker": ""
+      },
+      "expected": {
+        "next_state": "cancelled",
+        "write_state": true,
+        "stale_marker": "",
+        "write_stale_marker": false,
+        "terminal": true
+      }
+    },
+    {
+      "id": "cancel-merge-active-terminal_preserved",
+      "method": "exec.cancel_merge",
+      "params": {
+        "current_state": "active",
+        "observed_state": "terminal_preserved",
+        "stale_marker": ""
+      },
+      "expected": {
+        "next_state": "terminal_preserved",
+        "write_state": true,
+        "stale_marker": "",
+        "write_stale_marker": false,
+        "terminal": true
+      }
+    },
+    {
+      "id": "cancel-merge-cancelling-active",
+      "method": "exec.cancel_merge",
+      "params": {
+        "current_state": "cancelling",
+        "observed_state": "active",
+        "stale_marker": ""
+      },
+      "expected": {
+        "next_state": "cancelling",
+        "write_state": false,
+        "stale_marker": "active",
+        "write_stale_marker": true,
+        "terminal": false
+      }
+    },
+    {
+      "id": "cancel-merge-cancelling-cancelling",
+      "method": "exec.cancel_merge",
+      "params": {
+        "current_state": "cancelling",
+        "observed_state": "cancelling",
+        "stale_marker": ""
+      },
+      "expected": {
+        "next_state": "cancelling",
+        "write_state": false,
+        "stale_marker": "",
+        "write_stale_marker": false,
+        "terminal": false
+      }
+    },
+    {
+      "id": "cancel-merge-cancelling-cancel_unknown",
+      "method": "exec.cancel_merge",
+      "params": {
+        "current_state": "cancelling",
+        "observed_state": "cancel_unknown",
+        "stale_marker": ""
+      },
+      "expected": {
+        "next_state": "cancelling",
+        "write_state": false,
+        "stale_marker": "",
+        "write_stale_marker": false,
+        "terminal": false
+      }
+    },
+    {
+      "id": "cancel-merge-cancelling-cancelled",
+      "method": "exec.cancel_merge",
+      "params": {
+        "current_state": "cancelling",
+        "observed_state": "cancelled",
+        "stale_marker": ""
+      },
+      "expected": {
+        "next_state": "cancelled",
+        "write_state": true,
+        "stale_marker": "",
+        "write_stale_marker": false,
+        "terminal": true
+      }
+    },
+    {
+      "id": "cancel-merge-cancelling-terminal_preserved",
+      "method": "exec.cancel_merge",
+      "params": {
+        "current_state": "cancelling",
+        "observed_state": "terminal_preserved",
+        "stale_marker": ""
+      },
+      "expected": {
+        "next_state": "terminal_preserved",
+        "write_state": true,
+        "stale_marker": "",
+        "write_stale_marker": false,
+        "terminal": true
+      }
+    },
+    {
+      "id": "cancel-merge-cancel_unknown-active",
+      "method": "exec.cancel_merge",
+      "params": {
+        "current_state": "cancel_unknown",
+        "observed_state": "active",
+        "stale_marker": ""
+      },
+      "expected": {
+        "next_state": "cancel_unknown",
+        "write_state": false,
+        "stale_marker": "active",
+        "write_stale_marker": true,
+        "terminal": false
+      }
+    },
+    {
+      "id": "cancel-merge-cancel_unknown-cancelling",
+      "method": "exec.cancel_merge",
+      "params": {
+        "current_state": "cancel_unknown",
+        "observed_state": "cancelling",
+        "stale_marker": ""
+      },
+      "expected": {
+        "next_state": "cancel_unknown",
+        "write_state": false,
+        "stale_marker": "",
+        "write_stale_marker": false,
+        "terminal": false
+      }
+    },
+    {
+      "id": "cancel-merge-cancel_unknown-cancel_unknown",
+      "method": "exec.cancel_merge",
+      "params": {
+        "current_state": "cancel_unknown",
+        "observed_state": "cancel_unknown",
+        "stale_marker": ""
+      },
+      "expected": {
+        "next_state": "cancel_unknown",
+        "write_state": false,
+        "stale_marker": "",
+        "write_stale_marker": false,
+        "terminal": false
+      }
+    },
+    {
+      "id": "cancel-merge-cancel_unknown-cancelled",
+      "method": "exec.cancel_merge",
+      "params": {
+        "current_state": "cancel_unknown",
+        "observed_state": "cancelled",
+        "stale_marker": ""
+      },
+      "expected": {
+        "next_state": "cancelled",
+        "write_state": true,
+        "stale_marker": "",
+        "write_stale_marker": false,
+        "terminal": true
+      }
+    },
+    {
+      "id": "cancel-merge-cancel_unknown-terminal_preserved",
+      "method": "exec.cancel_merge",
+      "params": {
+        "current_state": "cancel_unknown",
+        "observed_state": "terminal_preserved",
+        "stale_marker": ""
+      },
+      "expected": {
+        "next_state": "terminal_preserved",
+        "write_state": true,
+        "stale_marker": "",
+        "write_stale_marker": false,
+        "terminal": true
+      }
+    },
+    {
+      "id": "cancel-merge-cancelled-active",
+      "method": "exec.cancel_merge",
+      "params": {
+        "current_state": "cancelled",
+        "observed_state": "active",
+        "stale_marker": ""
+      },
+      "expected": {
+        "next_state": "cancelled",
+        "write_state": false,
+        "stale_marker": "active",
+        "write_stale_marker": true,
+        "terminal": true
+      }
+    },
+    {
+      "id": "cancel-merge-cancelled-cancelling",
+      "method": "exec.cancel_merge",
+      "params": {
+        "current_state": "cancelled",
+        "observed_state": "cancelling",
+        "stale_marker": ""
+      },
+      "expected": {
+        "next_state": "cancelled",
+        "write_state": false,
+        "stale_marker": "cancelling",
+        "write_stale_marker": true,
+        "terminal": true
+      }
+    },
+    {
+      "id": "cancel-merge-cancelled-cancel_unknown",
+      "method": "exec.cancel_merge",
+      "params": {
+        "current_state": "cancelled",
+        "observed_state": "cancel_unknown",
+        "stale_marker": ""
+      },
+      "expected": {
+        "next_state": "cancelled",
+        "write_state": false,
+        "stale_marker": "cancel_unknown",
+        "write_stale_marker": true,
+        "terminal": true
+      }
+    },
+    {
+      "id": "cancel-merge-cancelled-cancelled",
+      "method": "exec.cancel_merge",
+      "params": {
+        "current_state": "cancelled",
+        "observed_state": "cancelled",
+        "stale_marker": ""
+      },
+      "expected": {
+        "next_state": "cancelled",
+        "write_state": false,
+        "stale_marker": "",
+        "write_stale_marker": false,
+        "terminal": true
+      }
+    },
+    {
+      "id": "cancel-merge-cancelled-terminal_preserved",
+      "method": "exec.cancel_merge",
+      "params": {
+        "current_state": "cancelled",
+        "observed_state": "terminal_preserved",
+        "stale_marker": ""
+      },
+      "expected": {
+        "next_state": "cancelled",
+        "write_state": false,
+        "stale_marker": "",
+        "write_stale_marker": false,
+        "terminal": true
+      }
+    },
+    {
+      "id": "cancel-merge-terminal_preserved-active",
+      "method": "exec.cancel_merge",
+      "params": {
+        "current_state": "terminal_preserved",
+        "observed_state": "active",
+        "stale_marker": ""
+      },
+      "expected": {
+        "next_state": "terminal_preserved",
+        "write_state": false,
+        "stale_marker": "active",
+        "write_stale_marker": true,
+        "terminal": true
+      }
+    },
+    {
+      "id": "cancel-merge-terminal_preserved-cancelling",
+      "method": "exec.cancel_merge",
+      "params": {
+        "current_state": "terminal_preserved",
+        "observed_state": "cancelling",
+        "stale_marker": ""
+      },
+      "expected": {
+        "next_state": "terminal_preserved",
+        "write_state": false,
+        "stale_marker": "cancelling",
+        "write_stale_marker": true,
+        "terminal": true
+      }
+    },
+    {
+      "id": "cancel-merge-terminal_preserved-cancel_unknown",
+      "method": "exec.cancel_merge",
+      "params": {
+        "current_state": "terminal_preserved",
+        "observed_state": "cancel_unknown",
+        "stale_marker": ""
+      },
+      "expected": {
+        "next_state": "terminal_preserved",
+        "write_state": false,
+        "stale_marker": "cancel_unknown",
+        "write_stale_marker": true,
+        "terminal": true
+      }
+    },
+    {
+      "id": "cancel-merge-terminal_preserved-cancelled",
+      "method": "exec.cancel_merge",
+      "params": {
+        "current_state": "terminal_preserved",
+        "observed_state": "cancelled",
+        "stale_marker": ""
+      },
+      "expected": {
+        "next_state": "terminal_preserved",
+        "write_state": false,
+        "stale_marker": "",
+        "write_stale_marker": false,
+        "terminal": true
+      }
+    },
+    {
+      "id": "cancel-merge-terminal_preserved-terminal_preserved",
+      "method": "exec.cancel_merge",
+      "params": {
+        "current_state": "terminal_preserved",
+        "observed_state": "terminal_preserved",
+        "stale_marker": ""
+      },
+      "expected": {
+        "next_state": "terminal_preserved",
+        "write_state": false,
+        "stale_marker": "",
+        "write_stale_marker": false,
+        "terminal": true
+      }
+    },
+    {
+      "id": "cancel-merge-late-lower-valid-marker",
+      "method": "exec.cancel_merge",
+      "params": {
+        "current_state": "cancelled",
+        "observed_state": "active",
+        "stale_marker": "active"
+      },
+      "expected": {
+        "next_state": "cancelled",
+        "write_state": false,
+        "stale_marker": "active",
+        "write_stale_marker": false,
+        "terminal": true
+      }
+    },
+    {
+      "id": "cancel-merge-higher-clears-stale-marker",
+      "method": "exec.cancel_merge",
+      "params": {
+        "current_state": "active",
+        "observed_state": "terminal_preserved",
+        "stale_marker": "active"
+      },
+      "expected": {
+        "next_state": "terminal_preserved",
+        "write_state": true,
+        "stale_marker": "",
+        "write_stale_marker": true,
+        "terminal": true
+      }
+    }
+  ]
+}

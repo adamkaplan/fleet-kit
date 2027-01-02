@@ -36,6 +36,7 @@ private def helloJson : Json :=
       Json.str "exec.delivery_ack",
       Json.str "exec.supervisor_register",
       Json.str "exec.cancel_step",
+      Json.str "exec.cancel_merge",
       Json.str "exec.observe_state",
       Json.str "exec.poll_obligation",
       Json.str "exec.artifact_read_auth",
@@ -380,6 +381,19 @@ private def cancelStateStr : CancelState -> String
   | .cancelUnknown => "cancel_unknown"
   | .cancelled => "cancelled"
   | .terminalPreserved => "terminal_preserved"
+
+private def handleCancelMerge (p : Json) : Except String Json := do
+  let current ← parseCancelState (← p.getObjValAs? String "current_state")
+  let observed ← parseCancelState (← p.getObjValAs? String "observed_state")
+  let staleMarker := (p.getObjValAs? String "stale_marker").toOption.getD ""
+  let dec := decideCancelMerge { current, observed, staleMarker }
+  pure (Json.mkObj [
+    ("next_state", Json.str (cancelStateStr dec.nextState)),
+    ("write_state", Json.bool dec.writeState),
+    ("stale_marker", Json.str dec.staleMarker),
+    ("write_stale_marker", Json.bool dec.writeStaleMarker),
+    ("terminal", Json.bool dec.terminal)
+  ])
 
 private def handleCancelStep (p : Json) : Except String Json := do
   let state ← parseCancelState ((p.getObjValAs? String "state").toOption.getD "active")
@@ -817,6 +831,7 @@ private def dispatchMethod (method : String) (params : Json) : Except String Jso
   else if method == "exec.delivery_ack" then handleDeliveryAck params
   else if method == "exec.supervisor_register" then handleSupervisorRegister params
   else if method == "exec.cancel_step" then handleCancelStep params
+  else if method == "exec.cancel_merge" then handleCancelMerge params
   else if method == "exec.observe_state" then handleObserveState params
   else if method == "exec.poll_obligation" then handlePollObligation params
   else if method == "exec.artifact_read_auth" then handleArtifactReadAuth params
@@ -844,7 +859,7 @@ private def handleLine (line : String) : Json × Bool :=
           else if method == "exec.admit" || method == "exec.admission_step" ||
                   method == "exec.evaluate_completion" || method == "exec.delivery_ack" ||
                   method == "exec.supervisor_register" || method == "exec.cancel_step" ||
-                  method == "exec.observe_state" || method == "exec.poll_obligation" ||
+                  method == "exec.cancel_merge" || method == "exec.observe_state" || method == "exec.poll_obligation" ||
                   method == "exec.artifact_read_auth" ||
                   method == "exec.format_summary" || method == "exec.commission_check" ||
                   method == "exec.mandate_commission_check" || method == "exec.mandate_running_action" ||

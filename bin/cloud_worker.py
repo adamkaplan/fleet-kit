@@ -324,6 +324,36 @@ def record_lock(state, name):
             os.close(fd)
 
 
+LOCAL_RECORD_FIELDS = frozenset({"_local_record_token", "exec_approved_order_sha256"})
+
+
+def relay_record(record):
+    """Return the public cloud record shape; local CAS/approval proof never egresses."""
+    if not isinstance(record, dict):
+        raise CloudError("the record to relay is not an object")
+    return {key: value for key, value in record.items() if key not in LOCAL_RECORD_FIELDS}
+
+
+def canonical_record_bytes(record, *, fresh_token=False):
+    """Render the exact save representation, optionally reserving the fresh local token."""
+    if not isinstance(record, dict):
+        raise CloudError("the record to save is not an object")
+    exact = dict(record)
+    if fresh_token:
+        exact["_local_record_token"] = "0" * 32
+    return (json.dumps(exact, indent=1, sort_keys=True) + "\n").encode("utf-8")
+
+
+def validate_record_size(record, *, fresh_token=True):
+    payload = canonical_record_bytes(record, fresh_token=fresh_token)
+    size = len(payload)
+    if size > RECORD_MAX:
+        raise CloudError("the record of %s is too large to save (%d bytes; limit %d)" % (
+            str((record or {}).get("worker") or "?"), size, RECORD_MAX,
+        ))
+    return payload
+
+
 def save_record(state, record):
     """CAS-like bounded write: a stale or oversize object never replaces a generation."""
     name = record["worker"]
@@ -351,13 +381,8 @@ def save_record(state, record):
         elif marker:
             raise CloudError("the record of %s was removed before a stale save" % name)
         record["_local_record_token"] = secrets_module.token_hex(16)
-        text = json.dumps(record, indent=1, sort_keys=True) + "\n"
-        size = len(text.encode("utf-8"))
-        if size > RECORD_MAX:
-            raise CloudError("the record of %s is too large to save (%d bytes; limit %d)" % (
-                name, size, RECORD_MAX,
-            ))
-        _write_private(path, text)
+        payload = validate_record_size(record, fresh_token=False)
+        _write_private(path, payload.decode("utf-8"))
 
 
 
