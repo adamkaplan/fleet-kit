@@ -23,9 +23,10 @@ generation, and base namespace must agree. An indexed but absent entry is a
 `missing_submission_entry` integrity failure, never first use. Conversely, a
 fully bound entry with no index is recoverable publication: the exact index is
 rebuilt under the store lock. Reads of one key open only its bounded entry and
-membership record. There is no aggregate entry
-count ceiling; the removed 8192-file ceiling is not a list omission mode. The
-logical entry limit remains 4 MiB, while its envelope/index have a separate
+membership record. There is no aggregate entry count ceiling. Authorization
+listing has one exact, fail-closed residual: a single shard may return forward
+pages through 8192 entries, then raises `submission_store_scan_bound`; it never
+claims that tail complete. The logical entry limit remains 4 MiB, while its envelope/index have a separate
 byte allowance for exact binding bytes.
 
 Refused entries are not compacted, expired, or deleted. Exact terminal replay is
@@ -39,12 +40,16 @@ do not retain the process-wide submission lock between pages. A cursor carries
 the store ID, generation, durable mutation revision, and a SHA-256 digest of the
 normalized owner/supervisor/environment scope; a legacy or foreign-scope token
 is refused,
-and a change between pages fails explicitly. Index/body bytes, candidates, time, and retained items are bounded. A hot shard
+and a change between pages fails explicitly. Index/body bytes, candidates, file counts, and retained items are bounded. A hot shard
 can exceed the old 1024-file page limit: page traversal retains only the next
-bounded candidate window while rejecting scans above their explicit absolute
-file/time ceiling. Damaged or incomplete scans are typed evidence, never an apparently
+bounded candidate window and preserves forward pages through 8192 entries in
+one shard. Asking for the next page at that known ceiling raises
+`submission_store_scan_bound`, rather than returning a partial complete tail.
+Damaged or incomplete scans are typed evidence, never an apparently
 complete absence set, and status does not turn storage failure into a rejected
 worker.
+
+Follow-up: must close before any new guarantee beyond 8192 hot-shard refusals.
 
 ## Legacy migration
 

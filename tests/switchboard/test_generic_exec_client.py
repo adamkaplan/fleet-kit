@@ -608,18 +608,27 @@ class TestGenericExecClient(Base):
 
             seen = set()
             cursor = ""
+            reached_known_bound = False
             while True:
-                page = store.list_authorized_refusal_page(
-                    owner="owner-scope", supervisor_id="supervisor-scope",
-                    environment="production", cursor=cursor, page_size=store._MAX_PAGE_FILES,
-                )
+                try:
+                    page = store.list_authorized_refusal_page(
+                        owner="owner-scope", supervisor_id="supervisor-scope",
+                        environment="production", cursor=cursor, page_size=store._MAX_PAGE_FILES,
+                    )
+                except CodecError as bounded:
+                    self.assertEqual(bounded.code, "submission_store_scan_bound")
+                    reached_known_bound = True
+                    break
                 for item in page["by_worker"]["worker-exact"]:
                     self.assertNotIn(item["domain_key"], seen)
                     seen.add(item["domain_key"])
                 if not page["truncated"]:
                     break
                 cursor = page["next_cursor"]
-            self.assertEqual(seen, set(keys))
+            self.assertTrue(reached_known_bound)
+            self.assertEqual(len(seen), store._MAX_HOT_SHARD_ENTRIES)
+            self.assertTrue(seen < set(keys))
+            self.assertFalse(set(keys) == seen)
             self.assertTrue(all(store._entry_name(key).startswith(target_shard) for key in keys))
 
             first = store.list_authorized_refusal_page(

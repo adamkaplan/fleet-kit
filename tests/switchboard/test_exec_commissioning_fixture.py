@@ -877,14 +877,18 @@ class TestExecCommissioningFixture(Base):
             "direct:7:owner-1:11:requester-2:10:extra-key", "b" * 64, "approval_stale",
             refusal_meta={"owner": "owner-1", "supervisor_id": "sup-1", "worker": "w-persist-ref", "idempotency_key": "extra-key"},
         )
+        build_engine = mock.Mock(side_effect=AssertionError("ambiguous refusal diagnostic must not build a local engine"))
         with mock.patch.dict(os.environ, env_auth, clear=False), \
              mock.patch.object(self.cf, "_ensure_floor_settings", return_value=env_auth), \
-             mock.patch.dict(self.cw.H, {"state_dir_path": lambda: self.state}), \
+             mock.patch.dict(self.cw.H, {
+                 "state_dir_path": lambda: self.state, "build_engine": build_engine,
+             }), \
              mock.patch.object(self.cw, "route", lambda _n: None), \
              mock.patch.object(self.cw, "list_records", lambda _st: []):
             with self.assertRaises(self.cw.H["LaunchError"]) as cm_amb:
                 self.cw.cmd_read(types.SimpleNamespace(name="w-persist-ref", limit=20), mock.Mock(), lambda: self.clock[0])
             self.assertIn("ambiguous_refusal_record", str(cm_amb.exception))
+            build_engine.assert_not_called()
             a_lines, a_rows = self.cw.status_lines(mock.Mock(), self.state)
             self.assertTrue(any("ambiguous_refusal_record" in ln for ln in a_lines))
             self.assertEqual(a_rows[0]["error_code"], "ambiguous_refusal_record")
@@ -2217,14 +2221,19 @@ class TestExecCommissioningFixture(Base):
             self.assertIn("mandate_absent", str(cm_untr.exception))
             self.assertEqual(tr_untrusted.queue_posts, [])
             env_auth = self._env(owner="owner-1", supervisor_id="sup-1")
+            env_auth["CW_FLOOR_ENVIRONMENT"] = "staging"
             out_ref = io.StringIO()
+            build_engine = mock.Mock(side_effect=AssertionError("persisted refusal must not build a local engine"))
             with mock.patch.dict(os.environ, env_auth, clear=False), \
                  mock.patch.object(self.cf, "_ensure_floor_settings", return_value=env_auth), \
-                 mock.patch.dict(self.cw.H, {"state_dir_path": lambda: self.state}), \
+                 mock.patch.dict(self.cw.H, {
+                     "state_dir_path": lambda: self.state, "build_engine": build_engine,
+                 }), \
                  mock.patch.object(self.cw, "route", lambda _w: None), \
                  redirect_stdout(out_ref):
                 rc_ref = self.cw.cmd_read(types.SimpleNamespace(name="w-untrusted-auth", limit=20), mock.Mock(), lambda: self.clock[0])
             self.assertEqual(rc_ref, self.cf.D["H"]["EXIT_OK"])
+            build_engine.assert_not_called()
             self.assertIn("floor: state rejected", out_ref.getvalue())
             self.assertIn("error: mandate_absent", out_ref.getvalue())
         finally:
@@ -2995,7 +3004,12 @@ class TestExecCommissioningFixture(Base):
             # no notice or lookup may be emitted while recovery clears the proof.
             terminal_path = rej_state / "cloud" / "w-rejected-canonical.json"
             terminal_path.unlink()
-            terminal_path.parent.rmdir()
+            # The cross-generation hashed record lock is durable infrastructure,
+            # not a worker record; deleting it could split two writer generations.
+            self.assertFalse(terminal_path.exists())
+            durable_locks = list(terminal_path.parent.glob(".records-*.lock"))
+            self.assertTrue(durable_locks)
+            self.assertTrue(all(not path.name.endswith(".json") for path in durable_locks))
             proof_store = SubmissionStore(rej_state / "exec-submissions.json")
             exact_rejection = proof_store.get(rej_domain)
             exact_rejection.pop("settlement_ack", None)
@@ -5289,6 +5303,19 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
         store_path = st / "exec-submissions.json"
         store_path.write_text(json.dumps({"entries": {domain: dict(entry)}}), encoding="utf-8")
 
+        def admission_snapshot(root):
+            """Exact owned facts; durable lock files are intentionally ignored."""
+            result = {}
+            for path in Path(root).rglob("*"):
+                relative = str(path.relative_to(root))
+                if path.name.endswith(".lock"):
+                    continue
+                if path.is_dir():
+                    result[relative] = ("dir",)
+                elif path.is_file():
+                    result[relative] = ("file", path.read_bytes())
+            return result
+
         rejected_snapshot = json.loads(
             (REPO_ROOT / "tests" / "fixtures" / "workspec_queue_ops_vectors.json").read_text(encoding="utf-8")
         )["blob_lookup"]["rejected_snapshot"]
@@ -5305,14 +5332,12 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
                 one_sided[field] = ""
                 transport = mock.Mock()
                 transport.lookup_by_idempotency_key.return_value = one_sided
-                record_before = (st / "cloud" / (worker + ".json")).read_bytes()
-                store_before = store_path.read_bytes()
+                facts_before = admission_snapshot(st)
                 with mock.patch.object(SubmissionStore, "step", side_effect=AssertionError("one-sided rejection reached store step")):
                     obs = self.cf._observe_pending_exec_admission(st, rec, transport)
                 self.assertEqual(obs["error_code"], "admission_lookup_source_mismatch")
                 self.assertEqual(obs["lookup_status"], "pending_or_unknown")
-                self.assertEqual((st / "cloud" / (worker + ".json")).read_bytes(), record_before)
-                self.assertEqual(store_path.read_bytes(), store_before)
+                self.assertEqual(admission_snapshot(st), facts_before)
                 transport.lookup_by_idempotency_key.assert_called_once_with(idem)
 
         real_step = SubmissionStore.step
@@ -5371,8 +5396,7 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
                 }}}), encoding="utf-8")
                 bad_store = bad_path / "exec-submissions.json"
                 bad_store.write_text(json.dumps({"entries": {bad_domain: bad_entry}}), encoding="utf-8")
-                record_before = (bad_path / "cloud" / (bad_rec["worker"] + ".json")).read_bytes()
-                store_before = bad_store.read_bytes()
+                facts_before = admission_snapshot(bad_path)
                 bad_lookup = dict(lookup, **{field: wrong})
                 refusal = []
                 with mock.patch.object(SubmissionStore, "step", side_effect=AssertionError("step called before identity proof")):
@@ -5382,8 +5406,7 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
                         expected_record=bad_rec, refusal_out=refusal,
                     ), "")
                 self.assertEqual(refusal, [expected_code])
-                self.assertEqual((bad_path / "cloud" / (bad_rec["worker"] + ".json")).read_bytes(), record_before)
-                self.assertEqual(bad_store.read_bytes(), store_before)
+                self.assertEqual(admission_snapshot(bad_path), facts_before)
                 self.assertTrue(self.cf._persist_admission_recovery_duty(bad_path, bad_rec, expected_code))
                 duty_values = json.loads((bad_path / "exec-admission-recovery-duties.json").read_text(encoding="utf-8"))["duties"].values()
                 self.assertEqual([x["error_code"] for x in duty_values], [expected_code])
@@ -5426,8 +5449,7 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
                 }}}), encoding="utf-8")
                 bad_store = bad_path / "exec-submissions.json"
                 bad_store.write_text(json.dumps({"entries": {domain: bad_entry}}), encoding="utf-8")
-                record_before = (bad_path / "cloud" / (worker + ".json")).read_bytes()
-                store_before = bad_store.read_bytes()
+                facts_before = admission_snapshot(bad_path)
                 refusal = []
                 with mock.patch.object(SubmissionStore, "step", side_effect=AssertionError("step called before identity proof")):
                     self.assertEqual(self.cf._persist_confirmed_exec_work_id(
@@ -5436,8 +5458,7 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
                         expected_record=bad_rec, refusal_out=refusal,
                     ), "")
                 self.assertEqual(refusal, [expected_code])
-                self.assertEqual((bad_path / "cloud" / (worker + ".json")).read_bytes(), record_before)
-                self.assertEqual(bad_store.read_bytes(), store_before)
+                self.assertEqual(admission_snapshot(bad_path), facts_before)
 
     def test_s6b_runner_retries_cancel_when_unknown_lookup_still_reports_running(self):
         """A lost/failed cancel reply remains pollable, then retries and closes via runner.tick."""

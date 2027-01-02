@@ -6664,7 +6664,10 @@ def _persist_confirmed_exec_work_id_unchecked(
         try:
             from fleetkit.exec_client import SubmissionStore
             submission_store = SubmissionStore(os.path.join(str(state_dir), "exec-submissions.json"))
-            stored = submission_store.get(expected_domain)
+            # Prove the exact pre-CAS row through a read-only path.  A legacy
+            # aggregate or v2 manifest must remain byte-for-byte authoritative
+            # until every record/cache/store/lookup fact below is complete.
+            stored = submission_store.inspect_entry(expected_domain)
             if not isinstance(stored, dict):
                 return refuse("missing_submission_entry")
             stored_refusals = {
