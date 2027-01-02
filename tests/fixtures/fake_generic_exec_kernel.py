@@ -422,6 +422,41 @@ def _handle_observe_state(p):
     return {"status_word": "unknown", "is_terminal": False}
 
 
+def _handle_poll_obligation(p):
+    """Closed-shape fake for the compiled poll decision, not a finite fact-set table."""
+    bool_fields = {
+        "objective_registered", "coding_result_acked", "objective_result_acked",
+        "objective_result_linked", "parent_did_not_land", "admission_rejected", "coding_cancelled",
+    }
+    string_fields = {"objective_outcome", "expected_landed_sha", "observed_landed_sha"}
+    expected_fields = bool_fields | string_fields
+    if not isinstance(p, dict) or set(p) != expected_fields:
+        raise ValueError("exec.poll_obligation params are incomplete or unknown")
+    if any(not isinstance(p[key], bool) for key in bool_fields) or any(not isinstance(p[key], str) for key in string_fields):
+        raise ValueError("exec.poll_obligation params have invalid types")
+    outcome = p["objective_outcome"]
+    if outcome not in ("", "met", "missed", "could_not_run", "not_needed"):
+        raise ValueError("invalid objective_outcome")
+    if not p["objective_registered"]:
+        return {"keep_polling": not p["coding_result_acked"], "disposition": "coding"}
+    if p["admission_rejected"]:
+        return {"keep_polling": False, "disposition": "admission_rejected"}
+    if p["coding_cancelled"]:
+        return {"keep_polling": False, "disposition": "coding_cancelled"}
+    if not (p["objective_result_acked"] and p["objective_result_linked"]):
+        return {"keep_polling": True, "disposition": "objective_waiting"}
+    if outcome == "met":
+        terminal = bool(p["expected_landed_sha"]) and p["observed_landed_sha"] == p["expected_landed_sha"]
+        return {"keep_polling": not terminal, "disposition": "objective_answer" if terminal else "objective_waiting"}
+    if outcome in ("missed", "could_not_run"):
+        terminal = p["observed_landed_sha"] == ""
+        return {"keep_polling": not terminal, "disposition": "objective_answer" if terminal else "objective_waiting"}
+    if outcome == "not_needed":
+        terminal = p["expected_landed_sha"] == "" and p["parent_did_not_land"]
+        return {"keep_polling": not terminal, "disposition": "objective_not_needed" if terminal else "objective_waiting"}
+    return {"keep_polling": True, "disposition": "objective_waiting"}
+
+
 def _handle_artifact_read_auth(p):
     ok = (
         bool(p["work_exists"])
@@ -455,6 +490,7 @@ _HANDLERS = {
     "exec.supervisor_register": _handle_supervisor_register,
     "exec.cancel_step": _handle_cancel_step,
     "exec.observe_state": _handle_observe_state,
+    "exec.poll_obligation": _handle_poll_obligation,
     "exec.artifact_read_auth": _handle_artifact_read_auth,
     "exec.format_summary": _handle_format_summary,
 }
