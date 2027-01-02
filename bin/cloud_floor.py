@@ -6438,20 +6438,27 @@ def _merge_cloud_record(state_dir, expected, merge_fields):
 
 
 def _monotonic_exec_cancel_fields(fresh, requested_state, *, reason_kind="", reason=""):
-    """THE pure cancel-owned merge: stale intermediates may add reasons, never downgrade."""
-    ranks = {"": 0, "active": 0, "cancelling": 1, "cancel_unknown": 1,
+    """The pure cancel-owned merge: real progress advances; equal-rank results are a no-op."""
+    ranks = {"active": 0, "cancelling": 1, "cancel_unknown": 1,
              "cancelled": 3, "terminal_preserved": 3}
     current = str((fresh or {}).get("exec_cancel_state") or "")
     requested = str(requested_state or "")
-    terminal = current in ("cancelled", "terminal_preserved")
-    effective = current if terminal or ranks.get(current, 0) > ranks.get(requested, 0) else requested
-    fields = {"exec_cancel_state": effective}
-    if reason_kind:
+    current_rank = ranks.get(current, -1)
+    requested_rank = ranks.get(requested, -1)
+    fields = {}
+
+    if current_rank > requested_rank:
+        if requested_rank >= 0 and (fresh or {}).get("exec_cancel_stale_reason") != requested:
+            fields["exec_cancel_stale_reason"] = requested
+    elif requested_rank > current_rank:
+        fields["exec_cancel_state"] = requested
+        if "exec_cancel_stale_reason" in (fresh or {}):
+            fields["exec_cancel_stale_reason"] = _CLOUD_RECORD_REMOVE_FIELD
+
+    if reason_kind and (fresh or {}).get("exec_cancel_reason_kind") != str(reason_kind):
         fields["exec_cancel_reason_kind"] = str(reason_kind)
-    if reason:
+    if reason and (fresh or {}).get("exec_cancel_reason") != str(reason):
         fields["exec_cancel_reason"] = str(reason)
-    if effective != requested and requested:
-        fields["exec_cancel_stale_reason"] = requested
     return fields
 
 

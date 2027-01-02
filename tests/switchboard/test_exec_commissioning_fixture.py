@@ -5095,6 +5095,86 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
         self.assertEqual(len(missing_duties), 1)
         self.assertEqual(missing_duties[0]["error_code"], "incomplete_admission_binding")
 
+    def test_monotonic_exec_cancel_fields_rank_reason_and_stale_matrix(self):
+        """Cancel ownership advances only on higher rank and otherwise emits no-op merges."""
+        states = ("active", "cancelling", "cancel_unknown", "cancelled", "terminal_preserved")
+        ranks = {"active": 0, "cancelling": 1, "cancel_unknown": 1,
+                 "cancelled": 3, "terminal_preserved": 3}
+        for current in states:
+            for requested in states:
+                with self.subTest(current=current, requested=requested):
+                    fresh = {"exec_cancel_state": current}
+                    fields = self.cf._monotonic_exec_cancel_fields(fresh, requested)
+                    if ranks[requested] > ranks[current]:
+                        self.assertEqual(fields, {"exec_cancel_state": requested})
+                    elif ranks[requested] < ranks[current]:
+                        self.assertEqual(fields, {"exec_cancel_stale_reason": requested})
+                    else:
+                        self.assertEqual(fields, {})
+                    merged = dict(fresh)
+                    for key, value in fields.items():
+                        if value is self.cf._CLOUD_RECORD_REMOVE_FIELD:
+                            merged.pop(key, None)
+                        else:
+                            merged[key] = value
+                    expected_state = requested if ranks[requested] > ranks[current] else current
+                    self.assertEqual(merged["exec_cancel_state"], expected_state)
+
+        neutral = {"exec_cancel_state": "cancelling"}
+        self.assertEqual(self.cf._monotonic_exec_cancel_fields(
+            neutral, "cancel_unknown", reason_kind="approval_withdrawn", reason="withdrawn-while-running",
+        ), {
+            "exec_cancel_reason_kind": "approval_withdrawn",
+            "exec_cancel_reason": "withdrawn-while-running",
+        })
+        with_reason = dict(neutral, exec_cancel_reason_kind="approval_withdrawn",
+                           exec_cancel_reason="withdrawn-while-running")
+        self.assertEqual(self.cf._monotonic_exec_cancel_fields(
+            with_reason, "cancel_unknown", reason_kind="approval_withdrawn", reason="withdrawn-while-running",
+        ), {})
+        advanced = {
+            "exec_cancel_state": "cancel_unknown",
+            "exec_cancel_stale_reason": "active",
+        }
+        self.assertEqual(self.cf._monotonic_exec_cancel_fields(advanced, "cancelled"), {
+            "exec_cancel_state": "cancelled",
+            "exec_cancel_stale_reason": self.cf._CLOUD_RECORD_REMOVE_FIELD,
+        })
+        terminal = {"exec_cancel_state": "cancelled", "exec_cancel_stale_reason": "cancelling"}
+        self.assertEqual(self.cf._monotonic_exec_cancel_fields(terminal, "cancelling"), {})
+        self.assertEqual(self.cf._monotonic_exec_cancel_fields(
+            {"exec_cancel_state": "terminal_preserved"}, "cancelled",
+            reason_kind="approval_withdrawn", reason="withdrawn-while-running",
+        ), {
+            "exec_cancel_reason_kind": "approval_withdrawn",
+            "exec_cancel_reason": "withdrawn-while-running",
+        })
+
+        state = Path(self._td.name) / "cancel-owned-repeat"
+        (state / "cloud").mkdir(parents=True)
+        self.cw.save_record(state, {
+            "worker": "w-cancel-owned", "backend": "floor", "exec_transport": "queue",
+            "url": self.cf.ENDPOINT_URL, "runtime_id": "floor/w-cancel-owned",
+            "exec_cancel_state": "cancelled",
+        })
+        expected = self.cw.load_record(state, "w-cancel-owned")
+        original_save = self.cf.D["save_record"]
+        saves = []
+        def _count_save(state_dir, record):
+            saves.append(dict(record))
+            return original_save(state_dir, record)
+        with mock.patch.object(self.cw, "save_record", side_effect=_count_save):
+            saved, why = self.cf._persist_exec_cancel_state(state, expected, "active")
+            self.assertTrue(saved)
+            self.assertEqual(why, "saved")
+            current = self.cw.load_record(state, "w-cancel-owned")
+            saved, why = self.cf._persist_exec_cancel_state(state, current, "active")
+            self.assertTrue(saved)
+            self.assertEqual(why, "unchanged")
+        self.assertEqual(len(saves), 1)
+        self.assertEqual(self.cw.load_record(state, "w-cancel-owned")["exec_cancel_state"], "cancelled")
+        self.assertEqual(self.cw.load_record(state, "w-cancel-owned")["exec_cancel_stale_reason"], "active")
+
     def test_s6b_mandate_reconcile_uses_engine_intents_env_for_repo_with_queue_unset(self):
         """Regression (S6b / #614):
         1) With CW_FLOOR_EXEC_QUEUE and CW_FLOOR_REQUIRE_MANDATE UNSET (Mac production settings),
@@ -5103,7 +5183,7 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
            so multi-account GitHub auth reads the withdrawal comment on private/org repos (plain gh
            without per-repo env returns 404 -> lookup='unreadable' -> issue_cancel=False).
         3) Resolves work_id via lookup and posts Floor cancel when withdrawn."""
-        import hashlib, subprocess
+        import hashlib, shutil, subprocess
         import fleetkit.exec_client.floor_adapter as _fa
         from fleetkit.exec_client.codec import blob_lookup_path_for_key
         from fleetkit.exec_client.queue_transport import ExecQueueBlobTransport
@@ -5237,8 +5317,55 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
                  mock.patch.object(self.cf.subprocess, "run", side_effect=_multi_acct_gh):
                 res = runner.tick(engine=_EngWithIntents(), env=env_mac)
                 saved_after_bind = (st / "cloud" / "w-s6b.json").read_bytes()
+
+                # Mutation control: the former equal-rank replacement writes the
+                # alternate in-progress state and must trip the exact byte guard.
+                mutant_st = Path(self._td.name) / "s6b-intents-env-mutant"
+                shutil.copytree(st, mutant_st)
+                old_lookup_gets = list(lookup_gets)
+                old_queue_posts = list(queue_posts)
+                def _old_equal_rank_replacement(fresh, requested_state, *, reason_kind="", reason=""):
+                    ranks = {"": 0, "active": 0, "cancelling": 1, "cancel_unknown": 1,
+                             "cancelled": 3, "terminal_preserved": 3}
+                    current = str((fresh or {}).get("exec_cancel_state") or "")
+                    requested = str(requested_state or "")
+                    terminal = current in ("cancelled", "terminal_preserved")
+                    effective = current if terminal or ranks.get(current, 0) > ranks.get(requested, 0) else requested
+                    fields = {"exec_cancel_state": effective}
+                    if reason_kind:
+                        fields["exec_cancel_reason_kind"] = str(reason_kind)
+                    if reason:
+                        fields["exec_cancel_reason"] = str(reason)
+                    if effective != requested and requested:
+                        fields["exec_cancel_stale_reason"] = requested
+                    return fields
+                mutant_runner = self.cf.ExecSupervisorRunner(mutant_st, env=env_mac)
+                try:
+                    with mock.patch.object(self.cf, "_monotonic_exec_cancel_fields",
+                                           side_effect=_old_equal_rank_replacement):
+                        mutant_runner.tick(engine=_EngWithIntents(), env=env_mac)
+                        with self.assertRaises(AssertionError) as raised:
+                            self.assertEqual(
+                                (mutant_st / "cloud" / "w-s6b.json").read_bytes(),
+                                saved_after_bind,
+                                "test_s6b_mandate_reconcile_uses_engine_intents_env_for_repo_with_queue_unset: "
+                                "second reconciliation changed record bytes",
+                            )
+                    self.assertIn("second reconciliation changed record bytes", str(raised.exception))
+                finally:
+                    mutant_runner.close()
+                    lookup_gets[:] = old_lookup_gets
+                    queue_posts[:] = old_queue_posts
+
+                # Control: the real equal-rank no-progress merge must leave every
+                # record byte (including the CAS token) exactly unchanged.
                 runner.tick(engine=_EngWithIntents(), env=env_mac)
-                self.assertEqual((st / "cloud" / "w-s6b.json").read_bytes(), saved_after_bind)
+                self.assertEqual(
+                    (st / "cloud" / "w-s6b.json").read_bytes(),
+                    saved_after_bind,
+                    "test_s6b_mandate_reconcile_uses_engine_intents_env_for_repo_with_queue_unset: "
+                    "second reconciliation changed record bytes",
+                )
         finally:
             runner.close()
 

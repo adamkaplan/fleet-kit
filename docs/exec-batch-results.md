@@ -9,6 +9,47 @@
 
 The `90755` fake-only result is superseded. `tests/fixtures/fake_generic_exec_kernel.py` is restored byte-for-byte to the `59491983` joined-start file, removing the 290-line handwritten policy port. Production continues to require and call the compiled Lean client.
 
+## Exact 492 / ch3ws equal-rank cancellation repair
+
+- Required start and actual start: `492bee02a9bf74103ea7827622426e4926f323e0`, sole parent `e490c5b1bce20c4609f8456dc25ea92632df79f9`, tree `46395417395c8b852fe8f70dcfa7f5fc04479c14`.
+- Exact ACR archive supplied for this row: SHA-256 `5662b6b201b3ffc40eef0abee245c84b9686d276c86dc34adff1e41acb5ba040`, run `ch3ws`.
+- Supplied `ch3ws` RED row: compiled Lean replay `161/161` passed; real union `165` started, `164` passed, `1` failed, `0` errored, `0` skipped. The sole failed method was `test_s6b_mandate_reconcile_uses_engine_intents_env_for_repo_with_queue_unset`: the second reconciliation changed record bytes after an equal-rank cancellation result.
+- Old behavior: `_monotonic_exec_cancel_fields` replaced `cancelling` with `cancel_unknown` (or the reverse) at rank 1, so a no-progress compiled decision rotated the record generation token and changed the file. That behavior neither advanced cancellation nor preserved byte identity.
+- New behavior: the cancel-owned merge emits no state field for an equal-rank alternate. A genuinely new withdrawal reason/proof field remains independently persistable; a higher-rank result advances; a lower-rank result preserves the current state and records the exact stale result; a real advance deletes an obsolete stale marker. Consequently `_merge_cloud_record` receives `{}` for the no-op and returns `unchanged`, so it does not call `save_record` and the CAS token is byte-stable.
+- The adjacent rank matrix covers all 25 pairs of `active`, `cancelling`, `cancel_unknown`, `cancelled`, and `terminal_preserved`, plus new/existing reason fields, stale-marker deletion, terminal retention, and repeat-downgrade writer deduplication. The S6b control patches the former equal-rank replacement on an isolated copy and requires the exact byte assertion to fail with `test_s6b_mandate_reconcile_uses_engine_intents_env_for_repo_with_queue_unset: second reconciliation changed record bytes`; the unpatched control must pass that assertion.
+
+Focused XS command completed with exit 0:
+
+```text
+python3 -m unittest -v tests.switchboard.test_exec_commissioning_fixture.TestExecCommissioningFixture.test_monotonic_exec_cancel_fields_rank_reason_and_stale_matrix
+Ran 1 test in 0.025s
+OK
+```
+
+Source hashes before this ledger entry was written are `bin/cloud_floor.py` `fe4c326297269c71473d253ef252a81971a315a06b1f9c121b16e221fe5154e0` and `tests/switchboard/test_exec_commissioning_fixture.py` `909e1a4b63a2e001e35737f432a9aa38d5ae9cf6cf4faf7458f7f899506f3c27`.
+
+The mandatory exact compiled command remains:
+
+```text
+export ELAN_NO_SYNC=1 LEAN_NUM_THREADS=1
+cd fsm/generic-exec-kernel
+lake build
+KERNEL="$PWD/.lake/build/bin/fleet-generic-exec-kernel"
+KERNEL_SHA="$(sha256sum "$KERNEL" | awk '{print $1}')"
+"$KERNEL" --replay vectors.json
+cd ../..
+FLEET_EXEC_KERNEL_BIN="$KERNEL" FLEET_EXEC_KERNEL_SHA256="$KERNEL_SHA" \
+  FLEET_EXEC_KERNEL_REQUIRE_PIN=1 HOME="$(mktemp -d)" FLEET_HEAVY=off \
+  FLEET_SWITCHBOARD_UNDER_TEST=1 CW_SWITCHBOARD_URL= CW_SWITCHBOARD_AUTH_FILE= \
+  CW_SWITCHBOARD_AUTHORITY=local TEST_SWITCHBOARD_WORKERS=1 python3 bin/test-switchboard \
+  TestExecLifecycleReview TestGenericExecClient TestBriefFromIssueAndLaunchCheck \
+  TestExecCommissioningFixture TestExecChildCeiling TestExecClientWiring \
+  TestCaretakerDirectToOwner TestQueueBlobEntraAuthAndHealth \
+  TestThinQueueBlobTransportWithSupervisorLoop TestExecMultiArtifact
+```
+
+This XS repair cannot claim its exit or a real-kernel count because the compiled binary is absent and the sandbox permits only light commands. The acceptance handoff still requires Lean `161/161`, the real union's `165` methods with `0` failed/error/skipped, exactly one lookup and one Queue cancel for the S6b second tick, and green writer/CAS controls and mutants. Fake policy remains removed; the compiled binary and its SHA-256 pin are authoritative. No commit or bundle hash is self-embedded here.
+
 ## Repair classification
 
 | row | disposition | old/new/reason |
