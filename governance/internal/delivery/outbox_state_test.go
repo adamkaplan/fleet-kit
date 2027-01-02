@@ -105,6 +105,8 @@ func TestTransportQueuedPersistedBeforeRecipientSend(t *testing.T) {
 		t.Fatal("first uncertain send did not finish")
 	}
 	recipient.allowReplies()
+	// The saved bounded recovery fence must become due before the exact-key lookup.
+	time.Sleep(time.Second + 50*time.Millisecond)
 	if _, err := out.Deliver(context.Background(), persisted); err != nil {
 		t.Fatal(err)
 	}

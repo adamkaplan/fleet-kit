@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -123,7 +125,7 @@ func TestCompletionRefusesFailedResultAndForeignInitiative(t *testing.T) {
 	cfg.MaxTicks = 8
 	recipient := &observingRecipient{}
 	results := &observingResults{ending: "failed", initiative: cfg.Initiative}
-	if err := Run(context.Background(), cfg, Sources{Recipient: recipient, Results: results}); err == nil {
+	if err := Run(context.Background(), cfg, Sources{Recipient: recipient, Results: results, Events: &eventSequence{}}); err == nil {
 		t.Fatal("failed result completed the initiative successfully")
 	}
 	store, err := journal.Open(context.Background(), cfg.Options.DatabaseURL)
@@ -150,7 +152,7 @@ func TestRunningResultIsPolledWithoutDuty(t *testing.T) {
 	cfg.MaxTicks = 5
 	recipient := &observingRecipient{}
 	results := &observingResults{running: true}
-	if err := Run(context.Background(), cfg, Sources{Recipient: recipient, Results: results}); err == nil {
+	if err := Run(context.Background(), cfg, Sources{Recipient: recipient, Results: results, Events: &eventSequence{}}); err == nil {
 		t.Fatal("running-only bounded run unexpectedly completed")
 	}
 	if results.count() < 2 {
@@ -164,12 +166,14 @@ func TestRunningResultIsPolledWithoutDuty(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	_, duties, err := store.ReadProjection(context.Background(), cfg.Options.Namespace+"::run-duty::"+cfg.Options.Namespace+"::idempotency-A")
-	if err != nil {
-		t.Fatal(err)
+	operations := make([]string, 0, len(cfg.Initiative.Items))
+	for _, item := range cfg.Initiative.Items {
+		operations = append(operations, "'"+item.OperationID+"'")
 	}
-	if len(duties) != 0 {
-		t.Fatalf("running produced visible duties: %+v", duties)
+	cmd := exec.Command("psql", cfg.Options.DatabaseURL, "-X", "-q", "-At", "-v", "ON_ERROR_STOP=1", "-c", `SELECT count(*) FROM governance_duties WHERE NOT closed AND operation_id IN (`+strings.Join(operations, ",")+`)`)
+	out, err := cmd.CombinedOutput()
+	if err != nil || strings.TrimSpace(string(out)) != "0" {
+		t.Fatalf("running open initiative duties=%q err=%v", strings.TrimSpace(string(out)), err)
 	}
 }
 
@@ -228,7 +232,7 @@ func TestDueRecoveryDutyReconcilesSameKey(t *testing.T) {
 		}
 	}()
 	out := OutboxRecipient{Outbox: &delivery.Outbox{RecipientSocket: socket, Timeout: time.Second, Namespace: cfg.Options.Namespace}}
-	if err := Run(context.Background(), cfg, Sources{Recipient: out, Results: &observingResults{running: true}}); err == nil {
+	if err := Run(context.Background(), cfg, Sources{Recipient: out, Results: &observingResults{running: true}, Events: &eventSequence{}}); err == nil {
 		t.Fatal("bounded recovery run unexpectedly completed")
 	}
 	var calls []string

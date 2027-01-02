@@ -225,6 +225,10 @@ func TestRealProcessRestartPersistsExactlyOneResultPerItem(t *testing.T) {
 	kernel := processEnv(t, "GOVERNANCE_TEST_KERNEL")
 	recipient := startAckingRecipient(t)
 	marker := filepath.Join(t.TempDir(), "after-result-saved")
+	eventsPath := filepath.Join(t.TempDir(), "events.json")
+	if err := os.WriteFile(eventsPath, []byte(`[]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	first := exec.Command(binary, "run-test-scenario", "synthetic-abc")
 	first.Env = append(os.Environ(),
@@ -232,6 +236,7 @@ func TestRealProcessRestartPersistsExactlyOneResultPerItem(t *testing.T) {
 		"GOVERNANCE_TEST_KERNEL="+kernel,
 		"GOVERNANCE_TEST_NAMESPACE="+t.Name(),
 		"GOVERNANCE_TEST_RECIPIENT_SOCKET="+recipient,
+		"GOVERNANCE_TEST_EVENTS_FILE="+eventsPath,
 		"GOVERNANCE_TEST_CRASH_POINT=after_result_saved_before_ack",
 		"GOVERNANCE_TEST_CRASH_MARKER="+marker,
 	)
@@ -254,6 +259,7 @@ func TestRealProcessRestartPersistsExactlyOneResultPerItem(t *testing.T) {
 		"GOVERNANCE_TEST_KERNEL="+kernel,
 		"GOVERNANCE_TEST_NAMESPACE="+t.Name(),
 		"GOVERNANCE_TEST_RECIPIENT_SOCKET="+recipient,
+		"GOVERNANCE_TEST_EVENTS_FILE="+eventsPath,
 	)
 	second.Stdout = os.Stdout
 	second.Stderr = os.Stderr
