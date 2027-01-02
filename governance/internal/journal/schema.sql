@@ -102,6 +102,15 @@ CREATE TABLE IF NOT EXISTS governance_caretaker_progress (
   progress_key text PRIMARY KEY, request_key text NOT NULL, record jsonb NOT NULL,
   saved_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
+-- Caretaker table keys are length-prefixed namespace/value encodings. Bounded
+-- scans are therefore exact-key or exact namespace-prefix operations; runtime
+-- and registration custody remains unique inside the namespace that owns it.
+CREATE INDEX IF NOT EXISTS governance_caretaker_registry_key_order
+  ON governance_caretaker_registry(registry_key, saved_at);
+CREATE INDEX IF NOT EXISTS governance_caretaker_replacements_key_order
+  ON governance_caretaker_replacements(registry_key);
+CREATE INDEX IF NOT EXISTS governance_caretaker_runtimes_key_order
+  ON governance_caretaker_runtimes(registration_id);
 
 -- Step-2 Rule B.  The stream key is deliberately the exact initiative plus source, so one
 -- stopped stream cannot freeze unrelated event sources in the same initiative.
