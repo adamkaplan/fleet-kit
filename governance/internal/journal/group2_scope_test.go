@@ -5,6 +5,40 @@ import (
 	"testing"
 )
 
+func TestAckKeyIncludesReceipt(t *testing.T) {
+	store := postgresStore(t)
+	ctx := context.Background()
+	order := Order{OperationID: t.Name() + "-operation", IdempotencyKey: t.Name() + "-key", ItemID: "A", ItemKey: t.Name() + "-item", PlanDigest: "p", GraphRevision: 1, SpecSHA256: "spec", ResolvedBaseDigest: "base", EventID: "order"}
+	if _, err := store.SaveOrder(ctx, order); err != nil {
+		t.Fatal(err)
+	}
+	oldReceipt := Result{ReceiptID: t.Name() + "-old", OperationID: order.OperationID, ItemID: "A", WorkID: "work", ResultID: "old-result", Digest: "old", EndState: "done", EventID: "old-event"}
+	newReceipt := Result{ReceiptID: t.Name() + "-new", OperationID: order.OperationID, ItemID: "A", WorkID: "work", ResultID: "new-result", Digest: "new", EndState: "done", EventID: "new-event"}
+	for _, result := range []Result{oldReceipt, newReceipt} {
+		if _, err := store.SaveResult(ctx, result); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.RecordAck(ctx, t.Name(), "A", oldReceipt.ReceiptID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordAck(ctx, t.Name(), "A", oldReceipt.ReceiptID); err != nil {
+		t.Fatalf("duplicate ACK: %v", err)
+	}
+	if err := store.RecordAck(ctx, t.Name(), "A", newReceipt.ReceiptID); err != nil {
+		t.Fatal(err)
+	}
+	for _, receipt := range []string{oldReceipt.ReceiptID, newReceipt.ReceiptID} {
+		acked, err := store.AckCommittedAfterResult(ctx, t.Name(), "A", receipt)
+		if err != nil || !acked {
+			t.Fatalf("receipt %s ack=%v err=%v", receipt, acked, err)
+		}
+	}
+	if err := store.RecordAck(ctx, t.Name(), "A", t.Name()+"-foreign"); err == nil {
+		t.Fatal("foreign item/receipt ACK was accepted")
+	}
+}
+
 func TestPendingOrdersClaimsAndResultsScopedToInitiative(t *testing.T) {
 	store := postgresStore(t)
 	ctx := context.Background()

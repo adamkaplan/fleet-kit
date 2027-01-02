@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net"
 	"sync"
 	"time"
@@ -331,69 +330,11 @@ func (o *Outbox) saveDuty(ctx context.Context, order journal.Order, kind string,
 	}
 	aggregate := o.recoveryAggregate(order)
 	available := o.dutyAvailable(aggregate)
-	dutyID := aggregate + "::duty"
-	_, existing, readErr := o.Store.ReadProjection(ctx, aggregate)
-	if readErr != nil {
-		return readErr
-	}
-	changed := false
-	for _, duty := range existing {
-		if duty.Kind != kind {
-			changed = true
-		}
-		if duty.Kind == kind {
-			dutyID = duty.DutyID
-		}
-	}
-	result, err := o.Store.ApplyTransition(ctx, journal.Transition{
-		EventID: aggregate + "::" + kind, AggregateID: aggregate,
-		FactKey: "state", Fact: []byte(fmt.Sprintf(`{"reason":%q}`, cause.Error())),
-		NextDuty: &journal.Duty{DutyID: dutyID, OperationID: order.OperationID,
-			Kind: kind, AvailableAt: available, Owner: owner, StableKey: order.IdempotencyKey},
+	_, err := o.Store.UpdateDuty(ctx, aggregate, journal.Duty{
+		DutyID: aggregate + "::duty", OperationID: order.OperationID, Kind: kind,
+		AvailableAt: available, Owner: owner, StableKey: order.IdempotencyKey,
 	})
-	if errors.Is(err, journal.ErrRevisionConflict) && changed {
-		newID := aggregate + "::duty::" + kind
-		var transitionErr error
-		for revision := int64(1); revision <= 128; revision++ {
-			_, transitionErr = o.Store.ApplyTransition(ctx, journal.Transition{
-				ExpectedRevision: revision, EventID: aggregate + "::kind::" + kind, AggregateID: aggregate,
-				FactKey: "state", Fact: []byte(fmt.Sprintf(`{"reason":%q}`, cause.Error())),
-				NextDuty: &journal.Duty{DutyID: newID, OperationID: order.OperationID, Kind: kind,
-					AvailableAt: available, Owner: owner, StableKey: order.IdempotencyKey},
-			})
-			if transitionErr == nil {
-				for _, duty := range existing {
-					if duty.DutyID != newID {
-						if closeErr := o.Store.CloseDuty(ctx, duty.DutyID); closeErr != nil {
-							return closeErr
-						}
-					}
-				}
-				return nil
-			}
-			if !errors.Is(transitionErr, journal.ErrRevisionConflict) {
-				return transitionErr
-			}
-		}
-		return errors.Join(journal.ErrRevisionConflict, transitionErr)
-	}
-	if errors.Is(err, journal.ErrRevisionConflict) && !changed {
-		for _, duty := range existing {
-			if duty.Kind == kind {
-				return o.Store.RescheduleDuty(ctx, duty.DutyID, available)
-			}
-		}
-		return err
-	}
-	if err != nil {
-		return err
-	}
-	if result.Replay {
-		if err := o.Store.RescheduleDuty(ctx, dutyID, available); err != nil {
-			return err
-		}
-	}
-	return nil
+	return err
 }
 
 func (o *Outbox) call(ctx context.Context, call recipientWire) (outboxReply, error) {
