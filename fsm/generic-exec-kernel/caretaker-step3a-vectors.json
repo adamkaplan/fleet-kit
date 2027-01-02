@@ -1,0 +1,1567 @@
+{
+  "schema": "caretaker_step3a.vectors.v1",
+  "vectors": [
+    {
+      "id": "health_running_healthy",
+      "method": "exec.caretaker_health_step",
+      "params": {
+        "retired_on_order": false,
+        "read_ok": true,
+        "read_failed_since": 0,
+        "state": "running",
+        "error_code": "",
+        "now": 2000,
+        "grant_deadline": 5000,
+        "backoff_since": 0,
+        "read_grace_seconds": 600,
+        "backoff_grace_seconds": 1800
+      },
+      "expected": {
+        "action": "none",
+        "reason": "caretaker_active"
+      }
+    },
+    {
+      "id": "health_running_deadline_passed",
+      "method": "exec.caretaker_health_step",
+      "params": {
+        "retired_on_order": false,
+        "read_ok": true,
+        "read_failed_since": 0,
+        "state": "running",
+        "error_code": "",
+        "now": 5000,
+        "grant_deadline": 5000,
+        "backoff_since": 0,
+        "read_grace_seconds": 600,
+        "backoff_grace_seconds": 1800
+      },
+      "expected": {
+        "action": "surface_time_over",
+        "reason": "caretaker_deadline_passed"
+      }
+    },
+    {
+      "id": "health_done_no_alarm",
+      "method": "exec.caretaker_health_step",
+      "params": {
+        "retired_on_order": false,
+        "read_ok": true,
+        "read_failed_since": 0,
+        "state": "done",
+        "error_code": "",
+        "now": 2000,
+        "grant_deadline": 5000,
+        "backoff_since": 0,
+        "read_grace_seconds": 600,
+        "backoff_grace_seconds": 1800
+      },
+      "expected": {
+        "action": "none",
+        "reason": "caretaker_done"
+      }
+    },
+    {
+      "id": "health_retired_state_no_alarm",
+      "method": "exec.caretaker_health_step",
+      "params": {
+        "retired_on_order": false,
+        "read_ok": true,
+        "read_failed_since": 0,
+        "state": "retired",
+        "error_code": "",
+        "now": 2000,
+        "grant_deadline": 5000,
+        "backoff_since": 0,
+        "read_grace_seconds": 600,
+        "backoff_grace_seconds": 1800
+      },
+      "expected": {
+        "action": "none",
+        "reason": "retired_on_order"
+      }
+    },
+    {
+      "id": "health_retired_on_order_overrides_failed",
+      "method": "exec.caretaker_health_step",
+      "params": {
+        "retired_on_order": true,
+        "read_ok": true,
+        "read_failed_since": 0,
+        "state": "failed",
+        "error_code": "oom_killed",
+        "now": 2000,
+        "grant_deadline": 5000,
+        "backoff_since": 0,
+        "read_grace_seconds": 600,
+        "backoff_grace_seconds": 1800
+      },
+      "expected": {
+        "action": "none",
+        "reason": "retired_on_order"
+      }
+    },
+    {
+      "id": "health_failed_deadline_exceeded_is_time_over",
+      "method": "exec.caretaker_health_step",
+      "params": {
+        "retired_on_order": false,
+        "read_ok": true,
+        "read_failed_since": 0,
+        "state": "failed",
+        "error_code": "deadline_exceeded",
+        "now": 2000,
+        "grant_deadline": 5000,
+        "backoff_since": 0,
+        "read_grace_seconds": 600,
+        "backoff_grace_seconds": 1800
+      },
+      "expected": {
+        "action": "surface_time_over",
+        "reason": "caretaker_time_or_limit_over"
+      }
+    },
+    {
+      "id": "health_failed_max_children_is_time_over",
+      "method": "exec.caretaker_health_step",
+      "params": {
+        "retired_on_order": false,
+        "read_ok": true,
+        "read_failed_since": 0,
+        "state": "failed",
+        "error_code": "max_children_exceeded",
+        "now": 2000,
+        "grant_deadline": 5000,
+        "backoff_since": 0,
+        "read_grace_seconds": 600,
+        "backoff_grace_seconds": 1800
+      },
+      "expected": {
+        "action": "surface_time_over",
+        "reason": "caretaker_time_or_limit_over"
+      }
+    },
+    {
+      "id": "health_failed_oom_is_dead",
+      "method": "exec.caretaker_health_step",
+      "params": {
+        "retired_on_order": false,
+        "read_ok": true,
+        "read_failed_since": 0,
+        "state": "failed",
+        "error_code": "oom_killed",
+        "now": 2000,
+        "grant_deadline": 5000,
+        "backoff_since": 0,
+        "read_grace_seconds": 600,
+        "backoff_grace_seconds": 1800
+      },
+      "expected": {
+        "action": "surface_dead",
+        "reason": "caretaker_dead"
+      }
+    },
+    {
+      "id": "health_cancelled_without_order_is_dead",
+      "method": "exec.caretaker_health_step",
+      "params": {
+        "retired_on_order": false,
+        "read_ok": true,
+        "read_failed_since": 0,
+        "state": "cancelled",
+        "error_code": "",
+        "now": 2000,
+        "grant_deadline": 5000,
+        "backoff_since": 0,
+        "read_grace_seconds": 600,
+        "backoff_grace_seconds": 1800
+      },
+      "expected": {
+        "action": "surface_dead",
+        "reason": "caretaker_dead"
+      }
+    },
+    {
+      "id": "health_expired_is_time_over",
+      "method": "exec.caretaker_health_step",
+      "params": {
+        "retired_on_order": false,
+        "read_ok": true,
+        "read_failed_since": 0,
+        "state": "expired",
+        "error_code": "",
+        "now": 2000,
+        "grant_deadline": 5000,
+        "backoff_since": 0,
+        "read_grace_seconds": 600,
+        "backoff_grace_seconds": 1800
+      },
+      "expected": {
+        "action": "surface_time_over",
+        "reason": "caretaker_expired"
+      }
+    },
+    {
+      "id": "health_backoff_within_30m_silent",
+      "method": "exec.caretaker_health_step",
+      "params": {
+        "retired_on_order": false,
+        "read_ok": true,
+        "read_failed_since": 0,
+        "state": "backoff",
+        "error_code": "",
+        "now": 2000,
+        "grant_deadline": 5000,
+        "backoff_since": 1000,
+        "read_grace_seconds": 600,
+        "backoff_grace_seconds": 1800
+      },
+      "expected": {
+        "action": "none",
+        "reason": "caretaker_backoff_within_grace"
+      }
+    },
+    {
+      "id": "health_backoff_over_30m_surfaces",
+      "method": "exec.caretaker_health_step",
+      "params": {
+        "retired_on_order": false,
+        "read_ok": true,
+        "read_failed_since": 0,
+        "state": "backoff",
+        "error_code": "",
+        "now": 2800,
+        "grant_deadline": 5000,
+        "backoff_since": 1000,
+        "read_grace_seconds": 600,
+        "backoff_grace_seconds": 1800
+      },
+      "expected": {
+        "action": "surface_backoff",
+        "reason": "caretaker_backoff_past_grace"
+      }
+    },
+    {
+      "id": "health_read_failed_within_10m_silent",
+      "method": "exec.caretaker_health_step",
+      "params": {
+        "retired_on_order": false,
+        "read_ok": false,
+        "read_failed_since": 1500,
+        "state": "running",
+        "error_code": "",
+        "now": 2000,
+        "grant_deadline": 5000,
+        "backoff_since": 0,
+        "read_grace_seconds": 600,
+        "backoff_grace_seconds": 1800
+      },
+      "expected": {
+        "action": "none",
+        "reason": "read_failed_within_grace"
+      }
+    },
+    {
+      "id": "health_read_failed_over_10m_unknown",
+      "method": "exec.caretaker_health_step",
+      "params": {
+        "retired_on_order": false,
+        "read_ok": false,
+        "read_failed_since": 1400,
+        "state": "running",
+        "error_code": "",
+        "now": 2000,
+        "grant_deadline": 5000,
+        "backoff_since": 0,
+        "read_grace_seconds": 600,
+        "backoff_grace_seconds": 1800
+      },
+      "expected": {
+        "action": "surface_unknown",
+        "reason": "read_failed_past_grace"
+      }
+    },
+    {
+      "id": "health_unknown_state_word_never_healthy",
+      "method": "exec.caretaker_health_step",
+      "params": {
+        "retired_on_order": false,
+        "read_ok": true,
+        "read_failed_since": 0,
+        "state": "mystery_state",
+        "error_code": "",
+        "now": 2000,
+        "grant_deadline": 5000,
+        "backoff_since": 0,
+        "read_grace_seconds": 600,
+        "backoff_grace_seconds": 1800
+      },
+      "expected": {
+        "action": "surface_unknown",
+        "reason": "caretaker_unknown_state"
+      }
+    },
+    {
+      "id": "launch_repo_valid",
+      "method": "exec.caretaker_launch_step",
+      "params": {
+        "role": "repo",
+        "identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "grant_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "key": "acme-org/widget-service",
+        "epic_id": "",
+        "charter": {
+          "objective": "Ship widget",
+          "key_results": [
+            "open"
+          ],
+          "readable": true
+        },
+        "registry": [],
+        "epics": [],
+        "request_key": "launch-1"
+      },
+      "expected": {
+        "decision": "launched",
+        "generation": 1,
+        "registration_id": "launch-1",
+        "error_code": ""
+      }
+    },
+    {
+      "id": "launch_duplicate_repo_live_refused",
+      "method": "exec.caretaker_launch_step",
+      "params": {
+        "role": "repo",
+        "identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "grant_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "key": "acme-org/widget-service",
+        "epic_id": "",
+        "charter": {
+          "objective": "Ship widget",
+          "key_results": [
+            "open"
+          ],
+          "readable": true
+        },
+        "registry": [
+          {
+            "role": "repo",
+            "identity": {
+              "tenant": "acme",
+              "environment": "staging",
+              "repo": "acme-org/widget-service"
+            },
+            "epic_id": "",
+            "registration_id": "rid-1",
+            "status": "live",
+            "request_key": "other-launch"
+          }
+        ],
+        "epics": [],
+        "request_key": "launch-1"
+      },
+      "expected": {
+        "decision": "refused",
+        "generation": 0,
+        "registration_id": "",
+        "error_code": "repo_caretaker_exists"
+      }
+    },
+    {
+      "id": "launch_staging_grant_cross_environment_refused",
+      "method": "exec.caretaker_launch_step",
+      "params": {
+        "role": "repo",
+        "identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "grant_identity": {
+          "tenant": "acme",
+          "environment": "production",
+          "repo": "acme-org/widget-service"
+        },
+        "key": "acme-org/widget-service",
+        "epic_id": "",
+        "charter": {
+          "objective": "Ship widget",
+          "key_results": [
+            "open"
+          ],
+          "readable": true
+        },
+        "registry": [],
+        "epics": [],
+        "request_key": "cross-env-launch"
+      },
+      "expected": {
+        "decision": "refused",
+        "generation": 0,
+        "registration_id": "",
+        "error_code": "caretaker_environment_mismatch"
+      }
+    },
+    {
+      "id": "launch_lane_valid_disjoint_p0",
+      "method": "exec.caretaker_launch_step",
+      "params": {
+        "role": "lane",
+        "identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "grant_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "key": "acme-org/widget-service#epic-a",
+        "epic_id": "epic-a",
+        "charter": {
+          "objective": "Ship widget",
+          "key_results": [
+            "open"
+          ],
+          "readable": true
+        },
+        "registry": [],
+        "epics": [
+          {
+            "id": "epic-a",
+            "repo": "acme-org/widget-service",
+            "environment": "staging",
+            "tenant": "acme",
+            "priority": "P0",
+            "areas": [
+              "api"
+            ]
+          },
+          {
+            "id": "epic-b",
+            "repo": "acme-org/widget-service",
+            "environment": "staging",
+            "tenant": "acme",
+            "priority": "P0",
+            "areas": [
+              "ui"
+            ]
+          }
+        ],
+        "request_key": "lane-launch"
+      },
+      "expected": {
+        "decision": "launched",
+        "generation": 1,
+        "registration_id": "lane-launch",
+        "error_code": ""
+      }
+    },
+    {
+      "id": "launch_lane_missing_charter_refused",
+      "method": "exec.caretaker_launch_step",
+      "params": {
+        "role": "lane",
+        "identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "grant_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "key": "acme-org/widget-service#epic-a",
+        "epic_id": "epic-a",
+        "charter": {
+          "objective": "",
+          "key_results": [],
+          "readable": false
+        },
+        "registry": [],
+        "epics": [
+          {
+            "id": "epic-a",
+            "repo": "acme-org/widget-service",
+            "environment": "staging",
+            "tenant": "acme",
+            "priority": "P0",
+            "areas": [
+              "api"
+            ]
+          },
+          {
+            "id": "epic-b",
+            "repo": "acme-org/widget-service",
+            "environment": "staging",
+            "tenant": "acme",
+            "priority": "P0",
+            "areas": [
+              "ui"
+            ]
+          }
+        ],
+        "request_key": "launch-1"
+      },
+      "expected": {
+        "decision": "refused",
+        "generation": 0,
+        "registration_id": "",
+        "error_code": "malformed_launch"
+      }
+    },
+    {
+      "id": "launch_lane_overlapping_area_refused",
+      "method": "exec.caretaker_launch_step",
+      "params": {
+        "role": "lane",
+        "identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "grant_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "key": "acme-org/widget-service#epic-a",
+        "epic_id": "epic-a",
+        "charter": {
+          "objective": "Ship widget",
+          "key_results": [
+            "open"
+          ],
+          "readable": true
+        },
+        "registry": [],
+        "epics": [
+          {
+            "id": "epic-a",
+            "repo": "acme-org/widget-service",
+            "environment": "staging",
+            "tenant": "acme",
+            "priority": "P0",
+            "areas": [
+              "api"
+            ]
+          },
+          {
+            "id": "epic-b",
+            "repo": "acme-org/widget-service",
+            "environment": "staging",
+            "tenant": "acme",
+            "priority": "P0",
+            "areas": [
+              "api"
+            ]
+          }
+        ],
+        "request_key": "launch-1"
+      },
+      "expected": {
+        "decision": "refused",
+        "generation": 0,
+        "registration_id": "",
+        "error_code": "lane_areas_not_disjoint_p0"
+      }
+    },
+    {
+      "id": "launch_lane_wrong_epic_refused",
+      "method": "exec.caretaker_launch_step",
+      "params": {
+        "role": "lane",
+        "identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "grant_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "key": "acme-org/widget-service#epic-z",
+        "epic_id": "epic-z",
+        "charter": {
+          "objective": "Ship widget",
+          "key_results": [
+            "open"
+          ],
+          "readable": true
+        },
+        "registry": [],
+        "epics": [
+          {
+            "id": "epic-a",
+            "repo": "acme-org/widget-service",
+            "environment": "staging",
+            "tenant": "acme",
+            "priority": "P0",
+            "areas": [
+              "api"
+            ]
+          },
+          {
+            "id": "epic-b",
+            "repo": "acme-org/widget-service",
+            "environment": "staging",
+            "tenant": "acme",
+            "priority": "P0",
+            "areas": [
+              "ui"
+            ]
+          }
+        ],
+        "request_key": "launch-1"
+      },
+      "expected": {
+        "decision": "refused",
+        "generation": 0,
+        "registration_id": "",
+        "error_code": "lane_epic_not_concurrent_p0"
+      }
+    },
+    {
+      "id": "launch_duplicate_exact_idempotent",
+      "method": "exec.caretaker_launch_step",
+      "params": {
+        "role": "repo",
+        "identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "grant_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "key": "acme-org/widget-service",
+        "epic_id": "",
+        "charter": {
+          "objective": "Ship widget",
+          "key_results": [
+            "open"
+          ],
+          "readable": true
+        },
+        "registry": [
+          {
+            "role": "repo",
+            "identity": {
+              "tenant": "acme",
+              "environment": "staging",
+              "repo": "acme-org/widget-service"
+            },
+            "epic_id": "",
+            "registration_id": "rid-1",
+            "status": "live",
+            "request_key": "launch-1"
+          }
+        ],
+        "epics": [],
+        "request_key": "launch-1"
+      },
+      "expected": {
+        "decision": "idempotent",
+        "generation": 1,
+        "registration_id": "rid-1",
+        "error_code": ""
+      }
+    },
+    {
+      "id": "launch_malformed_role_refused",
+      "method": "exec.caretaker_launch_step",
+      "params": {
+        "role": "malformed",
+        "identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "grant_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "key": "anything",
+        "epic_id": "",
+        "charter": {
+          "objective": "Ship widget",
+          "key_results": [
+            "open"
+          ],
+          "readable": true
+        },
+        "registry": [],
+        "epics": [],
+        "request_key": "malformed-1"
+      },
+      "expected": {
+        "decision": "refused",
+        "generation": 0,
+        "registration_id": "",
+        "error_code": "malformed_role"
+      }
+    },
+    {
+      "id": "lifecycle_repo_sleeps_non_destructively",
+      "method": "exec.caretaker_lifecycle_step",
+      "params": {
+        "role": "repo",
+        "key_results": [
+          "done",
+          "blocked_human"
+        ]
+      },
+      "expected": {
+        "decision": "sleep"
+      }
+    },
+    {
+      "id": "lifecycle_lane_retires_non_destructively",
+      "method": "exec.caretaker_lifecycle_step",
+      "params": {
+        "role": "lane",
+        "key_results": [
+          "done"
+        ]
+      },
+      "expected": {
+        "decision": "retire"
+      }
+    },
+    {
+      "id": "generation_retire_scope",
+      "method": "exec.caretaker_generation_fence",
+      "params": {
+        "has_current": true,
+        "active_generation": 2,
+        "request_generation": 1,
+        "active_registration": "rid-2",
+        "request_registration": "rid-1",
+        "record_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "request_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "takeover_eligible": false,
+        "expected_generation": 2,
+        "replaced_registration_ids": [],
+        "effect": "retire"
+      },
+      "expected": {
+        "decision": "refused",
+        "generation": 0,
+        "error_code": "stale_caretaker_generation"
+      }
+    },
+    {
+      "id": "replacement_healthy_refused",
+      "method": "exec.caretaker_replacement_step",
+      "params": {
+        "enabled": true,
+        "replacement_count": 1,
+        "replacement_cap": 3,
+        "current_generation": 2,
+        "observed_generation": 2,
+        "live": true,
+        "successor": null,
+        "health_action": "none",
+        "replacement_trigger": false,
+        "facts_readable": true,
+        "reconciled": true,
+        "authority_granted": true,
+        "permission_record_present": true,
+        "record_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "requested_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "charter_key": "charter-1",
+        "source_event": "event-1",
+        "runtime_identity": "runtime-2"
+      },
+      "expected": {
+        "decision": "refused",
+        "source_event": "",
+        "generation": 0,
+        "count": 0,
+        "tenant": "",
+        "environment": "",
+        "repo": "",
+        "charter_key": "",
+        "error_code": "replacement_not_eligible"
+      }
+    },
+    {
+      "id": "replacement_unknown_unreadable_refused",
+      "method": "exec.caretaker_replacement_step",
+      "params": {
+        "enabled": true,
+        "replacement_count": 1,
+        "replacement_cap": 3,
+        "current_generation": 2,
+        "observed_generation": 2,
+        "live": true,
+        "successor": null,
+        "health_action": "surface_unknown",
+        "replacement_trigger": true,
+        "facts_readable": false,
+        "reconciled": true,
+        "authority_granted": true,
+        "permission_record_present": true,
+        "record_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "requested_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "charter_key": "charter-1",
+        "source_event": "event-1",
+        "runtime_identity": "runtime-2"
+      },
+      "expected": {
+        "decision": "refused",
+        "source_event": "",
+        "generation": 0,
+        "count": 0,
+        "tenant": "",
+        "environment": "",
+        "repo": "",
+        "charter_key": "",
+        "error_code": "replacement_facts_unreadable"
+      }
+    },
+    {
+      "id": "replacement_dead_spawns_next_generation",
+      "method": "exec.caretaker_replacement_step",
+      "params": {
+        "enabled": true,
+        "replacement_count": 1,
+        "replacement_cap": 3,
+        "current_generation": 2,
+        "observed_generation": 2,
+        "live": true,
+        "successor": null,
+        "health_action": "surface_dead",
+        "replacement_trigger": true,
+        "facts_readable": true,
+        "reconciled": true,
+        "authority_granted": true,
+        "permission_record_present": true,
+        "record_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "requested_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "charter_key": "charter-1",
+        "source_event": "event-1",
+        "runtime_identity": "runtime-2"
+      },
+      "expected": {
+        "decision": "spawn",
+        "source_event": "event-1",
+        "generation": 3,
+        "count": 2,
+        "tenant": "acme",
+        "environment": "staging",
+        "repo": "acme-org/widget-service",
+        "charter_key": "charter-1",
+        "error_code": ""
+      }
+    },
+    {
+      "id": "replacement_time_over_spawns_next_generation",
+      "method": "exec.caretaker_replacement_step",
+      "params": {
+        "enabled": true,
+        "replacement_count": 1,
+        "replacement_cap": 3,
+        "current_generation": 2,
+        "observed_generation": 2,
+        "live": true,
+        "successor": null,
+        "health_action": "surface_time_over",
+        "replacement_trigger": true,
+        "facts_readable": true,
+        "reconciled": true,
+        "authority_granted": true,
+        "permission_record_present": true,
+        "record_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "requested_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "charter_key": "charter-1",
+        "source_event": "event-1",
+        "runtime_identity": "runtime-2"
+      },
+      "expected": {
+        "decision": "spawn",
+        "source_event": "event-1",
+        "generation": 3,
+        "count": 2,
+        "tenant": "acme",
+        "environment": "staging",
+        "repo": "acme-org/widget-service",
+        "charter_key": "charter-1",
+        "error_code": ""
+      }
+    },
+    {
+      "id": "replacement_successor_exists_idempotent",
+      "method": "exec.caretaker_replacement_step",
+      "params": {
+        "enabled": true,
+        "replacement_count": 1,
+        "replacement_cap": 3,
+        "current_generation": 2,
+        "observed_generation": 2,
+        "live": true,
+        "successor": {
+          "source_event": "event-1",
+          "current_generation": 2,
+          "successor_generation": 3,
+          "identity": {
+            "tenant": "acme",
+            "environment": "staging",
+            "repo": "acme-org/widget-service"
+          },
+          "charter_key": "charter-1"
+        },
+        "health_action": "surface_dead",
+        "replacement_trigger": true,
+        "facts_readable": true,
+        "reconciled": true,
+        "authority_granted": true,
+        "permission_record_present": true,
+        "record_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "requested_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "charter_key": "charter-1",
+        "source_event": "event-1",
+        "runtime_identity": "runtime-2"
+      },
+      "expected": {
+        "decision": "idempotent",
+        "source_event": "",
+        "generation": 3,
+        "count": 1,
+        "tenant": "",
+        "environment": "",
+        "repo": "",
+        "charter_key": "",
+        "error_code": ""
+      }
+    },
+    {
+      "id": "replacement_cap_reached_refused",
+      "method": "exec.caretaker_replacement_step",
+      "params": {
+        "enabled": true,
+        "replacement_count": 3,
+        "replacement_cap": 3,
+        "current_generation": 2,
+        "observed_generation": 2,
+        "live": true,
+        "successor": null,
+        "health_action": "surface_dead",
+        "replacement_trigger": true,
+        "facts_readable": true,
+        "reconciled": true,
+        "authority_granted": true,
+        "permission_record_present": true,
+        "record_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "requested_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "charter_key": "charter-1",
+        "source_event": "event-1",
+        "runtime_identity": "runtime-2"
+      },
+      "expected": {
+        "decision": "refused",
+        "source_event": "",
+        "generation": 0,
+        "count": 0,
+        "tenant": "",
+        "environment": "",
+        "repo": "",
+        "charter_key": "",
+        "error_code": "replacement_cap_reached"
+      }
+    },
+    {
+      "id": "replacement_stale_generation_refused",
+      "method": "exec.caretaker_replacement_step",
+      "params": {
+        "enabled": true,
+        "replacement_count": 1,
+        "replacement_cap": 3,
+        "current_generation": 2,
+        "observed_generation": 1,
+        "live": true,
+        "successor": null,
+        "health_action": "surface_dead",
+        "replacement_trigger": true,
+        "facts_readable": true,
+        "reconciled": true,
+        "authority_granted": true,
+        "permission_record_present": true,
+        "record_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "requested_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "charter_key": "charter-1",
+        "source_event": "event-1",
+        "runtime_identity": "runtime-2"
+      },
+      "expected": {
+        "decision": "refused",
+        "source_event": "",
+        "generation": 0,
+        "count": 0,
+        "tenant": "",
+        "environment": "",
+        "repo": "",
+        "charter_key": "",
+        "error_code": "stale_caretaker_generation"
+      }
+    },
+    {
+      "id": "replacement_cross_environment_refused",
+      "method": "exec.caretaker_replacement_step",
+      "params": {
+        "enabled": true,
+        "replacement_count": 1,
+        "replacement_cap": 3,
+        "current_generation": 2,
+        "observed_generation": 2,
+        "live": true,
+        "successor": null,
+        "health_action": "surface_dead",
+        "replacement_trigger": true,
+        "facts_readable": true,
+        "reconciled": true,
+        "authority_granted": true,
+        "permission_record_present": true,
+        "record_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "requested_identity": {
+          "tenant": "acme",
+          "environment": "production",
+          "repo": "acme-org/widget-service"
+        },
+        "charter_key": "charter-1",
+        "source_event": "event-1",
+        "runtime_identity": "runtime-2"
+      },
+      "expected": {
+        "decision": "refused",
+        "source_event": "",
+        "generation": 0,
+        "count": 0,
+        "tenant": "",
+        "environment": "",
+        "repo": "",
+        "charter_key": "",
+        "error_code": "caretaker_environment_mismatch"
+      }
+    },
+    {
+      "id": "replacement_cross_tenant_refused",
+      "method": "exec.caretaker_replacement_step",
+      "params": {
+        "enabled": true,
+        "replacement_count": 1,
+        "replacement_cap": 3,
+        "current_generation": 2,
+        "observed_generation": 2,
+        "live": true,
+        "successor": null,
+        "health_action": "surface_dead",
+        "replacement_trigger": true,
+        "facts_readable": true,
+        "reconciled": true,
+        "authority_granted": true,
+        "permission_record_present": true,
+        "record_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "requested_identity": {
+          "tenant": "other",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "charter_key": "charter-1",
+        "source_event": "event-1",
+        "runtime_identity": "runtime-2"
+      },
+      "expected": {
+        "decision": "refused",
+        "source_event": "",
+        "generation": 0,
+        "count": 0,
+        "tenant": "",
+        "environment": "",
+        "repo": "",
+        "charter_key": "",
+        "error_code": "caretaker_environment_mismatch"
+      }
+    },
+    {
+      "id": "generation_initial_register_exact",
+      "method": "exec.caretaker_generation_fence",
+      "params": {
+        "has_current": false,
+        "active_generation": 0,
+        "request_generation": 1,
+        "active_registration": "",
+        "request_registration": "rid-1",
+        "record_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "request_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "takeover_eligible": false,
+        "expected_generation": 0,
+        "replaced_registration_ids": [],
+        "effect": "initial_register"
+      },
+      "expected": {
+        "decision": "allow_initial",
+        "generation": 1,
+        "error_code": ""
+      }
+    },
+    {
+      "id": "generation_stale_action_refused",
+      "method": "exec.caretaker_generation_fence",
+      "params": {
+        "has_current": true,
+        "active_generation": 2,
+        "request_generation": 1,
+        "active_registration": "rid-2",
+        "request_registration": "rid-1",
+        "record_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "request_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "takeover_eligible": false,
+        "expected_generation": 2,
+        "replaced_registration_ids": [],
+        "effect": "ack"
+      },
+      "expected": {
+        "decision": "refused",
+        "generation": 0,
+        "error_code": "stale_caretaker_generation"
+      }
+    },
+    {
+      "id": "generation_exact_registration_replay_idempotent",
+      "method": "exec.caretaker_generation_fence",
+      "params": {
+        "has_current": true,
+        "active_generation": 2,
+        "request_generation": 2,
+        "active_registration": "rid-2",
+        "request_registration": "rid-2",
+        "record_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "request_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "takeover_eligible": false,
+        "expected_generation": 2,
+        "replaced_registration_ids": [],
+        "effect": "ack"
+      },
+      "expected": {
+        "decision": "idempotent_current",
+        "generation": 2,
+        "error_code": ""
+      }
+    },
+    {
+      "id": "generation_larger_takeover_exact",
+      "method": "exec.caretaker_generation_fence",
+      "params": {
+        "has_current": true,
+        "active_generation": 2,
+        "request_generation": 3,
+        "active_registration": "rid-2",
+        "request_registration": "rid-3",
+        "record_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "request_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "takeover_eligible": true,
+        "expected_generation": 2,
+        "replaced_registration_ids": [],
+        "effect": "takeover"
+      },
+      "expected": {
+        "decision": "allow_takeover",
+        "generation": 3,
+        "error_code": ""
+      }
+    },
+    {
+      "id": "generation_future_unregistered_refused",
+      "method": "exec.caretaker_generation_fence",
+      "params": {
+        "has_current": true,
+        "active_generation": 2,
+        "request_generation": 3,
+        "active_registration": "rid-2",
+        "request_registration": "rid-3",
+        "record_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "request_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "takeover_eligible": false,
+        "expected_generation": 2,
+        "replaced_registration_ids": [],
+        "effect": "ack"
+      },
+      "expected": {
+        "decision": "refused",
+        "generation": 0,
+        "error_code": "future_or_unregistered_generation"
+      }
+    },
+    {
+      "id": "generation_old_ack_after_successor_refused",
+      "method": "exec.caretaker_generation_fence",
+      "params": {
+        "has_current": true,
+        "active_generation": 3,
+        "request_generation": 2,
+        "active_registration": "rid-3",
+        "request_registration": "rid-2",
+        "record_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "request_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "takeover_eligible": false,
+        "expected_generation": 2,
+        "replaced_registration_ids": [],
+        "effect": "ack"
+      },
+      "expected": {
+        "decision": "refused",
+        "generation": 0,
+        "error_code": "stale_caretaker_generation"
+      }
+    },
+    {
+      "id": "generation_old_send_after_successor_refused",
+      "method": "exec.caretaker_generation_fence",
+      "params": {
+        "has_current": true,
+        "active_generation": 3,
+        "request_generation": 2,
+        "active_registration": "rid-3",
+        "request_registration": "rid-2",
+        "record_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "request_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "takeover_eligible": false,
+        "expected_generation": 2,
+        "replaced_registration_ids": [],
+        "effect": "send"
+      },
+      "expected": {
+        "decision": "refused",
+        "generation": 0,
+        "error_code": "stale_caretaker_generation"
+      }
+    },
+    {
+      "id": "generation_old_replace_after_successor_refused",
+      "method": "exec.caretaker_generation_fence",
+      "params": {
+        "has_current": true,
+        "active_generation": 3,
+        "request_generation": 2,
+        "active_registration": "rid-3",
+        "request_registration": "rid-2",
+        "record_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "request_identity": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "takeover_eligible": false,
+        "expected_generation": 2,
+        "replaced_registration_ids": [],
+        "effect": "replace"
+      },
+      "expected": {
+        "decision": "refused",
+        "generation": 0,
+        "error_code": "stale_caretaker_generation"
+      }
+    },
+    {
+      "id": "environment_exact_staging_launch_allowed",
+      "method": "exec.caretaker_environment_isolation",
+      "params": {
+        "requested": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "granted": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "queue_environment": "staging",
+        "blob_environment": "staging",
+        "supervisor_environment": "staging",
+        "charter_environment": "staging",
+        "epic_environment": "staging",
+        "child_landing_environment": "staging",
+        "generation": 2,
+        "registration": "rid-2"
+      },
+      "expected": {
+        "decision": "allowed",
+        "key": "(\"acme\", \"staging\", \"acme-org/widget-service\", 2, \"rid-2\")",
+        "error_code": ""
+      }
+    },
+    {
+      "id": "environment_production_same_generation_allowed_separately",
+      "method": "exec.caretaker_environment_isolation",
+      "params": {
+        "requested": {
+          "tenant": "acme",
+          "environment": "production",
+          "repo": "acme-org/widget-service"
+        },
+        "granted": {
+          "tenant": "acme",
+          "environment": "production",
+          "repo": "acme-org/widget-service"
+        },
+        "queue_environment": "production",
+        "blob_environment": "production",
+        "supervisor_environment": "production",
+        "charter_environment": "production",
+        "epic_environment": "production",
+        "child_landing_environment": "production",
+        "generation": 2,
+        "registration": "rid-2"
+      },
+      "expected": {
+        "decision": "allowed",
+        "key": "(\"acme\", \"production\", \"acme-org/widget-service\", 2, \"rid-2\")",
+        "error_code": ""
+      }
+    },
+    {
+      "id": "environment_cross_environment_request_refused",
+      "method": "exec.caretaker_environment_isolation",
+      "params": {
+        "requested": {
+          "tenant": "acme",
+          "environment": "production",
+          "repo": "acme-org/widget-service"
+        },
+        "granted": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "queue_environment": "staging",
+        "blob_environment": "staging",
+        "supervisor_environment": "staging",
+        "charter_environment": "staging",
+        "epic_environment": "staging",
+        "child_landing_environment": "staging",
+        "generation": 2,
+        "registration": "rid-2"
+      },
+      "expected": {
+        "decision": "refused",
+        "key": "",
+        "error_code": "caretaker_environment_mismatch"
+      }
+    },
+    {
+      "id": "environment_cross_environment_resource_refused",
+      "method": "exec.caretaker_environment_isolation",
+      "params": {
+        "requested": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "granted": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "queue_environment": "production",
+        "blob_environment": "staging",
+        "supervisor_environment": "staging",
+        "charter_environment": "staging",
+        "epic_environment": "staging",
+        "child_landing_environment": "staging",
+        "generation": 2,
+        "registration": "rid-2"
+      },
+      "expected": {
+        "decision": "refused",
+        "key": "",
+        "error_code": "caretaker_environment_mismatch"
+      }
+    },
+    {
+      "id": "environment_cross_tenant_refused",
+      "method": "exec.caretaker_environment_isolation",
+      "params": {
+        "requested": {
+          "tenant": "other",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "granted": {
+          "tenant": "acme",
+          "environment": "staging",
+          "repo": "acme-org/widget-service"
+        },
+        "queue_environment": "staging",
+        "blob_environment": "staging",
+        "supervisor_environment": "staging",
+        "charter_environment": "staging",
+        "epic_environment": "staging",
+        "child_landing_environment": "staging",
+        "generation": 2,
+        "registration": "rid-2"
+      },
+      "expected": {
+        "decision": "refused",
+        "key": "",
+        "error_code": "caretaker_environment_mismatch"
+      }
+    }
+  ]
+}
