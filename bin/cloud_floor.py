@@ -7167,7 +7167,7 @@ def _observe_pending_exec_admission(state_dir, rec, exec_transport):
         "stored_work_id": str(prior.get("work_id") or ""),
         "event": "stored_observation",
         "expected_idempotency_key": idem_key,
-        "stored_error_code": str(prior.get("error_code") or ""),
+        "stored_error_code": str(prior.get("error_code") or "rejected").strip(),
         "lookup_status": "not_requested",
     }
     try:
@@ -10336,7 +10336,7 @@ class ExecSupervisorRunner:
         - Saves a rejection with `notice_sent=False` before notifying and retries it without a repeat lookup.
         - Sends zero ACKs and never submits a work item again.
         """
-        from fleetkit.exec_client import SubmissionStore
+        from fleetkit.exec_client import CodecError, SubmissionStore
 
         records_dir = os.path.join(self.state_dir, "cloud")
         if not os.path.isdir(records_dir):
@@ -10377,21 +10377,18 @@ class ExecSupervisorRunner:
                 # Retry proof only: never re-send a notice or re-lookup after notice_sent.
                 try:
                     store = SubmissionStore(os.path.join(str(self.state_dir), "exec-submissions.json"))
-                    stored = store.get(str(existing_rej.get("domain_key") or rec.get("exec_domain_key") or ""))
-                    needs_ack = not (isinstance(stored, dict) and str(stored.get("settlement_ack") or "").strip())
-                    if needs_ack:
-                        settled = store.mark_refusal_settled(
-                            str(existing_rej.get("domain_key") or rec.get("exec_domain_key") or ""),
-                            str(existing_rej.get("spec_sha256") or rec.get("exec_spec_sha256") or ""),
-                            str(existing_rej.get("idempotency_key") or idem_key),
-                            rej_key,
-                            error_code=str(existing_rej.get("error_code") or ""),
-                        )
-                        existing_rej["settlement_ack_pending"] = not settled
-                    else:
-                        existing_rej["settlement_ack_pending"] = False
+                    # Always perform the exact settlement CAS.  A nonempty but
+                    # foreign ACK is pending conflict, not durable proof.
+                    settled = store.mark_refusal_settled(
+                        str(existing_rej.get("domain_key") or rec.get("exec_domain_key") or ""),
+                        str(existing_rej.get("spec_sha256") or rec.get("exec_spec_sha256") or ""),
+                        str(existing_rej.get("idempotency_key") or idem_key),
+                        "rejected:" + str(existing_rej.get("idempotency_key") or idem_key),
+                        error_code=str(existing_rej.get("error_code") or ""),
+                    )
+                    existing_rej["settlement_ack_pending"] = not settled
                     self._save_delivered_journal(journal_doc, journal_path)
-                except (OSError, ValueError, FloorError, D["CloudError"]):
+                except (OSError, ValueError, CodecError, FloorError, D["CloudError"]):
                     existing_rej["settlement_ack_pending"] = True
                 continue
             pending_retry = isinstance(existing_rej, dict) and existing_rej.get("notice_sent") is False

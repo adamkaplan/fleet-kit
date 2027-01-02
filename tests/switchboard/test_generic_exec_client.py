@@ -240,16 +240,11 @@ class TestGenericExecClient(Base):
                 "state": "admitted", "spec_sha256": "a", "work_id": "wrk_ok",
                 "valid_json_padding": "",
             }}}
-            manifest = store._ensure_manifest()
-            envelope = {
-                **store._entry_binding("key", store._entry_path("key"), manifest),
-                "entry": below["entries"]["key"],
-            }
-            empty_size = len(json.dumps(envelope, sort_keys=True, indent=2, ensure_ascii=False).encode("utf-8"))
+            store._ensure_manifest()
+            empty_size = len(json.dumps(below["entries"]["key"], sort_keys=True, indent=2, ensure_ascii=False).encode("utf-8"))
             below["entries"]["key"]["valid_json_padding"] = "x" * (store._MAX_ENTRY_BYTES - empty_size)
-            envelope["entry"] = below["entries"]["key"]
             self.assertEqual(
-                len(json.dumps(envelope, sort_keys=True, indent=2, ensure_ascii=False).encode("utf-8")),
+                len(json.dumps(below["entries"]["key"], sort_keys=True, indent=2, ensure_ascii=False).encode("utf-8")),
                 store._MAX_ENTRY_BYTES,
             )
             store._save(below)
@@ -263,6 +258,88 @@ class TestGenericExecClient(Base):
             self.assertEqual(raised.exception.code, "store_capacity_exceeded")
             self.assertEqual(entry_path.read_bytes(), old_bytes)
             self.assertEqual(store.get("key")["work_id"], "wrk_ok")
+
+    def test_submission_store_explicitly_migrates_original_and_bound_v2_shapes(self):
+        from fleetkit.exec_client import SubmissionStore
+        import uuid
+
+        for bound in (False, True):
+            with self.subTest(bound=bound), tempfile.TemporaryDirectory() as td:
+                path = Path(td) / "submissions.json"
+                probe = SubmissionStore(path)
+                old_dir = path.with_name(path.stem + "-entries")
+                old_dir.mkdir(mode=0o700)
+                (old_dir / "index").mkdir(mode=0o700)
+                exact = {
+                    "queued": {"state": "transport_queued", "spec_sha256": "a" * 64, "work_id": ""},
+                    "active": {"state": "indeterminate", "spec_sha256": "b" * 64, "work_id": ""},
+                    "admitted": {"state": "admitted", "spec_sha256": "c" * 64, "work_id": "wrk-old"},
+                    "refused": {"state": "rejected", "spec_sha256": "d" * 64, "work_id": ""},
+                }
+                old_paths = []
+                store_id = str(uuid.uuid4()) if bound else ""
+                for domain_key, entry in exact.items():
+                    name = probe._entry_name(domain_key)
+                    shard = old_dir / name[:2]
+                    shard.mkdir(mode=0o700, exist_ok=True)
+                    envelope = {"schema": probe._ENTRY_SCHEMA, "domain_key": domain_key, "entry": entry}
+                    if bound:
+                        envelope.update(
+                            store_id=store_id, generation=1, base_path=probe._store_namespace(),
+                            entry_path=str(shard / name), shard=name[:2],
+                        )
+                    entry_path = shard / name
+                    entry_path.write_text(json.dumps(envelope), encoding="utf-8")
+                    os.chmod(entry_path, 0o600)
+                    old_paths.append(entry_path)
+                old_manifest = {
+                    "schema": probe._LEGACY_MANIFEST_SCHEMA, "generation": 1,
+                    "entries_dir": old_dir.name, "legacy_files": [],
+                }
+                if bound:
+                    old_manifest.update(store_id=store_id, base_path=probe._store_namespace())
+                original = json.dumps(old_manifest, sort_keys=True).encode("utf-8")
+                path.write_bytes(original)
+                os.chmod(path, 0o600)
+
+                store = SubmissionStore(path)
+                with mock.patch.object(store, "_migration_after_entry_prepare", side_effect=RuntimeError("crash")):
+                    with self.assertRaisesRegex(RuntimeError, "crash"):
+                        store.get("queued")
+                self.assertEqual(path.read_bytes(), original)
+                self.assertTrue(all(item.exists() for item in old_paths))
+
+                # Rebase stale preparation only; the changed old source remains
+                # authoritative and is never deleted.
+                late_key = "arrived-after-crash"
+                late_entry = {"state": "indeterminate", "spec_sha256": "c" * 64, "work_id": ""}
+                late_name = probe._entry_name(late_key)
+                late_shard = old_dir / late_name[:2]
+                late_shard.mkdir(mode=0o700, exist_ok=True)
+                late_envelope = {"schema": probe._ENTRY_SCHEMA, "domain_key": late_key, "entry": late_entry}
+                if bound:
+                    late_envelope.update(
+                        store_id=store_id, generation=1, base_path=probe._store_namespace(),
+                        entry_path=str(late_shard / late_name), shard=late_name[:2],
+                    )
+                late_path = late_shard / late_name
+                late_path.write_text(json.dumps(late_envelope), encoding="utf-8")
+                os.chmod(late_path, 0o600)
+                old_paths.append(late_path)
+
+                restarted = SubmissionStore(path)
+                for key, expected in exact.items():
+                    if key == "refused":
+                        continue
+                    self.assertEqual(restarted.get(key), expected)
+                self.assertEqual(restarted.get(late_key), late_entry)
+                refused = restarted.get("refused")
+                self.assertEqual(refused["state"], "rejected")
+                self.assertEqual(refused["error_code"], "rejected")
+                manifest = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(manifest["schema"], restarted._MANIFEST_SCHEMA)
+                self.assertNotEqual(manifest["entries_dir"], old_dir.name)
+                self.assertTrue(all(item.exists() for item in old_paths))
 
     def test_submission_store_migrates_beyond_removed_count_and_preserves_exact_states(self):
         from fleetkit.exec_client import SubmissionStore
@@ -432,8 +509,32 @@ class TestGenericExecClient(Base):
             shared = store.get("shared-collision")
             self.assertEqual(shared["state"], "indeterminate")
 
-    def test_submission_store_authorized_refusal_pagination_and_scope_are_exact(self):
+    def test_submission_store_temps_are_store_owned_and_recover_post_link_hardlinks(self):
         from fleetkit.exec_client import SubmissionStore
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            first = SubmissionStore(root / "first.json")
+            second = SubmissionStore(root / "second.json")
+            first_fd, first_name = tempfile.mkstemp(prefix=first._temp_prefix(), dir=td)
+            second_fd, second_name = tempfile.mkstemp(prefix=second._temp_prefix(), dir=td)
+            os.close(first_fd)
+            os.close(second_fd)
+            first_temp, second_temp = Path(first_name), Path(second_name)
+            second.get("never-seen")
+            self.assertTrue(first_temp.exists())
+            self.assertFalse(second_temp.exists())
+
+            os.link(first_temp, first._legacy_path)
+            linked_inode = os.lstat(first._legacy_path).st_ino
+            self.assertEqual(os.lstat(first._legacy_path).st_nlink, 2)
+            first._cleanup_private_temps(root)
+            self.assertFalse(first_temp.exists())
+            self.assertEqual(os.lstat(first._legacy_path).st_nlink, 1)
+            self.assertNotEqual(os.lstat(first._legacy_path).st_ino, linked_inode)
+
+    def test_submission_store_authorized_refusal_pagination_and_scope_are_exact(self):
+        from fleetkit.exec_client import CodecError, SubmissionStore
 
         with tempfile.TemporaryDirectory() as td:
             store = SubmissionStore(Path(td) / "submissions.json")
@@ -460,6 +561,17 @@ class TestGenericExecClient(Base):
                 if not page["truncated"]:
                     break
                 self.assertNotEqual(page["next_cursor"], cursor)
+                if page["truncated"] and not cursor:
+                    with self.assertRaises(CodecError):
+                        store.list_authorized_refusal_page(
+                            owner="foreign-owner", supervisor_id="supervisor-scope",
+                            environment="production", cursor=page["next_cursor"], page_size=1,
+                        )
+                    with self.assertRaises(CodecError):
+                        store.list_authorized_refusal_page(
+                            owner="owner-scope", supervisor_id="supervisor-scope",
+                            environment="production", cursor="aa/" + "0" * 64 + ".json", page_size=1,
+                        )
                 cursor = page["next_cursor"]
             self.assertGreater(page_count, 1)
             self.assertEqual(seen_workers, {"worker-0", "worker-1"})
@@ -520,14 +632,20 @@ class TestGenericExecClient(Base):
                 "error_code": "approval_revoked", "idempotency_key": "idem-exact",
             }
             store._save({"entries": {key: entry}})
-            self.assertTrue(store.mark_refusal_settled(key, entry["spec_sha256"], entry["idempotency_key"], "ack-A"))
+            expected_ack = "rejected:" + entry["idempotency_key"]
+            self.assertFalse(store.mark_refusal_settled(key, entry["spec_sha256"], entry["idempotency_key"], "ack-A"))
+            self.assertTrue(store.mark_refusal_settled(key, entry["spec_sha256"], entry["idempotency_key"], expected_ack))
             exact_bytes = store._entry_path(key).read_bytes()
-            self.assertTrue(store.mark_refusal_settled(key, entry["spec_sha256"], entry["idempotency_key"], "ack-A"))
+            self.assertTrue(store.mark_refusal_settled(key, entry["spec_sha256"], entry["idempotency_key"], expected_ack))
             self.assertEqual(store._entry_path(key).read_bytes(), exact_bytes)
+            self.assertFalse(store.mark_refusal_settled(key, entry["spec_sha256"], "other-idem", "rejected:other-idem"))
+            foreign_entry = dict(store.get(key), settlement_ack="foreign-proof")
+            store._write_entry(key, foreign_entry)
+            foreign_bytes = store._entry_path(key).read_bytes()
             with self.assertRaises(CodecError) as conflict:
-                store.mark_refusal_settled(key, entry["spec_sha256"], entry["idempotency_key"], "ack-B")
+                store.mark_refusal_settled(key, entry["spec_sha256"], entry["idempotency_key"], expected_ack)
             self.assertEqual(conflict.exception.code, "settlement_ack_conflict")
-            self.assertEqual(store._entry_path(key).read_bytes(), exact_bytes)
+            self.assertEqual(store._entry_path(key).read_bytes(), foreign_bytes)
 
             store._entry_path(key).unlink()
             with self.assertRaises(CodecError) as missing:

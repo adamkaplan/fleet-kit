@@ -7,10 +7,13 @@ its bound and binding, and commits the resulting bytes.
 
 ## Current generation
 
-The canonical path is a small `submission-store.v3` manifest. The prior
-candidate's structurally compatible `submission-store.v2` manifest is migrated
-explicitly, under the same store lock, by changing only the versioned manifest;
-unknown schemas are refused rather than relabelled. The v3 manifest binds one
+The canonical path is a small `submission-store.v3` manifest. Both prior v2
+shapes are migrated explicitly, under the same store lock: the original
+`{schema,generation,entries_dir,legacy_files}` manifest and the bound
+`{schema,store_id,generation,base_path,entries_dir,legacy_files}` manifest.
+Preparation uses a different generation-scoped entries directory; the old
+manifest and entries remain unchanged until the one canonical manifest replace.
+Unknown schemas are refused rather than relabelled. The v3 manifest binds one
 opaque store ID, generation, and exact absolute base path to every entry. Each
 domain key is hashed with SHA-256 into a sharded `*-entries/` directory and a
 separate exact membership index. The envelope, index, hash path, shard, store ID,
@@ -19,20 +22,33 @@ generation, and base namespace must agree. An indexed but absent entry is a
 fully bound entry with no index is recoverable publication: the exact index is
 rebuilt under the store lock. Reads of one key open only its bounded entry and
 membership record. There is no aggregate entry
-count ceiling; the removed 8192-file ceiling is not a list omission mode.
+count ceiling; the removed 8192-file ceiling is not a list omission mode. The
+logical entry limit remains 4 MiB, while its envelope/index have a separate
+byte allowance for exact binding bytes.
 
 Refused entries are not compacted, expired, or deleted. Exact terminal replay is
 sent through the compiled Lean admission machine. Settlement acknowledgements
-are immutable: a repeated identical ACK is a no-op and a different ACK is a typed
-conflict without a write. Authorization listings use bounded cursor pages and
+are immutable and exact: only `rejected:<idempotency>` settles a refusal, a
+repeated exact ACK is a no-op, and a different stored ACK is a typed conflict
+without a write. Legacy rejected records with no code normalize to the compiled
+`rejected` code for replay and settlement. Authorization listings use bounded
+cursor pages and
 do not retain the process-wide submission lock between pages. A cursor carries
-the store ID, generation, and durable mutation revision, so a change between
-pages fails explicitly. Index/body bytes, candidates, time, and retained items
+the store ID, generation, durable mutation revision, and normalized
+owner/supervisor/environment scope; a legacy or foreign-scope token is refused,
+and a change between pages fails explicitly. Index/body bytes, candidates,
+time, and retained items
 are bounded. Damaged or incomplete scans are typed evidence, never an apparently
 complete absence set, and status does not turn storage failure into a rejected
 worker.
 
 ## Legacy migration
+
+A v2 manifest keeps its old entries directory as authority while all bound v3
+entry files are prepared in a separate generation-scoped directory. A reused
+transaction replays those exact preparations; if source facts changed, the old
+preparation is atomically renamed and garbage-collected without touching the
+canonical source. The final manifest replacement names the prepared directory.
 
 A legacy `{"entries": ...}` file and the old settlement aggregate are inputs to
 a one-way migration:
@@ -72,8 +88,8 @@ authorization decision is allowed while preparation is incomplete.
 
 Operational cutover/rollback statement: quiesce every old/new writer, stop the
 old daemon, invoke `SubmissionStore.migrate()` once, verify the v3 manifest, and
-start only the new daemon; if verification fails, keep the service stopped,
-restore the preserved v1 canonical bytes from the validated legacy artifact,
-remove no v3 migration files, and start the old daemon only after the canonical
-v1 SHA/size matches the saved transaction fact. The operation is offline and
+start only the new daemon; if verification fails, keep the service stopped, restore the exact preserved
+v1 or v2 canonical bytes (the v2 entries directory is still present), remove no
+v3 migration files, and start the matching old daemon only after the canonical
+SHA/size matches the saved transaction fact. The operation is offline and
 must never be run concurrently with install or daemon startup.
