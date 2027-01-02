@@ -5,6 +5,7 @@ import GovernanceGraph
 import GovernanceCompletion
 import GovernanceStep
 import GovernanceProofs
+import CaretakerGovernance
 
 /-! Native newline-delimited JSON-RPC 2.0 server for `fleet-generic-exec-kernel`.
     Protocol-compatible with `fleetkit/core/kernel_client.py` (`KernelClient`):
@@ -16,7 +17,7 @@ import GovernanceProofs
       - `exec.delivery_ack`
     Also supports `--version` and `--replay <vectors.json>`. -/
 
-open Lean GenericExecKernel MandateGovernance GovernanceGraph GovernanceCompletion GovernanceStep VbmWork
+open Lean GenericExecKernel MandateGovernance GovernanceGraph GovernanceCompletion GovernanceStep VbmWork CaretakerGovernance
 
 private def okResp (id : Json) (r : Json) : Json :=
   Json.mkObj [("jsonrpc", Json.str "2.0"), ("id", id), ("result", r)]
@@ -46,6 +47,18 @@ private def helloJson : Json :=
       Json.str "exec.commission_check",
       Json.str "exec.mandate_commission_check",
       Json.str "exec.mandate_running_action",
+      Json.str "exec.owed_duty_step",
+      Json.str "exec.bounded_wait_step",
+      Json.str "exec.caretaker_health_step",
+      Json.str "exec.caretaker_scoped_health_step",
+      Json.str "exec.caretaker_launch_step",
+      Json.str "exec.caretaker_lifecycle_step",
+      Json.str "exec.caretaker_replacement_step",
+      Json.str "exec.caretaker_generation_fence",
+      Json.str "exec.caretaker_environment_isolation",
+      Json.str "exec.initiative_progress_step",
+      Json.str "exec.visible_duty_step",
+      Json.str "exec.running_plan_step",
       Json.str "gov.validate_graph",
       Json.str "gov.ready_and_choose",
       Json.str "gov.step_claim",
@@ -753,6 +766,463 @@ private def handleCaretakerHealthStep (p : Json) : Except String Json := do
     ("action", Json.str (caretakerHealthActionStr dec.action)),
     ("reason", Json.str dec.reason)
   ])
+
+private def requireExactKeys (j : Json) (expected : List String) : Except String Unit := do
+  let obj ← j.getObj?
+  let got := obj.keys
+  if got.length != expected.length || got.any (fun k => !expected.contains k) then
+    throw s!"params keys must be exactly {expected}"
+  pure ()
+
+private def parseCaretakerIdentity (j : Json) : Except String CaretakerIdentity := do
+  requireExactKeys j ["tenant", "environment", "repo"]
+  pure { tenant := ← j.getObjValAs? String "tenant"
+       , environment := ← j.getObjValAs? String "environment"
+       , repo := ← j.getObjValAs? String "repo" }
+
+private def parseCaretakerRole : String → Except String CaretakerRole
+  | "repo" => pure .repo
+  | "lane" => pure .lane
+  | "malformed" => pure .malformed
+  | other => throw s!"invalid caretaker role: {other}"
+
+private def parseCaretakerStatus : String → Except String CaretakerStatus
+  | "live" => pure .live
+  | "retired" => pure .retired
+  | other => throw s!"invalid caretaker status: {other}"
+
+private def parseKrStatus : String → Except String KrStatus
+  | "open" => pure .open
+  | "done" => pure .done
+  | "blocked_human" => pure .blockedHuman
+  | other => throw s!"invalid key-result status: {other}"
+
+private def parseCharter (j : Json) : Except String Charter := do
+  requireExactKeys j ["objective", "key_results", "readable"]
+  let raw ← j.getObjValAs? (List String) "key_results"
+  pure { objective := ← j.getObjValAs? String "objective"
+       , keyResults := ← raw.mapM parseKrStatus
+       , readable := ← j.getObjValAs? Bool "readable" }
+
+private def parseSavedPermission (j : Json) : Except String SavedPermission := do
+  requireExactKeys j ["readable", "present", "permission_id", "state", "initiative_id",
+    "item_key", "plan_digest", "operation_id", "graph_revision", "grant_version",
+    "identity", "expires_epoch_s", "approved_areas", "max_replacements", "allowed_endpoints",
+    "allowed_repos", "allowed_landing_destinations", "allowed_queues", "allowed_blobs",
+    "allowed_supervisors", "allowed_charters", "allowed_epics", "allowed_child_landings"]
+  let cap ← match j.getObjVal? "max_replacements" with
+    | .ok .null => pure none
+    | .ok v => some <$> v.getNat?
+    | .error e => throw e
+  pure {
+    readable := ← j.getObjValAs? Bool "readable"
+    present := ← j.getObjValAs? Bool "present"
+    permissionId := ← j.getObjValAs? String "permission_id"
+    state := ← j.getObjValAs? String "state"
+    initiativeId := ← j.getObjValAs? String "initiative_id"
+    itemKey := ← j.getObjValAs? String "item_key"
+    planDigest := ← j.getObjValAs? String "plan_digest"
+    operationId := ← j.getObjValAs? String "operation_id"
+    graphRevision := ← j.getObjValAs? Nat "graph_revision"
+    grantVersion := ← j.getObjValAs? Nat "grant_version"
+    identity := ← parseCaretakerIdentity (← j.getObjVal? "identity")
+    expiresEpochS := ← j.getObjValAs? Nat "expires_epoch_s"
+    approvedAreas := ← j.getObjValAs? (List String) "approved_areas"
+    maxReplacements := cap
+    allowedEndpoints := ← j.getObjValAs? (List String) "allowed_endpoints"
+    allowedRepos := ← j.getObjValAs? (List String) "allowed_repos"
+    allowedLandingDestinations := ← j.getObjValAs? (List String) "allowed_landing_destinations"
+    allowedQueues := ← j.getObjValAs? (List String) "allowed_queues"
+    allowedBlobs := ← j.getObjValAs? (List String) "allowed_blobs"
+    allowedSupervisors := ← j.getObjValAs? (List String) "allowed_supervisors"
+    allowedCharters := ← j.getObjValAs? (List String) "allowed_charters"
+    allowedEpics := ← j.getObjValAs? (List String) "allowed_epics"
+    allowedChildLandings := ← j.getObjValAs? (List String) "allowed_child_landings"
+  }
+
+private def parseSavedLease (j : Json) : Except String SavedLease := do
+  requireExactKeys j ["readable", "present", "identity", "holder_id", "holder_generation",
+    "expires_epoch_s", "service_registration_id"]
+  pure {
+    readable := ← j.getObjValAs? Bool "readable"
+    present := ← j.getObjValAs? Bool "present"
+    identity := ← parseCaretakerIdentity (← j.getObjVal? "identity")
+    holderId := ← j.getObjValAs? String "holder_id"
+    holderGeneration := ← j.getObjValAs? Nat "holder_generation"
+    expiresEpochS := ← j.getObjValAs? Nat "expires_epoch_s"
+    serviceRegistrationId := ← j.getObjValAs? String "service_registration_id"
+  }
+
+private def parseServiceIsolation (j : Json) : Except String ServiceIsolation := do
+  requireExactKeys j ["identity", "service_id", "holder_id", "holder_generation", "endpoint", "repository",
+    "landing_destination", "queue_name", "blob_namespace", "supervisor_id", "charter_id",
+    "epic_id", "child_landing", "registration_id"]
+  pure {
+    identity := ← parseCaretakerIdentity (← j.getObjVal? "identity")
+    serviceId := ← j.getObjValAs? String "service_id"
+    holderId := ← j.getObjValAs? String "holder_id"
+    holderGeneration := ← j.getObjValAs? Nat "holder_generation"
+    endpoint := ← j.getObjValAs? String "endpoint"
+    repository := ← j.getObjValAs? String "repository"
+    landingDestination := ← j.getObjValAs? String "landing_destination"
+    queueName := ← j.getObjValAs? String "queue_name"
+    blobNamespace := ← j.getObjValAs? String "blob_namespace"
+    supervisorId := ← j.getObjValAs? String "supervisor_id"
+    charterId := ← j.getObjValAs? String "charter_id"
+    epicId := ← j.getObjValAs? String "epic_id"
+    childLanding := ← j.getObjValAs? String "child_landing"
+    registrationId := ← j.getObjValAs? String "registration_id"
+  }
+
+private def parseLiveCaretaker (j : Json) : Except String LiveCaretaker := do
+  requireExactKeys j ["role", "identity", "initiative_id", "item_key", "plan_digest",
+    "operation_id", "graph_revision", "approved_areas", "charter", "permission_id",
+    "grant_version", "service_id", "service_registration_id", "holder_id", "endpoint", "repository",
+    "landing_destination", "queue_name", "blob_namespace", "supervisor_id", "charter_id",
+    "epic_id", "child_landing", "registration_id", "generation", "status", "request_key"]
+  pure {
+    role := ← parseCaretakerRole (← j.getObjValAs? String "role")
+    identity := ← parseCaretakerIdentity (← j.getObjVal? "identity")
+    initiativeId := ← j.getObjValAs? String "initiative_id"
+    itemKey := ← j.getObjValAs? String "item_key"
+    planDigest := ← j.getObjValAs? String "plan_digest"
+    operationId := ← j.getObjValAs? String "operation_id"
+    graphRevision := ← j.getObjValAs? Nat "graph_revision"
+    approvedAreas := ← j.getObjValAs? (List String) "approved_areas"
+    charter := ← parseCharter (← j.getObjVal? "charter")
+    permissionId := ← j.getObjValAs? String "permission_id"
+    grantVersion := ← j.getObjValAs? Nat "grant_version"
+    serviceId := ← j.getObjValAs? String "service_id"
+    serviceRegistrationId := ← j.getObjValAs? String "service_registration_id"
+    holderId := ← j.getObjValAs? String "holder_id"
+    endpoint := ← j.getObjValAs? String "endpoint"
+    repository := ← j.getObjValAs? String "repository"
+    landingDestination := ← j.getObjValAs? String "landing_destination"
+    queueName := ← j.getObjValAs? String "queue_name"
+    blobNamespace := ← j.getObjValAs? String "blob_namespace"
+    supervisorId := ← j.getObjValAs? String "supervisor_id"
+    charterId := ← j.getObjValAs? String "charter_id"
+    epicId := ← j.getObjValAs? String "epic_id"
+    childLanding := ← j.getObjValAs? String "child_landing"
+    registrationId := ← j.getObjValAs? String "registration_id"
+    generation := ← j.getObjValAs? Nat "generation"
+    status := ← parseCaretakerStatus (← j.getObjValAs? String "status")
+    requestKey := ← j.getObjValAs? String "request_key"
+  }
+
+private def handleCaretakerLaunchStep (p : Json) : Except String Json := do
+  requireExactKeys p ["role", "identity", "grant_identity", "key", "initiative_id", "item_key",
+    "plan_digest", "operation_id", "graph_revision", "approved_areas", "charter",
+    "facts_readable", "registry", "expected_permission_id", "expected_grant_version",
+    "saved_permission", "saved_lease", "service", "caretaker_registration_id", "request_key", "now_epoch_s"]
+  let registryRaw ← p.getObjValAs? (List Json) "registry"
+  let registry ← registryRaw.mapM parseLiveCaretaker
+  let dec := decideCaretakerLaunch {
+    role := ← parseCaretakerRole (← p.getObjValAs? String "role")
+    identity := ← parseCaretakerIdentity (← p.getObjVal? "identity")
+    grantIdentity := ← parseCaretakerIdentity (← p.getObjVal? "grant_identity")
+    key := ← p.getObjValAs? String "key"
+    initiativeId := ← p.getObjValAs? String "initiative_id"
+    itemKey := ← p.getObjValAs? String "item_key"
+    planDigest := ← p.getObjValAs? String "plan_digest"
+    operationId := ← p.getObjValAs? String "operation_id"
+    graphRevision := ← p.getObjValAs? Nat "graph_revision"
+    approvedAreas := ← p.getObjValAs? (List String) "approved_areas"
+    charter := ← parseCharter (← p.getObjVal? "charter")
+    factsReadable := ← p.getObjValAs? Bool "facts_readable"
+    registry
+    expectedPermissionId := ← p.getObjValAs? String "expected_permission_id"
+    expectedGrantVersion := ← p.getObjValAs? Nat "expected_grant_version"
+    savedPermission := ← parseSavedPermission (← p.getObjVal? "saved_permission")
+    savedLease := ← parseSavedLease (← p.getObjVal? "saved_lease")
+    service := ← parseServiceIsolation (← p.getObjVal? "service")
+    caretakerRegistrationId := ← p.getObjValAs? String "caretaker_registration_id"
+    requestKey := ← p.getObjValAs? String "request_key"
+    nowEpochS := ← p.getObjValAs? Nat "now_epoch_s"
+  }
+  pure (match dec with
+    | .launched g rid => Json.mkObj [("decision", Json.str "launched"), ("generation", Json.num g),
+        ("registration_id", Json.str rid), ("status", Json.str "live"), ("error_code", Json.str "")]
+    | .replayed g rid st => Json.mkObj [("decision", Json.str "replayed"), ("generation", Json.num g),
+        ("registration_id", Json.str rid), ("status", Json.str (match st with | .live => "live" | .retired => "retired")),
+        ("error_code", Json.str "")]
+    | .refused code => Json.mkObj [("decision", Json.str "refused"), ("generation", Json.num 0),
+        ("registration_id", Json.str ""), ("status", Json.str ""), ("error_code", Json.str code)])
+
+private def handleCaretakerLifecycleStep (p : Json) : Except String Json := do
+  requireExactKeys p ["role", "key_results"]
+  let raw ← p.getObjValAs? (List String) "key_results"
+  let role ← parseCaretakerRole (← p.getObjValAs? String "role")
+  let word := match decideCaretakerLifecycle role (← raw.mapM parseKrStatus) with
+    | .running => "running" | .sleep => "sleep" | .retire => "retire"
+  pure (Json.mkObj [("decision", Json.str word)])
+
+private def handleCaretakerScopedHealthStep (p : Json) : Except String Json := do
+  requireExactKeys p ["requested_identity", "record_identity", "holder_id", "record_holder_id", "health"]
+  let h ← p.getObjVal? "health"
+  requireExactKeys h ["retired_on_order", "read_ok", "read_failed_since", "state", "error_code", "now",
+    "grant_deadline", "backoff_since", "read_grace_seconds", "backoff_grace_seconds"]
+  let health : CaretakerHealthInput := {
+    retiredOnOrder := ← h.getObjValAs? Bool "retired_on_order"
+    readOk := ← h.getObjValAs? Bool "read_ok"
+    readFailedSince := ← h.getObjValAs? Nat "read_failed_since"
+    state := ← h.getObjValAs? String "state"
+    errorCode := ← h.getObjValAs? String "error_code"
+    now := ← h.getObjValAs? Nat "now"
+    grantDeadline := ← h.getObjValAs? Nat "grant_deadline"
+    backoffSince := ← h.getObjValAs? Nat "backoff_since"
+    readGraceSeconds := ← h.getObjValAs? Nat "read_grace_seconds"
+    backoffGraceSeconds := ← h.getObjValAs? Nat "backoff_grace_seconds"
+  }
+  let dec := decideScopedCaretakerHealth {
+    requestedIdentity := ← parseCaretakerIdentity (← p.getObjVal? "requested_identity")
+    recordIdentity := ← parseCaretakerIdentity (← p.getObjVal? "record_identity")
+    holderId := ← p.getObjValAs? String "holder_id"
+    recordHolderId := ← p.getObjValAs? String "record_holder_id"
+    health
+  }
+  pure (match dec with
+    | .classified ident h => Json.mkObj [("decision", Json.str "classified"),
+        ("tenant", Json.str ident.tenant), ("environment", Json.str ident.environment),
+        ("action", Json.str (caretakerHealthActionStr h.action)), ("error_code", Json.str "")]
+    | .refused code => Json.mkObj [("decision", Json.str "refused"), ("tenant", Json.str ""),
+        ("environment", Json.str ""), ("action", Json.str ""), ("error_code", Json.str code)])
+
+private def parseCaretakerHealthAction : String → Except String CaretakerHealthAction
+  | "none" => pure .none | "surface_dead" => pure .surfaceDead
+  | "surface_time_over" => pure .surfaceTimeOver | "surface_backoff" => pure .surfaceBackoff
+  | "surface_unknown" => pure .surfaceUnknown | other => throw s!"invalid caretaker health action: {other}"
+
+private def parseSuccessorRecord (j : Json) : Except String ReplacementRecord := do
+  requireExactKeys j ["request_key", "source_event", "current_generation", "successor_generation",
+    "identity", "initiative_id", "item_key", "plan_digest", "operation_id", "graph_revision",
+    "charter_key", "approved_areas", "permission_id", "grant_version", "service_id", "service_registration_id",
+    "holder_id", "endpoint", "repository", "landing_destination", "queue_name", "blob_namespace",
+    "supervisor_id", "charter_id", "epic_id", "child_landing", "registration_id", "replacement_count"]
+  pure { requestKey := ← j.getObjValAs? String "request_key"
+       , sourceEvent := ← j.getObjValAs? String "source_event"
+       , currentGeneration := ← j.getObjValAs? Nat "current_generation"
+       , successorGeneration := ← j.getObjValAs? Nat "successor_generation"
+       , identity := ← parseCaretakerIdentity (← j.getObjVal? "identity")
+       , initiativeId := ← j.getObjValAs? String "initiative_id"
+       , itemKey := ← j.getObjValAs? String "item_key"
+       , planDigest := ← j.getObjValAs? String "plan_digest"
+       , operationId := ← j.getObjValAs? String "operation_id"
+       , graphRevision := ← j.getObjValAs? Nat "graph_revision"
+       , charterKey := ← j.getObjValAs? String "charter_key"
+       , approvedAreas := ← j.getObjValAs? (List String) "approved_areas"
+       , permissionId := ← j.getObjValAs? String "permission_id"
+       , grantVersion := ← j.getObjValAs? Nat "grant_version"
+       , serviceId := ← j.getObjValAs? String "service_id"
+       , serviceRegistrationId := ← j.getObjValAs? String "service_registration_id"
+       , holderId := ← j.getObjValAs? String "holder_id"
+       , endpoint := ← j.getObjValAs? String "endpoint"
+       , repository := ← j.getObjValAs? String "repository"
+       , landingDestination := ← j.getObjValAs? String "landing_destination"
+       , queueName := ← j.getObjValAs? String "queue_name"
+       , blobNamespace := ← j.getObjValAs? String "blob_namespace"
+       , supervisorId := ← j.getObjValAs? String "supervisor_id"
+       , charterId := ← j.getObjValAs? String "charter_id"
+       , epicId := ← j.getObjValAs? String "epic_id"
+       , childLanding := ← j.getObjValAs? String "child_landing"
+       , registrationId := ← j.getObjValAs? String "registration_id"
+       , replacementCount := ← j.getObjValAs? Nat "replacement_count" }
+
+private def handleCaretakerReplacementStep (p : Json) : Except String Json := do
+  requireExactKeys p ["enabled", "replacement_count", "current_generation", "observed_generation",
+    "live", "successor", "health_action", "replacement_trigger", "facts_readable", "reconciled",
+    "identity", "expected_permission_id", "expected_grant_version", "saved_permission", "saved_lease",
+    "record_identity", "requested_identity", "initiative_id", "item_key", "plan_digest", "operation_id",
+    "graph_revision", "approved_areas", "charter_key", "request_key", "source_event", "runtime_identity",
+    "current_registration_id", "replaced_registration_ids", "caretaker_registration_history",
+    "service", "now_epoch_s"]
+  let successorJson ← p.getObjVal? "successor"
+  let successor ← match successorJson with | Json.null => pure none | other => some <$> parseSuccessorRecord other
+  let dec := decideCaretakerReplacement {
+    enabled := ← p.getObjValAs? Bool "enabled"
+    replacementCount := ← p.getObjValAs? Nat "replacement_count"
+    currentGeneration := ← p.getObjValAs? Nat "current_generation"
+    observedGeneration := ← p.getObjValAs? Nat "observed_generation"
+    live := ← p.getObjValAs? Bool "live", successor
+    healthAction := ← parseCaretakerHealthAction (← p.getObjValAs? String "health_action")
+    replacementTrigger := ← p.getObjValAs? Bool "replacement_trigger"
+    factsReadable := ← p.getObjValAs? Bool "facts_readable"
+    reconciled := ← p.getObjValAs? Bool "reconciled"
+    identity := ← parseCaretakerIdentity (← p.getObjVal? "identity")
+    expectedPermissionId := ← p.getObjValAs? String "expected_permission_id"
+    expectedGrantVersion := ← p.getObjValAs? Nat "expected_grant_version"
+    savedPermission := ← parseSavedPermission (← p.getObjVal? "saved_permission")
+    savedLease := ← parseSavedLease (← p.getObjVal? "saved_lease")
+    recordIdentity := ← parseCaretakerIdentity (← p.getObjVal? "record_identity")
+    requestedIdentity := ← parseCaretakerIdentity (← p.getObjVal? "requested_identity")
+    initiativeId := ← p.getObjValAs? String "initiative_id"
+    itemKey := ← p.getObjValAs? String "item_key"
+    planDigest := ← p.getObjValAs? String "plan_digest"
+    operationId := ← p.getObjValAs? String "operation_id"
+    graphRevision := ← p.getObjValAs? Nat "graph_revision"
+    approvedAreas := ← p.getObjValAs? (List String) "approved_areas"
+    charterKey := ← p.getObjValAs? String "charter_key"
+    requestKey := ← p.getObjValAs? String "request_key"
+    sourceEvent := ← p.getObjValAs? String "source_event"
+    runtimeIdentity := ← p.getObjValAs? String "runtime_identity"
+    currentRegistrationId := ← p.getObjValAs? String "current_registration_id"
+    replacedRegistrationIds := ← p.getObjValAs? (List String) "replaced_registration_ids"
+    caretakerRegistrationHistory := ← p.getObjValAs? (List String) "caretaker_registration_history"
+    service := ← parseServiceIsolation (← p.getObjVal? "service")
+    nowEpochS := ← p.getObjValAs? Nat "now_epoch_s"
+  }
+  pure (match dec with
+    | .spawn ev gen count ident charter registration => Json.mkObj [("decision", Json.str "spawn"),
+        ("source_event", Json.str ev), ("generation", Json.num gen), ("count", Json.num count),
+        ("tenant", Json.str ident.tenant), ("environment", Json.str ident.environment),
+        ("repo", Json.str ident.repo), ("charter_key", Json.str charter),
+        ("registration_id", Json.str registration), ("error_code", Json.str "")]
+    | .replayed gen count registration => Json.mkObj [("decision", Json.str "replayed"),
+        ("source_event", Json.str ""), ("generation", Json.num gen), ("count", Json.num count),
+        ("tenant", Json.str ""), ("environment", Json.str ""), ("repo", Json.str ""),
+        ("charter_key", Json.str ""), ("registration_id", Json.str registration), ("error_code", Json.str "")]
+    | .refused code => Json.mkObj [("decision", Json.str "refused"),
+        ("source_event", Json.str ""), ("generation", Json.num 0), ("count", Json.num 0),
+        ("tenant", Json.str ""), ("environment", Json.str ""), ("repo", Json.str ""),
+        ("charter_key", Json.str ""), ("registration_id", Json.str ""), ("error_code", Json.str code)])
+
+private def parseFencedEffect : String → Except String FencedEffect
+  | "initial_register" => pure .initialRegister | "takeover" => pure .takeover
+  | "ack" => pure .ack | "send" => pure .send | "retire" => pure .retire
+  | "replace" => pure .replace | other => throw s!"invalid fenced effect: {other}"
+
+private def handleCaretakerGenerationFence (p : Json) : Except String Json := do
+  requireExactKeys p ["has_current", "active_generation", "request_generation", "active_registration",
+    "request_registration", "record_identity", "request_identity", "takeover_eligible",
+    "expected_generation", "replaced_registration_ids", "idempotent_replay", "effect"]
+  let dec := decideGenerationFence {
+    hasCurrent := ← p.getObjValAs? Bool "has_current"
+    activeGeneration := ← p.getObjValAs? Nat "active_generation"
+    requestGeneration := ← p.getObjValAs? Nat "request_generation"
+    activeRegistration := ← p.getObjValAs? String "active_registration"
+    requestRegistration := ← p.getObjValAs? String "request_registration"
+    recordIdentity := ← parseCaretakerIdentity (← p.getObjVal? "record_identity")
+    requestIdentity := ← parseCaretakerIdentity (← p.getObjVal? "request_identity")
+    takeoverEligible := ← p.getObjValAs? Bool "takeover_eligible"
+    expectedGeneration := ← p.getObjValAs? Nat "expected_generation"
+    replacedRegistrationIds := ← p.getObjValAs? (List String) "replaced_registration_ids"
+    idempotentReplay := ← p.getObjValAs? Bool "idempotent_replay"
+    effect := ← parseFencedEffect (← p.getObjValAs? String "effect")
+  }
+  pure (match dec with
+    | .allowInitial g => Json.mkObj [("decision", Json.str "allow_initial"), ("generation", Json.num g), ("error_code", Json.str "")]
+    | .allowTakeover g => Json.mkObj [("decision", Json.str "allow_takeover"), ("generation", Json.num g), ("error_code", Json.str "")]
+    | .allowCurrent g => Json.mkObj [("decision", Json.str "allow_current"), ("generation", Json.num g), ("error_code", Json.str "")]
+    | .idempotentCurrent g => Json.mkObj [("decision", Json.str "idempotent_current"), ("generation", Json.num g), ("error_code", Json.str "")]
+    | .refused code => Json.mkObj [("decision", Json.str "refused"), ("generation", Json.num 0), ("error_code", Json.str code)])
+
+private def handleCaretakerEnvironmentIsolation (p : Json) : Except String Json := do
+  requireExactKeys p ["service", "requested", "granted", "expected_permission_id",
+    "expected_grant_version", "saved_permission", "saved_lease", "initiative_id", "item_key",
+    "plan_digest", "operation_id", "graph_revision", "approved_areas",
+    "saved_caretaker_generation", "saved_caretaker_registration", "generation",
+    "registration", "now_epoch_s"]
+  let dec := decideEnvironmentIsolation {
+    service := ← parseServiceIsolation (← p.getObjVal? "service")
+    requested := ← parseCaretakerIdentity (← p.getObjVal? "requested")
+    granted := ← parseCaretakerIdentity (← p.getObjVal? "granted")
+    expectedPermissionId := ← p.getObjValAs? String "expected_permission_id"
+    expectedGrantVersion := ← p.getObjValAs? Nat "expected_grant_version"
+    savedPermission := ← parseSavedPermission (← p.getObjVal? "saved_permission")
+    savedLease := ← parseSavedLease (← p.getObjVal? "saved_lease")
+    initiativeId := ← p.getObjValAs? String "initiative_id"
+    itemKey := ← p.getObjValAs? String "item_key"
+    planDigest := ← p.getObjValAs? String "plan_digest"
+    operationId := ← p.getObjValAs? String "operation_id"
+    graphRevision := ← p.getObjValAs? Nat "graph_revision"
+    approvedAreas := ← p.getObjValAs? (List String) "approved_areas"
+    savedCaretakerGeneration := ← p.getObjValAs? Nat "saved_caretaker_generation"
+    savedCaretakerRegistration := ← p.getObjValAs? String "saved_caretaker_registration"
+    generation := ← p.getObjValAs? Nat "generation"
+    registration := ← p.getObjValAs? String "registration"
+    nowEpochS := ← p.getObjValAs? Nat "now_epoch_s"
+  }
+  pure (match dec with
+    | .allowed key => Json.mkObj [("decision", Json.str "allowed"), ("key", Json.str key.render), ("error_code", Json.str "")]
+    | .refused code => Json.mkObj [("decision", Json.str "refused"), ("key", Json.str ""), ("error_code", Json.str code)])
+
+private def parseProgressItemResult (j : Json) : Except String ProgressItemResult := do
+  requireExactKeys j ["item_key", "fact"]
+  let fact ← match ← j.getObjValAs? String "fact" with
+    | "satisfied" => pure ProgressFact.satisfiedResult | "open" => pure .openResult
+    | "missing" => pure .missing | "unreadable" => pure .unreadable
+    | "failed" => pure .failed | "cancelled" => pure .cancelled
+    | _ => throw "invalid progress fact"
+  pure { itemKey := ← j.getObjValAs? String "item_key", fact }
+
+private def parseSavedProgress (j : Json) : Except String SavedProgressRecord := do
+  requireExactKeys j ["request_key", "identity", "initiative_id", "plan_digest", "operation_id",
+    "work_id", "required_item_keys", "owned_item_results"]
+  let raw ← j.getObjValAs? (List Json) "owned_item_results"
+  pure {
+    requestKey := ← j.getObjValAs? String "request_key"
+    identity := ← parseCaretakerIdentity (← j.getObjVal? "identity")
+    initiativeId := ← j.getObjValAs? String "initiative_id"
+    planDigest := ← j.getObjValAs? String "plan_digest"
+    operationId := ← j.getObjValAs? String "operation_id"
+    workId := ← j.getObjValAs? String "work_id"
+    requiredItemKeys := ← j.getObjValAs? (List String) "required_item_keys"
+    ownedItemResults := ← raw.mapM parseProgressItemResult }
+
+private def handleInitiativeProgressStep (p : Json) : Except String Json := do
+  requireExactKeys p ["facts_readable", "identity", "saved_identity", "initiative_id",
+    "required_item_keys", "owned_item_results", "plan_digest", "requested_plan_digest",
+    "operation_id", "work_id", "saved_progress", "request_key"]
+  let raw ← p.getObjValAs? (List Json) "owned_item_results"
+  let facts ← raw.mapM parseProgressItemResult
+  let saved ← match ← p.getObjVal? "saved_progress" with
+    | Json.null => pure none
+    | other => some <$> parseSavedProgress other
+  let dec := decideInitiativeProgress {
+    factsReadable := ← p.getObjValAs? Bool "facts_readable"
+    identity := ← parseCaretakerIdentity (← p.getObjVal? "identity")
+    savedIdentity := ← parseCaretakerIdentity (← p.getObjVal? "saved_identity")
+    initiativeId := ← p.getObjValAs? String "initiative_id"
+    requiredItemKeys := ← p.getObjValAs? (List String) "required_item_keys"
+    ownedItemResults := facts
+    planDigest := ← p.getObjValAs? String "plan_digest"
+    requestedPlanDigest := ← p.getObjValAs? String "requested_plan_digest"
+    operationId := ← p.getObjValAs? String "operation_id"
+    workId := ← p.getObjValAs? String "work_id"
+    savedProgress := saved
+    requestKey := ← p.getObjValAs? String "request_key" }
+  pure (match dec with
+    | .advance => Json.mkObj [("decision", Json.str "advance"), ("error_code", Json.str "")]
+    | .replayed => Json.mkObj [("decision", Json.str "replayed"), ("error_code", Json.str "")]
+    | .wait => Json.mkObj [("decision", Json.str "wait"), ("error_code", Json.str "")]
+    | .refused code => Json.mkObj [("decision", Json.str "refused"), ("error_code", Json.str code)])
+
+private def handleVisibleDutyStep (p : Json) : Except String Json := do
+  requireExactKeys p ["fact", "duty_id", "previously_visible"]
+  let fact ← match ← p.getObjValAs? String "fact" with
+    | "absent" => pure VisibilityFact.absent | "unreadable" => pure VisibilityFact.unreadable
+    | "unknown" => pure VisibilityFact.unknown | "resolved" => pure VisibilityFact.resolved
+    | _ => throw "invalid visibility fact"
+  let dec := decideVisibleDuty {
+    fact, dutyId := ← p.getObjValAs? String "duty_id",
+    previouslyVisible := ← p.getObjValAs? Bool "previously_visible" }
+  pure (Json.mkObj [("decision", Json.str (match dec with
+    | .open _ => "open" | .keep => "keep" | .close => "close" | .refused => "refused"))])
+
+private def handleRunningPlanStep (p : Json) : Except String Json := do
+  requireExactKeys p ["running", "admitted_plan_digest", "current_plan_digest",
+    "admitted_graph_revision", "current_graph_revision", "request"]
+  let dec := decideChangedPlanWhileRunning {
+    running := ← p.getObjValAs? Bool "running"
+    admittedPlanDigest := ← p.getObjValAs? String "admitted_plan_digest"
+    currentPlanDigest := ← p.getObjValAs? String "current_plan_digest"
+    admittedGraphRevision := ← p.getObjValAs? Nat "admitted_graph_revision"
+    currentGraphRevision := ← p.getObjValAs? Nat "current_graph_revision"
+    request := ← p.getObjValAs? String "request" }
+  pure (match dec with
+    | .continue => Json.mkObj [("decision", Json.str "continue")]
+    | .mutate => Json.mkObj [("decision", Json.str "mutate")]
+    | .refused code => Json.mkObj [("decision", Json.str "refused"), ("error_code", Json.str code)])
 
 private def parseGovItem (j : Json) : Except String GovItem := do
   let id ← j.getObjValAs? String "id"
@@ -1651,6 +2121,15 @@ private def dispatchMethod (method : String) (params : Json) : Except String Jso
   else if method == "exec.owed_duty_step" then handleOwedDutyStep params
   else if method == "exec.bounded_wait_step" then handleBoundedWaitStep params
   else if method == "exec.caretaker_health_step" then handleCaretakerHealthStep params
+  else if method == "exec.caretaker_scoped_health_step" then handleCaretakerScopedHealthStep params
+  else if method == "exec.caretaker_launch_step" then handleCaretakerLaunchStep params
+  else if method == "exec.caretaker_lifecycle_step" then handleCaretakerLifecycleStep params
+  else if method == "exec.caretaker_replacement_step" then handleCaretakerReplacementStep params
+  else if method == "exec.caretaker_generation_fence" then handleCaretakerGenerationFence params
+  else if method == "exec.caretaker_environment_isolation" then handleCaretakerEnvironmentIsolation params
+  else if method == "exec.initiative_progress_step" then handleInitiativeProgressStep params
+  else if method == "exec.visible_duty_step" then handleVisibleDutyStep params
+  else if method == "exec.running_plan_step" then handleRunningPlanStep params
   else if method == "gov.validate_graph" then handleGovValidateGraph params
   else if method == "gov.ready_and_choose" then handleGovReadyAndChoose params
   else if method == "gov.step_claim" then handleGovStepClaim params
@@ -1688,8 +2167,12 @@ private def handleLine (line : String) : Json × Bool :=
                   method == "exec.format_summary" || method == "exec.commission_check" ||
                   method == "exec.mandate_commission_check" || method == "exec.mandate_running_action" ||
                   method == "exec.owed_duty_step" || method == "exec.bounded_wait_step" ||
-                  method == "exec.caretaker_health_step" ||
-                  method == "gov.validate_graph" || method == "gov.ready_and_choose" ||
+                  method == "exec.caretaker_health_step" || method == "exec.caretaker_scoped_health_step" ||
+                  method == "exec.caretaker_launch_step" || method == "exec.caretaker_lifecycle_step" ||
+                  method == "exec.caretaker_replacement_step" ||
+                  method == "exec.caretaker_generation_fence" || method == "exec.caretaker_environment_isolation" ||
+                  method == "exec.initiative_progress_step" || method == "exec.visible_duty_step" ||
+                  method == "exec.running_plan_step" || method == "gov.validate_graph" || method == "gov.ready_and_choose" ||
                   method == "gov.step_claim" || method == "gov.step_dispatch" ||
                   method == "gov.result_terminal" || method == "gov.step_result_ack" ||
                   method == "gov.step_ack_authority" || method == "gov.step_duties" ||
