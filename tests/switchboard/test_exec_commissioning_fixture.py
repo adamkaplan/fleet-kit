@@ -5177,7 +5177,7 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
         self.assertEqual(self.cw.load_record(state, "w-cancel-owned")["exec_cancel_state"], "cancelled")
         self.assertEqual(self.cw.load_record(state, "w-cancel-owned")["exec_cancel_stale_reason"], "active")
 
-def test_unsatisfied_observed_landed_sha_is_durable_and_conflict_fenced(self):
+    def test_unsatisfied_observed_landed_sha_is_durable_and_conflict_fenced(self):
         """Observed commit evidence survives retries independently of objective proof."""
         st = Path(self._td.name) / "observed-land-durable"
         (st / "cloud").mkdir(parents=True)
