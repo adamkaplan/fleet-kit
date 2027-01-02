@@ -404,7 +404,7 @@ func (s *CaretakerService) ApplyInitiativeProgress(ctx context.Context, req Init
 	if req.RequestKey == "" {
 		return fail("", "progress_recovery_failed", codeError("progress_request_missing"))
 	}
-	if err := s.openNamedDuty(ctx, "", "", "progress_recovery_pending", req.RequestKey); err != nil {
+	if err := s.saveNamedDuty(ctx, "", "", "progress_recovery_pending", req.RequestKey); err != nil {
 		return kernel.CaretakerProgressResult{}, err
 	}
 	req.Identity.Namespace = s.namespace
@@ -468,13 +468,14 @@ func (s *CaretakerService) ApplyInitiativeProgress(ctx context.Context, req Init
 		return out, nil
 	}
 	if out.Decision == "refused" || out.Decision == "wait" {
-		if err := s.openNamedDuty(ctx, live.OperationID, live.OperationID, out.ErrorCode, req.RequestKey); err != nil {
+		kind := out.ErrorCode
+		if out.Decision == "wait" && kind == "" {
+			kind = "progress_waiting"
+		}
+		if err := s.saveNamedDuty(ctx, live.OperationID, live.OperationID, kind, req.RequestKey); err != nil {
 			return kernel.CaretakerProgressResult{}, err
 		}
-		if out.Decision == "wait" && out.ErrorCode == "" {
-			return kernel.CaretakerProgressResult{}, s.openNamedDuty(ctx, live.OperationID, live.OperationID, "progress_waiting", req.RequestKey)
-		}
-		return out, codeError(out.ErrorCode)
+		return out, codeError(kind)
 	}
 	if out.Decision != "advance" {
 		return fail(live.OperationID, "kernel_result_unknown", codeError("kernel_result_unknown"))
@@ -822,7 +823,7 @@ func requestContentDigest(v any) (string, error) {
 func (s *CaretakerService) dutyError(ctx context.Context, operationID, fallback, kind, stable string, cause error) error {
 	return errors.Join(cause, s.openNamedDuty(ctx, operationID, fallback, kind, stable))
 }
-func (s *CaretakerService) openNamedDuty(ctx context.Context, operationID, fallback, kind, stable string) error {
+func (s *CaretakerService) saveNamedDuty(ctx context.Context, operationID, fallback, kind, stable string) error {
 	if operationID == "" {
 		operationID = fallback
 	}
@@ -834,8 +835,15 @@ func (s *CaretakerService) openNamedDuty(ctx context.Context, operationID, fallb
 	}
 	aggregate := s.namespace + "::caretaker-duty::" + stable
 	d := journal.Duty{DutyID: aggregate + "::visible", OperationID: operationID, Kind: kind, Owner: "governance-service", StableKey: stable, AvailableAt: s.now()}
-	if err := s.store.SaveVisibleDuty(ctx, aggregate, d); err != nil {
+	return s.store.SaveVisibleDuty(ctx, aggregate, d)
+}
+
+func (s *CaretakerService) openNamedDuty(ctx context.Context, operationID, fallback, kind, stable string) error {
+	if err := s.saveNamedDuty(ctx, operationID, fallback, kind, stable); err != nil {
 		return err
+	}
+	if kind == "" {
+		kind = "governance_unknown"
 	}
 	return codeError(kind)
 }
