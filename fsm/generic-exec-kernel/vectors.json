@@ -730,6 +730,24 @@
       }
     },
     {
+      "id": "t4-durable-rejected-after-indeterminate",
+      "method": "exec.admission_step",
+      "params": {
+        "state": "indeterminate",
+        "stored_spec_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "stored_work_id": "",
+        "event": "durable_rejected",
+        "error_code": "delegation_forbidden"
+      },
+      "expected": {
+        "next_state": "rejected",
+        "action": "reject",
+        "error_code": "delegation_forbidden",
+        "work_id": "",
+        "allow_new_execution": false
+      }
+    },
+    {
       "id": "t4-durable-rejected-on-admitted-invalid-transition",
       "method": "exec.admission_step",
       "params": {
@@ -1488,11 +1506,11 @@
       "params": {
         "has_answer": true,
         "verified": true,
-        "raw_summary": "caf\u00e9\u65e5\u672c\u8a9eabcdefghij",
+        "raw_summary": "café日本語abcdefghij",
         "max_chars": 8
       },
       "expected": {
-        "summary": "caf\u00e9\u65e5\u672c\u8a9e\u2026",
+        "summary": "café日本語…",
         "truncated": true
       }
     },
@@ -3983,7 +4001,6 @@
       }
     },
     {
-      "name": "caretaker_health_running_healthy",
       "method": "exec.caretaker_health_step",
       "params": {
         "retired_on_order": false,
@@ -4000,10 +4017,10 @@
       "expected": {
         "action": "none",
         "reason": "caretaker_active"
-      }
+      },
+      "id": "caretaker_health_running_healthy"
     },
     {
-      "name": "caretaker_health_running_deadline_passed",
       "method": "exec.caretaker_health_step",
       "params": {
         "retired_on_order": false,
@@ -4020,10 +4037,10 @@
       "expected": {
         "action": "surface_time_over",
         "reason": "caretaker_deadline_passed"
-      }
+      },
+      "id": "caretaker_health_running_deadline_passed"
     },
     {
-      "name": "caretaker_health_done_no_alarm",
       "method": "exec.caretaker_health_step",
       "params": {
         "retired_on_order": false,
@@ -4040,10 +4057,10 @@
       "expected": {
         "action": "none",
         "reason": "caretaker_done"
-      }
+      },
+      "id": "caretaker_health_done_no_alarm"
     },
     {
-      "name": "caretaker_health_retired_state_no_alarm",
       "method": "exec.caretaker_health_step",
       "params": {
         "retired_on_order": false,
@@ -4060,10 +4077,10 @@
       "expected": {
         "action": "none",
         "reason": "retired_on_order"
-      }
+      },
+      "id": "caretaker_health_retired_state_no_alarm"
     },
     {
-      "name": "caretaker_health_retired_on_order_overrides_failed",
       "method": "exec.caretaker_health_step",
       "params": {
         "retired_on_order": true,
@@ -4080,10 +4097,10 @@
       "expected": {
         "action": "none",
         "reason": "retired_on_order"
-      }
+      },
+      "id": "caretaker_health_retired_on_order_overrides_failed"
     },
     {
-      "name": "caretaker_health_failed_deadline_exceeded_is_time_over",
       "method": "exec.caretaker_health_step",
       "params": {
         "retired_on_order": false,
@@ -4100,10 +4117,10 @@
       "expected": {
         "action": "surface_time_over",
         "reason": "caretaker_time_or_limit_over"
-      }
+      },
+      "id": "caretaker_health_failed_deadline_exceeded_is_time_over"
     },
     {
-      "name": "caretaker_health_failed_max_children_is_time_over",
       "method": "exec.caretaker_health_step",
       "params": {
         "retired_on_order": false,
@@ -4120,10 +4137,10 @@
       "expected": {
         "action": "surface_time_over",
         "reason": "caretaker_time_or_limit_over"
-      }
+      },
+      "id": "caretaker_health_failed_max_children_is_time_over"
     },
     {
-      "name": "caretaker_health_failed_oom_is_dead",
       "method": "exec.caretaker_health_step",
       "params": {
         "retired_on_order": false,
@@ -4140,10 +4157,10 @@
       "expected": {
         "action": "surface_dead",
         "reason": "caretaker_dead"
-      }
+      },
+      "id": "caretaker_health_failed_oom_is_dead"
     },
     {
-      "name": "caretaker_health_cancelled_without_order_is_dead",
       "method": "exec.caretaker_health_step",
       "params": {
         "retired_on_order": false,
@@ -4160,10 +4177,10 @@
       "expected": {
         "action": "surface_dead",
         "reason": "caretaker_dead"
-      }
+      },
+      "id": "caretaker_health_cancelled_without_order_is_dead"
     },
     {
-      "name": "caretaker_health_expired_is_time_over",
       "method": "exec.caretaker_health_step",
       "params": {
         "retired_on_order": false,
@@ -4180,10 +4197,10 @@
       "expected": {
         "action": "surface_time_over",
         "reason": "caretaker_expired"
-      }
+      },
+      "id": "caretaker_health_expired_is_time_over"
     },
     {
-      "name": "caretaker_health_backoff_within_30m_silent",
       "method": "exec.caretaker_health_step",
       "params": {
         "retired_on_order": false,
@@ -4200,10 +4217,10 @@
       "expected": {
         "action": "none",
         "reason": "caretaker_backoff_within_grace"
-      }
+      },
+      "id": "caretaker_health_backoff_within_30m_silent"
     },
     {
-      "name": "caretaker_health_backoff_over_30m_surfaces",
       "method": "exec.caretaker_health_step",
       "params": {
         "retired_on_order": false,
@@ -4220,10 +4237,10 @@
       "expected": {
         "action": "surface_backoff",
         "reason": "caretaker_backoff_past_grace"
-      }
+      },
+      "id": "caretaker_health_backoff_over_30m_surfaces"
     },
     {
-      "name": "caretaker_health_read_failed_within_10m_silent",
       "method": "exec.caretaker_health_step",
       "params": {
         "retired_on_order": false,
@@ -4240,10 +4257,10 @@
       "expected": {
         "action": "none",
         "reason": "read_failed_within_grace"
-      }
+      },
+      "id": "caretaker_health_read_failed_within_10m_silent"
     },
     {
-      "name": "caretaker_health_read_failed_over_10m_unknown",
       "method": "exec.caretaker_health_step",
       "params": {
         "retired_on_order": false,
@@ -4260,10 +4277,10 @@
       "expected": {
         "action": "surface_unknown",
         "reason": "read_failed_past_grace"
-      }
+      },
+      "id": "caretaker_health_read_failed_over_10m_unknown"
     },
     {
-      "name": "caretaker_health_unknown_state_word_never_healthy",
       "method": "exec.caretaker_health_step",
       "params": {
         "retired_on_order": false,
@@ -4280,6 +4297,90 @@
       "expected": {
         "action": "surface_unknown",
         "reason": "caretaker_unknown_state"
+      },
+      "id": "caretaker_health_unknown_state_word_never_healthy"
+    },
+    {
+      "id": "t4-stored-rejected-before-notice",
+      "method": "exec.admission_step",
+      "params": {
+        "state": "rejected",
+        "stored_spec_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "stored_work_id": "",
+        "event": "stored_observation",
+        "expected_idempotency_key": "idem-exact",
+        "lookup_status": "not_requested",
+        "stored_error_code": "authority_widening"
+      },
+      "expected": {
+        "next_state": "rejected",
+        "action": "stored_rejected",
+        "error_code": "authority_widening",
+        "work_id": "",
+        "allow_new_execution": false
+      }
+    },
+    {
+      "id": "t4-stored-observation-requires-lookup",
+      "method": "exec.admission_step",
+      "params": {
+        "state": "indeterminate",
+        "stored_spec_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "stored_work_id": "",
+        "event": "stored_observation",
+        "expected_idempotency_key": "idem-exact",
+        "lookup_status": "not_requested"
+      },
+      "expected": {
+        "next_state": "indeterminate",
+        "action": "lookup_required",
+        "error_code": "",
+        "work_id": "",
+        "allow_new_execution": false
+      }
+    },
+    {
+      "id": "t4-stored-observation-exact-admitted",
+      "method": "exec.admission_step",
+      "params": {
+        "state": "transport_queued",
+        "stored_spec_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "stored_work_id": "",
+        "event": "stored_observation",
+        "expected_idempotency_key": "idem-exact",
+        "lookup_status": "admitted",
+        "lookup_idempotency_key": "idem-exact",
+        "work_id": "wrk_recovered01",
+        "found_spec_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "expected": {
+        "next_state": "admitted",
+        "action": "recovered_admitted",
+        "error_code": "",
+        "work_id": "wrk_recovered01",
+        "allow_new_execution": false
+      }
+    },
+    {
+      "id": "t4-stored-observation-key-mismatch",
+      "method": "exec.admission_step",
+      "params": {
+        "state": "indeterminate",
+        "stored_spec_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "stored_work_id": "",
+        "event": "stored_observation",
+        "expected_idempotency_key": "idem-exact",
+        "lookup_status": "admitted",
+        "lookup_idempotency_key": "idem-other",
+        "work_id": "wrk_wrong",
+        "found_spec_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "expected": {
+        "next_state": "indeterminate",
+        "action": "reject",
+        "error_code": "idempotency_key_mismatch",
+        "work_id": "",
+        "allow_new_execution": false
       }
     }
   ]
