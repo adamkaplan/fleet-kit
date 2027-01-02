@@ -14,6 +14,7 @@ import os
 import errno
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 from fleetkit.core.safe_io import SafeIOError, read_bytes
@@ -510,72 +511,128 @@ class SubmissionStore:
     """Durable local submission state store backed by compiled Lean `exec.admission_step`."""
 
     _MAX_BYTES = 4 * 1024 * 1024
-    # Production terminal states are explicit here once. Active admitted/queued/
-    # indeterminate/not-submitted entries are never eviction candidates.
+    _MAX_LEGACY_BYTES = 16 * 1024 * 1024
+    _MAX_ENTRIES = 2048
+    # One production classification table. Active and unknown states are never compacted.
+    _ACTIVE_STATES = frozenset({"not_submitted", "transport_queued", "indeterminate", "admitted"})
     _SETTLED_TERMINAL_STATES = frozenset({"rejected"})
+    _KNOWN_STATES = _ACTIVE_STATES | _SETTLED_TERMINAL_STATES
     _MAX_PRUNE_PER_WRITE = 64
+    _ENTRY_FIELDS = frozenset({
+        "state", "spec_sha256", "work_id", "error_code", "owner", "supervisor_id",
+        "worker", "idempotency_key", "caller_fingerprint", "deadline_epoch_s",
+        "settled_at_epoch_s", "settlement_ack", "settlement_kind", "tombstone",
+        # Kept for bounded one-time readers of stores written by earlier releases.
+        "valid_json_padding",
+    })
 
     def __init__(self, path: str | Path, binary: str | None = None, expected_sha256: str | None = None):
         self.path = Path(path)
         self.binary = binary
         self.expected_sha256 = expected_sha256
 
-    def _load(self) -> dict:
+    def _validate_doc(self, doc: object) -> dict:
+        if not isinstance(doc, dict) or set(doc) != {"entries"} or not isinstance(doc.get("entries"), dict):
+            raise CodecError("unknown_field", "corrupt submission store")
+        entries = doc["entries"]
+        if len(entries) > self._MAX_ENTRIES:
+            raise CodecError("store_capacity_exceeded", "submission store contains too many entries")
+        for domain_key, entry in entries.items():
+            if not isinstance(domain_key, str) or not domain_key or not isinstance(entry, dict):
+                raise CodecError("unknown_field", "corrupt submission store")
+            if set(entry) - self._ENTRY_FIELDS:
+                raise CodecError("unknown_field", "corrupt submission store entry")
+            if not isinstance(entry.get("state"), str) or not entry.get("state"):
+                raise CodecError("unknown_field", "invalid submission state")
+            if not isinstance(entry.get("spec_sha256", ""), str) or not isinstance(entry.get("work_id", ""), str):
+                raise CodecError("unknown_field", "corrupt submission identity")
+        return doc
+
+    def _load_bytes(self, limit: int) -> bytes | None:
         try:
             os.lstat(self.path)
         except FileNotFoundError:
-            return {"entries": {}}
+            return None
         except OSError:
             raise CodecError("unreadable_submission_store", "submission store cannot be inspected") from None
         try:
-            raw = read_bytes(self.path, self._MAX_BYTES).decode("utf-8")
+            return read_bytes(self.path, limit)
         except OSError as err:
             if isinstance(err, SafeIOError):
                 raise CodecError("unsafe_submission_store", "submission store is not a bounded regular file") from None
             if err.errno == errno.ENOENT:
-                return {"entries": {}}
+                return None
             raise CodecError("unreadable_submission_store", "submission store cannot be read") from None
+
+    @staticmethod
+    def _tombstone(entry: dict) -> dict:
+        tombstone = {
+            key: entry[key]
+            for key in (
+                "state", "spec_sha256", "work_id", "error_code", "owner", "supervisor_id",
+                "worker", "idempotency_key", "caller_fingerprint", "settled_at_epoch_s",
+                "settlement_ack",
+            )
+            if key in entry
+        }
+        tombstone["tombstone"] = True
+        tombstone["settlement_kind"] = "consumed_refusal"
+        return tombstone
+
+    def _load(self) -> dict:
+        raw_bytes = self._load_bytes(self._MAX_LEGACY_BYTES)
+        if raw_bytes is None:
+            return {"entries": {}}
+        try:
+            doc = self._validate_doc(parse_strict_json(raw_bytes.decode("utf-8")))
         except UnicodeDecodeError:
             raise CodecError("unknown_field", "corrupt submission store") from None
-        doc = parse_strict_json(raw)
-        if not isinstance(doc, dict) or set(doc) != {"entries"} or not isinstance(doc.get("entries"), dict):
-            raise CodecError("unknown_field", "corrupt submission store")
-        for domain_key, entry in doc["entries"].items():
-            if not isinstance(domain_key, str) or not isinstance(entry, dict):
-                raise CodecError("unknown_field", "corrupt submission store")
-        return doc
+        if len(raw_bytes) <= self._MAX_BYTES:
+            return doc
+        # A prior valid store gets one bounded recovery opportunity. Only a refusal with
+        # an explicit external-consumption proof can be compacted; active bytes survive.
+        recovered = {"entries": dict(doc["entries"])}
+        if self._compact_to_limit(recovered, protect_key=None):
+            _atomic_write_json(self.path, recovered, max_bytes=self._MAX_BYTES)
+            return recovered
+        raise CodecError("store_capacity_exceeded", "oversized submission store has no proven-settled recovery path")
 
-    def _save(self, doc: dict, *, protect_key: str | None = None) -> None:
-        """Save atomically, recovering capacity only by bounded settled eviction."""
-        encoded = json.dumps(doc, sort_keys=True, indent=2, ensure_ascii=False).encode("utf-8")
-        if len(encoded) <= self._MAX_BYTES:
-            _atomic_write_json(self.path, doc, max_bytes=self._MAX_BYTES)
-            return
+    def _settled_candidate(self, entry: dict) -> bool:
+        return (
+            str(entry.get("state") or "") in self._SETTLED_TERMINAL_STATES
+            and bool(str(entry.get("settlement_ack") or "").strip())
+        )
+
+    def _compact_to_limit(self, doc: dict, *, protect_key: str | None) -> bool:
+        if len(json.dumps(doc, sort_keys=True, indent=2, ensure_ascii=False).encode("utf-8")) <= self._MAX_BYTES:
+            return True
         entries = doc.get("entries") if isinstance(doc, dict) else None
         if not isinstance(entries, dict):
-            raise CodecError("store_capacity_exceeded", "submission store capacity exceeded")
+            return False
         settled = []
         for key, entry in entries.items():
-            if key == protect_key or not isinstance(entry, dict):
+            if key == protect_key or not isinstance(entry, dict) or not self._settled_candidate(entry):
                 continue
-            if str(entry.get("state") or "") in self._SETTLED_TERMINAL_STATES:
-                try:
-                    age = int(entry.get("settled_at_epoch_s") or entry.get("deadline_epoch_s") or 0)
-                except (TypeError, ValueError):
-                    age = 0
-                settled.append((age, str(key)))
-        settled.sort()
-        candidate = dict(doc)
-        candidate_entries = dict(entries)
-        candidate["entries"] = candidate_entries
-        for _age, key in settled[:self._MAX_PRUNE_PER_WRITE]:
-            candidate_entries.pop(key, None)
-            size = len(json.dumps(candidate, sort_keys=True, indent=2, ensure_ascii=False).encode("utf-8"))
-            if size <= self._MAX_BYTES:
-                _atomic_write_json(self.path, candidate, max_bytes=self._MAX_BYTES)
-                doc["entries"] = candidate_entries
-                return
-        raise CodecError("store_capacity_exceeded", "submission store capacity exceeded without safe settled entries")
+            try:
+                age = int(entry.get("settled_at_epoch_s") or entry.get("deadline_epoch_s") or 0)
+            except (TypeError, ValueError):
+                age = 0
+            compacted = self._tombstone(entry)
+            if compacted != entry:
+                settled.append((age, str(key), compacted))
+        settled.sort(key=lambda row: (row[0], row[1]))
+        for _age, key, compacted in settled[:self._MAX_PRUNE_PER_WRITE]:
+            entries[key] = compacted
+            if len(json.dumps(doc, sort_keys=True, indent=2, ensure_ascii=False).encode("utf-8")) <= self._MAX_BYTES:
+                return True
+        return len(json.dumps(doc, sort_keys=True, indent=2, ensure_ascii=False).encode("utf-8")) <= self._MAX_BYTES
+
+    def _save(self, doc: dict, *, protect_key: str | None = None) -> None:
+        """Save atomically, compacting only acknowledged refused identities to tombstones."""
+        candidate = self._validate_doc(doc)
+        if not self._compact_to_limit(candidate, protect_key=protect_key):
+            raise CodecError("store_capacity_exceeded", "submission store capacity exceeded without proven-settled entries")
+        _atomic_write_json(self.path, candidate, max_bytes=self._MAX_BYTES)
 
     def get(self, domain_key: str) -> dict | None:
         with _file_lock(self.path):
@@ -620,6 +677,141 @@ class SubmissionStore:
                 self._step_unlocked(doc, domain_key, spec_sha256, "queue_enqueued")
             self._save(doc, protect_key=domain_key)
             return pre
+
+    def check_confirmed_work_id(
+        self,
+        domain_key: str,
+        spec_sha256: str,
+        idempotency_key: str,
+        work_id: str,
+        *,
+        owner: str = "",
+        worker: str = "",
+        supervisor_id: str = "",
+    ) -> dict:
+        """Validate an exact admitted store bind without writing any byte."""
+        wid = str(work_id or "").strip()
+        idem = str(idempotency_key or "").strip()
+        sha = str(spec_sha256 or "").strip()
+        if not wid or not idem or len(sha) != 64 or not str(domain_key or "").endswith(":" + str(len(idem)) + ":" + idem):
+            return {"ok": False, "created": False, "refusal": "incomplete_admission_binding"}
+        with _file_lock(self.path):
+            doc = self._load()
+            entry = doc["entries"].get(str(domain_key))
+            if not isinstance(entry, dict):
+                return {"ok": False, "created": False, "refusal": "missing_submission_entry"}
+            if str(entry.get("state") or "") != "admitted":
+                return {"ok": False, "created": False, "refusal": "submission_not_admitted"}
+            if str(entry.get("spec_sha256") or "") != sha:
+                return {"ok": False, "created": False, "refusal": "spec_digest_mismatch"}
+            stored_idem = str(entry.get("idempotency_key") or "").strip()
+            if stored_idem and stored_idem != idem:
+                return {"ok": False, "created": False, "refusal": "idempotency_key_mismatch"}
+            stored_wid = str(entry.get("work_id") or "").strip()
+            if stored_wid and stored_wid != wid:
+                return {"ok": False, "created": False, "refusal": "work_id_conflict"}
+            for field, wanted in (("owner", owner), ("worker", worker), ("supervisor_id", supervisor_id)):
+                stored = str(entry.get(field) or "").strip()
+                if wanted and stored and stored != str(wanted).strip():
+                    return {"ok": False, "created": False, "refusal": field + "_mismatch"}
+            needs_meta = any(
+                str(wanted or "").strip() and not str(entry.get(field) or "").strip()
+                for field, wanted in (("owner", owner), ("worker", worker), ("supervisor_id", supervisor_id))
+            )
+            return {"ok": True, "created": not stored_wid or stored_idem != idem or needs_meta, "refusal": ""}
+
+    def bind_confirmed_work_id(
+        self,
+        domain_key: str,
+        spec_sha256: str,
+        idempotency_key: str,
+        work_id: str,
+        *,
+        owner: str = "",
+        worker: str = "",
+        supervisor_id: str = "",
+    ) -> dict:
+        """Idempotently bind one Lean-admitted store identity to an exact confirmed work ID."""
+        wid = str(work_id or "").strip()
+        idem = str(idempotency_key or "").strip()
+        sha = str(spec_sha256 or "").strip()
+        preflight = self.check_confirmed_work_id(
+            str(domain_key), sha, idem, wid,
+            owner=owner, worker=worker, supervisor_id=supervisor_id,
+        )
+        if not preflight.get("ok"):
+            return preflight
+        with _file_lock(self.path):
+            doc = self._load()
+            entry = doc["entries"].get(str(domain_key))
+            if not isinstance(entry, dict):
+                return {"ok": False, "created": False, "refusal": "missing_submission_entry"}
+            if str(entry.get("state") or "") != "admitted":
+                return {"ok": False, "created": False, "refusal": "submission_not_admitted"}
+            if str(entry.get("spec_sha256") or "") != sha:
+                return {"ok": False, "created": False, "refusal": "spec_digest_mismatch"}
+            stored_idem = str(entry.get("idempotency_key") or "").strip()
+            if stored_idem and stored_idem != idem:
+                return {"ok": False, "created": False, "refusal": "idempotency_key_mismatch"}
+            stored_wid = str(entry.get("work_id") or "").strip()
+            if stored_wid and stored_wid != wid:
+                return {"ok": False, "created": False, "refusal": "work_id_conflict"}
+            created = not stored_wid
+            for field, wanted in (("owner", owner), ("worker", worker), ("supervisor_id", supervisor_id)):
+                stored = str(entry.get(field) or "").strip()
+                if wanted and stored and stored != str(wanted).strip():
+                    return {"ok": False, "created": False, "refusal": field + "_mismatch"}
+            needed_meta = any(
+                str(wanted or "").strip() and not str(entry.get(field) or "").strip()
+                for field, wanted in (("owner", owner), ("worker", worker), ("supervisor_id", supervisor_id))
+            )
+            if stored_wid == wid and stored_idem == idem and not needed_meta:
+                return {"ok": True, "created": False, "refusal": ""}
+            updated = dict(entry)
+            updated["work_id"] = wid
+            updated["idempotency_key"] = idem
+            if owner:
+                updated["owner"] = str(owner)
+            if worker:
+                updated["worker"] = str(worker)
+            if supervisor_id:
+                updated["supervisor_id"] = str(supervisor_id)
+            doc["entries"][str(domain_key)] = updated
+            self._save(doc, protect_key=str(domain_key))
+            return {"ok": True, "created": created, "refusal": ""}
+
+    def mark_refusal_settled(
+        self,
+        domain_key: str,
+        spec_sha256: str,
+        idempotency_key: str,
+        settlement_ack: str,
+        *,
+        error_code: str = "",
+    ) -> bool:
+        """Prove durable external consumption of one exact rejected identity."""
+        ack = str(settlement_ack or "").strip()
+        if not ack:
+            return False
+        with _file_lock(self.path):
+            doc = self._load()
+            entry = doc["entries"].get(str(domain_key))
+            if not isinstance(entry, dict) or str(entry.get("state") or "") != "rejected":
+                return False
+            if str(entry.get("spec_sha256") or "") != str(spec_sha256 or ""):
+                return False
+            stored_idem = str(entry.get("idempotency_key") or "").strip()
+            if stored_idem and stored_idem != str(idempotency_key or ""):
+                return False
+            if error_code and str(entry.get("error_code") or "") != str(error_code):
+                return False
+            updated = dict(entry)
+            updated["idempotency_key"] = str(idempotency_key)
+            updated["settlement_ack"] = ack
+            updated["settled_at_epoch_s"] = int(time.time())
+            doc["entries"][str(domain_key)] = updated
+            self._save(doc, protect_key=str(domain_key))
+            return True
 
     def _attach_refusal_meta(self, entry: dict, meta: dict | None) -> None:
         if not isinstance(meta, dict):
