@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -39,6 +40,9 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 	if _, err := s.psql(ctx, schema); err != nil {
 		return nil, fmt.Errorf("apply governance schema: %w", err)
 	}
+	if err := s.upgradeCaretakerRuntimeCustody(ctx); err != nil {
+		return nil, fmt.Errorf("upgrade caretaker runtime custody: %w", err)
+	}
 	return s, nil
 }
 func (s *Store) Close() error { return nil }
@@ -62,13 +66,49 @@ func ItemKey(i ItemKeyIdentity) string {
 	return i.Namespace + "::item::" + hex.EncodeToString(sum[:])
 }
 
-func (s *Store) psql(ctx context.Context, sql string) (string, error) {
-	cmd := exec.CommandContext(ctx, "psql", s.dsn, "-X", "-q", "-v", "ON_ERROR_STOP=1", "-At", "-F", "\t", "-c", sql)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return "", fmt.Errorf("psql: %w: %s", err, strings.TrimSpace(string(out)))
+const maxDatabaseResultBytes = 256 << 10
+
+type boundedOutput struct {
+	b        []byte
+	exceeded bool
+}
+
+func (b *boundedOutput) Write(p []byte) (int, error) {
+	if len(b.b)+len(p) > maxDatabaseResultBytes {
+		b.exceeded = true
+		return 0, errors.New("database result exceeds production limit")
 	}
-	return strings.TrimRight(string(out), "\n"), nil
+	b.b = append(b.b, p...)
+	return len(p), nil
+}
+
+func (s *Store) psql(ctx context.Context, sql string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if len(sql) > maxDatabaseResultBytes {
+		return "", errors.New("database command exceeds production limit")
+	}
+	callCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(callCtx, "psql", s.dsn, "-X", "-q", "-v", "ON_ERROR_STOP=1", "-At", "-F", "\t", "-c", sql)
+	var stdout, stderr boundedOutput
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		if stdout.exceeded || stderr.exceeded {
+			return "", errors.New("database result exceeds production limit")
+		}
+		for _, marker := range []string{"governance_revision_conflict", "governance_event_replay", "governance_event_conflict", "governance_operation_failure_conflict", "saved caretaker launch conflict", "saved caretaker registry conflict", "saved caretaker authority conflict", "saved caretaker predecessor conflict", "saved caretaker replacement conflict", "caretaker retirement not exact", "could not serialize access", "c3_control_save_error"} {
+			if strings.Contains(string(stderr.b), marker) || strings.Contains(string(stdout.b), marker) {
+				return "", fmt.Errorf("psql: %w: %s", err, marker)
+			}
+		}
+		if callCtx.Err() != nil {
+			return "", fmt.Errorf("database call bounded: %w", callCtx.Err())
+		}
+		return "", fmt.Errorf("psql command failed: %w", err)
+	}
+	return strings.TrimRight(string(stdout.b), "\n"), nil
 }
 func q(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
 func b(v bool) string {
@@ -493,35 +533,54 @@ func (s *Store) ResultIDsByItem(ctx context.Context, aggregate string) (map[stri
 	return m, nil
 }
 func (s *Store) Results(ctx context.Context, itemKeys ...string) ([]Result, error) {
-	query := `SELECT r.receipt_id,r.operation_id,r.item_id,r.work_id,r.result_id,r.digest,r.end_state,r.operation_state,r.proof_satisfied,r.event_id,r.expected_revision FROM governance_results r`
-	if len(itemKeys) != 0 {
-		query += ` JOIN governance_orders o ON o.operation_id=r.operation_id AND o.item_id=r.item_id AND o.work_id=r.work_id WHERE o.item_key IN (` + quotedList(itemKeys) + `)`
-	}
-	query += ` ORDER BY r.item_id,r.receipt_id`
-	out, err := s.psql(ctx, query)
-	if err != nil {
-		return nil, err
-	}
 	var result []Result
-	for _, line := range strings.Split(out, "\n") {
-		if line == "" {
-			continue
+	lastItem, lastReceipt := "", ""
+	for limit := 64; ; {
+		query := `SELECT r.receipt_id,r.operation_id,r.item_id,r.work_id,r.result_id,r.digest,r.end_state,r.operation_state,r.proof_satisfied,r.event_id,r.expected_revision FROM governance_results r`
+		conditions := []string{}
+		if len(itemKeys) != 0 {
+			query += ` JOIN governance_orders o ON o.operation_id=r.operation_id AND o.item_id=r.item_id AND o.work_id=r.work_id`
+			conditions = append(conditions, `o.item_key IN (`+quotedList(itemKeys)+`)`)
 		}
-		p := strings.Split(line, "\t")
-		if len(p) != 11 {
-			return nil, fmt.Errorf("bad saved result %q", line)
+		if lastReceipt != "" {
+			conditions = append(conditions, `(r.item_id,r.receipt_id)>(`+q(lastItem)+`,`+q(lastReceipt)+`)`)
 		}
-		verified, err := strconv.ParseBool(p[8])
+		if len(conditions) != 0 {
+			query += ` WHERE ` + strings.Join(conditions, ` AND `)
+		}
+		query += ` ORDER BY r.item_id,r.receipt_id LIMIT ` + strconv.Itoa(limit)
+		out, err := s.psql(ctx, query)
 		if err != nil {
-			return nil, fmt.Errorf("bad saved result proof %q", p[8])
+			if strings.Contains(err.Error(), "database result exceeds") && limit > 1 {
+				limit /= 2
+				continue
+			}
+			return nil, err
 		}
-		rev, err := strconv.ParseInt(p[10], 10, 64)
-		if err != nil {
-			return nil, fmt.Errorf("bad saved result revision %q", p[10])
+		lines := strings.Split(out, "\n")
+		count := 0
+		for _, line := range lines {
+			if line == "" {
+				continue
+			}
+			p := strings.Split(line, "\t")
+			if len(p) != 11 {
+				return nil, fmt.Errorf("bad saved result %q", line)
+			}
+			verified, e1 := strconv.ParseBool(p[8])
+			rev, e2 := strconv.ParseInt(p[10], 10, 64)
+			if e1 != nil || e2 != nil {
+				return nil, fmt.Errorf("bad saved result %q", line)
+			}
+			result = append(result, Result{ReceiptID: p[0], OperationID: p[1], ItemID: p[2], WorkID: p[3], ResultID: p[4], Digest: p[5], EndState: p[6], OperationState: p[7], ProofSatisfied: verified, EventID: p[9], ExpectedRev: rev})
+			lastItem, lastReceipt = p[2], p[0]
+			count++
 		}
-		result = append(result, Result{ReceiptID: p[0], OperationID: p[1], ItemID: p[2], WorkID: p[3], ResultID: p[4], Digest: p[5], EndState: p[6], OperationState: p[7], ProofSatisfied: verified, EventID: p[9], ExpectedRev: rev})
+		if count < limit {
+			return result, nil
+		}
+		limit = 64
 	}
-	return result, nil
 }
 
 func (s *Store) ResultSaveCount(ctx context.Context, aggregate, item string) (int, error) {
@@ -645,6 +704,16 @@ func (s *Store) AckCommittedAfterResult(ctx context.Context, aggregate, item, re
 	return out == "t", err
 }
 
+// AckedResults returns exact durable ACK/result/order bindings. Callers use it
+// to close recovery duties after a crash between ACK commit and duty close.
+func (s *Store) AckedResults(ctx context.Context, aggregate string, itemKeys ...string) ([]UnackedResult, error) {
+	conditions := []string{`a.aggregate_id=` + q(aggregate), `a.acked_at>=r.saved_at`}
+	if len(itemKeys) != 0 {
+		conditions = append(conditions, `o.item_key IN (`+quotedList(itemKeys)+`)`)
+	}
+	return s.resultOrderPages(ctx, `FROM governance_receipt_acks a JOIN governance_results r ON r.item_id=a.item_id AND r.receipt_id=a.receipt_id JOIN governance_orders o ON o.operation_id=r.operation_id AND o.item_id=r.item_id AND o.work_id=r.work_id`, conditions, "acked")
+}
+
 // UnackedResult binds a durable terminal result to the exact saved order whose
 // operation, item and work produced it.
 type UnackedResult struct {
@@ -656,36 +725,58 @@ type UnackedResult struct {
 // has not committed the same receipt. A new receipt for an item is independent
 // of an older ACK.
 func (s *Store) UnackedResults(ctx context.Context, aggregate string, itemKeys ...string) ([]UnackedResult, error) {
-	where := ""
+	conditions := []string{`NOT EXISTS (SELECT 1 FROM governance_receipt_acks a WHERE a.aggregate_id=` + q(aggregate) + ` AND a.item_id=r.item_id AND a.receipt_id=r.receipt_id AND a.acked_at>=r.saved_at)`}
 	if len(itemKeys) != 0 {
-		where = ` AND o.item_key IN (` + quotedList(itemKeys) + `)`
+		conditions = append(conditions, `o.item_key IN (`+quotedList(itemKeys)+`)`)
 	}
-	out, err := s.psql(ctx, `SELECT r.receipt_id,r.operation_id,r.item_id,r.work_id,r.result_id,r.digest,r.end_state,r.operation_state,r.proof_satisfied,r.event_id,r.expected_revision,o.idempotency_key,o.item_key,o.plan_digest,o.graph_revision,o.spec_sha256,o.resolved_base_digest,o.event_id,o.expected_revision,o.submission_state FROM governance_results r JOIN governance_orders o ON o.operation_id=r.operation_id AND o.item_id=r.item_id AND o.work_id=r.work_id WHERE NOT EXISTS (SELECT 1 FROM governance_receipt_acks a WHERE a.aggregate_id=`+q(aggregate)+` AND a.item_id=r.item_id AND a.receipt_id=r.receipt_id AND a.acked_at>=r.saved_at)`+where+` ORDER BY o.created_at,r.receipt_id`)
-	if err != nil {
-		return nil, err
-	}
+	return s.resultOrderPages(ctx, `FROM governance_results r JOIN governance_orders o ON o.operation_id=r.operation_id AND o.item_id=r.item_id AND o.work_id=r.work_id`, conditions, "unacked")
+}
+
+func (s *Store) resultOrderPages(ctx context.Context, from string, baseConditions []string, label string) ([]UnackedResult, error) {
 	var rows []UnackedResult
-	for _, line := range strings.Split(out, "\n") {
-		if line == "" {
-			continue
+	lastItem, lastReceipt := "", ""
+	for limit := 32; ; {
+		conditions := append([]string(nil), baseConditions...)
+		if lastReceipt != "" {
+			conditions = append(conditions, `(r.item_id,r.receipt_id)>(`+q(lastItem)+`,`+q(lastReceipt)+`)`)
 		}
-		p := strings.Split(line, "\t")
-		if len(p) != 20 {
-			return nil, fmt.Errorf("bad unacked result %q", line)
+		query := `SELECT r.receipt_id,r.operation_id,r.item_id,r.work_id,r.result_id,r.digest,r.end_state,r.operation_state,r.proof_satisfied,r.event_id,r.expected_revision,o.idempotency_key,o.item_key,o.plan_digest,o.graph_revision,o.spec_sha256,o.resolved_base_digest,o.event_id,o.expected_revision,o.submission_state ` + from + ` WHERE ` + strings.Join(conditions, ` AND `) + ` ORDER BY r.item_id,r.receipt_id LIMIT ` + strconv.Itoa(limit)
+		out, err := s.psql(ctx, query)
+		if err != nil {
+			if strings.Contains(err.Error(), "database result exceeds") && limit > 1 {
+				limit /= 2
+				continue
+			}
+			return nil, err
 		}
-		verified, e1 := strconv.ParseBool(p[8])
-		rev, e2 := strconv.ParseInt(p[10], 10, 64)
-		graph, e3 := strconv.ParseInt(p[14], 10, 64)
-		orderRev, e4 := strconv.ParseInt(p[18], 10, 64)
-		if e1 != nil || e2 != nil || e3 != nil || e4 != nil {
-			return nil, fmt.Errorf("bad unacked result %q", line)
+		count := 0
+		for _, line := range strings.Split(out, "\n") {
+			if line == "" {
+				continue
+			}
+			p := strings.Split(line, "\t")
+			if len(p) != 20 {
+				return nil, fmt.Errorf("bad %s result %q", label, line)
+			}
+			verified, e1 := strconv.ParseBool(p[8])
+			rev, e2 := strconv.ParseInt(p[10], 10, 64)
+			graph, e3 := strconv.ParseInt(p[14], 10, 64)
+			orderRev, e4 := strconv.ParseInt(p[18], 10, 64)
+			if e1 != nil || e2 != nil || e3 != nil || e4 != nil {
+				return nil, fmt.Errorf("bad %s result %q", label, line)
+			}
+			rows = append(rows, UnackedResult{
+				Result: Result{ReceiptID: p[0], OperationID: p[1], ItemID: p[2], WorkID: p[3], ResultID: p[4], Digest: p[5], EndState: p[6], OperationState: p[7], ProofSatisfied: verified, EventID: p[9], ExpectedRev: rev},
+				Order:  Order{OperationID: p[1], ItemID: p[2], WorkID: p[3], IdempotencyKey: p[11], ItemKey: p[12], PlanDigest: p[13], GraphRevision: graph, SpecSHA256: p[15], ResolvedBaseDigest: p[16], EventID: p[17], ExpectedRev: orderRev, SubmissionState: p[19]},
+			})
+			lastItem, lastReceipt = p[2], p[0]
+			count++
 		}
-		rows = append(rows, UnackedResult{
-			Result: Result{ReceiptID: p[0], OperationID: p[1], ItemID: p[2], WorkID: p[3], ResultID: p[4], Digest: p[5], EndState: p[6], OperationState: p[7], ProofSatisfied: verified, EventID: p[9], ExpectedRev: rev},
-			Order:  Order{OperationID: p[1], ItemID: p[2], WorkID: p[3], IdempotencyKey: p[11], ItemKey: p[12], PlanDigest: p[13], GraphRevision: graph, SpecSHA256: p[15], ResolvedBaseDigest: p[16], EventID: p[17], ExpectedRev: orderRev, SubmissionState: p[19]},
-		})
+		if count < limit {
+			return rows, nil
+		}
+		limit = 32
 	}
-	return rows, nil
 }
 
 func quotedList(values []string) string {
@@ -818,27 +909,84 @@ func (s *Store) UpdateDuty(ctx context.Context, aggregate string, d Duty) (Duty,
 	return Duty{DutyID: p[0], OperationID: p[1], Kind: p[2], AvailableAt: at, Owner: p[4], StableKey: p[5]}, nil
 }
 
-// OpenResultDuties reports exact readiness/ACK recovery work for the supplied
-// item keys. It is consulted only at completion so a committed ACK cannot hide
-// a still-visible save/reconcile duty.
+// ResultRecoveryDutyKinds is the fixed half of the closed result-recovery
+// family. Typed ACK failures use result_ack_<code>.
+var resultRecoveryDutyKinds = [...]string{
+	"result_source_unknown", "result_source_mismatch", "reconcile_result", "result_event_blocked",
+	"result_failed", "result_cancelled", "result_indeterminate",
+	// Duties written before the result_ack_<code> namespace are a finite legacy
+	// migration set. Do not add wildcard policy kinds here.
+	"holder_lease_missing", "holder_lease_expired", "holder_generation_stale", "holder_unattested",
+	"missing_saved_record", "receipt_binding_mismatch",
+}
+
+var recoveryCodePattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,62}$`)
+
+func ResultRecoveryDutyKinds() []string {
+	out := make([]string, len(resultRecoveryDutyKinds))
+	copy(out, resultRecoveryDutyKinds[:])
+	return out
+}
+
+func ResultAckRecoveryDutyKind(code string) (string, error) {
+	if !recoveryCodePattern.MatchString(code) {
+		return "", errors.New("ACK recovery code is not a typed identifier")
+	}
+	return "result_ack_" + code, nil
+}
+
+func IsResultRecoveryDutyKind(kind string) bool {
+	for _, fixed := range resultRecoveryDutyKinds {
+		if kind == fixed {
+			return true
+		}
+	}
+	return strings.HasPrefix(kind, "result_ack_") && recoveryCodePattern.MatchString(strings.TrimPrefix(kind, "result_ack_"))
+}
+
+func resultRecoveryKindPredicate() string {
+	return `(kind IN (` + quotedList(ResultRecoveryDutyKinds()) + `) OR (left(kind,11)='result_ack_' AND substring(kind FROM 12) ~ '^[a-z][a-z0-9_]{0,62}$'))`
+}
+
+// OpenResultDuties matches only exact item, receipt, or outcome stable keys for
+// this initiative's saved results. It never treats another receipt as collateral.
 func (s *Store) OpenResultDuties(ctx context.Context, itemKeys ...string) (bool, error) {
 	if len(itemKeys) == 0 {
 		return false, nil
 	}
-	predicates := make([]string, 0, len(itemKeys))
-	for _, key := range itemKeys {
-		predicates = append(predicates, `(stable_key=`+q(key)+` OR left(stable_key,length(`+q(key)+`)+2)=`+q(key+"::")+`)`)
-	}
-	out, err := s.psql(ctx, `SELECT EXISTS(SELECT 1 FROM governance_duties WHERE NOT closed AND (`+strings.Join(predicates, " OR ")+`))`)
+	where := `o.item_key IN (` + quotedList(itemKeys) + `)`
+	out, err := s.psql(ctx, `WITH exact_saved AS (
+ SELECT o.item_key stable_key,o.operation_id operation_id,
+        regexp_replace(o.item_key,'::item::[^:]+$','')||'::run-duty::'||o.item_key aggregate_id
+ FROM governance_orders o WHERE `+where+`
+ UNION ALL
+ SELECT o.item_key||'::'||r.receipt_id,o.operation_id,
+        regexp_replace(o.item_key,'::item::[^:]+$','')||'::run-duty::'||o.item_key||'::'||r.receipt_id
+ FROM governance_results r JOIN governance_orders o ON o.operation_id=r.operation_id AND o.item_id=r.item_id AND o.work_id=r.work_id WHERE `+where+`
+ UNION ALL
+ SELECT o.item_key||'::'||r.operation_id||'::'||r.end_state||'::'||r.result_id||'::'||r.receipt_id,o.operation_id,
+        regexp_replace(o.item_key,'::item::[^:]+$','')||'::run-duty::'||o.item_key||'::'||r.operation_id||'::'||r.end_state||'::'||r.result_id||'::'||r.receipt_id
+ FROM governance_results r JOIN governance_orders o ON o.operation_id=r.operation_id AND o.item_id=r.item_id AND o.work_id=r.work_id WHERE `+where+`
+) SELECT EXISTS(
+ SELECT 1 FROM governance_duties d JOIN exact_saved s
+ ON d.operation_id=s.operation_id AND d.stable_key=s.stable_key AND (d.aggregate_id=s.aggregate_id OR (NOT (s.stable_key ~ '::item::[0-9a-f]{64}((::.*)?)$') AND right(d.aggregate_id,length('::run-duty::'||s.stable_key))='::run-duty::'||s.stable_key))
+ WHERE NOT d.closed AND `+resultRecoveryKindPredicate()+`)`)
 	return out == "t", err
 }
 
-func (s *Store) CloseDuties(ctx context.Context, aggregate, kind string) error {
-	where := `aggregate_id=` + q(aggregate)
-	if kind != "" {
-		where += ` AND kind=` + q(kind)
+// CloseResultRecoveryDuties closes only exact supplied stable keys. It is safe
+// to retry after a crash between ACK commit and recovery-duty close.
+func (s *Store) CloseResultRecoveryDuties(ctx context.Context, aggregate, stableKey string) error {
+	if aggregate == "" || stableKey == "" || !strings.HasSuffix(aggregate, "::run-duty::"+stableKey) {
+		return errors.New("exact result duty close identity is incomplete")
 	}
-	_, err := s.psql(ctx, `UPDATE governance_duties SET closed=true WHERE `+where)
+	_, err := s.psql(ctx, `WITH exact_saved AS (
+ SELECT o.item_key,o.operation_id FROM governance_orders o WHERE (`+q(aggregate)+`=regexp_replace(o.item_key,'::item::[^:]+$','')||'::run-duty::'||o.item_key OR NOT (o.item_key ~ '::item::[0-9a-f]{64}$')) AND o.item_key=`+q(stableKey)+`
+ UNION ALL
+ SELECT o.item_key,o.operation_id FROM governance_results r JOIN governance_orders o ON o.operation_id=r.operation_id AND o.item_id=r.item_id AND o.work_id=r.work_id
+ WHERE (`+q(aggregate)+`=regexp_replace(o.item_key,'::item::[^:]+$','')||'::run-duty::'||o.item_key||'::'||r.receipt_id OR NOT (o.item_key ~ '::item::[0-9a-f]{64}$')) AND o.item_key||'::'||r.receipt_id=`+q(stableKey)+`
+ ) UPDATE governance_duties d SET closed=true WHERE d.aggregate_id=`+q(aggregate)+` AND d.stable_key=`+q(stableKey)+` AND NOT d.closed AND `+resultRecoveryKindPredicate()+`
+ AND EXISTS (SELECT 1 FROM exact_saved s WHERE d.operation_id=s.operation_id)`)
 	return err
 }
 
