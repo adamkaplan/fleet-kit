@@ -2981,7 +2981,7 @@ class TestExecCommissioningFixture(Base):
             terminal_record = json.loads((rej_state / "cloud" / "w-rejected-canonical.json").read_text(encoding="utf-8"))
             self.assertEqual(terminal_record["work_id"], "")
             self.assertEqual(terminal_record["exec_cancel_state"], "terminal_preserved")
-            stored_rejection = json.loads((rej_state / "exec-submissions.json").read_text(encoding="utf-8"))["entries"][rej_domain]
+            stored_rejection = SubmissionStore(rej_state / "exec-submissions.json").get(rej_domain)
             self.assertEqual(stored_rejection["state"], "rejected")
             self.assertEqual(stored_rejection["error_code"], "authority_widening")
             self.assertFalse(r_rej2._has_active_exec_works(source=prod_env))  # Polling stopped!
@@ -5309,7 +5309,7 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
             self.assertEqual(bound["work_id"], wid)
             first_record = (st / "cloud" / (worker + ".json")).read_bytes()
             first_store = store_path.read_bytes()
-            first_entry = json.loads(first_store)["entries"][domain]
+            first_entry = SubmissionStore(store_path).get(domain)
             self.assertEqual(
                 {key: first_entry[key] for key in ("idempotency_key", "owner", "worker", "supervisor_id", "environment")},
                 {
