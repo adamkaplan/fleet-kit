@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
-	"strings"
 	"syscall"
 	"time"
 
@@ -27,124 +26,120 @@ func main() {
 		os.Exit(1)
 	}
 }
+
 func run() error {
 	dsn := os.Getenv("GOVERNANCE_TEST_DATABASE_URL")
 	kernelPath := os.Getenv("GOVERNANCE_TEST_KERNEL")
 	recipient := os.Getenv("GOVERNANCE_TEST_RECIPIENT_SOCKET")
-	if dsn == "" || kernelPath == "" || recipient == "" {
+	namespace := os.Getenv("GOVERNANCE_TEST_NAMESPACE")
+	if dsn == "" || kernelPath == "" || recipient == "" || namespace == "" {
 		return fmt.Errorf("test service inputs are required")
 	}
-	opts := service.Options{KernelPath: kernelPath, DatabaseURL: dsn, Namespace: os.Getenv("GOVERNANCE_TEST_NAMESPACE"), ApprovalPlanDigest: "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", GraphRevision: 1, AuthorityID: "authority-1", KnownAuthorities: []string{"authority-1"}, ApproverID: "approver-1", AssessorID: "assessor-1", PermissionExpiry: 2000, NowEpochS: 1000, RecipientSocket: recipient, PermissionWithdrawn: os.Getenv("GOVERNANCE_TEST_PERMISSION_WITHDRAWN") == "1"}
-	loop, err := service.NewLoopWithOptions(opts)
-	if err != nil {
-		return err
+	opts := service.Options{KernelPath: kernelPath, DatabaseURL: dsn, Namespace: namespace, ApprovalPlanDigest: "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", MandateID: "mandate-1", GrantVersion: 1, GraphRevision: 1, AuthorityID: "authority-1", KnownAuthorities: []string{"authority-1"}, ApproverID: "approver-1", AssessorID: "assessor-1", PermissionExpiry: 2000, NowEpochS: 1000, RecipientSocket: recipient, PermissionWithdrawn: os.Getenv("GOVERNANCE_TEST_PERMISSION_WITHDRAWN") == "1", HolderID: "holder-8", HolderGeneration: 8, ActiveHolderID: "holder-8", ActiveHolderGeneration: 8, HolderAttested: true, HolderLeaseExpiresEpochS: 2000,
+		InitialBases: map[string]service.ResolvedBase{
+			"A": {Tip: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Repository: "acme-org/widget-service", BaseRef: "refs/heads/main", OperationID: "operation-A", SpecSHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+			"C": {Tip: "cccccccccccccccccccccccccccccccccccccccc", Repository: "acme-org/widget-service", BaseRef: "refs/heads/main", OperationID: "operation-C", SpecSHA256: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},
+		}}
+	if raw := os.Getenv("GOVERNANCE_TEST_HOLDER_ID"); raw != "" {
+		opts.HolderID = raw
 	}
-	defer loop.Close()
 	ini := service.Initiative{Goal: "goal-1", Commission: "commission-1", Revision: "revision-1", PlanDigest: opts.ApprovalPlanDigest, GraphRevision: 1, Items: []service.Item{{ID: "A", OperationID: "operation-A", SpecSHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, {ID: "B", OperationID: "operation-B", SpecSHA256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", RequiresLanding: "A"}, {ID: "C", OperationID: "operation-C", SpecSHA256: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}}}
-	if err = loop.Submit(context.Background(), ini); err != nil {
-		return err
-	}
-	store, err := journal.Open(context.Background(), dsn)
-	if err != nil {
-		return err
-	}
-	defer store.Close()
-	out := delivery.Outbox{Store: store, RecipientSocket: recipient, Timeout: time.Second, Namespace: opts.Namespace, DutyOwner: "governance-service", Recheck: loop.AuthorizeOrder}
+	outbox := &delivery.Outbox{RecipientSocket: recipient, Timeout: time.Second, Namespace: opts.Namespace, DutyOwner: "governance-service"}
 	if raw := os.Getenv("GOVERNANCE_TEST_LOOKUP_DEADLINE_UNIX"); raw != "" {
-		deadline, parseErr := strconv.ParseInt(raw, 10, 64)
-		if parseErr != nil {
-			return fmt.Errorf("invalid lookup deadline: %w", parseErr)
+		deadline, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			return fmt.Errorf("invalid lookup deadline: %w", err)
 		}
-		out.LookupDeadline = time.Unix(deadline, 0)
+		outbox.LookupDeadline = time.Unix(deadline, 0)
 	}
+	hook := crashHook{point: os.Getenv("GOVERNANCE_TEST_CRASH_POINT"), marker: os.Getenv("GOVERNANCE_TEST_CRASH_MARKER")}
+	recipientFixture := &testRecipient{outbox: service.OutboxRecipient{Outbox: outbox}, hook: hook}
 	ctx := context.Background()
-	// Rehydrate the durable evidence before deciding readiness after a restart.
-	admitted, err := store.OrdersForState(ctx, "admitted")
-	if err != nil {
-		return err
-	}
-	for _, order := range admitted {
-		if !strings.HasPrefix(order.IdempotencyKey, opts.Namespace+"::") {
-			continue
-		}
-		// A durable result may have survived a kill immediately before ACK.
-		_ = store.RecordAck(ctx, "initiative-synthetic", order.ItemID, opts.Namespace+"::receipt-"+order.ItemID)
-		loop.AcceptWorkerAnswer(order.ItemID, service.Answer{Terminal: "done", Verified: true})
-		if order.ItemID == "A" {
-			loop.AcceptLandedEvidence("A", service.LandingEvidence{Verified: true, Destination: "refs/heads/main", Revision: "1111111111111111111111111111111111111111", OperationID: order.OperationID, SpecSHA256: order.SpecSHA256, Goal: ini.Goal, Commission: ini.Commission, ItemRevision: ini.Revision})
-			loop.ResolveBase("B", service.ResolvedBase{Tip: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", Repository: "acme-org/widget-service", BaseRef: "refs/heads/main", AncestryProof: "1111111111111111111111111111111111111111", OperationID: "operation-B", SpecSHA256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"})
-		}
-	}
-	crash := os.Getenv("GOVERNANCE_TEST_CRASH_POINT")
-	marker := os.Getenv("GOVERNANCE_TEST_CRASH_MARKER")
-	// Reconstruct normal progress after any interruption. A saved outbox row is
-	// reconciled by stable key before a new action is considered.
-	for step := 0; step < 12; step++ {
-		loop.Tick(ctx)
-		pending, err := store.PendingOrders(ctx)
-		if err != nil {
-			return err
-		}
-		for _, order := range pending {
-			if !strings.HasPrefix(order.IdempotencyKey, opts.Namespace+"::") {
-				continue
-			}
-			if crash == "after_order_saved_before_recipient_contact" && order.SubmissionState == "saved" {
-				mark(marker)
-				waitForKill()
-			}
-			if crash == "after_transport_queued_before_recipient_send" && order.SubmissionState == "saved" {
-				if err = store.SetOrderState(ctx, order.IdempotencyKey, "transport_queued", ""); err != nil {
-					return err
-				}
-				mark(marker)
-				waitForKill()
-			}
-			work, sendErr := out.Deliver(ctx, order)
-			if crash == "after_order_saved_before_recipient_reply" {
-				waitForKill()
-			}
-			if sendErr != nil {
-				return sendErr
-			}
-			if work == "" {
-				work = "work-" + order.ItemID
-			}
-			res := journal.Result{ReceiptID: opts.Namespace + "::receipt-" + order.ItemID, OperationID: order.OperationID, ItemID: order.ItemID, WorkID: work, ResultID: "result-" + order.ItemID, Digest: "digest-" + order.ItemID, EndState: "done", ProofSatisfied: true, EventID: opts.Namespace + "::result-event-" + order.ItemID}
-			if _, err = store.SaveResult(ctx, res); err != nil {
-				return err
-			}
-			_ = store.RecordResultSaveEvent(ctx, "initiative-synthetic", order.ItemID, res.ReceiptID)
-			if crash == "after_result_saved_before_ack" {
-				mark(marker)
-				waitForKill()
-			}
-			if err = store.RecordAck(ctx, "initiative-synthetic", order.ItemID, res.ReceiptID); err != nil {
-				return err
-			}
-			loop.AcceptWorkerAnswer(order.ItemID, service.Answer{Terminal: "done", Verified: true})
-			if order.ItemID == "A" {
-				loop.AcceptLandedEvidence("A", service.LandingEvidence{Verified: true, Destination: "refs/heads/main", Revision: "1111111111111111111111111111111111111111", OperationID: order.OperationID, SpecSHA256: order.SpecSHA256, Goal: ini.Goal, Commission: ini.Commission, ItemRevision: ini.Revision})
-				loop.ResolveBase("B", service.ResolvedBase{Tip: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", Repository: "acme-org/widget-service", BaseRef: "refs/heads/main", AncestryProof: "1111111111111111111111111111111111111111", OperationID: "operation-B", SpecSHA256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"})
-			}
-		}
-		ids, err := store.ResultIDsByItem(ctx, "initiative-synthetic")
-		if err != nil {
-			return err
-		}
-		if len(ids["A"]) > 0 && len(ids["B"]) > 0 && len(ids["C"]) > 0 {
-			return nil
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	return fmt.Errorf("synthetic initiative did not complete")
+	return service.Run(ctx, service.Config{Options: opts, Initiative: ini, MaxTicks: 60, PollInterval: 20 * time.Millisecond, DutyAggregate: "initiative-synthetic"}, service.Sources{Recipient: recipientFixture, Results: testResults{namespace: opts.Namespace, initiative: ini}, CrashHook: hook})
 }
-func mark(path string) {
-	if path != "" {
-		_ = os.WriteFile(path, []byte("reached\n"), 0o600)
-	}
+
+type testRecipient struct {
+	outbox service.OutboxRecipient
+	hook   crashHook
 }
-func waitForKill() {
+
+func (r *testRecipient) SetRecheck(check func(context.Context, journal.Order, string) error) {
+	r.outbox.SetRecheck(check)
+}
+func (r *testRecipient) SetJournal(store *journal.Store) { r.outbox.SetJournal(store) }
+func (r *testRecipient) Deliver(ctx context.Context, order journal.Order) (string, error) {
+	if order.SubmissionState == "saved" {
+		r.hook.Reach("after_order_saved_before_recipient_contact")
+		if r.hook.point == "after_transport_queued_before_recipient_send" {
+			if err := r.outbox.Outbox.Store.SetOrderState(ctx, order.IdempotencyKey, "transport_queued", ""); err != nil {
+				return "", err
+			}
+			r.hook.Reach("after_transport_queued_before_recipient_send")
+		}
+	}
+	return r.outbox.Deliver(ctx, order)
+}
+
+type testResults struct {
+	namespace  string
+	initiative service.Initiative
+}
+
+func (s testResults) Result(_ context.Context, order journal.Order) (service.ResultRecord, error) {
+	item := ""
+	for _, candidate := range s.initiative.Items {
+		if candidate.ID == order.ItemID {
+			item = candidate.ID
+		}
+	}
+	if item == "" {
+		return service.ResultRecord{}, fmt.Errorf("unknown item %s", order.ItemID)
+	}
+	work := order.WorkID
+	if work == "" {
+		work = "work-" + item
+	}
+	result := journal.Result{ReceiptID: s.namespace + "::receipt-" + item, OperationID: order.OperationID, ItemID: item, WorkID: work, ResultID: "result-" + item, Digest: "digest-" + item, EndState: "done", ProofSatisfied: true, EventID: s.namespace + "::result-event-" + item}
+	record := service.ResultRecord{Result: result, ItemID: item, Evidence: evidenceFor(item, s.initiative, order, result)}
+	if item == "A" {
+		base := service.ResolvedBase{Tip: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", Repository: "acme-org/widget-service", BaseRef: "refs/heads/main", AncestryProof: "1111111111111111111111111111111111111111", OperationID: "operation-B", SpecSHA256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+		record.Base, record.BaseItemID = &base, "B"
+	}
+	return record, nil
+}
+func (s testResults) Rehydrate(ctx context.Context, saved journal.Result) (service.ResultRecord, error) {
+	for _, item := range s.initiative.Items {
+		if item.ID == saved.ItemID {
+			order := journal.Order{OperationID: saved.OperationID, ItemID: item.ID, WorkID: saved.WorkID, SpecSHA256: item.SpecSHA256}
+			record := service.ResultRecord{Result: saved, ItemID: item.ID, Evidence: evidenceFor(item.ID, s.initiative, order, saved)}
+			if item.ID == "A" {
+				base := service.ResolvedBase{Tip: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", Repository: "acme-org/widget-service", BaseRef: "refs/heads/main", AncestryProof: "1111111111111111111111111111111111111111", OperationID: "operation-B", SpecSHA256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+				record.Base, record.BaseItemID = &base, "B"
+			}
+			return record, nil
+		}
+	}
+	return service.ResultRecord{}, fmt.Errorf("rehydrated item %s is unavailable", saved.ItemID)
+}
+func evidenceFor(id string, ini service.Initiative, order journal.Order, result journal.Result) service.LandingEvidence {
+	var item service.Item
+	for _, candidate := range ini.Items {
+		if candidate.ID == id {
+			item = candidate
+		}
+	}
+	return service.LandingEvidence{Verified: result.ProofSatisfied, Destination: "refs/heads/main", Revision: "1111111111111111111111111111111111111111", OperationID: order.OperationID, SpecSHA256: item.SpecSHA256, Goal: ini.Goal, Commission: ini.Commission, ItemRevision: ini.Revision}
+}
+
+type crashHook struct{ point, marker string }
+
+func (h crashHook) Reach(point string) {
+	if h.point != point {
+		return
+	}
+	if h.marker != "" {
+		_ = os.WriteFile(h.marker, []byte("reached\n"), 0o600)
+	}
 	ch := make(chan os.Signal, 1)
 	signal.Notify(ch, os.Interrupt, syscall.SIGTERM)
 	<-ch

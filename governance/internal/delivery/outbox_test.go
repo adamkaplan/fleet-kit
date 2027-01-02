@@ -33,18 +33,20 @@ type recipientReply struct {
 }
 
 type countingRecipient struct {
-	t           *testing.T
-	ln          net.Listener
-	ack         atomic.Bool
-	unknown     atomic.Bool
-	dropSendAck atomic.Bool
-	first       chan recipientCall
-	mu          sync.Mutex
-	calls       []recipientCall
-	known       map[string]string
-	admissions  map[string]int
-	lookupCount map[string]int
-	doneCh      chan struct{}
+	t                *testing.T
+	ln               net.Listener
+	ack              atomic.Bool
+	unknown          atomic.Bool
+	emptyLookup      atomic.Bool
+	missingKnownWork atomic.Bool
+	dropSendAck      atomic.Bool
+	first            chan recipientCall
+	mu               sync.Mutex
+	calls            []recipientCall
+	known            map[string]string
+	admissions       map[string]int
+	lookupCount      map[string]int
+	doneCh           chan struct{}
 }
 
 func newCountingRecipient(t *testing.T) *countingRecipient {
@@ -111,11 +113,21 @@ func (r *countingRecipient) handle(conn net.Conn) {
 	case "lookup":
 		r.lookupCount[call.IdempotencyKey]++
 		reply.WorkID, reply.Known = r.known[call.IdempotencyKey]
-		if !reply.Known && r.unknown.Load() {
-			reply.LookupState = "unknown"
+		if r.emptyLookup.Load() {
+			break
+		}
+		if !reply.Known {
+			reply.LookupState = "confirmed_absent"
+			if r.unknown.Load() {
+				reply.LookupState = "unknown"
+			}
 		}
 	default:
 		r.t.Errorf("unknown recipient call kind %q", call.Kind)
+	}
+	if call.Kind == "lookup" && r.missingKnownWork.Load() {
+		reply.Known = true
+		reply.WorkID = ""
 	}
 	r.mu.Unlock()
 	select {

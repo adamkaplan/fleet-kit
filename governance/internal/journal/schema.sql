@@ -1,3 +1,8 @@
+CREATE TABLE IF NOT EXISTS governance_approvals (
+  approval_key text PRIMARY KEY, principal_id text NOT NULL, approver_id text NOT NULL,
+  assessor_id text NOT NULL, plan_digest text NOT NULL, expires_epoch_s bigint NOT NULL,
+  grant_version bigint NOT NULL, revoked boolean NOT NULL
+);
 CREATE TABLE IF NOT EXISTS governance_claims (
   item_key text PRIMARY KEY, item_id text NOT NULL, plan_digest text NOT NULL,
   graph_revision bigint NOT NULL, holder_id text NOT NULL, holder_gen bigint NOT NULL,
