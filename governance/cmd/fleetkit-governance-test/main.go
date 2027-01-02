@@ -33,8 +33,12 @@ func run() error {
 	kernelPath := os.Getenv("GOVERNANCE_TEST_KERNEL")
 	recipient := os.Getenv("GOVERNANCE_TEST_RECIPIENT_SOCKET")
 	namespace := os.Getenv("GOVERNANCE_TEST_NAMESPACE")
-	if dsn == "" || kernelPath == "" || recipient == "" || namespace == "" {
-		return fmt.Errorf("test service inputs are required")
+	eventsPath := os.Getenv("GOVERNANCE_TEST_EVENTS_FILE")
+	if dsn == "" || kernelPath == "" || recipient == "" || namespace == "" || eventsPath == "" {
+		return fmt.Errorf("test service inputs and GOVERNANCE_TEST_EVENTS_FILE are required")
+	}
+	if _, err := (testEventSource{path: eventsPath}).read(); err != nil {
+		return fmt.Errorf("read test event source: %w", err)
 	}
 	opts := service.Options{KernelPath: kernelPath, DatabaseURL: dsn, Namespace: namespace, ApprovalPlanDigest: "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", MandateID: "mandate-1", GrantVersion: 1, GraphRevision: 1, AuthorityID: "authority-1", KnownAuthorities: []string{"authority-1"}, ApproverID: "approver-1", AssessorID: "assessor-1", PermissionExpiry: 2000, NowEpochS: 1000, RecipientSocket: recipient, PermissionWithdrawn: os.Getenv("GOVERNANCE_TEST_PERMISSION_WITHDRAWN") == "1", HolderID: "holder-8", HolderGeneration: 8, ActiveHolderID: "holder-8", ActiveHolderGeneration: 8, HolderAttested: true, HolderLeaseExpiresEpochS: 2000,
 		InitialBases: map[string]service.ResolvedBase{
@@ -56,7 +60,7 @@ func run() error {
 	hook := crashHook{point: os.Getenv("GOVERNANCE_TEST_CRASH_POINT"), marker: os.Getenv("GOVERNANCE_TEST_CRASH_MARKER")}
 	recipientFixture := &testRecipient{outbox: service.OutboxRecipient{Outbox: outbox}, hook: hook}
 	ctx := context.Background()
-	return service.Run(ctx, service.Config{Options: opts, Initiative: ini, MaxTicks: 60, PollInterval: 20 * time.Millisecond, DutyAggregate: "initiative-synthetic"}, service.Sources{Recipient: recipientFixture, Results: testResults{namespace: opts.Namespace, initiative: ini}, Events: testEventSource{path: os.Getenv("GOVERNANCE_TEST_EVENTS_FILE")}, CrashHook: hook})
+	return service.Run(ctx, service.Config{Options: opts, Initiative: ini, MaxTicks: 60, PollInterval: 20 * time.Millisecond, DutyAggregate: "initiative-synthetic"}, service.Sources{Recipient: recipientFixture, Results: testResults{namespace: opts.Namespace, initiative: ini}, Events: testEventSource{path: eventsPath}, CrashHook: hook})
 }
 
 type testRecipient struct {
@@ -70,12 +74,12 @@ func (r *testRecipient) SetRecheck(check func(context.Context, journal.Order, st
 func (r *testRecipient) SetJournal(store *journal.Store) { r.outbox.SetJournal(store) }
 func (r *testRecipient) Deliver(ctx context.Context, order journal.Order) (string, error) {
 	if order.SubmissionState == "saved" {
-		r.hook.Reach("after_order_saved_before_recipient_contact")
+		r.hook.Reach("after_order_saved_before_recipient_contact", nil)
 		if r.hook.point == "after_transport_queued_before_recipient_send" {
 			if err := r.outbox.Outbox.Store.SetOrderState(ctx, order.IdempotencyKey, "transport_queued", ""); err != nil {
 				return "", err
 			}
-			r.hook.Reach("after_transport_queued_before_recipient_send")
+			r.hook.Reach("after_transport_queued_before_recipient_send", nil)
 		}
 	}
 	return r.outbox.Deliver(ctx, order)
@@ -83,10 +87,7 @@ func (r *testRecipient) Deliver(ctx context.Context, order journal.Order) (strin
 
 type testEventSource struct{ path string }
 
-func (s testEventSource) Events(_ context.Context, _ service.Initiative) ([]service.DecisionEvent, error) {
-	if s.path == "" {
-		return nil, nil
-	}
+func (s testEventSource) read() ([]service.DecisionEvent, error) {
 	raw, err := os.ReadFile(s.path)
 	if err != nil {
 		return nil, err
@@ -96,6 +97,9 @@ func (s testEventSource) Events(_ context.Context, _ service.Initiative) ([]serv
 		return nil, err
 	}
 	return events, nil
+}
+func (s testEventSource) Events(_ context.Context, _ service.Initiative) ([]service.DecisionEvent, error) {
+	return s.read()
 }
 
 type testResults struct {
@@ -186,7 +190,7 @@ func evidenceFor(id string, ini service.Initiative, order journal.Order, result 
 
 type crashHook struct{ point, marker string }
 
-func (h crashHook) Reach(point string) {
+func (h crashHook) Reach(point string, _ *service.Loop) {
 	if h.point != point {
 		return
 	}

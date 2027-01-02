@@ -28,6 +28,7 @@ type recipientCall struct {
 
 type recipientReply struct {
 	Known       bool   `json:"known"`
+	Received    bool   `json:"received,omitempty"`
 	WorkID      string `json:"work_id,omitempty"`
 	LookupState string `json:"lookup_state,omitempty"`
 }
@@ -39,6 +40,7 @@ type countingRecipient struct {
 	unknown          atomic.Bool
 	emptyLookup      atomic.Bool
 	missingKnownWork atomic.Bool
+	missingReceived  atomic.Bool
 	dropSendAck      atomic.Bool
 	first            chan recipientCall
 	mu               sync.Mutex
@@ -127,6 +129,12 @@ func (r *countingRecipient) handle(conn net.Conn) {
 	}
 	if call.Kind == "lookup" && r.missingKnownWork.Load() {
 		reply.Known = true
+		reply.WorkID = ""
+	}
+	if r.missingReceived.Load() {
+		reply.Known = false
+		reply.Received = true
+		reply.LookupState = "admitted"
 		reply.WorkID = ""
 	}
 	r.mu.Unlock()
@@ -218,12 +226,17 @@ func requiredEnv(t *testing.T, name string) string {
 func startSyntheticProcess(t *testing.T, recipientPath, crashPoint string) *exec.Cmd {
 	t.Helper()
 	binary := requiredEnv(t, "GOVERNANCE_TEST_SERVICE_BINARY")
+	eventsPath := filepath.Join(t.TempDir(), "events.json")
+	if err := os.WriteFile(eventsPath, []byte(`[]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	cmd := exec.Command(binary, "run-test-scenario", "synthetic-abc")
 	cmd.Env = append(os.Environ(),
 		"GOVERNANCE_TEST_DATABASE_URL="+requiredEnv(t, "GOVERNANCE_TEST_DATABASE_URL"),
 		"GOVERNANCE_TEST_KERNEL="+requiredEnv(t, "GOVERNANCE_TEST_KERNEL"),
 		"GOVERNANCE_TEST_NAMESPACE="+t.Name(),
 		"GOVERNANCE_TEST_RECIPIENT_SOCKET="+recipientPath,
+		"GOVERNANCE_TEST_EVENTS_FILE="+eventsPath,
 		"GOVERNANCE_TEST_CRASH_POINT="+crashPoint,
 	)
 	cmd.Stdout = os.Stdout

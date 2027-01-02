@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"sync"
 	"time"
 
 	"example.com/acme-org/fleet-kit/governance/internal/delivery"
@@ -53,7 +55,7 @@ type EventSource interface {
 }
 
 // CrashHook is test-only. Production commands never construct or expose one.
-type CrashHook interface{ Reach(string) }
+type CrashHook interface{ Reach(string, *Loop) }
 
 type Config struct {
 	Options       Options
@@ -61,6 +63,7 @@ type Config struct {
 	MaxTicks      int // test-only bound; zero means production lifetime
 	PollInterval  time.Duration
 	DutyAggregate string
+	ErrorReporter func(error)
 }
 
 type Sources struct {
@@ -102,13 +105,16 @@ func Run(ctx context.Context, cfg Config, src Sources) error {
 	if src.Results == nil {
 		return errors.New("result source is required")
 	}
+	if src.Events == nil {
+		return errors.New("event source is required")
+	}
 	loop, err := NewLoopWithOptions(cfg.Options)
 	if err != nil {
 		return err
 	}
 	defer loop.Close()
 	if src.CrashHook != nil {
-		loop.SetCrashHookForTest(func(point string) { src.CrashHook.Reach(point) })
+		loop.SetCrashHookForTest(func(point string) { src.CrashHook.Reach(point, loop) })
 	}
 	if err := loop.Submit(ctx, cfg.Initiative); err != nil {
 		return err
@@ -122,6 +128,14 @@ func Run(ctx context.Context, cfg Config, src Sources) error {
 		return err
 	}
 	var last error
+	report := newErrorReporter(cfg.ErrorReporter)
+	observe := func(err error) {
+		if err == nil {
+			return
+		}
+		last = err
+		report(err)
+	}
 	for step := 0; cfg.MaxTicks <= 0 || step < cfg.MaxTicks; step++ {
 		if ctx.Err() != nil {
 			return nil
@@ -130,27 +144,22 @@ func Run(ctx context.Context, cfg Config, src Sources) error {
 		if ctx.Err() != nil {
 			return nil
 		}
-		if eventErr != nil {
-			last = errors.Join(last, eventErr)
-		}
-		if blocked {
-			if err := waitTick(ctx, cfg.PollInterval); err != nil {
-				return nil
+		observe(eventErr)
+		if len(blocked) == 0 {
+			if err := loop.RecoverClaims(ctx); err != nil {
+				observe(fmt.Errorf("claim recovery: %w", err))
 			}
-			continue
-		}
-		if err := loop.RecoverClaims(ctx); err != nil {
-			last = errors.Join(last, fmt.Errorf("claim recovery: %w", err))
-		}
-		if err := deliverPending(ctx, cfg, loop, store, src); err != nil {
-			last = errors.Join(last, err)
-		}
-		tick := loop.Tick(ctx)
-		if len(tick.Errors) != 0 {
-			last = errors.Join(last, errors.Join(tick.Errors...))
-		}
-		if err := deliverPending(ctx, cfg, loop, store, src); err != nil {
-			last = errors.Join(last, err)
+			observe(deliverPending(ctx, cfg, loop, store, src, false, nil))
+			tick := loop.Tick(ctx)
+			for _, err := range tick.Errors {
+				observe(err)
+			}
+			observe(deliverPending(ctx, cfg, loop, store, src, false, nil))
+		} else {
+			// A waiting/refused event fences side effects for its exact items,
+			// not durable result observation for already admitted work. Existing
+			// unrelated pending orders can continue.
+			observe(deliverPending(ctx, cfg, loop, store, src, false, blocked))
 		}
 		complete, err := loop.Complete(ctx)
 		if err != nil {
@@ -167,6 +176,39 @@ func Run(ctx context.Context, cfg Config, src Sources) error {
 		return fmt.Errorf("governance run did not complete: %w", last)
 	}
 	return errors.New("governance run did not complete")
+}
+
+func newErrorReporter(custom func(error)) func(error) {
+	if custom == nil {
+		custom = func(err error) { _, _ = fmt.Fprintln(os.Stderr, err) }
+	}
+	var mu sync.Mutex
+	seen := map[string]int64{}
+	return func(err error) {
+		bucket := time.Now().Unix() / 60
+		key := err.Error()
+		mu.Lock()
+		if seen[key] == bucket {
+			mu.Unlock()
+			return
+		}
+		// Keep a fixed-size sink even if a broken source emits changing signatures.
+		if len(seen) >= 64 {
+			for k := range seen {
+				delete(seen, k)
+				break
+			}
+		}
+		seen[key] = bucket
+		// Retain only the current and previous bucket to keep this sink bounded.
+		for k, b := range seen {
+			if b < bucket-1 {
+				delete(seen, k)
+			}
+		}
+		mu.Unlock()
+		custom(err)
+	}
 }
 
 func waitTick(ctx context.Context, interval time.Duration) error {
@@ -188,9 +230,9 @@ func waitTick(ctx context.Context, interval time.Duration) error {
 	}
 }
 
-func readEvents(ctx context.Context, cfg Config, loop *Loop, source EventSource) (bool, error) {
+func readEvents(ctx context.Context, cfg Config, loop *Loop, source EventSource) (map[string]bool, error) {
 	if source == nil {
-		return false, nil
+		return nil, errors.New("event source is required")
 	}
 	events, err := source.Events(ctx, cfg.Initiative)
 	if err != nil {
@@ -200,9 +242,13 @@ func readEvents(ctx context.Context, cfg Config, loop *Loop, source EventSource)
 				failures = append(failures, dutyErr)
 			}
 		}
-		return true, errors.Join(fmt.Errorf("read events: %w", err), errors.Join(failures...))
+		blocked := make(map[string]bool, len(cfg.Initiative.Items))
+		for _, item := range cfg.Initiative.Items {
+			blocked[item.ID] = true
+		}
+		return blocked, errors.Join(fmt.Errorf("read events: %w", err), errors.Join(failures...))
 	}
-	blocked := false
+	blocked := map[string]bool{}
 	for _, event := range events {
 		operationID := event.ItemID
 		for _, item := range cfg.Initiative.Items {
@@ -213,17 +259,20 @@ func readEvents(ctx context.Context, cfg Config, loop *Loop, source EventSource)
 		}
 		if event.InitiativeID != initiativeIdentity(cfg.Initiative) {
 			mismatch := fmt.Errorf("event %s belongs to initiative %q, want %q", event.EventID, event.InitiativeID, initiativeIdentity(cfg.Initiative))
-			return true, errors.Join(mismatch, loop.visibleDuty(ctx, operationID, "event_source_unknown", event.EventID))
+			blocked[event.ItemID] = true
+			return blocked, errors.Join(mismatch, loop.visibleDuty(ctx, operationID, "event_source_unknown", event.EventID))
 		}
 		decision, err := loop.ApplyEvent(ctx, event)
 		if err != nil {
 			if dutyErr := loop.visibleDuty(ctx, operationID, "event_source_unknown", event.EventID); dutyErr != nil {
-				return true, errors.Join(err, dutyErr)
+				blocked[event.ItemID] = true
+				return blocked, errors.Join(err, dutyErr)
 			}
-			return true, err
+			blocked[event.ItemID] = true
+			return blocked, err
 		}
 		if decision.Decision != "applied" && decision.Decision != "stored_answer" {
-			blocked = true
+			blocked[event.ItemID] = true
 		}
 	}
 	return blocked, nil
@@ -249,6 +298,9 @@ func validateRunConfig(cfg Config) error {
 	if cfg.Initiative.InitiativeID == "" || cfg.Initiative.Goal == "" || cfg.Initiative.Commission == "" || cfg.Initiative.Revision == "" || len(cfg.Initiative.Items) == 0 {
 		return errors.New("run configuration requires an exact saved initiative")
 	}
+	if cfg.MaxTicks == 0 && cfg.PollInterval <= 0 {
+		return errors.New("production run requires a positive poll interval")
+	}
 	return nil
 }
 
@@ -260,72 +312,93 @@ func initiativeItemKeys(cfg Config) []string {
 	return keys
 }
 
-func deliverPending(ctx context.Context, cfg Config, loop *Loop, store *journal.Store, src Sources) error {
+func deliverPending(ctx context.Context, cfg Config, loop *Loop, store *journal.Store, src Sources, resultsOnly bool, blocked map[string]bool) error {
 	orders, err := store.PendingOrders(ctx, initiativeItemKeys(cfg)...)
 	if err != nil {
 		return fmt.Errorf("read pending orders: %w", err)
 	}
 	var failures []error
 	for _, order := range orders {
+		if resultsOnly && order.SubmissionState != "admitted" {
+			continue
+		}
 		work := order.WorkID
 		if order.SubmissionState != "admitted" {
+			if resultsOnly || blocked[order.ItemID] {
+				continue
+			}
 			work, err = src.Recipient.Deliver(ctx, order)
 			if err != nil {
 				failures = append(failures, fmt.Errorf("deliver %s: %w", order.ItemID, err))
 				continue
 			}
 			if work == "" {
-				_ = loop.visibleDuty(ctx, order.OperationID, "reconcile_result", order.IdempotencyKey)
-				failures = append(failures, errors.New("admission omitted work id"))
+				dutyErr := loop.visibleDuty(ctx, order.OperationID, "reconcile_result", order.IdempotencyKey)
+				failures = append(failures, errors.Join(errors.New("admission omitted work id"), dutyErr))
 				continue
 			}
 		}
-		if err := readAndSaveResult(ctx, cfg, loop, store, src, order, work); err != nil {
+		if err := readAndSaveResult(ctx, cfg, loop, store, src, order, work, !blocked[order.ItemID]); err != nil {
 			failures = append(failures, err)
 		}
 	}
 	return errors.Join(failures...)
 }
 
-func readAndSaveResult(ctx context.Context, cfg Config, loop *Loop, store *journal.Store, src Sources, order journal.Order, work string) error {
+func readAndSaveResult(ctx context.Context, cfg Config, loop *Loop, store *journal.Store, src Sources, order journal.Order, work string, ack bool) error {
 	order.WorkID = work
 	record, err := src.Results.Result(ctx, order)
 	if err != nil {
-		_ = loop.visibleDuty(ctx, order.OperationID, "result_source_unknown", order.IdempotencyKey)
-		return fmt.Errorf("result %s: %w", order.ItemID, err)
+		dutyErr := loop.visibleDuty(ctx, order.OperationID, "result_source_unknown", order.IdempotencyKey)
+		return errors.Join(fmt.Errorf("result %s: %w", order.ItemID, err), dutyErr)
 	}
 	if record.State == ResultStateRunning {
 		return nil
 	}
 	if record.State != "" && record.State != ResultStateResult {
-		_ = loop.visibleDuty(ctx, order.OperationID, "result_source_unknown", order.IdempotencyKey)
-		return fmt.Errorf("result %s has unknown state %q", order.ItemID, record.State)
+		dutyErr := loop.visibleDuty(ctx, order.OperationID, "result_source_unknown", order.IdempotencyKey)
+		return errors.Join(fmt.Errorf("result %s has unknown state %q", order.ItemID, record.State), dutyErr)
 	}
 	if record.Result.OperationID != order.OperationID || record.Result.ItemID != order.ItemID || record.Result.WorkID == "" || record.Result.WorkID != work {
-		_ = loop.visibleDuty(ctx, order.OperationID, "result_source_mismatch", order.IdempotencyKey)
-		return fmt.Errorf("result %s identity mismatch", order.ItemID)
+		dutyErr := loop.visibleDuty(ctx, order.OperationID, "result_source_mismatch", order.IdempotencyKey)
+		return errors.Join(fmt.Errorf("result %s identity mismatch", order.ItemID), dutyErr)
 	}
 	switch record.Result.EndState {
 	case "done", "failed", "cancelled", "indeterminate":
 	default:
-		_ = loop.visibleDuty(ctx, order.OperationID, "result_source_mismatch", order.IdempotencyKey)
-		return fmt.Errorf("result %s has unknown ending %q", order.ItemID, record.Result.EndState)
+		dutyErr := loop.visibleDuty(ctx, order.OperationID, "result_source_mismatch", order.IdempotencyKey)
+		return errors.Join(fmt.Errorf("result %s has unknown ending %q", order.ItemID, record.Result.EndState), dutyErr)
 	}
 	if srcIsNotExactInitiative(cfg, order) {
 		return fmt.Errorf("result %s order is outside the saved initiative", order.ItemID)
 	}
 	if src.CrashHook != nil {
-		src.CrashHook.Reach("before_result_saved")
+		src.CrashHook.Reach("before_result_saved", loop)
 	}
 	if _, err := store.SaveResult(ctx, record.Result); err != nil {
 		return err
 	}
-	_ = store.RecordResultSaveEvent(ctx, cfg.DutyAggregate, order.ItemID, record.Result.ReceiptID)
-	if src.CrashHook != nil {
-		src.CrashHook.Reach("after_result_saved_before_ack")
+	if err := store.RecordResultSaveEvent(ctx, cfg.DutyAggregate, order.ItemID, record.Result.ReceiptID); err != nil {
+		return fmt.Errorf("record result save event %s: %w", order.ItemID, err)
 	}
-	if err := loop.RecordAck(ctx, cfg.DutyAggregate, order.ItemID, record.Result.ReceiptID); err != nil {
-		return err
+	if src.CrashHook != nil {
+		src.CrashHook.Reach("after_result_saved_before_ack", loop)
+	}
+	if record.Result.EndState == "failed" || record.Result.EndState == "cancelled" {
+		stable := order.IdempotencyKey + "::" + order.OperationID + "::" + record.Result.EndState + "::" + record.Result.ResultID + "::" + record.Result.ReceiptID
+		if err := loop.visibleDuty(ctx, order.OperationID, "result_"+record.Result.EndState, stable); err != nil {
+			return fmt.Errorf("record %s visible duty: %w", record.Result.EndState, err)
+		}
+	}
+	if ack {
+		if err := loop.RecordAck(ctx, cfg.DutyAggregate, order.ItemID, record.Result.ReceiptID); err != nil {
+			dutyErr := loop.visibleDuty(ctx, order.OperationID, "reconcile_ack", order.IdempotencyKey+"::"+record.Result.ReceiptID)
+			return errors.Join(fmt.Errorf("record ack %s: %w", order.ItemID, err), dutyErr)
+		}
+	} else {
+		if err := loop.visibleDuty(ctx, order.OperationID, "event_blocked", order.IdempotencyKey+"::"+record.Result.ReceiptID); err != nil {
+			return fmt.Errorf("record event-blocked duty %s: %w", order.ItemID, err)
+		}
 	}
 	applyResult(loop, record)
 	return nil

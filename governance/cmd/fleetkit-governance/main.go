@@ -40,11 +40,14 @@ func (f fileResults) Result(_ context.Context, order journal.Order) (service.Res
 		return service.ResultRecord{}, err
 	}
 	for _, record := range records {
+		if record.State == service.ResultStateRunning && (record.ItemID == order.ItemID || record.Result.ItemID == order.ItemID) {
+			return record, nil
+		}
 		if record.Result.OperationID == order.OperationID && record.Result.ItemID == order.ItemID && (order.WorkID == "" || record.Result.WorkID == order.WorkID) {
 			return record, nil
 		}
 	}
-	return service.ResultRecord{}, fmt.Errorf("no saved terminal result for %s", order.ItemID)
+	return service.ResultRecord{State: service.ResultStateRunning, ItemID: order.ItemID}, nil
 }
 func (f fileResults) Rehydrate(_ context.Context, saved journal.Result) (service.ResultRecord, error) {
 	records, err := f.read()
@@ -76,8 +79,9 @@ func run() error {
 	kernelPath := os.Getenv("GOVERNANCE_KERNEL")
 	databaseURL := os.Getenv("GOVERNANCE_DATABASE_URL")
 	recipientSocket := os.Getenv("GOVERNANCE_RECIPIENT_SOCKET")
-	if statePath == "" || resultsPath == "" || kernelPath == "" || databaseURL == "" || recipientSocket == "" {
-		return errors.New("production run requires GOVERNANCE_STATE_FILE, GOVERNANCE_RESULTS_FILE, GOVERNANCE_KERNEL, GOVERNANCE_DATABASE_URL and GOVERNANCE_RECIPIENT_SOCKET")
+	eventsPath := os.Getenv("GOVERNANCE_EVENTS_FILE")
+	if statePath == "" || resultsPath == "" || eventsPath == "" || kernelPath == "" || databaseURL == "" || recipientSocket == "" {
+		return errors.New("production run requires GOVERNANCE_STATE_FILE, GOVERNANCE_RESULTS_FILE, GOVERNANCE_EVENTS_FILE, GOVERNANCE_KERNEL, GOVERNANCE_DATABASE_URL and GOVERNANCE_RECIPIENT_SOCKET")
 	}
 	var saved savedRunConfig
 	if err := readJSON(statePath, &saved); err != nil {
@@ -97,8 +101,11 @@ func run() error {
 	if saved.DutyAggregate == "" {
 		return errors.New("saved state is missing duty aggregate")
 	}
-	if saved.PollSeconds < 0 {
-		return errors.New("saved state has invalid poll interval")
+	if saved.PollSeconds < 1 {
+		return errors.New("saved state poll_seconds must be at least 1")
+	}
+	if _, err := (fileEvents{path: eventsPath}).read(); err != nil {
+		return fmt.Errorf("read event source: %w", err)
 	}
 	outbox := &delivery.Outbox{Timeout: 10 * time.Second, Namespace: saved.Options.Namespace, DutyOwner: "governance-service", RecipientSocket: recipientSocket}
 	// The journal owned by Run is also required for the outbox. It is supplied
@@ -106,20 +113,20 @@ func run() error {
 	recipient := &configuredRecipient{outbox: outbox, socket: recipientSocket}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	return service.Run(ctx, service.Config{Options: saved.Options, Initiative: saved.Initiative, PollInterval: time.Duration(saved.PollSeconds) * time.Second, DutyAggregate: saved.DutyAggregate}, service.Sources{Recipient: recipient, Results: fileResults{path: resultsPath}, Events: fileEvents{path: os.Getenv("GOVERNANCE_EVENTS_FILE")}})
+	return service.Run(ctx, service.Config{Options: saved.Options, Initiative: saved.Initiative, PollInterval: time.Duration(saved.PollSeconds) * time.Second, DutyAggregate: saved.DutyAggregate}, service.Sources{Recipient: recipient, Results: fileResults{path: resultsPath}, Events: fileEvents{path: eventsPath}})
 }
 
 type fileEvents struct{ path string }
 
-func (f fileEvents) Events(_ context.Context, initiative service.Initiative) ([]service.DecisionEvent, error) {
-	if f.path == "" {
-		return nil, nil
-	}
+func (f fileEvents) read() ([]service.DecisionEvent, error) {
 	var events []service.DecisionEvent
 	if err := readJSON(f.path, &events); err != nil {
 		return nil, err
 	}
 	return events, nil
+}
+func (f fileEvents) Events(_ context.Context, _ service.Initiative) ([]service.DecisionEvent, error) {
+	return f.read()
 }
 
 type configuredRecipient struct {

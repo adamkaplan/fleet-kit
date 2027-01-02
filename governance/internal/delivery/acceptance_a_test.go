@@ -13,12 +13,17 @@ import (
 
 func startAcceptanceProcess(t *testing.T, recipient, namespace, crashPoint string, withdrawn bool) *exec.Cmd {
 	t.Helper()
+	eventsPath := t.TempDir() + "/events.json"
+	if err := os.WriteFile(eventsPath, []byte(`[]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	cmd := exec.Command(requiredEnv(t, "GOVERNANCE_TEST_SERVICE_BINARY"), "run-test-scenario", "synthetic-abc")
 	cmd.Env = append(os.Environ(),
 		"GOVERNANCE_TEST_DATABASE_URL="+requiredEnv(t, "GOVERNANCE_TEST_DATABASE_URL"),
 		"GOVERNANCE_TEST_KERNEL="+requiredEnv(t, "GOVERNANCE_TEST_KERNEL"),
 		"GOVERNANCE_TEST_NAMESPACE="+namespace,
 		"GOVERNANCE_TEST_RECIPIENT_SOCKET="+recipient,
+		"GOVERNANCE_TEST_EVENTS_FILE="+eventsPath,
 		"GOVERNANCE_TEST_CRASH_POINT="+crashPoint,
 	)
 	if withdrawn {
