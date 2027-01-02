@@ -20,7 +20,7 @@ func TestAdditionalGovernanceVectorsThroughGoCaller(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer client.Close()
-	for _, name := range []string{"governance-completion-vectors-v3.json", "governance-step1b-v6-vectors.json"} {
+	for _, name := range []string{"governance-completion-vectors-v3.json", "governance-step1b-v6-vectors.json", "governance-ack-vectors.json"} {
 		raw, err := os.ReadFile(filepath.Join("..", "..", "..", "fsm", "generic-exec-kernel", name))
 		if err != nil {
 			t.Fatal(err)

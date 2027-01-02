@@ -737,6 +737,51 @@ theorem counterexample_B_reported_result_and_own_proof_are_both_saved :
       cancelled.terminalState = "cancelled" ∧ indeterminate.terminalState = "indeterminate" :=
   ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
+def ackAuthorityA : AckAuthorityInput := {
+  holder := holder8
+  activeHolder := active8
+  nowEpochS := 1000
+  expectedOperationId := "operation-A"
+  expectedItemId := "A"
+  expectedSpecSha256 := itemA.specSha256
+  claimItemKey := "item-A"
+  claimItemId := "A"
+  claimOperationId := "operation-A"
+  claimHolderId := holder8.holderId
+  claimHolderGen := holder8.generation
+  orderIdempotencyKey := "item-A"
+  orderItemKey := "item-A"
+  orderItemId := "A"
+  orderOperationId := "operation-A"
+  orderSpecSha256 := itemA.specSha256
+  orderWorkId := "work-A"
+  orderSubmissionState := .admitted
+  receiptId := "receipt-A"
+  resultOperationId := "operation-A"
+  resultItemId := "A"
+  resultWorkId := "work-A"
+  resultId := "result-A"
+  resultDigest := savedResultA.resultDigest
+  endState := .done
+}
+
+theorem ack_authority_uses_only_exact_saved_facts :
+    let exact := decideAckAuthority ackAuthorityA
+    let takeover := decideAckAuthority { ackAuthorityA with
+      holder := { holder8 with holderId := "holder-9", generation := 9 }
+      activeHolder := { active8 with holderId := "holder-9", generation := 9 }
+    }
+    let foreign := decideAckAuthority { ackAuthorityA with claimHolderId := "holder-other" }
+    let future := decideAckAuthority { ackAuthorityA with claimHolderGen := 9 }
+    let missing := decideAckAuthority { ackAuthorityA with receiptId := "" }
+    let mismatch := decideAckAuthority { ackAuthorityA with orderWorkId := "work-other" }
+    let unknown := decideAckAuthority { ackAuthorityA with endState := .unknown }
+    exact.allowAck = true ∧ takeover.allowAck = true ∧
+      foreign.errorCode = "holder_generation_stale" ∧ future.errorCode = "holder_generation_stale" ∧
+      missing.errorCode = "missing_saved_record" ∧ mismatch.errorCode = "receipt_binding_mismatch" ∧
+      unknown.errorCode = "result_end_state_unknown" :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
 theorem result_terminal_vocabulary_is_closed :
     resultEndIsTerminal .done = true ∧ resultEndIsTerminal .failed = true ∧
     resultEndIsTerminal .cancelled = true ∧ resultEndIsTerminal .indeterminate = true ∧

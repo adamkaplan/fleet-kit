@@ -11,35 +11,6 @@ CREATE TABLE IF NOT EXISTS governance_holder_state (
   active_holder_id text NOT NULL, active_generation bigint NOT NULL,
   expected_revision bigint NOT NULL DEFAULT 0
 );
-ALTER TABLE governance_holder_state ADD COLUMN IF NOT EXISTS expected_revision bigint NOT NULL DEFAULT 0;
-DO $lease$ BEGIN
-  IF EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conrelid='governance_holder_state'::regclass AND c.contype='p'
-      AND pg_get_constraintdef(c.oid) <> 'PRIMARY KEY (namespace)') THEN
-    IF EXISTS (
-      SELECT 1 FROM governance_holder_state
-      GROUP BY namespace
-      HAVING count(DISTINCT (holder_id,generation,attested,lease_expires_epoch_s,active_holder_id,active_generation)) > 1
-    ) THEN
-      RAISE EXCEPTION 'holder_lease_migration_conflict' USING ERRCODE='P0001';
-    END IF;
-    UPDATE governance_holder_state target
-      SET expected_revision=authority.max_revision
-      FROM (
-        SELECT namespace,max(expected_revision) AS max_revision
-        FROM governance_holder_state GROUP BY namespace
-      ) authority
-      WHERE target.namespace=authority.namespace;
-    DELETE FROM governance_holder_state target USING (
-      SELECT ctid, row_number() OVER (PARTITION BY namespace ORDER BY expected_revision DESC,ctid) AS rank
-      FROM governance_holder_state
-    ) ranked WHERE target.ctid=ranked.ctid AND ranked.rank>1;
-    ALTER TABLE governance_holder_state DROP CONSTRAINT governance_holder_state_pkey;
-    ALTER TABLE governance_holder_state ADD PRIMARY KEY(namespace);
-  END IF;
-END $lease$;
-ALTER TABLE governance_holder_state DROP COLUMN IF EXISTS initiative_id;
-ALTER TABLE governance_holder_state DROP COLUMN IF EXISTS plan_digest;
-ALTER TABLE governance_holder_state DROP COLUMN IF EXISTS graph_revision;
 CREATE TABLE IF NOT EXISTS governance_mandates (
   mandate_id text PRIMARY KEY, grant_version bigint NOT NULL, mandate jsonb NOT NULL,
   saved_at timestamptz NOT NULL DEFAULT clock_timestamp()
@@ -88,29 +59,6 @@ CREATE TABLE IF NOT EXISTS governance_receipt_acks (
   result_saved_at timestamptz NOT NULL, acked_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   PRIMARY KEY (aggregate_id, item_id, receipt_id)
 );
--- A clean test schema uses the receipt-scoped key above.  Open also repairs an
--- older bootstrap of this otherwise additive schema without making any claim
--- about deployed data.
-DO $acks$
-BEGIN
-  IF EXISTS (
-    SELECT 1
-    FROM pg_constraint c
-    WHERE c.conrelid = 'governance_receipt_acks'::regclass
-      AND c.contype = 'p'
-      AND pg_get_constraintdef(c.oid) <> 'PRIMARY KEY (aggregate_id, item_id, receipt_id)'
-  ) THEN
-    ALTER TABLE governance_receipt_acks DROP CONSTRAINT governance_receipt_acks_pkey;
-  END IF;
-  IF NOT EXISTS (
-    SELECT 1 FROM pg_constraint
-    WHERE conrelid = 'governance_receipt_acks'::regclass AND contype = 'p'
-  ) THEN
-    ALTER TABLE governance_receipt_acks ADD CONSTRAINT governance_receipt_acks_pkey
-      PRIMARY KEY (aggregate_id, item_id, receipt_id);
-  END IF;
-END
-$acks$;
 CREATE TABLE IF NOT EXISTS governance_result_saves (
   id bigserial PRIMARY KEY, aggregate_id text NOT NULL, item_id text NOT NULL,
   receipt_id text NOT NULL, saved_at timestamptz NOT NULL DEFAULT clock_timestamp()
@@ -197,4 +145,36 @@ CREATE INDEX IF NOT EXISTS governance_stream_events_pending
 CREATE INDEX IF NOT EXISTS governance_operations_identity
   ON governance_operations(stream_key, operation_assignment, operation_item, item_revision,
                            role, running_number);
+
+-- Governance has no deployed lease/receipt schema to migrate.  Existing
+-- authority tables must already be byte-for-byte compatible with this fresh
+-- shape.  Every check is in the schema transaction, so a mismatch also rolls
+-- back any earlier fresh-table DDL from this Open invocation.
+DO $shape$
+DECLARE
+  holder_columns text[];
+  ack_columns text[];
+  holder_pk text;
+  ack_pk text;
+BEGIN
+  SELECT array_agg(a.attname || ':' || pg_catalog.format_type(a.atttypid, a.atttypmod) || ':' || (NOT a.attnotnull)::text || ':' || COALESCE(pg_get_expr(d.adbin,d.adrelid),'') ORDER BY a.attnum)
+    INTO holder_columns
+    FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
+    WHERE a.attrelid='governance_holder_state'::regclass AND a.attnum > 0 AND NOT a.attisdropped;
+  SELECT array_agg(a.attname || ':' || pg_catalog.format_type(a.atttypid, a.atttypmod) || ':' || (NOT a.attnotnull)::text || ':' || COALESCE(pg_get_expr(d.adbin,d.adrelid),'') ORDER BY a.attnum)
+    INTO ack_columns
+    FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
+    WHERE a.attrelid='governance_receipt_acks'::regclass AND a.attnum > 0 AND NOT a.attisdropped;
+  SELECT pg_get_constraintdef(oid) INTO holder_pk FROM pg_constraint
+    WHERE conrelid='governance_holder_state'::regclass AND contype='p';
+  SELECT pg_get_constraintdef(oid) INTO ack_pk FROM pg_constraint
+    WHERE conrelid='governance_receipt_acks'::regclass AND contype='p';
+  IF holder_columns <> ARRAY['namespace:text:false:','holder_id:text:false:','generation:bigint:false:','attested:boolean:false:','lease_expires_epoch_s:bigint:false:','active_holder_id:text:false:','active_generation:bigint:false:','expected_revision:bigint:false:0']
+      OR holder_pk <> 'PRIMARY KEY (namespace)'
+      OR ack_columns <> ARRAY['aggregate_id:text:false:','item_id:text:false:','receipt_id:text:false:','result_saved_at:timestamp with time zone:false:','acked_at:timestamp with time zone:false:clock_timestamp()']
+      OR ack_pk <> 'PRIMARY KEY (aggregate_id, item_id, receipt_id)' THEN
+    RAISE EXCEPTION 'governance_schema_shape_mismatch' USING ERRCODE='P0001';
+  END IF;
+END
+$shape$;
 COMMIT;

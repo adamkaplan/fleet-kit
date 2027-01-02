@@ -892,18 +892,21 @@ private def parseProofKind : String → Except String ProofKind
   | other => throw s!"invalid proof kind: {other}"
 
 private def parseOperationFact (j : Json) : Except String OperationFact := do
-  let reportedEnd := (j.getObjValAs? String "end_state").toOption.getD ""
-  let state ← match reportedEnd with
-    | "" => match ← j.getObjValAs? String "state" with
-      | "active" => pure OperationState.active
-      | "succeeded" => pure OperationState.succeeded
-      | "failed" => pure OperationState.failed
-      | "cancelled" => pure OperationState.cancelled
-      | other => throw s!"invalid operation state: {other}"
+  let hasEnd := (j.getObjVal? "end_state").isOk
+  let reportedEnd ← if hasEnd then j.getObjValAs? String "end_state" else pure ""
+  let state ← if hasEnd then
+    match reportedEnd with
     | "done" => pure OperationState.succeeded
     | "failed" | "indeterminate" => pure OperationState.failed
     | "cancelled" => pure OperationState.cancelled
-    | other => throw s!"invalid result ending: {other}"
+    | "" => throw "result ending is missing"
+    | other => throw s!"unknown result ending: {other}"
+  else match ← j.getObjValAs? String "state" with
+    | "active" => pure OperationState.active
+    | "succeeded" => pure OperationState.succeeded
+    | "failed" => pure OperationState.failed
+    | "cancelled" => pure OperationState.cancelled
+    | other => throw s!"invalid operation state: {other}"
   let outcome ← if reportedEnd == "failed" || reportedEnd == "indeterminate" then
       pure (Outcome.blocked .runFailed "recorded terminal result" [])
     else if reportedEnd == "cancelled" then
@@ -1434,6 +1437,42 @@ private def handleGovStepResultAck (p : Json) : Except String Json := do
     ("error_code", Json.str dec.errorCode)
   ])
 
+private def handleGovStepAckAuthority (p : Json) : Except String Json := do
+  let claim ← p.getObjVal? "claim"
+  let order ← p.getObjVal? "order"
+  let result ← p.getObjVal? "result"
+  let dec := decideAckAuthority {
+    holder := ← parseHolderState (← p.getObjVal? "holder")
+    activeHolder := ← parseActiveHolder (← p.getObjVal? "active_holder")
+    nowEpochS := ← p.getObjValAs? Nat "now_epoch_s"
+    expectedOperationId := ← p.getObjValAs? String "operation_id"
+    expectedItemId := ← p.getObjValAs? String "item_id"
+    expectedSpecSha256 := ← p.getObjValAs? String "spec_sha256"
+    claimItemKey := ← claim.getObjValAs? String "item_key"
+    claimItemId := ← claim.getObjValAs? String "item_id"
+    claimOperationId := ← claim.getObjValAs? String "operation_id"
+    claimHolderId := ← claim.getObjValAs? String "holder_id"
+    claimHolderGen := ← claim.getObjValAs? Nat "holder_gen"
+    orderIdempotencyKey := ← order.getObjValAs? String "idempotency_key"
+    orderItemKey := ← order.getObjValAs? String "item_key"
+    orderItemId := ← order.getObjValAs? String "item_id"
+    orderOperationId := ← order.getObjValAs? String "operation_id"
+    orderSpecSha256 := ← order.getObjValAs? String "spec_sha256"
+    orderWorkId := ← order.getObjValAs? String "work_id"
+    orderSubmissionState := ← parseSubmissionState (← order.getObjValAs? String "submission_state")
+    receiptId := ← result.getObjValAs? String "receipt_id"
+    resultOperationId := ← result.getObjValAs? String "operation_id"
+    resultItemId := ← result.getObjValAs? String "item_id"
+    resultWorkId := ← result.getObjValAs? String "work_id"
+    resultId := ← result.getObjValAs? String "result_id"
+    resultDigest := ← result.getObjValAs? String "result_digest"
+    endState := parseResultEndState (← result.getObjValAs? String "end_state")
+  }
+  pure (Json.mkObj [
+    ("allow_ack", Json.bool dec.allowAck),
+    ("error_code", Json.str dec.errorCode)
+  ])
+
 private def handleGovCompletionStep (operation : String) (p : Json) : Except String Json := do
   match operation with
   | "settle" =>
@@ -1618,6 +1657,7 @@ private def dispatchMethod (method : String) (params : Json) : Except String Jso
   else if method == "gov.step_dispatch" then handleGovStepDispatch params
   else if method == "gov.result_terminal" then handleGovResultTerminal params
   else if method == "gov.step_result_ack" then handleGovStepResultAck params
+  else if method == "gov.step_ack_authority" then handleGovStepAckAuthority params
   else if method == "gov.step_duties" then handleGovStepDuties params
   else if method == "gov.step_event" then handleGovStepEvent params
   else if method == "gov.step_settle" then handleGovCompletionStep "settle" params
@@ -1652,7 +1692,7 @@ private def handleLine (line : String) : Json × Bool :=
                   method == "gov.validate_graph" || method == "gov.ready_and_choose" ||
                   method == "gov.step_claim" || method == "gov.step_dispatch" ||
                   method == "gov.result_terminal" || method == "gov.step_result_ack" ||
-                  method == "gov.step_duties" ||
+                  method == "gov.step_ack_authority" || method == "gov.step_duties" ||
                   method == "gov.step_event" ||
                   method == "gov.step_settle" || method == "gov.step_retry" ||
                   method == "gov.step_disposition" || method == "gov.step_block" ||

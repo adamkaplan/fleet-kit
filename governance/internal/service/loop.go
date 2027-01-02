@@ -18,11 +18,11 @@ import (
 )
 
 var ErrKernelUnavailable = errors.New("governance kernel unavailable")
-var ErrApprovalRequired = errors.New("saved approval is unavailable or changed")
-var ErrMissingSavedRecord = errors.New("required saved record is unavailable")
-var ErrHolderLeaseMissing = errors.New("holder_lease_missing")
-var ErrHolderLeaseExpired = errors.New("holder_lease_expired")
-var ErrHolderGenerationStale = errors.New("holder_generation_stale")
+var ErrApprovalRequired = codeError("approval_required")
+var ErrMissingSavedRecord = codeError("missing_saved_record")
+var ErrHolderLeaseMissing = codeError("holder_lease_missing")
+var ErrHolderLeaseExpired = codeError("holder_lease_expired")
+var ErrHolderGenerationStale = codeError("holder_generation_stale")
 
 // CodedError keeps policy/kernel error names exact and machine-checkable.
 type CodedError struct{ Code string }
@@ -648,14 +648,17 @@ func (l *Loop) AuthorizeOrder(ctx context.Context, order journal.Order, lastLook
 	}
 	claim, err := l.store.ActiveClaim(ctx, order.ItemKey)
 	if err != nil {
-		return fmt.Errorf("read captured claim: %w", err)
+		if errors.Is(err, journal.ErrClaimNotFound) {
+			return ErrMissingSavedRecord
+		}
+		return delivery.PolicyUnknown("claim_read_failed", err)
 	}
 	if claim.OperationID == "" || claim.ResolvedBase == "" {
-		return errors.New("captured claim has no operation or resolved base")
+		return ErrMissingSavedRecord
 	}
 	var base map[string]any
 	if err := json.Unmarshal([]byte(claim.ResolvedBase), &base); err != nil {
-		return fmt.Errorf("decode captured base: %w", err)
+		return delivery.PolicyUnknown("claim_base_decode_failed", err)
 	}
 	item, found := l.item(order.ItemID)
 	if !found || item.OperationID != claim.OperationID || item.SpecSHA256 != order.SpecSHA256 || order.ItemKey != l.itemKey(item) || order.IdempotencyKey != l.itemKey(item) || order.PlanDigest != l.initiative.PlanDigest || order.GraphRevision != l.initiative.GraphRevision {
@@ -748,7 +751,7 @@ func (l *Loop) facts(ctx context.Context) ([]any, error) {
 			} else if r.OperationState == "" {
 				localBlock = "operation_state_unknown"
 			} else {
-				operationResults = append(operationResults, map[string]any{"key": operationView(x), "state": r.OperationState, "end_state": r.EndState, "work_id": r.WorkID, "result_id": r.ResultID, "result_digest": r.Digest, "outcome": "done", "outcome_kind": nil, "landed_commit": l.evidenceRevision(x.ID), "landing_destination": l.evidenceDestination(x.ID)})
+				operationResults = append(operationResults, map[string]any{"key": operationView(x), "state": r.OperationState, "end_state": r.EndState, "work_id": r.WorkID, "result_id": r.ResultID, "result_digest": r.Digest, "landed_commit": l.evidenceRevision(x.ID), "landing_destination": l.evidenceDestination(x.ID)})
 			}
 		}
 		if localBlock != "" {

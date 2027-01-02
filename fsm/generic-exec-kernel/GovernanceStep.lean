@@ -531,6 +531,74 @@ structure SavedResult where
   proofSatisfied : Bool
   deriving DecidableEq, Repr
 
+/-- The persisted-input-only ACK authority used by the production journal.
+    It intentionally contains no completion proof, receipt supervisor sequence,
+    disposition, or ACK event fields: those facts are not persisted by Step 2. -/
+structure AckAuthorityInput where
+  holder : HolderState
+  activeHolder : ActiveHolder
+  nowEpochS : Nat
+  expectedOperationId : String
+  expectedItemId : String
+  expectedSpecSha256 : String
+  claimItemKey : String
+  claimItemId : String
+  claimOperationId : String
+  claimHolderId : String
+  claimHolderGen : Nat
+  orderIdempotencyKey : String
+  orderItemKey : String
+  orderItemId : String
+  orderOperationId : String
+  orderSpecSha256 : String
+  orderWorkId : String
+  orderSubmissionState : SubmissionState
+  receiptId : String
+  resultOperationId : String
+  resultItemId : String
+  resultWorkId : String
+  resultId : String
+  resultDigest : String
+  endState : ResultEndState
+  deriving DecidableEq, Repr
+
+structure AckAuthorityDecision where
+  allowAck : Bool
+  errorCode : String
+  deriving DecidableEq, Repr
+
+def decideAckAuthority (inp : AckAuthorityInput) : AckAuthorityDecision :=
+  let missing := inp.expectedItemId.isEmpty || inp.expectedSpecSha256.isEmpty ||
+    inp.claimItemKey.isEmpty || inp.claimItemId.isEmpty || inp.claimHolderId.isEmpty ||
+    inp.expectedOperationId.isEmpty || inp.claimOperationId.isEmpty || inp.orderOperationId.isEmpty ||
+    inp.resultOperationId.isEmpty || inp.claimHolderGen == 0 || inp.orderIdempotencyKey.isEmpty || inp.orderItemKey.isEmpty ||
+    inp.orderItemId.isEmpty || inp.orderSpecSha256.isEmpty || inp.orderWorkId.isEmpty ||
+    inp.receiptId.isEmpty || inp.resultItemId.isEmpty || inp.resultWorkId.isEmpty ||
+    inp.resultId.isEmpty || inp.resultDigest.isEmpty
+  if missing then
+    { allowAck := false, errorCode := "missing_saved_record" }
+  else
+    match checkHolder inp.holder inp.activeHolder inp.nowEpochS with
+    | .error "holder_lease_expired" =>
+        { allowAck := false, errorCode := "holder_lease_expired" }
+    | .error _ =>
+        { allowAck := false, errorCode := "holder_generation_stale" }
+    | .ok () =>
+        let claimEligible := inp.claimHolderGen <= inp.holder.generation &&
+          (inp.claimHolderGen < inp.holder.generation || inp.claimHolderId == inp.holder.holderId)
+        if !claimEligible then
+          { allowAck := false, errorCode := "holder_generation_stale" }
+        else if inp.claimItemId != inp.expectedItemId || inp.claimOperationId != inp.expectedOperationId ||
+            inp.orderItemKey != inp.claimItemKey || inp.orderItemId != inp.expectedItemId ||
+            inp.orderOperationId != inp.expectedOperationId || inp.orderSpecSha256 != inp.expectedSpecSha256 ||
+            inp.orderSubmissionState != .admitted || inp.orderWorkId != inp.resultWorkId ||
+            inp.resultItemId != inp.expectedItemId || inp.resultOperationId != inp.expectedOperationId then
+          { allowAck := false, errorCode := "receipt_binding_mismatch" }
+        else if inp.endState == .unknown then
+          { allowAck := false, errorCode := "result_end_state_unknown" }
+        else
+          { allowAck := true, errorCode := "" }
+
 structure ResultAckInput where
   holder : HolderState
   activeHolder : ActiveHolder

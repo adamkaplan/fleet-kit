@@ -24,6 +24,7 @@ var (
 	ErrRevisionConflict         = errors.New("aggregate revision conflict")
 	ErrEventConflict            = errors.New("event identity or content conflict")
 	ErrOperationFailureConflict = errors.New("operation failure identity conflict")
+	ErrSchemaShapeMismatch      = errors.New("governance_schema_shape_mismatch")
 	ErrApprovalNotFound         = errors.New("saved approval not found")
 	ErrClaimNotFound            = errors.New("active claim not found")
 	ErrOrderNotFound            = errors.New("order not found")
@@ -37,6 +38,9 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 	}
 	s := &Store{dsn: dsn}
 	if _, err := s.psql(ctx, schema); err != nil {
+		if strings.Contains(err.Error(), ErrSchemaShapeMismatch.Error()) {
+			return nil, fmt.Errorf("%w: %v", ErrSchemaShapeMismatch, err)
+		}
 		return nil, fmt.Errorf("apply governance schema: %w", err)
 	}
 	return s, nil
@@ -537,20 +541,28 @@ func (s *Store) RecordAck(ctx context.Context, aggregate, item, receipt string) 
 }
 
 type AckAuthority struct {
-	ClaimHolderID, ResultReceiptID, OrderID string
-	ClaimHolderGen, LeaseExpiresEpochS      int64
-	ExpectedRevision                        int64
+	ClaimItemKey, ClaimItemID, ClaimOperationID, ClaimHolderID string
+	OrderID, OrderItemKey, OrderItemID, OrderOperationID       string
+	OrderSpecSHA256, OrderWorkID, OrderSubmissionState         string
+	ResultReceiptID, ResultOperationID, ResultItemID           string
+	ResultWorkID, ResultID, ResultDigest, ResultEndState       string
+	ClaimHolderGen, LeaseExpiresEpochS                         int64
+	ExpectedRevision                                           int64
 }
 
 // RecordAckUnderLease atomically compares the kernel-approved facts against the
 // locked namespace lease. now is an optional test seam (positive); production
 // passes zero and expiry is evaluated with PostgreSQL clock_timestamp after the lock.
 func (s *Store) RecordAckUnderLease(ctx context.Context, aggregate, itemKey, item, receipt, namespace, holder string, generation, activeGeneration, now int64, attested bool, approved ...AckAuthority) error {
-	if len(approved) != 1 || approved[0].ClaimHolderID == "" || approved[0].ClaimHolderGen < 1 || approved[0].ResultReceiptID != receipt || approved[0].OrderID == "" || approved[0].LeaseExpiresEpochS < 1 || approved[0].ExpectedRevision < 1 {
+	if len(approved) != 1 || approved[0].ClaimItemKey != itemKey || approved[0].ClaimItemID != item || approved[0].ClaimOperationID == "" || approved[0].ClaimHolderID == "" || approved[0].ClaimHolderGen < 1 ||
+		approved[0].OrderID == "" || approved[0].OrderItemKey != itemKey || approved[0].OrderItemID != item || approved[0].OrderOperationID != approved[0].ClaimOperationID ||
+		approved[0].OrderSpecSHA256 == "" || approved[0].OrderWorkID == "" || approved[0].OrderSubmissionState == "" || approved[0].ResultReceiptID != receipt ||
+		approved[0].ResultOperationID != approved[0].ClaimOperationID || approved[0].ResultItemID != item || approved[0].ResultWorkID == "" || approved[0].ResultID == "" || approved[0].ResultDigest == "" || approved[0].ResultEndState == "" ||
+		approved[0].LeaseExpiresEpochS < 1 || approved[0].ExpectedRevision < 1 {
 		return ErrHolderStateNotFound
 	}
 	a := approved[0]
-	clock := `extract(epoch FROM clock_timestamp())::bigint`
+	clock := `floor(extract(epoch FROM clock_timestamp())::numeric)::bigint`
 	if now > 0 {
 		clock = strconv.FormatInt(now, 10)
 	}
@@ -563,19 +575,26 @@ func (s *Store) RecordAckUnderLease(ctx context.Context, aggregate, itemKey, ite
  FOR UPDATE OF h
 ), exact_result AS (
  SELECT r.saved_at FROM locked_holder h
- JOIN governance_claims c ON c.holder_id=%s AND c.holder_gen=%d
+ JOIN governance_claims c ON c.item_key=%s AND c.item_id=%s AND c.operation_id=%s
+   AND c.holder_id=%s AND c.holder_gen=%d
  JOIN governance_orders o ON o.item_key=c.item_key AND o.idempotency_key=%s
+   AND o.item_id=%s AND o.operation_id=%s AND o.spec_sha256=%s
+   AND o.submission_state=%s AND o.work_id=%s
  JOIN governance_results r ON r.operation_id=o.operation_id AND r.item_id=o.item_id AND r.work_id=o.work_id
- WHERE h.lease_expires_epoch_s > %s AND c.item_key=%s AND c.item_id=r.item_id
-   AND c.operation_id=r.operation_id AND o.item_id=%s AND o.idempotency_key=%s
-   AND r.receipt_id=%s AND r.item_id=%s
+   AND r.receipt_id=%s AND r.operation_id=%s AND r.item_id=%s AND r.work_id=%s
+   AND r.result_id=%s AND r.digest=%s AND r.end_state=%s
+ WHERE h.lease_expires_epoch_s > %s
 ), saved AS (
  INSERT INTO governance_receipt_acks(aggregate_id,item_id,receipt_id,result_saved_at)
  SELECT %s,%s,%s,saved_at FROM exact_result
  ON CONFLICT (aggregate_id,item_id,receipt_id) DO NOTHING RETURNING 1
 )
 SELECT EXISTS(SELECT 1 FROM exact_result)`,
-		q(namespace), q(holder), generation, q(holder), activeGeneration, b(attested), a.LeaseExpiresEpochS, a.ExpectedRevision, q(a.ClaimHolderID), a.ClaimHolderGen, q(a.OrderID), clock, q(itemKey), q(item), q(a.OrderID), q(a.ResultReceiptID), q(item), q(aggregate), q(item), q(receipt))
+		q(namespace), q(holder), generation, q(holder), activeGeneration, b(attested), a.LeaseExpiresEpochS, a.ExpectedRevision,
+		q(itemKey), q(item), q(a.ClaimOperationID), q(a.ClaimHolderID), a.ClaimHolderGen,
+		q(a.OrderID), q(a.OrderItemID), q(a.OrderOperationID), q(a.OrderSpecSHA256), q(a.OrderSubmissionState), q(a.OrderWorkID),
+		q(a.ResultReceiptID), q(a.ResultOperationID), q(a.ResultItemID), q(a.ResultWorkID), q(a.ResultID), q(a.ResultDigest), q(a.ResultEndState), clock,
+		q(aggregate), q(item), q(receipt))
 	out, err := s.psql(ctx, sql)
 	if err != nil {
 		return err
