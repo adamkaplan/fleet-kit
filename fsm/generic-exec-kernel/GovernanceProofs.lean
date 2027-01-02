@@ -347,8 +347,16 @@ theorem different_typed_previous_failure_allows_next_repair :
       (some (failureYA 2)))).granted = true := rfl
 
 theorem earlier_failed_fact_cannot_be_omitted_from_history :
-    (decideClaim (retryClaimInput 3 [1, 2] [failureYA 2]
-      (some (failureYA 2)))).errorCode = "missing_failure_fact" := rfl
+    let d := decideClaim (retryClaimInput 3 [1, 2] [failureYA 2] (some (failureYA 2)))
+    d.errorCode = "missing_failure_fact" ∧ d.missingFailureRunningNumber = 1 :=
+  ⟨rfl, rfl⟩
+
+theorem missing_failure_check_covers_every_earlier_operation :
+    (missingFailureRunningNumber (retryClaimInput 4 [1, 2, 3]
+      [failureXA 1, failureYA 2, failureXA 3] (some (failureXA 3)))) = none ∧
+    (missingFailureRunningNumber (retryClaimInput 4 [1, 2, 3]
+      [failureXA 1, failureXA 3] (some (failureXA 3)))) = some 2 :=
+  ⟨rfl, rfl⟩
 
 example : (decideClaim (retryClaimInput 3 [1, 2] [failureXA 1, failureYA 2]
     (some (failureYA 2)))).granted = true := by rfl
@@ -767,5 +775,30 @@ def openAckDuty : Duty := {
 /-- Review point 5: close by duty id; sibling duties for the same operation survive. -/
 theorem counterexample_issue_05_open_duty_survives_same_operation_close :
     survivingOpenDuties [openDispatchDuty, openAckDuty] [openDispatchDuty.dutyId] = [openAckDuty] := rfl
+
+/-! ## Per-stream event ordering: the production transition never invents a gap event. -/
+
+def waitingChoice : AppliedStreamEvent :=
+  { sequence := 5, contentDigest := "choice-5", storedAnswer := "answer-5" }
+
+theorem B_gap_then_release_preserves_exact_answers :
+    let waiting := decideOrderedEvent 3 5 "choice-5" [] [] "answer-5"
+    let released := decideOrderedEvent 3 4 "withdraw-4" [] waiting.waitingEvents "answer-4"
+    waiting.decision = .waiting ∧ released.decision = .applied ∧ released.lastApplied = 5 ∧
+      released.appliedEvents = [
+        { sequence := 4, contentDigest := "withdraw-4", storedAnswer := "answer-4" }, waitingChoice] :=
+  ⟨rfl, rfl, rfl, rfl⟩
+
+theorem B_replay_and_conflict_are_exact :
+    let known := [{ sequence := 4, contentDigest := "withdraw-4", storedAnswer := "answer-4" }]
+    (decideOrderedEvent 4 4 "withdraw-4" known).storedAnswer = "answer-4" ∧
+      (decideOrderedEvent 4 4 "withdraw-4" known).decision = .storedAnswer ∧
+      (decideOrderedEvent 4 4 "other" known).errorCode = "event_conflict" :=
+  ⟨rfl, rfl, rfl⟩
+
+theorem B_stream_stays_stopped_at_permanent_gap :
+    let d := decideOrderedEvent 3 5 "choice-5" [] [] "answer-5"
+    d.decision = .waiting ∧ d.lastApplied = 3 ∧ d.nextSequence = 4 ∧
+      d.waitingEvents = [waitingChoice] := ⟨rfl, rfl, rfl, rfl⟩
 
 end GovernanceProofs
