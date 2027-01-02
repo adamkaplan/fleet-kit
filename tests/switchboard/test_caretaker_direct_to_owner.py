@@ -1173,6 +1173,18 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
         self.assertIn("CoS note.", snap)
         self.assertNotIn("FORGED_COS_BY_STRANGER", snap)
         self.assertNotIn("Worker msg", snap)
+        # Only fetch timestamp metadata is excluded from the approved snapshot revision.
+        snap_later = cf.build_issue_snapshot_brief(
+            "acme-org/widget-service", 247, "Fix widget timeout.\nDone when: zero flakes.", comments,
+            fetched_at="2026-12-30T04:00:00Z", owner_logins=["owner-login"], title="Fix widget timeout",
+        )
+        self.assertEqual(cf.issue_snapshot_brief_sha256(snap), cf.issue_snapshot_brief_sha256(snap_later))
+        snap_with_new_owner_comment = cf.build_issue_snapshot_brief(
+            "acme-org/widget-service", 247, "Fix widget timeout.\nDone when: zero flakes.",
+            comments + [{"id": 105, "user": {"login": "owner-login"}, "body": "Post-approval instruction.", "created_at": "2026-12-30T01:04:00Z"}],
+            fetched_at="2026-12-30T04:00:00Z", owner_logins=["owner-login"], title="Fix widget timeout",
+        )
+        self.assertNotEqual(cf.issue_snapshot_brief_sha256(snap), cf.issue_snapshot_brief_sha256(snap_with_new_owner_comment))
 
         # >65536 bytes must refuse visibly (no silent truncation)
         with self.assertRaises(self.cw.Refusal) as ctx_big:
