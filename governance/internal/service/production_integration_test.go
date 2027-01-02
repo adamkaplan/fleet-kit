@@ -51,7 +51,7 @@ func TestRunUsesExactProductionItemKeyEndToEnd(t *testing.T) {
 	if err != nil || len(results) != 1 {
 		t.Fatalf("results=%d err=%v", len(results), err)
 	}
-	acked, err := loop.Journal().AckCommittedAfterResult(context.Background(), cfg.DutyAggregate, "A")
+	acked, err := loop.Journal().AckCommittedAfterResult(context.Background(), cfg.DutyAggregate, "A", results[0].ReceiptID)
 	if err != nil || !acked {
 		t.Fatalf("exact ACK=%v err=%v", acked, err)
 	}
