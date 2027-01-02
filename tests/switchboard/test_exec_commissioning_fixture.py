@@ -40,6 +40,50 @@ def _blocked_network(*_args, **_kwargs):
     raise AssertionError("network call forbidden in isolated commissioning fixture")
 
 
+class _MandateBindingTransport:
+    """Runner-level fake transport with exact admission and cancel counters."""
+
+    def __init__(self, *, idempotency_key, spec_sha256, work_id, lookup_spec_sha256=None):
+        self.idempotency_key = idempotency_key
+        self.spec_sha256 = spec_sha256
+        self.lookup_spec_sha256 = lookup_spec_sha256 or spec_sha256
+        self.work_id = work_id
+        self.lookup_calls = []
+        self.cancel_calls = []
+        self.job_calls = []
+
+    def lookup_by_idempotency_key(self, idempotency_key):
+        self.lookup_calls.append(idempotency_key)
+        if idempotency_key != self.idempotency_key:
+            return {
+                "lookup_status": "pending_or_unknown",
+                "idempotency_key": idempotency_key,
+                "work_id": "",
+                "state": "",
+                "spec_sha256": "",
+            }
+        return {
+            "lookup_status": "admitted",
+            "idempotency_key": idempotency_key,
+            "work_id": self.work_id,
+            "state": "running",
+            "spec_sha256": self.lookup_spec_sha256,
+        }
+
+    def cancel_admission(self, work_id, operation_id=None, idempotency_key=""):
+        self.cancel_calls.append((work_id, idempotency_key))
+        return {
+            "outcome": "confirmed",
+            "work_id": work_id,
+            "state": "cancelled",
+            "terminal_preserved": False,
+        }
+
+    def submit_admission(self, spec, *, prepared=None):
+        self.job_calls.append(dict(spec))
+        raise AssertionError("mandate reconciliation must not submit a job")
+
+
 class _SyntheticQueueBlobTransport:
     """Pure in-memory synthetic Queue+Blob transport recording every outbound write."""
 
@@ -1234,7 +1278,7 @@ class TestExecCommissioningFixture(Base):
                     self.state = "running"
 
                 def lookup_by_idempotency_key(self, idem_key):
-                    return {"lookup_status": "admitted", "idempotency_key": idem_key, "work_id": "wrk-resolved-99", "state": self.state, "lookup_seq": 1}
+                    return {"lookup_status": "admitted", "idempotency_key": idem_key, "work_id": "wrk-resolved-99", "state": self.state, "spec_sha256": "9" * 64, "lookup_seq": 1}
 
                 def cancel_admission(self, work_id, operation_id=None, idempotency_key=""):
                     assert work_id == "wrk-resolved-99"
@@ -1242,7 +1286,7 @@ class TestExecCommissioningFixture(Base):
                     return {"outcome": "unknown", "work_id": work_id, "state": "", "terminal_preserved": False}
 
             qtr = _AsyncQueueCancelTransport()
-            qrec = {"worker": "w-q", "backend": "floor", "exec_transport": "queue", "work_id": "", "exec_idempotency_key": "c-async-99", "exec_client_label": "mnd-gh-b.v1"}
+            qrec = {"worker": "w-q", "backend": "floor", "exec_transport": "queue", "work_id": "", "exec_idempotency_key": "c-async-99", "exec_spec_sha256": "9" * 64, "exec_client_label": "mnd-gh-b.v1"}
             withdrawn_evs = [{"kind": "issued", "record": rec_b}, {"kind": "withdrawn", "mandate_id": "mnd-gh-b", "grant_version": 1}]
             p1 = self.cf.reconcile_mandate_running_work(qrec, lookup="present", events=withdrawn_evs, mandate_id="mnd-gh-b", grant_version=1, now_epoch_s=1900000200, transport=qtr)
             self.assertEqual(qrec["work_id"], "wrk-resolved-99")
@@ -1256,6 +1300,253 @@ class TestExecCommissioningFixture(Base):
             self.assertEqual(qrec["exec_cancel_state"], "cancelled")
         finally:
             runner.close()
+
+    def test_mandate_runner_empty_work_id_withdrawal_successful_bind(self):
+        """Empty queued binding is persisted before one exact withdrawal cancel; approved control cancels zero."""
+        worker = "w-mnd-bind-ok"
+        idem = "c-mandate-bind-ok"
+        digest = "a" * 64
+        wid = "wrk_mandate_bind_ok"
+        rec = self._mandate_binding_record(worker=worker, idempotency_key=idem, spec_sha256=digest)
+        path = self.state / "cloud" / (worker + ".json")
+        path.write_text(json.dumps(rec, sort_keys=True), encoding="utf-8")
+        path.chmod(0o600)
+        approved_before = path.read_bytes()
+        tr = _MandateBindingTransport(idempotency_key=idem, spec_sha256=digest, work_id=wid)
+        alerts = []
+
+        class _AlertEngine:
+            def send(self, sender, recipient, text, **kw):
+                alerts.append((sender, recipient, text, kw))
+                return {"sent": True}
+
+        bind_calls = []
+
+        def _bind_exact(_state_dir, _worker, _idem, confirmed_wid, **kw):
+            bind_calls.append((confirmed_wid, kw))
+            disk = json.loads(path.read_text(encoding="utf-8"))
+            disk["work_id"] = confirmed_wid
+            path.write_text(json.dumps(disk, sort_keys=True), encoding="utf-8")
+            return confirmed_wid
+
+        runner = self.cf.ExecSupervisorRunner(self.state, env={})
+        old_provider = self.cf.MANDATE_EVENTS_PROVIDER
+        try:
+            self.cf.MANDATE_EVENTS_PROVIDER = lambda _r, _e: {
+                "lookup": "present", "events": self._mandate_binding_events(withdrawn=False),
+            }
+            control = runner._reconcile_mandate_works(tr, {}, 1900000000, engine=_AlertEngine())
+            self.assertTrue(control)
+            self.assertFalse(any(item["issue_cancel"] for item in control))
+            self.assertEqual(tr.cancel_calls, [])
+            self.assertEqual(tr.job_calls, [])
+            self.assertEqual(bind_calls, [])
+            self.assertEqual(path.read_bytes(), approved_before)
+
+            self.cf.MANDATE_EVENTS_PROVIDER = lambda _r, _e: {
+                "lookup": "present", "events": self._mandate_binding_events(withdrawn=True),
+            }
+            with mock.patch.object(self.cf, "_persist_confirmed_exec_work_id", side_effect=_bind_exact):
+                out = runner._reconcile_mandate_works(tr, {}, 1900000001, engine=_AlertEngine())
+            self.assertTrue(out)
+            self.assertTrue(any(item["issue_cancel"] for item in out))
+            self.assertEqual(tr.cancel_calls, [(wid, idem)])
+            self.assertEqual(tr.job_calls, [])
+            self.assertEqual(len(bind_calls), 1)
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["work_id"], wid)
+            self.assertEqual(saved["exec_cancel_state"], "cancelled")
+            self.assertEqual(saved["exec_cancel_reason_kind"], "approval_withdrawn")
+            self.assertLessEqual(len(alerts), 1)
+        finally:
+            self.cf.MANDATE_EVENTS_PROVIDER = old_provider
+            runner.close()
+
+    def test_mandate_runner_bind_refused_still_cancels_exact_id(self):
+        """A refused bind still cancels the exact admitted ID and never writes the replacement record."""
+        worker = "w-mnd-bind-refused"
+        idem = "c-mandate-bind-refused"
+        digest = "b" * 64
+        wid = "wrk_mandate_bind_refused"
+        rec = self._mandate_binding_record(worker=worker, idempotency_key=idem, spec_sha256=digest)
+        path = self.state / "cloud" / (worker + ".json")
+        path.write_text(json.dumps(rec, sort_keys=True), encoding="utf-8")
+        path.chmod(0o600)
+        foreign = self._mandate_binding_record(
+            worker=worker, idempotency_key="c-foreign-replacement", spec_sha256="c" * 64,
+        )
+        foreign["work_id"] = "wrk_foreign_replacement"
+        foreign_bytes = None
+        tr = _MandateBindingTransport(idempotency_key=idem, spec_sha256=digest, work_id=wid)
+        alerts = []
+        bind_calls = []
+
+        class _AlertEngine:
+            def send(self, sender, recipient, text, **kw):
+                alerts.append((sender, recipient, text, kw))
+                return {"sent": True}
+
+        def _refuse_after_replacement(_state_dir, _worker, _idem, confirmed_wid, **kw):
+            nonlocal foreign_bytes
+            bind_calls.append((confirmed_wid, kw))
+            path.write_text(json.dumps(foreign, sort_keys=True), encoding="utf-8")
+            foreign_bytes = path.read_bytes()
+            return ""
+
+        runner = self.cf.ExecSupervisorRunner(self.state, env={})
+        old_provider = self.cf.MANDATE_EVENTS_PROVIDER
+        try:
+            self.cf.MANDATE_EVENTS_PROVIDER = lambda _r, _e: {
+                "lookup": "present", "events": self._mandate_binding_events(withdrawn=True),
+            }
+            with mock.patch.object(self.cf, "_persist_confirmed_exec_work_id", side_effect=_refuse_after_replacement):
+                out = runner._reconcile_mandate_works(tr, {}, 1900000010, engine=_AlertEngine())
+            self.assertEqual(tr.cancel_calls, [(wid, idem)])
+            self.assertEqual(out, [])
+            self.assertEqual(bind_calls, [(wid, mock.ANY)])
+            self.assertEqual(tr.job_calls, [])
+            self.assertIsNotNone(foreign_bytes)
+            self.assertEqual(path.read_bytes(), foreign_bytes)
+            self.assertEqual(len(alerts), 1)
+            self.assertIn("mandate work_id bind refused", alerts[0][2])
+        finally:
+            self.cf.MANDATE_EVENTS_PROVIDER = old_provider
+            runner.close()
+
+    def test_mandate_runner_bind_refused_next_tick_does_not_resend_or_change_foreign(self):
+        """After a terminal exact cancel, a replacement-only next tick sends no job/cancel and changes no bytes."""
+        worker = "w-mnd-bind-next"
+        idem = "c-mandate-bind-next"
+        digest = "d" * 64
+        wid = "wrk_mandate_bind_next"
+        rec = self._mandate_binding_record(worker=worker, idempotency_key=idem, spec_sha256=digest)
+        path = self.state / "cloud" / (worker + ".json")
+        path.write_text(json.dumps(rec, sort_keys=True), encoding="utf-8")
+        path.chmod(0o600)
+        foreign = self._mandate_binding_record(
+            worker=worker, idempotency_key="c-next-foreign", spec_sha256="e" * 64,
+        )
+        foreign["work_id"] = ""
+        foreign_bytes = None
+        tr = _MandateBindingTransport(idempotency_key=idem, spec_sha256=digest, work_id=wid)
+        alerts = []
+
+        class _AlertEngine:
+            def send(self, sender, recipient, text, **kw):
+                alerts.append((sender, recipient, text, kw))
+                return {"sent": True}
+
+        def _refuse_after_replacement(_state_dir, _worker, _idem, _confirmed_wid, **_kw):
+            nonlocal foreign_bytes
+            path.write_text(json.dumps(foreign, sort_keys=True), encoding="utf-8")
+            foreign_bytes = path.read_bytes()
+            return ""
+
+        runner = self.cf.ExecSupervisorRunner(self.state, env={})
+        old_provider = self.cf.MANDATE_EVENTS_PROVIDER
+        try:
+            self.cf.MANDATE_EVENTS_PROVIDER = lambda _r, _e: {
+                "lookup": "present", "events": self._mandate_binding_events(withdrawn=True),
+            }
+            with mock.patch.object(self.cf, "_persist_confirmed_exec_work_id", side_effect=_refuse_after_replacement):
+                runner._reconcile_mandate_works(tr, {}, 1900000020, engine=_AlertEngine())
+            self.assertEqual(tr.cancel_calls, [(wid, idem)])
+            self.assertIsNotNone(foreign_bytes)
+            self.assertEqual(path.read_bytes(), foreign_bytes)
+            self.assertEqual(len(alerts), 1)
+
+            second = runner._reconcile_mandate_works(tr, {}, 1900000021, engine=_AlertEngine())
+            self.assertFalse(any(item["confirmed"] for item in second))
+            self.assertEqual(tr.cancel_calls, [(wid, idem)])
+            self.assertEqual(tr.job_calls, [])
+            self.assertEqual(path.read_bytes(), foreign_bytes)
+            self.assertEqual(len(alerts), 1)
+        finally:
+            self.cf.MANDATE_EVENTS_PROVIDER = old_provider
+            runner.close()
+
+    def test_mandate_runner_empty_work_id_lookup_wrong_digest_is_visible_and_unchanged(self):
+        """A mismatched admission digest authorizes no bind/cancel/reason/job and is visible to the runner."""
+        worker = "w-mnd-bind-digest"
+        idem = "c-mandate-bind-digest"
+        digest = "f" * 64
+        rec = self._mandate_binding_record(worker=worker, idempotency_key=idem, spec_sha256=digest)
+        path = self.state / "cloud" / (worker + ".json")
+        path.write_text(json.dumps(rec, sort_keys=True), encoding="utf-8")
+        path.chmod(0o600)
+        before = path.read_bytes()
+        tr = _MandateBindingTransport(
+            idempotency_key=idem, spec_sha256=digest,
+            lookup_spec_sha256="1" * 64, work_id="wrk_wrong_digest",
+        )
+        alerts = []
+
+        class _AlertEngine:
+            def send(self, sender, recipient, text, **kw):
+                alerts.append((sender, recipient, text, kw))
+                return {"sent": True}
+
+        runner = self.cf.ExecSupervisorRunner(self.state, env={})
+        old_provider = self.cf.MANDATE_EVENTS_PROVIDER
+        try:
+            self.cf.MANDATE_EVENTS_PROVIDER = lambda _r, _e: {
+                "lookup": "present", "events": self._mandate_binding_events(withdrawn=True),
+            }
+            with mock.patch.object(self.cf, "_persist_confirmed_exec_work_id") as bind:
+                out = runner._reconcile_mandate_works(tr, {}, 1900000030, engine=_AlertEngine())
+            self.assertEqual(tr.cancel_calls, [])
+            self.assertEqual(out, [])
+            bind.assert_not_called()
+            self.assertEqual(tr.job_calls, [])
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual(len(alerts), 1)
+            self.assertIn("spec digest mismatch", alerts[0][2])
+        finally:
+            self.cf.MANDATE_EVENTS_PROVIDER = old_provider
+            runner.close()
+
+    def _mandate_binding_record(self, *, worker, idempotency_key, spec_sha256):
+        return {
+            "worker": worker,
+            "backend": "floor",
+            "exec_transport": "queue",
+            "work_id": "",
+            "exec_owner": "owner-1",
+            "exec_supervisor_id": "sup-1",
+            "exec_environment": "staging",
+            "exec_idempotency_key": idempotency_key,
+            "exec_domain_key": "owner-1:staging:%d:%s" % (len(idempotency_key), idempotency_key),
+            "exec_spec_sha256": spec_sha256,
+            "exec_client_label": "mnd-bind.v1",
+            "repo": REPO_NAME,
+            "issue": 2686,
+        }
+
+    def _mandate_binding_events(self, *, withdrawn):
+        issued = {
+            "mandate_id": "mnd-bind", "grant_version": 1, "principal_id": "owner-1",
+            "tenant_id": "tenant-1", "environment": "staging", "goal_rev": "goal-r1",
+            "criteria_rev": "crit-r1", "delivery_rev": "deliv-r1", "deliverable_kind": "report",
+            "granted_approve_actor": "owner-1", "granted_commission_actor": "owner-1",
+            "granted_choose_mode_actor": "owner-1",
+            "ceiling": {
+                "effect_class": "artifact_only", "repo_access": "read", "landing_policy": "none",
+                "preview_access": "none", "egress_profile": "standard", "github_api_access": "none",
+                "delegation_allowed": False, "remaining_depth": 0, "remaining_children": 0,
+                "min_proof_requirement": "turn_evidence", "deadline_epoch_s": 2000000000,
+                "remaining_timeout_seconds": 900, "remaining_seats": 1, "max_inflight": 1,
+                "current_inflight": 0, "max_brief_bytes": 65536,
+            },
+            "allowed_repos": [REPO_NAME], "allowed_source_refs": ["main"],
+            "allowed_landing_destinations": [],
+        }
+        events = [{"kind": "issued", "record": issued}]
+        if withdrawn:
+            events.append({
+                "kind": "withdrawn", "mandate_id": "mnd-bind", "grant_version": 1,
+                "reason": "approval withdrawn",
+            })
+        return events
 
     def test_real_queue_transport_codec_launch_key_cancel_and_loud_alert(self):
         """Root-cause regression test (#584):
@@ -1324,7 +1615,7 @@ class TestExecCommissioningFixture(Base):
             "allowed_repos": [REPO_NAME], "allowed_source_refs": ["main"], "allowed_landing_destinations": [],
         }
         withdrawn_evs = [{"kind": "issued", "record": rec_v1}, {"kind": "withdrawn", "mandate_id": "mnd-real-q", "grant_version": 1}]
-        qrec = {"worker": "stg-job2-real", "backend": "floor", "exec_transport": "queue", "work_id": "", "exec_idempotency_key": real_key, "exec_client_label": "mnd-real-q.v1"}
+        qrec = {"worker": "stg-job2-real", "backend": "floor", "exec_transport": "queue", "work_id": "", "exec_idempotency_key": real_key, "exec_spec_sha256": "a" * 64, "exec_client_label": "mnd-real-q.v1"}
 
         # Pass 1: Floor has not dequeued yet (404 lookup) -> no crash, no cancel posted yet.
         r1 = self.cf.reconcile_mandate_running_work(qrec, lookup="present", events=withdrawn_evs, mandate_id="mnd-real-q", grant_version=1, now_epoch_s=1900000200, transport=tr)

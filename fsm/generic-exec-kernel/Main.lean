@@ -255,6 +255,15 @@ private def handleAdmissionStep (p : Json) : Except String Json := do
     | "lookup_confirmed" =>
         pure (.lookupConfirmed (← p.getObjValAs? String "work_id") (← p.getObjValAs? String "found_spec_sha256"))
     | "lookup_absent_or_unknown" => pure .lookupAbsentOrUnknown
+    | "stored_observation" =>
+        pure (.storedObservation
+          (← p.getObjValAs? String "expected_idempotency_key")
+          ((p.getObjValAs? String "stored_error_code").toOption.getD "")
+          ((p.getObjValAs? String "lookup_status").toOption.getD "not_requested")
+          ((p.getObjValAs? String "lookup_idempotency_key").toOption.getD "")
+          ((p.getObjValAs? String "work_id").toOption.getD "")
+          ((p.getObjValAs? String "found_spec_sha256").toOption.getD "")
+          ((p.getObjValAs? String "lookup_error_code").toOption.getD ""))
     | other => throw s!"invalid event: {other}"
   let dec := decideAdmissionStep { state, storedSpecSha256, storedWorkId, event }
   pure (Json.mkObj [
