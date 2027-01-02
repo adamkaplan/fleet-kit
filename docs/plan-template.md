@@ -272,9 +272,9 @@ zero warnings, and the golden vectors (the generated table under `fleetkit/fsm/t
 exported and checked in. **Phase 1 and later** must pass a vector-parity test: the Python implementation agrees with the
 exported vectors on every row.
 
-Honest limit: today the Lean compile runs only in the repository CI job `fsm-proofs` (installed by the owner from
-`docs/plans/fsm-proofs.workflow.yml.txt`). Floor workers cannot compile Lean, so a worker's Phase 0 is the model and the
-vectors; the compile result comes from that job.
+Lean 4.37.0 compiles the governance model locally with `lake build`; Python, Rust and Go remain thin shells and may not decide policy.
+The repository CI job `fsm-proofs` (installed by the owner from `docs/plans/fsm-proofs.workflow.yml.txt`) remains the
+independent gate for the Phase 0 model and vectors.
 
 In the plan skeleton, a stub (delete it, or replace it with the exemption line):
 

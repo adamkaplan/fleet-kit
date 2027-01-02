@@ -1,0 +1,173 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"example.com/acme-org/fleet-kit/governance/internal/delivery"
+	"example.com/acme-org/fleet-kit/governance/internal/journal"
+	"example.com/acme-org/fleet-kit/governance/internal/service"
+)
+
+type savedRunConfig struct {
+	Options       service.Options    `json:"options"`
+	Initiative    service.Initiative `json:"initiative"`
+	DutyAggregate string             `json:"duty_aggregate"`
+	MaxTicks      int                `json:"max_ticks"`
+	PollSeconds   int                `json:"poll_seconds"`
+}
+
+type fileResults struct{ path string }
+
+func (f fileResults) read() ([]service.ResultRecord, error) {
+	var records []service.ResultRecord
+	if err := readJSON(f.path, &records); err != nil {
+		return nil, err
+	}
+	return records, nil
+}
+
+func (f fileResults) Result(_ context.Context, order journal.Order) (service.ResultRecord, error) {
+	records, err := f.read()
+	if err != nil {
+		return service.ResultRecord{}, err
+	}
+	for i := range records {
+		record := records[i]
+		if record.State == service.ResultStateResult || record.State == "" {
+			if record.Result.OperationID == order.OperationID && record.Result.ItemID == order.ItemID && record.Result.WorkID == order.WorkID {
+				return record, nil
+			}
+		}
+	}
+	// A terminal for another operation is valid history. Only the exact
+	// operation/item with a different work proves a source mismatch.
+	for _, record := range records {
+		if record.Result.OperationID == order.OperationID && record.Result.ItemID == order.ItemID && record.Result.WorkID != order.WorkID && (record.State == service.ResultStateResult || record.State == "") {
+			return service.ResultRecord{}, fmt.Errorf("result_source_mismatch: saved terminal for item %s does not match work", order.ItemID)
+		}
+	}
+	for i := range records {
+		record := records[i]
+		if record.State == service.ResultStateRunning && record.Result.OperationID == order.OperationID && record.Result.ItemID == order.ItemID && record.Result.WorkID == order.WorkID {
+			return record, nil
+		}
+		// A running source record without exact operation/work cannot be
+		// attributed to this order; absence remains a normal running poll.
+	}
+	return service.ResultRecord{State: service.ResultStateRunning, ItemID: order.ItemID}, nil
+}
+func (f fileResults) Rehydrate(_ context.Context, saved journal.Result) (service.ResultRecord, error) {
+	records, err := f.read()
+	if err != nil {
+		return service.ResultRecord{}, err
+	}
+	for _, record := range records {
+		if record.Result == saved {
+			return record, nil
+		}
+	}
+	return service.ResultRecord{}, fmt.Errorf("saved result %s is unavailable", saved.ReceiptID)
+}
+
+func main() {
+	if len(os.Args) != 2 || os.Args[1] != "run" {
+		fmt.Fprintln(os.Stderr, "unknown command or subcommand")
+		os.Exit(2)
+	}
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	statePath := os.Getenv("GOVERNANCE_STATE_FILE")
+	resultsPath := os.Getenv("GOVERNANCE_RESULTS_FILE")
+	kernelPath := os.Getenv("GOVERNANCE_KERNEL")
+	databaseURL := os.Getenv("GOVERNANCE_DATABASE_URL")
+	recipientSocket := os.Getenv("GOVERNANCE_RECIPIENT_SOCKET")
+	eventsPath := os.Getenv("GOVERNANCE_EVENTS_FILE")
+	if statePath == "" || resultsPath == "" || eventsPath == "" || kernelPath == "" || databaseURL == "" || recipientSocket == "" {
+		return errors.New("production run requires GOVERNANCE_STATE_FILE, GOVERNANCE_RESULTS_FILE, GOVERNANCE_EVENTS_FILE, GOVERNANCE_KERNEL, GOVERNANCE_DATABASE_URL and GOVERNANCE_RECIPIENT_SOCKET")
+	}
+	var saved savedRunConfig
+	if err := readJSON(statePath, &saved); err != nil {
+		return fmt.Errorf("read saved state: %w", err)
+	}
+	saved.Options.KernelPath = kernelPath
+	saved.Options.DatabaseURL = databaseURL
+	saved.Options.RecipientSocket = recipientSocket
+	if saved.Options.HolderID == "" || saved.Options.ActiveHolderID == "" {
+		return errors.New("saved state is missing exact holder records")
+	}
+	// Validate the source once. Result reads below remain live so a later
+	// terminal arrival is observed without restarting the production process.
+	if _, err := (fileResults{path: resultsPath}).read(); err != nil {
+		return fmt.Errorf("read saved results: %w", err)
+	}
+	if saved.DutyAggregate == "" {
+		return errors.New("saved state is missing duty aggregate")
+	}
+	if saved.PollSeconds < 1 {
+		return errors.New("saved state poll_seconds must be at least 1")
+	}
+	if _, err := (fileEvents{path: eventsPath}).read(); err != nil {
+		return fmt.Errorf("read event source: %w", err)
+	}
+	outbox := &delivery.Outbox{Timeout: 10 * time.Second, Namespace: saved.Options.Namespace, DutyOwner: "governance-service", RecipientSocket: recipientSocket}
+	// The journal owned by Run is also required for the outbox. It is supplied
+	// through an adapter after the shared loop opens its exact store.
+	recipient := &configuredRecipient{outbox: outbox, socket: recipientSocket}
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	return service.Run(ctx, service.Config{Options: saved.Options, Initiative: saved.Initiative, PollInterval: time.Duration(saved.PollSeconds) * time.Second, DutyAggregate: saved.DutyAggregate}, service.Sources{Recipient: recipient, Results: fileResults{path: resultsPath}, Events: fileEvents{path: eventsPath}})
+}
+
+type fileEvents struct{ path string }
+
+func (f fileEvents) read() ([]service.DecisionEvent, error) {
+	var events []service.DecisionEvent
+	if err := readJSON(f.path, &events); err != nil {
+		return nil, err
+	}
+	return events, nil
+}
+func (f fileEvents) Events(_ context.Context, _ service.Initiative) ([]service.DecisionEvent, error) {
+	return f.read()
+}
+
+type configuredRecipient struct {
+	outbox *delivery.Outbox
+	socket string
+}
+
+func (r *configuredRecipient) SetJournal(store *journal.Store) { r.outbox.Store = store }
+func (r *configuredRecipient) SetRecheck(check func(context.Context, journal.Order, string) error) {
+	r.outbox.Recheck = check
+}
+func (r *configuredRecipient) Deliver(ctx context.Context, order journal.Order) (string, error) {
+	if r.outbox.Store == nil {
+		return "", errors.New("recipient journal is not attached")
+	}
+	return r.outbox.Deliver(ctx, order)
+}
+
+func readJSON(path string, value any) error {
+	clean, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	raw, err := os.ReadFile(clean)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(raw, value)
+}
