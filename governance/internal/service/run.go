@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -156,7 +157,7 @@ func Run(ctx context.Context, cfg Config, src Sources) error {
 		last = err
 		report(err)
 	}
-	observe(rehydrateResults(ctx, cfg.DutyAggregate, loop, store, src.Results, cfg))
+	observe(rehydrateResults(ctx, loop, store, src.Results))
 	for step := 0; cfg.MaxTicks <= 0 || step < cfg.MaxTicks; step++ {
 		if ctx.Err() != nil {
 			return nil
@@ -375,12 +376,8 @@ func deliverPending(ctx context.Context, cfg Config, loop *Loop, store *journal.
 			}
 			work, err = src.Recipient.Deliver(ctx, order)
 			if err != nil {
-				if code := dispatchErrorCode(err); errors.Is(err, delivery.ErrPermission) || (code != "governance_unknown" && !errors.Is(err, delivery.ErrLookupRequired)) {
-					aggregate := cfg.Options.Namespace + "::recovery::" + order.IdempotencyKey
-					duty := journal.Duty{DutyID: aggregate + "::duty", OperationID: order.OperationID, Kind: code, Owner: "governance-service", StableKey: order.IdempotencyKey, AvailableAt: loop.now()}
-					if dutyErr := store.SaveVisibleDuty(ctx, aggregate, duty); dutyErr != nil {
-						err = errors.Join(err, dutyErr)
-					}
+				if errors.Is(err, delivery.ErrAlreadyTerminal) {
+					continue
 				}
 				failures = append(failures, fmt.Errorf("deliver %s: %w", order.ItemID, err))
 				continue
@@ -416,11 +413,21 @@ func readAndSaveResult(ctx context.Context, cfg Config, loop *Loop, store *journ
 		dutyErr := loop.visibleDuty(ctx, order.OperationID, "result_source_mismatch", order.IdempotencyKey)
 		return errors.Join(fmt.Errorf("result %s identity mismatch", order.ItemID), dutyErr)
 	}
-	switch record.Result.EndState {
-	case "done", "failed", "cancelled", "indeterminate":
-	default:
+	out, classifyErr := loop.kernel.Call(ctx, "gov.result_terminal", mustJSON(map[string]any{
+		"receipt_id": record.Result.ReceiptID, "operation_id": record.Result.OperationID,
+		"item_id": record.Result.ItemID, "work_id": record.Result.WorkID,
+		"result_id": record.Result.ResultID, "result_digest": record.Result.Digest,
+		"end_state": record.Result.EndState,
+	}))
+	if classifyErr != nil {
+		return fmt.Errorf("classify received result %s: %w", order.ItemID, classifyErr)
+	}
+	var classified struct {
+		Terminal bool `json:"terminal"`
+	}
+	if err := json.Unmarshal(out, &classified); err != nil || !classified.Terminal {
 		dutyErr := loop.visibleDuty(ctx, order.OperationID, "result_source_mismatch", order.IdempotencyKey)
-		return errors.Join(fmt.Errorf("result %s has unknown ending %q", order.ItemID, record.Result.EndState), dutyErr)
+		return errors.Join(fmt.Errorf("result %s is not terminal", order.ItemID), dutyErr)
 	}
 	if srcIsNotExactInitiative(loop, order) {
 		return fmt.Errorf("result %s order is outside the saved initiative", order.ItemID)
@@ -519,13 +526,12 @@ func reconcileUnackedResults(ctx context.Context, cfg Config, loop *Loop, store 
 	return errors.Join(failures...)
 }
 
-func rehydrateResults(ctx context.Context, aggregate string, loop *Loop, store *journal.Store, source ResultSource, cfg Config) error {
+func rehydrateResults(ctx context.Context, loop *Loop, store *journal.Store, source ResultSource) error {
 	results, err := store.Results(ctx, loop.ItemKeys()...)
 	if err != nil {
 		return err
 	}
 	var failures []error
-	records := make(map[string]ResultRecord, len(results))
 	for _, saved := range results {
 		record, err := source.Rehydrate(ctx, saved)
 		if err != nil {
@@ -537,13 +543,9 @@ func rehydrateResults(ctx context.Context, aggregate string, loop *Loop, store *
 			continue
 		}
 		applyResult(loop, record)
-		records[saved.ReceiptID] = record
 	}
 	// Rehydration applies durable readiness only. Event scope and the exact ACK
 	// lease are reconciled by each normal tick after event ingestion.
-	for _, row := range records {
-		_ = row
-	}
 	return errors.Join(failures...)
 }
 

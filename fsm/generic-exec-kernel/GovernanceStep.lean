@@ -548,6 +548,8 @@ structure ResultAckInput where
   existingResult : Option SavedResult
   completionInput : CompletionInput
   ackInput : DeliveryAckInput
+  claimHolderId : String := ""
+  claimHolderGen : Nat := 0
   deriving DecidableEq, Repr
 
 structure ResultAckDecision where
@@ -574,6 +576,14 @@ def completionBindingValid (inp : ResultAckInput) : Bool :=
   inp.completionInput.bindingValid &&
   inp.completionInput.evidenceSha256Valid &&
   inp.endState != .unknown
+
+def resultEndIsTerminal : ResultEndState → Bool
+  | .unknown => false
+  | _ => true
+
+def resultAckClaimEligible (inp : ResultAckInput) : Bool :=
+  !inp.claimHolderId.isEmpty && inp.claimHolderGen <= inp.holder.generation &&
+    (inp.claimHolderGen < inp.holder.generation || inp.claimHolderId == inp.holder.holderId)
 
 def resultIdentityMatches (inp : ResultAckInput) (res : SavedResult) : Bool :=
   res.receiptId == inp.receiptId &&
@@ -607,7 +617,9 @@ def decideResultAndAck (inp : ResultAckInput) : ResultAckDecision :=
     match checkHolder inp.holder inp.activeHolder inp.nowEpochS with
     | .error code => refuseResultAck code inp.ackInput.lastAckedSeq
     | .ok () =>
-        if !receiptBound inp then
+        if !resultAckClaimEligible inp then
+          refuseResultAck "holder_generation_stale" inp.ackInput.lastAckedSeq
+        else if !receiptBound inp then
           refuseResultAck "receipt_binding_mismatch" inp.ackInput.lastAckedSeq
         else if !completionBindingValid inp then
           refuseResultAck "result_not_valid_and_bound" inp.ackInput.lastAckedSeq

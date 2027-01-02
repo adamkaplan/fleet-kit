@@ -50,6 +50,7 @@ private def helloJson : Json :=
       Json.str "gov.ready_and_choose",
       Json.str "gov.step_claim",
       Json.str "gov.step_dispatch",
+      Json.str "gov.result_terminal",
       Json.str "gov.step_result_ack",
       Json.str "gov.step_duties",
       Json.str "gov.step_event",
@@ -891,13 +892,25 @@ private def parseProofKind : String → Except String ProofKind
   | other => throw s!"invalid proof kind: {other}"
 
 private def parseOperationFact (j : Json) : Except String OperationFact := do
-  let state ← match ← j.getObjValAs? String "state" with
-    | "active" => pure OperationState.active
-    | "succeeded" => pure OperationState.succeeded
-    | "failed" => pure OperationState.failed
+  let reportedEnd := (j.getObjValAs? String "end_state").toOption.getD ""
+  let state ← match reportedEnd with
+    | "" => match ← j.getObjValAs? String "state" with
+      | "active" => pure OperationState.active
+      | "succeeded" => pure OperationState.succeeded
+      | "failed" => pure OperationState.failed
+      | "cancelled" => pure OperationState.cancelled
+      | other => throw s!"invalid operation state: {other}"
+    | "done" => pure OperationState.succeeded
+    | "failed" | "indeterminate" => pure OperationState.failed
     | "cancelled" => pure OperationState.cancelled
-    | other => throw s!"invalid operation state: {other}"
-  let outcome ← match ← j.getObjValAs? String "outcome" with
+    | other => throw s!"invalid result ending: {other}"
+  let outcome ← if reportedEnd == "failed" || reportedEnd == "indeterminate" then
+      pure (Outcome.blocked .runFailed "recorded terminal result" [])
+    else if reportedEnd == "cancelled" then
+      pure (Outcome.needsClarification "cancelled" "recorded terminal result" [])
+    else if reportedEnd == "done" then
+      pure (Outcome.done [])
+    else match ← j.getObjValAs? String "outcome" with
     | "done" => pure (Outcome.done [])
     | "done_with_assumptions" => pure (Outcome.doneWithAssumptions ["recorded"] [])
     | "blocked" =>
@@ -1368,13 +1381,31 @@ private def parseSavedResult (j : Json) : Except String SavedResult := do
     proofSatisfied := ← j.getObjValAs? Bool "proof_satisfied"
   }
 
+private def handleGovResultTerminal (p : Json) : Except String Json := do
+  let receiptId ← p.getObjValAs? String "receipt_id"
+  let operationId ← p.getObjValAs? String "operation_id"
+  let itemId ← p.getObjValAs? String "item_id"
+  let workId ← p.getObjValAs? String "work_id"
+  let resultId ← p.getObjValAs? String "result_id"
+  let digest ← p.getObjValAs? String "result_digest"
+  let ending := parseResultEndState (← p.getObjValAs? String "end_state")
+  let exact := !receiptId.isEmpty && !operationId.isEmpty && !itemId.isEmpty &&
+    !workId.isEmpty && !resultId.isEmpty && !digest.isEmpty
+  pure (Json.mkObj [
+    ("terminal", Json.bool (exact && resultEndIsTerminal ending)),
+    ("terminal_state", Json.str ending.word)
+  ])
+
 private def handleGovStepResultAck (p : Json) : Except String Json := do
   let existingResult ← match p.getObjVal? "existing_result" with
     | .ok .null => pure none
     | .ok j => pure (some (← parseSavedResult j))
     | .error _ => throw "missing existing_result"
+  let holder ← parseHolderState (← p.getObjVal? "holder")
+  let claimHolderId ← p.getObjValAs? String "claim_holder_id"
+  let claimHolderGen ← p.getObjValAs? Nat "claim_holder_gen"
   let dec := decideResultAndAck {
-    holder := ← parseHolderState (← p.getObjVal? "holder")
+    holder := holder
     activeHolder := ← parseActiveHolder (← p.getObjVal? "active_holder")
     nowEpochS := ← p.getObjValAs? Nat "now_epoch_s"
     operation := ← parseOperationKey (← p.getObjVal? "operation")
@@ -1390,6 +1421,8 @@ private def handleGovStepResultAck (p : Json) : Except String Json := do
     existingResult := existingResult
     completionInput := ← parseCompletionInput (← p.getObjVal? "completion_input")
     ackInput := ← parseDeliveryAckInput (← p.getObjVal? "ack_input")
+    claimHolderId := claimHolderId
+    claimHolderGen := claimHolderGen
   }
   pure (Json.mkObj [
     ("save_result", Json.bool dec.saveResult),
@@ -1583,6 +1616,7 @@ private def dispatchMethod (method : String) (params : Json) : Except String Jso
   else if method == "gov.ready_and_choose" then handleGovReadyAndChoose params
   else if method == "gov.step_claim" then handleGovStepClaim params
   else if method == "gov.step_dispatch" then handleGovStepDispatch params
+  else if method == "gov.result_terminal" then handleGovResultTerminal params
   else if method == "gov.step_result_ack" then handleGovStepResultAck params
   else if method == "gov.step_duties" then handleGovStepDuties params
   else if method == "gov.step_event" then handleGovStepEvent params
@@ -1617,7 +1651,8 @@ private def handleLine (line : String) : Json × Bool :=
                   method == "exec.caretaker_health_step" ||
                   method == "gov.validate_graph" || method == "gov.ready_and_choose" ||
                   method == "gov.step_claim" || method == "gov.step_dispatch" ||
-                  method == "gov.step_result_ack" || method == "gov.step_duties" ||
+                  method == "gov.result_terminal" || method == "gov.step_result_ack" ||
+                  method == "gov.step_duties" ||
                   method == "gov.step_event" ||
                   method == "gov.step_settle" || method == "gov.step_retry" ||
                   method == "gov.step_disposition" || method == "gov.step_block" ||

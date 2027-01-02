@@ -277,7 +277,7 @@ func waitForExit(t *testing.T, cmd *exec.Cmd) error {
 // saved and before any reply, then starts the service again on the same stores.
 func TestCrashAfterOrderSaveBeforeReplyUsesSameStableKey(t *testing.T) {
 	recipient := newCountingRecipient(t)
-	first := startSyntheticProcess(t, recipient.path(), "after_order_saved_before_recipient_reply")
+	first := startSyntheticProcess(t, recipient.path(), "")
 	call := waitForCall(t, recipient.first)
 	if call.IdempotencyKey == "" || call.OperationID == "" {
 		t.Fatalf("unstable recipient key: %+v", call)

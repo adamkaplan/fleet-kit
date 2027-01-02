@@ -703,6 +703,8 @@ def resultA : ResultAckInput := {
   existingResult := none
   completionInput := verifiedCompletion
   ackInput := ackInput
+  claimHolderId := holder8.holderId
+  claimHolderGen := holder8.generation
 }
 
 /-- Review B: the reported state and independent proof fact are saved even when they disagree. -/
@@ -735,6 +737,12 @@ theorem counterexample_B_reported_result_and_own_proof_are_both_saved :
       cancelled.terminalState = "cancelled" ∧ indeterminate.terminalState = "indeterminate" :=
   ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
+theorem result_terminal_vocabulary_is_closed :
+    resultEndIsTerminal .done = true ∧ resultEndIsTerminal .failed = true ∧
+    resultEndIsTerminal .cancelled = true ∧ resultEndIsTerminal .indeterminate = true ∧
+    resultEndIsTerminal .unknown = false :=
+  ⟨rfl, rfl, rfl, rfl, rfl⟩
+
 theorem done_result_requires_save_then_ack :
     let first := decideResultAndAck resultA
     let second := decideResultAndAck { resultA with existingResult := some savedResultA }
@@ -743,6 +751,30 @@ theorem done_result_requires_save_then_ack :
   ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 /-- Review E: recovery uses the proof fact stored with the result, not a new external observation. -/
+theorem ack_claim_holder_policy_allows_only_exact_or_older_generation :
+    let holder9 : HolderState := {
+      holder8 with holderId := "holder-9", generation := 9
+    }
+    let active9 : ActiveHolder := {
+      active8 with holderId := "holder-9", generation := 9
+    }
+    let takeover := decideResultAndAck { resultA with
+      holder := holder9, activeHolder := active9,
+      existingResult := some savedResultA,
+      claimHolderId := holder8.holderId, claimHolderGen := holder8.generation
+    }
+    let foreign := decideResultAndAck { resultA with
+      existingResult := some savedResultA,
+      claimHolderId := "foreign-holder", claimHolderGen := holder8.generation
+    }
+    let future := decideResultAndAck { resultA with
+      existingResult := some savedResultA,
+      claimHolderId := holder8.holderId, claimHolderGen := 9
+    }
+    takeover.allowAck = true ∧ foreign.errorCode = "holder_generation_stale" ∧
+      future.errorCode = "holder_generation_stale" :=
+  ⟨rfl, rfl, rfl⟩
+
 theorem recovery_acks_with_stored_proof_fact_when_new_check_is_unavailable :
     let degradedRecovery : ResultAckInput := { resultA with
       completionInput := failedCompletion

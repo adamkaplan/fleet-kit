@@ -146,7 +146,7 @@ func TestNewHolderAcksOlderFinalClaimExactlyOnce(t *testing.T) {
 	saveApproval(t, old, opts)
 	item := joinItem(t, old, "A")
 	key := old.itemKey(item)
-	claim := journal.Claim{ItemKey: key, ItemID: item.ID, PlanDigest: old.initiative.PlanDigest, GraphRevision: old.initiative.GraphRevision, HolderID: opts.HolderID, HolderGen: opts.HolderGeneration, OperationID: item.OperationID}
+	claim := journal.Claim{ItemKey: key, ItemID: item.ID, PlanDigest: old.initiative.PlanDigest, GraphRevision: old.initiative.GraphRevision, HolderID: opts.HolderID, HolderGen: opts.HolderGeneration, OperationID: item.OperationID, ResolvedBase: string(mustJSON(old.baseJSONFor(item.ID)))}
 	if _, err := old.Journal().SaveClaim(context.Background(), claim); err != nil {
 		t.Fatal(err)
 	}

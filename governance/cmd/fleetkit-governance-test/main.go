@@ -119,13 +119,6 @@ func (r *testRecipient) SetRecheck(check func(context.Context, journal.Order, st
 }
 func (r *testRecipient) SetJournal(store *journal.Store) { r.outbox.SetJournal(store) }
 func (r *testRecipient) Deliver(ctx context.Context, order journal.Order) (string, error) {
-	if order.SubmissionState == "transport_queued" && r.hook.point == "after_order_saved_before_recipient_reply" {
-		go func() { _, _ = r.outbox.Deliver(ctx, order) }()
-		// The outbox is now blocked on the real transport reply; freeze the test
-		// process at the exact boundary so the process-level kill owns recovery.
-		time.Sleep(20 * time.Millisecond)
-		r.hook.Reach("after_order_saved_before_recipient_reply", nil)
-	}
 	if order.SubmissionState == "saved" {
 		r.hook.Reach("after_order_saved_before_recipient_contact", nil)
 		if r.hook.point == "after_transport_queued_before_recipient_send" {

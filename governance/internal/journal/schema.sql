@@ -1,3 +1,4 @@
+BEGIN;
 CREATE TABLE IF NOT EXISTS governance_approvals (
   approval_key text PRIMARY KEY, principal_id text NOT NULL, approver_id text NOT NULL,
   assessor_id text NOT NULL, plan_digest text NOT NULL, expires_epoch_s bigint NOT NULL,
@@ -14,9 +15,25 @@ ALTER TABLE governance_holder_state ADD COLUMN IF NOT EXISTS expected_revision b
 DO $lease$ BEGIN
   IF EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conrelid='governance_holder_state'::regclass AND c.contype='p'
       AND pg_get_constraintdef(c.oid) <> 'PRIMARY KEY (namespace)') THEN
+    IF EXISTS (
+      SELECT 1 FROM governance_holder_state
+      GROUP BY namespace
+      HAVING count(DISTINCT (holder_id,generation,attested,lease_expires_epoch_s,active_holder_id,active_generation)) > 1
+    ) THEN
+      RAISE EXCEPTION 'holder_lease_migration_conflict' USING ERRCODE='P0001';
+    END IF;
+    UPDATE governance_holder_state target
+      SET expected_revision=authority.max_revision
+      FROM (
+        SELECT namespace,max(expected_revision) AS max_revision
+        FROM governance_holder_state GROUP BY namespace
+      ) authority
+      WHERE target.namespace=authority.namespace;
+    DELETE FROM governance_holder_state target USING (
+      SELECT ctid, row_number() OVER (PARTITION BY namespace ORDER BY expected_revision DESC,ctid) AS rank
+      FROM governance_holder_state
+    ) ranked WHERE target.ctid=ranked.ctid AND ranked.rank>1;
     ALTER TABLE governance_holder_state DROP CONSTRAINT governance_holder_state_pkey;
-    DELETE FROM governance_holder_state WHERE ctid IN
-      (SELECT ctid FROM (SELECT ctid,row_number() OVER (PARTITION BY namespace ORDER BY generation DESC,holder_id DESC) AS n FROM governance_holder_state) ranked WHERE n>1);
     ALTER TABLE governance_holder_state ADD PRIMARY KEY(namespace);
   END IF;
 END $lease$;
@@ -180,3 +197,4 @@ CREATE INDEX IF NOT EXISTS governance_stream_events_pending
 CREATE INDEX IF NOT EXISTS governance_operations_identity
   ON governance_operations(stream_key, operation_assignment, operation_item, item_revision,
                            role, running_number);
+COMMIT;

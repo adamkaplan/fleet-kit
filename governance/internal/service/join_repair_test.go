@@ -234,15 +234,6 @@ func TestTickStartsEveryReadyItem(t *testing.T) {
 
 func TestResultEndingsAndEmptyOperationState(t *testing.T) {
 	loop := submittedLoop(t, validOptions(t))
-	for ending := range map[string]bool{"failed": true, "cancelled": true, "indeterminate": true, "done": true} {
-		outcome, kind := resultEnding("succeeded", ending)
-		if ending == "done" && (outcome != "done" || kind != nil) {
-			t.Fatalf("done ending=%v kind=%v", outcome, kind)
-		}
-		if ending == "indeterminate" && outcome != "unclear" {
-			t.Fatalf("indeterminate became %v", outcome)
-		}
-	}
 	item := joinItem(t, loop, "A")
 	order := journal.Order{OperationID: item.OperationID, IdempotencyKey: loop.itemKey(item), ItemID: item.ID, ItemKey: loop.itemKey(item), PlanDigest: loop.initiative.PlanDigest, GraphRevision: loop.initiative.GraphRevision, SpecSHA256: item.SpecSHA256, ResolvedBaseDigest: "base-A", EventID: "join-order-A", WorkID: "work-A", SubmissionState: "admitted"}
 	if _, err := loop.Journal().SaveOrder(context.Background(), order); err != nil {

@@ -40,7 +40,7 @@ func TestSavedUnackedResultRetriesSameProcess(t *testing.T) {
 	}
 	key := cfg.Options.Namespace + "::idempotency-A"
 	order := journal.Order{OperationID: "operation-A", IdempotencyKey: key, ItemID: "A", ItemKey: initiativeItemKeys(cfg)[0], PlanDigest: cfg.Initiative.PlanDigest, GraphRevision: cfg.Initiative.GraphRevision, SpecSHA256: cfg.Initiative.Items[0].SpecSHA256, ResolvedBaseDigest: "base", EventID: "order-A", SubmissionState: "admitted", WorkID: "work-A"}
-	if _, err := loop.Journal().SaveClaim(context.Background(), journal.Claim{ItemKey: order.ItemKey, ItemID: order.ItemID, PlanDigest: order.PlanDigest, GraphRevision: order.GraphRevision, HolderID: cfg.Options.HolderID, HolderGen: cfg.Options.HolderGeneration, OperationID: order.OperationID, ResolvedBase: `{"operation":{}}`}); err != nil {
+	if _, err := loop.Journal().SaveClaim(context.Background(), journal.Claim{ItemKey: order.ItemKey, ItemID: order.ItemID, PlanDigest: order.PlanDigest, GraphRevision: order.GraphRevision, HolderID: cfg.Options.HolderID, HolderGen: cfg.Options.HolderGeneration, OperationID: order.OperationID, ResolvedBase: string(mustJSON(loop.baseJSONFor("A")))}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := loop.Journal().SaveOrder(context.Background(), order); err != nil {
@@ -86,7 +86,7 @@ func TestRestartContinuesPastFencedResult(t *testing.T) {
 		}
 		key := cfg.Options.Namespace + "::idempotency-" + item
 		order := journal.Order{OperationID: "operation-" + item, IdempotencyKey: key, ItemID: item, ItemKey: initiativeItemKeys(cfg)[i], PlanDigest: cfg.Initiative.PlanDigest, GraphRevision: cfg.Initiative.GraphRevision, SpecSHA256: cfg.Initiative.Items[i].SpecSHA256, ResolvedBaseDigest: "base", EventID: "order-" + item, SubmissionState: "admitted", WorkID: "work-" + item}
-		if _, err := loop.Journal().SaveClaim(context.Background(), journal.Claim{ItemKey: order.ItemKey, ItemID: order.ItemID, PlanDigest: order.PlanDigest, GraphRevision: order.GraphRevision, HolderID: cfg.Options.HolderID, HolderGen: cfg.Options.HolderGeneration, OperationID: order.OperationID}); err != nil {
+		if _, err := loop.Journal().SaveClaim(context.Background(), journal.Claim{ItemKey: order.ItemKey, ItemID: order.ItemID, PlanDigest: order.PlanDigest, GraphRevision: order.GraphRevision, HolderID: cfg.Options.HolderID, HolderGen: cfg.Options.HolderGeneration, OperationID: order.OperationID, ResolvedBase: string(mustJSON(loop.baseJSONFor(item)))}); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := loop.Journal().SaveOrder(context.Background(), order); err != nil {
@@ -107,7 +107,7 @@ func TestRestartContinuesPastFencedResult(t *testing.T) {
 	defer func() {
 		_ = exec.Command("psql", cfg.Options.DatabaseURL, "-X", "-q", "-c", `DROP TRIGGER IF EXISTS fail_ack_a ON governance_receipt_acks; DROP FUNCTION IF EXISTS fail_ack_a();`).Run()
 	}()
-	if err := rehydrateResults(context.Background(), cfg.DutyAggregate, loop, loop.Journal(), &endingResults{ending: map[string]string{"A": "done", "C": "done"}}, cfg); err != nil {
+	if err := rehydrateResults(context.Background(), loop, loop.Journal(), &endingResults{ending: map[string]string{"A": "done", "C": "done"}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := reconcileUnackedResults(context.Background(), cfg, loop, loop.Journal(), &endingResults{ending: map[string]string{"A": "done", "C": "done"}}, nil); err == nil {

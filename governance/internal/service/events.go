@@ -545,10 +545,76 @@ func (l *Loop) RecordAck(ctx context.Context, aggregate, itemID, receipt string)
 		}
 		return fmt.Errorf("read ACK claim: %w", err)
 	}
-	if claim.HolderGen > holder.Generation || (claim.HolderGen == holder.Generation && claim.HolderID != holder.HolderID) {
-		return ErrHolderGenerationStale
+	order, err := l.store.OrderForItemKey(ctx, claim.ItemKey)
+	if err != nil {
+		return fmt.Errorf("read ACK order: %w", err)
 	}
-	if err := l.store.RecordAckUnderLease(ctx, aggregate, claim.ItemKey, itemID, receipt, l.opts.Namespace, holder.HolderID, holder.Generation, holder.ActiveGeneration, l.nowEpoch(), holder.Attested); err != nil {
+	results, err := l.store.Results(ctx, claim.ItemKey)
+	if err != nil {
+		return fmt.Errorf("read ACK result: %w", err)
+	}
+	var result journal.Result
+	for _, candidate := range results {
+		if candidate.ReceiptID == receipt {
+			result = candidate
+			break
+		}
+	}
+	if result.ReceiptID == "" {
+		return ErrMissingSavedRecord
+	}
+	var base map[string]any
+	if claim.ResolvedBase == "" {
+		return ErrMissingSavedRecord
+	}
+	if err := json.Unmarshal([]byte(claim.ResolvedBase), &base); err != nil {
+		return fmt.Errorf("decode ACK claim base: %w", err)
+	}
+	if base == nil {
+		return ErrMissingSavedRecord
+	}
+	params := map[string]any{
+		"holder": holderView(holder), "active_holder": activeHolderView(holder), "now_epoch_s": l.nowEpoch(),
+		"operation": operationView(item), "receipt_id": receipt, "item_id": itemID,
+		"work_id": result.WorkID, "result_id": result.ResultID, "result_digest": result.Digest,
+		"spec_sha256": item.SpecSHA256, "end_state": result.EndState,
+		"claim_holder_id": claim.HolderID, "claim_holder_gen": claim.HolderGen,
+		"saved_order": map[string]any{"operation": operationView(item), "idempotency_key": order.IdempotencyKey,
+			"item_id": itemID, "goal": l.initiative.Goal, "commission": item.Commission, "revision": item.Revision,
+			"plan_digest": order.PlanDigest, "graph_revision": order.GraphRevision, "spec_sha256": order.SpecSHA256,
+			"resolved_base": base, "submission_state": order.SubmissionState, "work_id": order.WorkID},
+		"receipt": map[string]any{"receipt_id": receipt, "operation": operationView(item), "item_id": itemID,
+			"work_id": result.WorkID, "result_id": result.ResultID},
+		"existing_result": map[string]any{"receipt_id": receipt, "operation": operationView(item), "item_id": itemID,
+			"work_id": result.WorkID, "result_id": result.ResultID, "result_digest": result.Digest,
+			"end_state": result.EndState, "proof_satisfied": result.ProofSatisfied},
+		"completion_input": map[string]any{"proof_requirement": item.ProofRequirement, "classification": "consumed_with_output",
+			"exit_code": 0, "binding_valid": true, "evidence_sha256_valid": true, "fresh_artifact_count": 1,
+			"verdict_verified": result.ProofSatisfied, "landed_verified": result.ProofSatisfied,
+			"landing_dest_exact": result.ProofSatisfied, "resolved_rev_non_empty": result.ProofSatisfied},
+		"ack_input": map[string]any{"receipt_supervisor": holder.HolderID, "receipt_supervisor_gen": claim.HolderGen,
+			"active_supervisor_gen": holder.Generation, "receipt_seq": 1, "receipt_result_id": result.ResultID,
+			"receipt_work_id": result.WorkID, "last_acked_seq": 0, "committed_result_id": result.ResultID,
+			"committed_work_id": result.WorkID, "committed_disposition": "accepted", "event": "supervisor_ack",
+			"ack_supervisor": holder.HolderID, "ack_gen": holder.Generation, "ack_seq": 1,
+			"ack_result_id": result.ResultID, "ack_work_id": result.WorkID, "disposition": "accepted"},
+	}
+	out, err := l.kernel.Call(ctx, "gov.step_result_ack", mustJSON(params))
+	if err != nil {
+		return fmt.Errorf("%w: step_result_ack: %v", delivery.ErrPolicyUnknown, err)
+	}
+	var decision struct {
+		AllowAck  bool   `json:"allow_ack"`
+		ErrorCode string `json:"error_code"`
+	}
+	if err := json.Unmarshal(out, &decision); err != nil {
+		return delivery.PolicyUnknown("ack_decision_decode_failed", err)
+	}
+	if !decision.AllowAck {
+		return codeError(decision.ErrorCode)
+	}
+	if err := l.store.RecordAckUnderLease(ctx, aggregate, claim.ItemKey, itemID, receipt, l.opts.Namespace, holder.HolderID, holder.Generation, holder.ActiveGeneration, l.ackClockEpochForSQL(), holder.Attested,
+		journal.AckAuthority{ClaimHolderID: claim.HolderID, ClaimHolderGen: claim.HolderGen, ResultReceiptID: receipt, OrderID: order.IdempotencyKey, LeaseExpiresEpochS: holder.LeaseExpiresEpochS, ExpectedRevision: holder.ExpectedRevision}); err != nil {
 		if errors.Is(err, journal.ErrHolderStateNotFound) {
 			return ErrHolderGenerationStale
 		}

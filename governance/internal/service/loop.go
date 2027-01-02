@@ -105,6 +105,7 @@ type Loop struct {
 	holderEvents     map[string][]journal.Event
 	ticks            int
 	crashHook        func(string)
+	injectedClock    bool
 }
 
 func NewLoopWithOptions(o Options) (*Loop, error) {
@@ -117,16 +118,23 @@ func NewLoopWithOptions(o Options) (*Loop, error) {
 		_ = kc.Close()
 		return nil, err
 	}
+	injectedClock := o.Clock != nil
 	if o.Clock == nil {
 		o.Clock = time.Now
 	}
-	return &Loop{opts: o, store: st, kernel: kc, answers: map[string]Answer{}, landed: map[string]LandingEvidence{}, bases: map[string]ResolvedBase{}, orders: map[string]bool{}, permissionEvents: map[string][]journal.Event{}, holderEvents: map[string][]journal.Event{}}, nil
+	return &Loop{opts: o, store: st, kernel: kc, answers: map[string]Answer{}, landed: map[string]LandingEvidence{}, bases: map[string]ResolvedBase{}, orders: map[string]bool{}, permissionEvents: map[string][]journal.Event{}, holderEvents: map[string][]journal.Event{}, injectedClock: injectedClock}, nil
 }
 func (l *Loop) SetCrashHookForTest(hook func(string)) { l.crashHook = hook }
 func (l *Loop) Journal() *journal.Store               { return l.store }
 func (l *Loop) Options() Options                      { return l.opts }
 func (l *Loop) now() time.Time                        { return l.opts.Clock() }
 func (l *Loop) nowEpoch() int64                       { return l.now().Unix() }
+func (l *Loop) ackClockEpochForSQL() int64 {
+	if l.injectedClock {
+		return l.nowEpoch()
+	}
+	return 0
+}
 
 func validateSavedInitiative(i Initiative) error {
 	if i.InitiativeID == "" || i.Goal == "" || i.Commission == "" || i.Revision == "" || i.PlanDigest == "" || i.GraphRevision < 1 || i.Assignment == "" || len(i.Items) == 0 || len(i.PermittedItems) == 0 {
@@ -262,18 +270,12 @@ func (l *Loop) RecoverClaimsBlocked(ctx context.Context, blocked BlockedScope) e
 	if err != nil {
 		return err
 	}
-	results, err := l.store.Results(ctx, l.initiativeItemKeys()...)
-	if err != nil {
-		return fmt.Errorf("read recovered results: %w", err)
-	}
-	terminal := map[string]bool{}
-	for _, result := range results {
-		if isTerminalResult(result) {
-			terminal[result.ItemID] = true
-		}
-	}
 	for _, claim := range claims {
-		if !l.hasItem(claim.ItemID) || blocked.Blocks(claim.ItemID) || terminal[claim.ItemID] {
+		terminal, err := l.kernelHasTerminalResult(ctx, claim.ItemKey)
+		if err != nil {
+			return fmt.Errorf("classify recovered result: %w", err)
+		}
+		if !l.hasItem(claim.ItemID) || blocked.Blocks(claim.ItemID) || terminal {
 			continue
 		}
 		graph, facts, bases, evidence, inputErr := l.inputs(ctx)
@@ -283,11 +285,6 @@ func (l *Loop) RecoverClaimsBlocked(ctx context.Context, blocked BlockedScope) e
 		if inputErr != nil {
 			code := dispatchErrorCode(inputErr)
 			if dutyErr := l.visibleDuty(ctx, claim.OperationID, code, claim.ItemKey); dutyErr != nil {
-				return errors.Join(inputErr, dutyErr)
-			}
-			aggregate := l.opts.Namespace + "::recovery::" + claim.ItemKey
-			duty := journal.Duty{DutyID: aggregate + "::duty", OperationID: claim.OperationID, Kind: code, Owner: "governance-service", StableKey: claim.ItemKey, AvailableAt: l.now()}
-			if dutyErr := l.store.SaveVisibleDuty(ctx, aggregate, duty); dutyErr != nil {
 				return errors.Join(inputErr, dutyErr)
 			}
 			continue
@@ -389,14 +386,10 @@ func (l *Loop) TickBlocked(ctx context.Context, blocked BlockedScope) TickResult
 			r.Errors = append(r.Errors, fmt.Errorf("read claimed order: %w", orderErr))
 			continue
 		}
-		terminalResults, resultErr := l.store.Results(ctx, claim.ItemKey)
-		if resultErr != nil {
-			r.Errors = append(r.Errors, fmt.Errorf("read claimed result: %w", resultErr))
+		terminal, terminalErr := l.kernelHasTerminalResult(ctx, claim.ItemKey)
+		if terminalErr != nil {
+			r.Errors = append(r.Errors, fmt.Errorf("classify claimed result: %w", terminalErr))
 			continue
-		}
-		terminal := false
-		for _, saved := range terminalResults {
-			terminal = terminal || isTerminalResult(saved)
 		}
 		if !seenReady[claim.ItemID] && !blocked.Blocks(claim.ItemID) && !terminal && l.permittedItem(claim.ItemID) && (takeover || recoverable) {
 			r.ReadyItemIDs = append(r.ReadyItemIDs, claim.ItemID)
@@ -528,11 +521,16 @@ func (l *Loop) tryDispatch(ctx context.Context, id string, graph any, facts, bas
 		return false, fmt.Errorf("decode step_claim: %w", err)
 	}
 	sameSavedHolder := recoveringExisting && stored.HolderID == claim.HolderID && stored.HolderGen == claim.HolderGen
-	if !cd.Granted && !(sameSavedHolder && cd.ErrorCode == "already_claimed") {
-		if cd.ErrorCode == "" {
-			cd.ErrorCode = "claim_refused"
+	if !cd.Granted {
+		if cd.ErrorCode == "already_terminal" {
+			return false, nil
 		}
-		return false, codeError(cd.ErrorCode)
+		if !(sameSavedHolder && cd.ErrorCode == "already_claimed") {
+			if cd.ErrorCode == "" {
+				cd.ErrorCode = "claim_refused"
+			}
+			return false, codeError(cd.ErrorCode)
+		}
 	}
 	cr, err := l.store.SaveClaim(ctx, claim)
 	if err != nil {
@@ -571,6 +569,9 @@ func (l *Loop) tryDispatch(ctx context.Context, id string, graph any, facts, bas
 		return false, fmt.Errorf("decode step_dispatch: %w", err)
 	}
 	if !dd.EmitOrder {
+		if dd.ErrorCode == "already_terminal" {
+			return false, nil
+		}
 		if dd.ErrorCode == "" {
 			dd.ErrorCode = "dispatch_refused"
 		}
@@ -593,10 +594,13 @@ func (l *Loop) readApproval(ctx context.Context) (journal.Approval, error) {
 	}
 	got, err := l.store.ReadApproval(ctx, key)
 	if err != nil {
-		return journal.Approval{}, fmt.Errorf("%w: read approval %q: %v", ErrApprovalRequired, key, err)
+		if errors.Is(err, journal.ErrApprovalNotFound) {
+			return journal.Approval{}, ErrApprovalRequired
+		}
+		return journal.Approval{}, delivery.PolicyUnknown("approval_read_failed", err)
 	}
 	if got.ApprovalKey != key || got.PrincipalID != l.opts.ApproverID || got.ApproverID != l.opts.ApproverID || got.AssessorID != l.opts.AssessorID || got.PlanDigest != l.initiative.PlanDigest {
-		return journal.Approval{}, fmt.Errorf("%w: saved identity changed", ErrApprovalRequired)
+		return journal.Approval{}, ErrApprovalRequired
 	}
 	return got, nil
 }
@@ -663,9 +667,6 @@ func (l *Loop) AuthorizeOrder(ctx context.Context, order journal.Order, lastLook
 	}
 	mandate, err := l.mandateInput(ctx, approval, l.nowEpoch())
 	if err != nil {
-		if errors.Is(err, delivery.ErrPolicyUnknown) {
-			return err
-		}
 		return err
 	}
 	graph, facts, bases, evidence, err := l.inputs(ctx)
@@ -690,16 +691,22 @@ func (l *Loop) AuthorizeOrder(ctx context.Context, order journal.Order, lastLook
 	if err := json.Unmarshal(out, &decision); err != nil {
 		return fmt.Errorf("%w: %v", delivery.ErrPolicyUnknown, err)
 	}
+	if decision.ErrorCode == "already_terminal" {
+		return delivery.ErrAlreadyTerminal
+	}
 	if decision.EmitOrder || decision.NextStep == "send_same_key" {
 		return nil
 	}
 	if decision.NextStep == "lookup_by_key" {
-		return delivery.ErrLookupRequired
+		if decision.ErrorCode == "" || decision.ErrorCode == "lookup_required" {
+			return delivery.ErrLookupRequired
+		}
+		return codeError(decision.ErrorCode)
 	}
 	if decision.ErrorCode == "" {
 		decision.ErrorCode = decision.NextStep
 	}
-	return fmt.Errorf("dispatch refused: %s", decision.ErrorCode)
+	return codeError(decision.ErrorCode)
 }
 
 func (l *Loop) graph() map[string]any {
@@ -741,8 +748,7 @@ func (l *Loop) facts(ctx context.Context) ([]any, error) {
 			} else if r.OperationState == "" {
 				localBlock = "operation_state_unknown"
 			} else {
-				outcome, outcomeKind := resultEnding(r.OperationState, r.EndState)
-				operationResults = append(operationResults, map[string]any{"key": operationView(x), "state": r.OperationState, "work_id": r.WorkID, "result_id": r.ResultID, "result_digest": r.Digest, "outcome": outcome, "outcome_kind": outcomeKind, "landed_commit": l.evidenceRevision(x.ID), "landing_destination": l.evidenceDestination(x.ID)})
+				operationResults = append(operationResults, map[string]any{"key": operationView(x), "state": r.OperationState, "end_state": r.EndState, "work_id": r.WorkID, "result_id": r.ResultID, "result_digest": r.Digest, "outcome": "done", "outcome_kind": nil, "landed_commit": l.evidenceRevision(x.ID), "landing_destination": l.evidenceDestination(x.ID)})
 			}
 		}
 		if localBlock != "" {
@@ -772,32 +778,31 @@ func (l *Loop) invalidResult(ctx context.Context, item Item, code string) error 
 	}
 	return codeError(code)
 }
-func isTerminalResult(r journal.Result) bool {
-	if r.ReceiptID == "" || r.OperationID == "" || r.ItemID == "" || r.WorkID == "" || r.ResultID == "" || r.Digest == "" {
-		return false
+func (l *Loop) kernelHasTerminalResult(ctx context.Context, itemKey string) (bool, error) {
+	results, err := l.store.Results(ctx, itemKey)
+	if err != nil {
+		return false, err
 	}
-	switch r.EndState {
-	case "done", "failed", "cancelled", "indeterminate":
-		return true
-	default:
-		return false
-	}
-}
-
-func resultEnding(operationState, ending string) (string, any) {
-	switch ending {
-	case "failed":
-		return "blocked", "runFailed"
-	case "cancelled":
-		return "cancelled", "cancelled"
-	case "indeterminate":
-		return "unclear", nil
-	case "done":
-		if operationState == "succeeded" {
-			return "done", nil
+	for _, result := range results {
+		out, err := l.kernel.Call(ctx, "gov.result_terminal", mustJSON(map[string]any{
+			"receipt_id": result.ReceiptID, "operation_id": result.OperationID, "item_id": result.ItemID,
+			"work_id": result.WorkID, "result_id": result.ResultID, "result_digest": result.Digest,
+			"end_state": result.EndState,
+		}))
+		if err != nil {
+			return false, err
+		}
+		var decision struct {
+			Terminal bool `json:"terminal"`
+		}
+		if err := json.Unmarshal(out, &decision); err != nil {
+			return false, err
+		}
+		if decision.Terminal {
+			return true, nil
 		}
 	}
-	return ending, nil
+	return false, nil
 }
 func (l *Loop) evidenceRevision(id string) string {
 	if e, ok := l.landed[id]; ok {

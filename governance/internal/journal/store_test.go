@@ -43,6 +43,117 @@ func postgresStore(t *testing.T) *Store {
 	return store
 }
 
+func TestHolderLeaseMigrationFailsClosedAndCollapsesOnlyAgreement(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		second     string
+		wantError  bool
+		wantCount  int
+		wantMaxRev int
+	}{
+		{"conflicting authority", "'holder-2',9,true,3000,'active-2',9,7", true, 2, 0},
+		{"same authority", "'holder-1',8,true,2000,'active-1',8,7", false, 1, 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := postgresStore(t)
+			ctx := context.Background()
+			base := `DROP TABLE governance_holder_state;
+CREATE TABLE governance_holder_state (
+  namespace text NOT NULL, initiative_id text NOT NULL, plan_digest text NOT NULL, graph_revision bigint NOT NULL,
+  holder_id text NOT NULL, generation bigint NOT NULL, attested boolean NOT NULL, lease_expires_epoch_s bigint NOT NULL,
+  active_holder_id text NOT NULL, active_generation bigint NOT NULL, expected_revision bigint NOT NULL,
+  PRIMARY KEY(namespace,initiative_id)
+);
+INSERT INTO governance_holder_state VALUES ('namespace-1','initiative-A','plan-A',1,'holder-1',8,true,2000,'active-1',8,5),
+('namespace-1','initiative-B','plan-B',2,` + tc.second + `);`
+			if _, err := store.psql(ctx, base); err != nil {
+				t.Fatal(err)
+			}
+			_, err := Open(ctx, store.dsn)
+			if tc.wantError {
+				if err == nil || !strings.Contains(err.Error(), "holder_lease_migration_conflict") {
+					t.Fatalf("migration error=%v", err)
+				}
+				count, readErr := store.psql(ctx, `SELECT count(*) FROM governance_holder_state`)
+				columns, columnErr := store.psql(ctx, `SELECT count(*) FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='governance_holder_state' AND column_name IN ('initiative_id','plan_digest','graph_revision')`)
+				pk, pkErr := store.psql(ctx, `SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid='governance_holder_state'::regclass AND contype='p'`)
+				if readErr != nil || columnErr != nil || pkErr != nil || count != "2" || columns != "3" || !strings.Contains(pk, "namespace, initiative_id") {
+					t.Fatalf("partial migration count=%s columns=%s pk=%s errors=%v/%v/%v", count, columns, pk, readErr, columnErr, pkErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, err := store.psql(ctx, `SELECT count(*),max(expected_revision),count(*) FILTER (WHERE initiative_id IS NOT NULL) FROM governance_holder_state`)
+			if err != nil && !strings.Contains(err.Error(), "initiative_id") {
+				t.Fatal(err)
+			}
+			if err == nil {
+				t.Fatalf("legacy authority columns survived: %s", out)
+			}
+			out, err = store.psql(ctx, `SELECT count(*),max(expected_revision) FROM governance_holder_state`)
+			if err != nil || out != fmt.Sprintf("%d\t%d", tc.wantCount, tc.wantMaxRev) {
+				t.Fatalf("collapsed lease=%q err=%v", out, err)
+			}
+		})
+	}
+}
+
+func TestAckLeaseExpiryIsEvaluatedAfterRowLock(t *testing.T) {
+	store := postgresStore(t)
+	ctx := context.Background()
+	lease := time.Now().Unix() + 1
+	h := HolderState{Namespace: "lease-race", HolderID: "holder-1", Generation: 1, Attested: true, LeaseExpiresEpochS: lease, ActiveHolderID: "holder-1", ActiveGeneration: 1}
+	if won, err := store.SaveHolderState(ctx, h); err != nil || !won {
+		t.Fatalf("save lease won=%v err=%v", won, err)
+	}
+	h, err := store.ReadHolderState(ctx, h.Namespace, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim := Claim{ItemKey: "item-race", ItemID: "A", PlanDigest: "plan", GraphRevision: 1, HolderID: h.HolderID, HolderGen: h.Generation, OperationID: "operation-A", ResolvedBase: "{}"}
+	if _, err := store.SaveClaim(ctx, claim); err != nil {
+		t.Fatal(err)
+	}
+	order := Order{OperationID: claim.OperationID, IdempotencyKey: claim.ItemKey, ItemID: claim.ItemID, ItemKey: claim.ItemKey, PlanDigest: claim.PlanDigest, GraphRevision: claim.GraphRevision, SpecSHA256: "spec", ResolvedBaseDigest: "base", EventID: "event", SubmissionState: "admitted", WorkID: "work"}
+	if _, err := store.SaveOrder(ctx, order); err != nil {
+		t.Fatal(err)
+	}
+	result := Result{ReceiptID: "receipt", OperationID: claim.OperationID, ItemID: claim.ItemID, WorkID: order.WorkID, ResultID: "result", Digest: "digest", EndState: "done", EventID: "result-event"}
+	if _, err := store.SaveResult(ctx, result); err != nil {
+		t.Fatal(err)
+	}
+	lock := exec.Command("psql", store.dsn, "-X", "-q", "-v", "ON_ERROR_STOP=1", "-At", "-c", `BEGIN; SELECT namespace FROM governance_holder_state WHERE namespace='lease-race' FOR UPDATE; SELECT pg_sleep(2); COMMIT;`)
+	if err := lock.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lock.Wait() }()
+	deadline := time.Now().Add(time.Second)
+	for {
+		locked, err := store.psql(ctx, `SELECT EXISTS(SELECT 1 FROM pg_locks WHERE relation='governance_holder_state'::regclass AND mode='RowShareLock' AND granted)`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if locked == "t" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("holder row locker did not acquire relation lock")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	err = store.RecordAckUnderLease(ctx, "aggregate", claim.ItemKey, claim.ItemID, result.ReceiptID, h.Namespace, h.HolderID, h.Generation, h.ActiveGeneration, 0, h.Attested,
+		AckAuthority{ClaimHolderID: claim.HolderID, ClaimHolderGen: claim.HolderGen, ResultReceiptID: result.ReceiptID, OrderID: order.IdempotencyKey, LeaseExpiresEpochS: h.LeaseExpiresEpochS, ExpectedRevision: h.ExpectedRevision})
+	if !errors.Is(err, ErrHolderStateNotFound) {
+		t.Fatalf("ACK after expiry=%v", err)
+	}
+	acked, err := store.AckCommittedAfterResult(ctx, "aggregate", claim.ItemID, result.ReceiptID)
+	if err != nil || acked {
+		t.Fatalf("acked=%v err=%v", acked, err)
+	}
+}
+
 func TestTwoClaimsAtOnceYieldOneWinner(t *testing.T) {
 	store := postgresStore(t)
 	ctx := context.Background()

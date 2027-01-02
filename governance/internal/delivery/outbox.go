@@ -49,6 +49,34 @@ var ErrLookupUnknown = errors.New("recipient lookup is unknown")
 var ErrLookupRequired = errors.New("recipient exact-key lookup is required")
 var ErrPermission = errors.New("saved order is no longer permitted")
 var ErrPolicyUnknown = errors.New("saved order policy is unknown")
+var ErrAlreadyTerminal = errors.New("saved order is already terminal")
+
+type PolicyUnknownError struct {
+	Kind  string
+	Cause error
+}
+
+func (e *PolicyUnknownError) Error() string        { return ErrPolicyUnknown.Error() + ": " + e.Kind }
+func (e *PolicyUnknownError) Is(target error) bool { return target == ErrPolicyUnknown }
+func (e *PolicyUnknownError) Unwrap() error        { return e.Cause }
+func PolicyUnknown(kind string, cause error) error {
+	return &PolicyUnknownError{Kind: boundedKind(kind, "policy_read_failed"), Cause: cause}
+}
+
+// Coded is the narrow transport contract for an exact policy error word.
+type Coded interface{ CodeValue() string }
+
+func boundedKind(value, fallback string) string {
+	if len(value) == 0 || len(value) > 64 {
+		return fallback
+	}
+	for _, r := range value {
+		if !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_') {
+			return fallback
+		}
+	}
+	return value
+}
 
 // Deliver reconciles at most one durable outbox row. transport_queued is committed
 // before the send call; a restart therefore begins with lookup, never a blind send.
@@ -134,7 +162,7 @@ func (o *Outbox) permission(ctx context.Context, order journal.Order, lookup str
 		return nil
 	}
 	if err := o.Recheck(ctx, order, lookup); err != nil {
-		if errors.Is(err, ErrLookupRequired) {
+		if errors.Is(err, ErrLookupRequired) || errors.Is(err, ErrAlreadyTerminal) {
 			return err
 		}
 		if errors.Is(err, ErrPolicyUnknown) {
@@ -310,7 +338,12 @@ func (o *Outbox) commitRetry(ctx context.Context, order journal.Order) error {
 }
 
 func (o *Outbox) refusedDuty(ctx context.Context, order journal.Order, cause error) error {
-	return o.saveDuty(ctx, order, "permission_refused", cause)
+	kind := "permission_refused"
+	var coded Coded
+	if errors.As(cause, &coded) {
+		kind = boundedKind(coded.CodeValue(), kind)
+	}
+	return o.saveDuty(ctx, order, kind, cause)
 }
 
 func (o *Outbox) unknownDuty(ctx context.Context, order journal.Order, cause error) error {
