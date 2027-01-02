@@ -1,10 +1,17 @@
 package journal
 
 import (
+	"bufio"
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
+	"net/url"
 	"os"
+	"os/exec"
+	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -15,7 +22,20 @@ func postgresStore(t *testing.T) *Store {
 	if dsn == "" {
 		t.Fatal("GOVERNANCE_TEST_DATABASE_URL is required; use a disposable PostgreSQL in ACR")
 	}
-	store, err := Open(context.Background(), dsn)
+	parsed, err := url.Parse(dsn)
+	if err != nil || parsed.Scheme == "" {
+		t.Fatalf("GOVERNANCE_TEST_DATABASE_URL must be a database URL: %v", err)
+	}
+	sum := fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%d:%d:%s", os.Getpid(), time.Now().UnixNano(), t.Name()))))
+	namespace := "govtest_" + strings.ToLower(sum[:16])
+	admin := &Store{dsn: dsn}
+	if _, err := admin.psql(context.Background(), "CREATE SCHEMA "+namespace); err != nil {
+		t.Fatalf("create isolated journal schema: %v", err)
+	}
+	values := parsed.Query()
+	values.Set("options", "-csearch_path="+namespace)
+	parsed.RawQuery = values.Encode()
+	store, err := Open(context.Background(), parsed.String())
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
@@ -207,6 +227,263 @@ func TestSavedResultUsesStableReceiptKeyAndKeepsStoredProofFact(t *testing.T) {
 	}
 	if !stored.Idempotent || stored.ProofSatisfied != first.ProofSatisfied {
 		t.Fatalf("same identity rewrote proof fact: first=%+v replay=%+v", first, stored)
+	}
+}
+
+func TestB1B4OrderedEventGapReplayConflictAndReleaseAreDurable(t *testing.T) {
+	store := postgresStore(t)
+	ctx := context.Background()
+	choice := Event{EventID: "event-b1-5", InitiativeID: "initiative-b1", Source: "permission", Sequence: 5,
+		ContentDigest: "choice-5", Answer: "answer-5"}
+	missingDuty := &Duty{DutyID: "duty-b5-missing-4", OperationID: "operation-b1", Kind: "reconcile_order",
+		AvailableAt: time.Unix(1000, 0), StableKey: "initiative-b1:permission:4"}
+	if _, err := store.ApplyEventTransition(ctx, EventTransition{Event: choice, ExpectedLastApplied: 3,
+		LastApplied: 3, NextSequence: 4, Decision: "waiting", WaitingEvents: []Event{choice}, NextDuty: missingDuty}); err != nil {
+		t.Fatalf("save waiting event: %v", err)
+	}
+	if cursor, waiting, err := store.ReadEventStream(ctx, choice.InitiativeID, choice.Source); err != nil || cursor != 3 || len(waiting) != 1 {
+		t.Fatalf("waiting stream cursor=%d waiting=%d err=%v", cursor, len(waiting), err)
+	}
+	if _, duties, err := store.ReadProjection(ctx, choice.InitiativeID); err != nil || len(duties) != 1 || duties[0].DutyID != missingDuty.DutyID {
+		t.Fatalf("missing predecessor visible duties=%+v err=%v", duties, err)
+	}
+	withdraw := Event{EventID: "event-b1-4", InitiativeID: choice.InitiativeID, Source: choice.Source,
+		Sequence: 4, ContentDigest: "withdraw-4", Answer: "answer-4"}
+	if _, err := store.ApplyEventTransition(ctx, EventTransition{Event: withdraw, ExpectedLastApplied: 3,
+		LastApplied: 5, NextSequence: 6, Decision: "applied", AppliedEvents: []Event{withdraw, choice}}); err != nil {
+		t.Fatalf("release waiting event: %v", err)
+	}
+	replay, err := store.ApplyEventTransition(ctx, EventTransition{Event: choice, ExpectedLastApplied: 3,
+		LastApplied: 5, NextSequence: 6, Decision: "waiting", WaitingEvents: []Event{choice}})
+	if err != nil || !replay.Replay || replay.StoredAnswer != choice.Answer || replay.LastApplied != 5 {
+		t.Fatalf("exact replay = %+v, %v", replay, err)
+	}
+	conflict := choice
+	conflict.ContentDigest = "other-5"
+	if _, err := store.ApplyEventTransition(ctx, EventTransition{Event: conflict}); !errors.Is(err, ErrEventConflict) {
+		t.Fatalf("content conflict = %v, want ErrEventConflict", err)
+	}
+	successor := Event{EventID: "event-b4-6", InitiativeID: choice.InitiativeID, Source: choice.Source,
+		Sequence: 6, ContentDigest: "successor-6", Answer: "answer-6"}
+	if _, err := store.ApplyEventTransition(ctx, EventTransition{Event: successor, ExpectedLastApplied: 5,
+		LastApplied: 6, NextSequence: 7, Decision: "applied", AppliedEvents: []Event{successor}}); err != nil {
+		t.Fatalf("valid successor after duplicate: %v", err)
+	}
+	for _, event := range []Event{withdraw, successor} {
+		got, err := store.ApplyEventTransition(ctx, EventTransition{Event: event})
+		if err != nil || !got.Replay || got.StoredAnswer != event.Answer || got.LastApplied != 6 {
+			t.Fatalf("B4 replay %+v: got=%+v err=%v", event, got, err)
+		}
+	}
+	rows, err := store.psql(ctx, `SELECT count(*) FROM governance_stream_events WHERE stream_key=`+q(eventStreamKey(choice.InitiativeID, choice.Source)))
+	if err != nil || rows != "3" {
+		t.Fatalf("B4 stored decisions=%q err=%v, want 3", rows, err)
+	}
+}
+
+func TestB5MissingPredecessorStopsOnlyItsExactStream(t *testing.T) {
+	store := postgresStore(t)
+	ctx := context.Background()
+	waiting := Event{EventID: "event-b5-5", InitiativeID: "initiative-b5", Source: "permission",
+		Sequence: 5, ContentDigest: "choice-5", Answer: "answer-5"}
+	duty := &Duty{DutyID: "duty-b5-reconcile-4", OperationID: "operation-b5", Kind: "reconcile_order",
+		AvailableAt: time.Unix(1000, 0), StableKey: "initiative-b5:permission:4"}
+	if _, err := store.ApplyEventTransition(ctx, EventTransition{Event: waiting, ExpectedLastApplied: 3,
+		LastApplied: 3, NextSequence: 4, Decision: "waiting", WaitingEvents: []Event{waiting}, NextDuty: duty}); err != nil {
+		t.Fatalf("persist B5 gap: %v", err)
+	}
+	other := Event{EventID: "event-b5-other-1", InitiativeID: waiting.InitiativeID, Source: "holder",
+		Sequence: 1, ContentDigest: "holder-1", Answer: "answer-other-1"}
+	if _, err := store.ApplyEventTransition(ctx, EventTransition{Event: other, ExpectedLastApplied: 0,
+		LastApplied: 1, NextSequence: 2, Decision: "applied", AppliedEvents: []Event{other}}); err != nil {
+		t.Fatalf("other B5 stream did not continue: %v", err)
+	}
+	cursor, held, err := store.ReadEventStream(ctx, waiting.InitiativeID, waiting.Source)
+	if err != nil || cursor != 3 || len(held) != 1 {
+		t.Fatalf("stopped B5 stream cursor=%d waiting=%+v err=%v", cursor, held, err)
+	}
+	otherCursor, otherHeld, err := store.ReadEventStream(ctx, other.InitiativeID, other.Source)
+	if err != nil || otherCursor != 1 || len(otherHeld) != 0 {
+		t.Fatalf("other B5 stream cursor=%d waiting=%+v err=%v", otherCursor, otherHeld, err)
+	}
+	_, duties, err := store.ReadProjection(ctx, waiting.InitiativeID)
+	if err != nil || len(duties) != 1 || duties[0].DutyID != duty.DutyID {
+		t.Fatalf("B5 visible reconcile duties=%+v err=%v", duties, err)
+	}
+}
+
+func TestOperationFailureSaveIsOneRevisionedTransaction(t *testing.T) {
+	store := postgresStore(t)
+	failure := OperationFailure{EventID: "event-c1", StreamKey: "assignment-1/A/revision-1/coder",
+		ExpectedRevision: 0, OperationAssignment: "assignment-1", OperationItem: "A",
+		ItemRevision: "revision-1", Role: "coder", RunningNumber: 1,
+		Cause: "check_failure", CheckOrRule: "checks", FailingTarget: "A", EvidenceDigest: "failure-1"}
+	first, err := store.SaveOperationFailure(context.Background(), failure)
+	if err != nil || first.Replay {
+		t.Fatalf("first save = %+v, %v", first, err)
+	}
+	second, err := store.SaveOperationFailure(context.Background(), failure)
+	if err != nil || !second.Replay {
+		t.Fatalf("replay save = %+v, %v", second, err)
+	}
+	stale := failure
+	stale.EventID = "event-c2"
+	if _, err := store.SaveOperationFailure(context.Background(), stale); !errors.Is(err, ErrRevisionConflict) {
+		t.Fatalf("stale save = %v, want ErrRevisionConflict", err)
+	}
+}
+
+func TestJournalProcessHelper(t *testing.T) {
+	mode := os.Getenv("GOVERNANCE_JOURNAL_CRASH_MODE")
+	if mode == "" {
+		return
+	}
+	store, err := Open(context.Background(), os.Getenv("GOVERNANCE_TEST_DATABASE_URL"))
+	if err != nil {
+		panic(err)
+	}
+	switch mode {
+	case "B3":
+		event := Event{EventID: "event-b3-5", InitiativeID: "initiative-b3", Source: "choice", Sequence: 5,
+			ContentDigest: "choice-5", Answer: "answer-5"}
+		if _, err := store.ApplyEventTransition(context.Background(), EventTransition{Event: event,
+			ExpectedLastApplied: 3, LastApplied: 3, NextSequence: 4, Decision: "waiting",
+			WaitingEvents: []Event{event}}); err != nil {
+			panic(err)
+		}
+		fmt.Println("COMMITTED_B3")
+		select {}
+	case "C3":
+		failure := OperationFailure{EventID: "event-c3", StreamKey: "assignment-1/A/revision-1/coder",
+			ExpectedRevision: 0, OperationAssignment: "assignment-1", OperationItem: "A",
+			ItemRevision: "revision-1", Role: "coder", RunningNumber: 1,
+			Cause: "check_failure", CheckOrRule: "checks", FailingTarget: "A", EvidenceDigest: "failure-1"}
+		_, _ = store.SaveOperationFailure(context.Background(), failure)
+	}
+}
+
+func crashChild(t *testing.T, store *Store, mode string) *exec.Cmd {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestJournalProcessHelper$")
+	cmd.Env = append(os.Environ(), "GOVERNANCE_JOURNAL_CRASH_MODE="+mode,
+		"GOVERNANCE_TEST_DATABASE_URL="+store.dsn)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	return cmd
+}
+
+func killProcessGroup(t *testing.T, cmd *exec.Cmd) {
+	t.Helper()
+	if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil {
+		t.Fatalf("hard kill journal process: %v", err)
+	}
+	_ = cmd.Wait()
+}
+
+func TestB3HardKillRestartRetainsExactlyOneWaitingEvent(t *testing.T) {
+	store := postgresStore(t)
+	cmd := crashChild(t, store, "B3")
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	line, err := bufio.NewReader(out).ReadString('\n')
+	if err != nil || strings.TrimSpace(line) != "COMMITTED_B3" {
+		t.Fatalf("wait for durable B3 checkpoint %q: %v", line, err)
+	}
+	killProcessGroup(t, cmd)
+	restarted, err := Open(context.Background(), store.dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cursor, waiting, err := restarted.ReadEventStream(context.Background(), "initiative-b3", "choice")
+	if err != nil || cursor != 3 || len(waiting) != 1 || waiting[0].Answer != "answer-5" {
+		t.Fatalf("restart B3 cursor=%d waiting=%+v err=%v", cursor, waiting, err)
+	}
+	rows, err := restarted.psql(context.Background(), `SELECT count(*)::int FROM governance_stream_events WHERE stream_key=`+q(eventStreamKey("initiative-b3", "choice")))
+	if err != nil || rows != "1" {
+		t.Fatalf("restart B3 stored rows=%q err=%v, want 1", rows, err)
+	}
+
+	withdraw := Event{EventID: "event-b3-4", InitiativeID: "initiative-b3", Source: "choice", Sequence: 4,
+		ContentDigest: "predecessor-4", Answer: "answer-4"}
+	if _, err := restarted.ApplyEventTransition(context.Background(), EventTransition{Event: withdraw,
+		ExpectedLastApplied: 3, LastApplied: 5, NextSequence: 6, Decision: "applied",
+		AppliedEvents: []Event{withdraw, waiting[0]}}); err != nil {
+		t.Fatalf("replay B3 predecessor after restart: %v", err)
+	}
+	cursor, waiting, err = restarted.ReadEventStream(context.Background(), withdraw.InitiativeID, withdraw.Source)
+	if err != nil || cursor != 5 || len(waiting) != 0 {
+		t.Fatalf("released B3 cursor=%d waiting=%+v err=%v", cursor, waiting, err)
+	}
+	for _, event := range []Event{withdraw, {
+		EventID: "event-b3-5", InitiativeID: withdraw.InitiativeID, Source: withdraw.Source,
+		Sequence: 5, ContentDigest: "choice-5", Answer: "answer-5",
+	}} {
+		got, err := restarted.ApplyEventTransition(context.Background(), EventTransition{Event: event})
+		if err != nil || !got.Replay || got.StoredAnswer != event.Answer || got.LastApplied != 5 {
+			t.Fatalf("restart B3 replay %+v: got=%+v err=%v", event, got, err)
+		}
+	}
+}
+
+func TestC3HardKillBetweenWriteAndCommitLeavesNoPartialPair(t *testing.T) {
+	store := postgresStore(t)
+	ctx := context.Background()
+	if _, err := store.psql(ctx, `CREATE FUNCTION crash_c3_before_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock(424242); PERFORM pg_sleep(30); RETURN NEW; END $$; CREATE TRIGGER crash_c3_before_commit BEFORE INSERT ON governance_operation_failures FOR EACH ROW WHEN (NEW.event_id = 'event-c3') EXECUTE FUNCTION crash_c3_before_commit();`); err != nil {
+		t.Fatalf("install crash trigger: %v", err)
+	}
+	cmd := crashChild(t, store, "C3")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	backendPID := ""
+	for {
+		pid, err := store.psql(ctx, `SELECT pid::text FROM pg_locks WHERE locktype='advisory' AND classid=0 AND objid=424242 AND granted LIMIT 1`)
+		if err == nil && pid != "" {
+			backendPID = pid
+			break
+		}
+		if time.Now().After(deadline) {
+			killProcessGroup(t, cmd)
+			t.Fatal("C3 process never reached the transaction crash point")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	// The journal process is SIGKILLed at the control point. Also terminate the
+	// backend so a descendant psql cannot outlive its killed parent and commit.
+	if _, err := store.psql(ctx, `SELECT pg_terminate_backend(`+backendPID+`)`); err != nil {
+		killProcessGroup(t, cmd)
+		t.Fatalf("terminate C3 transaction backend: %v", err)
+	}
+	killProcessGroup(t, cmd)
+	partial, err := store.psql(ctx, `SELECT (SELECT count(*) FROM governance_operations WHERE event_id='event-c3') || '/' || (SELECT count(*) FROM governance_operation_failures WHERE event_id='event-c3')`)
+	if err != nil || partial != "0/0" {
+		t.Fatalf("partial C3 operation/failure rows=%q err=%v, want 0/0", partial, err)
+	}
+	if _, err := store.psql(ctx, `DROP TRIGGER crash_c3_before_commit ON governance_operation_failures; DROP FUNCTION crash_c3_before_commit();`); err != nil {
+		t.Fatalf("remove C3 crash control: %v", err)
+	}
+	restarted, err := Open(ctx, store.dsn)
+	if err != nil {
+		t.Fatalf("restart C3 journal: %v", err)
+	}
+	failure := OperationFailure{EventID: "event-c3", StreamKey: "assignment-1/A/revision-1/coder",
+		ExpectedRevision: 0, OperationAssignment: "assignment-1", OperationItem: "A",
+		ItemRevision: "revision-1", Role: "coder", RunningNumber: 1,
+		Cause: "check_failure", CheckOrRule: "checks", FailingTarget: "A", EvidenceDigest: "failure-1"}
+	if saved, err := restarted.SaveOperationFailure(ctx, failure); err != nil || saved.Replay {
+		t.Fatalf("C3 save after restart=%+v err=%v", saved, err)
+	}
+	if saved, err := restarted.SaveOperationFailure(ctx, failure); err != nil || !saved.Replay {
+		t.Fatalf("C3 replay after restart=%+v err=%v", saved, err)
+	}
+	count, err := restarted.CountOperationFailureRecords(ctx, failure.StreamKey)
+	if err != nil || count != 2 {
+		t.Fatalf("complete C3 operation/failure count=%d err=%v, want 2", count, err)
 	}
 }
 

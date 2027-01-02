@@ -1205,7 +1205,9 @@ private def handleGovStepClaim (p : Json) : Except String Json := do
     temporaryPlatformFault := (p.getObjValAs? Bool "temporary_platform_fault").toOption.getD false
     wakeTime := (p.getObjValAs? Nat "wake_time").toOption.getD 0
   }
-  pure (Json.mkObj [
+  let missingField := if dec.errorCode == "missing_failure_fact" then
+    [("missing_failure_running_number", Json.num dec.missingFailureRunningNumber)] else []
+  pure (Json.mkObj ([
     ("granted", Json.bool dec.granted),
     ("takeover_applied", Json.bool dec.takeoverApplied),
     ("error_code", Json.str dec.errorCode),
@@ -1214,7 +1216,7 @@ private def handleGovStepClaim (p : Json) : Except String Json := do
     ("graph_revision", Json.num dec.graphRevision),
     ("event_id", Json.str dec.eventId),
     ("resolved_base", dec.resolvedBase.map resolvedBaseJson |>.getD Json.null)
-  ])
+  ] ++ missingField))
 
 private def parseMandateCommissionInput (p : Json) : Except String MandateCommissionInput := do
   let lookup ← parseMandateLookupState (← p.getObjValAs? String "lookup")
@@ -1519,28 +1521,47 @@ private def handleGovStepDuties (p : Json) : Except String Json := do
   let surviving := (survivingOpenDuties duties closedDutyIds).map (fun d => Json.str d.dutyId)
   pure (Json.mkObj [("surviving_duty_ids", Json.arr surviving.toArray)])
 
-private def handleGovStepEvent (p : Json) : Except String Json := do
-  let knownRaw ← match p.getObjVal? "known_events" with
-    | .ok (.arr xs) => pure xs
-    | _ => throw "known_events must be an array"
-  let known ← knownRaw.toList.mapM fun e => do
-    pure {
+private def parseAppliedEvent (e : Json) : Except String AppliedStreamEvent := do
+  pure {
     sequence := ← e.getObjValAs? Nat "sequence"
     contentDigest := ← e.getObjValAs? String "content_digest"
     storedAnswer := ← e.getObjValAs? String "stored_answer"
   }
+
+private def appliedEventJson (e : AppliedStreamEvent) : Json :=
+  Json.mkObj [("sequence", Json.num e.sequence), ("content_digest", Json.str e.contentDigest),
+    ("stored_answer", Json.str e.storedAnswer)]
+
+private def handleGovStepEvent (p : Json) : Except String Json := do
+  let initiativeId ← p.getObjValAs? String "initiative_id"
+  let source ← p.getObjValAs? String "source"
+  if initiativeId.isEmpty || source.isEmpty then
+    throw "initiative_id and source are required for an event stream"
+  let knownRaw ← match p.getObjVal? "known_events" with
+    | .ok (.arr xs) => pure xs
+    | _ => throw "known_events must be an array"
+  let waitingRaw ← match p.getObjVal? "waiting_events" with
+    | .ok (.arr xs) => pure xs
+    | .error _ => pure #[]
+    | _ => throw "waiting_events must be an array"
+  let known ← knownRaw.toList.mapM parseAppliedEvent
+  let waiting ← waitingRaw.toList.mapM parseAppliedEvent
   let dec := decideOrderedEvent
     (← p.getObjValAs? Nat "last_applied")
     (← p.getObjValAs? Nat "sequence")
-    (← p.getObjValAs? String "content_digest") known
+    (← p.getObjValAs? String "content_digest") known waiting
+    ((p.getObjValAs? String "incoming_answer").toOption.getD "")
   let word := match dec.decision with
     | .applied => "applied"
     | .storedAnswer => "stored_answer"
     | .waiting => "waiting"
     | .refused => "refused"
-  pure (Json.mkObj [("decision", Json.str word), ("error_code", Json.str dec.errorCode),
+  pure (Json.mkObj [("initiative_id", Json.str initiativeId), ("source", Json.str source),
+    ("decision", Json.str word), ("error_code", Json.str dec.errorCode),
     ("last_applied", Json.num dec.lastApplied), ("next_sequence", Json.num dec.nextSequence),
-    ("stored_answer", Json.str dec.storedAnswer)])
+    ("stored_answer", Json.str dec.storedAnswer),
+    ("applied_events", Json.arr (dec.appliedEvents.map appliedEventJson).toArray),
+    ("waiting_events", Json.arr (dec.waitingEvents.map appliedEventJson).toArray)])
 
 private def dispatchMethod (method : String) (params : Json) : Except String Json :=
   if method == "exec.admit" then handleAdmit params

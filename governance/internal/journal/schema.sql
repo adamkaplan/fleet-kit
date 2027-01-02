@@ -45,3 +45,53 @@ CREATE TABLE IF NOT EXISTS governance_result_saves (
   id bigserial PRIMARY KEY, aggregate_id text NOT NULL, item_id text NOT NULL,
   receipt_id text NOT NULL, saved_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
+
+-- Step-2 Rule B.  The stream key is deliberately the exact initiative plus source, so one
+-- stopped stream cannot freeze unrelated event sources in the same initiative.
+CREATE TABLE IF NOT EXISTS governance_event_streams (
+  stream_key text PRIMARY KEY,
+  initiative_id text NOT NULL,
+  source text NOT NULL,
+  last_applied bigint NOT NULL DEFAULT 0,
+  UNIQUE (initiative_id, source)
+);
+CREATE TABLE IF NOT EXISTS governance_stream_events (
+  stream_key text NOT NULL,
+  sequence bigint NOT NULL,
+  event_id text NOT NULL UNIQUE,
+  content_digest text NOT NULL,
+  stored_answer text NOT NULL,
+  state text NOT NULL CHECK (state IN ('applied', 'waiting')),
+  committed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  PRIMARY KEY (stream_key, sequence)
+);
+
+-- Step-2 Rule C.  The operation and the failure are one durability boundary, not two calls.
+CREATE TABLE IF NOT EXISTS governance_operations (
+  event_id text PRIMARY KEY,
+  stream_key text NOT NULL,
+  expected_revision bigint NOT NULL,
+  operation_assignment text NOT NULL,
+  operation_item text NOT NULL,
+  item_revision text NOT NULL,
+  role text NOT NULL,
+  running_number bigint NOT NULL,
+  committed_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE IF NOT EXISTS governance_operation_failures (
+  event_id text PRIMARY KEY REFERENCES governance_operations(event_id),
+  cause text NOT NULL,
+  check_or_rule text NOT NULL,
+  failing_target text NOT NULL,
+  evidence_digest text NOT NULL,
+  committed_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE IF NOT EXISTS governance_operation_failure_streams (
+  stream_key text PRIMARY KEY,
+  revision bigint NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS governance_stream_events_pending
+  ON governance_stream_events(stream_key, sequence) WHERE state = 'waiting';
+CREATE INDEX IF NOT EXISTS governance_operations_identity
+  ON governance_operations(stream_key, operation_assignment, operation_item, item_revision,
+                           role, running_number);
