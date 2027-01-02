@@ -200,8 +200,9 @@ class TestExecCommissioningFixture(Base):
             effective_facts_provider = _wrapped_provider
         if real_mandate:
             args.brief_file = None
-            args.brief_from_issue = True
-            args.snapshot_issue = False
+            if not bool(getattr(args, "snapshot_issue", False)):
+                args.brief_from_issue = True
+            args.snapshot_issue = bool(getattr(args, "snapshot_issue", False))
         else:
             brief_path = self.state / f"{args.name}.brief.txt"
             brief_path.write_text(brief, encoding="utf-8")
@@ -255,6 +256,163 @@ class TestExecCommissioningFixture(Base):
         sid = self.cf.session_key(who, worker_name, REPO_NAME)
         ikey = self.cf.launch_key(who, sid)
         return "direct:%d:%s:%d:%s:%d:%s" % (len(owner), owner, len(who), who, len(ikey), ikey)
+
+    def test_existing_launch_compares_complete_approved_order_before_exists(self):
+        """RED matrix at ba7d3664: positive fingerprints accepted delegated and grant drift as exists."""
+        facts = lambda _n, _r, _s: _valid_raw_facts(delegation_supported=True)
+
+        def _control_then_mutant(name, base_args, change, expected_field, *, env=None, prune=False):
+            self.assertEqual(self._launch_outer(base_args, facts_provider=facts, env=env), 0)
+            posts = len(self.transport.queue_posts)
+            record_path = self.state / "cloud" / (name + ".json")
+            original_record = record_path.read_bytes()
+            self.assertEqual(self._launch_outer(base_args, facts_provider=facts, env=env), 0)
+            self.assertEqual(len(self.transport.queue_posts), posts, "identical control posted again")
+            self.assertEqual(record_path.read_bytes(), original_record, "identical control rewrote the record")
+            if prune:
+                (self.state / "exec-spec-cache.json").unlink(missing_ok=True)
+            changed_args, changed_env = change(base_args, env)
+            with self.assertRaises(self.cf.D["Refusal"]) as refused:
+                self._launch_outer(changed_args, facts_provider=facts, env=changed_env)
+            self.assertIn("field=", str(refused.exception))
+            self.assertIn(expected_field, str(refused.exception))
+            self.assertEqual(len(self.transport.queue_posts), posts, "mismatch submitted")
+            self.assertEqual(record_path.read_bytes(), original_record, "mismatch rewrote the record")
+
+        base_dest = self._args(name="w-order-dest", role="caretaker", reports_to="lead-ops", issue=0)
+        base_dest.child_landing_destinations = ["refs/heads/main"]
+        def _change_dest(args, env):
+            changed = types.SimpleNamespace(**vars(args))
+            changed.child_landing_destinations = ["refs/heads/other"]
+            return changed, env
+        _control_then_mutant("w-order-dest", base_dest, _change_dest, "child_landing_destinations", prune=True)
+
+        base_roles = self._args(name="w-order-roles", role="caretaker", reports_to="lead-ops", issue=0, no_child_landing=True)
+        base_roles.child_delegatable_roles = ["coder", "tester"]
+        def _change_roles(args, env):
+            changed = types.SimpleNamespace(**vars(args))
+            changed.child_delegatable_roles = ["coder", "policy-auditor"]
+            return changed, env
+        _control_then_mutant("w-order-roles", base_roles, _change_roles, "child_delegatable_roles")
+
+        base_nochild = self._args(name="w-order-nochild", role="caretaker", reports_to="lead-ops", issue=0, no_child_landing=True)
+        def _change_nochild(args, env):
+            changed = types.SimpleNamespace(**vars(args))
+            changed.no_child_landing = False
+            return changed, env
+        _control_then_mutant("w-order-nochild", base_nochild, _change_nochild, "no_child_landing")
+
+        base_nochild_order = self._args(name="w-order-nochild-field", role="policy-auditor", reports_to="lead-ops", issue=0)
+        def _change_nochild_order(args, env):
+            changed = types.SimpleNamespace(**vars(args))
+            changed.no_child_landing = True
+            return changed, env
+        _control_then_mutant("w-order-nochild-field", base_nochild_order, _change_nochild_order, "no_child_landing")
+
+        role_catalog = json.loads((REPO_ROOT / "agents" / "role-catalog.json").read_text(encoding="utf-8"))
+        role_path = self.state / "order-role-catalog.json"
+        role_path.write_text(json.dumps(role_catalog), encoding="utf-8")
+        base_env = self._env(catalog_path=role_path)
+        base_role = self._args(name="w-order-role", role="policy-auditor", reports_to="lead-ops", issue=0)
+        def _change_role_grant(args, env):
+            changed_catalog = json.loads(role_path.read_text(encoding="utf-8"))
+            changed_catalog["roles"]["policy-auditor"]["authority"]["egress_profile"] = "standard"
+            changed_path = self.state / "order-role-catalog-mutant.json"
+            changed_path.write_text(json.dumps(changed_catalog), encoding="utf-8")
+            return types.SimpleNamespace(**vars(args)), self._env(catalog_path=changed_path)
+        _control_then_mutant("w-order-role", base_role, _change_role_grant, "role_grant.authority.egress_profile", env=base_env)
+
+        env_before = self._env()
+        env_before["CW_FLOOR_ENVIRONMENT"] = "staging"
+        base_env_order = self._args(name="w-order-env", role="policy-auditor", reports_to="lead-ops", issue=0)
+        def _change_environment(args, env):
+            changed_env = dict(env)
+            changed_env["CW_FLOOR_ENVIRONMENT"] = "production"
+            return types.SimpleNamespace(**vars(args)), changed_env
+        _control_then_mutant("w-order-env", base_env_order, _change_environment, "environment_grant.environment", env=env_before)
+
+        # A future approved-order member is not allowed to disappear from the candidate representation.
+        future_args = self._args(name="w-order-complete", role="policy-auditor", reports_to="lead-ops", issue=0)
+        self.assertEqual(self._launch_outer(future_args, facts_provider=facts), 0)
+        posts = len(self.transport.queue_posts)
+        future_path = self.state / "cloud" / "w-order-complete.json"
+        future_record = json.loads(future_path.read_text(encoding="utf-8"))
+        future_record["exec_approved_order"]["future_grant_member"] = {"scope": "exact"}
+        future_path.write_text(json.dumps(future_record), encoding="utf-8")
+        with self.assertRaises(self.cf.D["Refusal"]) as future_refusal:
+            self._launch_outer(types.SimpleNamespace(**vars(future_args)), facts_provider=facts)
+        self.assertIn("field=future_grant_member", str(future_refusal.exception))
+        self.assertEqual(len(self.transport.queue_posts), posts)
+
+    def test_existing_snapshot_reuses_saved_comment_and_title_snapshot(self):
+        """Post-approval title/comment drift remains the saved approved snapshot and never posts again."""
+        issue_body = "## Goal\nExact saved body.\n\n## Plan\nVerify snapshot binding.\n\n## Criteria\nOne launch.\n\n## Delivery\nReport.\n"
+        approval = {
+            "mandate_id": "mnd-snapshot-order", "grant_version": 1,
+            "mandate_repo": "acme-org/project-repo", "mandate_issue": 991,
+            "source_body_sha256": hashlib.sha256(issue_body.encode("utf-8")).hexdigest(),
+            "principal_id": "owner-1", "tenant_id": "tenant-1", "environment": "staging",
+            "goal_rev": "goal-r1", "plan_rev": "plan-rev-1", "criteria_rev": "crit-rev-1", "delivery_rev": "deliv-rev-1",
+            "approved_assessment_id": "asmt-1", "deliverable_kind": "report",
+            "granted_approve_actor": "owner-1", "granted_commission_actor": "owner-1", "granted_choose_mode_actor": "owner-1",
+            "ceiling": {
+                "effect_class": "artifact_only", "repo_access": "read", "landing_policy": "none",
+                "preview_access": "none", "egress_profile": "read_only", "github_api_access": "none",
+                "delegation_allowed": False, "remaining_depth": 0, "remaining_children": 0,
+                "min_proof_requirement": "turn_evidence", "deadline_epoch_s": 2000000000,
+                "remaining_timeout_seconds": 3600, "remaining_seats": 1, "max_inflight": 1,
+                "current_inflight": 0, "max_brief_bytes": 65536,
+            },
+            "allowed_repos": [REPO_NAME], "allowed_source_refs": ["main"], "allowed_landing_destinations": [],
+        }
+        snapshot = {"title": "Approved title", "comments": [{"id": 1, "author": "owner-login", "body": "Approved clarification.", "created_at": "t", "updated_at": "t"}]}
+        def _snapshot_facts():
+            rendered = self.cf.build_issue_snapshot_brief(
+                "acme-org/project-repo", 991, issue_body, snapshot["comments"],
+                fetched_at=self.cf.rfc3339(self.clock[0]), owner_logins=["owner-login"], title=snapshot["title"],
+            )
+            return self.cf.issue_snapshot_brief_sha256(rendered)
+        def facts(_n, _r, _s):
+            approval["snapshot_sha256"] = _snapshot_facts()
+            return _valid_raw_facts(
+                authenticated_principal_id="owner-1", approver_id="owner-1", approval_id="mnd-snapshot-order:1",
+                issue_body=issue_body, source_repo="acme-org/project-repo", source_issue=991,
+                source_body_sha256=hashlib.sha256(issue_body.encode("utf-8")).hexdigest(),
+                snapshot_sha256=_snapshot_facts(),
+                mandate={
+                    "lookup": "present", "events": [{"kind": "issued", "record": approval}],
+                    "mandate_id": "mnd-snapshot-order", "grant_version": 1,
+                    "commissioner_id": "owner-1", "mode_chooser_id": "owner-1", "action_held": False,
+                    "requested_goal_rev": "goal-r1",
+                    "mandate_repo": "acme-org/project-repo", "mandate_issue": 991,
+                },
+            )
+        args = self._args(name="w-order-snapshot", role="policy-auditor", reports_to="lead-ops", issue=991)
+        args.snapshot_issue = True
+        args.brief_from_issue = False
+        args.mandate_id = "mnd-snapshot-order"
+        args.mandate_version = 1
+        args.mandate_repo = "acme-org/project-repo"
+        env = self._env()
+        env.update(CW_FLOOR_ENVIRONMENT="staging", CW_FLOOR_TENANT_ID="tenant-1")
+        def _fetch(*_a, **_kw):
+            return snapshot["title"], issue_body, list(snapshot["comments"]), "2026-01-01T00:00:00Z"
+
+        with mock.patch.object(self.cf, "_fetch_github_issue_snapshot", side_effect=_fetch), \
+             mock.patch.object(self.cf, "_snapshot_owner_logins", return_value=["owner-login"]):
+            self.assertEqual(self._launch_outer(args, facts_provider=facts, env=env), 0)
+            self.assertEqual(len(self.transport.queue_posts), 1)
+            record_path = self.state / "cloud" / "w-order-snapshot.json"
+            saved_record = record_path.read_bytes()
+
+            self.assertEqual(self._launch_outer(types.SimpleNamespace(**vars(args)), facts_provider=facts, env=env), 0)
+            snapshot["comments"].append({"id": 2, "author": "owner-login", "body": "Post-approval new comment.", "created_at": "u", "updated_at": "u"})
+            self.assertEqual(self._launch_outer(types.SimpleNamespace(**vars(args)), facts_provider=facts, env=env), 0)
+            snapshot["title"] = "Post-approval title drift"
+            self.assertEqual(self._launch_outer(types.SimpleNamespace(**vars(args)), facts_provider=facts, env=env), 0)
+
+        self.assertEqual(len(self.transport.queue_posts), 1)
+        self.assertEqual(record_path.read_bytes(), saved_record)
 
     def test_s_com_1_paired_approvals_same_destination_and_eligible_gated_code_control(self):
         import fleetkit.exec_client.kernel as kmod
@@ -607,6 +765,9 @@ class TestExecCommissioningFixture(Base):
         rec_v1 = {
             "mandate_id": "mnd-issue-580",
             "grant_version": 1,
+            "mandate_repo": "acme-org/project-repo",
+            "mandate_issue": 580,
+            "source_body_sha256": hashlib.sha256(b"approved-580").hexdigest(),
             "principal_id": "owner-1",
             "tenant_id": "tenant-1",
             "environment": "staging",
@@ -681,6 +842,10 @@ class TestExecCommissioningFixture(Base):
             "mode_chooser_id": "owner-1",
             "action_held": False,
             "requested_goal_rev": "goal-r1",
+            "requested_source_repo": "acme-org/project-repo",
+            "requested_source_issue": 580,
+            "requested_source_body_sha256": hashlib.sha256(b"approved-580").hexdigest(),
+            "requested_snapshot_sha256": "",
             "requested_tenant_id": "tenant-1",
             "requested_environment": "staging",
             "requested_repo": "acme-org/widget-service",
@@ -784,6 +949,9 @@ class TestExecCommissioningFixture(Base):
         rec_v1 = {
             "mandate_id": "mnd-issue-581",
             "grant_version": 1,
+            "mandate_repo": "acme-org/project-repo",
+            "mandate_issue": 581,
+            "source_body_sha256": hashlib.sha256(issue_body.encode("utf-8")).hexdigest(),
             "principal_id": "owner-1",
             "tenant_id": "tenant-1",
             "environment": "staging",
@@ -879,6 +1047,10 @@ class TestExecCommissioningFixture(Base):
             "mode_chooser_id": "owner-1",
             "action_held": False,
             "requested_goal_rev": revs["goal_rev"],
+            "requested_source_repo": "acme-org/project-repo",
+            "requested_source_issue": 581,
+            "requested_source_body_sha256": hashlib.sha256(issue_body.encode("utf-8")).hexdigest(),
+            "requested_snapshot_sha256": "",
             "requested_tenant_id": "tenant-1",
             "requested_environment": "staging",
             "requested_repo": "acme-org/widget-service",
@@ -938,6 +1110,9 @@ class TestExecCommissioningFixture(Base):
         rec_v1 = {
             "mandate_id": "mnd-crash-1",
             "grant_version": 1,
+            "mandate_repo": "acme-org/project-repo",
+            "mandate_issue": 581,
+            "source_body_sha256": hashlib.sha256("## Goal\nSynthetic approved control.\n\n## Plan\nVerify the exact issue body.\n\n## Criteria\nOne exact submission.\n\n## Delivery\nReport only.\n".encode("utf-8")).hexdigest(),
             "principal_id": "owner-1",
             "tenant_id": "tenant-1",
             "environment": "staging",
@@ -1422,6 +1597,8 @@ class TestExecCommissioningFixture(Base):
         orig_revs = self.cf.extract_exact_plan_revisions(orig_body)
         rec_v1 = {
             "mandate_id": "mnd-taut-1", "grant_version": 1, "principal_id": "owner-1",
+            "mandate_repo": "acme-org/project-repo", "mandate_issue": 77,
+            "source_body_sha256": hashlib.sha256(orig_body.encode("utf-8")).hexdigest(),
             "tenant_id": "tenant-1", "environment": "staging",
             "goal_rev": orig_revs["goal_rev"], "plan_rev": orig_revs["plan_rev"], "approved_assessment_id": "asmt-1",
             "criteria_rev": orig_revs["criteria_rev"], "delivery_rev": orig_revs["delivery_rev"],
@@ -1480,6 +1657,9 @@ class TestExecCommissioningFixture(Base):
                 "lookup": mf["lookup"], "events": mf["events"], "mandate_id": mf["mandate_id"], "grant_version": mf["grant_version"],
                 "commissioner_id": mf["commissioner_id"], "mode_chooser_id": mf["mode_chooser_id"], "action_held": mf["action_held"],
                 "requested_goal_rev": mf["requested_goal_rev"], "requested_tenant_id": "tenant-1", "requested_environment": "staging",
+                "requested_source_repo": "acme-org/project-repo", "requested_source_issue": 77,
+                "requested_source_body_sha256": hashlib.sha256(issue_body.encode("utf-8")).hexdigest(),
+                "requested_snapshot_sha256": "",
                 "requested_repo": REPO_NAME, "requested_source_ref": "main",
                 "requested_deadline_epoch_s": 1900000900, "requested_timeout_seconds": 600, "requested_seats": 1,
                 "requested_brief_bytes": 128, "requested_deleg_depth": 0, "requested_deleg_children": 0, "base": base,
@@ -1494,11 +1674,11 @@ class TestExecCommissioningFixture(Base):
         # 2) Plan changed after approval -> refused.
         d2 = _eval(orig_body.replace("Step 1.", "Step 1 modified."))
         self.assertFalse(d2["eligible"])
-        self.assertEqual(d2["error_code"], "plan_revision_mismatch")
+        self.assertEqual(d2["error_code"], "mandate_source_binding_mismatch")
         # 3) Delivery changed after approval -> refused.
         d3 = _eval(orig_body.replace("Report only.", "Write and push."))
         self.assertFalse(d3["eligible"])
-        self.assertIn(d3["error_code"], ("deliverable_revision_mismatch", "plan_revision_mismatch"))
+        self.assertIn(d3["error_code"], ("mandate_source_binding_mismatch", "deliverable_revision_mismatch", "plan_revision_mismatch"))
         # 4) Same person as author and assessor -> refused.
         d4 = _eval(orig_body, author_id="same-person", assessor_id="same-person")
         self.assertFalse(d4["eligible"])
@@ -1955,6 +2135,8 @@ class TestExecCommissioningFixture(Base):
         issue_body = "## Goal\nG\n\n## Plan\nP\n\n## Criteria\nC\n\n## Delivery\nD\n"
         revs = self.cf.extract_exact_plan_revisions(issue_body)
         rec_p = json.loads(json.dumps(rec_deleg))
+        rec_p["mandate_issue"] = 501
+        rec_p["source_body_sha256"] = hashlib.sha256(issue_body.encode("utf-8")).hexdigest()
         rec_p["goal_rev"], rec_p["criteria_rev"], rec_p["delivery_rev"] = revs["goal_rev"], revs["criteria_rev"], revs["delivery_rev"]
         rec_p.pop("plan_rev", None)
         rec_p["approved_assessment_id"] = "asmt-1"
@@ -1992,6 +2174,9 @@ class TestExecCommissioningFixture(Base):
             "lookup": mf["lookup"], "events": mf["events"], "mandate_id": mf["mandate_id"], "grant_version": mf["grant_version"],
             "commissioner_id": mf["commissioner_id"], "mode_chooser_id": mf["mode_chooser_id"], "action_held": mf["action_held"],
             "requested_goal_rev": mf["requested_goal_rev"], "requested_tenant_id": "tenant-1", "requested_environment": "staging",
+            "requested_source_repo": "acme-org/project-repo", "requested_source_issue": 501,
+            "requested_source_body_sha256": hashlib.sha256(issue_body.encode("utf-8")).hexdigest(),
+            "requested_snapshot_sha256": "",
             "requested_repo": REPO_NAME, "requested_source_ref": "main",
             "requested_deadline_epoch_s": 1900000900, "requested_timeout_seconds": 600, "requested_seats": 1,
             "requested_brief_bytes": 64, "requested_deleg_depth": 0, "requested_deleg_children": 0, "base": base_no_app,
@@ -5297,6 +5482,9 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
                     "record": {
                         "mandate_id": "mnd-tight",
                         "grant_version": 1,
+                        "mandate_repo": "acme-org/project-repo",
+                        "mandate_issue": 2589,
+                        "source_body_sha256": hashlib.sha256("## Goal\nSynthetic approved control.\n\n## Plan\nVerify the exact issue body.\n\n## Criteria\nOne exact submission.\n\n## Delivery\nReport only.\n".encode("utf-8")).hexdigest(),
                         "principal_id": "owner-1",
                         "tenant_id": "tenant-1",
                         "environment": "production",
@@ -5338,6 +5526,9 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
         tr = _SyntheticQueueBlobTransport()
         args = self._args(name="w-ceil-dl", role="policy-auditor")
         args.hard = "2h"  # requested deadline = now + 7200 > allowed now + 3600
+        args.mandate_id = "mnd-tight"
+        args.mandate_version = 1
+        args.mandate_repo = "acme-org/project-repo"
         env = self._env()
         env["CW_FLOOR_TENANT_ID"] = "tenant-1"
         env["CW_FLOOR_ENVIRONMENT"] = "production"
