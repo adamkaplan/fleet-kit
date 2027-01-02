@@ -4494,7 +4494,7 @@ def extract_exact_plan_revisions(issue_body, *, comments=None):
     return revs
 
 
-def reconcile_mandate_running_work(record, *, lookup, events, mandate_id, grant_version, now_epoch_s, transport, save_record=None):
+def reconcile_mandate_running_work(record, *, lookup, events, mandate_id, grant_version, now_epoch_s, transport, save_record=None, bind_work_id=None):
     """Evaluate running work against compiled Lean `exec.mandate_running_action` and drive
     Floor cancel retries via the existing `cancel_http_work` / `reconcile_cancel_http_work`
     loop until Floor confirms terminal state. Zero policy logic in Python; zero new store."""
@@ -4562,7 +4562,9 @@ def reconcile_mandate_running_work(record, *, lookup, events, mandate_id, grant_
     if wid and wid != original_wid:
         record["work_id"] = wid
         try:
-            if save_record is not None:
+            if bind_work_id is not None:
+                bind_work_id(wid, exact_lookup)
+            elif save_record is not None:
                 save_record(record)
         except Exception as err:
             # The exact point read still authorizes cancellation, but never copy an unbound ID
@@ -6526,7 +6528,8 @@ def _exec_spec_bind_failure_reason(state_dir, domain_key, *, spec_sha256, worker
 
 
 def _persist_confirmed_exec_work_id_unchecked(
-    state_dir, worker_name, idempotency_key, confirmed_wid, *, domain_key="", spec_sha256="", refusal_out=None
+    state_dir, worker_name, idempotency_key, confirmed_wid, *, domain_key="", spec_sha256="",
+    admitted_lookup=None, refusal_out=None
 ):
     """Recoverably bind one exact admitted ID to record + cached spec under the record writer's lock."""
     wid = str(confirmed_wid or "").strip()
@@ -6569,6 +6572,16 @@ def _persist_confirmed_exec_work_id_unchecked(
         if existing and existing != wid:
             _log_exec_admission_lookup_error(wname, "work_id_conflict domain=%s idem=%s" % (expected_domain, idem_key))
             return refuse("work_id_conflict")
+        exact_lookup = admitted_lookup if isinstance(admitted_lookup, dict) else None
+        lookup_proves = bool(
+            exact_lookup
+            and str(exact_lookup.get("lookup_status") or "").strip() == "admitted"
+            and str(exact_lookup.get("idempotency_key") or "").strip() == idem_key
+            and str(exact_lookup.get("work_id") or "").strip() == wid
+            and str(exact_lookup.get("spec_sha256") or "").strip() == expected_sha
+        )
+        if exact_lookup is not None and not lookup_proves:
+            return refuse("admission_lookup_mismatch")
         try:
             from fleetkit.exec_client import SubmissionStore
             submission_store = SubmissionStore(os.path.join(str(state_dir), "exec-submissions.json"))
@@ -6577,6 +6590,27 @@ def _persist_confirmed_exec_work_id_unchecked(
                 owner=owner, worker=wname,
                 supervisor_id=str(fresh.get("exec_supervisor_id") or ""),
             )
+            if (
+                not preflight.get("ok")
+                and preflight.get("refusal") == "submission_not_admitted"
+                and lookup_proves
+            ):
+                # The exact point read is durable evidence for the same queued admission.
+                # SubmissionStore executes the compiled transition; Python supplies facts only.
+                submission_store.step(
+                    expected_domain, expected_sha, "stored_observation",
+                    expected_idempotency_key=idem_key,
+                    lookup_status="admitted",
+                    lookup_idempotency_key=idem_key,
+                    work_id=wid,
+                    found_spec_sha256=expected_sha,
+                    lookup_error_code=str(exact_lookup.get("error_code") or ""),
+                )
+                preflight = submission_store.check_confirmed_work_id(
+                    expected_domain, expected_sha, idem_key, wid,
+                    owner=owner, worker=wname,
+                    supervisor_id=str(fresh.get("exec_supervisor_id") or ""),
+                )
         except Exception as err:
             code = str(getattr(err, "code", "") or "")
             return refuse(code or ("submission_store_io:%s" % type(err).__name__))
@@ -6639,12 +6673,14 @@ def _persist_confirmed_exec_work_id_unchecked(
 
 
 def _persist_confirmed_exec_work_id(
-    state_dir, worker_name, idempotency_key, confirmed_wid, *, domain_key="", spec_sha256="", refusal_out=None
+    state_dir, worker_name, idempotency_key, confirmed_wid, *, domain_key="", spec_sha256="",
+    admitted_lookup=None, refusal_out=None
 ):
     try:
         return _persist_confirmed_exec_work_id_unchecked(
             state_dir, worker_name, idempotency_key, confirmed_wid,
-            domain_key=domain_key, spec_sha256=spec_sha256, refusal_out=refusal_out,
+            domain_key=domain_key, spec_sha256=spec_sha256,
+            admitted_lookup=admitted_lookup, refusal_out=refusal_out,
         )
     except (OSError, ValueError, FloorError) as err:
         _log_exec_admission_lookup_error(worker_name, "record_io_error:%s" % type(err).__name__)
@@ -9301,6 +9337,9 @@ class ExecSupervisorRunner:
                         status=str(rcpt.get("terminal_state") or prior.get("status") or "done"),
                         result_id=rid,
                         ended_at_epoch=prior.get("delivered_at") or now_s,
+                        landed_sha=str(prior.get("landed_sha") or "").strip(),
+                        proof_requirement=str(prior.get("proof_requirement") or ""),
+                        proof_satisfied=prior.get("proof_satisfied") is True,
                     )
                 delivered_budget[0] += 1
                 return str(prior["disposition"])
@@ -9536,11 +9575,7 @@ class ExecSupervisorRunner:
                     status=str(rcpt.get("terminal_state") or journal_entry.get("status") or "done"),
                     result_id=rid,
                     ended_at_epoch=journal_entry.get("delivered_at") or now_s,
-                    landed_sha=(
-                        proof_obj.get("landed_sha") or ""
-                        if proof_obj.get("requirement") == "landed_commit" and proof_obj.get("satisfied") is True
-                        else ""
-                    ),
+                    landed_sha=str(proof_obj.get("landed_sha") or ""),
                     proof_requirement=proof_obj.get("requirement") or "",
                     proof_satisfied=proof_obj.get("satisfied") is True,
                 )
@@ -10490,6 +10525,33 @@ class ExecSupervisorRunner:
                     expected_rec.clear()
                     expected_rec.update(refreshed)
 
+                def bind_mandate_work_id(wid, exact_lookup):
+                    refusal = []
+                    bound = _persist_confirmed_exec_work_id(
+                        self.state_dir,
+                        str(expected_rec.get("worker") or ""),
+                        str(expected_rec.get("exec_idempotency_key") or ""),
+                        wid,
+                        domain_key=str(expected_rec.get("exec_domain_key") or ""),
+                        spec_sha256=str(expected_rec.get("exec_spec_sha256") or ""),
+                        admitted_lookup=exact_lookup,
+                        refusal_out=refusal,
+                    )
+                    if bound != wid:
+                        raise D["CloudError"](
+                            "mandate work_id bind refused (%s)"
+                            % ((refusal or ["work_id_bind_failed"])[0])
+                        )
+                    bound_wid[0] = wid
+                    refreshed = _read_safe_json_obj(
+                        os.path.join(self.state_dir, "cloud", str(expected_rec.get("worker") or "") + ".json"),
+                        max_bytes=D["RECORD_MAX"],
+                    )
+                    if not isinstance(refreshed, dict):
+                        raise D["CloudError"]("mandate record disappeared after work_id bind")
+                    expected_rec.clear()
+                    expected_rec.update(refreshed)
+
                 out = reconcile_mandate_running_work(
                     rec,
                     lookup=lookup,
@@ -10499,6 +10561,7 @@ class ExecSupervisorRunner:
                     now_epoch_s=now_epoch_s,
                     transport=exec_transport,
                     save_record=save_mandate_fields,
+                    bind_work_id=bind_mandate_work_id,
                 )
                 self._mandate_cancel_alerted.discard((str(rec.get("worker") or ""), mid, ver))
                 results.append({"worker": rec.get("worker"), "mandate_id": mid, "grant_version": ver, "confirmed": out["confirmed"], "issue_cancel": out["action"]["issue_cancel"]})
@@ -10836,11 +10899,9 @@ def _close_cloud_record_from_result(state_dir, worker, *, work_id="", idempotenc
         if rid and not str(fresh.get("result_id") or "").strip():
             fresh["result_id"] = rid
             changed = True
-        evidence = (
-            str(landed_sha or "").strip()
-            if str(proof_requirement or "") == "landed_commit" and proof_satisfied is True
-            else ""
-        )
+        # An observed late land is still exact terminal evidence.  Satisfaction is
+        # recorded independently so the objective policy, not the writer, decides it.
+        evidence = str(landed_sha or "").strip()
         if str(fresh.get("exec_result_landed_sha") or "").strip() != evidence:
             fresh["exec_result_landed_sha"] = evidence
             changed = True

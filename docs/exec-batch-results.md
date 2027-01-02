@@ -2,9 +2,9 @@
 
 ## Start and scope
 
-- Required start head and actual start head: `90755aa548e04db9431ddd0e1962f487df3b662e`.
+- Required start head and actual start head: `e490c5b1bce20c4609f8456dc25ea92632df79f9` (tree `b7c24db20190282e5500a3dac107455616346002`).
 - The branch was clean and named `main` at start.
-- Required ancestors were already present: `59491983e147bd8eac18bcedd619cf4af3fbddba`, `dd5f79382ffa57ee9ac936703ef2249902826a6d`, `ff33d7671506ac54d749d4372e242231bd147462`, `87419c3da40e2b6bc467b7d9454313c13ff74d36`, and `9f730544ca64cf453925a0848756be0c85f0a29a`.
+- Required ancestors were already present: `59491983e147bd8eac18bcedd619cf4af3fbddba`, `dd5f79382ffa57ee9ac936703ef2249902826a6d`, `ff33d7671506ac54d749d4372e242231bd147462`, `87419c3da40e2b6bc467b7d9454313c13ff74d36`, and `9f730544ca64cf453925a0848756be0c85f0a29a`; predecessor `0bbbcecfc18c752d96458e80cc7e55260f176832` is also an ancestor.
 - No push, pull request, merge, rebase, deployment, install, or unrelated rollout file was used.
 
 The `90755` fake-only result is superseded. `tests/fixtures/fake_generic_exec_kernel.py` is restored byte-for-byte to the `59491983` joined-start file, removing the 290-line handwritten policy port. Production continues to require and call the compiled Lean client.
@@ -40,18 +40,32 @@ All completed controls passed. The 8192-byte test anchors the fresh-token bounda
 
 A broad fake run was deliberately not used. `Method not found` noise from the restored fixture is excluded from findings; it cannot substitute for the exact compiled-kernel rows.
 
-## Real ACR pending
+## e490 real-ACR repair ledger
 
-The next real-only process must report each required row from the final commit with the exact `FLEET_EXEC_KERNEL_BIN` and pin. Required families are:
+At `e490`, all 13 multi-artifact rows errored on the incomplete seam (`KeyError: valid_name` or the same missing record-writer dependency), while the 11 linked-objective subcases failed because private record fixtures could not be replaced by the real CAS writer. The parent `90755aa5` assertions are unchanged, and the observed 13 behavioral regressions came from the `0bbbcec` one-writer conversion.
 
-- all 20 ch3we source rows and both `test_10b` transport-queued variants;
-- record token/60 KB, save-before-ACK, objective ACK/retirement, linked follow-up, lifecycle cancellation, and mandate/work-ID rows;
-- `mnd_10_plan_rev_change_permitted` and its refused twin;
-- the ten-class real union with zero skips;
-- all 161 checked-in vectors with exact matching output;
-- writer/CAS mutants with passing controls and anchored failure.
+Old writer behavior: the converted fixtures supplied only a partial `D` table, and several record fixtures were created with mode 0644 although `save_record` correctly accepts only private records. The ACK/close paths therefore silently missed their custody commit. Mandate reconciliation also reached an admitted point read while the durable submission row remained `transport_queued`, so the strict binder could not persist the exact work ID.
 
-No row is reported as green until that process completes. Fake-only observations are explicitly excluded from this ACR table.
+New writer behavior: `_record_test_dependencies` now installs the real `valid_name`, `record_lock`, `save_record`, `remove_record`, `RECORD_MAX`, and `CloudError` table, with private 0600 fixtures. A call-graph completeness control covers future omissions. Mandate point-read recovery passes the exact idempotency key, work ID and spec digest into the Lean-backed submission transition, then uses the same `_merge_cloud_record -> record_lock -> save_record` CAS writer. Close/ACK writes retain observed landed SHA independently of proof satisfaction, including prior-notice retries.
+
+Focused commands completed in this XS candidate (exit 0, final line `OK`):
+
+```text
+python3 -m unittest -v tests.switchboard.test_exec_multi_artifact.TestExecMultiArtifact.test_0_record_writer_test_dependencies_cover_production_call_graph
+python3 -m unittest -v [the eight named TestExecMultiArtifact methods containing the 13 exact rows]
+FLEET_EXEC_KERNEL_BIN=/workspace/repo/tests/fixtures/fake_generic_exec_kernel.py python3 -m unittest -v tests.switchboard.test_exec_commissioning_fixture.TestExecCommissioningFixture.test_global_polling_off_keeps_linked_objective_until_ack_after_restart
+FLEET_EXEC_KERNEL_BIN=/workspace/repo/tests/fixtures/fake_generic_exec_kernel.py python3 -m unittest -v tests.switchboard.test_exec_commissioning_fixture.TestExecCommissioningFixture.test_per_launch_cli_optin_legacy_untouched_and_empty_store_cursor3_crash_restart
+```
+
+These are controls only. The fake-specific process above was explicitly bound to its own fixture path/hash and is **not** evidence for the mandatory compiled gate. The 13 exact multi-artifact rows (including the seven subcases) and the two unchanged work-ID/objective methods pass under their focused fixture controls; no expectation was changed.
+
+Required compiled commands remain unrun in this XS worker because the pinned binary is absent and the sandbox permits light commands only. Consequently this candidate does **not** claim `Lean 161/161`, `real 26/26`, the ten-class union, zero skips, or a verified real bundle. The heavy executor must run the exact build/replay and the one-process pin command from the task, preserving the specified fake pin separation. A nonzero, skipped, or fake-only row is not reported as a pass.
+
+Main/parent comparison: the same assertions for the legacy opt-in and mandate reconciliation tests exist in `dd5f7938`/`90755aa5`; the linked terminal objective assertions passed before `0bbbcec` and remain unchanged here. The repair changes only writer dependency fixtures, private fixture mode, exact admitted work-ID recovery, and record closure/ACK custody.
+
+Candidate source SHA-256 at this ledger point: `bin/cloud_floor.py` `4a29c830f69a00ea597a9ad0c30e1ad11bd6496b32f34e71bc6ca9fd97f71a81`, `tests/switchboard/test_exec_multi_artifact.py` `c7bb241f24cfb9cfdf20e0aaeccfe42588722ada2cdcd7582b865aa77b1caab3`, and `tests/switchboard/test_exec_commissioning_fixture.py` `92dd0d90a699718e53438d2b7b6f7066fc7b04d7b565010bec63ba6b105dbebc`. The separately used narrow fake fixture hashes to `f36da8e294fcc92813d0488c65b488e10406d48bdd3f2ac0f1e0ddef3153580b`; it is not pinned as the real kernel. The start tree is `b7c24db20190282e5500a3dac107455616346002`.
+
+Writer controls already present in the suite cover lock bypass, size-cap bypass, stale-token save, replaced identity, no-op/reconciliation token behavior, recovery binding, ACK-before-custody, and stale restore. Their exact real-kernel mutants/controls and hashes remain a required heavy-executor item; this ledger does not substitute a generic nonzero exit for the named assertion.
 
 ## Invariants preserved
 

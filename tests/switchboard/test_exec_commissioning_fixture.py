@@ -3091,6 +3091,7 @@ class TestExecCommissioningFixture(Base):
             "exec_client_label": "mnd-c3.v4", "exec_mandate_repo": "acme-org/proj", "exec_mandate_issue": 42,
             "issue": 42, "repo": REPO_NAME, "reports_to": "floor-landing-design",
         }), encoding="utf-8")
+        e2e_rec_path.chmod(0o600)
         e2e_env = {
             "CW_FLOOR_EXEC_OWNER": "owner-1",
             "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-laptop-main",
@@ -3269,6 +3270,7 @@ class TestExecCommissioningFixture(Base):
                 }
                 record_path = state / "cloud" / (record["worker"] + ".json")
                 record_path.write_text(json.dumps(record), encoding="utf-8")
+                record_path.chmod(0o600)
 
                 p1 = blob_receipt_path(supervisor, 1)
                 p2 = blob_receipt_path(supervisor, 2)
