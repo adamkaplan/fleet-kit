@@ -48,7 +48,10 @@ from fleetkit.exec_client.trusted_land import (
     MAX_NORMALIZED_LAND_INPUT_BYTES,
     LandReceiptPending,
     LandReceiptRefusal,
+    TrustedLandRequest,
+    call_trusted_land_receiver,
     derive_trusted_land_candidate_identity,
+    normalize_trusted_land_request,
     verify_trusted_land_receipt,
 )
 
@@ -2310,6 +2313,257 @@ class TestTrustedLandReceiptVerifier(unittest.TestCase):
                 with self.assertRaises((LandReceiptPending, LandReceiptRefusal)) as caught:
                     verify_trusted_land_receipt(candidate, receipt)
                 self.assertNotIn("verified", caught.exception.summary.lower())
+
+
+class TestTrustedLandAdapter(unittest.TestCase):
+    """Exact fixture controls for the inactive injected trusted-Land adapter."""
+
+    def setUp(self):
+        self.manifest = {
+            "path": "candidate.bundle",
+            "kind": "git_bundle",
+            "sha256": "e" * 64,
+            "bytes": 128,
+            "base_sha": "a" * 40,
+            "head_sha": "b" * 40,
+        }
+        self.saved_result = {
+            "work_id": "wrk_land_adapter",
+            "result_id": "res_land_adapter",
+            "repo": "acme-org/widget-service",
+            "disposition": "accepted",
+            "status": "done",
+            "exec_role": "coder",
+            "proof_requirement": "landed_commit",
+            "proof_satisfied": True,
+            "artifact_manifest": [dict(self.manifest)],
+            "artifact_manifest_truncated": False,
+        }
+        self.grant = {
+            "repo": "acme-org/widget-service",
+            "destination": LAND_DESTINATION,
+            "effect_class": "land_gated",
+            "repo_access": "write",
+            "landing_policy": "main_gated",
+            "proof_requirement": "landed_commit",
+        }
+        self.adapter_input = {
+            "saved_result": self.saved_result,
+            "verified_artifact_manifest": self.manifest,
+            "original_grant": self.grant,
+            "candidate_tree_sha": "c" * 40,
+            "expected_repo": self.saved_result["repo"],
+            "destination": LAND_DESTINATION,
+        }
+        self.request = normalize_trusted_land_request(self.adapter_input)
+
+    def _reply(self, request):
+        request_dict = request.as_dict()
+        landed_sha = "d" * 40
+        return dict(
+            request_dict,
+            state="landed",
+            landed_sha=landed_sha,
+            landed_tree_sha=request.tree_sha,
+            checks_receipt={
+                "context": "land/checks",
+                "state": "success",
+                "sha": landed_sha,
+                "tree_sha": request.tree_sha,
+                "description": "verified exact tree=" + request.tree_sha[:12],
+            },
+            council_receipt={
+                "context": "land/council",
+                "state": "success",
+                "sha": landed_sha,
+                "tree_sha": request.tree_sha,
+            },
+        )
+
+    def test_trusted_land_adapter_0_eligible_original_main_grant_calls_once_with_closed_request(self):
+        receiver = mock.Mock(side_effect=self._reply)
+        verified = call_trusted_land_receiver(self.adapter_input, receiver)
+
+        self.assertIsInstance(receiver.call_args.args[0], TrustedLandRequest)
+        self.assertEqual(receiver.call_args.args[0], self.request)
+        receiver.assert_called_once_with(self.request)
+        self.assertEqual(
+            frozenset(self.request.as_dict()),
+            frozenset({
+                "work_id", "result_id", "repo", "base_sha", "head_sha", "tree_sha",
+                "bundle_sha256", "bytes", "idempotency_key",
+            }),
+        )
+        self.assertIsInstance(self.request.bytes, int)
+        self.assertNotIn("candidate.bundle", json.dumps(self.request.as_dict()))
+        self.assertEqual("verified", verified["state"])
+        self.assertEqual(self.request.idempotency_key, verified["idempotency_key"])
+
+    def test_trusted_land_adapter_1_bundle_coder_workspace_write_and_turn_evidence_call_zero(self):
+        receiver = mock.Mock(side_effect=AssertionError("ineligible source reached receiver"))
+        mutants = []
+        turn = copy.deepcopy(self.adapter_input)
+        turn["saved_result"]["exec_role"] = "bundle-coder"
+        turn["saved_result"]["proof_requirement"] = "turn_evidence"
+        turn["saved_result"]["proof_satisfied"] = True
+        turn["original_grant"] = dict(self.grant, effect_class="workspace_write", landing_policy="none", proof_requirement="turn_evidence")
+        mutants.append(turn)
+        workspace = copy.deepcopy(self.adapter_input)
+        workspace["original_grant"]["effect_class"] = "workspace_write"
+        mutants.append(workspace)
+        for mutant in mutants:
+            with self.subTest(mutant=mutant["original_grant"]["effect_class"]):
+                with self.assertRaises(LandReceiptRefusal):
+                    call_trusted_land_receiver(mutant, receiver)
+        receiver.assert_not_called()
+
+    def test_trusted_land_adapter_2_every_source_guard_mutant_calls_zero(self):
+        receiver = mock.Mock(side_effect=AssertionError("invalid source reached receiver"))
+        mutants = []
+        for field in ("repo", "destination"):
+            item = copy.deepcopy(self.adapter_input)
+            item["original_grant"][field] = "acme-org/other-service" if field == "repo" else "refs/heads/staging"
+            mutants.append(("grant_" + field, item))
+        for field, bad in (
+            ("base_sha", "f" * 40),
+            ("head_sha", "f" * 40),
+            ("sha256", "f" * 64),
+            ("bytes", 129),
+        ):
+            item = copy.deepcopy(self.adapter_input)
+            item["verified_artifact_manifest"][field] = bad
+            mutants.append(("manifest_" + field, item))
+        item = copy.deepcopy(self.adapter_input)
+        item["candidate_tree_sha"] = ""
+        mutants.append(("missing_tree", item))
+        item = copy.deepcopy(self.adapter_input)
+        del item["original_grant"]["landing_policy"]
+        mutants.append(("missing_grant", item))
+        for name, mutant in mutants:
+            with self.subTest(name=name):
+                with self.assertRaises(LandReceiptRefusal):
+                    call_trusted_land_receiver(mutant, receiver)
+        receiver.assert_not_called()
+
+    def test_trusted_land_adapter_3_every_reply_identity_mutant_reaches_only_verifier(self):
+        self.assertEqual("verified", call_trusted_land_receiver(self.adapter_input, self._reply)["state"])
+        for field in self.request.as_dict():
+            calls = []
+
+            def receiver(request, field=field):
+                reply = self._reply(request)
+                value = reply[field]
+                if field == "bytes":
+                    reply[field] = value + 1
+                else:
+                    reply[field] = str(value) + "_other"
+                calls.append(request.as_dict())
+                return reply
+
+            with self.subTest(field=field):
+                with self.assertRaises(LandReceiptRefusal) as caught:
+                    call_trusted_land_receiver(self.adapter_input, receiver)
+                self.assertEqual("land_adapter_reply_identity_mismatch", caught.exception.code)
+                self.assertEqual(1, len(calls))
+
+    def test_trusted_land_adapter_4_lost_reply_replays_same_create_once_key_and_exact_output(self):
+        baseline_calls = []
+
+        def baseline_receiver(request):
+            baseline_calls.append(request)
+            return self._reply(request)
+
+        baseline = call_trusted_land_receiver(self.adapter_input, baseline_receiver)
+        lossy_calls = []
+
+        def lossy_receiver(request):
+            lossy_calls.append(request)
+            return None if len(lossy_calls) == 1 else self._reply(request)
+
+        with self.assertRaises(LandReceiptPending) as caught:
+            call_trusted_land_receiver(self.adapter_input, lossy_receiver)
+        self.assertTrue(caught.exception.retryable)
+        replayed = call_trusted_land_receiver(self.adapter_input, lossy_receiver)
+
+        self.assertEqual(2, len(lossy_calls))
+        self.assertEqual(lossy_calls[0].idempotency_key, lossy_calls[1].idempotency_key)
+        self.assertEqual(lossy_calls[0], lossy_calls[1])
+        self.assertEqual(
+            json.dumps(baseline, sort_keys=True, separators=(",", ":")),
+            json.dumps(replayed, sort_keys=True, separators=(",", ":")),
+        )
+
+    def test_trusted_land_adapter_5_same_result_with_different_candidate_refuses_or_replays_mismatch(self):
+        changed = copy.deepcopy(self.adapter_input)
+        changed["verified_artifact_manifest"]["sha256"] = "f" * 64
+        receiver = mock.Mock(side_effect=AssertionError("changed supplied manifest reached receiver"))
+        with self.assertRaises(LandReceiptRefusal) as caught:
+            call_trusted_land_receiver(changed, receiver)
+        self.assertEqual("land_adapter_artifact_mismatch", caught.exception.code)
+        receiver.assert_not_called()
+
+        coherent_change = copy.deepcopy(self.adapter_input)
+        coherent_change["saved_result"]["artifact_manifest"][0]["sha256"] = "f" * 64
+        coherent_change["verified_artifact_manifest"]["sha256"] = "f" * 64
+        original_request = normalize_trusted_land_request(self.adapter_input)
+        changed_request = normalize_trusted_land_request(coherent_change)
+        self.assertEqual(original_request.idempotency_key, changed_request.idempotency_key)
+        self.assertNotEqual(original_request.bundle_sha256, changed_request.bundle_sha256)
+
+        def same_result_receiver(request):
+            self.assertEqual(original_request.idempotency_key, request.idempotency_key)
+            return self._reply(original_request)
+
+        with self.assertRaises(LandReceiptRefusal) as caught:
+            call_trusted_land_receiver(coherent_change, same_result_receiver)
+        self.assertEqual("land_adapter_reply_identity_mismatch", caught.exception.code)
+        self.assertEqual("bundle_sha256", caught.exception.field)
+
+    def test_trusted_land_adapter_6_raw_path_bytes_and_url_are_closed_input_refusals(self):
+        receiver = mock.Mock(side_effect=AssertionError("unknown adapter input reached receiver"))
+        for key, value in (
+            ("bundle_path", "/private/candidate.bundle"),
+            ("bundle_bytes", b"raw bundle"),
+            ("signed_url", "https://example.invalid/artifact"),
+        ):
+            mutant = dict(self.adapter_input, **{key: value})
+            with self.subTest(key=key):
+                with self.assertRaises(LandReceiptRefusal):
+                    call_trusted_land_receiver(mutant, receiver)
+        receiver.assert_not_called()
+
+    def test_trusted_land_adapter_7_terminal_refusal_and_normalized_verifier_cannot_bypass_checks(self):
+        def refused(request):
+            return dict(request.as_dict(), state="refused", refusal_reason="destination_not_eligible")
+
+        with self.assertRaises(LandReceiptRefusal) as caught:
+            call_trusted_land_receiver(self.adapter_input, refused)
+        self.assertEqual("land_receipt_refused", caught.exception.code)
+        self.assertEqual("destination_not_eligible", caught.exception.summary)
+
+        def bad_checks(request):
+            reply = self._reply(request)
+            reply["checks_receipt"]["tree_sha"] = "f" * 40
+            return reply
+
+        with self.assertRaises(LandReceiptRefusal) as caught:
+            call_trusted_land_receiver(self.adapter_input, bad_checks)
+        self.assertEqual("land_receipt_status_mismatch", caught.exception.code)
+
+    def test_trusted_land_adapter_8_production_module_has_no_transport_io_or_status_writer(self):
+        source_path = REPO / "fleetkit" / "exec_client" / "trusted_land.py"
+        source = source_path.read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        imports = {
+            alias.name.split(".")[0]
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.Import, ast.ImportFrom))
+            for alias in node.names
+        }
+        self.assertTrue(imports.isdisjoint({"http", "https", "urllib", "requests", "subprocess", "socket", "pathlib", "os"}))
+        for forbidden in ("http://", "https://", "/v1/work/results/", "status.write", "open(", "subprocess."):
+            self.assertNotIn(forbidden, source)
+        self.assertIn("receiver(request)", source)
 
 
 if __name__ == "__main__":

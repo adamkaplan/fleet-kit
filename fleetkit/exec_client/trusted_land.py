@@ -7,8 +7,10 @@ a bundle location.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+from dataclasses import dataclass
 
 MAX_NORMALIZED_LAND_INPUT_BYTES = 16 * 1024
 LAND_DESTINATION = "refs/heads/main"
@@ -36,6 +38,42 @@ _RECEIPT_KEYS = _PENDING_RECEIPT_KEYS | frozenset({
     "land_checks_receipt",
     "land_council_receipt",
 })
+_RECEIPT_REFUSAL_KEYS = _PENDING_RECEIPT_KEYS | frozenset({"refusal_reason"})
+_ADAPTER_INPUT_KEYS = frozenset({
+    "saved_result",
+    "verified_artifact_manifest",
+    "original_grant",
+    "candidate_tree_sha",
+    "expected_repo",
+    "destination",
+})
+_ORIGINAL_GRANT_KEYS = frozenset({
+    "repo",
+    "destination",
+    "effect_class",
+    "repo_access",
+    "landing_policy",
+    "proof_requirement",
+})
+_REQUEST_IDENTITY_KEYS = (
+    ("work_id", "work_id"),
+    ("result_id", "result_id"),
+    ("repo", "repo"),
+    ("base_sha", "base_sha"),
+    ("head_sha", "head_sha"),
+    ("candidate_tree_sha", "tree_sha"),
+    ("bundle_sha256", "bundle_sha256"),
+    ("bundle_bytes", "bytes"),
+)
+_REQUEST_KEYS = frozenset(request_field for _field, request_field in _REQUEST_IDENTITY_KEYS) | frozenset({"idempotency_key"})
+_REPLY_PENDING_KEYS = _REQUEST_KEYS | frozenset({"state"})
+_REPLY_LANDED_KEYS = _REPLY_PENDING_KEYS | frozenset({
+    "landed_sha",
+    "landed_tree_sha",
+    "checks_receipt",
+    "council_receipt",
+})
+_REPLY_REFUSAL_KEYS = _REPLY_PENDING_KEYS | frozenset({"refusal_reason"})
 _STATUS_BASE_KEYS = frozenset({"context", "state", "sha", "tree_sha"})
 _STATUS_KEYS = _STATUS_BASE_KEYS | frozenset({"description"})
 _SAVED_ARTIFACT_KEYS = frozenset({"path", "kind", "sha256", "bytes", "base_sha", "head_sha"})
@@ -73,6 +111,35 @@ class LandReceiptRefusal(LandReceiptError):
 
 class LandReceiptInputError(LandReceiptRefusal):
     """The normalized boundary was malformed or outside its fixed bounds."""
+
+
+@dataclass(frozen=True)
+class TrustedLandRequest:
+    """Closed, operation-neutral identity passed to one injected receiver callable."""
+
+    work_id: str
+    result_id: str
+    repo: str
+    base_sha: str
+    head_sha: str
+    tree_sha: str
+    bundle_sha256: str
+    bytes: int
+    idempotency_key: str
+
+    def as_dict(self) -> dict:
+        """Return only the provisional receiver fields, never artifact data or location."""
+        return {
+            "work_id": self.work_id,
+            "result_id": self.result_id,
+            "repo": self.repo,
+            "base_sha": self.base_sha,
+            "head_sha": self.head_sha,
+            "tree_sha": self.tree_sha,
+            "bundle_sha256": self.bundle_sha256,
+            "bytes": self.bytes,
+            "idempotency_key": self.idempotency_key,
+        }
 
 
 def _fail(code: str, summary: str, *, field: str = "") -> LandReceiptRefusal:
@@ -174,7 +241,13 @@ def _validate_receipt(receipt: object) -> dict:
         if frozenset(receipt) not in (_PENDING_RECEIPT_KEYS, _RECEIPT_KEYS):
             raise _fail("land_receipt_input_invalid", "Land receipt has invalid keys")
         return receipt
-    return _require_closed_object(receipt, _RECEIPT_KEYS, "Land receipt")
+    if state == "landed" or "refusal_reason" not in receipt:
+        return _require_closed_object(receipt, _RECEIPT_KEYS, "Land receipt")
+    receipt = _require_closed_object(receipt, _RECEIPT_REFUSAL_KEYS, "Land receipt")
+    reason = receipt["refusal_reason"]
+    if not _is_valid_id(reason):
+        raise _fail("land_receipt_input_invalid", "Land receipt refusal reason is invalid", field="refusal_reason")
+    return receipt
 
 
 def _single_status(value: object, label: str) -> dict:
@@ -233,6 +306,8 @@ def verify_trusted_land_receipt(candidate_identity: object, normalized_receipt: 
     if state in _PENDING_STATES:
         raise LandReceiptPending("land_receipt_not_terminal", "Land receipt is pending")
     if state != "landed":
+        if "refusal_reason" in receipt:
+            raise _fail("land_receipt_refused", receipt["refusal_reason"], field="state")
         raise _fail("land_receipt_not_terminal", "Land receipt is not in the accepted terminal state", field="state")
 
     landed_sha = receipt["landed_sha"]
@@ -268,3 +343,138 @@ def verify_trusted_land_receipt(candidate_identity: object, normalized_receipt: 
         "landed_tree_sha": landed_tree_sha,
         "state": "verified",
     }
+
+
+def _trusted_land_idempotency_key(candidate: dict) -> str:
+    replay_resource = {
+        "work_id": candidate["work_id"],
+        "result_id": candidate["result_id"],
+        "repo": candidate["repo"],
+        "destination": candidate["destination"],
+    }
+    raw = json.dumps(replay_resource, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    return "trusted-land.v1:" + hashlib.sha256(raw).hexdigest()
+
+
+def _eligible_adapter_candidate(adapter_input: object) -> tuple[dict, TrustedLandRequest]:
+    _bounded(adapter_input, "trusted-Land adapter input")
+    value = _require_closed_object(adapter_input, _ADAPTER_INPUT_KEYS, "trusted-Land adapter input")
+    saved_result = value["saved_result"]
+    manifest = value["verified_artifact_manifest"]
+    grant = value["original_grant"]
+    _bounded(saved_result, "saved result")
+    _bounded(manifest, "verified artifact manifest")
+    _bounded(grant, "original grant")
+    if not isinstance(saved_result, dict) or not isinstance(manifest, dict):
+        raise _fail("land_adapter_input_invalid", "saved result or artifact manifest is invalid")
+    grant = _require_closed_object(grant, _ORIGINAL_GRANT_KEYS, "original grant")
+
+    if (
+        saved_result.get("disposition") != "accepted"
+        or saved_result.get("status") != "done"
+        or saved_result.get("proof_satisfied") is not True
+        or saved_result.get("proof_requirement") != "landed_commit"
+    ):
+        raise _fail("land_adapter_result_ineligible", "saved result is not an accepted landed-commit result")
+    if saved_result.get("exec_role") == "bundle-coder":
+        raise _fail("land_adapter_result_ineligible", "bundle-coder turn evidence is not a Land grant")
+    exact_grant = {
+        "effect_class": "land_gated",
+        "repo_access": "write",
+        "landing_policy": "main_gated",
+        "proof_requirement": "landed_commit",
+    }
+    if any(grant.get(field) != expected for field, expected in exact_grant.items()):
+        raise _fail("land_adapter_grant_missing", "original exact main-gated grant is missing")
+    if grant["repo"] != value["expected_repo"] or saved_result.get("repo") != value["expected_repo"]:
+        raise _fail("land_adapter_repo_mismatch", "expected repository is not bound to the saved result and grant")
+    if grant["destination"] != value["destination"] or value["destination"] != LAND_DESTINATION:
+        raise _fail("land_adapter_destination_mismatch", "destination is not the exact main-gated route")
+
+    saved_manifest = saved_result.get("artifact_manifest")
+    if saved_result.get("artifact_manifest_truncated") is True or not isinstance(saved_manifest, list):
+        raise _fail("land_adapter_manifest_invalid", "saved result manifest is incomplete")
+    candidates = [
+        item for item in saved_manifest
+        if isinstance(item, dict) and item.get("path") == "candidate.bundle"
+    ]
+    if len(candidates) != 1 or candidates[0] != manifest or manifest.get("path") != "candidate.bundle":
+        raise _fail("land_adapter_artifact_mismatch", "verified candidate does not match the exact saved result manifest")
+
+    candidate = derive_trusted_land_candidate_identity(
+        saved_result,
+        manifest,
+        value["candidate_tree_sha"],
+        destination=value["destination"],
+    )
+    request_values = {
+        request_field: candidate[candidate_field]
+        for candidate_field, request_field in _REQUEST_IDENTITY_KEYS
+    }
+    request = TrustedLandRequest(
+        **request_values,
+        idempotency_key=_trusted_land_idempotency_key(candidate),
+    )
+    return candidate, request
+
+
+def normalize_trusted_land_request(adapter_input: object) -> TrustedLandRequest:
+    """Validate durable eligibility and return one closed request without invoking a receiver."""
+    _candidate, request = _eligible_adapter_candidate(adapter_input)
+    return request
+
+
+def _normalize_trusted_land_reply(request: TrustedLandRequest, candidate: dict, reply: object) -> dict:
+    if reply is None:
+        raise LandReceiptPending("land_adapter_reply_missing", "Land receiver reply is pending")
+    _bounded(reply, "trusted-Land receiver reply")
+    if not isinstance(reply, dict):
+        raise _fail("land_adapter_reply_invalid", "trusted-Land receiver reply is invalid")
+    state = reply.get("state")
+    if state in _PENDING_STATES:
+        expected_keys = _REPLY_PENDING_KEYS
+    elif state == "landed":
+        expected_keys = _REPLY_LANDED_KEYS
+    else:
+        expected_keys = _REPLY_REFUSAL_KEYS
+    reply = _require_closed_object(reply, expected_keys, "trusted-Land receiver reply")
+    request_dict = request.as_dict()
+    for field in _REQUEST_KEYS:
+        if reply[field] != request_dict[field]:
+            raise _fail("land_adapter_reply_identity_mismatch", f"trusted-Land reply identity mismatch in {field}", field=field)
+
+    normalized = {
+        receipt_field: candidate[candidate_field]
+        for candidate_field, receipt_field in CANDIDATE_IDENTITY_FIELDS
+    }
+    normalized["state"] = state
+    if state == "landed":
+        normalized.update({
+            "landed_sha": reply["landed_sha"],
+            "landed_tree_sha": reply["landed_tree_sha"],
+            "land_checks_receipt": reply["checks_receipt"],
+            "land_council_receipt": reply["council_receipt"],
+        })
+    elif state not in _PENDING_STATES:
+        reason = reply["refusal_reason"]
+        if not _is_valid_id(reason):
+            raise _fail("land_adapter_reply_invalid", "trusted-Land refusal reason is invalid", field="refusal_reason")
+        normalized["refusal_reason"] = reason
+    return normalized
+
+
+def call_trusted_land_receiver(adapter_input: object, receiver) -> dict:
+    """Call one injected provisional receiver and verify its exact stored-result receipt.
+
+    There is no production caller, transport, URL, token, artifact read, status
+    write, or retry loop here. A missing reply is retryable; repeating this call
+    with the same saved inputs recreates the same request and idempotency key.
+    """
+    if not callable(receiver):
+        raise _fail("land_adapter_input_invalid", "trusted-Land receiver callable is invalid")
+    candidate, request = _eligible_adapter_candidate(adapter_input)
+    reply = receiver(request)
+    normalized = _normalize_trusted_land_reply(request, candidate, reply)
+    verified = verify_trusted_land_receipt(candidate, normalized)
+    verified["idempotency_key"] = request.idempotency_key
+    return verified
