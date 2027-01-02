@@ -18,11 +18,20 @@ var ErrMalformedEventDecision = errors.New("malformed gov.step_event output")
 
 // DecisionEvent is the exact transport fact presented to the ordered-event kernel step.
 type DecisionEvent struct {
-	EventID, InitiativeID, Source, ContentDigest, Answer     string
-	Sequence                                                 int64
-	Kind, ItemID                                             string
-	MandateID, HolderID, PreviousHolderID                    string
-	GrantVersion, HolderGeneration, PreviousHolderGeneration int64
+	EventID                  string `json:"event_id"`
+	InitiativeID             string `json:"initiative_id"`
+	Source                   string `json:"source"`
+	ContentDigest            string `json:"content_digest"`
+	Answer                   string `json:"answer"`
+	Sequence                 int64  `json:"sequence"`
+	Kind                     string `json:"kind"`
+	ItemID                   string `json:"item_id"`
+	MandateID                string `json:"mandate_id"`
+	HolderID                 string `json:"holder_id"`
+	PreviousHolderID         string `json:"previous_holder_id"`
+	GrantVersion             int64  `json:"grant_version"`
+	HolderGeneration         int64  `json:"holder_generation"`
+	PreviousHolderGeneration int64  `json:"previous_holder_generation"`
 }
 
 // EventDecision is the durable answer returned by the service. Result is the kernel's

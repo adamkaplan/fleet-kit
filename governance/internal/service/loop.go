@@ -64,8 +64,8 @@ type Options struct {
 	MandateInput                                                                                json.RawMessage
 }
 type Answer struct {
-	Terminal string
-	Verified bool
+	Terminal, WorkID, ResultID, Digest string
+	Verified                           bool
 }
 type LandingEvidence struct {
 	Verified                                                                       bool
@@ -189,6 +189,43 @@ func (l *Loop) ResolveBase(id string, b ResolvedBase) {
 	l.bases[id] = b
 }
 func (l *Loop) OrderCount() int { l.mu.Lock(); defer l.mu.Unlock(); return len(l.orders) }
+
+func (l *Loop) initiativeItemKeys() []string {
+	if l.initiative == nil {
+		return nil
+	}
+	keys := make([]string, 0, len(l.initiative.Items))
+	for _, item := range l.initiative.Items {
+		keys = append(keys, l.opts.Namespace+"::"+l.initiative.Goal+"/"+l.initiative.Commission+"-"+item.ID+"/"+l.initiative.Revision)
+	}
+	return keys
+}
+
+// Complete asks the compiled completion rule about exact saved facts. A row,
+// item name, or transient worker statement cannot complete the initiative.
+func (l *Loop) Complete(ctx context.Context) (bool, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.initiative == nil {
+		return false, errors.New("initiative is not loaded")
+	}
+	facts, err := l.facts(ctx)
+	if err != nil {
+		return false, err
+	}
+	params := map[string]any{"graph": l.graph(), "facts": facts, "stored_acceptance": nil, "caretaker_statement": ""}
+	out, err := l.kernel.Call(ctx, "gov.step_settle", mustJSON(params))
+	if err != nil {
+		return false, fmt.Errorf("evaluate exact completion: %w", err)
+	}
+	var decision struct {
+		Accepted bool `json:"accepted"`
+	}
+	if err := json.Unmarshal(out, &decision); err != nil {
+		return false, fmt.Errorf("decode exact completion: %w", err)
+	}
+	return decision.Accepted, nil
+}
 
 func (l *Loop) RecoverClaims(ctx context.Context) error {
 	l.mu.Lock()

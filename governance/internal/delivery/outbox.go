@@ -57,11 +57,11 @@ func (o *Outbox) Deliver(ctx context.Context, order journal.Order) (string, erro
 	lookupState := "not_asked"
 	kind := "send"
 	if order.SubmissionState == "transport_queued" {
-		hasDuty, err := o.hasRecoveryDuty(ctx, order)
+		_, future, err := o.recoveryDuty(ctx, order)
 		if err != nil {
 			return "", o.unknownDuty(ctx, order, err)
 		}
-		if hasDuty {
+		if future {
 			return "", ErrLookupUnknown
 		}
 		kind = "lookup"
@@ -88,6 +88,9 @@ func (o *Outbox) Deliver(ctx context.Context, order journal.Order) (string, erro
 			if err != nil {
 				return "", o.unknownDuty(ctx, order, err)
 			}
+			if err := o.closeRecoveryDuty(ctx, order); err != nil {
+				return "", errors.Join(ErrLookupUnknown, err)
+			}
 			return work, nil
 		}
 		lookupState = reply.LookupState
@@ -101,14 +104,16 @@ func (o *Outbox) Deliver(ctx context.Context, order journal.Order) (string, erro
 		if err != nil {
 			return "", o.unknownDuty(ctx, order, err)
 		}
-		if retried {
-			return "", o.unknownDuty(ctx, order, errors.New("confirmed absent but retry is already uncertain"))
-		}
 		if err := o.permission(ctx, order, lookupState); err != nil {
 			return "", err
 		}
-		if err := o.commitRetry(ctx, order); err != nil {
-			return "", err
+		if !retried {
+			if err := o.commitRetry(ctx, order); err != nil {
+				return "", err
+			}
+		}
+		if err := o.closeRecoveryDuty(ctx, order); err != nil {
+			return "", errors.Join(ErrLookupUnknown, err)
 		}
 		reply, err = o.call(ctx, recipientWire{Kind: "send", OperationID: order.OperationID, IdempotencyKey: order.IdempotencyKey, ItemID: order.ItemID})
 		if err != nil {
@@ -166,21 +171,47 @@ func (o *Outbox) now() time.Time {
 }
 
 func (o *Outbox) dutyAvailable() time.Time {
-	if !o.LookupDeadline.IsZero() {
+	if !o.LookupDeadline.IsZero() && o.LookupDeadline.After(o.now()) {
 		return o.LookupDeadline
 	}
-	return o.now()
+	return o.now().Add(100 * time.Millisecond)
 }
 
-func (o *Outbox) hasRecoveryDuty(ctx context.Context, order journal.Order) (bool, error) {
+func (o *Outbox) recoveryDuty(ctx context.Context, order journal.Order) (due, future bool, err error) {
 	if o.Store == nil {
-		return false, errors.New("outbox store is required")
+		return false, false, errors.New("outbox store is required")
 	}
 	_, duties, err := o.Store.ReadProjection(ctx, o.recoveryAggregate(order))
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
-	return len(duties) != 0, nil
+	for _, duty := range duties {
+		if duty.DutyID == o.recoveryAggregate(order)+"::duty" {
+			if duty.AvailableAt.After(o.now()) {
+				return false, true, nil
+			}
+			return true, false, nil
+		}
+	}
+	return false, false, nil
+}
+
+func (o *Outbox) closeRecoveryDuty(ctx context.Context, order journal.Order) error {
+	if o.Store == nil {
+		return errors.New("outbox store is required")
+	}
+	_, duties, err := o.Store.ReadProjection(ctx, o.recoveryAggregate(order))
+	if err != nil {
+		return err
+	}
+	for _, duty := range duties {
+		if duty.StableKey == order.IdempotencyKey || duty.DutyID == o.recoveryAggregate(order)+"::duty" {
+			if err := o.Store.CloseDuty(ctx, duty.DutyID); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (o *Outbox) retryAlreadyCommitted(ctx context.Context, order journal.Order) (bool, error) {
@@ -263,7 +294,11 @@ func (o *Outbox) saveDuty(ctx context.Context, order journal.Order, kind string,
 	if err != nil && !errors.Is(err, journal.ErrRevisionConflict) {
 		return err
 	}
-	_ = result
+	if result.Replay {
+		if err := o.Store.RescheduleDuty(ctx, o.recoveryAggregate(order)+"::duty", o.dutyAvailable()); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

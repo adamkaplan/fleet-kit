@@ -24,10 +24,22 @@ type savedRunConfig struct {
 	PollSeconds   int                `json:"poll_seconds"`
 }
 
-type fileResults struct{ records []service.ResultRecord }
+type fileResults struct{ path string }
+
+func (f fileResults) read() ([]service.ResultRecord, error) {
+	var records []service.ResultRecord
+	if err := readJSON(f.path, &records); err != nil {
+		return nil, err
+	}
+	return records, nil
+}
 
 func (f fileResults) Result(_ context.Context, order journal.Order) (service.ResultRecord, error) {
-	for _, record := range f.records {
+	records, err := f.read()
+	if err != nil {
+		return service.ResultRecord{}, err
+	}
+	for _, record := range records {
 		if record.Result.OperationID == order.OperationID && record.Result.ItemID == order.ItemID && (order.WorkID == "" || record.Result.WorkID == order.WorkID) {
 			return record, nil
 		}
@@ -35,7 +47,11 @@ func (f fileResults) Result(_ context.Context, order journal.Order) (service.Res
 	return service.ResultRecord{}, fmt.Errorf("no saved terminal result for %s", order.ItemID)
 }
 func (f fileResults) Rehydrate(_ context.Context, saved journal.Result) (service.ResultRecord, error) {
-	for _, record := range f.records {
+	records, err := f.read()
+	if err != nil {
+		return service.ResultRecord{}, err
+	}
+	for _, record := range records {
 		if record.Result == saved {
 			return record, nil
 		}
@@ -73,15 +89,16 @@ func run() error {
 	if saved.Options.HolderID == "" || saved.Options.ActiveHolderID == "" {
 		return errors.New("saved state is missing exact holder records")
 	}
-	var records []service.ResultRecord
-	if err := readJSON(resultsPath, &records); err != nil {
+	// Validate the source once. Result reads below remain live so a later
+	// terminal arrival is observed without restarting the production process.
+	if _, err := (fileResults{path: resultsPath}).read(); err != nil {
 		return fmt.Errorf("read saved results: %w", err)
 	}
 	if saved.DutyAggregate == "" {
 		return errors.New("saved state is missing duty aggregate")
 	}
-	if saved.MaxTicks < 1 || saved.PollSeconds < 0 {
-		return errors.New("saved state has invalid run bounds")
+	if saved.PollSeconds < 0 {
+		return errors.New("saved state has invalid poll interval")
 	}
 	outbox := &delivery.Outbox{Timeout: 10 * time.Second, Namespace: saved.Options.Namespace, DutyOwner: "governance-service", RecipientSocket: recipientSocket}
 	// The journal owned by Run is also required for the outbox. It is supplied
@@ -89,7 +106,20 @@ func run() error {
 	recipient := &configuredRecipient{outbox: outbox, socket: recipientSocket}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	return service.Run(ctx, service.Config{Options: saved.Options, Initiative: saved.Initiative, MaxTicks: saved.MaxTicks, PollInterval: time.Duration(saved.PollSeconds) * time.Second, DutyAggregate: saved.DutyAggregate}, service.Sources{Recipient: recipient, Results: fileResults{records: records}})
+	return service.Run(ctx, service.Config{Options: saved.Options, Initiative: saved.Initiative, PollInterval: time.Duration(saved.PollSeconds) * time.Second, DutyAggregate: saved.DutyAggregate}, service.Sources{Recipient: recipient, Results: fileResults{path: resultsPath}, Events: fileEvents{path: os.Getenv("GOVERNANCE_EVENTS_FILE")}})
+}
+
+type fileEvents struct{ path string }
+
+func (f fileEvents) Events(_ context.Context, initiative service.Initiative) ([]service.DecisionEvent, error) {
+	if f.path == "" {
+		return nil, nil
+	}
+	var events []service.DecisionEvent
+	if err := readJSON(f.path, &events); err != nil {
+		return nil, err
+	}
+	return events, nil
 }
 
 type configuredRecipient struct {
