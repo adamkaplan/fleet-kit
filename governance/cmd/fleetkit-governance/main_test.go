@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -38,6 +40,20 @@ func TestProductionMissingConfigurationIsSpecific(t *testing.T) {
 	}
 }
 
+func TestProductionOptionsCannotSeedAuthority(t *testing.T) {
+	var saved savedRunConfig
+	raw := []byte(`{"options":{"initialize_fixture_state":true,"initialize_fixture_approval":true},"initiative":{}}`)
+	if err := json.Unmarshal(raw, &saved); err != nil {
+		t.Fatal(err)
+	}
+	typeOf := reflect.TypeOf(saved.Options)
+	for _, forbidden := range []string{"InitializeFixtureState", "InitializeFixtureApproval"} {
+		if _, ok := typeOf.FieldByName(forbidden); ok {
+			t.Fatalf("production options still expose %s", forbidden)
+		}
+	}
+}
+
 func TestProductionBinaryHasNoScenarioOrCrashHooks(t *testing.T) {
 	entries, err := os.ReadDir(".")
 	if err != nil {
@@ -51,7 +67,7 @@ func TestProductionBinaryHasNoScenarioOrCrashHooks(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read %s: %v", entry.Name(), err)
 		}
-		for _, forbidden := range []string{"run-test-scenario", "GOVERNANCE_TEST_CRASH_POINT", "GOVERNANCE_TEST_CRASH_MARKER"} {
+		for _, forbidden := range []string{"run-test-scenario", "GOVERNANCE_TEST_CRASH_POINT", "GOVERNANCE_TEST_CRASH_MARKER", "InitializeFixtureState", "InitializeFixtureApproval", "initialize_fixture_state", "initialize_fixture_approval"} {
 			if strings.Contains(string(raw), forbidden) {
 				t.Fatalf("production source %s contains test hook %q", entry.Name(), forbidden)
 			}

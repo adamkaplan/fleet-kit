@@ -37,7 +37,8 @@ func TestFileResultExactTerminalIdentity(t *testing.T) {
 	order := journal.Order{OperationID: "operation-A", ItemID: "A", WorkID: "work-current"}
 	terminal := service.ResultRecord{State: service.ResultStateResult, Result: journal.Result{ReceiptID: "current", OperationID: order.OperationID, ItemID: "A", WorkID: order.WorkID, ResultID: "result-current"}}
 	wrong := service.ResultRecord{State: service.ResultStateResult, Result: journal.Result{ReceiptID: "old", OperationID: order.OperationID, ItemID: "A", WorkID: "work-old", ResultID: "result-old"}}
-	running := service.ResultRecord{State: service.ResultStateRunning, Result: journal.Result{OperationID: "operation-old", ItemID: "A", WorkID: "work-old"}, ItemID: "A"}
+	running := service.ResultRecord{State: service.ResultStateRunning, Result: journal.Result{OperationID: order.OperationID, ItemID: "A", WorkID: order.WorkID}, ItemID: "A"}
+	oldOperation := service.ResultRecord{State: service.ResultStateResult, Result: journal.Result{ReceiptID: "historical", OperationID: "operation-old", ItemID: "A", WorkID: "work-old", ResultID: "historical-result"}}
 	write := func(records []service.ResultRecord) fileResults {
 		path := filepath.Join(t.TempDir(), "results.json")
 		raw, err := json.Marshal(records)
@@ -49,7 +50,13 @@ func TestFileResultExactTerminalIdentity(t *testing.T) {
 		}
 		return fileResults{path: path}
 	}
-	got, err := write([]service.ResultRecord{running, wrong, terminal}).Result(context.Background(), order)
+	if got, err := write([]service.ResultRecord{oldOperation}).Result(context.Background(), order); err != nil || got.State != service.ResultStateRunning {
+		t.Fatalf("old operation became mismatch: got=%+v err=%v", got, err)
+	}
+	if got, err := write([]service.ResultRecord{oldOperation, running}).Result(context.Background(), order); err != nil || got.State != service.ResultStateRunning {
+		t.Fatalf("exact running was not normal: got=%+v err=%v", got, err)
+	}
+	got, err := write([]service.ResultRecord{oldOperation, running, wrong, terminal}).Result(context.Background(), order)
 	if err != nil || got.Result.ReceiptID != "current" {
 		t.Fatalf("terminal-first got=%+v err=%v", got, err)
 	}

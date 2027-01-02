@@ -47,10 +47,11 @@ func (f fileResults) Result(_ context.Context, order journal.Order) (service.Res
 			}
 		}
 	}
-	// An operation/item terminal that names a different work is not a poll state.
+	// A terminal for another operation is valid history. Only the exact
+	// operation/item with a different work proves a source mismatch.
 	for _, record := range records {
-		if record.Result.OperationID != "" && record.Result.ItemID == order.ItemID && (record.Result.OperationID != order.OperationID || record.Result.WorkID != order.WorkID) && (record.State == service.ResultStateResult || record.State == "") {
-			return service.ResultRecord{}, fmt.Errorf("result_source_mismatch: saved terminal for item %s does not match operation/work", order.ItemID)
+		if record.Result.OperationID == order.OperationID && record.Result.ItemID == order.ItemID && record.Result.WorkID != order.WorkID && (record.State == service.ResultStateResult || record.State == "") {
+			return service.ResultRecord{}, fmt.Errorf("result_source_mismatch: saved terminal for item %s does not match work", order.ItemID)
 		}
 	}
 	for i := range records {

@@ -27,6 +27,7 @@ func eventLoop(t *testing.T, initiativeID string) *Loop {
 		loop.Close()
 		t.Fatal(err)
 	}
+	seedSavedAuthority(t, loop.Journal(), loop.Options(), initiative)
 	t.Cleanup(func() { _ = loop.Close() })
 	return loop
 }

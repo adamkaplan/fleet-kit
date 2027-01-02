@@ -90,9 +90,17 @@ func (r *observingResults) count() int { r.mu.Lock(); defer r.mu.Unlock(); retur
 
 func group2Run(t *testing.T) Config {
 	opts := validOptions(t)
-	opts.InitializeFixtureApproval = true
 	ini := syntheticInitiative()
 	ini.InitiativeID = "initiative-" + t.Name()
+	setup, err := journal.Open(context.Background(), opts.DatabaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer setup.Close()
+	seedSavedAuthority(t, setup, opts, ini)
+	if _, err := setup.SaveApproval(context.Background(), fixtureApproval(opts, ini)); err != nil {
+		t.Fatal(err)
+	}
 	return Config{Options: opts, Initiative: ini, MaxTicks: 6, PollInterval: time.Millisecond, DutyAggregate: "run-" + t.Name()}
 }
 

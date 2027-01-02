@@ -181,7 +181,15 @@ func Run(ctx context.Context, cfg Config, src Sources) error {
 		if err != nil {
 			return err
 		}
-		if complete {
+		unacked, ackErr := store.UnackedResults(ctx, cfg.DutyAggregate, loop.ItemKeys()...)
+		if ackErr != nil {
+			return fmt.Errorf("read completion ACK state: %w", ackErr)
+		}
+		pending, dutyErr := store.OpenResultDuties(ctx, loop.ItemKeys()...)
+		if dutyErr != nil {
+			return fmt.Errorf("read completion result duties: %w", dutyErr)
+		}
+		if complete && len(unacked) == 0 && !pending {
 			return nil
 		}
 		if err := waitTick(ctx, cfg.PollInterval); err != nil {
@@ -367,6 +375,13 @@ func deliverPending(ctx context.Context, cfg Config, loop *Loop, store *journal.
 			}
 			work, err = src.Recipient.Deliver(ctx, order)
 			if err != nil {
+				if code := dispatchErrorCode(err); errors.Is(err, delivery.ErrPermission) || (code != "governance_unknown" && !errors.Is(err, delivery.ErrLookupRequired)) {
+					aggregate := cfg.Options.Namespace + "::recovery::" + order.IdempotencyKey
+					duty := journal.Duty{DutyID: aggregate + "::duty", OperationID: order.OperationID, Kind: code, Owner: "governance-service", StableKey: order.IdempotencyKey, AvailableAt: loop.now()}
+					if dutyErr := store.SaveVisibleDuty(ctx, aggregate, duty); dutyErr != nil {
+						err = errors.Join(err, dutyErr)
+					}
+				}
 				failures = append(failures, fmt.Errorf("deliver %s: %w", order.ItemID, err))
 				continue
 			}
@@ -458,9 +473,10 @@ func srcIsNotExactInitiative(loop *Loop, order journal.Order) bool {
 }
 
 func closeResultDuties(ctx context.Context, cfg Config, loop *Loop, order journal.Order, receipt string) error {
-	stable := order.IdempotencyKey + "::" + receipt
-	if err := loop.Journal().CloseDuties(ctx, cfg.Options.Namespace+"::run-duty::"+stable, ""); err != nil {
-		return fmt.Errorf("close result recovery duties %s: %w", order.ItemID, err)
+	for _, stable := range []string{order.IdempotencyKey, order.IdempotencyKey + "::" + receipt} {
+		if err := loop.Journal().CloseDuties(ctx, cfg.Options.Namespace+"::run-duty::"+stable, ""); err != nil {
+			return fmt.Errorf("close result recovery duties %s: %w", order.ItemID, err)
+		}
 	}
 	return nil
 }
@@ -523,26 +539,10 @@ func rehydrateResults(ctx context.Context, aggregate string, loop *Loop, store *
 		applyResult(loop, record)
 		records[saved.ReceiptID] = record
 	}
-	unacked, err := store.UnackedResults(ctx, aggregate, initiativeItemKeys(cfg)...)
-	if err != nil {
-		failures = append(failures, err)
-		return errors.Join(failures...)
-	}
-	for _, row := range unacked {
-		if _, ok := records[row.Result.ReceiptID]; !ok {
-			continue
-		}
-		if err := store.RecordResultSaveEvent(ctx, aggregate, row.Result.ItemID, row.Result.ReceiptID); err != nil {
-			failures = append(failures, errors.Join(err, loop.visibleDuty(ctx, row.Order.OperationID, "reconcile_result", row.Order.IdempotencyKey+"::"+row.Result.ReceiptID)))
-			continue
-		}
-		if err := loop.RecordAck(ctx, aggregate, row.Result.ItemID, row.Result.ReceiptID); err != nil {
-			failures = append(failures, errors.Join(err, loop.visibleDuty(ctx, row.Order.OperationID, "reconcile_ack", row.Order.IdempotencyKey+"::"+row.Result.ReceiptID)))
-			continue
-		}
-		if err := closeResultDuties(ctx, cfg, loop, row.Order, row.Result.ReceiptID); err != nil {
-			failures = append(failures, err)
-		}
+	// Rehydration applies durable readiness only. Event scope and the exact ACK
+	// lease are reconciled by each normal tick after event ingestion.
+	for _, row := range records {
+		_ = row
 	}
 	return errors.Join(failures...)
 }

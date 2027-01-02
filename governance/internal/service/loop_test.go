@@ -136,6 +136,7 @@ func TestFailClosedInputsEmitZeroOrdersAndValidCaseEmitsOne(t *testing.T) {
 			if err := loop.Submit(context.Background(), syntheticInitiative()); err != nil {
 				t.Fatalf("submit: %v", err)
 			}
+			seedSavedAuthority(t, loop.Journal(), opts, syntheticInitiative())
 			if _, err := loop.Journal().SaveApproval(context.Background(), fixtureApproval(opts, syntheticInitiative())); err != nil {
 				t.Fatalf("save trusted approval: %v", err)
 			}
@@ -423,7 +424,6 @@ func validOptions(t *testing.T) Options {
 		PermissionExpiry:         2000,
 		Clock:                    func() time.Time { return time.Unix(1000, 0) },
 		MandateInput:             mandateFixture(),
-		InitializeFixtureState:   true,
 		HolderID:                 "holder-test",
 		HolderGeneration:         8,
 		ActiveHolderID:           "holder-test",

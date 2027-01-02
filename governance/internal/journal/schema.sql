@@ -4,27 +4,25 @@ CREATE TABLE IF NOT EXISTS governance_approvals (
   grant_version bigint NOT NULL, revoked boolean NOT NULL
 );
 CREATE TABLE IF NOT EXISTS governance_holder_state (
-  namespace text NOT NULL, initiative_id text NOT NULL DEFAULT '',
+  namespace text PRIMARY KEY,
   holder_id text NOT NULL, generation bigint NOT NULL,
   attested boolean NOT NULL, lease_expires_epoch_s bigint NOT NULL,
   active_holder_id text NOT NULL, active_generation bigint NOT NULL,
-  plan_digest text NOT NULL DEFAULT '', graph_revision bigint NOT NULL DEFAULT 0,
-  expected_revision bigint NOT NULL DEFAULT 0,
-  PRIMARY KEY (namespace, initiative_id)
+  expected_revision bigint NOT NULL DEFAULT 0
 );
-ALTER TABLE governance_holder_state ADD COLUMN IF NOT EXISTS initiative_id text NOT NULL DEFAULT '';
-ALTER TABLE governance_holder_state ADD COLUMN IF NOT EXISTS plan_digest text NOT NULL DEFAULT '';
-ALTER TABLE governance_holder_state ADD COLUMN IF NOT EXISTS graph_revision bigint NOT NULL DEFAULT 0;
 ALTER TABLE governance_holder_state ADD COLUMN IF NOT EXISTS expected_revision bigint NOT NULL DEFAULT 0;
 DO $lease$ BEGIN
   IF EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conrelid='governance_holder_state'::regclass AND c.contype='p'
-      AND pg_get_constraintdef(c.oid) <> 'PRIMARY KEY (namespace, initiative_id)') THEN
+      AND pg_get_constraintdef(c.oid) <> 'PRIMARY KEY (namespace)') THEN
     ALTER TABLE governance_holder_state DROP CONSTRAINT governance_holder_state_pkey;
     DELETE FROM governance_holder_state WHERE ctid IN
-      (SELECT ctid FROM (SELECT ctid,row_number() OVER (PARTITION BY namespace,initiative_id ORDER BY generation DESC,holder_id DESC) AS n FROM governance_holder_state) ranked WHERE n>1);
-    ALTER TABLE governance_holder_state ADD PRIMARY KEY(namespace, initiative_id);
+      (SELECT ctid FROM (SELECT ctid,row_number() OVER (PARTITION BY namespace ORDER BY generation DESC,holder_id DESC) AS n FROM governance_holder_state) ranked WHERE n>1);
+    ALTER TABLE governance_holder_state ADD PRIMARY KEY(namespace);
   END IF;
 END $lease$;
+ALTER TABLE governance_holder_state DROP COLUMN IF EXISTS initiative_id;
+ALTER TABLE governance_holder_state DROP COLUMN IF EXISTS plan_digest;
+ALTER TABLE governance_holder_state DROP COLUMN IF EXISTS graph_revision;
 CREATE TABLE IF NOT EXISTS governance_mandates (
   mandate_id text PRIMARY KEY, grant_version bigint NOT NULL, mandate jsonb NOT NULL,
   saved_at timestamptz NOT NULL DEFAULT clock_timestamp()

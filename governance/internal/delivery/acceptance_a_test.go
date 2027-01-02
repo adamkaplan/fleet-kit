@@ -74,7 +74,7 @@ func acceptanceStore(t *testing.T) *journal.Store {
 }
 
 func acceptanceItemKey(namespace string) string {
-	return journal.ItemKey(journal.ItemKeyIdentity{Namespace: namespace, InitiativeID: "initiative-synthetic", Goal: "goal-1", Commission: "commission-1", InitiativeRevision: "revision-1", PlanDigest: "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", GraphRevision: 1, ItemID: "A", OperationID: "operation-A"})
+	return journal.ItemKey(journal.ItemKeyIdentity{Namespace: namespace, InitiativeID: "initiative-synthetic", Goal: "goal-1", Commission: "commission-1", InitiativeRevision: "revision-1", PlanDigest: "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", GraphRevision: 1, ItemID: "A", ItemRevision: "revision-A", OperationID: "operation-A", Assignment: "assignment-1", Role: "coder", RunningNumber: 1})
 }
 
 func assertOneAdmission(t *testing.T, store *journal.Store, recipient *countingRecipient, key string) {

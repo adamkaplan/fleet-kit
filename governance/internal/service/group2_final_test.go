@@ -40,6 +40,9 @@ func TestSavedUnackedResultRetriesSameProcess(t *testing.T) {
 	}
 	key := cfg.Options.Namespace + "::idempotency-A"
 	order := journal.Order{OperationID: "operation-A", IdempotencyKey: key, ItemID: "A", ItemKey: initiativeItemKeys(cfg)[0], PlanDigest: cfg.Initiative.PlanDigest, GraphRevision: cfg.Initiative.GraphRevision, SpecSHA256: cfg.Initiative.Items[0].SpecSHA256, ResolvedBaseDigest: "base", EventID: "order-A", SubmissionState: "admitted", WorkID: "work-A"}
+	if _, err := loop.Journal().SaveClaim(context.Background(), journal.Claim{ItemKey: order.ItemKey, ItemID: order.ItemID, PlanDigest: order.PlanDigest, GraphRevision: order.GraphRevision, HolderID: cfg.Options.HolderID, HolderGen: cfg.Options.HolderGeneration, OperationID: order.OperationID, ResolvedBase: `{"operation":{}}`}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := loop.Journal().SaveOrder(context.Background(), order); err != nil {
 		t.Fatal(err)
 	}
@@ -83,6 +86,9 @@ func TestRestartContinuesPastFencedResult(t *testing.T) {
 		}
 		key := cfg.Options.Namespace + "::idempotency-" + item
 		order := journal.Order{OperationID: "operation-" + item, IdempotencyKey: key, ItemID: item, ItemKey: initiativeItemKeys(cfg)[i], PlanDigest: cfg.Initiative.PlanDigest, GraphRevision: cfg.Initiative.GraphRevision, SpecSHA256: cfg.Initiative.Items[i].SpecSHA256, ResolvedBaseDigest: "base", EventID: "order-" + item, SubmissionState: "admitted", WorkID: "work-" + item}
+		if _, err := loop.Journal().SaveClaim(context.Background(), journal.Claim{ItemKey: order.ItemKey, ItemID: order.ItemID, PlanDigest: order.PlanDigest, GraphRevision: order.GraphRevision, HolderID: cfg.Options.HolderID, HolderGen: cfg.Options.HolderGeneration, OperationID: order.OperationID}); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := loop.Journal().SaveOrder(context.Background(), order); err != nil {
 			t.Fatal(err)
 		}
@@ -101,7 +107,10 @@ func TestRestartContinuesPastFencedResult(t *testing.T) {
 	defer func() {
 		_ = exec.Command("psql", cfg.Options.DatabaseURL, "-X", "-q", "-c", `DROP TRIGGER IF EXISTS fail_ack_a ON governance_receipt_acks; DROP FUNCTION IF EXISTS fail_ack_a();`).Run()
 	}()
-	if err := rehydrateResults(context.Background(), cfg.DutyAggregate, loop, loop.Journal(), &endingResults{ending: map[string]string{"A": "done", "C": "done"}}, cfg); err == nil {
+	if err := rehydrateResults(context.Background(), cfg.DutyAggregate, loop, loop.Journal(), &endingResults{ending: map[string]string{"A": "done", "C": "done"}}, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := reconcileUnackedResults(context.Background(), cfg, loop, loop.Journal(), &endingResults{ending: map[string]string{"A": "done", "C": "done"}}, nil); err == nil {
 		t.Fatal("A ACK failure was not returned")
 	}
 	if ack, err := loop.Journal().AckCommittedAfterResult(context.Background(), cfg.DutyAggregate, "C", cfg.Options.Namespace+"::idempotency-C::receipt"); err != nil || !ack {
@@ -119,7 +128,7 @@ func TestWholeInitiativeAndKnownEventBlocking(t *testing.T) {
 	if err := loop.Submit(context.Background(), cfg.Initiative); err != nil {
 		t.Fatal(err)
 	}
-	whole := eventSequence{events: []DecisionEvent{{EventID: "whole", InitiativeID: cfg.Initiative.InitiativeID, Source: "permission", Sequence: 1, ContentDigest: "whole", Kind: "permission_withdrawal", ItemID: "unknown-item", Answer: "withdrawn"}}}
+	whole := eventSequence{events: []DecisionEvent{{EventID: "whole", InitiativeID: cfg.Initiative.InitiativeID, Source: "permission", Sequence: 1, ContentDigest: "whole", Kind: "permission_withdrawal", Scope: EventScopeInitiative, MandateID: cfg.Options.MandateID, GrantVersion: cfg.Options.GrantVersion, Answer: "withdrawn"}}}
 	blocked, err := readEvents(context.Background(), cfg, loop, &whole)
 	if err != nil || !blocked.Blocks("A") || !blocked.Blocks("C") {
 		t.Fatalf("whole blocked=%v err=%v", blocked, err)
@@ -135,7 +144,7 @@ func TestWholeInitiativeAndKnownEventBlocking(t *testing.T) {
 	if err := loopKnown.Submit(context.Background(), cfgKnown.Initiative); err != nil {
 		t.Fatal(err)
 	}
-	known := eventSequence{events: []DecisionEvent{{EventID: "known-b", InitiativeID: cfgKnown.Initiative.InitiativeID, Source: "permission", Sequence: 1, ContentDigest: "known-b", Kind: "permission_withdrawal", ItemID: "B", Answer: "withdrawn"}}}
+	known := eventSequence{events: []DecisionEvent{{EventID: "known-b", InitiativeID: cfgKnown.Initiative.InitiativeID, Source: "permission", Sequence: 1, ContentDigest: "known-b", Kind: "permission_withdrawal", Scope: EventScopeItem, ItemID: "B", MandateID: cfgKnown.Options.MandateID, GrantVersion: cfgKnown.Options.GrantVersion, Answer: "withdrawn"}}}
 	blocked, err = readEvents(context.Background(), cfgKnown, loopKnown, &known)
 	if err != nil || !blocked.Blocks("B") || blocked.Blocks("A") || blocked.Blocks("C") {
 		t.Fatalf("known blocked=%v err=%v", blocked, err)

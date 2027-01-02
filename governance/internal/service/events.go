@@ -9,6 +9,7 @@ import (
 	"io"
 	"strings"
 
+	"example.com/acme-org/fleet-kit/governance/internal/delivery"
 	"example.com/acme-org/fleet-kit/governance/internal/journal"
 )
 
@@ -539,10 +540,19 @@ func (l *Loop) RecordAck(ctx context.Context, aggregate, itemID, receipt string)
 	}
 	claim, err := l.store.ActiveClaim(ctx, l.itemKey(item))
 	if err != nil {
-		return fmt.Errorf("%w: read ACK claim: %v", ErrMissingSavedRecord, err)
+		if errors.Is(err, journal.ErrClaimNotFound) {
+			return fmt.Errorf("%w: ACK claim", ErrMissingSavedRecord)
+		}
+		return fmt.Errorf("read ACK claim: %w", err)
 	}
-	if claim.HolderID != holder.HolderID || claim.HolderGen != holder.Generation {
+	if claim.HolderGen > holder.Generation || (claim.HolderGen == holder.Generation && claim.HolderID != holder.HolderID) {
 		return ErrHolderGenerationStale
 	}
-	return l.store.RecordAck(ctx, aggregate, itemID, receipt)
+	if err := l.store.RecordAckUnderLease(ctx, aggregate, claim.ItemKey, itemID, receipt, l.opts.Namespace, holder.HolderID, holder.Generation, holder.ActiveGeneration, l.nowEpoch(), holder.Attested); err != nil {
+		if errors.Is(err, journal.ErrHolderStateNotFound) {
+			return ErrHolderGenerationStale
+		}
+		return fmt.Errorf("%w: record exact ACK: %v", delivery.ErrPolicyUnknown, err)
+	}
+	return nil
 }

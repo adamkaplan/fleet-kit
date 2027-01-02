@@ -22,8 +22,22 @@ func submittedLoop(t *testing.T, opts Options) *Loop {
 	if err := loop.Submit(context.Background(), syntheticInitiative()); err != nil {
 		t.Fatal(err)
 	}
+	seedSavedAuthority(t, loop.Journal(), opts, syntheticInitiative())
 	t.Cleanup(func() { _ = loop.Close() })
 	return loop
+}
+func seedSavedAuthority(t *testing.T, store *journal.Store, opts Options, initiative Initiative) {
+	t.Helper()
+	state := journal.HolderState{Namespace: opts.Namespace, HolderID: opts.HolderID, Generation: opts.HolderGeneration, Attested: opts.HolderAttested, LeaseExpiresEpochS: opts.HolderLeaseExpiresEpochS, ActiveHolderID: opts.ActiveHolderID, ActiveGeneration: opts.ActiveHolderGeneration}
+	if existing, err := store.ReadHolderState(context.Background(), opts.Namespace, initiative.InitiativeID); err == nil {
+		state.ExpectedRevision = existing.ExpectedRevision
+	}
+	if _, err := store.SaveHolderState(context.Background(), state); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SaveMandate(context.Background(), journal.Mandate{MandateID: opts.MandateID, GrantVersion: opts.GrantVersion, Record: opts.MandateInput}); err != nil {
+		t.Fatal(err)
+	}
 }
 func saveApproval(t *testing.T, loop *Loop, opts Options) journal.Approval {
 	t.Helper()

@@ -76,7 +76,6 @@ type Options struct {
 	MandateID                                                                                   string
 	GrantVersion                                                                                int64
 	MandateInput                                                                                json.RawMessage
-	InitializeFixtureState, InitializeFixtureApproval                                           bool
 }
 type Answer struct {
 	Terminal, WorkID, ResultID, Digest string
@@ -148,27 +147,6 @@ func (l *Loop) Submit(ctx context.Context, i Initiative) error {
 		return err
 	}
 	l.initiative = &i
-	if l.opts.InitializeFixtureState {
-		state := journal.HolderState{Namespace: l.opts.Namespace, InitiativeID: i.InitiativeID, HolderID: l.opts.HolderID, Generation: l.opts.HolderGeneration, Attested: l.opts.HolderAttested, LeaseExpiresEpochS: l.opts.HolderLeaseExpiresEpochS, ActiveHolderID: l.opts.ActiveHolderID, ActiveGeneration: l.opts.ActiveHolderGeneration, PlanDigest: i.PlanDigest, GraphRevision: i.GraphRevision}
-		if _, err := l.store.SaveHolderState(ctx, state); err != nil {
-			return fmt.Errorf("save requested fixture lease: %w", err)
-		}
-		if l.opts.InitializeFixtureApproval {
-			approval := journal.Approval{ApprovalKey: l.opts.ApprovalKey, PrincipalID: l.opts.ApproverID, ApproverID: l.opts.ApproverID, AssessorID: l.opts.AssessorID, PlanDigest: i.PlanDigest, ExpiresEpochS: l.opts.PermissionExpiry, GrantVersion: l.opts.GrantVersion, Revoked: l.opts.PermissionWithdrawn}
-			if approval.ApprovalKey == "" {
-				approval.ApprovalKey = l.opts.Namespace + "::approval::" + i.PlanDigest + "::" + l.opts.AuthorityID
-			}
-			if _, err := l.store.SaveApproval(ctx, approval); err != nil {
-				return fmt.Errorf("save requested fixture approval: %w", err)
-			}
-		}
-		if len(l.opts.MandateInput) != 0 {
-			mandate := journal.Mandate{MandateID: l.opts.MandateID, GrantVersion: l.opts.GrantVersion, Record: append(json.RawMessage(nil), l.opts.MandateInput...)}
-			if _, err := l.store.SaveMandate(ctx, mandate); err != nil {
-				return fmt.Errorf("save requested fixture mandate: %w", err)
-			}
-		}
-	}
 	applied, err := l.store.ReadAppliedEvents(ctx, i.InitiativeID)
 	if err != nil {
 		return fmt.Errorf("rehydrate initiative events: %w", err)
@@ -274,7 +252,7 @@ func (l *Loop) Complete(ctx context.Context) (bool, error) {
 }
 
 func (l *Loop) RecoverClaims(ctx context.Context) error { return l.RecoverClaimsBlocked(ctx, nil) }
-func (l *Loop) RecoverClaimsBlocked(ctx context.Context, blocked map[string]bool) error {
+func (l *Loop) RecoverClaimsBlocked(ctx context.Context, blocked BlockedScope) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.initiative == nil {
@@ -284,8 +262,18 @@ func (l *Loop) RecoverClaimsBlocked(ctx context.Context, blocked map[string]bool
 	if err != nil {
 		return err
 	}
+	results, err := l.store.Results(ctx, l.initiativeItemKeys()...)
+	if err != nil {
+		return fmt.Errorf("read recovered results: %w", err)
+	}
+	terminal := map[string]bool{}
+	for _, result := range results {
+		if isTerminalResult(result) {
+			terminal[result.ItemID] = true
+		}
+	}
 	for _, claim := range claims {
-		if !l.hasItem(claim.ItemID) || blocked[claim.ItemID] {
+		if !l.hasItem(claim.ItemID) || blocked.Blocks(claim.ItemID) || terminal[claim.ItemID] {
 			continue
 		}
 		graph, facts, bases, evidence, inputErr := l.inputs(ctx)
@@ -293,7 +281,13 @@ func (l *Loop) RecoverClaimsBlocked(ctx context.Context, blocked map[string]bool
 			_, inputErr = l.tryDispatch(ctx, claim.ItemID, graph, facts, bases, evidence)
 		}
 		if inputErr != nil {
-			if dutyErr := l.visibleDuty(ctx, claim.OperationID, dispatchErrorCode(inputErr), claim.ItemKey); dutyErr != nil {
+			code := dispatchErrorCode(inputErr)
+			if dutyErr := l.visibleDuty(ctx, claim.OperationID, code, claim.ItemKey); dutyErr != nil {
+				return errors.Join(inputErr, dutyErr)
+			}
+			aggregate := l.opts.Namespace + "::recovery::" + claim.ItemKey
+			duty := journal.Duty{DutyID: aggregate + "::duty", OperationID: claim.OperationID, Kind: code, Owner: "governance-service", StableKey: claim.ItemKey, AvailableAt: l.now()}
+			if dutyErr := l.store.SaveVisibleDuty(ctx, aggregate, duty); dutyErr != nil {
 				return errors.Join(inputErr, dutyErr)
 			}
 			continue
@@ -318,9 +312,13 @@ func dispatchErrorCode(err error) string {
 	if err == nil {
 		return ""
 	}
-	for _, target := range []error{ErrHolderLeaseMissing, ErrHolderLeaseExpired, ErrHolderGenerationStale, ErrApprovalRequired, ErrMissingSavedRecord, delivery.ErrLookupRequired} {
+	for target, code := range map[error]string{
+		ErrHolderLeaseMissing: "holder_lease_missing", ErrHolderLeaseExpired: "holder_lease_expired",
+		ErrHolderGenerationStale: "holder_generation_stale", ErrApprovalRequired: "approval_required",
+		ErrMissingSavedRecord: "missing_saved_record", delivery.ErrLookupRequired: "recipient_lookup_required",
+	} {
 		if errors.Is(err, target) {
-			return target.Error()
+			return code
 		}
 	}
 	var coded interface{ CodeValue() string }
@@ -335,7 +333,7 @@ func dispatchErrorCode(err error) string {
 }
 
 func (l *Loop) Tick(ctx context.Context) TickResult { return l.TickBlocked(ctx, nil) }
-func (l *Loop) TickBlocked(ctx context.Context, blocked map[string]bool) TickResult {
+func (l *Loop) TickBlocked(ctx context.Context, blocked BlockedScope) TickResult {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	r := TickResult{Decisions: map[string]string{}}
@@ -350,7 +348,7 @@ func (l *Loop) TickBlocked(ctx context.Context, blocked map[string]bool) TickRes
 	}
 	ids := make([]string, 0, len(l.initiative.PermittedItems))
 	for _, id := range l.initiative.PermittedItems {
-		if !blocked[id] {
+		if !blocked.Blocks(id) {
 			ids = append(ids, id)
 		}
 	}
@@ -391,14 +389,23 @@ func (l *Loop) TickBlocked(ctx context.Context, blocked map[string]bool) TickRes
 			r.Errors = append(r.Errors, fmt.Errorf("read claimed order: %w", orderErr))
 			continue
 		}
-		if !seenReady[claim.ItemID] && !blocked[claim.ItemID] && l.permittedItem(claim.ItemID) && (takeover || recoverable) {
+		terminalResults, resultErr := l.store.Results(ctx, claim.ItemKey)
+		if resultErr != nil {
+			r.Errors = append(r.Errors, fmt.Errorf("read claimed result: %w", resultErr))
+			continue
+		}
+		terminal := false
+		for _, saved := range terminalResults {
+			terminal = terminal || isTerminalResult(saved)
+		}
+		if !seenReady[claim.ItemID] && !blocked.Blocks(claim.ItemID) && !terminal && l.permittedItem(claim.ItemID) && (takeover || recoverable) {
 			r.ReadyItemIDs = append(r.ReadyItemIDs, claim.ItemID)
 			seenReady[claim.ItemID] = true
 		}
 	}
 	sort.Strings(r.ReadyItemIDs)
 	for _, item := range l.initiative.Items {
-		if blocked[item.ID] || l.permittedItem(item.ID) {
+		if blocked.Blocks(item.ID) || l.permittedItem(item.ID) {
 			continue
 		}
 		if dutyErr := l.visibleDuty(ctx, item.OperationID, "choice_not_permitted", l.itemKey(item)); dutyErr != nil {
@@ -406,7 +413,7 @@ func (l *Loop) TickBlocked(ctx context.Context, blocked map[string]bool) TickRes
 		}
 	}
 	for _, id := range r.ReadyItemIDs {
-		if blocked[id] || l.orders[id] {
+		if blocked.Blocks(id) || l.orders[id] {
 			continue
 		}
 		dispatched, dispatchErr := l.tryDispatch(ctx, id, graph, facts, bases, evidence)
@@ -468,7 +475,7 @@ func (l *Loop) tryDispatch(ctx context.Context, id string, graph any, facts, bas
 		return false, err
 	}
 	if code := l.eventBlockReasonLocked(id, approval.GrantVersion, holderState); code != "" {
-		return false, errors.New(code)
+		return false, codeError(code)
 	}
 	mandate, err := l.mandateInput(ctx, approval, now)
 	if err != nil {
@@ -489,7 +496,7 @@ func (l *Loop) tryDispatch(ctx context.Context, id string, graph any, facts, bas
 		return false, fmt.Errorf("read active claim: %w", readErr)
 	}
 	if recoveringExisting && (stored.ItemKey != claim.ItemKey || stored.ItemID != claim.ItemID || stored.PlanDigest != claim.PlanDigest || stored.GraphRevision != claim.GraphRevision || stored.OperationID != claim.OperationID || stored.ResolvedBase != claim.ResolvedBase) {
-		return false, fmt.Errorf("saved_claim_conflict: saved claim changed for %s", id)
+		return false, codeError("saved_claim_conflict")
 	}
 	claims, err := l.store.Claims(ctx, l.initiativeItemKeys()...)
 	if err != nil {
@@ -532,15 +539,15 @@ func (l *Loop) tryDispatch(ctx context.Context, id string, graph any, facts, bas
 		return false, fmt.Errorf("save claim: %w", err)
 	}
 	if cr.ItemKey != claim.ItemKey || cr.ItemID != claim.ItemID || cr.PlanDigest != claim.PlanDigest || cr.GraphRevision != claim.GraphRevision || cr.OperationID != claim.OperationID || cr.ResolvedBase != claim.ResolvedBase {
-		return false, errors.New("saved_claim_conflict: saved claim identity changed")
+		return false, codeError("saved_claim_conflict")
 	}
 	if !cr.Granted && (cr.HolderID != claim.HolderID || cr.HolderGen != claim.HolderGen) {
-		return false, errors.New("saved_claim_conflict: takeover was not granted")
+		return false, codeError("saved_claim_conflict")
 	}
 	claim.HolderID, claim.HolderGen = cr.HolderID, cr.HolderGen
 	if existingOrder, orderErr := l.store.OrderForItemKey(ctx, claim.ItemKey); orderErr == nil {
 		if existingOrder.OperationID != claim.OperationID || existingOrder.ItemID != claim.ItemID || existingOrder.PlanDigest != claim.PlanDigest || existingOrder.GraphRevision != claim.GraphRevision || existingOrder.IdempotencyKey != claim.ItemKey {
-			return false, errors.New("saved_claim_conflict: saved order changed")
+			return false, codeError("saved_claim_conflict")
 		}
 		l.orders[id] = true
 		return false, nil
@@ -617,13 +624,19 @@ func (l *Loop) AuthorizeOrder(ctx context.Context, order journal.Order, lastLook
 	}
 	holderState, err := l.readHolderState(ctx)
 	if err != nil {
-		return err
+		if errors.Is(err, ErrHolderLeaseMissing) || errors.Is(err, ErrHolderLeaseExpired) || errors.Is(err, ErrHolderGenerationStale) {
+			return err
+		}
+		return fmt.Errorf("%w: read holder lease: %v", delivery.ErrPolicyUnknown, err)
 	}
 	if code := l.eventBlockReasonLocked(order.ItemID, l.opts.GrantVersion, holderState); code != "" {
 		return codeError(code)
 	}
 	approval, err := l.readApproval(ctx)
 	if err != nil {
+		if errors.Is(err, ErrApprovalRequired) {
+			return err
+		}
 		return fmt.Errorf("%w: %v", delivery.ErrPolicyUnknown, err)
 	}
 	if code := l.eventBlockReasonLocked(order.ItemID, approval.GrantVersion, holderState); code != "" {
@@ -650,7 +663,10 @@ func (l *Loop) AuthorizeOrder(ctx context.Context, order journal.Order, lastLook
 	}
 	mandate, err := l.mandateInput(ctx, approval, l.nowEpoch())
 	if err != nil {
-		return fmt.Errorf("%w: %v", delivery.ErrPolicyUnknown, err)
+		if errors.Is(err, delivery.ErrPolicyUnknown) {
+			return err
+		}
+		return err
 	}
 	graph, facts, bases, evidence, err := l.inputs(ctx)
 	if err != nil {
@@ -752,10 +768,22 @@ func (l *Loop) facts(ctx context.Context) ([]any, error) {
 func (l *Loop) invalidResult(ctx context.Context, item Item, code string) error {
 	dutyErr := l.visibleDuty(ctx, item.OperationID, code, l.itemKey(item))
 	if dutyErr != nil {
-		return errors.Join(errors.New(code), dutyErr)
+		return errors.Join(codeError(code), dutyErr)
 	}
-	return errors.New(code)
+	return codeError(code)
 }
+func isTerminalResult(r journal.Result) bool {
+	if r.ReceiptID == "" || r.OperationID == "" || r.ItemID == "" || r.WorkID == "" || r.ResultID == "" || r.Digest == "" {
+		return false
+	}
+	switch r.EndState {
+	case "done", "failed", "cancelled", "indeterminate":
+		return true
+	default:
+		return false
+	}
+}
+
 func resultEnding(operationState, ending string) (string, any) {
 	switch ending {
 	case "failed":
@@ -862,8 +890,8 @@ func (l *Loop) readHolderState(ctx context.Context) (journal.HolderState, error)
 	if err != nil {
 		return journal.HolderState{}, err
 	}
-	if got.Namespace != l.opts.Namespace || got.InitiativeID != l.initiative.InitiativeID || got.PlanDigest != l.initiative.PlanDigest || got.GraphRevision != l.initiative.GraphRevision {
-		return journal.HolderState{}, codeError("holder_scope_mismatch")
+	if got.Namespace != l.opts.Namespace {
+		return journal.HolderState{}, ErrHolderLeaseMissing
 	}
 	if got.Generation > l.opts.HolderGeneration {
 		return journal.HolderState{}, ErrHolderGenerationStale
@@ -901,17 +929,20 @@ func (l *Loop) mandateEligible(ctx context.Context, mandate map[string]any, gran
 		if d.ErrorCode == "" {
 			d.ErrorCode = "permission_refused"
 		}
-		return false, errors.New(d.ErrorCode)
+		return false, codeError(d.ErrorCode)
 	}
 	if d.ErrorCode != "" {
-		return false, errors.New(d.ErrorCode)
+		return false, codeError(d.ErrorCode)
 	}
 	return true, nil
 }
 func (l *Loop) mandateInput(ctx context.Context, approval journal.Approval, now int64) (map[string]any, error) {
 	saved, err := l.store.ReadMandate(ctx, l.opts.MandateID)
 	if err != nil {
-		return nil, fmt.Errorf("%w: read mandate: %v", ErrMissingSavedRecord, err)
+		if errors.Is(err, journal.ErrMissingMandate) {
+			return nil, fmt.Errorf("%w: read mandate", ErrMissingSavedRecord)
+		}
+		return nil, fmt.Errorf("%w: read mandate: %v", delivery.ErrPolicyUnknown, err)
 	}
 	var input map[string]any
 	if saved.MandateID != l.opts.MandateID || saved.GrantVersion < 1 || json.Unmarshal(append(json.RawMessage(nil), saved.Record...), &input) != nil {

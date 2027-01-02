@@ -20,10 +20,19 @@ func (exactRunResults) Rehydrate(_ context.Context, saved journal.Result) (Resul
 func integrationConfig(t *testing.T) Config {
 	t.Helper()
 	opts := validOptions(t)
-	opts.InitializeFixtureApproval = true
 	ini := syntheticInitiative()
 	ini.InitiativeID = "initiative-" + t.Name()
 	ini.PermittedItems = []string{"A"}
+	setup, err := journal.Open(context.Background(), opts.DatabaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer setup.Close()
+	seedSavedAuthority(t, setup, opts, ini)
+	approval := fixtureApproval(opts, ini)
+	if _, err := setup.SaveApproval(context.Background(), approval); err != nil {
+		t.Fatal(err)
+	}
 	return Config{Options: opts, Initiative: ini, MaxTicks: 2, DutyAggregate: "run-" + t.Name()}
 }
 
@@ -100,12 +109,17 @@ func TestNewHolderAfterClaimOrderAndSend(t *testing.T) {
 
 func TestOneNamespaceLeaseCASExactActor(t *testing.T) {
 	loop := submittedLoop(t, validOptions(t))
-	base := journal.HolderState{Namespace: loop.opts.Namespace, InitiativeID: loop.initiative.InitiativeID, HolderID: "holder-9", Generation: 9, Attested: true, LeaseExpiresEpochS: 2000, ActiveHolderID: "holder-9", ActiveGeneration: 9, PlanDigest: loop.initiative.PlanDigest, GraphRevision: loop.initiative.GraphRevision}
+	current, err := loop.store.ReadHolderState(context.Background(), loop.opts.Namespace, loop.initiative.InitiativeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := journal.HolderState{Namespace: loop.opts.Namespace, HolderID: "holder-9", Generation: 9, Attested: true, LeaseExpiresEpochS: 2000, ActiveHolderID: "holder-9", ActiveGeneration: 9, ExpectedRevision: current.ExpectedRevision}
 	won9, err := loop.store.SaveHolderState(context.Background(), base)
 	if err != nil || !won9 {
 		t.Fatalf("holder 9 CAS won=%v err=%v", won9, err)
 	}
 	stale := base
+	stale.ExpectedRevision = current.ExpectedRevision
 	stale.HolderID = loop.opts.HolderID
 	stale.Generation = loop.opts.HolderGeneration
 	stale.ActiveHolderID = stale.HolderID
@@ -117,12 +131,47 @@ func TestOneNamespaceLeaseCASExactActor(t *testing.T) {
 	if won8 {
 		t.Fatal("stale holder 8 won after generation 9")
 	}
-	got, err := loop.store.ReadHolderState(context.Background(), base.Namespace, base.InitiativeID)
+	got, err := loop.store.ReadHolderState(context.Background(), base.Namespace, loop.initiative.InitiativeID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got.Generation != 9 {
 		t.Fatalf("lease generation=%d", got.Generation)
+	}
+}
+
+func TestNewHolderAcksOlderFinalClaimExactlyOnce(t *testing.T) {
+	opts := validOptions(t)
+	old := submittedLoop(t, opts)
+	saveApproval(t, old, opts)
+	item := joinItem(t, old, "A")
+	key := old.itemKey(item)
+	claim := journal.Claim{ItemKey: key, ItemID: item.ID, PlanDigest: old.initiative.PlanDigest, GraphRevision: old.initiative.GraphRevision, HolderID: opts.HolderID, HolderGen: opts.HolderGeneration, OperationID: item.OperationID}
+	if _, err := old.Journal().SaveClaim(context.Background(), claim); err != nil {
+		t.Fatal(err)
+	}
+	order := journal.Order{OperationID: item.OperationID, IdempotencyKey: key, ItemID: item.ID, ItemKey: key, PlanDigest: old.initiative.PlanDigest, GraphRevision: old.initiative.GraphRevision, SpecSHA256: item.SpecSHA256, ResolvedBaseDigest: "base-A", EventID: "order-A", SubmissionState: "admitted", WorkID: "work-A"}
+	if _, err := old.Journal().SaveOrder(context.Background(), order); err != nil {
+		t.Fatal(err)
+	}
+	if err := old.Journal().SetOrderState(context.Background(), order.IdempotencyKey, "admitted", order.WorkID); err != nil {
+		t.Fatal(err)
+	}
+	result := journal.Result{ReceiptID: key + "::receipt", OperationID: item.OperationID, ItemID: item.ID, WorkID: order.WorkID, ResultID: "result-A", Digest: "digest-A", EndState: "done", OperationState: "succeeded", ProofSatisfied: true, EventID: key + "::result"}
+	if _, err := old.Journal().SaveResult(context.Background(), result); err != nil {
+		t.Fatal(err)
+	}
+	newOpts := opts
+	newOpts.HolderID, newOpts.ActiveHolderID = "holder-9", "holder-9"
+	newOpts.HolderGeneration, newOpts.ActiveHolderGeneration = 9, 9
+	newLoop := submittedLoop(t, newOpts)
+	for n := 0; n < 2; n++ {
+		if err := newLoop.RecordAck(context.Background(), "aggregate-older-final", item.ID, result.ReceiptID); err != nil {
+			t.Fatalf("ACK %d: %v", n, err)
+		}
+	}
+	if acked, err := newLoop.Journal().AckCommittedAfterResult(context.Background(), "aggregate-older-final", item.ID, result.ReceiptID); err != nil || !acked {
+		t.Fatalf("acked=%v err=%v", acked, err)
 	}
 }
 
@@ -135,7 +184,11 @@ func TestRecordAckRequiresExactLease(t *testing.T) {
 		t.Fatal(err)
 	}
 	saveApproval(t, loop, opts)
-	state := journal.HolderState{Namespace: opts.Namespace, InitiativeID: loop.initiative.InitiativeID, HolderID: "holder-9", Generation: 9, Attested: true, LeaseExpiresEpochS: 2000, ActiveHolderID: "holder-9", ActiveGeneration: 9, PlanDigest: loop.initiative.PlanDigest, GraphRevision: loop.initiative.GraphRevision}
+	lease, err := loop.store.ReadHolderState(context.Background(), opts.Namespace, loop.initiative.InitiativeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := journal.HolderState{Namespace: opts.Namespace, HolderID: "holder-9", Generation: 9, Attested: true, LeaseExpiresEpochS: 2000, ActiveHolderID: "holder-9", ActiveGeneration: 9, ExpectedRevision: lease.ExpectedRevision}
 	if won, err := loop.store.SaveHolderState(context.Background(), state); err != nil || !won {
 		t.Fatalf("lease won=%v err=%v", won, err)
 	}

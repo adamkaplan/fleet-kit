@@ -108,45 +108,45 @@ func (s *Store) SaveApproval(ctx context.Context, a Approval) (bool, error) {
 }
 
 type HolderState struct {
-	Namespace, InitiativeID, HolderID, ActiveHolderID string
-	Generation, ActiveGeneration, LeaseExpiresEpochS  int64
-	PlanDigest                                        string
-	GraphRevision, ExpectedRevision                   int64
-	Attested                                          bool
+	Namespace, HolderID, ActiveHolderID  string
+	Generation, ActiveGeneration         int64
+	LeaseExpiresEpochS, ExpectedRevision int64
+	Attested                             bool
 }
 
 var ErrHolderStateNotFound = errors.New("saved holder state not found")
 
-// SaveHolderState is the single CAS transition for a namespace/initiative lease.
+// SaveHolderState is the single CAS transition for one namespace lease. The
+// supplied ExpectedRevision is the revision observed by the caller; a real
+// transition stores its successor revision.
 func (s *Store) SaveHolderState(ctx context.Context, h HolderState) (bool, error) {
-	if h.Namespace == "" || h.InitiativeID == "" || h.HolderID == "" || h.Generation < 1 || h.ActiveHolderID == "" || h.ActiveGeneration < 1 || h.PlanDigest == "" || h.GraphRevision < 1 {
+	if h.Namespace == "" || h.HolderID == "" || h.Generation < 1 || h.ActiveHolderID == "" || h.ActiveGeneration < 1 || h.ExpectedRevision < 0 {
 		return false, errors.New("saved holder state identity is incomplete")
 	}
-	out, err := s.psql(ctx, fmt.Sprintf(`WITH saved AS (INSERT INTO governance_holder_state(namespace,initiative_id,holder_id,generation,attested,lease_expires_epoch_s,active_holder_id,active_generation,plan_digest,graph_revision,expected_revision) VALUES (%s,%s,%s,%d,%s,%d,%s,%d,%s,%d,%d) ON CONFLICT(namespace,initiative_id) DO UPDATE SET holder_id=EXCLUDED.holder_id,generation=EXCLUDED.generation,attested=EXCLUDED.attested,lease_expires_epoch_s=EXCLUDED.lease_expires_epoch_s,active_holder_id=EXCLUDED.active_holder_id,active_generation=EXCLUDED.active_generation,plan_digest=EXCLUDED.plan_digest,graph_revision=EXCLUDED.graph_revision,expected_revision=EXCLUDED.expected_revision WHERE governance_holder_state.expected_revision=EXCLUDED.expected_revision AND ((governance_holder_state.generation<EXCLUDED.generation) OR (governance_holder_state.generation=EXCLUDED.generation AND governance_holder_state.holder_id=EXCLUDED.holder_id)) AND governance_holder_state.plan_digest=EXCLUDED.plan_digest AND governance_holder_state.graph_revision=EXCLUDED.graph_revision RETURNING true) SELECT true FROM saved UNION ALL SELECT false WHERE NOT EXISTS (SELECT 1 FROM saved);`, q(h.Namespace), q(h.InitiativeID), q(h.HolderID), h.Generation, b(h.Attested), h.LeaseExpiresEpochS, q(h.ActiveHolderID), h.ActiveGeneration, q(h.PlanDigest), h.GraphRevision, h.ExpectedRevision))
+	out, err := s.psql(ctx, fmt.Sprintf(`WITH saved AS (INSERT INTO governance_holder_state(namespace,holder_id,generation,attested,lease_expires_epoch_s,active_holder_id,active_generation,expected_revision) VALUES (%s,%s,%d,%s,%d,%s,%d,%d) ON CONFLICT(namespace) DO UPDATE SET holder_id=EXCLUDED.holder_id,generation=EXCLUDED.generation,attested=EXCLUDED.attested,lease_expires_epoch_s=EXCLUDED.lease_expires_epoch_s,active_holder_id=EXCLUDED.active_holder_id,active_generation=EXCLUDED.active_generation,expected_revision=EXCLUDED.expected_revision WHERE governance_holder_state.expected_revision=EXCLUDED.expected_revision-1 AND ((governance_holder_state.generation<EXCLUDED.generation) OR (governance_holder_state.generation=EXCLUDED.generation AND governance_holder_state.holder_id=EXCLUDED.holder_id)) RETURNING true) SELECT true FROM saved UNION ALL SELECT false WHERE NOT EXISTS (SELECT 1 FROM saved);`, q(h.Namespace), q(h.HolderID), h.Generation, b(h.Attested), h.LeaseExpiresEpochS, q(h.ActiveHolderID), h.ActiveGeneration, h.ExpectedRevision+1))
 	if err != nil {
 		return false, err
 	}
 	return out == "t", nil
 }
 
-func (s *Store) ReadHolderState(ctx context.Context, namespace, initiativeID string) (HolderState, error) {
-	out, err := s.psql(ctx, `SELECT namespace,initiative_id,holder_id,generation,attested,lease_expires_epoch_s,active_holder_id,active_generation,plan_digest,graph_revision,expected_revision FROM governance_holder_state WHERE namespace=`+q(namespace)+` AND initiative_id=`+q(initiativeID))
+func (s *Store) ReadHolderState(ctx context.Context, namespace, _ string) (HolderState, error) {
+	out, err := s.psql(ctx, `SELECT namespace,holder_id,generation,attested,lease_expires_epoch_s,active_holder_id,active_generation,expected_revision FROM governance_holder_state WHERE namespace=`+q(namespace))
 	if err != nil {
 		return HolderState{}, err
 	}
 	p := strings.Split(out, "\t")
-	if len(p) != 11 {
+	if len(p) != 8 {
 		return HolderState{}, ErrHolderStateNotFound
 	}
-	generation, e1 := strconv.ParseInt(p[3], 10, 64)
-	lease, e2 := strconv.ParseInt(p[5], 10, 64)
-	active, e3 := strconv.ParseInt(p[7], 10, 64)
-	graph, e4 := strconv.ParseInt(p[9], 10, 64)
-	revision, e5 := strconv.ParseInt(p[10], 10, 64)
-	if e1 != nil || e2 != nil || e3 != nil || e4 != nil || e5 != nil {
+	generation, e1 := strconv.ParseInt(p[2], 10, 64)
+	lease, e2 := strconv.ParseInt(p[4], 10, 64)
+	active, e3 := strconv.ParseInt(p[6], 10, 64)
+	revision, e4 := strconv.ParseInt(p[7], 10, 64)
+	if e1 != nil || e2 != nil || e3 != nil || e4 != nil {
 		return HolderState{}, errors.New("saved holder state is malformed")
 	}
-	return HolderState{Namespace: p[0], InitiativeID: p[1], HolderID: p[2], Generation: generation, Attested: p[4] == "t", LeaseExpiresEpochS: lease, ActiveHolderID: p[6], ActiveGeneration: active, PlanDigest: p[8], GraphRevision: graph, ExpectedRevision: revision}, nil
+	return HolderState{Namespace: p[0], HolderID: p[1], Generation: generation, Attested: p[3] == "t", LeaseExpiresEpochS: lease, ActiveHolderID: p[5], ActiveGeneration: active, ExpectedRevision: revision}, nil
 }
 
 // Mandate is the immutable grant record. Approval versions are separate records.
@@ -535,6 +535,35 @@ func (s *Store) RecordAck(ctx context.Context, aggregate, item, receipt string) 
 	}
 	return nil
 }
+
+// RecordAckUnderLease inserts an ACK only while the exact namespace lease and
+// saved claim/result/order remain the same facts observed by the service. This
+// closes the read/insert race without permitting a stale holder.
+func (s *Store) RecordAckUnderLease(ctx context.Context, aggregate, itemKey, item, receipt, namespace, holder string, generation, activeGeneration, now int64, attested bool) error {
+	sql := fmt.Sprintf(`WITH exact_result AS (
+ SELECT r.saved_at FROM governance_results r
+ JOIN governance_orders o ON o.operation_id=r.operation_id AND o.item_id=r.item_id AND o.work_id=r.work_id
+ JOIN governance_claims c ON c.item_key=o.item_key AND c.item_id=r.item_id AND c.operation_id=r.operation_id
+ JOIN governance_holder_state h ON h.namespace=%s AND h.holder_id=%s AND h.generation=%d AND h.active_holder_id=%s AND h.active_generation=%d AND h.attested=%s AND h.lease_expires_epoch_s>%d
+ WHERE o.item_key=%s AND r.item_id=%s AND r.receipt_id=%s
+   AND c.holder_gen<=h.generation AND (c.holder_gen<h.generation OR c.holder_id=h.holder_id)
+ FOR UPDATE OF h
+), saved AS (
+ INSERT INTO governance_receipt_acks(aggregate_id,item_id,receipt_id,result_saved_at)
+ SELECT %s,%s,%s,saved_at FROM exact_result
+ ON CONFLICT (aggregate_id,item_id,receipt_id) DO NOTHING RETURNING 1
+)
+SELECT EXISTS(SELECT 1 FROM exact_result)`,
+		q(namespace), q(holder), generation, q(holder), activeGeneration, b(attested), now, q(itemKey), q(item), q(receipt), q(aggregate), q(item), q(receipt))
+	out, err := s.psql(ctx, sql)
+	if err != nil {
+		return err
+	}
+	if out != "t" {
+		return ErrHolderStateNotFound
+	}
+	return nil
+}
 func (s *Store) RecordResultSaveEvent(ctx context.Context, aggregate, item, receipt string) error {
 	key := aggregate + "::" + item + "::" + receipt
 	_, err := s.psql(ctx, `BEGIN; DO $save$ BEGIN PERFORM pg_advisory_xact_lock(hashtext(`+q(key)+`)); INSERT INTO governance_result_saves(aggregate_id,item_id,receipt_id) SELECT `+q(aggregate)+`,`+q(item)+`,`+q(receipt)+` WHERE NOT EXISTS (SELECT 1 FROM governance_result_saves WHERE aggregate_id=`+q(aggregate)+` AND item_id=`+q(item)+` AND receipt_id=`+q(receipt)+`); END $save$; COMMIT;`)
@@ -564,7 +593,7 @@ func (s *Store) UnackedResults(ctx context.Context, aggregate string, itemKeys .
 	if len(itemKeys) != 0 {
 		where = ` AND o.item_key IN (` + quotedList(itemKeys) + `)`
 	}
-	out, err := s.psql(ctx, `SELECT r.receipt_id,r.operation_id,r.item_id,r.work_id,r.result_id,r.digest,r.end_state,r.proof_satisfied,r.event_id,r.expected_revision,o.idempotency_key,o.item_key,o.plan_digest,o.graph_revision,o.spec_sha256,o.resolved_base_digest,o.event_id,o.expected_revision,o.submission_state FROM governance_results r JOIN governance_orders o ON o.operation_id=r.operation_id AND o.item_id=r.item_id AND o.work_id=r.work_id WHERE NOT EXISTS (SELECT 1 FROM governance_receipt_acks a WHERE a.aggregate_id=`+q(aggregate)+` AND a.item_id=r.item_id AND a.receipt_id=r.receipt_id AND a.acked_at>=r.saved_at)`+where+` ORDER BY o.created_at,r.receipt_id`)
+	out, err := s.psql(ctx, `SELECT r.receipt_id,r.operation_id,r.item_id,r.work_id,r.result_id,r.digest,r.end_state,r.operation_state,r.proof_satisfied,r.event_id,r.expected_revision,o.idempotency_key,o.item_key,o.plan_digest,o.graph_revision,o.spec_sha256,o.resolved_base_digest,o.event_id,o.expected_revision,o.submission_state FROM governance_results r JOIN governance_orders o ON o.operation_id=r.operation_id AND o.item_id=r.item_id AND o.work_id=r.work_id WHERE NOT EXISTS (SELECT 1 FROM governance_receipt_acks a WHERE a.aggregate_id=`+q(aggregate)+` AND a.item_id=r.item_id AND a.receipt_id=r.receipt_id AND a.acked_at>=r.saved_at)`+where+` ORDER BY o.created_at,r.receipt_id`)
 	if err != nil {
 		return nil, err
 	}
@@ -574,19 +603,19 @@ func (s *Store) UnackedResults(ctx context.Context, aggregate string, itemKeys .
 			continue
 		}
 		p := strings.Split(line, "\t")
-		if len(p) != 19 {
+		if len(p) != 20 {
 			return nil, fmt.Errorf("bad unacked result %q", line)
 		}
-		verified, e1 := strconv.ParseBool(p[7])
-		rev, e2 := strconv.ParseInt(p[9], 10, 64)
-		graph, e3 := strconv.ParseInt(p[13], 10, 64)
-		orderRev, e4 := strconv.ParseInt(p[17], 10, 64)
+		verified, e1 := strconv.ParseBool(p[8])
+		rev, e2 := strconv.ParseInt(p[10], 10, 64)
+		graph, e3 := strconv.ParseInt(p[14], 10, 64)
+		orderRev, e4 := strconv.ParseInt(p[18], 10, 64)
 		if e1 != nil || e2 != nil || e3 != nil || e4 != nil {
 			return nil, fmt.Errorf("bad unacked result %q", line)
 		}
 		rows = append(rows, UnackedResult{
-			Result: Result{ReceiptID: p[0], OperationID: p[1], ItemID: p[2], WorkID: p[3], ResultID: p[4], Digest: p[5], EndState: p[6], ProofSatisfied: verified, EventID: p[8], ExpectedRev: rev},
-			Order:  Order{OperationID: p[1], ItemID: p[2], WorkID: p[3], IdempotencyKey: p[10], ItemKey: p[11], PlanDigest: p[12], GraphRevision: graph, SpecSHA256: p[14], ResolvedBaseDigest: p[15], EventID: p[16], ExpectedRev: orderRev, SubmissionState: p[18]},
+			Result: Result{ReceiptID: p[0], OperationID: p[1], ItemID: p[2], WorkID: p[3], ResultID: p[4], Digest: p[5], EndState: p[6], OperationState: p[7], ProofSatisfied: verified, EventID: p[9], ExpectedRev: rev},
+			Order:  Order{OperationID: p[1], ItemID: p[2], WorkID: p[3], IdempotencyKey: p[11], ItemKey: p[12], PlanDigest: p[13], GraphRevision: graph, SpecSHA256: p[15], ResolvedBaseDigest: p[16], EventID: p[17], ExpectedRev: orderRev, SubmissionState: p[19]},
 		})
 	}
 	return rows, nil
@@ -720,6 +749,21 @@ func (s *Store) UpdateDuty(ctx context.Context, aggregate string, d Duty) (Duty,
 		return Duty{}, fmt.Errorf("bad updated duty time %q: %w", p[3], err)
 	}
 	return Duty{DutyID: p[0], OperationID: p[1], Kind: p[2], AvailableAt: at, Owner: p[4], StableKey: p[5]}, nil
+}
+
+// OpenResultDuties reports exact readiness/ACK recovery work for the supplied
+// item keys. It is consulted only at completion so a committed ACK cannot hide
+// a still-visible save/reconcile duty.
+func (s *Store) OpenResultDuties(ctx context.Context, itemKeys ...string) (bool, error) {
+	if len(itemKeys) == 0 {
+		return false, nil
+	}
+	predicates := make([]string, 0, len(itemKeys))
+	for _, key := range itemKeys {
+		predicates = append(predicates, `(stable_key=`+q(key)+` OR left(stable_key,length(`+q(key)+`)+2)=`+q(key+"::")+`)`)
+	}
+	out, err := s.psql(ctx, `SELECT EXISTS(SELECT 1 FROM governance_duties WHERE NOT closed AND kind IN ('reconcile_result','reconcile_ack','result_source_mismatch') AND (`+strings.Join(predicates, " OR ")+`))`)
+	return out == "t", err
 }
 
 func (s *Store) CloseDuties(ctx context.Context, aggregate, kind string) error {

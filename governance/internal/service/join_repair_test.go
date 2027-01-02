@@ -129,7 +129,11 @@ func TestRenewedApprovalAndHolderStateWithoutRestart(t *testing.T) {
 	opts.Clock = func() time.Time { return now }
 	loop := submittedLoop(t, opts)
 	approval := saveJoinApproval(t, loop, opts)
-	if _, err := loop.Journal().SaveHolderState(ctx, journal.HolderState{Namespace: opts.Namespace, InitiativeID: loop.initiative.InitiativeID, HolderID: opts.HolderID, Generation: opts.HolderGeneration, Attested: true, LeaseExpiresEpochS: 1989, ActiveHolderID: opts.HolderID, ActiveGeneration: opts.HolderGeneration, PlanDigest: loop.initiative.PlanDigest, GraphRevision: loop.initiative.GraphRevision}); err != nil {
+	lease, err := loop.Journal().ReadHolderState(ctx, opts.Namespace, loop.initiative.InitiativeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loop.Journal().SaveHolderState(ctx, journal.HolderState{Namespace: opts.Namespace, HolderID: opts.HolderID, Generation: opts.HolderGeneration, Attested: true, LeaseExpiresEpochS: 1989, ActiveHolderID: opts.HolderID, ActiveGeneration: opts.HolderGeneration, ExpectedRevision: lease.ExpectedRevision}); err != nil {
 		t.Fatal(err)
 	}
 	if result := loop.Tick(ctx); len(result.Errors) == 0 {
@@ -139,7 +143,11 @@ func TestRenewedApprovalAndHolderStateWithoutRestart(t *testing.T) {
 	if _, err := loop.Journal().SaveApproval(ctx, approval); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := loop.Journal().SaveHolderState(ctx, journal.HolderState{Namespace: opts.Namespace, InitiativeID: loop.initiative.InitiativeID, HolderID: opts.HolderID, Generation: opts.HolderGeneration, Attested: true, LeaseExpiresEpochS: 2100, ActiveHolderID: opts.HolderID, ActiveGeneration: opts.HolderGeneration, PlanDigest: loop.initiative.PlanDigest, GraphRevision: loop.initiative.GraphRevision}); err != nil {
+	lease, err = loop.Journal().ReadHolderState(ctx, opts.Namespace, loop.initiative.InitiativeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loop.Journal().SaveHolderState(ctx, journal.HolderState{Namespace: opts.Namespace, HolderID: opts.HolderID, Generation: opts.HolderGeneration, Attested: true, LeaseExpiresEpochS: 2100, ActiveHolderID: opts.HolderID, ActiveGeneration: opts.HolderGeneration, ExpectedRevision: lease.ExpectedRevision}); err != nil {
 		t.Fatal(err)
 	}
 	if result := loop.Tick(ctx); result.Decisions["A"] != "send" {
@@ -200,6 +208,7 @@ func TestUnpermittedItemDoesNotStopInitiative(t *testing.T) {
 	if err := loop.Submit(context.Background(), initiative); err != nil {
 		t.Fatal(err)
 	}
+	seedSavedAuthority(t, loop.Journal(), opts, initiative)
 	saveJoinApproval(t, loop, opts)
 	result := loop.Tick(context.Background())
 	if result.Decisions["C"] != "send" || result.Decisions["A"] != "" {
