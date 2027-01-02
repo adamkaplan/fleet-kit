@@ -3706,6 +3706,7 @@ def reconcile_mandate_running_work(record, *, lookup, events, mandate_id, grant_
     Floor cancel retries via the existing `cancel_http_work` / `reconcile_cancel_http_work`
     loop until Floor confirms terminal state. Zero policy logic in Python; zero new store."""
     from fleetkit.exec_client import cancel_http_work, reconcile_cancel_http_work
+    from fleetkit.exec_client.codec import CodecError, validate_idempotency_key
     from fleetkit.exec_client.kernel import decide_mandate_running_action
 
     action = decide_mandate_running_action({
@@ -3717,6 +3718,35 @@ def reconcile_mandate_running_work(record, *, lookup, events, mandate_id, grant_
     })
     if not action["issue_cancel"]:
         return {"action": action, "cancel_decision": None, "confirmed": False}
+
+    prior_cancel = str(record.get("exec_cancel_state") or "active")
+    idem_key = str(record.get("exec_idempotency_key") or "")
+    original_wid = str(record.get("work_id") or "").strip()
+    wid = original_wid
+    exact_lookup = None
+
+    # An empty queued-record binding is authorized only by an exact admitted point read.
+    # Resolve it before changing any cancel-owned field so a mismatched generation stays byte-identical.
+    if not wid:
+        if not idem_key or not hasattr(transport, "lookup_by_idempotency_key"):
+            return {"action": action, "cancel_decision": None, "confirmed": False}
+        exact_lookup = transport.lookup_by_idempotency_key(idem_key)
+        if not isinstance(exact_lookup, dict) or str(exact_lookup.get("lookup_status") or "") != "admitted":
+            return {"action": action, "cancel_decision": None, "confirmed": False}
+        if str(exact_lookup.get("idempotency_key") or "") != idem_key:
+            return {"action": action, "cancel_decision": None, "confirmed": False}
+        expected_digest = str(record.get("exec_spec_sha256") or "")
+        lookup_digest = str(exact_lookup.get("spec_sha256") or "")
+        if (
+            not re.fullmatch(r"[0-9a-f]{64}", expected_digest)
+            or not re.fullmatch(r"[0-9a-f]{64}", lookup_digest)
+            or lookup_digest != expected_digest
+        ):
+            raise D["CloudError"]("mandate exact admission lookup spec digest mismatch")
+        try:
+            wid = validate_idempotency_key(exact_lookup.get("work_id"))
+        except CodecError:
+            return {"action": action, "cancel_decision": None, "confirmed": False}
 
     # Record withdrawal reason on the cloud record BEFORE sending cancel so it survives a restart
     # between cancel and receipt delivery (manual cancels never set exec_cancel_reason_kind='approval_withdrawn').
@@ -3735,58 +3765,51 @@ def reconcile_mandate_running_work(record, *, lookup, events, mandate_id, grant_
                 save_record(record)
             break
 
-    prior_cancel = str(record.get("exec_cancel_state") or "active")
-    idem_key = str(record.get("exec_idempotency_key") or "")
-    wid = str(record.get("work_id") or "").strip()
-    if prior_cancel in ("cancelled", "terminal_preserved"):
-        dec = {
-            "next_state": prior_cancel,
-            "mark_record_cancelled": prior_cancel == "cancelled",
-            "allow_remove_record": True,
-            "label": "cancelled" if prior_cancel == "cancelled" else "finished",
-            "error_code": "",
-        }
-    elif prior_cancel in ("cancel_unknown", "cancelling"):
-        res = reconcile_cancel_http_work(transport=transport, idempotency_key=idem_key, work_id=wid, prior_state=prior_cancel)
-        dec = res["decision"]
-    else:
-        # Queue-mode launches initially save work_id='' until Floor dequeues the admission.
-        # Resolve work_id via idempotency_key lookup before calling cancel_admission(work_id).
-        if not wid and idem_key and hasattr(transport, "lookup_by_idempotency_key"):
-            lk = transport.lookup_by_idempotency_key(idem_key)
-            lookup_ok = (
-                isinstance(lk, dict)
-                and str(lk.get("lookup_status") or "") == "admitted"
-                and str(lk.get("idempotency_key") or "") == idem_key
-                and str(lk.get("spec_sha256") or "") == str(record.get("exec_spec_sha256") or "")
-            )
-            resolved_wid = str((lk or {}).get("work_id") or "").strip() if lookup_ok else ""
-            if resolved_wid:
-                wid = resolved_wid
-                record["work_id"] = wid
-                if save_record is not None:
-                    save_record(record)
-            else:
-                # The exact admission lookup refused or is incomplete; do not shape an unsafe
-                # cancel request and do not overwrite any durable binding. Retry next pass.
-                return {"action": action, "cancel_decision": None, "confirmed": False}
-            if str((lk or {}).get("state") or "") in ("cancelled", "done", "failed"):
-                res = reconcile_cancel_http_work(transport=transport, idempotency_key=idem_key, work_id=wid, prior_state="cancel_unknown")
-                dec = res["decision"]
-                record["exec_cancel_state"] = dec["next_state"]
-                if save_record is not None:
-                    save_record(record)
-                return {
-                    "action": action,
-                    "cancel_decision": dec,
-                    "confirmed": bool(dec.get("allow_remove_record")),
-                }
-        res = cancel_http_work(transport=transport, work_id=wid, idempotency_key=idem_key, prior_state=prior_cancel)
-        dec = res["decision"]
+    pending_save_error = None
+    if wid and wid != original_wid:
+        record["work_id"] = wid
+        try:
+            if save_record is not None:
+                save_record(record)
+        except Exception as err:
+            # The exact point read still authorizes cancellation, but never copy an unbound ID
+            # into a replacement generation or lose its visible save error.
+            pending_save_error = err
+            record["work_id"] = original_wid
+
+    try:
+        if prior_cancel in ("cancelled", "terminal_preserved"):
+            dec = {
+                "next_state": prior_cancel,
+                "mark_record_cancelled": prior_cancel == "cancelled",
+                "allow_remove_record": True,
+                "label": "cancelled" if prior_cancel == "cancelled" else "finished",
+                "error_code": "",
+            }
+        elif prior_cancel in ("cancel_unknown", "cancelling"):
+            res = reconcile_cancel_http_work(transport=transport, idempotency_key=idem_key, work_id=wid, prior_state=prior_cancel)
+            dec = res["decision"]
+        elif exact_lookup is not None and str(exact_lookup.get("state") or "") in ("cancelled", "done", "failed"):
+            res = reconcile_cancel_http_work(transport=transport, idempotency_key=idem_key, work_id=wid, prior_state="cancel_unknown")
+            dec = res["decision"]
+        else:
+            res = cancel_http_work(transport=transport, work_id=wid, idempotency_key=idem_key, prior_state=prior_cancel)
+            dec = res["decision"]
+    except Exception as cancel_err:
+        if pending_save_error is not None:
+            raise pending_save_error from cancel_err
+        raise
 
     record["exec_cancel_state"] = dec["next_state"]
     if save_record is not None:
-        save_record(record)
+        try:
+            save_record(record)
+        except Exception as state_err:
+            if pending_save_error is not None:
+                raise pending_save_error from state_err
+            raise
+    if pending_save_error is not None:
+        raise pending_save_error
     return {
         "action": action,
         "cancel_decision": dec,
@@ -9287,10 +9310,12 @@ class ExecSupervisorRunner:
                 self._mandate_unreadable_counts.pop(u_key, None)
                 self._mandate_unreadable_alerted.discard(u_key)
             try:
-                def save_mandate_fields(updated, expected=rec):
+                expected_rec = dict(rec)
+                bound_wid = [""]
+                def save_mandate_fields(updated, expected=expected_rec):
                     wid = str(updated.get("work_id") or "").strip()
                     old_wid = str(expected.get("work_id") or "").strip()
-                    if wid and wid != old_wid:
+                    if wid and wid != old_wid and wid != bound_wid[0]:
                         refusal = []
                         bound = _persist_confirmed_exec_work_id(
                             self.state_dir,
@@ -9303,7 +9328,7 @@ class ExecSupervisorRunner:
                         )
                         if bound != wid:
                             raise D["CloudError"]("mandate work_id bind refused (%s)" % ((refusal or ["work_id_bind_failed"])[0]))
-                        expected["work_id"] = wid
+                        bound_wid[0] = wid
                     def owned(fresh):
                         fields = {}
                         if "exec_cancel_state" in updated:
