@@ -459,6 +459,9 @@ func readAndSaveResult(ctx context.Context, cfg Config, loop *Loop, store *journ
 			dutyErr := loop.visibleDuty(ctx, order.OperationID, dispatchErrorCode(err), order.IdempotencyKey+"::"+record.Result.ReceiptID)
 			return errors.Join(fmt.Errorf("record ack %s: %w", order.ItemID, err), dutyErr)
 		}
+		if src.CrashHook != nil {
+			src.CrashHook.Reach("after_ack_committed_before_result_duties_closed", loop)
+		}
 		if err := closeResultDuties(ctx, cfg, loop, order, record.Result.ReceiptID); err != nil {
 			return err
 		}
@@ -489,6 +492,19 @@ func closeResultDuties(ctx context.Context, cfg Config, loop *Loop, order journa
 }
 
 func reconcileUnackedResults(ctx context.Context, cfg Config, loop *Loop, store *journal.Store, source ResultSource, blocked BlockedScope) error {
+	acked, err := store.AckedResults(ctx, cfg.DutyAggregate, loop.ItemKeys()...)
+	if err != nil {
+		return fmt.Errorf("read committed ACKs: %w", err)
+	}
+	var closeFailures []error
+	for _, row := range acked {
+		if closeErr := closeResultDuties(ctx, cfg, loop, row.Order, row.Result.ReceiptID); closeErr != nil {
+			closeFailures = append(closeFailures, closeErr)
+		}
+	}
+	if err := errors.Join(closeFailures...); err != nil {
+		return err
+	}
 	rows, err := store.UnackedResults(ctx, cfg.DutyAggregate, loop.ItemKeys()...)
 	if err != nil {
 		return fmt.Errorf("read unacked results: %w", err)

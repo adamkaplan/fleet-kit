@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -13,6 +15,7 @@ import (
 
 	"example.com/acme-org/fleet-kit/governance/internal/delivery"
 	"example.com/acme-org/fleet-kit/governance/internal/journal"
+	"example.com/acme-org/fleet-kit/governance/internal/kernel"
 	"example.com/acme-org/fleet-kit/governance/internal/service"
 )
 
@@ -78,14 +81,59 @@ func (f fileResults) Rehydrate(_ context.Context, saved journal.Result) (service
 }
 
 func main() {
-	if len(os.Args) != 2 || os.Args[1] != "run" {
+	if len(os.Args) != 2 {
 		fmt.Fprintln(os.Stderr, "unknown command or subcommand")
 		os.Exit(2)
 	}
-	if err := run(); err != nil {
+	var err error
+	switch os.Args[1] {
+	case "run":
+		err = run()
+	case "caretaker-launch":
+		err = caretakerLaunch()
+	default:
+		fmt.Fprintln(os.Stderr, "unknown command or subcommand")
+		os.Exit(2)
+	}
+	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+}
+
+func caretakerLaunch() error {
+	requestPath := os.Getenv("GOVERNANCE_CARETAKER_REQUEST_FILE")
+	kernelPath := os.Getenv("GOVERNANCE_KERNEL")
+	databaseURL := os.Getenv("GOVERNANCE_DATABASE_URL")
+	namespace := os.Getenv("GOVERNANCE_CARETAKER_NAMESPACE")
+	if requestPath == "" || kernelPath == "" || databaseURL == "" || namespace == "" {
+		return errors.New("caretaker launch requires GOVERNANCE_CARETAKER_REQUEST_FILE, GOVERNANCE_KERNEL, GOVERNANCE_DATABASE_URL and GOVERNANCE_CARETAKER_NAMESPACE")
+	}
+	var request service.LaunchRequest
+	if err := readStrictJSON(requestPath, &request); err != nil {
+		return fmt.Errorf("read caretaker request: %w", err)
+	}
+	kc, err := kernel.NewClient(kernelPath)
+	if err != nil {
+		return err
+	}
+	defer kc.Close()
+	store, err := journal.Open(context.Background(), databaseURL)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+	caretaker, err := service.NewCaretakerService(kc, store, namespace)
+	if err != nil {
+		return err
+	}
+	out, launchErr := caretaker.Launch(context.Background(), request)
+	if out.Decision != "" {
+		if err := json.NewEncoder(os.Stdout).Encode(out); err != nil {
+			return err
+		}
+	}
+	return launchErr
 }
 
 func run() error {
@@ -158,6 +206,30 @@ func (r *configuredRecipient) Deliver(ctx context.Context, order journal.Order) 
 		return "", errors.New("recipient journal is not attached")
 	}
 	return r.outbox.Deliver(ctx, order)
+}
+
+func readStrictJSON(path string, value any) error {
+	clean, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	raw, err := os.ReadFile(clean)
+	if err != nil {
+		return err
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(value); err != nil {
+		return err
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return errors.New("trailing JSON")
+		}
+		return err
+	}
+	return nil
 }
 
 func readJSON(path string, value any) error {
