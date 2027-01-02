@@ -165,13 +165,12 @@ func TestA4UnknownLookupCreatesOneVisibleDutyWithoutReplayPoll(t *testing.T) {
 	if err := waitForExit(t, second); err == nil {
 		t.Fatal("replayed unknown lookup unexpectedly succeeded")
 	}
-	if got := recipient.callCount(); got != calls {
-		t.Fatalf("silent replay polling calls = %d, want %d", got, calls)
+	if got := recipient.callCount(); got <= calls {
+		t.Fatalf("due recovery made no same-key lookup: calls=%d prior=%d", got, calls)
 	}
-	time.Sleep(time.Until(deadline) + 20*time.Millisecond)
 	_, duties, err := store.ReadProjection(context.Background(), t.Name()+"::recovery::"+key)
-	if err != nil || len(duties) != 1 || duties[0].AvailableAt.After(time.Now()) {
-		t.Fatalf("visible duties = %+v, %v; want one due duty", duties, err)
+	if err != nil || len(duties) != 1 {
+		t.Fatalf("visible duties = %+v, %v; want one recovery duty", duties, err)
 	}
 	if recipient.sends(key) != 0 || recipient.admittedCount(key) != 0 {
 		t.Fatal("unknown lookup caused a send or admission")

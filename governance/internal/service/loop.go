@@ -44,8 +44,8 @@ type Options struct {
 	GrantVersion                                                                                int64
 }
 type Answer struct {
-	Terminal string
-	Verified bool
+	Terminal, WorkID, ResultID, Digest string
+	Verified                           bool
 }
 type LandingEvidence struct {
 	Verified                                                                       bool
@@ -92,7 +92,7 @@ func (l *Loop) Journal() *journal.Store               { return l.store }
 func (l *Loop) Options() Options                      { return l.opts }
 
 func (l *Loop) RecoverClaims(ctx context.Context) error {
-	claims, err := l.store.ClaimsWithoutOrders(ctx)
+	claims, err := l.store.ClaimsWithoutOrders(ctx, l.initiativeItemKeys()...)
 	if err != nil {
 		return err
 	}
@@ -170,6 +170,39 @@ func (l *Loop) ResolveBase(id string, b ResolvedBase) {
 }
 func (l *Loop) OrderCount() int { l.mu.Lock(); defer l.mu.Unlock(); return len(l.orders) }
 
+func (l *Loop) initiativeItemKeys() []string {
+	if l.initiative == nil {
+		return nil
+	}
+	keys := make([]string, 0, len(l.initiative.Items))
+	for _, item := range l.initiative.Items {
+		keys = append(keys, l.opts.Namespace+"::"+l.initiative.Goal+"/"+l.initiative.Commission+"-"+item.ID+"/"+l.initiative.Revision)
+	}
+	return keys
+}
+
+// Complete asks the compiled completion rule about exact saved facts. A row,
+// item name, or transient worker statement cannot complete the initiative.
+func (l *Loop) Complete(ctx context.Context) (bool, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.initiative == nil {
+		return false, errors.New("initiative is not loaded")
+	}
+	params := map[string]any{"graph": l.graph(), "facts": l.facts(), "stored_acceptance": nil, "caretaker_statement": ""}
+	out, err := l.kernel.Call(ctx, "gov.step_settle", mustJSON(params))
+	if err != nil {
+		return false, fmt.Errorf("evaluate exact completion: %w", err)
+	}
+	var decision struct {
+		Accepted bool `json:"accepted"`
+	}
+	if err := json.Unmarshal(out, &decision); err != nil {
+		return false, fmt.Errorf("decode exact completion: %w", err)
+	}
+	return decision.Accepted, nil
+}
+
 func (l *Loop) Tick(ctx context.Context) TickResult {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -204,8 +237,12 @@ func (l *Loop) Tick(ctx context.Context) TickResult {
 	if len(r.ReadyItemIDs) > 0 {
 		candidates := r.ReadyItemIDs
 		for _, id := range candidates {
-			if !l.orders[id] && l.tryDispatch(ctx, id, graph, facts, bases, evidence) {
-				r.Decisions[id] = "send"
+			if !l.orders[id] {
+				if l.tryDispatch(ctx, id, graph, facts, bases, evidence) {
+					r.Decisions[id] = "send"
+				}
+				// A failed attempt includes durable approval capture. Do not let a
+				// later item turn that same tick into an admission bypass.
 				break
 			}
 		}
@@ -419,11 +456,37 @@ func (l *Loop) facts() []any {
 	out := []any{}
 	for _, x := range l.initiative.Items {
 		f := map[string]any{"stable_id": x.ID, "goal": l.initiative.Goal, "commission": l.initiative.Commission + "-" + x.ID, "revision": l.initiative.Revision, "criteria_digest": x.SpecSHA256, "proof_kind": "landed_code", "landing_destination": "refs/heads/main", "checked_destination": "refs/heads/main", "checked_commit": "", "current_destination_contains_commit": false, "required_checks_pass": false, "cancelled_by_authority": false, "operation_results": []any{}, "saved_judgement": false, "criteria_answers_complete": false, "work_actor": "", "acceptance_actor": "", "acceptance_item_revision": "", "acceptance_criteria_digest": "", "second_reader_required": false, "second_reader_accepted": false, "principal_acceptance": false, "saved_mandate_principal": "", "principal_acceptance_actor": "", "principal_acceptance_item_revision": "", "principal_acceptance_criteria_digest": "", "cancellation_actor": "", "cancellation_item_revision": "", "cancellation_criteria_digest": "", "blocked": nil}
-		if ev, ok := l.landed[x.ID]; ok && ev.Verified {
-			f["checked_commit"] = ev.Revision
-			f["current_destination_contains_commit"] = true
-			f["required_checks_pass"] = true
-			f["operation_results"] = []any{map[string]any{"key": operation(x.ID, x.OperationID, l.initiative.Revision), "state": "succeeded", "work_id": "work-" + x.ID, "result_id": "result-" + x.ID, "result_digest": "digest-" + x.ID, "outcome": "done", "outcome_kind": nil, "landed_commit": ev.Revision, "landing_destination": ev.Destination}}
+		answer, hasAnswer := l.answers[x.ID]
+		ev, hasLanding := l.landed[x.ID]
+		if hasAnswer || (hasLanding && ev.Verified) {
+			state := "active"
+			outcome := "blocked"
+			outcomeKind := "noProgress"
+			switch answer.Terminal {
+			case "done":
+				state, outcome, outcomeKind = "succeeded", "done", ""
+			case "failed":
+				state, outcome, outcomeKind = "failed", "blocked", "runFailed"
+			case "cancelled":
+				state, outcome, outcomeKind = "cancelled", "blocked", "noProgress"
+			case "indeterminate":
+				state, outcome, outcomeKind = "active", "blocked", "noProgress"
+			}
+			if hasLanding && ev.Verified && state == "active" {
+				state, outcome, outcomeKind = "succeeded", "done", ""
+			}
+			operationFact := map[string]any{"key": operation(x.ID, x.OperationID, l.initiative.Revision), "state": state, "work_id": answer.WorkID, "result_id": answer.ResultID, "result_digest": answer.Digest, "outcome": outcome, "outcome_kind": nil, "landed_commit": "", "landing_destination": "refs/heads/main"}
+			if outcomeKind != "" {
+				operationFact["outcome_kind"] = outcomeKind
+			}
+			if ev, verified := l.landed[x.ID]; verified && ev.Verified && (answer.Terminal == "" || answer.Terminal == "done" || answer.Terminal == "transport_queued") {
+				f["checked_commit"] = ev.Revision
+				f["current_destination_contains_commit"] = true
+				f["required_checks_pass"] = true
+				operationFact["landed_commit"] = ev.Revision
+				operationFact["landing_destination"] = ev.Destination
+			}
+			f["operation_results"] = []any{operationFact}
 		}
 		out = append(out, f)
 	}

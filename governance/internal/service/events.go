@@ -19,9 +19,14 @@ var ErrMalformedEventDecision = errors.New("malformed gov.step_event output")
 
 // DecisionEvent is the exact transport fact presented to the ordered-event kernel step.
 type DecisionEvent struct {
-	EventID, InitiativeID, Source, ContentDigest, Answer string
-	Sequence                                             int64
-	Kind, ItemID                                         string
+	EventID       string `json:"event_id"`
+	InitiativeID  string `json:"initiative_id"`
+	Source        string `json:"source"`
+	ContentDigest string `json:"content_digest"`
+	Answer        string `json:"answer"`
+	Sequence      int64  `json:"sequence"`
+	Kind          string `json:"kind"`
+	ItemID        string `json:"item_id"`
 }
 
 // EventDecision is the durable answer returned by the service. Result is the kernel's
@@ -385,8 +390,10 @@ func (l *Loop) applyEventEffectLocked(event journal.Event) error {
 	switch effect {
 	case "permission_withdrawal":
 		l.permissionRevoked[event.ItemID] = true
+		l.permissionRevoked["*"] = true
 	case "holder_change":
 		l.holderFenced[event.ItemID] = true
+		l.holderFenced["*"] = true
 	}
 	return nil
 }

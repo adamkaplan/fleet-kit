@@ -177,8 +177,12 @@ func (s *Store) ActiveClaim(ctx context.Context, key string) (Claim, error) {
 	return Claim{ItemKey: p[0], ItemID: p[1], PlanDigest: p[2], GraphRevision: gr, HolderID: p[4], HolderGen: hg, OperationID: p[6], ResolvedBase: p[7]}, nil
 }
 
-func (s *Store) ClaimsWithoutOrders(ctx context.Context) ([]Claim, error) {
-	out, err := s.psql(ctx, `SELECT c.item_key FROM governance_claims c LEFT JOIN governance_orders o ON o.item_key=c.item_key WHERE o.idempotency_key IS NULL ORDER BY c.item_key`)
+func (s *Store) ClaimsWithoutOrders(ctx context.Context, itemKeys ...string) ([]Claim, error) {
+	where := ""
+	if len(itemKeys) != 0 {
+		where = " AND c.item_key IN (" + quotedList(itemKeys) + ")"
+	}
+	out, err := s.psql(ctx, `SELECT c.item_key FROM governance_claims c LEFT JOIN governance_orders o ON o.item_key=c.item_key WHERE o.idempotency_key IS NULL`+where+` ORDER BY c.item_key`)
 	if err != nil {
 		return nil, err
 	}
@@ -254,8 +258,12 @@ func (s *Store) SetOrderState(ctx context.Context, key, state, work string) erro
 	_, err := s.psql(ctx, fmt.Sprintf("UPDATE governance_orders SET submission_state=%s,work_id=%s WHERE idempotency_key=%s", q(state), q(work), q(key)))
 	return err
 }
-func (s *Store) PendingOrders(ctx context.Context) ([]Order, error) {
-	out, err := s.psql(ctx, `SELECT idempotency_key FROM governance_orders WHERE submission_state IN ('saved','transport_queued') ORDER BY created_at,idempotency_key`)
+func (s *Store) PendingOrders(ctx context.Context, itemKeys ...string) ([]Order, error) {
+	where := ""
+	if len(itemKeys) != 0 {
+		where = " AND o.item_key IN (" + quotedList(itemKeys) + ")"
+	}
+	out, err := s.psql(ctx, `SELECT o.idempotency_key FROM governance_orders o WHERE o.submission_state IN ('saved','transport_queued','admitted') AND NOT EXISTS (SELECT 1 FROM governance_results r WHERE r.operation_id=o.operation_id AND r.item_id=o.item_id AND r.work_id=o.work_id)`+where+` ORDER BY o.created_at,o.idempotency_key`)
 	if err != nil {
 		return nil, err
 	}
@@ -349,8 +357,13 @@ func (s *Store) ResultIDsByItem(ctx context.Context, aggregate string) (map[stri
 	}
 	return m, nil
 }
-func (s *Store) Results(ctx context.Context) ([]Result, error) {
-	out, err := s.psql(ctx, `SELECT receipt_id,operation_id,item_id,work_id,result_id,digest,end_state,proof_satisfied,event_id,expected_revision FROM governance_results ORDER BY item_id,receipt_id`)
+func (s *Store) Results(ctx context.Context, itemKeys ...string) ([]Result, error) {
+	query := `SELECT r.receipt_id,r.operation_id,r.item_id,r.work_id,r.result_id,r.digest,r.end_state,r.proof_satisfied,r.event_id,r.expected_revision FROM governance_results r`
+	if len(itemKeys) != 0 {
+		query += ` JOIN governance_orders o ON o.operation_id=r.operation_id AND o.item_id=r.item_id AND o.work_id=r.work_id WHERE o.item_key IN (` + quotedList(itemKeys) + `)`
+	}
+	query += ` ORDER BY r.item_id,r.receipt_id`
+	out, err := s.psql(ctx, query)
 	if err != nil {
 		return nil, err
 	}
@@ -384,7 +397,7 @@ func (s *Store) ResultSaveCount(ctx context.Context, aggregate, item string) (in
 	return strconv.Atoi(out)
 }
 func (s *Store) RecordAck(ctx context.Context, aggregate, item, receipt string) error {
-	_, err := s.psql(ctx, `WITH saved AS (SELECT saved_at FROM governance_results WHERE item_id=`+q(item)+` ORDER BY saved_at LIMIT 1) INSERT INTO governance_receipt_acks(aggregate_id,item_id,receipt_id,result_saved_at) SELECT `+q(aggregate)+`,`+q(item)+`,`+q(receipt)+`,saved_at FROM saved ON CONFLICT DO NOTHING`)
+	_, err := s.psql(ctx, `WITH saved AS (SELECT saved_at FROM governance_results WHERE item_id=`+q(item)+` AND receipt_id=`+q(receipt)+`) INSERT INTO governance_receipt_acks(aggregate_id,item_id,receipt_id,result_saved_at) SELECT `+q(aggregate)+`,`+q(item)+`,`+q(receipt)+`,saved_at FROM saved ON CONFLICT DO NOTHING`)
 	return err
 }
 func (s *Store) RecordResultSaveEvent(ctx context.Context, aggregate, item, receipt string) error {
@@ -392,8 +405,16 @@ func (s *Store) RecordResultSaveEvent(ctx context.Context, aggregate, item, rece
 	return err
 }
 func (s *Store) AckCommittedAfterResult(ctx context.Context, aggregate, item string) (bool, error) {
-	out, err := s.psql(ctx, `SELECT EXISTS(SELECT 1 FROM governance_receipt_acks a JOIN governance_results r ON r.item_id=a.item_id WHERE a.aggregate_id=`+q(aggregate)+` AND a.item_id=`+q(item)+` AND a.acked_at>=r.saved_at)`)
+	out, err := s.psql(ctx, `SELECT EXISTS(SELECT 1 FROM governance_receipt_acks a JOIN governance_results r ON r.item_id=a.item_id AND r.receipt_id=a.receipt_id WHERE a.aggregate_id=`+q(aggregate)+` AND a.item_id=`+q(item)+` AND a.acked_at>=r.saved_at)`)
 	return out == "t", err
+}
+
+func quotedList(values []string) string {
+	quoted := make([]string, 0, len(values))
+	for _, value := range values {
+		quoted = append(quoted, q(value))
+	}
+	return strings.Join(quoted, ",")
 }
 
 // Atomic projection transitions and duties.
@@ -471,6 +492,11 @@ func (s *Store) CloseDuty(ctx context.Context, id string) error {
 	return err
 }
 
+func (s *Store) RescheduleDuty(ctx context.Context, id string, availableAt time.Time) error {
+	_, err := s.psql(ctx, `UPDATE governance_duties SET available_at=`+q(availableAt.Format(time.RFC3339Nano))+`,closed=false WHERE duty_id=`+q(id))
+	return err
+}
+
 // Event is the exact typed output crossing from the compiled kernel to the journal.  The
 // answer is deliberately opaque: the journal stores the kernel answer but never invents one.
 type Event struct {
@@ -545,7 +571,11 @@ func (s *Store) ApplyEventTransition(ctx context.Context, t EventTransition) (Ev
 		if stored.Sequence != e.Sequence || stored.ContentDigest != e.ContentDigest || stored.Kind != e.Kind || stored.ItemID != e.ItemID || stored.Answer != e.Answer {
 			return EventTransitionResult{}, ErrEventConflict
 		}
-		return EventTransitionResult{Replay: true, LastApplied: stored.LastApplied, NextSequence: stored.NextSequence, StoredAnswer: stored.Answer}, nil
+		cursor, _, cursorErr := s.ReadEventStream(ctx, e.InitiativeID, e.Source)
+		if cursorErr != nil {
+			return EventTransitionResult{}, cursorErr
+		}
+		return EventTransitionResult{Replay: true, LastApplied: cursor, NextSequence: cursor + 1, StoredAnswer: stored.Answer}, nil
 	}
 	if !errors.Is(err, ErrEventNotFound) {
 		return EventTransitionResult{}, err
@@ -579,7 +609,11 @@ func (s *Store) ApplyEventTransition(ctx context.Context, t EventTransition) (Ev
 			if readErr != nil {
 				return EventTransitionResult{}, readErr
 			}
-			return EventTransitionResult{Replay: true, LastApplied: stored.LastApplied, NextSequence: stored.NextSequence, StoredAnswer: stored.Answer}, nil
+			cursor, _, cursorErr := s.ReadEventStream(ctx, e.InitiativeID, e.Source)
+			if cursorErr != nil {
+				return EventTransitionResult{}, cursorErr
+			}
+			return EventTransitionResult{Replay: true, LastApplied: cursor, NextSequence: cursor + 1, StoredAnswer: stored.Answer}, nil
 		case strings.Contains(err.Error(), "governance_revision_conflict"):
 			return EventTransitionResult{}, ErrRevisionConflict
 		case strings.Contains(err.Error(), "governance_event_conflict"):
@@ -627,7 +661,7 @@ func (s *Store) ReadAppliedEvents(ctx context.Context, initiativeID string) ([]E
 	if initiativeID == "" {
 		return nil, errors.New("initiative identity is incomplete")
 	}
-	out, err := s.psql(ctx, `SELECT stream.source,event_id,sequence,content_digest,kind,item_id,stored_answer,state,decision,error_code,last_applied,next_sequence FROM governance_stream_events event JOIN governance_event_streams stream USING(stream_key) WHERE stream.initiative_id=`+q(initiativeID)+` AND event.state='applied' ORDER BY stream.source,event.sequence,event_id`)
+	out, err := s.psql(ctx, `SELECT stream.source,event.event_id,event.sequence,event.content_digest,event.kind,event.item_id,event.stored_answer,event.state,event.decision,event.error_code,event.last_applied,event.next_sequence FROM governance_stream_events event JOIN governance_event_streams stream USING(stream_key) WHERE stream.initiative_id=`+q(initiativeID)+` AND event.state='applied' ORDER BY stream.source,event.sequence,event.event_id`)
 	if err != nil {
 		return nil, err
 	}

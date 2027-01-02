@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/signal"
@@ -43,7 +44,7 @@ func run() error {
 	if raw := os.Getenv("GOVERNANCE_TEST_HOLDER_ID"); raw != "" {
 		opts.HolderID = raw
 	}
-	ini := service.Initiative{Goal: "goal-1", Commission: "commission-1", Revision: "revision-1", PlanDigest: opts.ApprovalPlanDigest, GraphRevision: 1, Items: []service.Item{{ID: "A", OperationID: "operation-A", SpecSHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, {ID: "B", OperationID: "operation-B", SpecSHA256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", RequiresLanding: "A"}, {ID: "C", OperationID: "operation-C", SpecSHA256: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}}}
+	ini := service.Initiative{InitiativeID: "initiative-synthetic", Goal: "goal-1", Commission: "commission-1", Revision: "revision-1", PlanDigest: opts.ApprovalPlanDigest, GraphRevision: 1, Items: []service.Item{{ID: "A", OperationID: "operation-A", SpecSHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, {ID: "B", OperationID: "operation-B", SpecSHA256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", RequiresLanding: "A"}, {ID: "C", OperationID: "operation-C", SpecSHA256: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}}}
 	outbox := &delivery.Outbox{RecipientSocket: recipient, Timeout: time.Second, Namespace: opts.Namespace, DutyOwner: "governance-service"}
 	if raw := os.Getenv("GOVERNANCE_TEST_LOOKUP_DEADLINE_UNIX"); raw != "" {
 		deadline, err := strconv.ParseInt(raw, 10, 64)
@@ -55,7 +56,7 @@ func run() error {
 	hook := crashHook{point: os.Getenv("GOVERNANCE_TEST_CRASH_POINT"), marker: os.Getenv("GOVERNANCE_TEST_CRASH_MARKER")}
 	recipientFixture := &testRecipient{outbox: service.OutboxRecipient{Outbox: outbox}, hook: hook}
 	ctx := context.Background()
-	return service.Run(ctx, service.Config{Options: opts, Initiative: ini, MaxTicks: 60, PollInterval: 20 * time.Millisecond, DutyAggregate: "initiative-synthetic"}, service.Sources{Recipient: recipientFixture, Results: testResults{namespace: opts.Namespace, initiative: ini}, CrashHook: hook})
+	return service.Run(ctx, service.Config{Options: opts, Initiative: ini, MaxTicks: 60, PollInterval: 20 * time.Millisecond, DutyAggregate: "initiative-synthetic"}, service.Sources{Recipient: recipientFixture, Results: testResults{namespace: opts.Namespace, initiative: ini}, Events: testEventSource{path: os.Getenv("GOVERNANCE_TEST_EVENTS_FILE")}, CrashHook: hook})
 }
 
 type testRecipient struct {
@@ -80,12 +81,48 @@ func (r *testRecipient) Deliver(ctx context.Context, order journal.Order) (strin
 	return r.outbox.Deliver(ctx, order)
 }
 
+type testEventSource struct{ path string }
+
+func (s testEventSource) Events(_ context.Context, _ service.Initiative) ([]service.DecisionEvent, error) {
+	if s.path == "" {
+		return nil, nil
+	}
+	raw, err := os.ReadFile(s.path)
+	if err != nil {
+		return nil, err
+	}
+	var events []service.DecisionEvent
+	if err := json.Unmarshal(raw, &events); err != nil {
+		return nil, err
+	}
+	return events, nil
+}
+
 type testResults struct {
 	namespace  string
 	initiative service.Initiative
 }
 
 func (s testResults) Result(_ context.Context, order journal.Order) (service.ResultRecord, error) {
+	if path := os.Getenv("GOVERNANCE_TEST_RESULTS_FILE"); path != "" {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return service.ResultRecord{}, err
+		}
+		var records []service.ResultRecord
+		if err := json.Unmarshal(raw, &records); err != nil {
+			return service.ResultRecord{}, err
+		}
+		for _, record := range records {
+			if record.State == service.ResultStateRunning && (record.ItemID == order.ItemID || record.Result.ItemID == order.ItemID) {
+				return record, nil
+			}
+			if record.Result.OperationID == order.OperationID && record.Result.ItemID == order.ItemID && record.Result.WorkID == order.WorkID {
+				return record, nil
+			}
+		}
+		return service.ResultRecord{State: service.ResultStateRunning, ItemID: order.ItemID}, nil
+	}
 	item := ""
 	for _, candidate := range s.initiative.Items {
 		if candidate.ID == order.ItemID {
@@ -108,6 +145,22 @@ func (s testResults) Result(_ context.Context, order journal.Order) (service.Res
 	return record, nil
 }
 func (s testResults) Rehydrate(ctx context.Context, saved journal.Result) (service.ResultRecord, error) {
+	if path := os.Getenv("GOVERNANCE_TEST_RESULTS_FILE"); path != "" {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return service.ResultRecord{}, err
+		}
+		var records []service.ResultRecord
+		if err := json.Unmarshal(raw, &records); err != nil {
+			return service.ResultRecord{}, err
+		}
+		for _, record := range records {
+			if record.Result == saved {
+				return record, nil
+			}
+		}
+		return service.ResultRecord{}, fmt.Errorf("saved result %s is unavailable", saved.ReceiptID)
+	}
 	for _, item := range s.initiative.Items {
 		if item.ID == saved.ItemID {
 			order := journal.Order{OperationID: saved.OperationID, ItemID: item.ID, WorkID: saved.WorkID, SpecSHA256: item.SpecSHA256}
