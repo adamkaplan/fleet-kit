@@ -446,34 +446,30 @@ func appendEventIdentity(events []journal.Event, incoming journal.Event) []journ
 	return append(events, incoming)
 }
 func eventItems(events map[string][]journal.Event, itemID string) []journal.Event {
-	out := append([]journal.Event(nil), events[itemID]...)
-	out = append(out, events["*"]...)
-	out = append(out, events["all"]...)
-	return out
+	return append([]journal.Event(nil), events[itemID]...)
 }
-func (l *Loop) eventBlocksItemLocked(itemID string) bool {
+func (l *Loop) eventBlockReasonLocked(itemID string, grantVersion int64, holder journal.HolderState) string {
 	for _, event := range eventItems(l.permissionEvents, itemID) {
-		if event.MandateID == l.opts.MandateID && event.GrantVersion == l.opts.GrantVersion {
-			return true
+		if event.MandateID == l.opts.MandateID && event.GrantVersion >= grantVersion {
+			return "permission_withdrawn"
 		}
 	}
-	var holderChanges []journal.Event
-	for _, events := range l.holderEvents {
-		holderChanges = append(holderChanges, events...)
-	}
-	for _, event := range holderChanges {
-		if l.opts.HolderGeneration < event.HolderGeneration {
-			return true
+	for _, event := range eventItems(l.holderEvents, itemID) {
+		if holder.Generation < event.HolderGeneration {
+			return "stale_holder_generation"
 		}
-		if l.opts.HolderGeneration == event.HolderGeneration && event.HolderID != "" && l.opts.HolderID != event.HolderID {
-			return true
+		if holder.Generation == event.HolderGeneration && event.HolderID != "" && holder.HolderID != event.HolderID {
+			return "holder_identity_fenced"
 		}
-		if event.PreviousHolderGeneration > 0 && l.opts.HolderGeneration == event.PreviousHolderGeneration &&
-			(event.PreviousHolderID == "" || l.opts.HolderID == event.PreviousHolderID) {
-			return true
+		if event.PreviousHolderGeneration > 0 && holder.Generation == event.PreviousHolderGeneration &&
+			(event.PreviousHolderID == "" || holder.HolderID == event.PreviousHolderID) {
+			return "holder_change_fenced"
 		}
 	}
-	return false
+	return ""
+}
+func (l *Loop) eventBlocksItemLocked(itemID string, grantVersion int64, holder journal.HolderState) bool {
+	return l.eventBlockReasonLocked(itemID, grantVersion, holder) != ""
 }
 
 // RecordAck is the service ACK boundary. It observes the same durable event effects as dispatch
@@ -481,8 +477,16 @@ func (l *Loop) eventBlocksItemLocked(itemID string) bool {
 func (l *Loop) RecordAck(ctx context.Context, aggregate, itemID, receipt string) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.eventBlocksItemLocked(itemID) {
-		return errors.New("ack holder or permission is fenced by an applied event")
+	approval, err := l.readApproval(ctx)
+	if err != nil {
+		return err
+	}
+	holder, err := l.readHolderState(ctx)
+	if err != nil {
+		return err
+	}
+	if code := l.eventBlockReasonLocked(itemID, approval.GrantVersion, holder); code != "" {
+		return errors.New("ack refused: " + code)
 	}
 	return l.store.RecordAck(ctx, aggregate, itemID, receipt)
 }

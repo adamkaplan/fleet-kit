@@ -15,6 +15,10 @@ import (
 	"example.com/acme-org/fleet-kit/governance/internal/journal"
 )
 
+func operation(item, _ string, revision string) map[string]any {
+	return map[string]any{"assignment": "assignment-1", "item": item, "item_revision": revision, "role": "coder", "running_number": 1}
+}
+
 type observingRecipient struct {
 	mu      sync.Mutex
 	store   *journal.Store

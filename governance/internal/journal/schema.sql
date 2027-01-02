@@ -3,6 +3,12 @@ CREATE TABLE IF NOT EXISTS governance_approvals (
   assessor_id text NOT NULL, plan_digest text NOT NULL, expires_epoch_s bigint NOT NULL,
   grant_version bigint NOT NULL, revoked boolean NOT NULL
 );
+CREATE TABLE IF NOT EXISTS governance_holder_state (
+  namespace text NOT NULL, holder_id text NOT NULL, generation bigint NOT NULL,
+  attested boolean NOT NULL, lease_expires_epoch_s bigint NOT NULL,
+  active_holder_id text NOT NULL, active_generation bigint NOT NULL,
+  PRIMARY KEY (namespace, holder_id)
+);
 CREATE TABLE IF NOT EXISTS governance_claims (
   item_key text PRIMARY KEY, item_id text NOT NULL, plan_digest text NOT NULL,
   graph_revision bigint NOT NULL, holder_id text NOT NULL, holder_gen bigint NOT NULL,

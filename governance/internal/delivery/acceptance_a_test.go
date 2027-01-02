@@ -68,6 +68,10 @@ func acceptanceStore(t *testing.T) *journal.Store {
 	return store
 }
 
+func acceptanceItemKey(namespace string) string {
+	return journal.ItemKey(journal.ItemKeyIdentity{Namespace: namespace, InitiativeID: "initiative-synthetic", Goal: "goal-1", Commission: "commission-1", InitiativeRevision: "revision-1", PlanDigest: "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", GraphRevision: 1, ItemID: "A", OperationID: "operation-A"})
+}
+
 func assertOneAdmission(t *testing.T, store *journal.Store, recipient *countingRecipient, key string) {
 	t.Helper()
 	if got := recipient.admittedCount(key); got != 1 {
@@ -93,7 +97,7 @@ func TestA1AfterOrderCommitBeforeContactRechecksSameKey(t *testing.T) {
 	recipient := newCountingRecipient(t)
 	store := acceptanceStore(t)
 	namespace := t.Name()
-	key := namespace + "::idempotency-A"
+	key := acceptanceItemKey(namespace)
 	first := startAcceptanceProcess(t, recipient.path(), namespace, "after_order_saved_before_recipient_contact", false)
 	waitForOrderState(t, store, key, "saved")
 	if recipient.callCount() != 0 {
@@ -113,7 +117,7 @@ func TestA2AfterTransportQueuedBeforeContactUsesExactLookupThenOneSend(t *testin
 	recipient := newCountingRecipient(t)
 	store := acceptanceStore(t)
 	namespace := t.Name()
-	key := namespace + "::idempotency-A"
+	key := acceptanceItemKey(namespace)
 	first := startAcceptanceProcess(t, recipient.path(), namespace, "after_transport_queued_before_recipient_send", false)
 	waitForOrderState(t, store, key, "transport_queued")
 	if recipient.callCount() != 0 {
@@ -132,7 +136,7 @@ func TestA2AfterTransportQueuedBeforeContactUsesExactLookupThenOneSend(t *testin
 func TestA3AdmittedBeforeReplyRestartsToSameWorkWithoutSecondSend(t *testing.T) {
 	recipient := newCountingRecipient(t)
 	store := acceptanceStore(t)
-	key := t.Name() + "::idempotency-A"
+	key := acceptanceItemKey(t.Name())
 	recipient.dropAdmissionReplies()
 	first := startAcceptanceProcess(t, recipient.path(), t.Name(), "", false)
 	waitForCalls(t, recipient, 2) // exact-key lookup, then the one admission send
@@ -155,7 +159,7 @@ func TestA4UnknownLookupCreatesOneVisibleDutyWithoutReplayPoll(t *testing.T) {
 	store := acceptanceStore(t)
 	deadline := time.Now().Add(100 * time.Millisecond)
 	t.Setenv("GOVERNANCE_TEST_LOOKUP_DEADLINE_UNIX", strconv.FormatInt(deadline.Unix(), 10))
-	key := t.Name() + "::idempotency-A"
+	key := acceptanceItemKey(t.Name())
 	first := startAcceptanceProcess(t, recipient.path(), t.Name(), "", false)
 	if err := waitForExit(t, first); err == nil {
 		t.Fatal("unknown lookup process unexpectedly succeeded")
@@ -181,13 +185,13 @@ func TestA4UnknownLookupCreatesOneVisibleDutyWithoutReplayPoll(t *testing.T) {
 	if err := waitForExit(t, control); err != nil {
 		t.Fatalf("valid control: %v", err)
 	}
-	assertOneAdmission(t, store, recipient, controlNamespace+"::idempotency-A")
+	assertOneAdmission(t, store, recipient, acceptanceItemKey(controlNamespace))
 }
 
 func TestA5PermissionWithdrawnDuringDowntimeCreatesDutyWithoutSend(t *testing.T) {
 	recipient := newCountingRecipient(t)
 	store := acceptanceStore(t)
-	key := t.Name() + "::idempotency-A"
+	key := acceptanceItemKey(t.Name())
 	first := startAcceptanceProcess(t, recipient.path(), t.Name(), "after_order_saved_before_recipient_contact", false)
 	waitForOrderState(t, store, key, "saved")
 	_ = first.Process.Kill()
@@ -209,5 +213,5 @@ func TestA5PermissionWithdrawnDuringDowntimeCreatesDutyWithoutSend(t *testing.T)
 	if err := waitForExit(t, control); err != nil {
 		t.Fatalf("valid control: %v", err)
 	}
-	assertOneAdmission(t, store, recipient, controlNamespace+"::idempotency-A")
+	assertOneAdmission(t, store, recipient, acceptanceItemKey(controlNamespace))
 }

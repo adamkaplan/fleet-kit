@@ -2,7 +2,10 @@ package journal
 
 import (
 	"context"
+	"crypto/sha256"
 	_ "embed"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os/exec"
@@ -40,6 +43,25 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 }
 func (s *Store) Close() error { return nil }
 
+// ItemKeyIdentity is the exact production binding used for claim scope and
+// transport idempotency. Callers must populate it from the saved initiative and
+// operation records; it is never an item-only key.
+type ItemKeyIdentity struct {
+	Namespace, InitiativeID, Goal, Commission, InitiativeRevision, PlanDigest string
+	GraphRevision                                                             int64
+	ItemID, ItemRevision, OperationID, Assignment, Role                       string
+	RunningNumber                                                             int64
+}
+
+// ItemKey is the one canonical service/journal key function.
+func ItemKey(i ItemKeyIdentity) string {
+	raw, _ := json.Marshal([]string{i.InitiativeID, i.Goal, i.Commission, i.InitiativeRevision,
+		fmt.Sprint(i.GraphRevision), i.PlanDigest, i.ItemID, i.ItemRevision, i.OperationID,
+		i.Assignment, i.Role, fmt.Sprint(i.RunningNumber)})
+	sum := sha256.Sum256(raw)
+	return i.Namespace + "::item::" + hex.EncodeToString(sum[:])
+}
+
 func (s *Store) psql(ctx context.Context, sql string) (string, error) {
 	cmd := exec.CommandContext(ctx, "psql", s.dsn, "-X", "-q", "-v", "ON_ERROR_STOP=1", "-At", "-F", "\t", "-c", sql)
 	out, err := cmd.CombinedOutput()
@@ -71,7 +93,7 @@ func (s *Store) SaveApproval(ctx context.Context, a Approval) (bool, error) {
 	if a.ApprovalKey == "" || a.PrincipalID == "" || a.ApproverID == "" || a.AssessorID == "" || a.PlanDigest == "" || a.GrantVersion < 1 {
 		return false, errors.New("saved approval identity is incomplete")
 	}
-	out, err := s.psql(ctx, fmt.Sprintf(`WITH ins AS (INSERT INTO governance_approvals(approval_key,principal_id,approver_id,assessor_id,plan_digest,expires_epoch_s,grant_version,revoked) VALUES (%s,%s,%s,%s,%s,%d,%d,%s) ON CONFLICT DO NOTHING RETURNING true) SELECT true FROM ins UNION ALL SELECT false WHERE NOT EXISTS (SELECT 1 FROM ins);`, q(a.ApprovalKey), q(a.PrincipalID), q(a.ApproverID), q(a.AssessorID), q(a.PlanDigest), a.ExpiresEpochS, a.GrantVersion, b(a.Revoked)))
+	out, err := s.psql(ctx, fmt.Sprintf(`WITH ins AS (INSERT INTO governance_approvals(approval_key,principal_id,approver_id,assessor_id,plan_digest,expires_epoch_s,grant_version,revoked) VALUES (%s,%s,%s,%s,%s,%d,%d,%s) ON CONFLICT (approval_key) DO UPDATE SET expires_epoch_s=EXCLUDED.expires_epoch_s,grant_version=EXCLUDED.grant_version,revoked=EXCLUDED.revoked WHERE governance_approvals.principal_id=EXCLUDED.principal_id AND governance_approvals.approver_id=EXCLUDED.approver_id AND governance_approvals.assessor_id=EXCLUDED.assessor_id AND governance_approvals.plan_digest=EXCLUDED.plan_digest AND governance_approvals.grant_version<=EXCLUDED.grant_version RETURNING true) SELECT true FROM ins UNION ALL SELECT false WHERE NOT EXISTS (SELECT 1 FROM ins);`, q(a.ApprovalKey), q(a.PrincipalID), q(a.ApproverID), q(a.AssessorID), q(a.PlanDigest), a.ExpiresEpochS, a.GrantVersion, b(a.Revoked)))
 	if err != nil {
 		return false, err
 	}
@@ -84,6 +106,44 @@ func (s *Store) SaveApproval(ctx context.Context, a Approval) (bool, error) {
 	}
 	return out == "t", nil
 }
+
+type HolderState struct {
+	Namespace, HolderID, ActiveHolderID              string
+	Generation, ActiveGeneration, LeaseExpiresEpochS int64
+	Attested                                         bool
+}
+
+var ErrHolderStateNotFound = errors.New("saved holder state not found")
+
+func (s *Store) SaveHolderState(ctx context.Context, h HolderState) (bool, error) {
+	if h.Namespace == "" || h.HolderID == "" || h.Generation < 1 || h.ActiveHolderID == "" || h.ActiveGeneration < 1 {
+		return false, errors.New("saved holder state identity is incomplete")
+	}
+	out, err := s.psql(ctx, fmt.Sprintf(`WITH ins AS (INSERT INTO governance_holder_state(namespace,holder_id,generation,attested,lease_expires_epoch_s,active_holder_id,active_generation) VALUES (%s,%s,%d,%s,%d,%s,%d) ON CONFLICT(namespace,holder_id) DO UPDATE SET generation=EXCLUDED.generation,attested=EXCLUDED.attested,lease_expires_epoch_s=EXCLUDED.lease_expires_epoch_s,active_holder_id=EXCLUDED.active_holder_id,active_generation=EXCLUDED.active_generation WHERE governance_holder_state.generation<=EXCLUDED.generation RETURNING true) SELECT true FROM ins UNION ALL SELECT false WHERE NOT EXISTS (SELECT 1 FROM ins);`, q(h.Namespace), q(h.HolderID), h.Generation, b(h.Attested), h.LeaseExpiresEpochS, q(h.ActiveHolderID), h.ActiveGeneration))
+	if err != nil {
+		return false, err
+	}
+	return out == "t", nil
+}
+
+func (s *Store) ReadHolderState(ctx context.Context, namespace, holderID string) (HolderState, error) {
+	out, err := s.psql(ctx, `SELECT namespace,holder_id,generation,attested,lease_expires_epoch_s,active_holder_id,active_generation FROM governance_holder_state WHERE namespace=`+q(namespace)+` AND holder_id=`+q(holderID))
+	if err != nil {
+		return HolderState{}, err
+	}
+	p := strings.Split(out, "\t")
+	if len(p) != 7 {
+		return HolderState{}, ErrHolderStateNotFound
+	}
+	generation, e1 := strconv.ParseInt(p[2], 10, 64)
+	lease, e2 := strconv.ParseInt(p[4], 10, 64)
+	active, e3 := strconv.ParseInt(p[6], 10, 64)
+	if e1 != nil || e2 != nil || e3 != nil {
+		return HolderState{}, errors.New("saved holder state is malformed")
+	}
+	return HolderState{Namespace: p[0], HolderID: p[1], Generation: generation, Attested: p[3] == "t", LeaseExpiresEpochS: lease, ActiveHolderID: p[5], ActiveGeneration: active}, nil
+}
+
 func (s *Store) ReadApproval(ctx context.Context, key string) (Approval, error) {
 	out, err := s.psql(ctx, `SELECT approval_key,principal_id,approver_id,assessor_id,plan_digest,expires_epoch_s,grant_version,revoked FROM governance_approvals WHERE approval_key=`+q(key))
 	if err != nil {
@@ -518,6 +578,16 @@ func (s *Store) ReadProjection(ctx context.Context, aggregate string) (map[strin
 	}
 	return facts, ds, nil
 }
+func (s *Store) SaveVisibleDuty(ctx context.Context, aggregate string, d Duty) error {
+	_, err := s.psql(ctx, fmt.Sprintf(`INSERT INTO governance_duties(duty_id,aggregate_id,operation_id,kind,available_at,owner,stable_key,closed) VALUES (%s,%s,%s,%s,%s,%s,%s,false) ON CONFLICT(duty_id) DO UPDATE SET aggregate_id=EXCLUDED.aggregate_id,operation_id=EXCLUDED.operation_id,kind=EXCLUDED.kind,available_at=EXCLUDED.available_at,owner=EXCLUDED.owner,stable_key=EXCLUDED.stable_key,closed=false`, q(d.DutyID), q(aggregate), q(d.OperationID), q(d.Kind), q(d.AvailableAt.Format(time.RFC3339Nano)), q(d.Owner), q(d.StableKey)))
+	return err
+}
+
+func (s *Store) CloseDutyForStableKey(ctx context.Context, aggregate, stableKey string) error {
+	_, err := s.psql(ctx, `UPDATE governance_duties SET closed=true WHERE aggregate_id=`+q(aggregate)+` AND stable_key=`+q(stableKey)+` AND NOT closed`)
+	return err
+}
+
 func (s *Store) CloseDuty(ctx context.Context, id string) error {
 	_, err := s.psql(ctx, `UPDATE governance_duties SET closed=true WHERE duty_id=`+q(id))
 	return err

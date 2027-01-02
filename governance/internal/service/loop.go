@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -118,16 +119,9 @@ func validateSavedInitiative(i Initiative) error {
 	if i.InitiativeID == "" || i.Goal == "" || i.Commission == "" || i.Revision == "" || i.PlanDigest == "" || i.GraphRevision < 1 || i.Assignment == "" || len(i.Items) == 0 || len(i.PermittedItems) == 0 {
 		return errors.New("initiative saved identity and graph are incomplete")
 	}
-	permitted := map[string]bool{}
-	for _, id := range i.PermittedItems {
-		permitted[id] = true
-	}
 	for _, item := range i.Items {
 		if item.ID == "" || item.OperationID == "" || item.SpecSHA256 == "" || item.Commission == "" || item.Revision == "" || item.Repository == "" || item.RequiredBaseRef == "" || item.LandingDestination == "" || item.Priority < 1 || item.ProofKind == "" || item.ProofRequirement == "" || item.Operation.Assignment == "" || item.Operation.Item != item.ID || item.Operation.ItemRevision != item.Revision || item.Operation.Role == "" || item.Operation.RunningNumber < 1 {
 			return fmt.Errorf("item %q saved graph or operation is incomplete", item.ID)
-		}
-		if !permitted[item.ID] {
-			return fmt.Errorf("item %q is absent from saved permitted items", item.ID)
 		}
 	}
 	return nil
@@ -196,9 +190,17 @@ func (l *Loop) initiativeItemKeys() []string {
 	}
 	keys := make([]string, 0, len(l.initiative.Items))
 	for _, item := range l.initiative.Items {
-		keys = append(keys, l.opts.Namespace+"::"+l.initiative.Goal+"/"+l.initiative.Commission+"-"+item.ID+"/"+l.initiative.Revision)
+		keys = append(keys, l.itemKey(item))
 	}
 	return keys
+}
+func (l *Loop) permittedItem(id string) bool {
+	for _, candidate := range l.initiative.PermittedItems {
+		if candidate == id {
+			return true
+		}
+	}
+	return false
 }
 
 // Complete asks the compiled completion rule about exact saved facts. A row,
@@ -233,7 +235,7 @@ func (l *Loop) RecoverClaims(ctx context.Context) error {
 	if l.initiative == nil {
 		return ErrMissingSavedRecord
 	}
-	claims, err := l.store.ClaimsWithoutOrders(ctx)
+	claims, err := l.store.ClaimsWithoutOrders(ctx, l.initiativeItemKeys()...)
 	if err != nil {
 		return err
 	}
@@ -246,20 +248,38 @@ func (l *Loop) RecoverClaims(ctx context.Context) error {
 			_, inputErr = l.tryDispatch(ctx, claim.ItemID, graph, facts, bases, evidence)
 		}
 		if inputErr != nil {
-			if dutyErr := l.visibleDuty(ctx, claim.OperationID, "recover_claim", claim.ItemKey); dutyErr != nil {
+			if dutyErr := l.visibleDuty(ctx, claim.OperationID, dispatchErrorCode(inputErr), claim.ItemKey); dutyErr != nil {
 				return errors.Join(inputErr, dutyErr)
 			}
+			continue
+		}
+		if dutyErr := l.closeVisibleDuty(ctx, claim.ItemKey); dutyErr != nil {
+			return dutyErr
 		}
 	}
 	return nil
 }
 func (l *Loop) visibleDuty(ctx context.Context, operationID, kind, stableKey string) error {
-	aggregate := l.opts.Namespace + "::run-duty::" + stableKey
-	_, err := l.store.ApplyTransition(ctx, journal.Transition{EventID: aggregate + "::" + kind, AggregateID: aggregate, FactKey: "state", Fact: []byte(`{"unknown":true}`), NextDuty: &journal.Duty{DutyID: aggregate + "::visible", OperationID: operationID, Kind: kind, Owner: "governance-service", StableKey: stableKey, AvailableAt: l.now()}})
-	if errors.Is(err, journal.ErrRevisionConflict) {
-		return nil
+	if kind == "" {
+		kind = "governance_unknown"
 	}
-	return err
+	aggregate := l.opts.Namespace + "::run-duty::" + stableKey
+	return l.store.SaveVisibleDuty(ctx, aggregate, journal.Duty{DutyID: aggregate + "::visible", OperationID: operationID, Kind: kind, Owner: "governance-service", StableKey: stableKey, AvailableAt: l.now()})
+}
+func (l *Loop) closeVisibleDuty(ctx context.Context, stableKey string) error {
+	return l.store.CloseDutyForStableKey(ctx, l.opts.Namespace+"::run-duty::"+stableKey, stableKey)
+}
+func dispatchErrorCode(err error) string {
+	if err == nil {
+		return ""
+	}
+	message := err.Error()
+	for _, code := range []string{"permission_refused", "permission_expired", "approval_required", "saved_claim_conflict", "lookup_required", "kernel_unavailable", "invalid_saved_result", "missing_saved_record", "dispatch_refused"} {
+		if strings.Contains(message, code) || strings.Contains(message, strings.ReplaceAll(code, "_", " ")) {
+			return code
+		}
+	}
+	return message
 }
 
 func (l *Loop) Tick(ctx context.Context) TickResult {
@@ -276,7 +296,7 @@ func (l *Loop) Tick(ctx context.Context) TickResult {
 		return r
 	}
 	ids := append([]string(nil), l.initiative.PermittedItems...)
-	claims, err := l.store.Claims(ctx)
+	claims, err := l.store.Claims(ctx, l.initiativeItemKeys()...)
 	if err != nil {
 		r.Errors = append(r.Errors, fmt.Errorf("read existing claims: %w", err))
 		return r
@@ -302,6 +322,14 @@ func (l *Loop) Tick(ctx context.Context) TickResult {
 	}
 	r.ReadyItemIDs = append(r.ReadyItemIDs, ready.ReadyIDs...)
 	sort.Strings(r.ReadyItemIDs)
+	for _, item := range l.initiative.Items {
+		if l.permittedItem(item.ID) {
+			continue
+		}
+		if dutyErr := l.visibleDuty(ctx, item.OperationID, "choice_not_permitted", l.itemKey(item)); dutyErr != nil {
+			r.Errors = append(r.Errors, dutyErr)
+		}
+	}
 	for _, id := range r.ReadyItemIDs {
 		if l.orders[id] {
 			continue
@@ -310,14 +338,17 @@ func (l *Loop) Tick(ctx context.Context) TickResult {
 		if dispatchErr != nil {
 			r.Errors = append(r.Errors, dispatchErr)
 			item, _ := l.item(id)
-			if dutyErr := l.visibleDuty(ctx, item.OperationID, "dispatch_unknown", l.idempotencyKey(item)); dutyErr != nil {
+			if dutyErr := l.visibleDuty(ctx, item.OperationID, dispatchErrorCode(dispatchErr), l.itemKey(item)); dutyErr != nil {
 				r.Errors = append(r.Errors, dutyErr)
 			}
 			continue
 		}
 		if dispatched {
 			r.Decisions[id] = "send"
-			break
+			item, _ := l.item(id)
+			if dutyErr := l.closeVisibleDuty(ctx, l.itemKey(item)); dutyErr != nil {
+				r.Errors = append(r.Errors, dutyErr)
+			}
 		}
 	}
 	l.ticks++
@@ -341,12 +372,12 @@ func (l *Loop) item(id string) (Item, bool) {
 }
 
 func (l *Loop) tryDispatch(ctx context.Context, id string, graph any, facts, bases, evidence []any) (bool, error) {
-	if l.eventBlocksItemLocked(id) {
-		return false, nil
-	}
 	item, ok := l.item(id)
 	if !ok {
 		return false, fmt.Errorf("%w: item %s", ErrMissingSavedRecord, id)
+	}
+	if !l.permittedItem(id) {
+		return false, errors.New("choice_not_permitted")
 	}
 	base := l.baseJSONFor(id)
 	if base == nil {
@@ -355,28 +386,38 @@ func (l *Loop) tryDispatch(ctx context.Context, id string, graph any, facts, bas
 	now := l.nowEpoch()
 	approval, err := l.readApproval(ctx)
 	if err != nil {
+		return false, fmt.Errorf("approval_required: %w", err)
+	}
+	holderState, err := l.readHolderState(ctx)
+	if err != nil {
 		return false, err
+	}
+	if holderState.LeaseExpiresEpochS > 0 && holderState.LeaseExpiresEpochS <= now {
+		return false, errors.New("permission_expired: holder lease expired")
+	}
+	if code := l.eventBlockReasonLocked(id, approval.GrantVersion, holderState); code != "" {
+		return false, errors.New(code)
 	}
 	mandate, err := l.mandateInput(approval, now)
 	if err != nil {
 		return false, err
 	}
-	eligible, err := l.mandateEligible(ctx, mandate)
+	eligible, err := l.mandateEligible(ctx, mandate, approval.GrantVersion)
 	if err != nil {
 		return false, err
 	}
 	if !eligible {
-		return false, nil
+		return false, errors.New("permission_refused: mandate commission check")
 	}
 
-	claim := journal.Claim{ItemKey: l.itemKey(item), ItemID: id, PlanDigest: l.initiative.PlanDigest, GraphRevision: l.initiative.GraphRevision, HolderID: l.opts.HolderID, HolderGen: l.opts.HolderGeneration, OperationID: item.OperationID, ResolvedBase: string(mustJSON(base))}
+	claim := journal.Claim{ItemKey: l.itemKey(item), ItemID: id, PlanDigest: l.initiative.PlanDigest, GraphRevision: l.initiative.GraphRevision, HolderID: holderState.HolderID, HolderGen: holderState.Generation, OperationID: item.OperationID, ResolvedBase: string(mustJSON(base))}
 	stored, readErr := l.store.ActiveClaim(ctx, claim.ItemKey)
 	recoveringExisting := readErr == nil
 	if readErr != nil && !errors.Is(readErr, journal.ErrClaimNotFound) {
 		return false, fmt.Errorf("read active claim: %w", readErr)
 	}
-	if recoveringExisting && stored != claim {
-		return false, fmt.Errorf("saved claim changed for %s", id)
+	if recoveringExisting && (stored.ItemKey != claim.ItemKey || stored.ItemID != claim.ItemID || stored.PlanDigest != claim.PlanDigest || stored.GraphRevision != claim.GraphRevision || stored.OperationID != claim.OperationID || stored.ResolvedBase != claim.ResolvedBase) {
+		return false, fmt.Errorf("saved_claim_conflict: saved claim changed for %s", id)
 	}
 	if existingOrder, orderErr := l.store.OrderForItemKey(ctx, claim.ItemKey); orderErr == nil {
 		if existingOrder.OperationID == claim.OperationID && existingOrder.ItemID == claim.ItemID && existingOrder.PlanDigest == claim.PlanDigest && existingOrder.GraphRevision == claim.GraphRevision {
@@ -387,7 +428,7 @@ func (l *Loop) tryDispatch(ctx context.Context, id string, graph any, facts, bas
 		return false, fmt.Errorf("read existing order: %w", orderErr)
 	}
 
-	claims, err := l.store.Claims(ctx)
+	claims, err := l.store.Claims(ctx, l.initiativeItemKeys()...)
 	if err != nil {
 		return false, fmt.Errorf("read existing claims: %w", err)
 	}
@@ -404,7 +445,7 @@ func (l *Loop) tryDispatch(ctx context.Context, id string, graph any, facts, bas
 	for _, existing := range claims {
 		claimFacts = append(claimFacts, claimView(existing))
 	}
-	claimParams := map[string]any{"graph": graph, "evidences": evidence, "resolved_bases": bases, "completion_facts": facts, "permitted_ids": []string{id}, "existing_claims": claimFacts, "item_id": id, "expected_graph_revision": l.initiative.GraphRevision, "expected_plan_digest": l.initiative.PlanDigest, "holder": holder(l.opts, now), "active_holder": activeHolder(l.opts), "now_epoch_s": now, "event_id": l.itemKey(item), "event_seq": lastSequence + 1, "last_event_seq": lastSequence, "operation": op, "failures": failureViews(failures), "scheduled_retry_keys": []any{}, "next_failure": nil, "temporary_platform_fault": false, "wake_time": 0}
+	claimParams := map[string]any{"graph": graph, "evidences": evidence, "resolved_bases": bases, "completion_facts": facts, "permitted_ids": []string{id}, "existing_claims": claimFacts, "item_id": id, "expected_graph_revision": l.initiative.GraphRevision, "expected_plan_digest": l.initiative.PlanDigest, "holder": holderView(holderState), "active_holder": activeHolderView(holderState), "now_epoch_s": now, "event_id": l.itemKey(item), "event_seq": lastSequence + 1, "last_event_seq": lastSequence, "operation": op, "failures": failureViews(failures), "scheduled_retry_keys": []any{}, "next_failure": nil, "temporary_platform_fault": false, "wake_time": 0}
 	out, callErr := l.kernel.Call(ctx, "gov.step_claim", mustJSON(claimParams))
 	if callErr != nil {
 		return false, fmt.Errorf("step_claim: %w", callErr)
@@ -416,21 +457,29 @@ func (l *Loop) tryDispatch(ctx context.Context, id string, graph any, facts, bas
 	if err := json.Unmarshal(out, &cd); err != nil {
 		return false, fmt.Errorf("decode step_claim: %w", err)
 	}
-	if !cd.Granted && !(recoveringExisting && cd.ErrorCode == "already_claimed") {
-		return false, nil
+	sameSavedHolder := recoveringExisting && stored.HolderID == claim.HolderID && stored.HolderGen == claim.HolderGen
+	if !cd.Granted && !(sameSavedHolder && cd.ErrorCode == "already_claimed") {
+		if cd.ErrorCode == "" {
+			cd.ErrorCode = "claim_refused"
+		}
+		return false, errors.New(cd.ErrorCode)
 	}
 	cr, err := l.store.SaveClaim(ctx, claim)
 	if err != nil {
 		return false, fmt.Errorf("save claim: %w", err)
 	}
-	if !cr.Granted && (cr.ItemKey != claim.ItemKey || cr.ItemID != claim.ItemID || cr.PlanDigest != claim.PlanDigest || cr.GraphRevision != claim.GraphRevision || cr.HolderID != claim.HolderID || cr.HolderGen != claim.HolderGen || cr.OperationID != claim.OperationID || cr.ResolvedBase != claim.ResolvedBase) {
-		return false, errors.New("saved claim identity changed")
+	if cr.ItemKey != claim.ItemKey || cr.ItemID != claim.ItemID || cr.PlanDigest != claim.PlanDigest || cr.GraphRevision != claim.GraphRevision || cr.OperationID != claim.OperationID || cr.ResolvedBase != claim.ResolvedBase {
+		return false, errors.New("saved_claim_conflict: saved claim identity changed")
 	}
+	if !cr.Granted && (cr.HolderID != claim.HolderID || cr.HolderGen != claim.HolderGen) {
+		return false, errors.New("saved_claim_conflict: takeover was not granted")
+	}
+	claim.HolderID, claim.HolderGen = cr.HolderID, cr.HolderGen
 	if l.crashHook != nil {
 		l.crashHook("after_claim_saved_before_order")
 	}
-	key := l.idempotencyKey(item)
-	params := map[string]any{"graph": graph, "evidences": evidence, "resolved_bases": bases, "resolved_base": base, "completion_facts": facts, "permitted_ids": []string{id}, "existing_claim": claimViewWithOperation(claim, op), "existing_order": nil, "last_lookup": "not_asked", "item_id": id, "operation": op, "idempotency_key": key, "spec_sha256": item.SpecSHA256, "authority_id": l.opts.AuthorityID, "known_authorities": l.opts.KnownAuthorities, "approval_plan_digest": approval.PlanDigest, "approval_graph_revision": l.initiative.GraphRevision, "permission_expires_epoch_s": approval.ExpiresEpochS, "now_epoch_s": now, "holder": holder(l.opts, now), "active_holder": activeHolder(l.opts), "mandate_input": mandate, "decision_class": "approved"}
+	key := l.itemKey(item)
+	params := map[string]any{"graph": graph, "evidences": evidence, "resolved_bases": bases, "resolved_base": base, "completion_facts": facts, "permitted_ids": []string{id}, "existing_claim": claimViewWithOperation(claim, op), "existing_order": nil, "last_lookup": "not_asked", "item_id": id, "operation": op, "idempotency_key": key, "spec_sha256": item.SpecSHA256, "authority_id": l.opts.AuthorityID, "known_authorities": l.opts.KnownAuthorities, "approval_plan_digest": approval.PlanDigest, "approval_graph_revision": l.initiative.GraphRevision, "permission_expires_epoch_s": approval.ExpiresEpochS, "now_epoch_s": now, "holder": holderView(holderState), "active_holder": activeHolderView(holderState), "mandate_input": mandate, "decision_class": "approved"}
 	out, callErr = l.kernel.Call(ctx, "gov.step_dispatch", mustJSON(params))
 	if callErr != nil {
 		return false, fmt.Errorf("step_dispatch: %w", callErr)
@@ -443,7 +492,10 @@ func (l *Loop) tryDispatch(ctx context.Context, id string, graph any, facts, bas
 		return false, fmt.Errorf("decode step_dispatch: %w", err)
 	}
 	if !dd.EmitOrder {
-		return false, nil
+		if dd.ErrorCode == "" {
+			dd.ErrorCode = "dispatch_refused"
+		}
+		return false, errors.New(dd.ErrorCode)
 	}
 	digest := sha256.Sum256(mustJSON(base))
 	order := journal.Order{OperationID: item.OperationID, IdempotencyKey: key, ItemID: id, ItemKey: claim.ItemKey, PlanDigest: l.initiative.PlanDigest, GraphRevision: l.initiative.GraphRevision, SpecSHA256: item.SpecSHA256, ResolvedBaseDigest: hex.EncodeToString(digest[:]), EventID: key + "::order", ExpectedRev: lastSequence}
@@ -464,22 +516,25 @@ func (l *Loop) readApproval(ctx context.Context) (journal.Approval, error) {
 	if err != nil {
 		return journal.Approval{}, fmt.Errorf("%w: read approval %q: %v", ErrApprovalRequired, key, err)
 	}
-	expected := journal.Approval{ApprovalKey: key, PrincipalID: l.opts.ApproverID, ApproverID: l.opts.ApproverID, AssessorID: l.opts.AssessorID, PlanDigest: l.initiative.PlanDigest, ExpiresEpochS: l.opts.PermissionExpiry, GrantVersion: l.opts.GrantVersion, Revoked: l.opts.PermissionWithdrawn}
-	if got != expected {
+	if got.ApprovalKey != key || got.PrincipalID != l.opts.ApproverID || got.ApproverID != l.opts.ApproverID || got.AssessorID != l.opts.AssessorID || got.PlanDigest != l.initiative.PlanDigest {
 		return journal.Approval{}, fmt.Errorf("%w: saved identity changed", ErrApprovalRequired)
 	}
 	return got, nil
 }
 func (l *Loop) itemKey(item Item) string {
-	sum := sha256.Sum256([]byte(l.initiative.InitiativeID + "\x00" + l.initiative.Goal + "\x00" + l.initiative.Commission + "\x00" + l.initiative.Revision + "\x00" + item.Revision + "\x00" + item.ID))
-	return l.opts.Namespace + "::claim::" + hex.EncodeToString(sum[:])
+	return journal.ItemKey(journal.ItemKeyIdentity{
+		Namespace: l.opts.Namespace, InitiativeID: l.initiative.InitiativeID,
+		Goal: l.initiative.Goal, Commission: l.initiative.Commission,
+		InitiativeRevision: l.initiative.Revision, PlanDigest: l.initiative.PlanDigest,
+		GraphRevision: l.initiative.GraphRevision, ItemID: item.ID, ItemRevision: item.Revision,
+		OperationID: item.OperationID, Assignment: item.Operation.Assignment, Role: item.Operation.Role,
+		RunningNumber: item.Operation.RunningNumber,
+	})
 }
-func (l *Loop) idempotencyKey(item Item) string {
-	raw := []string{l.initiative.Goal, l.initiative.Commission, l.initiative.Revision, fmt.Sprint(l.initiative.GraphRevision), l.initiative.PlanDigest, item.ID, item.Revision, item.OperationID, item.Operation.Assignment, item.Operation.Role, fmt.Sprint(item.Operation.RunningNumber)}
-	encoded, _ := json.Marshal(raw)
-	sum := sha256.Sum256(encoded)
-	return l.opts.Namespace + "::idempotency::" + hex.EncodeToString(sum[:])
-}
+
+// idempotencyKey remains a compatibility name for adjacent callers; production
+// has one key source of truth.
+func (l *Loop) idempotencyKey(item Item) string { return l.itemKey(item) }
 
 // AuthorizeOrder is the durable transport-boundary recheck.
 func (l *Loop) AuthorizeOrder(ctx context.Context, order journal.Order, lastLookup string) error {
@@ -487,9 +542,6 @@ func (l *Loop) AuthorizeOrder(ctx context.Context, order journal.Order, lastLook
 	defer l.mu.Unlock()
 	if l.initiative == nil {
 		return ErrMissingSavedRecord
-	}
-	if l.eventBlocksItemLocked(order.ItemID) {
-		return errors.New("dispatch holder or permission is fenced by an applied event")
 	}
 	claim, err := l.store.ActiveClaim(ctx, order.ItemKey)
 	if err != nil {
@@ -503,8 +555,8 @@ func (l *Loop) AuthorizeOrder(ctx context.Context, order journal.Order, lastLook
 		return fmt.Errorf("decode captured base: %w", err)
 	}
 	item, found := l.item(order.ItemID)
-	if !found || item.OperationID != claim.OperationID || item.SpecSHA256 != order.SpecSHA256 {
-		return errors.New("saved order no longer matches item")
+	if !found || item.OperationID != claim.OperationID || item.SpecSHA256 != order.SpecSHA256 || order.ItemKey != l.itemKey(item) || order.IdempotencyKey != l.itemKey(item) || order.PlanDigest != l.initiative.PlanDigest || order.GraphRevision != l.initiative.GraphRevision {
+		return errors.New("saved order no longer matches exact item key")
 	}
 	storedOperation, ok := base["operation"]
 	if !ok || string(mustJSON(storedOperation)) != string(mustJSON(operationView(item))) {
@@ -513,6 +565,16 @@ func (l *Loop) AuthorizeOrder(ctx context.Context, order journal.Order, lastLook
 	approval, err := l.readApproval(ctx)
 	if err != nil {
 		return fmt.Errorf("%w: %v", delivery.ErrPolicyUnknown, err)
+	}
+	holderState, holderErr := l.readHolderState(ctx)
+	if holderErr != nil {
+		return fmt.Errorf("%w: %v", delivery.ErrPolicyUnknown, holderErr)
+	}
+	if holderState.LeaseExpiresEpochS > 0 && holderState.LeaseExpiresEpochS <= l.nowEpoch() {
+		return errors.New("dispatch refused: permission_expired holder lease")
+	}
+	if code := l.eventBlockReasonLocked(order.ItemID, approval.GrantVersion, holderState); code != "" {
+		return errors.New("dispatch refused: " + code)
 	}
 	mandate, err := l.mandateInput(approval, l.nowEpoch())
 	if err != nil {
@@ -527,7 +589,7 @@ func (l *Loop) AuthorizeOrder(ctx context.Context, order journal.Order, lastLook
 		state = "transport_queued"
 	}
 	orderView := map[string]any{"idempotency_key": order.IdempotencyKey, "item_id": order.ItemID, "goal": l.initiative.Goal, "commission": item.Commission, "revision": item.Revision, "plan_digest": order.PlanDigest, "graph_revision": order.GraphRevision, "spec_sha256": order.SpecSHA256, "resolved_base": base, "submission_state": state, "work_id": order.WorkID, "operation": operationView(item)}
-	params := map[string]any{"graph": graph, "evidences": evidence, "resolved_bases": bases, "resolved_base": base, "completion_facts": facts, "permitted_ids": []string{order.ItemID}, "existing_claim": claimView(claim), "existing_order": orderView, "last_lookup": lastLookup, "item_id": order.ItemID, "operation": operationView(item), "idempotency_key": order.IdempotencyKey, "spec_sha256": order.SpecSHA256, "authority_id": l.opts.AuthorityID, "known_authorities": l.opts.KnownAuthorities, "approval_plan_digest": approval.PlanDigest, "approval_graph_revision": l.initiative.GraphRevision, "permission_expires_epoch_s": approval.ExpiresEpochS, "now_epoch_s": l.nowEpoch(), "holder": holder(l.opts, l.nowEpoch()), "active_holder": activeHolder(l.opts), "mandate_input": mandate, "decision_class": "approved"}
+	params := map[string]any{"graph": graph, "evidences": evidence, "resolved_bases": bases, "resolved_base": base, "completion_facts": facts, "permitted_ids": []string{order.ItemID}, "existing_claim": claimView(claim), "existing_order": orderView, "last_lookup": lastLookup, "item_id": order.ItemID, "operation": operationView(item), "idempotency_key": order.IdempotencyKey, "spec_sha256": order.SpecSHA256, "authority_id": l.opts.AuthorityID, "known_authorities": l.opts.KnownAuthorities, "approval_plan_digest": approval.PlanDigest, "approval_graph_revision": l.initiative.GraphRevision, "permission_expires_epoch_s": approval.ExpiresEpochS, "now_epoch_s": l.nowEpoch(), "holder": holderView(holderState), "active_holder": activeHolderView(holderState), "mandate_input": mandate, "decision_class": "approved"}
 	out, err := l.kernel.Call(ctx, "gov.step_dispatch", mustJSON(params))
 	if err != nil {
 		return fmt.Errorf("%w: %w: %v", delivery.ErrPolicyUnknown, ErrKernelUnavailable, err)
@@ -573,7 +635,7 @@ func (l *Loop) inputs(ctx context.Context) (map[string]any, []any, []any, []any,
 	return l.graph(), facts, l.baseJSON(), l.evidenceJSON(), nil
 }
 func (l *Loop) facts(ctx context.Context) ([]any, error) {
-	results, err := l.store.Results(ctx)
+	results, err := l.store.Results(ctx, l.initiativeItemKeys()...)
 	if err != nil {
 		return nil, fmt.Errorf("read saved results: %w", err)
 	}
@@ -585,19 +647,46 @@ func (l *Loop) facts(ctx context.Context) ([]any, error) {
 	for _, x := range l.initiative.Items {
 		operationResults := []any{}
 		for _, r := range byItem[x.ID] {
-			if r.OperationState == "" {
-				continue
+			if r.OperationID != x.OperationID || r.ItemID != x.ID || r.WorkID == "" || r.ResultID == "" || r.Digest == "" {
+				return nil, l.invalidResult(ctx, x, "result_not_valid_and_bound")
 			}
-			operationResults = append(operationResults, map[string]any{"key": operationView(x), "state": r.OperationState, "work_id": r.WorkID, "result_id": r.ResultID, "result_digest": r.Digest, "outcome": r.EndState, "outcome_kind": nil, "landed_commit": l.evidenceRevision(x.ID), "landing_destination": l.evidenceDestination(x.ID)})
+			if r.OperationState == "" {
+				return nil, l.invalidResult(ctx, x, "operation_state_unknown")
+			}
+			outcome, outcomeKind := resultEnding(r.OperationState, r.EndState)
+			operationResults = append(operationResults, map[string]any{"key": operationView(x), "state": r.OperationState, "work_id": r.WorkID, "result_id": r.ResultID, "result_digest": r.Digest, "outcome": outcome, "outcome_kind": outcomeKind, "landed_commit": l.evidenceRevision(x.ID), "landing_destination": l.evidenceDestination(x.ID)})
 		}
-		verified := len(operationResults) > 0
-		if e, ok := l.landed[x.ID]; ok {
-			verified = e.Verified
+		e, hasEvidence := l.landed[x.ID]
+		verified := hasEvidence && e.Verified && e.Goal == l.initiative.Goal && e.Commission == x.Commission && e.ItemRevision == x.Revision && e.OperationID == x.OperationID && e.SpecSHA256 == x.SpecSHA256 && e.Destination != "" && e.Revision != ""
+		checkedDestination, checkedCommit := "", ""
+		if verified {
+			checkedDestination, checkedCommit = e.Destination, e.Revision
 		}
-		checked := verified
-		out = append(out, map[string]any{"stable_id": x.ID, "goal": l.initiative.Goal, "commission": x.Commission, "revision": x.Revision, "criteria_digest": x.SpecSHA256, "proof_kind": x.ProofKind, "landing_destination": x.LandingDestination, "checked_destination": x.LandingDestination, "checked_commit": l.evidenceRevision(x.ID), "current_destination_contains_commit": checked, "required_checks_pass": verified, "cancelled_by_authority": false, "operation_results": operationResults, "saved_judgement": false, "criteria_answers_complete": verified, "work_actor": "", "acceptance_actor": "", "acceptance_item_revision": "", "acceptance_criteria_digest": "", "second_reader_required": false, "second_reader_accepted": false, "principal_acceptance": false, "saved_mandate_principal": "", "principal_acceptance_actor": "", "principal_acceptance_item_revision": "", "principal_acceptance_criteria_digest": "", "cancellation_actor": "", "cancellation_item_revision": "", "cancellation_criteria_digest": "", "blocked": nil})
+		out = append(out, map[string]any{"stable_id": x.ID, "goal": l.initiative.Goal, "commission": x.Commission, "revision": x.Revision, "criteria_digest": x.SpecSHA256, "proof_kind": x.ProofKind, "landing_destination": x.LandingDestination, "checked_destination": checkedDestination, "checked_commit": checkedCommit, "current_destination_contains_commit": verified, "required_checks_pass": verified, "cancelled_by_authority": false, "operation_results": operationResults, "saved_judgement": false, "criteria_answers_complete": verified, "work_actor": "", "acceptance_actor": "", "acceptance_item_revision": "", "acceptance_criteria_digest": "", "second_reader_required": false, "second_reader_accepted": false, "principal_acceptance": false, "saved_mandate_principal": "", "principal_acceptance_actor": "", "principal_acceptance_item_revision": "", "principal_acceptance_criteria_digest": "", "cancellation_actor": "", "cancellation_item_revision": "", "cancellation_criteria_digest": "", "blocked": nil})
 	}
 	return out, nil
+}
+func (l *Loop) invalidResult(ctx context.Context, item Item, code string) error {
+	dutyErr := l.visibleDuty(ctx, item.OperationID, code, l.itemKey(item))
+	if dutyErr != nil {
+		return errors.Join(errors.New(code), dutyErr)
+	}
+	return errors.New(code)
+}
+func resultEnding(operationState, ending string) (string, any) {
+	switch ending {
+	case "failed":
+		return "blocked", "runFailed"
+	case "cancelled":
+		return "cancelled", "cancelled"
+	case "indeterminate":
+		return "unclear", nil
+	case "done":
+		if operationState == "succeeded" {
+			return "done", nil
+		}
+	}
+	return ending, nil
 }
 func (l *Loop) evidenceRevision(id string) string {
 	if e, ok := l.landed[id]; ok {
@@ -615,10 +704,10 @@ func (l *Loop) evidenceJSON() []any {
 	out := []any{}
 	for id, e := range l.landed {
 		item, ok := l.item(id)
-		if !ok {
+		if !ok || !e.Verified || e.OperationID != item.OperationID || e.SpecSHA256 != item.SpecSHA256 || e.Goal != l.initiative.Goal || e.Commission != item.Commission || e.ItemRevision != item.Revision || e.Destination == "" || e.Revision == "" {
 			continue
 		}
-		out = append(out, map[string]any{"item_id": id, "goal": l.initiative.Goal, "commission": item.Commission, "revision": item.Revision, "spec_sha256": item.SpecSHA256, "repo": item.Repository, "verified": e.Verified, "terminal_state": eVerifiedState(e), "proof_requirement": item.ProofRequirement, "landed_dest": e.Destination, "landed_rev": e.Revision, "base_ref": item.RequiredBaseRef, "proof_satisfied": e.Verified, "operation": operationView(item)})
+		out = append(out, map[string]any{"item_id": id, "goal": l.initiative.Goal, "commission": item.Commission, "revision": item.Revision, "spec_sha256": item.SpecSHA256, "repo": item.Repository, "verified": true, "terminal_state": "done", "proof_requirement": item.ProofRequirement, "landed_dest": e.Destination, "landed_rev": e.Revision, "base_ref": item.RequiredBaseRef, "proof_satisfied": true, "operation": operationView(item)})
 	}
 	return out
 }
@@ -682,14 +771,29 @@ func failureViews(rows []journal.OperationFailure) []any {
 	}
 	return out
 }
-func holder(o Options, now int64) map[string]any {
-	return map[string]any{"holder_id": o.HolderID, "generation": o.HolderGeneration, "attested": o.HolderAttested, "lease_expires_epoch_s": o.HolderLeaseExpiresEpochS}
+func (l *Loop) readHolderState(ctx context.Context) (journal.HolderState, error) {
+	got, err := l.store.ReadHolderState(ctx, l.opts.Namespace, l.opts.HolderID)
+	if err == nil {
+		if got.Namespace != l.opts.Namespace || got.HolderID != l.opts.HolderID || got.Generation < l.opts.HolderGeneration {
+			return journal.HolderState{}, fmt.Errorf("%w: saved holder identity changed", ErrMissingSavedRecord)
+		}
+		return got, nil
+	}
+	if !errors.Is(err, journal.ErrHolderStateNotFound) {
+		return journal.HolderState{}, err
+	}
+	// The initial signed holder record is an option boundary for compatibility;
+	// any saved row thereafter is authoritative and is reread on every tick.
+	return journal.HolderState{Namespace: l.opts.Namespace, HolderID: l.opts.HolderID, Generation: l.opts.HolderGeneration, Attested: l.opts.HolderAttested, LeaseExpiresEpochS: l.opts.HolderLeaseExpiresEpochS, ActiveHolderID: l.opts.ActiveHolderID, ActiveGeneration: l.opts.ActiveHolderGeneration}, nil
 }
-func activeHolder(o Options) map[string]any {
-	return map[string]any{"holder_id": o.ActiveHolderID, "generation": o.ActiveHolderGeneration}
+func holderView(h journal.HolderState) map[string]any {
+	return map[string]any{"holder_id": h.HolderID, "generation": h.Generation, "attested": h.Attested, "lease_expires_epoch_s": h.LeaseExpiresEpochS}
+}
+func activeHolderView(h journal.HolderState) map[string]any {
+	return map[string]any{"holder_id": h.ActiveHolderID, "generation": h.ActiveGeneration}
 }
 
-func (l *Loop) mandateEligible(ctx context.Context, mandate map[string]any) (bool, error) {
+func (l *Loop) mandateEligible(ctx context.Context, mandate map[string]any, grantVersion int64) (bool, error) {
 	out, err := l.kernel.Call(ctx, "exec.mandate_commission_check", mustJSON(mandate))
 	if err != nil {
 		return false, fmt.Errorf("mandate_commission_check: %w", err)
@@ -703,7 +807,16 @@ func (l *Loop) mandateEligible(ctx context.Context, mandate map[string]any) (boo
 	if err := json.Unmarshal(out, &d); err != nil {
 		return false, fmt.Errorf("decode mandate decision: %w", err)
 	}
-	return d.Eligible && d.MandateID == l.opts.MandateID && d.GrantVersion == l.opts.GrantVersion && d.ErrorCode == "", nil
+	if !d.Eligible || d.MandateID != l.opts.MandateID || d.GrantVersion != grantVersion {
+		if d.ErrorCode == "" {
+			d.ErrorCode = "permission_refused"
+		}
+		return false, errors.New(d.ErrorCode)
+	}
+	if d.ErrorCode != "" {
+		return false, errors.New(d.ErrorCode)
+	}
+	return true, nil
 }
 func (l *Loop) mandateInput(approval journal.Approval, now int64) (map[string]any, error) {
 	var input map[string]any
@@ -714,6 +827,18 @@ func (l *Loop) mandateInput(approval journal.Approval, now int64) (map[string]an
 	if !ok {
 		return nil, fmt.Errorf("%w: mandate base", ErrMissingSavedRecord)
 	}
+	input["grant_version"] = approval.GrantVersion
+	if events, ok := input["events"].([]any); ok {
+		for _, raw := range events {
+			event, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			if record, ok := event["record"].(map[string]any); ok && record["mandate_id"] == l.opts.MandateID {
+				record["grant_version"] = approval.GrantVersion
+			}
+		}
+	}
 	base["approval_id"] = fmt.Sprintf("%s:%d", l.opts.MandateID, approval.GrantVersion)
 	base["authenticated_principal_id"] = approval.PrincipalID
 	base["approver_id"] = approval.ApproverID
@@ -721,7 +846,7 @@ func (l *Loop) mandateInput(approval journal.Approval, now int64) (map[string]an
 	base["approval_revoked"] = approval.Revoked
 	base["approval_expires_epoch_s"] = approval.ExpiresEpochS
 	base["now_epoch_s"] = now
-	base["requested_plan_rev"] = approval.PlanDigest
+	base["requested_plan_rev"] = l.initiative.PlanDigest
 	base["approved_plan_rev"] = approval.PlanDigest
 	base["assessed_plan_rev"] = approval.PlanDigest
 	return input, nil
