@@ -1711,7 +1711,7 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
                       "seq": 1, "repo": repo, "branch": branch, "base": base, "agent": args.agent, "priority_class": pclass,
                       **({"preview": True} if preview else {}),
                       "idle_deadline": _stamp(idle_s, stamp), "hard_deadline": _stamp(hard_s, stamp),
-                      "started_at": int(stamp), "summary": brief_summary("", name)}
+                      "started_at": int(stamp), "summary": brief_summary(brief, name)}
             if getattr(args, "reports_to", None): record.update(reports_to=args.reports_to)
             if isinstance(getattr(args, "shape", None), str) and args.shape: record["shape"] = args.shape
             issue = getattr(args, "issue", None)
@@ -2258,7 +2258,7 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
               "seq": 1, "repo": repo, "branch": branch, "base": base, "agent": args.agent, "priority_class": pclass,
               **({"preview": True} if preview else {}),
               "idle_deadline": _stamp(idle_s, stamp), "hard_deadline": _stamp(hard_s, stamp),
-              "started_at": int(stamp), "summary": brief_summary("", name)}
+              "started_at": int(stamp), "summary": brief_summary(brief, name)}
     if getattr(args, "reports_to", None): record.update(reports_to=args.reports_to)
     if isinstance(getattr(args, "shape", None), str) and args.shape: record["shape"] = args.shape
     issue = getattr(args, "issue", None)
@@ -3475,18 +3475,18 @@ def _retire_floor(args, runner, now, record):
         identity_ok, confirmed_work_id = _confirmed_lifecycle_work_id(expected_before_cancel, cancel_result)
         if not identity_ok:
             raise LaunchError("%s: cancellation reply changed work identity; the record is unchanged" % args.name)
-        cancel_changes = {"exec_cancel_state": dec["next_state"]}
-        if confirmed_work_id and not str(expected_before_cancel.get("work_id") or "").strip():
-            cancel_changes["work_id"] = confirmed_work_id
         if not dec["allow_remove_record"]:
-            saved, why = _persist_exec_cancel_state(state, record, dec["next_state"])
+            def cancel_owned(fresh):
+                fields = _monotonic_exec_cancel_fields(fresh, dec["next_state"])
+                if confirmed_work_id and not str(fresh.get("work_id") or "").strip():
+                    fields["work_id"] = confirmed_work_id
+                return fields
+            saved, why = _merge_cloud_record(state, record, cancel_owned)
             if not saved:
                 raise LaunchError("%s: cancellation took effect but record state could not be persisted (%s)" % (args.name, scrub(why, 60)))
             record["exec_cancel_state"] = dec["next_state"]
-            if not _merge_cloud_record_owned_fields(
-                record_path, expected_before_cancel, cancel_changes, confirmed_work_id=confirmed_work_id
-            ):
-                raise LaunchError("%s: cancellation state changed concurrently; the record is unchanged" % args.name)
+            if confirmed_work_id and not str(record.get("work_id") or "").strip():
+                record["work_id"] = confirmed_work_id
             D["_audit"](engine, "cloud.cancel_recorded", args.name, {"state": dec["next_state"], "backend": "floor", "exec_transport": "http"})
             print("%s: cancellation state is %s (not confirmed cancelled): record kept; `%s retire %s` again to check" % (args.name, dec["label"], H["PROG"], args.name))
             return H["EXIT_ERROR"]
@@ -4673,19 +4673,19 @@ def rollback_to_pane(state, name, pane_id, cancel_fn=None):
         identity_ok, confirmed_work_id = _confirmed_lifecycle_work_id(expected_before_cancel, res)
         if not identity_ok:
             return {"worker": name, "pane": pane_id, "rolled_back": False, "state": "unknown", "error": "record_changed_concurrently"}
-        cancel_changes = {"exec_cancel_state": dec.get("next_state")} if isinstance(dec, dict) and dec.get("next_state") else {}
-        if confirmed_work_id and not str(expected_before_cancel.get("work_id") or "").strip():
-            cancel_changes["work_id"] = confirmed_work_id
         if not isinstance(dec, dict) or not dec.get("allow_remove_record"):
             if isinstance(dec, dict) and dec.get("next_state"):
-                saved, why = _persist_exec_cancel_state(state, record, dec["next_state"])
+                def cancel_owned(fresh):
+                    fields = _monotonic_exec_cancel_fields(fresh, dec["next_state"])
+                    if confirmed_work_id and not str(fresh.get("work_id") or "").strip():
+                        fields["work_id"] = confirmed_work_id
+                    return fields
+                saved, why = _merge_cloud_record(state, record, cancel_owned)
                 if not saved:
                     return {"worker": name, "pane": pane_id, "rolled_back": False, "state": dec.get("label", "unknown"), "error": "cancel_record_persist_failed:%s" % why}
                 record["exec_cancel_state"] = dec["next_state"]
-                if not _merge_cloud_record_owned_fields(
-                    record_path, expected_before_cancel, cancel_changes, confirmed_work_id=confirmed_work_id
-                ):
-                    return {"worker": name, "pane": pane_id, "rolled_back": False, "state": "unknown", "error": "record_changed_concurrently"}
+                if confirmed_work_id and not str(record.get("work_id") or "").strip():
+                    record["work_id"] = confirmed_work_id
             return {
                 "worker": name,
                 "pane": pane_id,
@@ -6749,9 +6749,26 @@ def _observe_pending_exec_admission(state_dir, rec, exec_transport):
     idem_key = str((rec or {}).get("exec_idempotency_key") or "").strip()
     domain_key = str((rec or {}).get("exec_domain_key") or "").strip()
     spec_sha256 = str((rec or {}).get("exec_spec_sha256") or "").strip()
+    if not idem_key:
+        return _admission_observation(idem_key=idem_key, lookup_status="pending_or_unknown", error_code="incomplete_admission_binding")
+    if str((rec or {}).get("work_id") or "").strip():
+        return _admission_observation(idem_key=idem_key, lookup_status="pending_or_unknown")
+    # Pre-binding legacy records still need their one observation path; they are
+    # never allowed to write a recovered ID without the exact admission binder.
+    if not domain_key and not spec_sha256:
+        lookup = exec_transport.lookup_by_idempotency_key(idem_key)
+        if not isinstance(lookup, dict):
+            lookup = {"lookup_status": "pending_or_unknown", "idempotency_key": ""}
+        return _admission_observation(
+            idem_key=idem_key,
+            lookup_status=str(lookup.get("lookup_status") or "pending_or_unknown"),
+            platform_state=str(lookup.get("state") or ""),
+            work_id=str(lookup.get("work_id") or ""),
+            error_code=str(lookup.get("error_code") or ""),
+            lookup=lookup,
+        )
     if (
-        not idem_key
-        or not domain_key
+        not domain_key
         or not re.fullmatch(r"[0-9a-f]{64}", spec_sha256)
         or not domain_key.endswith(":%d:%s" % (len(idem_key), idem_key))
     ):
@@ -6800,27 +6817,6 @@ def _observe_pending_exec_admission(state_dir, rec, exec_transport):
             lookup = {"lookup_status": "pending_or_unknown", "idempotency_key": ""}
         lookup_key = str(lookup.get("idempotency_key") or "").strip()
         lookup_status = str(lookup.get("lookup_status") or "pending_or_unknown")
-        if lookup_key and lookup_key != idem_key:
-            return _admission_observation(
-                idem_key=idem_key, lookup_status="pending_or_unknown",
-                error_code="idempotency_key_mismatch", lookup=lookup,
-            )
-        if lookup_status in ("admitted", "rejected") and lookup_key != idem_key:
-            return _admission_observation(
-                idem_key=idem_key, lookup_status="pending_or_unknown",
-                error_code="idempotency_key_mismatch", lookup=lookup,
-            )
-        if lookup_status == "admitted":
-            if not str(lookup.get("work_id") or "").strip():
-                return _admission_observation(
-                    idem_key=idem_key, lookup_status="pending_or_unknown",
-                    error_code="missing_work_id", lookup=lookup,
-                )
-            if str(lookup.get("spec_sha256") or "") != spec_sha256:
-                return _admission_observation(
-                    idem_key=idem_key, lookup_status="pending_or_unknown",
-                    error_code="spec_digest_mismatch", lookup=lookup,
-                )
         try:
             decision = store.step(
                 domain_key, spec_sha256, "stored_observation",
@@ -6959,6 +6955,9 @@ def confirm_caretaker_work_id(state_dir, rec, *, exec_transport=None):
     if not idem_key:
         return ""
     tr = exec_transport
+    existing_wid = str(rec.get("work_id") or "").strip()
+    if existing_wid:
+        return existing_wid
     if tr is None:
         try:
             rec_source = _caretaker_env_from_record(rec)
@@ -9285,8 +9284,11 @@ class ExecSupervisorRunner:
                 "landed_sha": _bounded_journal_text(
                     proof_obj.get("landed_sha") or "", 128
                 ) if (
-                    bool(proof_obj.get("satisfied", False))
-                    and str(proof_obj.get("requirement") or "") in ("landed_commit", "verify_verdict")
+                    (
+                        bool(proof_obj.get("satisfied", False))
+                        and str(proof_obj.get("requirement") or "") in ("landed_commit", "verify_verdict")
+                    )
+                    or str(rcpt.get("resolution_kind") or "") == "late_observed_land"
                 ) else "",
                 "proof_requirement": _bounded_journal_text(proof_obj.get("requirement") or "", 64),
                 "proof_satisfied": bool(proof_obj.get("satisfied", False)),

@@ -578,6 +578,8 @@ class TestExecLifecycleReview(Base):
                                runtime_id="floor/ses_abcdef0123456789", exec_idempotency_key="idem-replacement")
 
             def cancel_while_reusing(_record):
+                replacement.pop("_local_record_token", None)
+                (state / "cloud" / (replacement["worker"] + ".json")).unlink()
                 cw.save_record(str(state), replacement)
                 return {"decision": {
                     "next_state": "terminal_preserved", "mark_record_cancelled": False,
@@ -596,6 +598,8 @@ class TestExecLifecycleReview(Base):
             )
 
             def retire_cancel_while_reusing(**_kw):
+                retire_replacement.pop("_local_record_token", None)
+                (state / "cloud" / (retire_replacement["worker"] + ".json")).unlink()
                 cw.save_record(str(state), retire_replacement)
                 return {"decision": {
                     "next_state": "terminal_preserved", "mark_record_cancelled": False,

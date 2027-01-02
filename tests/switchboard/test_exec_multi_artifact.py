@@ -55,11 +55,27 @@ def _exec_kernel_bin() -> str:
     return str(FAKE_EXEC_KERNEL)
 
 
+def _load_cloud_worker():
+    loader = importlib.machinery.SourceFileLoader("cloud_worker_multi_art_test", str(REPO / "bin/cloud_worker.py"))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("cloud_worker_multi_art_test", loader))
+    loader.exec_module(module)
+    return module
+
+
+_REAL_CLOUD_WORKER = _load_cloud_worker()
+
+
 def _load_cf():
     cf_loader = importlib.machinery.SourceFileLoader("cloud_floor_multi_art_test", str(REPO / "bin/cloud_floor.py"))
     cf = importlib.util.module_from_spec(importlib.util.spec_from_loader("cloud_floor_multi_art_test", cf_loader))
     cf_loader.exec_module(cf)
     return cf
+
+
+def _record_test_dependencies(deps):
+    deps = dict(deps)
+    deps.update(record_lock=_REAL_CLOUD_WORKER.record_lock, RECORD_MAX=_REAL_CLOUD_WORKER.RECORD_MAX)
+    return deps
 
 
 class _MockArtifactBlobServer:
@@ -958,7 +974,7 @@ class TestExecMultiArtifact(Base):
             cdir = Path(str(sdir)) / "cloud"
             recs = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(cdir.glob("*.json"))] if cdir.is_dir() else []
             return {"records": recs}
-        cf.D = {"parse_bounded": json.loads, "read_records_bounded": _read_records_bounded, "H": {"COS_AGENT": "chief-of-staff"}}
+        cf.D = _record_test_dependencies({"parse_bounded": json.loads, "read_records_bounded": _read_records_bounded, "H": {"COS_AGENT": "chief-of-staff"}})
         cb = self.vec["candidate_bundle"]
         rm = self.vec["report_md"]
         self.srv.artifact_blobs[cb["expected_blob_path"]] = cb["content_utf8"].encode("utf-8")
@@ -1459,7 +1475,7 @@ class TestExecMultiArtifact(Base):
             recs = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(cdir.glob("*.json"))] if cdir.is_dir() else []
             return {"records": recs}
 
-        cf.D = {"parse_bounded": json.loads, "read_records_bounded": _read_records_bounded, "H": {"COS_AGENT": "chief-of-staff"}}
+        cf.D = _record_test_dependencies({"parse_bounded": json.loads, "read_records_bounded": _read_records_bounded, "H": {"COS_AGENT": "chief-of-staff"}})
         report = self.vec["report_md"]
         self.srv.artifact_blobs[report["expected_blob_path"]] = report["content_utf8"].encode("utf-8")
         rcpt = self._receipt([self.vec["too_large_bundle"]["artifact"], report["artifact"]])
@@ -1563,7 +1579,7 @@ class TestExecMultiArtifact(Base):
             recs = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(cdir.glob("*.json"))] if cdir.is_dir() else []
             return {"records": recs}
 
-        cf.D = {"parse_bounded": json.loads, "read_records_bounded": _read_records_bounded, "H": {"COS_AGENT": "chief-of-staff"}}
+        cf.D = _record_test_dependencies({"parse_bounded": json.loads, "read_records_bounded": _read_records_bounded, "H": {"COS_AGENT": "chief-of-staff"}})
         base_art = dict(self.vec["candidate_bundle"]["artifact"])
         base_blob = self.vec["candidate_bundle"]["content_utf8"].encode("utf-8")
         self.srv.artifact_blobs[self.vec["candidate_bundle"]["expected_blob_path"]] = base_blob
@@ -1677,7 +1693,7 @@ class TestExecMultiArtifact(Base):
                     recs = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(cdir.glob("*.json"))] if cdir.is_dir() else []
                     return {"records": recs}
 
-                cf.D = {"parse_bounded": json.loads, "read_records_bounded": _read_records_bounded, "H": {"COS_AGENT": "chief-of-staff"}}
+                cf.D = _record_test_dependencies({"parse_bounded": json.loads, "read_records_bounded": _read_records_bounded, "H": {"COS_AGENT": "chief-of-staff"}})
                 sent = []
 
                 class FakeEng:
@@ -1766,7 +1782,7 @@ class TestExecMultiArtifact(Base):
             cdir = Path(str(sdir)) / "cloud"
             return {"records": [json.loads(p.read_text(encoding="utf-8")) for p in sorted(cdir.glob("*.json"))]}
 
-        cf.D = {"parse_bounded": json.loads, "read_records_bounded": _read_records_bounded, "H": {"COS_AGENT": "chief-of-staff"}}
+        cf.D = _record_test_dependencies({"parse_bounded": json.loads, "read_records_bounded": _read_records_bounded, "H": {"COS_AGENT": "chief-of-staff"}})
         sent = []
 
         class FakeEng:
@@ -1915,7 +1931,7 @@ class TestExecMultiArtifact(Base):
             cdir = Path(str(sdir)) / "cloud"
             return {"records": [json.loads(p.read_text(encoding="utf-8")) for p in sorted(cdir.glob("*.json"))]}
 
-        cf.D = {"parse_bounded": json.loads, "read_records_bounded": _read_records_bounded, "H": {"COS_AGENT": "chief-of-staff"}}
+        cf.D = _record_test_dependencies({"parse_bounded": json.loads, "read_records_bounded": _read_records_bounded, "H": {"COS_AGENT": "chief-of-staff"}})
         sent = []
 
         class FakeEng:

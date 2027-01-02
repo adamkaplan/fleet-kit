@@ -260,7 +260,9 @@ class TestExecCommissioningFixture(Base):
             return Path(path_arg).read_text(encoding="utf-8")
 
         def _fake_save(st, rec):
-            (Path(st) / "cloud" / f"{rec['worker']}.json").write_text(json.dumps(rec), encoding="utf-8")
+            path = Path(st) / "cloud" / f"{rec['worker']}.json"
+            path.write_text(json.dumps(rec), encoding="utf-8")
+            path.chmod(0o600)
 
         def _fake_load(st, wname):
             p = Path(st) / "cloud" / f"{wname}.json"
@@ -343,7 +345,8 @@ class TestExecCommissioningFixture(Base):
         )
         self.assertTrue(all(len(value) == 64 for value in digest_fields.values()))
         self.assertNotIn("exec_approved_order", loaded)
-        self.assertNotIn("brief", record_path.read_text(encoding="utf-8").lower())
+        self.assertNotIn("x" * 60000, record_path.read_text(encoding="utf-8"))
+        self.assertEqual(loaded["summary"], self.cf.brief_summary(brief, args.name))
         cache_doc = json.loads((self.state / "exec-spec-cache.json").read_text(encoding="utf-8"))
         saved_order = next(iter(cache_doc["specs"].values()))["approved_order"]
         self.assertEqual(saved_order["canonical_spec"]["brief"]["text"], brief)
@@ -399,6 +402,76 @@ class TestExecCommissioningFixture(Base):
         self.assertIn("field=environment_grant", str(missing.exception))
         self.assertEqual(len(self.transport.queue_posts), 1)
         record_path.write_bytes(first_bytes)
+
+    def test_record_save_counts_fresh_token_at_exact_limit_and_catches_lock_size_mutants(self):
+        """The generation-token bytes are inside the 8192-byte cap; bypass mutants fail controls."""
+
+        token = "t" * 32
+
+        def _record_at_limit(worker):
+            record = {"worker": worker, "url": "https://floor.example.internal", "runtime_id": "floor/" + worker}
+            low, high = 0, self.cw.RECORD_MAX
+            while low < high:
+                mid = (low + high + 1) // 2
+                candidate = dict(record, padding="x" * mid, _local_record_token=token)
+                encoded = (json.dumps(candidate, indent=1, sort_keys=True) + "\n").encode("utf-8")
+                if len(encoded) <= self.cw.RECORD_MAX:
+                    low = mid
+                else:
+                    high = mid - 1
+            result = dict(record, padding="x" * low)
+            counted = dict(result, _local_record_token=token)
+            self.assertEqual(len((json.dumps(counted, indent=1, sort_keys=True) + "\n").encode("utf-8")), self.cw.RECORD_MAX)
+            return result
+
+        worker = "record-boundary"
+        boundary = _record_at_limit(worker)
+        with mock.patch.object(self.cw.secrets_module, "token_hex", return_value=token):
+            self.cw.save_record(self.state, dict(boundary))
+        path = self.state / "cloud" / (worker + ".json")
+        old = path.read_bytes()
+        self.assertEqual(len(old), self.cw.RECORD_MAX)
+        oversized = dict(json.loads(old), padding=json.loads(old)["padding"] + "x")
+        with mock.patch.object(self.cw.secrets_module, "token_hex", return_value=token):
+            with self.assertRaises(self.cw.CloudError):
+                self.cw.save_record(self.state, oversized)
+        self.assertEqual(path.read_bytes(), old)
+
+        source = Path(self.cw.__file__).read_text(encoding="utf-8")
+        size_source = source.replace("if size > RECORD_MAX:", "if False and size > RECORD_MAX:", 1)
+        lock_source = source.replace("with record_lock(state, name):", "with contextlib.nullcontext():", 1)
+        self.assertNotEqual(size_source, source)
+        self.assertNotEqual(lock_source, source)
+
+        def _mutant(name, text):
+            module = types.ModuleType(name)
+            module.__file__ = str(Path(self.cw.__file__))
+            exec(compile(text, module.__file__, "exec"), module.__dict__)
+            module.H = dict(self.cw.H)
+            return module
+
+        size_mutant = _mutant("cloud_worker_size_mutant", size_source)
+        size_state = Path(self._td.name) / "size-mutant"
+        (size_state / "cloud").mkdir(parents=True)
+        size_worker = "size-mutant"
+        small = {"worker": size_worker, "url": "https://floor.example.internal", "runtime_id": "floor/size-mutant", "padding": "x"}
+        size_mutant.save_record(size_state, dict(small))
+        size_old = (size_state / "cloud" / (size_worker + ".json")).read_bytes()
+        size_mutant_record = dict(json.loads(size_old), padding="x" * self.cw.RECORD_MAX)
+        with mock.patch.object(size_mutant.secrets_module, "token_hex", return_value=token):
+            size_mutant.save_record(size_state, size_mutant_record)
+        self.assertGreater((size_state / "cloud" / (size_worker + ".json")).stat().st_size, size_mutant.RECORD_MAX)
+
+        lock_mutant = _mutant("cloud_worker_lock_mutant", lock_source)
+        lock_state = Path(self._td.name) / "lock-mutant"
+        (lock_state / "cloud").mkdir(parents=True)
+        lock_record = {"worker": "lock-mutant", "url": "https://floor.example.internal", "runtime_id": "floor/lock-mutant"}
+        with mock.patch.object(self.cw, "record_lock", side_effect=AssertionError("control entered lock")):
+            with self.assertRaisesRegex(AssertionError, "control entered lock"):
+                self.cw.save_record(lock_state, dict(lock_record))
+        with mock.patch.object(lock_mutant, "record_lock", side_effect=AssertionError("mutant entered lock")):
+            lock_mutant.save_record(lock_state, dict(lock_record))
+        self.assertTrue((lock_state / "cloud" / "lock-mutant.json").is_file())
 
     def test_existing_launch_compares_complete_approved_order_before_exists(self):
         """RED matrix at ba7d3664: positive fingerprints accepted delegated and grant drift as exists."""
@@ -1561,18 +1634,18 @@ class TestExecCommissioningFixture(Base):
             runner_plain.close()
         (self.state / "cloud" / "w-plain.json").unlink(missing_ok=True)
 
-        (self.state / "cloud" / "w-a.json").write_text(json.dumps({
+        self.cw.save_record(self.state, {
             "worker": "w-a", "backend": "floor", "exec_transport": "queue", "work_id": "wrk-a",
             "exec_owner": "fleet", "exec_supervisor_id": "fleet", "exec_environment": "production",
             "exec_idempotency_key": "idem-a", "exec_client_label": "mnd-gh-a.v1",
             "repo": "acme-org/widget-service", "exec_mandate_repo": "acme-org/project-repo", "exec_mandate_issue": 10,
-        }), encoding="utf-8")
-        (self.state / "cloud" / "w-b.json").write_text(json.dumps({
+        })
+        self.cw.save_record(self.state, {
             "worker": "w-b", "backend": "floor", "exec_transport": "queue", "work_id": "wrk-b",
             "exec_owner": "fleet", "exec_supervisor_id": "fleet", "exec_environment": "production",
             "exec_idempotency_key": "idem-b", "exec_client_label": "mnd-gh-b.v1",
             "repo": "acme-org/widget-service", "exec_mandate_repo": "acme-org/project-repo", "exec_mandate_issue": 99,
-        }), encoding="utf-8")
+        })
 
         tr = _MultiCancelTransport()
         runner = self.cf.ExecSupervisorRunner(self.state, env={"CW_FLOOR_EXEC_OWNER": "fleet", "CW_FLOOR_EXEC_SUPERVISOR_ID": "fleet"})
@@ -2222,7 +2295,7 @@ class TestExecCommissioningFixture(Base):
                 m = _re.search(rb"<MessageText>([^<]+)</MessageText>", body or b"")
                 env_obj = json.loads(base64.b64decode(m.group(1)).decode("utf-8"))
                 ack_posts.append(env_obj)
-                art_files = list(results_dir.glob("*report.txt")) if results_dir.is_dir() else []
+                art_files = list(results_dir.glob("*report.txt*")) if results_dir.is_dir() else []
                 saved_before_first_ack.append({
                     "receipt_store_exists": (self.state / "exec-receipts.json").is_file(),
                     "journal_exists": journal_path.is_file(),
@@ -2486,16 +2559,16 @@ class TestExecCommissioningFixture(Base):
                     "res_indet": {"worker": "w-indet", "work_id": "wrk-indet", "status": "indeterminate", "seq": 3},
                 }
             }), encoding="utf-8")
-            (self.state / "cloud" / "w-reused.json").write_text(json.dumps({
+            self.cw.save_record(self.state, {
                 "worker": "w-reused", "backend": "floor", "exec_transport": "queue", "work_id": "wrk-new",
                 "exec_idempotency_key": "c-reused-new", "exec_client_label": "mnd-deleg-1.v1",
                 "repo": REPO_NAME, "exec_mandate_repo": "acme-org/project-repo", "exec_mandate_issue": 502,
-            }), encoding="utf-8")
-            (self.state / "cloud" / "w-indet.json").write_text(json.dumps({
+            })
+            self.cw.save_record(self.state, {
                 "worker": "w-indet", "backend": "floor", "exec_transport": "queue", "work_id": "wrk-indet",
                 "exec_idempotency_key": "c-indet", "exec_client_label": "mnd-deleg-1.v1",
                 "repo": REPO_NAME, "exec_mandate_repo": "acme-org/project-repo", "exec_mandate_issue": 502,
-            }), encoding="utf-8")
+            })
 
             gh_calls_safety = []
 
@@ -2784,19 +2857,19 @@ class TestExecCommissioningFixture(Base):
             "issue": 42,
             "reports_to": "floor-landing-design",
         }
-        (rej_state / "cloud" / "pre-stg-p-085.json").write_text(json.dumps(rej_rec), encoding="utf-8")
+        self.cw.save_record(rej_state, rej_rec)
         # Item 5: Add an already-admitted record (has work_id) and a saved-result record; neither should cause a lookup!
-        (rej_state / "cloud" / "w-admitted.json").write_text(json.dumps({
+        self.cw.save_record(rej_state, {
             "worker": "w-admitted", "backend": "floor", "exec_transport": "queue",
             "exec_owner": "owner-1", "exec_supervisor_id": "sup-1", "exec_environment": "production",
             "work_id": "wrk-already-admitted", "exec_idempotency_key": "c-admitted-skip",
             "repo": REPO_NAME,
-        }), encoding="utf-8")
-        (rej_state / "cloud" / "w-saved-done.json").write_text(json.dumps({
+        })
+        self.cw.save_record(rej_state, {
             "worker": "w-saved-done", "backend": "floor", "exec_transport": "queue",
             "exec_owner": "owner-1", "exec_supervisor_id": "sup-1", "exec_environment": "production",
             "work_id": "", "exec_idempotency_key": "c-saved-skip", "repo": REPO_NAME,
-        }), encoding="utf-8")
+        })
         (rej_state / "exec-delivered-results.json").write_text(json.dumps({
             "delivered": {"res-saved": {"worker": "w-saved-done", "idempotency_key": "c-saved-skip", "work_id": "wrk-s", "status": "done", "seq": 1}}
         }), encoding="utf-8")
@@ -4221,8 +4294,8 @@ class TestExecCommissioningFixture(Base):
                 msg = json.loads(base64.b64decode(m.group(1)).decode("utf-8"))
                 if int(msg.get("seq") or 0) == 2:
                     # Verify seq 2 report file ALREADY exists on disk with exact bytes BEFORE ACK is sent!
-                    saved_files = list((st / "exec-results").glob(f"{rcpt2['result_id']}*report.md"))
-                    seq2_saved_before_ack.append(bool(saved_files) and saved_files[0].read_bytes() == rep2)
+                    saved_files = list((st / "exec-results").glob(f"{rcpt2['result_id']}*"))
+                    seq2_saved_before_ack.append(any(path.read_bytes() == rep2 for path in saved_files))
                 if "seq" in msg:
                     cur_doc["last_acked_seq"] = max(cur_doc["last_acked_seq"], int(msg["seq"]))
                 return 201, b""
@@ -4958,14 +5031,24 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
         (st / "cloud").mkdir(parents=True, exist_ok=True)
         idem = "c-s6b-000000000001"
         wid = "wrk_s6b_0000000000000001"
-        (st / "cloud" / "w-s6b.json").write_text(json.dumps({
+        spec_sha = "a" * 64
+        domain = "direct:7:owner-1:8:caller-1:%d:%s" % (len(idem), idem)
+        self.cw.save_record(st, {
             "worker": "w-s6b", "backend": "floor", "exec_transport": "queue",
             "exec_owner": "owner-1", "exec_supervisor_id": "sup-s6b", "exec_environment": "production",
             "work_id": "", "exec_idempotency_key": idem,
+            "exec_domain_key": domain, "exec_spec_sha256": spec_sha,
             "exec_client_label": "mnd-s6b-618.v1",
             "exec_mandate_repo": "acme-org/proj", "exec_mandate_issue": 618,
             "issue": 618, "repo": REPO_NAME, "reports_to": "cos",
-        }), encoding="utf-8")
+        })
+        (st / "exec-spec-cache.json").write_text(json.dumps({"specs": {domain: {
+            "spec_sha256": spec_sha, "work_id": "",
+            "launch_meta": {"worker": "w-s6b", "idempotency_key": idem, "exec_role": "coder"},
+        }}}), encoding="utf-8")
+        (st / "exec-submissions.json").write_text(json.dumps({"entries": {domain: {
+            "state": "transport_queued", "spec_sha256": spec_sha, "work_id": "",
+        }}}), encoding="utf-8")
 
         ts = "2026-12-26T01:59:19Z"
         issued_ev = {
