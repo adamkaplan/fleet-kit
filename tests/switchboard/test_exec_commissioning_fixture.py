@@ -821,9 +821,12 @@ class TestExecCommissioningFixture(Base):
 
         # Fresh restart: actual cmd_read & status_lines return original error_code verbatim for authorized owner+supervisor
         env_auth = self._env(owner="owner-1", supervisor_id="sup-1")
+        build_engine = mock.Mock(side_effect=AssertionError("persisted refusal must not build a local engine"))
         with mock.patch.dict(os.environ, env_auth, clear=False), \
              mock.patch.object(self.cf, "_ensure_floor_settings", return_value=env_auth), \
-             mock.patch.dict(self.cw.H, {"state_dir_path": lambda: self.state}), \
+             mock.patch.dict(self.cw.H, {
+                 "state_dir_path": lambda: self.state, "build_engine": build_engine,
+             }), \
              mock.patch.object(self.cw, "route", lambda _n: None), \
              mock.patch.object(self.cw, "list_records", lambda _st: []):
             buf = io.StringIO()
@@ -831,6 +834,7 @@ class TestExecCommissioningFixture(Base):
                 rc = self.cw.cmd_read(types.SimpleNamespace(name="w-persist-ref", limit=20), mock.Mock(), lambda: self.clock[0])
             self.assertEqual(rc, 0)
             self.assertIn("error: approval_revoked", buf.getvalue())
+            build_engine.assert_not_called()
             lines, rows = self.cw.status_lines(mock.Mock(), self.state)
             self.assertTrue(any("w-persist-ref" in ln and "approval_revoked" in ln for ln in lines))
             self.assertEqual(rows[0]["error_code"], "approval_revoked")
@@ -875,7 +879,10 @@ class TestExecCommissioningFixture(Base):
         store = SubmissionStore(self.state / "exec-submissions.json")
         store.record_local_pre_send_refusal(
             "direct:7:owner-1:11:requester-2:10:extra-key", "b" * 64, "approval_stale",
-            refusal_meta={"owner": "owner-1", "supervisor_id": "sup-1", "worker": "w-persist-ref", "idempotency_key": "extra-key"},
+            refusal_meta={
+                "owner": "owner-1", "supervisor_id": "sup-1", "environment": "production",
+                "worker": "w-persist-ref", "idempotency_key": "extra-key",
+            },
         )
         build_engine = mock.Mock(side_effect=AssertionError("ambiguous refusal diagnostic must not build a local engine"))
         with mock.patch.dict(os.environ, env_auth, clear=False), \

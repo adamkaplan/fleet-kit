@@ -7160,7 +7160,7 @@ def _observe_pending_exec_admission(state_dir, rec, exec_transport):
         return _admission_observation(idem_key=idem_key, lookup_status="pending_or_unknown", error_code=problem)
 
     store = SubmissionStore(os.path.join(str(state_dir), "exec-submissions.json"))
-    prior = store.get(domain_key)
+    prior = store.inspect_entry(domain_key)
     problem = _admission_stored_problem(prior, rec)
     if problem:
         return _admission_observation(idem_key=idem_key, lookup_status="pending_or_unknown", error_code=problem)
@@ -7208,7 +7208,7 @@ def _observe_pending_exec_admission(state_dir, rec, exec_transport):
                         str(rec.get("exec_owner") or ""),
                     )
                 if not problem:
-                    problem = _admission_stored_problem(store.get(domain_key), rec)
+                    problem = _admission_stored_problem(store.inspect_entry(domain_key), rec)
                 if problem:
                     return _admission_observation(
                         idem_key=idem_key, lookup_status="pending_or_unknown", error_code=problem, lookup=lookup,
@@ -7225,7 +7225,7 @@ def _observe_pending_exec_admission(state_dir, rec, exec_transport):
                             str(rec.get("exec_owner") or ""),
                         )
                     if not problem:
-                        problem = _admission_stored_problem(store.get(domain_key), rec)
+                        problem = _admission_stored_problem(store.inspect_entry(domain_key), rec)
                     if problem:
                         return _admission_observation(
                             idem_key=idem_key, lookup_status="pending_or_unknown", error_code=problem, lookup=lookup,
