@@ -96,6 +96,7 @@ def _make_receipt(
     owner: str = "fleet",
     supervisor_id: str = "switchboard-fleet",
     supervisor_generation: int = 1,
+    idempotency_key: str = "",
     terminal_state: str = "done",
     error_code: str = "",
     evidence_sha256: str = "a" * 64,
@@ -106,7 +107,7 @@ def _make_receipt(
         "result_id": rid,
         "work_id": work_id,
         "operation_id": f"op_{seq}",
-        "idempotency_key": f"idem_{seq}",
+        "idempotency_key": idempotency_key or f"idem_{seq}",
         "origin": "direct",
         "owner": owner,
         "parent_work_id": "",
@@ -807,7 +808,10 @@ class TestExecClientWiring(Base):
             self.assertEqual(request["body"]["spec"]["target"]["landing_destination"], "")
             self.assertNotIn("client_label", request["body"]["spec"])
 
-            receipt = _make_receipt(seq=1, work_id=record["work_id"], terminal_state="done")
+            receipt = _make_receipt(
+                seq=1, work_id=record["work_id"],
+                idempotency_key=record["exec_idempotency_key"], terminal_state="done",
+            )
             receipt["client_label"] = "approval-17.v2"
             receipt["resolved_rev"] = head_sha
             receipt["artifacts"] = [{
@@ -912,7 +916,10 @@ class TestExecClientWiring(Base):
             self.assertEqual(rec["reports_to"], "local-boss")
 
             self.server.pending_receipts.append(
-                _make_receipt(seq=1, work_id=rec["work_id"], supervisor_id="sup-custom-daemon", terminal_state="done")
+                _make_receipt(
+                    seq=1, work_id=rec["work_id"], supervisor_id="sup-custom-daemon",
+                    idempotency_key=rec["exec_idempotency_key"], terminal_state="done",
+                )
             )
             res = self.floor.exec_supervisor_tick(self.state, self.engine)
             self.assertEqual(res["acked"], [1])
@@ -1073,10 +1080,11 @@ class TestExecClientWiring(Base):
             rec = self.m.load_record(str(self.state), "fk-2589-w1")
             wid = rec["work_id"]
 
-            r1 = _make_receipt(seq=1, work_id=wid, terminal_state="done", evidence_sha256="1" * 64)
-            r2 = _make_receipt(seq=2, work_id=wid, terminal_state="failed", error_code="proof_missing_or_invalid", evidence_sha256="2" * 64)
-            r3 = _make_receipt(seq=3, work_id=wid, terminal_state="cancelled", evidence_sha256="3" * 64)
-            r4 = _make_receipt(seq=4, work_id=wid, terminal_state="indeterminate", error_code="ambiguous_dispatch_no_replay", evidence_sha256="4" * 64)
+            receipt_idem = rec["exec_idempotency_key"]
+            r1 = _make_receipt(seq=1, work_id=wid, idempotency_key=receipt_idem, terminal_state="done", evidence_sha256="1" * 64)
+            r2 = _make_receipt(seq=2, work_id=wid, idempotency_key=receipt_idem, terminal_state="failed", error_code="proof_missing_or_invalid", evidence_sha256="2" * 64)
+            r3 = _make_receipt(seq=3, work_id=wid, idempotency_key=receipt_idem, terminal_state="cancelled", evidence_sha256="3" * 64)
+            r4 = _make_receipt(seq=4, work_id=wid, idempotency_key=receipt_idem, terminal_state="indeterminate", error_code="ambiguous_dispatch_no_replay", evidence_sha256="4" * 64)
             self.server.pending_receipts.extend([r1, r2, r3, r4])
 
             report = {"errors": []}
@@ -1137,7 +1145,8 @@ class TestExecClientWiring(Base):
             #     unreachable -> delivered to reports_to and ACKed as escalated without requiring CoS!
             self._call_launch_floor(self._args(name="fk-2589-esc", role="policy-auditor", reports_to="boss-one"))
             wid_esc = self.m.load_record(str(self.state), "fk-2589-esc")["work_id"]
-            self.server.pending_receipts.append(_make_receipt(seq=3, work_id=wid_esc, terminal_state="failed", error_code="boom", evidence_sha256="3" * 64))
+            receipt_idem = self.m.load_record(str(self.state), "fk-2589-esc")["exec_idempotency_key"]
+            self.server.pending_receipts.append(_make_receipt(seq=3, work_id=wid_esc, idempotency_key=receipt_idem, terminal_state="failed", error_code="boom", evidence_sha256="3" * 64))
             res_no_cos = self.floor.exec_supervisor_tick(self.state, self.engine)
             self.assertEqual(res_no_cos["acked"], [3])
             self.assertEqual(self.server.cursors.get("switchboard-fleet"), 3)
@@ -1145,7 +1154,7 @@ class TestExecClientWiring(Base):
 
             # 5b. Neither reports_to nor CoS reachable -> HELD (not acked); once reachable, delivered & acked!
             self.engine.known_agents.discard("boss-one")
-            self.server.pending_receipts.append(_make_receipt(seq=4, work_id=wid_esc, terminal_state="failed", error_code="boom2", evidence_sha256="5" * 64))
+            self.server.pending_receipts.append(_make_receipt(seq=4, work_id=wid_esc, idempotency_key=receipt_idem, terminal_state="failed", error_code="boom2", evidence_sha256="5" * 64))
             res_neither = self.floor.exec_supervisor_tick(self.state, self.engine)
             self.assertEqual(res_neither["acked"], [])
             self.assertEqual(self.server.cursors.get("switchboard-fleet"), 3)
@@ -1156,7 +1165,7 @@ class TestExecClientWiring(Base):
             self.assertEqual(self.server.acked_receipts[("switchboard-fleet", 4)]["disposition"], "escalated")
 
             # 6. Crash BEFORE engine.send returns (exception inside send) -> journal NOT marked sent, NOT acked!
-            self.server.pending_receipts.append(_make_receipt(seq=5, work_id=wid_esc, terminal_state="done", evidence_sha256="4" * 64))
+            self.server.pending_receipts.append(_make_receipt(seq=5, work_id=wid_esc, idempotency_key=receipt_idem, terminal_state="done", evidence_sha256="4" * 64))
             self.engine.on_send = lambda entry: (_ for _ in ()).throw(RuntimeError("crash before send"))
             res_crash = self.floor.exec_supervisor_tick(self.state, self.engine)
             self.assertEqual(res_crash["acked"], [])
@@ -1167,11 +1176,37 @@ class TestExecClientWiring(Base):
             res_recover = self.floor.exec_supervisor_tick(self.state, self.engine)
             self.assertEqual(res_recover["acked"], [5])
 
+    def test_result_with_right_work_id_and_wrong_idempotency_key_is_not_acked(self):
+        with mock.patch.dict(os.environ, {"CW_FLOOR_EXEC_HTTP": "1"}):
+            self._call_launch_floor(
+                self._args(name="fk-2589-wrong-key", role="policy-auditor", reports_to="boss-one")
+            )
+            rec = self.m.load_record(str(self.state), "fk-2589-wrong-key")
+            self.server.pending_receipts.append(_make_receipt(
+                seq=1,
+                work_id=rec["work_id"],
+                idempotency_key="idem_foreign",
+                terminal_state="done",
+            ))
+            err = io.StringIO()
+            with redirect_stderr(err):
+                result = self.floor.exec_supervisor_tick(self.state, self.engine)
+
+            self.assertEqual(result["acked"], [])
+            self.assertEqual(self.server.cursors.get("switchboard-fleet", 0), 0)
+            open_rec = self.m.load_record(str(self.state), "fk-2589-wrong-key")
+            self.assertFalse(open_rec.get("ended_at"))
+            self.assertIn("record_close_failed", err.getvalue())
+
     def test_daemon_restart_and_duplicate_result_wake_once(self):
         with mock.patch.dict(os.environ, {"CW_FLOOR_EXEC_HTTP": "1"}):
             self._call_launch_floor(self._args(name="fk-2589-dup", role="policy-auditor", reports_to="boss-dup"))
             wid = self.m.load_record(str(self.state), "fk-2589-dup")["work_id"]
-            r1 = _make_receipt(seq=1, work_id=wid, terminal_state="done", evidence_sha256="b" * 64)
+            r1 = _make_receipt(
+                seq=1, work_id=wid,
+                idempotency_key=self.m.load_record(str(self.state), "fk-2589-dup")["exec_idempotency_key"],
+                terminal_state="done", evidence_sha256="b" * 64,
+            )
             self.server.pending_receipts.append(r1)
 
             res1 = self.floor.exec_supervisor_tick(self.state, self.engine)
@@ -1190,13 +1225,21 @@ class TestExecClientWiring(Base):
         with mock.patch.dict(os.environ, {"CW_FLOOR_EXEC_HTTP": "1"}):
             self._call_launch_floor(self._args(name="fk-2589-two", role="policy-auditor", reports_to="boss-two"))
             wid = self.m.load_record(str(self.state), "fk-2589-two")["work_id"]
-            self.server.pending_receipts.append(_make_receipt(seq=1, work_id=wid, terminal_state="done"))
+            self.server.pending_receipts.append(_make_receipt(
+                seq=1, work_id=wid,
+                idempotency_key=self.m.load_record(str(self.state), "fk-2589-two")["exec_idempotency_key"],
+                terminal_state="done",
+            ))
 
             res1 = self.floor.exec_supervisor_tick(self.state, self.engine)
             self.assertEqual(res1["acked"], [1])
             self.assertEqual(len(self.engine.sent), 1)
 
-            self.server.pending_receipts.append(_make_receipt(seq=2, work_id=wid, terminal_state="done", evidence_sha256="c" * 64))
+            self.server.pending_receipts.append(_make_receipt(
+                seq=2, work_id=wid,
+                idempotency_key=self.m.load_record(str(self.state), "fk-2589-two")["exec_idempotency_key"],
+                terminal_state="done", evidence_sha256="c" * 64,
+            ))
             before_reqs = len(self.server.requests)
             engine2 = _DaemonEngine(self.state)
             self.addCleanup(self.floor.close_exec_supervisor, engine2)
@@ -1247,9 +1290,13 @@ class TestExecClientWiring(Base):
     def test_daemon_tick_bounded_work_corrupt_journal_and_slow_server_budget(self):
         with mock.patch.dict(os.environ, {"CW_FLOOR_EXEC_HTTP": "1", "CW_FLOOR_EXEC_MAX_PER_TICK": "2"}):
             self._call_launch_floor(self._args(name="fk-2589-bound", role="policy-auditor", reports_to="boss-bound"))
-            wid = self.m.load_record(str(self.state), "fk-2589-bound")["work_id"]
+            bound_rec = self.m.load_record(str(self.state), "fk-2589-bound")
+            wid = bound_rec["work_id"]
             for s in (1, 2, 3, 4):
-                self.server.pending_receipts.append(_make_receipt(seq=s, work_id=wid, evidence_sha256=str(s) * 64))
+                self.server.pending_receipts.append(_make_receipt(
+                    seq=s, work_id=wid, idempotency_key=bound_rec["exec_idempotency_key"],
+                    evidence_sha256=str(s) * 64,
+                ))
 
             t1 = self.floor.exec_supervisor_tick(self.state, self.engine)
             self.assertEqual(t1["acked"], [1, 2])
@@ -1421,7 +1468,11 @@ class TestExecClientWiring(Base):
             self.assertEqual(self.server.count("POST", "/v1/work/admissions"), 2)
 
             # Now c1 finishes and is remotely acknowledged by daemon tick -> c1 pruned from cache!
-            self.server.pending_receipts.append(_make_receipt(seq=1, work_id=wid1, terminal_state="done"))
+            self.server.pending_receipts.append(_make_receipt(
+                seq=1, work_id=wid1,
+                idempotency_key=self.m.load_record(str(self.state), "fk-2589-c1")["exec_idempotency_key"],
+                terminal_state="done",
+            ))
             res = self.floor.exec_supervisor_tick(self.state, self.engine)
             self.assertEqual(res["acked"], [1])
 
@@ -1454,7 +1505,11 @@ class TestExecClientWiring(Base):
         with mock.patch.dict(os.environ, {"CW_FLOOR_EXEC_HTTP": "1"}):
             self._call_launch_floor(self._args(name="fk-2589-jfail", role="policy-auditor", reports_to="boss-one"))
             wid = self.m.load_record(str(self.state), "fk-2589-jfail")["work_id"]
-            self.server.pending_receipts.append(_make_receipt(seq=1, work_id=wid, terminal_state="done", evidence_sha256="9" * 64))
+            self.server.pending_receipts.append(_make_receipt(
+                seq=1, work_id=wid,
+                idempotency_key=self.m.load_record(str(self.state), "fk-2589-jfail")["exec_idempotency_key"],
+                terminal_state="done", evidence_sha256="9" * 64,
+            ))
 
             with mock.patch.object(self.floor.ExecSupervisorRunner, "_save_delivered_journal", side_effect=OSError("disk full")):
                 err_buf = io.StringIO()
@@ -1471,7 +1526,11 @@ class TestExecClientWiring(Base):
 
             # Item #5a-2: pre-send journal save (notice_sent=False) succeeds, engine.send runs, then
             # post-send journal save (notice_sent=True) fails -> NOT acked, next pass repeats with same result_id!
-            rcpt2 = _make_receipt(seq=2, work_id=wid, terminal_state="done", evidence_sha256="8" * 64)
+            rcpt2 = _make_receipt(
+                seq=2, work_id=wid,
+                idempotency_key=self.m.load_record(str(self.state), "fk-2589-jfail")["exec_idempotency_key"],
+                terminal_state="done", evidence_sha256="8" * 64,
+            )
             self.server.pending_receipts.append(rcpt2)
             orig_save = self.floor.ExecSupervisorRunner._save_delivered_journal
             save_calls = {"n": 0}

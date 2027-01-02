@@ -2137,6 +2137,117 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
                 self.assertEqual(len(sent), notices)
                 self.assertEqual(str(disk_rec.get("exec_cancel_state") or ""),
                                  "terminal_preserved" if final_store_state == "rejected" else variants.get("cancel", ""))
+                if variants.get("lookup_sha"):
+                    duty_doc = json.loads(
+                        (state / "exec-admission-recovery-duties.json").read_text(encoding="utf-8")
+                    )
+                    duties = list(duty_doc["duties"].values())
+                    self.assertTrue(any(
+                        duty.get("worker") == worker
+                        and duty.get("error_code") == "admission_lookup_spec_mismatch"
+                        for duty in duties
+                    ))
+
+    def test_10b_early_observation_then_exact_admitted_binding_is_two_ticks(self) -> None:
+        import json
+
+        cf, cw = self.cf, self.cw
+        sha = "d" * 64
+        source = {
+            "CW_FLOOR_EXEC_OWNER": "acme-owner",
+            "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-1",
+            "CW_FLOOR_ENVIRONMENT": "production",
+        }
+        for index, early_status in enumerate(("pending_or_unknown", "absent")):
+            with self.subTest(early_status=early_status), tempfile.TemporaryDirectory() as td:
+                state = Path(td); (state / "cloud").mkdir()
+                worker, idem = f"two-tick-{index}", f"idem-two-tick-{index}"
+                domain = "direct:10:acme-owner:14:caller-example:%d:%s" % (len(idem), idem)
+                record = {
+                    "worker": worker, "url": "https://floor.example.internal",
+                    "runtime_id": "floor/" + worker, "backend": "floor",
+                    "exec_transport": "http", "agent": "coder", "exec_role": "coder",
+                    "exec_owner": "acme-owner", "exec_supervisor_id": "sup-1",
+                    "exec_environment": "production", "exec_idempotency_key": idem,
+                    "exec_domain_key": domain, "exec_spec_sha256": sha,
+                    "work_id": "", "reports_to": "cos",
+                }
+                cw.save_record(state, record)
+                (state / "exec-spec-cache.json").write_text(json.dumps({"specs": {domain: {
+                    "spec_sha256": sha, "deadline_epoch_s": 9000, "work_id": "",
+                    "launch_meta": {"worker": worker, "idempotency_key": idem, "exec_role": "coder"},
+                }}}), encoding="utf-8")
+                # The exact queued row is intentionally bare legacy data.  Its identity
+                # is recoverable only by matching the record + cache + point-read.
+                (state / "exec-submissions.json").write_text(json.dumps({"entries": {domain: {
+                    "state": "transport_queued", "spec_sha256": sha, "work_id": "",
+                }}}), encoding="utf-8")
+
+                class _Transport:
+                    lookups = 0; submits = 0
+                    def submit_admission(self, *args, **kwargs):
+                        self.submits += 1
+                        raise AssertionError("reconciliation resubmitted")
+                    def lookup_by_idempotency_key(self, key):
+                        self.lookups += 1
+                        if self.lookups == 1:
+                            return {
+                                "idempotency_key": key, "lookup_status": early_status,
+                                "work_id": "", "state": "", "spec_sha256": "",
+                                "resolved_rev": "", "result_id": "", "error_code": "",
+                            }
+                        return {
+                            "idempotency_key": key, "lookup_status": "admitted",
+                            "work_id": "wrk_two_tick", "state": "running",
+                            "spec_sha256": sha, "resolved_rev": "", "result_id": "",
+                            "error_code": "",
+                        }
+
+                tr = _Transport(); runner = cf.ExecSupervisorRunner(state, env=source)
+                try:
+                    runner._reconcile_rejected_admissions(tr, source=source)
+                    interim = json.loads((state / "exec-submissions.json").read_text(encoding="utf-8"))["entries"][domain]
+                    self.assertEqual(interim["state"], "indeterminate")
+                    self.assertEqual(interim["work_id"], "")
+                    runner._reconcile_rejected_admissions(tr, source=source)
+                finally:
+                    runner.close()
+
+                self.assertEqual(tr.lookups, 2)
+                self.assertEqual(tr.submits, 0)
+                disk_rec = json.loads((state / "cloud" / (worker + ".json")).read_text(encoding="utf-8"))
+                disk_spec = json.loads((state / "exec-spec-cache.json").read_text(encoding="utf-8"))["specs"][domain]
+                disk_store = json.loads((state / "exec-submissions.json").read_text(encoding="utf-8"))["entries"][domain]
+                self.assertEqual(disk_rec["work_id"], "wrk_two_tick")
+                self.assertEqual(disk_spec["work_id"], "wrk_two_tick")
+                self.assertEqual(disk_store["state"], "admitted")
+                self.assertEqual(disk_store["work_id"], "wrk_two_tick")
+                self.assertEqual(
+                    {key: disk_store[key] for key in (
+                        "idempotency_key", "owner", "worker", "supervisor_id", "environment"
+                    )},
+                    {
+                        "idempotency_key": idem, "owner": "acme-owner", "worker": worker,
+                        "supervisor_id": "sup-1", "environment": "production",
+                    },
+                )
+
+                # A foreign/incomplete record is not repaired by inventing absent metadata.
+                incomplete = dict(record, worker="incomplete", runtime_id="floor/incomplete",
+                                  exec_idempotency_key="idem-incomplete")
+                incomplete.pop("_local_record_token", None)
+                incomplete["exec_domain_key"] = (
+                    "direct:10:acme-owner:14:caller-example:15:idem-incomplete"
+                )
+                incomplete.pop("exec_environment")
+                cw.save_record(state, incomplete)
+                before = (state / "cloud" / "incomplete.json").read_bytes()
+                class _NoLookup:
+                    def lookup_by_idempotency_key(self, _key):
+                        raise AssertionError("incomplete identity reached lookup")
+                refusal = cf._observe_pending_exec_admission(state, incomplete, _NoLookup())
+                self.assertEqual(refusal["error_code"], "incomplete_admission_binding")
+                self.assertEqual((state / "cloud" / "incomplete.json").read_bytes(), before)
 
     def test_10c_partial_reconciliation_failure_heals_without_a_second_lookup_or_submit(self) -> None:
         import json
@@ -2335,12 +2446,17 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
             def _mk_rcpt(owner, sup, seq, wid, _rid_hint, summary, tstate="done"):
                 ev_sha = "e" * 64
                 rid = compute_result_id(wid, seq, tstate, ev_sha)
+                exact_idem = {
+                    "wrk_main_1": "idem-coder-main-1",
+                    "wrk_prod_ct_366": "idem-ct-prod-366",
+                    "wrk_prod_ct_can": "idem-ct-prod-can",
+                }.get(wid, f"idem-{_rid_hint}")
                 return {
                     "schema": "workspec.result.v1",
                     "result_id": rid, "work_id": wid, "owner": owner, "supervisor_id": sup,
                     "supervisor_generation": 1, "seq": seq, "terminal_state": tstate,
                     "resolved_rev": "d" * 40, "summary": summary, "error_code": "",
-                    "client_label": "", "idempotency_key": f"idem-{_rid_hint}", "operation_id": f"op-{_rid_hint}",
+                    "client_label": "", "idempotency_key": exact_idem, "operation_id": f"op-{_rid_hint}",
                     "origin": "direct", "parent_work_id": "", "consumed": False,
                     "artifacts": [], "proof": {"requirement": "turn_evidence", "satisfied": True,
                                                "evidence_sha256": ev_sha, "landed_sha": ""},

@@ -4505,7 +4505,7 @@ def extract_exact_plan_revisions(issue_body, *, comments=None):
     return revs
 
 
-def reconcile_mandate_running_work(record, *, lookup, events, mandate_id, grant_version, now_epoch_s, transport, save_record=None, bind_work_id=None):
+def reconcile_mandate_running_work(record, *, lookup, events, mandate_id, grant_version, now_epoch_s, transport, save_record=None, bind_work_id=None, repeat_cancel_lookup=True):
     """Evaluate running work against compiled Lean `exec.mandate_running_action` and drive
     Floor cancel retries via the existing `cancel_http_work` / `reconcile_cancel_http_work`
     loop until Floor confirms terminal state. Zero policy logic in Python; zero new store."""
@@ -4524,6 +4524,8 @@ def reconcile_mandate_running_work(record, *, lookup, events, mandate_id, grant_
         return {"action": action, "cancel_decision": None, "confirmed": False}
 
     prior_cancel = str(record.get("exec_cancel_state") or "active")
+    if prior_cancel == "cancel_unknown" and not repeat_cancel_lookup:
+        return {"action": action, "cancel_decision": None, "confirmed": False}
     idem_key = str(record.get("exec_idempotency_key") or "")
     original_wid = str(record.get("work_id") or "").strip()
     wid = original_wid
@@ -6648,23 +6650,25 @@ def _persist_confirmed_exec_work_id_unchecked(
                 "environment": expected_values["exec_environment"],
             }
             stored_state = str(stored.get("state") or "").strip()
-            if stored_state not in ("transport_queued", "admitted"):
+            if stored_state not in ("transport_queued", "indeterminate", "admitted"):
                 return refuse("stored_submission_state_mismatch")
             for field, wanted in stored_expected.items():
                 stored_value = str(stored.get(field) or "").strip()
                 if stored_value and stored_value != wanted:
                     return refuse(stored_refusals[field])
-                if not stored_value and (field != "spec_sha256" and stored_state != "transport_queued"):
+                if not stored_value and (
+                    field != "spec_sha256" and stored_state != "transport_queued"
+                ):
                     return refuse("incomplete_admission_binding")
             if str(stored.get("spec_sha256") or "").strip() != expected_sha:
                 return refuse("stored_spec_digest_mismatch")
             stored_wid = str(stored.get("work_id") or "").strip()
-            if stored_state == "transport_queued" and stored_wid:
+            if stored_state in ("transport_queued", "indeterminate") and stored_wid:
                 return refuse("stored_work_id_state_mismatch")
             if stored_wid and stored_wid != wid:
                 return refuse("stored_work_id_conflict")
 
-            if stored_state == "transport_queued":
+            if stored_state in ("transport_queued", "indeterminate"):
                 exact_lookup = admitted_lookup if isinstance(admitted_lookup, dict) else None
                 if exact_lookup is None:
                     return refuse("admission_lookup_missing")
@@ -10833,6 +10837,7 @@ class ExecSupervisorRunner:
                     transport=exec_transport,
                     save_record=save_mandate_fields,
                     bind_work_id=bind_mandate_work_id,
+                    repeat_cancel_lookup=False,
                 )
                 self._mandate_cancel_alerted.discard((str(rec.get("worker") or ""), mid, ver))
                 results.append({"worker": rec.get("worker"), "mandate_id": mid, "grant_version": ver, "confirmed": out["confirmed"], "issue_cancel": out["action"]["issue_cancel"]})
