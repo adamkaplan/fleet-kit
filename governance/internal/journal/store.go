@@ -80,7 +80,15 @@ func (s *Store) SaveClaim(ctx context.Context, c Claim) (ClaimResult, error) {
 	}
 	p := strings.Split(out, "\t")
 	if len(p) < 4 {
-		return ClaimResult{}, fmt.Errorf("bad claim response %q", out)
+		// PostgreSQL's statement snapshot can predate a concurrent winner. When the
+		// conflict WHERE clause prevents an update, read the now-committed winner in
+		// a new statement rather than treating the valid race as a missing response.
+		stored, readErr := s.ActiveClaim(ctx, c.ItemKey)
+		if readErr != nil {
+			return ClaimResult{}, fmt.Errorf("read concurrent claim winner after response %q: %w", out, readErr)
+		}
+		return ClaimResult{HolderID: stored.HolderID, HolderGen: stored.HolderGen,
+			OperationID: stored.OperationID}, nil
 	}
 	gen, _ := strconv.ParseInt(p[2], 10, 64)
 	result := ClaimResult{HolderID: p[1], HolderGen: gen, OperationID: p[3]}

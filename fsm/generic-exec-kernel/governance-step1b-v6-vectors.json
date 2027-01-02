@@ -2193,7 +2193,8 @@
       "expected": {
         "granted": false,
         "takeover_applied": false,
-        "error_code": "missing_next_failure",
+        "error_code": "missing_failure_fact",
+        "missing_failure_running_number": 1,
         "item_id": "",
         "operation_id": "",
         "graph_revision": 0,
@@ -7115,7 +7116,8 @@
       "expected": {
         "granted": false,
         "takeover_applied": false,
-        "error_code": "missing_next_failure",
+        "error_code": "missing_failure_fact",
+        "missing_failure_running_number": 1,
         "item_id": "",
         "operation_id": "",
         "graph_revision": 0,
