@@ -145,22 +145,15 @@ func Run(ctx context.Context, cfg Config, src Sources) error {
 			return nil
 		}
 		observe(eventErr)
-		if len(blocked) == 0 {
-			if err := loop.RecoverClaims(ctx); err != nil {
-				observe(fmt.Errorf("claim recovery: %w", err))
-			}
-			observe(deliverPending(ctx, cfg, loop, store, src, false, nil))
-			tick := loop.Tick(ctx)
-			for _, err := range tick.Errors {
-				observe(err)
-			}
-			observe(deliverPending(ctx, cfg, loop, store, src, false, nil))
-		} else {
-			// A waiting/refused event fences side effects for its exact items,
-			// not durable result observation for already admitted work. Existing
-			// unrelated pending orders can continue.
-			observe(deliverPending(ctx, cfg, loop, store, src, false, blocked))
+		if err := loop.RecoverClaimsBlocked(ctx, blocked); err != nil {
+			observe(fmt.Errorf("claim recovery: %w", err))
 		}
+		observe(deliverPending(ctx, cfg, loop, store, src, false, blocked))
+		tick := loop.TickBlocked(ctx, blocked)
+		for _, err := range tick.Errors {
+			observe(err)
+		}
+		observe(deliverPending(ctx, cfg, loop, store, src, false, blocked))
 		complete, err := loop.Complete(ctx)
 		if err != nil {
 			return err
@@ -250,6 +243,9 @@ func readEvents(ctx context.Context, cfg Config, loop *Loop, source EventSource)
 	}
 	blocked := map[string]bool{}
 	for _, event := range events {
+		if event.Scope == "" {
+			event.Scope = EventScopeItem
+		}
 		operationID := event.ItemID
 		for _, item := range cfg.Initiative.Items {
 			if item.ID == event.ItemID {
@@ -264,15 +260,26 @@ func readEvents(ctx context.Context, cfg Config, loop *Loop, source EventSource)
 		}
 		decision, err := loop.ApplyEvent(ctx, event)
 		if err != nil {
-			if dutyErr := loop.visibleDuty(ctx, operationID, "event_source_unknown", event.EventID); dutyErr != nil {
+			if event.Scope == EventScopeInitiative {
+				for _, item := range cfg.Initiative.Items {
+					blocked[item.ID] = true
+				}
+			} else {
 				blocked[event.ItemID] = true
+			}
+			if dutyErr := loop.visibleDuty(ctx, operationID, "event_source_unknown", event.EventID); dutyErr != nil {
 				return blocked, errors.Join(err, dutyErr)
 			}
-			blocked[event.ItemID] = true
 			return blocked, err
 		}
 		if decision.Decision != "applied" && decision.Decision != "stored_answer" {
-			blocked[event.ItemID] = true
+			if event.Scope == EventScopeInitiative {
+				for _, item := range cfg.Initiative.Items {
+					blocked[item.ID] = true
+				}
+			} else {
+				blocked[event.ItemID] = true
+			}
 		}
 	}
 	return blocked, nil
@@ -304,16 +311,18 @@ func validateRunConfig(cfg Config) error {
 	return nil
 }
 
+// initiativeItemKeys is a package-local compatibility adapter for adjacent
+// fixtures. Production reads keys only from the submitted Loop.
 func initiativeItemKeys(cfg Config) []string {
 	keys := make([]string, 0, len(cfg.Initiative.Items))
 	for _, item := range cfg.Initiative.Items {
-		keys = append(keys, cfg.Options.Namespace+"::"+cfg.Initiative.Goal+"/"+cfg.Initiative.Commission+"-"+item.ID+"/"+cfg.Initiative.Revision)
+		keys = append(keys, journal.ItemKey(journal.ItemKeyIdentity{Namespace: cfg.Options.Namespace, InitiativeID: cfg.Initiative.InitiativeID, Goal: cfg.Initiative.Goal, Commission: cfg.Initiative.Commission, InitiativeRevision: cfg.Initiative.Revision, PlanDigest: cfg.Initiative.PlanDigest, GraphRevision: cfg.Initiative.GraphRevision, ItemID: item.ID, ItemRevision: item.Revision, OperationID: item.OperationID, Assignment: item.Operation.Assignment, Role: item.Operation.Role, RunningNumber: item.Operation.RunningNumber}))
 	}
 	return keys
 }
 
 func deliverPending(ctx context.Context, cfg Config, loop *Loop, store *journal.Store, src Sources, resultsOnly bool, blocked map[string]bool) error {
-	orders, err := store.PendingOrders(ctx, initiativeItemKeys(cfg)...)
+	orders, err := store.PendingOrders(ctx, loop.ItemKeys()...)
 	if err != nil {
 		return fmt.Errorf("read pending orders: %w", err)
 	}
@@ -369,7 +378,7 @@ func readAndSaveResult(ctx context.Context, cfg Config, loop *Loop, store *journ
 		dutyErr := loop.visibleDuty(ctx, order.OperationID, "result_source_mismatch", order.IdempotencyKey)
 		return errors.Join(fmt.Errorf("result %s has unknown ending %q", order.ItemID, record.Result.EndState), dutyErr)
 	}
-	if srcIsNotExactInitiative(cfg, order) {
+	if srcIsNotExactInitiative(loop, order) {
 		return fmt.Errorf("result %s order is outside the saved initiative", order.ItemID)
 	}
 	if src.CrashHook != nil {
@@ -392,7 +401,7 @@ func readAndSaveResult(ctx context.Context, cfg Config, loop *Loop, store *journ
 	}
 	if ack {
 		if err := loop.RecordAck(ctx, cfg.DutyAggregate, order.ItemID, record.Result.ReceiptID); err != nil {
-			dutyErr := loop.visibleDuty(ctx, order.OperationID, "reconcile_ack", order.IdempotencyKey+"::"+record.Result.ReceiptID)
+			dutyErr := loop.visibleDuty(ctx, order.OperationID, dispatchErrorCode(err), order.IdempotencyKey+"::"+record.Result.ReceiptID)
 			return errors.Join(fmt.Errorf("record ack %s: %w", order.ItemID, err), dutyErr)
 		}
 	} else {
@@ -404,8 +413,8 @@ func readAndSaveResult(ctx context.Context, cfg Config, loop *Loop, store *journ
 	return nil
 }
 
-func srcIsNotExactInitiative(cfg Config, order journal.Order) bool {
-	for _, key := range initiativeItemKeys(cfg) {
+func srcIsNotExactInitiative(loop *Loop, order journal.Order) bool {
+	for _, key := range loop.ItemKeys() {
 		if order.ItemKey == key {
 			return false
 		}
@@ -414,7 +423,7 @@ func srcIsNotExactInitiative(cfg Config, order journal.Order) bool {
 }
 
 func rehydrateResults(ctx context.Context, aggregate string, loop *Loop, store *journal.Store, source ResultSource, cfg Config) error {
-	results, err := store.Results(ctx, initiativeItemKeys(cfg)...)
+	results, err := store.Results(ctx, loop.ItemKeys()...)
 	if err != nil {
 		return err
 	}

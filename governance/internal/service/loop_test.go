@@ -61,6 +61,17 @@ func TestOnlyVerifiedLandedAUnlocksBWhileCCanRun(t *testing.T) {
 	if got := loop.Tick(context.Background()).ReadyItemIDs; !equalStrings(got, []string{"A", "C"}) {
 		t.Fatalf("queued answer unlocked B: %v", got)
 	}
+	itemA := ini.Items[0]
+	orderA := journal.Order{OperationID: itemA.OperationID, IdempotencyKey: loop.itemKey(itemA), ItemID: "A", ItemKey: loop.itemKey(itemA), PlanDigest: ini.PlanDigest, GraphRevision: ini.GraphRevision, SpecSHA256: itemA.SpecSHA256, ResolvedBaseDigest: "base-A", EventID: "order-A"}
+	if _, err := loop.Journal().SaveOrder(context.Background(), orderA); err != nil {
+		t.Fatal(err)
+	}
+	if err := loop.Journal().SetOrderState(context.Background(), orderA.IdempotencyKey, "admitted", "work-A"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loop.Journal().SaveClaim(context.Background(), journal.Claim{ItemKey: orderA.ItemKey, ItemID: "A", PlanDigest: ini.PlanDigest, GraphRevision: ini.GraphRevision, HolderID: opts.HolderID, HolderGen: opts.HolderGeneration, OperationID: itemA.OperationID, ResolvedBase: string(mustJSON(loop.baseJSONFor("A")))}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := loop.Journal().SaveResult(context.Background(), journal.Result{ReceiptID: t.Name() + "::A", OperationID: "operation-A", ItemID: "A", WorkID: "work-A", ResultID: "result-A", Digest: "digest-A", EndState: "done", OperationState: "succeeded", ProofSatisfied: true, EventID: t.Name() + "::A-result", ExpectedRev: 0}); err != nil {
 		t.Fatalf("save A result: %v", err)
 	}
@@ -71,8 +82,8 @@ func TestOnlyVerifiedLandedAUnlocksBWhileCCanRun(t *testing.T) {
 		OperationID:  "operation-A",
 		SpecSHA256:   "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 		Goal:         "goal-1",
-		Commission:   "commission-1",
-		ItemRevision: "revision-1",
+		Commission:   itemA.Commission,
+		ItemRevision: itemA.Revision,
 	})
 	if got := loop.Tick(context.Background()).ReadyItemIDs; len(got) != 1 || got[0] != "C" {
 		t.Fatalf("landing without a resolved B ancestry fact unlocked B: %v", got)
@@ -86,6 +97,8 @@ func TestOnlyVerifiedLandedAUnlocksBWhileCCanRun(t *testing.T) {
 		SpecSHA256:    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
 	})
 	if got := loop.Tick(context.Background()).ReadyItemIDs; len(got) == 0 || got[0] != "B" {
+		facts, _ := loop.facts(context.Background())
+		t.Logf("facts=%v bases=%v", facts, loop.baseJSON())
 		t.Fatalf("verified A landing did not make B first ready after base resolution: %v", got)
 	}
 }
@@ -97,7 +110,7 @@ func TestFailClosedInputsEmitZeroOrdersAndValidCaseEmitsOne(t *testing.T) {
 		wantOrders       int
 		wantKernelAbsent bool
 	}{
-		{"valid-control", func(*Options) {}, 1, false},
+		{"valid-control", func(*Options) {}, 2, false},
 		{"changed-plan", func(o *Options) { o.ApprovalPlanDigest = "changed" }, 0, false},
 		{"self-check", func(o *Options) { o.AssessorID = o.ApproverID }, 0, false},
 		{"withdrawn-permission", func(o *Options) { o.PermissionWithdrawn = true }, 0, false},
@@ -410,6 +423,7 @@ func validOptions(t *testing.T) Options {
 		PermissionExpiry:         2000,
 		Clock:                    func() time.Time { return time.Unix(1000, 0) },
 		MandateInput:             mandateFixture(),
+		InitializeFixtureState:   true,
 		HolderID:                 "holder-test",
 		HolderGeneration:         8,
 		ActiveHolderID:           "holder-test",

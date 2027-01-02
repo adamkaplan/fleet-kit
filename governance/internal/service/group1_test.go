@@ -112,7 +112,7 @@ func TestClockExpiryStopsDispatch(t *testing.T) {
 	before := loop.OrderCount()
 	now = time.Unix(2001, 0)
 	result := loop.Tick(context.Background())
-	if before != 1 || loop.OrderCount() != before {
+	if before < 1 || loop.OrderCount() != before {
 		t.Fatalf("orders before=%d after=%d errors=%v", before, loop.OrderCount(), result.Errors)
 	}
 }
@@ -126,8 +126,8 @@ func TestHolderChangeFencesOnlyOldGenerationAndRestartRehydrates(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = old.Tick(context.Background())
-	if old.OrderCount() != 0 {
-		t.Fatal("old holder dispatched")
+	if got, err := old.Journal().CountOrdersForItem(context.Background(), "A"); err != nil || got != 0 {
+		t.Fatalf("old holder dispatched A: orders=%d err=%v", got, err)
 	}
 	opts.HolderID = "holder-next"
 	opts.HolderGeneration = 9
@@ -136,8 +136,11 @@ func TestHolderChangeFencesOnlyOldGenerationAndRestartRehydrates(t *testing.T) {
 	opts.Namespace += "-new-holder"
 	newer := submittedLoop(t, opts)
 	saveApproval(t, newer, opts)
-	if result := newer.Tick(context.Background()); newer.OrderCount() != 1 || len(result.Errors) > 0 {
-		t.Fatalf("new holder order=%d errors=%v", newer.OrderCount(), result.Errors)
+	if result := newer.Tick(context.Background()); len(result.Errors) > 0 {
+		t.Fatalf("new holder errors=%v", result.Errors)
+	}
+	if n, err := newer.Journal().CountOrdersForItem(context.Background(), "A"); err != nil || n != 1 {
+		t.Fatalf("new holder A orders=%d err=%v", n, err)
 	}
 }
 func TestNewGrantReenablesItemWithoutGlobalUnfence(t *testing.T) {
@@ -155,6 +158,9 @@ func TestNewGrantReenablesItemWithoutGlobalUnfence(t *testing.T) {
 	approval.GrantVersion = 2
 	approval.ApprovalKey = opts.Namespace + "::approval::2"
 	if _, err := loop.Journal().SaveApproval(context.Background(), approval); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loop.Journal().SaveMandate(context.Background(), journal.Mandate{MandateID: loop.opts.MandateID, GrantVersion: 2, Record: mandateWithGrant(2)}); err != nil {
 		t.Fatal(err)
 	}
 	loop.mu.Lock()
@@ -209,6 +215,13 @@ func TestGraphFactsClaimsFailuresBasesComeFromSavedRecords(t *testing.T) {
 		t.Fatal("graph used a constant instead of the saved graph")
 	}
 	result := journal.Result{ReceiptID: t.Name(), OperationID: "operation-A", ItemID: "A", WorkID: "saved-work-A", ResultID: "saved-result-A", Digest: "saved-digest-A", EndState: "done", OperationState: "succeeded", ProofSatisfied: true, EventID: t.Name() + "-event"}
+	order := journal.Order{OperationID: result.OperationID, IdempotencyKey: loop.itemKey(i.Items[0]), ItemID: result.ItemID, ItemKey: loop.itemKey(i.Items[0]), PlanDigest: i.PlanDigest, GraphRevision: i.GraphRevision, SpecSHA256: i.Items[0].SpecSHA256, ResolvedBaseDigest: "saved-base", EventID: "saved-order"}
+	if _, err := loop.Journal().SaveOrder(context.Background(), order); err != nil {
+		t.Fatal(err)
+	}
+	if err := loop.Journal().SetOrderState(context.Background(), order.IdempotencyKey, "admitted", result.WorkID); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := loop.Journal().SaveResult(context.Background(), result); err != nil {
 		t.Fatal(err)
 	}

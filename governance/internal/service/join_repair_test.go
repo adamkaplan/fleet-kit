@@ -129,7 +129,7 @@ func TestRenewedApprovalAndHolderStateWithoutRestart(t *testing.T) {
 	opts.Clock = func() time.Time { return now }
 	loop := submittedLoop(t, opts)
 	approval := saveJoinApproval(t, loop, opts)
-	if _, err := loop.Journal().SaveHolderState(ctx, journal.HolderState{Namespace: opts.Namespace, HolderID: opts.HolderID, Generation: opts.HolderGeneration, Attested: true, LeaseExpiresEpochS: 1989, ActiveHolderID: opts.HolderID, ActiveGeneration: opts.HolderGeneration}); err != nil {
+	if _, err := loop.Journal().SaveHolderState(ctx, journal.HolderState{Namespace: opts.Namespace, InitiativeID: loop.initiative.InitiativeID, HolderID: opts.HolderID, Generation: opts.HolderGeneration, Attested: true, LeaseExpiresEpochS: 1989, ActiveHolderID: opts.HolderID, ActiveGeneration: opts.HolderGeneration, PlanDigest: loop.initiative.PlanDigest, GraphRevision: loop.initiative.GraphRevision}); err != nil {
 		t.Fatal(err)
 	}
 	if result := loop.Tick(ctx); len(result.Errors) == 0 {
@@ -139,7 +139,7 @@ func TestRenewedApprovalAndHolderStateWithoutRestart(t *testing.T) {
 	if _, err := loop.Journal().SaveApproval(ctx, approval); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := loop.Journal().SaveHolderState(ctx, journal.HolderState{Namespace: opts.Namespace, HolderID: opts.HolderID, Generation: opts.HolderGeneration, Attested: true, LeaseExpiresEpochS: 2100, ActiveHolderID: opts.HolderID, ActiveGeneration: opts.HolderGeneration}); err != nil {
+	if _, err := loop.Journal().SaveHolderState(ctx, journal.HolderState{Namespace: opts.Namespace, InitiativeID: loop.initiative.InitiativeID, HolderID: opts.HolderID, Generation: opts.HolderGeneration, Attested: true, LeaseExpiresEpochS: 2100, ActiveHolderID: opts.HolderID, ActiveGeneration: opts.HolderGeneration, PlanDigest: loop.initiative.PlanDigest, GraphRevision: loop.initiative.GraphRevision}); err != nil {
 		t.Fatal(err)
 	}
 	if result := loop.Tick(ctx); result.Decisions["A"] != "send" {
@@ -166,6 +166,9 @@ func TestNewerGrantWithdrawalFencesOlderHolder(t *testing.T) {
 	if _, err := loop.Journal().SaveApproval(ctx, renewed); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := loop.Journal().SaveMandate(ctx, journal.Mandate{MandateID: opts.MandateID, GrantVersion: 3, Record: mandateWithGrant(3)}); err != nil {
+		t.Fatal(err)
+	}
 	if result := loop.Tick(ctx); result.Decisions["A"] != "send" {
 		t.Fatalf("grant 3 did not re-enable exact item: %+v", result.Errors)
 	}
@@ -175,7 +178,7 @@ func TestRequestedPlanComesFromInitiative(t *testing.T) {
 	loop := submittedLoop(t, validOptions(t))
 	approval := fixtureApproval(loop.opts, syntheticInitiative())
 	loop.initiative.PlanDigest = "initiative-requested-plan"
-	input, err := loop.mandateInput(approval, loop.nowEpoch())
+	input, err := loop.mandateInput(context.Background(), approval, loop.nowEpoch())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,15 +235,19 @@ func TestResultEndingsAndEmptyOperationState(t *testing.T) {
 		}
 	}
 	item := joinItem(t, loop, "A")
-	order := journal.Order{OperationID: item.OperationID, IdempotencyKey: loop.itemKey(item), ItemID: item.ID, ItemKey: loop.itemKey(item), PlanDigest: loop.initiative.PlanDigest, GraphRevision: loop.initiative.GraphRevision, SpecSHA256: item.SpecSHA256, ResolvedBaseDigest: "base-A", EventID: "join-order-A"}
+	order := journal.Order{OperationID: item.OperationID, IdempotencyKey: loop.itemKey(item), ItemID: item.ID, ItemKey: loop.itemKey(item), PlanDigest: loop.initiative.PlanDigest, GraphRevision: loop.initiative.GraphRevision, SpecSHA256: item.SpecSHA256, ResolvedBaseDigest: "base-A", EventID: "join-order-A", WorkID: "work-A", SubmissionState: "admitted"}
 	if _, err := loop.Journal().SaveOrder(context.Background(), order); err != nil {
+		t.Fatal(err)
+	}
+	if err := loop.Journal().SetOrderState(context.Background(), order.IdempotencyKey, "admitted", "work-A"); err != nil {
 		t.Fatal(err)
 	}
 	bad := journal.Result{ReceiptID: "join-result-A", OperationID: item.OperationID, ItemID: item.ID, WorkID: "work-A", ResultID: "result-A", Digest: "digest-A", EndState: "indeterminate", OperationState: "", EventID: "join-result-event-A"}
 	if _, err := loop.Journal().SaveResult(context.Background(), bad); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := loop.facts(context.Background()); err == nil || len(dutiesFor(t, loop, item)) != 1 {
-		t.Fatal("empty operation state was accepted without an exact duty")
+	facts, err := loop.facts(context.Background())
+	if err != nil || len(facts) != len(loop.initiative.Items) || len(dutiesFor(t, loop, item)) != 1 {
+		t.Fatalf("empty operation state became initiative failure or lost duty: err=%v facts=%d duties=%d", err, len(facts), len(dutiesFor(t, loop, item)))
 	}
 }

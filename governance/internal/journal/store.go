@@ -108,41 +108,79 @@ func (s *Store) SaveApproval(ctx context.Context, a Approval) (bool, error) {
 }
 
 type HolderState struct {
-	Namespace, HolderID, ActiveHolderID              string
-	Generation, ActiveGeneration, LeaseExpiresEpochS int64
-	Attested                                         bool
+	Namespace, InitiativeID, HolderID, ActiveHolderID string
+	Generation, ActiveGeneration, LeaseExpiresEpochS  int64
+	PlanDigest                                        string
+	GraphRevision, ExpectedRevision                   int64
+	Attested                                          bool
 }
 
 var ErrHolderStateNotFound = errors.New("saved holder state not found")
 
+// SaveHolderState is the single CAS transition for a namespace/initiative lease.
 func (s *Store) SaveHolderState(ctx context.Context, h HolderState) (bool, error) {
-	if h.Namespace == "" || h.HolderID == "" || h.Generation < 1 || h.ActiveHolderID == "" || h.ActiveGeneration < 1 {
+	if h.Namespace == "" || h.InitiativeID == "" || h.HolderID == "" || h.Generation < 1 || h.ActiveHolderID == "" || h.ActiveGeneration < 1 || h.PlanDigest == "" || h.GraphRevision < 1 {
 		return false, errors.New("saved holder state identity is incomplete")
 	}
-	out, err := s.psql(ctx, fmt.Sprintf(`WITH ins AS (INSERT INTO governance_holder_state(namespace,holder_id,generation,attested,lease_expires_epoch_s,active_holder_id,active_generation) VALUES (%s,%s,%d,%s,%d,%s,%d) ON CONFLICT(namespace,holder_id) DO UPDATE SET generation=EXCLUDED.generation,attested=EXCLUDED.attested,lease_expires_epoch_s=EXCLUDED.lease_expires_epoch_s,active_holder_id=EXCLUDED.active_holder_id,active_generation=EXCLUDED.active_generation WHERE governance_holder_state.generation<=EXCLUDED.generation RETURNING true) SELECT true FROM ins UNION ALL SELECT false WHERE NOT EXISTS (SELECT 1 FROM ins);`, q(h.Namespace), q(h.HolderID), h.Generation, b(h.Attested), h.LeaseExpiresEpochS, q(h.ActiveHolderID), h.ActiveGeneration))
+	out, err := s.psql(ctx, fmt.Sprintf(`WITH saved AS (INSERT INTO governance_holder_state(namespace,initiative_id,holder_id,generation,attested,lease_expires_epoch_s,active_holder_id,active_generation,plan_digest,graph_revision,expected_revision) VALUES (%s,%s,%s,%d,%s,%d,%s,%d,%s,%d,%d) ON CONFLICT(namespace,initiative_id) DO UPDATE SET holder_id=EXCLUDED.holder_id,generation=EXCLUDED.generation,attested=EXCLUDED.attested,lease_expires_epoch_s=EXCLUDED.lease_expires_epoch_s,active_holder_id=EXCLUDED.active_holder_id,active_generation=EXCLUDED.active_generation,plan_digest=EXCLUDED.plan_digest,graph_revision=EXCLUDED.graph_revision,expected_revision=EXCLUDED.expected_revision WHERE governance_holder_state.expected_revision=EXCLUDED.expected_revision AND ((governance_holder_state.generation<EXCLUDED.generation) OR (governance_holder_state.generation=EXCLUDED.generation AND governance_holder_state.holder_id=EXCLUDED.holder_id)) AND governance_holder_state.plan_digest=EXCLUDED.plan_digest AND governance_holder_state.graph_revision=EXCLUDED.graph_revision RETURNING true) SELECT true FROM saved UNION ALL SELECT false WHERE NOT EXISTS (SELECT 1 FROM saved);`, q(h.Namespace), q(h.InitiativeID), q(h.HolderID), h.Generation, b(h.Attested), h.LeaseExpiresEpochS, q(h.ActiveHolderID), h.ActiveGeneration, q(h.PlanDigest), h.GraphRevision, h.ExpectedRevision))
 	if err != nil {
 		return false, err
 	}
 	return out == "t", nil
 }
 
-func (s *Store) ReadHolderState(ctx context.Context, namespace, holderID string) (HolderState, error) {
-	out, err := s.psql(ctx, `SELECT namespace,holder_id,generation,attested,lease_expires_epoch_s,active_holder_id,active_generation FROM governance_holder_state WHERE namespace=`+q(namespace)+` AND holder_id=`+q(holderID))
+func (s *Store) ReadHolderState(ctx context.Context, namespace, initiativeID string) (HolderState, error) {
+	out, err := s.psql(ctx, `SELECT namespace,initiative_id,holder_id,generation,attested,lease_expires_epoch_s,active_holder_id,active_generation,plan_digest,graph_revision,expected_revision FROM governance_holder_state WHERE namespace=`+q(namespace)+` AND initiative_id=`+q(initiativeID))
 	if err != nil {
 		return HolderState{}, err
 	}
 	p := strings.Split(out, "\t")
-	if len(p) != 7 {
+	if len(p) != 11 {
 		return HolderState{}, ErrHolderStateNotFound
 	}
-	generation, e1 := strconv.ParseInt(p[2], 10, 64)
-	lease, e2 := strconv.ParseInt(p[4], 10, 64)
-	active, e3 := strconv.ParseInt(p[6], 10, 64)
-	if e1 != nil || e2 != nil || e3 != nil {
+	generation, e1 := strconv.ParseInt(p[3], 10, 64)
+	lease, e2 := strconv.ParseInt(p[5], 10, 64)
+	active, e3 := strconv.ParseInt(p[7], 10, 64)
+	graph, e4 := strconv.ParseInt(p[9], 10, 64)
+	revision, e5 := strconv.ParseInt(p[10], 10, 64)
+	if e1 != nil || e2 != nil || e3 != nil || e4 != nil || e5 != nil {
 		return HolderState{}, errors.New("saved holder state is malformed")
 	}
-	return HolderState{Namespace: p[0], HolderID: p[1], Generation: generation, Attested: p[3] == "t", LeaseExpiresEpochS: lease, ActiveHolderID: p[5], ActiveGeneration: active}, nil
+	return HolderState{Namespace: p[0], InitiativeID: p[1], HolderID: p[2], Generation: generation, Attested: p[4] == "t", LeaseExpiresEpochS: lease, ActiveHolderID: p[6], ActiveGeneration: active, PlanDigest: p[8], GraphRevision: graph, ExpectedRevision: revision}, nil
 }
+
+// Mandate is the immutable grant record. Approval versions are separate records.
+type Mandate struct {
+	MandateID    string
+	GrantVersion int64
+	Record       json.RawMessage
+}
+
+func (s *Store) SaveMandate(ctx context.Context, m Mandate) (bool, error) {
+	if m.MandateID == "" || m.GrantVersion < 1 || len(m.Record) == 0 || !json.Valid(m.Record) {
+		return false, errors.New("saved mandate identity is incomplete")
+	}
+	out, err := s.psql(ctx, fmt.Sprintf(`WITH saved AS (INSERT INTO governance_mandates(mandate_id,grant_version,mandate) VALUES (%s,%d,%s::jsonb) ON CONFLICT(mandate_id) DO UPDATE SET grant_version=EXCLUDED.grant_version,mandate=EXCLUDED.mandate WHERE governance_mandates.grant_version<EXCLUDED.grant_version RETURNING true) SELECT true FROM saved UNION ALL SELECT false WHERE NOT EXISTS (SELECT 1 FROM saved);`, q(m.MandateID), m.GrantVersion, q(string(m.Record))))
+	return out == "t", err
+}
+
+func (s *Store) ReadMandate(ctx context.Context, mandateID string) (Mandate, error) {
+	out, err := s.psql(ctx, `SELECT mandate_id,grant_version,mandate::text FROM governance_mandates WHERE mandate_id=`+q(mandateID))
+	if err != nil {
+		return Mandate{}, err
+	}
+	p := strings.SplitN(out, "\t", 3)
+	if len(p) != 3 {
+		return Mandate{}, ErrMissingMandate
+	}
+	version, err := strconv.ParseInt(p[1], 10, 64)
+	if err != nil {
+		return Mandate{}, errors.New("saved mandate is malformed")
+	}
+	return Mandate{MandateID: p[0], GrantVersion: version, Record: json.RawMessage(p[2])}, nil
+}
+
+var ErrMissingMandate = errors.New("saved mandate not found")
 
 func (s *Store) ReadApproval(ctx context.Context, key string) (Approval, error) {
 	out, err := s.psql(ctx, `SELECT approval_key,principal_id,approver_id,assessor_id,plan_digest,expires_epoch_s,grant_version,revoked FROM governance_approvals WHERE approval_key=`+q(key))
@@ -601,11 +639,11 @@ func (s *Store) RescheduleDuty(ctx context.Context, id string, availableAt time.
 // Event is the exact typed output crossing from the compiled kernel to the journal.  The
 // answer is deliberately opaque: the journal stores the kernel answer but never invents one.
 type Event struct {
-	EventID, InitiativeID, Source, ContentDigest, Kind, ItemID, Answer string
-	Decision, ErrorCode                                                string
-	MandateID, HolderID, PreviousHolderID                              string
-	GrantVersion, HolderGeneration, PreviousHolderGeneration           int64
-	Sequence, LastApplied, NextSequence                                int64
+	EventID, InitiativeID, Source, ContentDigest, Kind, ItemID, Scope, Answer string
+	Decision, ErrorCode                                                       string
+	MandateID, HolderID, PreviousHolderID                                     string
+	GrantVersion, HolderGeneration, PreviousHolderGeneration                  int64
+	Sequence, LastApplied, NextSequence                                       int64
 }
 
 type EventTransition struct {
@@ -624,27 +662,27 @@ type EventTransitionResult struct {
 }
 
 func upsertStreamEvent(key string, event Event, state, decision, errorCode string, lastApplied, nextSequence int64) string {
-	return fmt.Sprintf(`INSERT INTO governance_stream_events(stream_key,sequence,event_id,content_digest,kind,item_id,mandate_id,grant_version,holder_id,holder_generation,previous_holder_id,previous_holder_generation,stored_answer,state,decision,error_code,last_applied,next_sequence) VALUES (%s,%d,%s,%s,%s,%s,%s,%d,%s,%d,%s,%d,%s,%s,%s,%s,%d,%d) ON CONFLICT(stream_key,sequence) DO UPDATE SET event_id=EXCLUDED.event_id,kind=EXCLUDED.kind,item_id=EXCLUDED.item_id,mandate_id=EXCLUDED.mandate_id,grant_version=EXCLUDED.grant_version,holder_id=EXCLUDED.holder_id,holder_generation=EXCLUDED.holder_generation,previous_holder_id=EXCLUDED.previous_holder_id,previous_holder_generation=EXCLUDED.previous_holder_generation,stored_answer=EXCLUDED.stored_answer,state=EXCLUDED.state,decision=EXCLUDED.decision,error_code=EXCLUDED.error_code,last_applied=EXCLUDED.last_applied,next_sequence=EXCLUDED.next_sequence WHERE governance_stream_events.event_id=EXCLUDED.event_id AND governance_stream_events.content_digest=EXCLUDED.content_digest AND governance_stream_events.kind=EXCLUDED.kind AND governance_stream_events.item_id=EXCLUDED.item_id; IF NOT EXISTS (SELECT 1 FROM governance_stream_events WHERE stream_key=%s AND sequence=%d AND event_id=%s AND content_digest=%s AND kind=%s AND item_id=%s AND mandate_id=%s AND grant_version=%d AND holder_id=%s AND holder_generation=%d AND previous_holder_id=%s AND previous_holder_generation=%d AND stored_answer=%s) THEN RAISE EXCEPTION 'governance_event_conflict'; END IF;`, q(key), event.Sequence, q(event.EventID), q(event.ContentDigest), q(event.Kind), q(event.ItemID), q(event.MandateID), event.GrantVersion, q(event.HolderID), event.HolderGeneration, q(event.PreviousHolderID), event.PreviousHolderGeneration, q(event.Answer), q(state), q(decision), q(errorCode), lastApplied, nextSequence, q(key), event.Sequence, q(event.EventID), q(event.ContentDigest), q(event.Kind), q(event.ItemID), q(event.MandateID), event.GrantVersion, q(event.HolderID), event.HolderGeneration, q(event.PreviousHolderID), event.PreviousHolderGeneration, q(event.Answer))
+	return fmt.Sprintf(`INSERT INTO governance_stream_events(stream_key,sequence,event_id,content_digest,kind,item_id,event_scope,mandate_id,grant_version,holder_id,holder_generation,previous_holder_id,previous_holder_generation,stored_answer,state,decision,error_code,last_applied,next_sequence) VALUES (%s,%d,%s,%s,%s,%s,%s,%s,%d,%s,%d,%s,%d,%s,%s,%s,%s,%d,%d) ON CONFLICT(stream_key,sequence) DO UPDATE SET event_id=EXCLUDED.event_id,kind=EXCLUDED.kind,item_id=EXCLUDED.item_id,event_scope=EXCLUDED.event_scope,mandate_id=EXCLUDED.mandate_id,grant_version=EXCLUDED.grant_version,holder_id=EXCLUDED.holder_id,holder_generation=EXCLUDED.holder_generation,previous_holder_id=EXCLUDED.previous_holder_id,previous_holder_generation=EXCLUDED.previous_holder_generation,stored_answer=EXCLUDED.stored_answer,state=EXCLUDED.state,decision=EXCLUDED.decision,error_code=EXCLUDED.error_code,last_applied=EXCLUDED.last_applied,next_sequence=EXCLUDED.next_sequence WHERE governance_stream_events.event_id=EXCLUDED.event_id AND governance_stream_events.content_digest=EXCLUDED.content_digest AND governance_stream_events.kind=EXCLUDED.kind AND governance_stream_events.item_id=EXCLUDED.item_id AND governance_stream_events.event_scope=EXCLUDED.event_scope; IF NOT EXISTS (SELECT 1 FROM governance_stream_events WHERE stream_key=%s AND sequence=%d AND event_id=%s AND content_digest=%s AND kind=%s AND item_id=%s AND event_scope=%s AND mandate_id=%s AND grant_version=%d AND holder_id=%s AND holder_generation=%d AND previous_holder_id=%s AND previous_holder_generation=%d AND stored_answer=%s) THEN RAISE EXCEPTION 'governance_event_conflict'; END IF;`, q(key), event.Sequence, q(event.EventID), q(event.ContentDigest), q(event.Kind), q(event.ItemID), q(event.Scope), q(event.MandateID), event.GrantVersion, q(event.HolderID), event.HolderGeneration, q(event.PreviousHolderID), event.PreviousHolderGeneration, q(event.Answer), q(state), q(decision), q(errorCode), lastApplied, nextSequence, q(key), event.Sequence, q(event.EventID), q(event.ContentDigest), q(event.Kind), q(event.ItemID), q(event.Scope), q(event.MandateID), event.GrantVersion, q(event.HolderID), event.HolderGeneration, q(event.PreviousHolderID), event.PreviousHolderGeneration, q(event.Answer))
 }
 
 func parseEventRow(initiativeID, source, out string) (Event, error) {
 	parts := strings.Split(out, "\t")
-	if len(parts) != 17 {
+	if len(parts) != 18 {
 		return Event{}, fmt.Errorf("bad event row %q", out)
 	}
 	sequence, e1 := strconv.ParseInt(parts[1], 10, 64)
-	grant, e2 := strconv.ParseInt(parts[6], 10, 64)
-	holderGen, e3 := strconv.ParseInt(parts[8], 10, 64)
-	previousGen, e4 := strconv.ParseInt(parts[10], 10, 64)
-	lastApplied, e5 := strconv.ParseInt(parts[15], 10, 64)
-	nextSequence, e6 := strconv.ParseInt(parts[16], 10, 64)
+	grant, e2 := strconv.ParseInt(parts[7], 10, 64)
+	holderGen, e3 := strconv.ParseInt(parts[9], 10, 64)
+	previousGen, e4 := strconv.ParseInt(parts[11], 10, 64)
+	lastApplied, e5 := strconv.ParseInt(parts[16], 10, 64)
+	nextSequence, e6 := strconv.ParseInt(parts[17], 10, 64)
 	if e1 != nil || e2 != nil || e3 != nil || e4 != nil || e5 != nil || e6 != nil {
 		return Event{}, fmt.Errorf("bad event row %q", out)
 	}
 	return Event{EventID: parts[0], InitiativeID: initiativeID, Source: source, Sequence: sequence,
-		ContentDigest: parts[2], Kind: parts[3], ItemID: parts[4], MandateID: parts[5], GrantVersion: grant,
-		HolderID: parts[7], HolderGeneration: holderGen, PreviousHolderID: parts[9], PreviousHolderGeneration: previousGen,
-		Answer: parts[11], Decision: parts[13], ErrorCode: parts[14], LastApplied: lastApplied, NextSequence: nextSequence}, nil
+		ContentDigest: parts[2], Kind: parts[3], ItemID: parts[4], Scope: parts[5], MandateID: parts[6], GrantVersion: grant,
+		HolderID: parts[8], HolderGeneration: holderGen, PreviousHolderID: parts[10], PreviousHolderGeneration: previousGen,
+		Answer: parts[12], Decision: parts[14], ErrorCode: parts[15], LastApplied: lastApplied, NextSequence: nextSequence}, nil
 }
 
 // ErrEventNotFound is intentionally distinct from a journal read failure.
@@ -655,7 +693,7 @@ func (s *Store) ReadEvent(ctx context.Context, initiativeID, source, eventID str
 	if initiativeID == "" || source == "" || eventID == "" {
 		return Event{}, errors.New("event replay identity is incomplete")
 	}
-	out, err := s.psql(ctx, `SELECT event_id,sequence,content_digest,kind,item_id,mandate_id,grant_version,holder_id,holder_generation,previous_holder_id,previous_holder_generation,stored_answer,state,decision,error_code,last_applied,next_sequence FROM governance_stream_events WHERE stream_key=`+q(eventStreamKey(initiativeID, source))+` AND event_id=`+q(eventID))
+	out, err := s.psql(ctx, `SELECT event_id,sequence,content_digest,kind,item_id,event_scope,mandate_id,grant_version,holder_id,holder_generation,previous_holder_id,previous_holder_generation,stored_answer,state,decision,error_code,last_applied,next_sequence FROM governance_stream_events WHERE stream_key=`+q(eventStreamKey(initiativeID, source))+` AND event_id=`+q(eventID))
 	if err != nil {
 		return Event{}, err
 	}
@@ -675,7 +713,7 @@ func (s *Store) ApplyEventTransition(ctx context.Context, t EventTransition) (Ev
 	key := eventStreamKey(e.InitiativeID, e.Source)
 	stored, err := s.ReadEvent(ctx, e.InitiativeID, e.Source, e.EventID)
 	if err == nil {
-		if stored.Sequence != e.Sequence || stored.ContentDigest != e.ContentDigest || stored.Kind != e.Kind || stored.ItemID != e.ItemID || stored.Answer != e.Answer || stored.MandateID != e.MandateID || stored.GrantVersion != e.GrantVersion || stored.HolderID != e.HolderID || stored.HolderGeneration != e.HolderGeneration || stored.PreviousHolderID != e.PreviousHolderID || stored.PreviousHolderGeneration != e.PreviousHolderGeneration {
+		if stored.Sequence != e.Sequence || stored.ContentDigest != e.ContentDigest || stored.Kind != e.Kind || stored.ItemID != e.ItemID || stored.Scope != e.Scope || stored.Answer != e.Answer || stored.MandateID != e.MandateID || stored.GrantVersion != e.GrantVersion || stored.HolderID != e.HolderID || stored.HolderGeneration != e.HolderGeneration || stored.PreviousHolderID != e.PreviousHolderID || stored.PreviousHolderGeneration != e.PreviousHolderGeneration {
 			return EventTransitionResult{}, ErrEventConflict
 		}
 		cursor, _, cursorErr := s.ReadEventStream(ctx, e.InitiativeID, e.Source)
@@ -688,8 +726,8 @@ func (s *Store) ApplyEventTransition(ctx context.Context, t EventTransition) (Ev
 		return EventTransitionResult{}, err
 	}
 
-	statements := fmt.Sprintf(`BEGIN; SELECT pg_advisory_xact_lock(hashtext(%s)); DO $apply$ BEGIN IF EXISTS (SELECT 1 FROM governance_stream_events WHERE stream_key=%s AND event_id=%s) THEN IF NOT EXISTS (SELECT 1 FROM governance_stream_events WHERE stream_key=%s AND event_id=%s AND sequence=%d AND content_digest=%s AND kind=%s AND item_id=%s AND mandate_id=%s AND grant_version=%d AND holder_id=%s AND holder_generation=%d AND previous_holder_id=%s AND previous_holder_generation=%d AND stored_answer=%s) THEN RAISE EXCEPTION 'governance_event_conflict'; END IF; RAISE EXCEPTION 'governance_event_replay'; END IF; INSERT INTO governance_event_streams(stream_key,initiative_id,source,last_applied) VALUES (%s,%s,%s,%d) ON CONFLICT(stream_key) DO NOTHING; IF (SELECT last_applied FROM governance_event_streams WHERE stream_key=%s) <> %d THEN RAISE EXCEPTION 'governance_revision_conflict'; END IF;`,
-		q(key), q(key), q(e.EventID), q(key), q(e.EventID), e.Sequence, q(e.ContentDigest), q(e.Kind), q(e.ItemID), q(e.MandateID), e.GrantVersion, q(e.HolderID), e.HolderGeneration, q(e.PreviousHolderID), e.PreviousHolderGeneration, q(e.Answer),
+	statements := fmt.Sprintf(`BEGIN; SELECT pg_advisory_xact_lock(hashtext(%s)); DO $apply$ BEGIN IF EXISTS (SELECT 1 FROM governance_stream_events WHERE stream_key=%s AND event_id=%s) THEN IF NOT EXISTS (SELECT 1 FROM governance_stream_events WHERE stream_key=%s AND event_id=%s AND sequence=%d AND content_digest=%s AND kind=%s AND item_id=%s AND event_scope=%s AND mandate_id=%s AND grant_version=%d AND holder_id=%s AND holder_generation=%d AND previous_holder_id=%s AND previous_holder_generation=%d AND stored_answer=%s) THEN RAISE EXCEPTION 'governance_event_conflict'; END IF; RAISE EXCEPTION 'governance_event_replay'; END IF; INSERT INTO governance_event_streams(stream_key,initiative_id,source,last_applied) VALUES (%s,%s,%s,%d) ON CONFLICT(stream_key) DO NOTHING; IF (SELECT last_applied FROM governance_event_streams WHERE stream_key=%s) <> %d THEN RAISE EXCEPTION 'governance_revision_conflict'; END IF;`,
+		q(key), q(key), q(e.EventID), q(key), q(e.EventID), e.Sequence, q(e.ContentDigest), q(e.Kind), q(e.ItemID), q(e.Scope), q(e.MandateID), e.GrantVersion, q(e.HolderID), e.HolderGeneration, q(e.PreviousHolderID), e.PreviousHolderGeneration, q(e.Answer),
 		q(key), q(e.InitiativeID), q(e.Source), t.ExpectedLastApplied, q(key), t.ExpectedLastApplied)
 	for _, applied := range t.AppliedEvents {
 		statements += upsertStreamEvent(key, applied, "applied", "applied", "", t.LastApplied, t.NextSequence)
@@ -745,7 +783,7 @@ func (s *Store) ReadEventStream(ctx context.Context, initiativeID, source string
 	if err != nil {
 		return 0, nil, fmt.Errorf("bad event cursor %q", cursor)
 	}
-	out, err := s.psql(ctx, `SELECT event_id,sequence,content_digest,kind,item_id,mandate_id,grant_version,holder_id,holder_generation,previous_holder_id,previous_holder_generation,stored_answer,state,decision,error_code,last_applied,next_sequence FROM governance_stream_events WHERE stream_key=`+q(key)+` AND state='waiting' ORDER BY sequence`)
+	out, err := s.psql(ctx, `SELECT event_id,sequence,content_digest,kind,item_id,event_scope,mandate_id,grant_version,holder_id,holder_generation,previous_holder_id,previous_holder_generation,stored_answer,state,decision,error_code,last_applied,next_sequence FROM governance_stream_events WHERE stream_key=`+q(key)+` AND state='waiting' ORDER BY sequence`)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -768,7 +806,7 @@ func (s *Store) ReadAppliedEvents(ctx context.Context, initiativeID string) ([]E
 	if initiativeID == "" {
 		return nil, errors.New("initiative identity is incomplete")
 	}
-	out, err := s.psql(ctx, `SELECT stream.source,event.event_id,event.sequence,event.content_digest,event.kind,event.item_id,event.mandate_id,event.grant_version,event.holder_id,event.holder_generation,event.previous_holder_id,event.previous_holder_generation,event.stored_answer,event.state,event.decision,event.error_code,event.last_applied,event.next_sequence FROM governance_stream_events event JOIN governance_event_streams stream USING(stream_key) WHERE stream.initiative_id=`+q(initiativeID)+` AND event.state='applied' ORDER BY stream.source,event.sequence,event.event_id`)
+	out, err := s.psql(ctx, `SELECT stream.source,event.event_id,event.sequence,event.content_digest,event.kind,event.item_id,event.event_scope,event.mandate_id,event.grant_version,event.holder_id,event.holder_generation,event.previous_holder_id,event.previous_holder_generation,event.stored_answer,event.state,event.decision,event.error_code,event.last_applied,event.next_sequence FROM governance_stream_events event JOIN governance_event_streams stream USING(stream_key) WHERE stream.initiative_id=`+q(initiativeID)+` AND event.state='applied' ORDER BY stream.source,event.sequence,event.event_id`)
 	if err != nil {
 		return nil, err
 	}

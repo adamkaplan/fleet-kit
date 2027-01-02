@@ -94,10 +94,10 @@ func TestB2OldHolderCannotDispatchSendOrAck(t *testing.T) {
 		t.Fatal("old holder authorized dispatch after generation fence")
 	}
 	order := journal.Order{ItemID: "A", ItemKey: "old-holder-item", OperationID: "operation-A", SpecSHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
-	if err := loop.AuthorizeOrder(ctx, order, "confirmed_absent"); err == nil || !strings.Contains(err.Error(), "fenced") {
+	if err := loop.AuthorizeOrder(ctx, order, "confirmed_absent"); err == nil || !strings.Contains(err.Error(), "generation") {
 		t.Fatalf("old holder send authorization = %v, want generation fence", err)
 	}
-	if err := loop.RecordAck(ctx, "initiative-service-b2", "A", "old-receipt"); err == nil || !strings.Contains(err.Error(), "fenced") {
+	if err := loop.RecordAck(ctx, "initiative-service-b2", "A", "old-receipt"); err == nil || !strings.Contains(err.Error(), "generation") {
 		t.Fatalf("old holder ACK = %v, want generation fence", err)
 	}
 }

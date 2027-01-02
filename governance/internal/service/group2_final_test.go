@@ -31,7 +31,7 @@ func (h *afterSaveEvent) Reach(point string, loop *Loop) {
 func TestRunHolderEventAfterResultSaveBlocksAck(t *testing.T) {
 	cfg := group2Run(t)
 	cfg.MaxTicks = 2
-	event := DecisionEvent{EventID: "holder-after-save", InitiativeID: cfg.Initiative.InitiativeID, Source: "holder", Sequence: 1, ContentDigest: "holder-after-save", Answer: "holder-new", Kind: "holder_change", ItemID: "A"}
+	event := DecisionEvent{EventID: "holder-after-save", InitiativeID: cfg.Initiative.InitiativeID, Source: "holder", Sequence: 1, ContentDigest: "holder-after-save", Answer: "holder-new", Kind: "holder_change", ItemID: "A", HolderID: "holder-next", HolderGeneration: cfg.Options.HolderGeneration + 1, PreviousHolderID: cfg.Options.HolderID, PreviousHolderGeneration: cfg.Options.HolderGeneration}
 	hook := &afterSaveEvent{event: event}
 	results := &observingResults{ending: "done"}
 	if err := Run(context.Background(), cfg, Sources{Recipient: &observingRecipient{}, Results: results, Events: &eventSequence{}, CrashHook: hook}); err == nil {
@@ -57,7 +57,7 @@ func TestRunHolderEventAfterResultSaveBlocksAck(t *testing.T) {
 		t.Fatalf("saved A=%d err=%v", count, err)
 	}
 	// The ACK boundary creates one visible duty under the exact order/receipt key.
-	workKey := cfg.Options.Namespace + "::idempotency-A"
+	workKey := initiativeItemKeys(cfg)[0]
 	_, duties, err := store.ReadProjection(context.Background(), cfg.Options.Namespace+"::run-duty::"+workKey+"::"+workKey+"::receipt")
 	if err != nil {
 		t.Fatal(err)
@@ -80,7 +80,11 @@ func TestFailedAndCancelledResultsOpenExactDutiesAndContinue(t *testing.T) {
 	}
 	defer store.Close()
 	for _, tc := range []struct{ id, state string }{{"A", "failed"}, {"C", "cancelled"}} {
-		key := cfg.Options.Namespace + "::idempotency-" + tc.id
+		keys := initiativeItemKeys(cfg)
+		key := keys[0]
+		if tc.id == "C" {
+			key = keys[2]
+		}
 		stable := key + "::operation-" + tc.id + "::" + tc.state + "::" + tc.id + "::result::" + key + "::receipt"
 		_, duties, err := store.ReadProjection(context.Background(), cfg.Options.Namespace+"::run-duty::"+stable)
 		if err != nil || len(duties) != 1 {
@@ -174,7 +178,7 @@ func (s *delayedEventAndResults) Result(_ context.Context, o journal.Order) (Res
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.calls++
-	if s.calls <= 1 {
+	if s.calls == 1 {
 		return ResultRecord{State: ResultStateRunning, ItemID: o.ItemID}, nil
 	}
 	result := journal.Result{ReceiptID: o.IdempotencyKey + "::receipt", OperationID: o.OperationID, ItemID: o.ItemID, WorkID: o.WorkID, ResultID: o.ItemID + "::result", Digest: "digest", EndState: "done", ProofSatisfied: true, EventID: o.IdempotencyKey + "::result-event"}
@@ -191,7 +195,7 @@ type secondReadWaiting struct {
 
 func (s *secondReadWaiting) Events(context.Context, Initiative) ([]DecisionEvent, error) {
 	s.reads++
-	if s.reads >= 3 {
+	if s.reads >= 2 {
 		return []DecisionEvent{s.event}, nil
 	}
 	return nil, nil
@@ -200,10 +204,12 @@ func (s *secondReadWaiting) Events(context.Context, Initiative) ([]DecisionEvent
 func TestWaitingEventDoesNotBlockResultSave(t *testing.T) {
 	cfg := group2Run(t)
 	cfg.MaxTicks = 3
-	events := &secondReadWaiting{event: DecisionEvent{EventID: "gap-2", InitiativeID: cfg.Initiative.InitiativeID, Source: "permission", Sequence: 2, ContentDigest: "gap-2", Answer: "held", Kind: "permission_withdrawal", ItemID: "A"}}
+	events := &secondReadWaiting{event: DecisionEvent{EventID: "gap-2", InitiativeID: cfg.Initiative.InitiativeID, Source: "permission", Sequence: 2, ContentDigest: "gap-2", Answer: "held", Kind: "permission_withdrawal", ItemID: "A", MandateID: cfg.Options.MandateID, GrantVersion: cfg.Options.GrantVersion}}
 	results := &delayedEventAndResults{}
 	if err := Run(context.Background(), cfg, Sources{Recipient: &observingRecipient{}, Results: results, Events: events}); err == nil {
 		t.Fatal("waiting run completed")
+	} else {
+		t.Logf("bounded run: %v event_reads=%d result_calls=%d", err, events.reads, results.calls)
 	}
 	store, err := journal.Open(context.Background(), cfg.Options.DatabaseURL)
 	if err != nil {
@@ -237,6 +243,9 @@ func TestRunDutyAndSaveEventErrorsPropagate(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer loop2.Close()
+	if err := loop2.Submit(context.Background(), cfg2.Initiative); err != nil {
+		t.Fatal(err)
+	}
 	cmd := exec.Command("psql", cfg2.Options.DatabaseURL, "-X", "-q", "-v", "ON_ERROR_STOP=1", "-c", `CREATE FUNCTION fail_result_save_event() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.item_id='A' THEN RAISE EXCEPTION 'injected result save event failure'; END IF; RETURN NEW; END $$; CREATE TRIGGER fail_result_save_event BEFORE INSERT ON governance_result_saves FOR EACH ROW EXECUTE FUNCTION fail_result_save_event();`)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("install fault: %v: %s", err, out)
@@ -244,7 +253,8 @@ func TestRunDutyAndSaveEventErrorsPropagate(t *testing.T) {
 	defer func() {
 		_ = exec.Command("psql", cfg2.Options.DatabaseURL, "-X", "-q", "-c", `DROP TRIGGER IF EXISTS fail_result_save_event ON governance_result_saves; DROP FUNCTION IF EXISTS fail_result_save_event();`).Run()
 	}()
-	order := journal.Order{OperationID: "operation-A", IdempotencyKey: cfg2.Options.Namespace + "::idempotency-A", ItemID: "A", ItemKey: initiativeItemKeys(cfg2)[0], WorkID: "work-A"}
+	key := initiativeItemKeys(cfg2)[0]
+	order := journal.Order{OperationID: "operation-A", IdempotencyKey: key, ItemID: "A", ItemKey: key, WorkID: "work-A"}
 	results := &endingResults{ending: map[string]string{"A": "done"}}
 	err = readAndSaveResult(context.Background(), cfg2, loop2, loop2.Journal(), Sources{Results: results}, order, order.WorkID, true)
 	if err == nil || !strings.Contains(err.Error(), "record result save event") {

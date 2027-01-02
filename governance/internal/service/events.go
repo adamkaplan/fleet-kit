@@ -15,6 +15,10 @@ import (
 var ErrEventConflict = journal.ErrEventConflict
 var ErrUnknownEventKind = errors.New("unknown event effect kind")
 var ErrMalformedEventDecision = errors.New("malformed gov.step_event output")
+var ErrUnknownEventItem = codeError("unknown_event_item")
+
+const EventScopeItem = "item"
+const EventScopeInitiative = "initiative"
 
 // DecisionEvent is the exact transport fact presented to the ordered-event kernel step.
 type DecisionEvent struct {
@@ -26,6 +30,7 @@ type DecisionEvent struct {
 	Sequence                 int64  `json:"sequence"`
 	Kind                     string `json:"kind"`
 	ItemID                   string `json:"item_id"`
+	Scope                    string `json:"scope"`
 	MandateID                string `json:"mandate_id"`
 	HolderID                 string `json:"holder_id"`
 	PreviousHolderID         string `json:"previous_holder_id"`
@@ -38,7 +43,7 @@ type DecisionEvent struct {
 // opaque stored_answer; it is never synthesized by the Go shell.
 type EventDecision struct {
 	EventID, InitiativeID, Source, ContentDigest             string
-	Kind, ItemID, Decision, Result, ErrorCode                string
+	Kind, ItemID, Scope, Decision, Result, ErrorCode         string
 	MandateID, HolderID, PreviousHolderID                    string
 	GrantVersion, HolderGeneration, PreviousHolderGeneration int64
 	Sequence, LastApplied, NextSequence                      int64
@@ -73,8 +78,20 @@ func validateEvent(e DecisionEvent) error {
 	if strings.TrimSpace(e.ContentDigest) == "" {
 		return errors.New("event content digest is required")
 	}
-	if strings.TrimSpace(e.Kind) == "" || strings.TrimSpace(e.ItemID) == "" {
-		return errors.New("event effect kind and item are required")
+	if strings.TrimSpace(e.Kind) == "" {
+		return errors.New("event effect kind is required")
+	}
+	if e.Scope == "" {
+		e.Scope = EventScopeItem // compatibility: exact item remains explicit through item_id
+	}
+	if e.Scope != EventScopeItem && e.Scope != EventScopeInitiative {
+		return codeError("unknown_event_scope")
+	}
+	if e.Scope == EventScopeItem && strings.TrimSpace(e.ItemID) == "" {
+		return errors.New("item event item_id is required")
+	}
+	if e.Scope == EventScopeInitiative && e.ItemID != "" {
+		return errors.New("initiative event cannot name an item")
 	}
 	effect, err := eventEffect(e.Kind)
 	if err != nil {
@@ -112,6 +129,19 @@ func (l *Loop) ApplyEvent(ctx context.Context, incoming DecisionEvent) (EventDec
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.initiative == nil {
+		return EventDecision{}, ErrMissingSavedRecord
+	}
+	if incoming.Scope == "" {
+		incoming.Scope = EventScopeItem
+	}
+	if incoming.Scope == EventScopeItem && !l.hasItem(incoming.ItemID) {
+		dutyKey := incoming.EventID + "::" + incoming.ItemID
+		if err := l.visibleDuty(ctx, incoming.ItemID, "unknown_event_item", dutyKey); err != nil {
+			return EventDecision{}, errors.Join(ErrUnknownEventItem, err)
+		}
+		return EventDecision{}, ErrUnknownEventItem
+	}
 
 	cursor, waiting, err := l.store.ReadEventStream(ctx, incoming.InitiativeID, incoming.Source)
 	if err != nil {
@@ -213,7 +243,7 @@ func (l *Loop) ApplyEvent(ctx context.Context, incoming DecisionEvent) (EventDec
 	}
 	return EventDecision{
 		EventID: incoming.EventID, InitiativeID: incoming.InitiativeID, Source: incoming.Source,
-		ContentDigest: incoming.ContentDigest, Kind: incoming.Kind, ItemID: incoming.ItemID,
+		ContentDigest: incoming.ContentDigest, Kind: incoming.Kind, ItemID: incoming.ItemID, Scope: incoming.Scope,
 		MandateID: incoming.MandateID, GrantVersion: incoming.GrantVersion, HolderID: incoming.HolderID,
 		HolderGeneration: incoming.HolderGeneration, PreviousHolderID: incoming.PreviousHolderID,
 		PreviousHolderGeneration: incoming.PreviousHolderGeneration,
@@ -381,7 +411,7 @@ func eventKernelFact(event journal.Event) any {
 
 func eventFromIncoming(event DecisionEvent, answer string) journal.Event {
 	return journal.Event{EventID: event.EventID, InitiativeID: event.InitiativeID, Source: event.Source,
-		Sequence: event.Sequence, ContentDigest: event.ContentDigest, Kind: event.Kind, ItemID: event.ItemID,
+		Sequence: event.Sequence, ContentDigest: event.ContentDigest, Kind: event.Kind, ItemID: event.ItemID, Scope: event.Scope,
 		MandateID: event.MandateID, GrantVersion: event.GrantVersion, HolderID: event.HolderID,
 		HolderGeneration: event.HolderGeneration, PreviousHolderID: event.PreviousHolderID,
 		PreviousHolderGeneration: event.PreviousHolderGeneration, Answer: answer}
@@ -390,7 +420,7 @@ func eventFromIncoming(event DecisionEvent, answer string) journal.Event {
 func sameIncomingEvent(stored journal.Event, incoming DecisionEvent) bool {
 	return stored.EventID == incoming.EventID && stored.InitiativeID == incoming.InitiativeID && stored.Source == incoming.Source &&
 		stored.Sequence == incoming.Sequence && stored.ContentDigest == incoming.ContentDigest &&
-		stored.Kind == incoming.Kind && stored.ItemID == incoming.ItemID && stored.Answer == incoming.Answer &&
+		stored.Kind == incoming.Kind && stored.ItemID == incoming.ItemID && stored.Scope == incoming.Scope && stored.Answer == incoming.Answer &&
 		stored.MandateID == incoming.MandateID && stored.GrantVersion == incoming.GrantVersion &&
 		stored.HolderID == incoming.HolderID && stored.HolderGeneration == incoming.HolderGeneration &&
 		stored.PreviousHolderID == incoming.PreviousHolderID && stored.PreviousHolderGeneration == incoming.PreviousHolderGeneration
@@ -398,12 +428,12 @@ func sameIncomingEvent(stored journal.Event, incoming DecisionEvent) bool {
 
 func decisionFromStoredEvent(event journal.Event) EventDecision {
 	fact := journal.Event{EventID: event.EventID, InitiativeID: event.InitiativeID, Source: event.Source,
-		Sequence: event.Sequence, ContentDigest: event.ContentDigest, Kind: event.Kind, ItemID: event.ItemID,
+		Sequence: event.Sequence, ContentDigest: event.ContentDigest, Kind: event.Kind, ItemID: event.ItemID, Scope: event.Scope,
 		MandateID: event.MandateID, GrantVersion: event.GrantVersion, HolderID: event.HolderID,
 		HolderGeneration: event.HolderGeneration, PreviousHolderID: event.PreviousHolderID,
 		PreviousHolderGeneration: event.PreviousHolderGeneration, Answer: event.Answer}
 	decision := EventDecision{EventID: event.EventID, InitiativeID: event.InitiativeID, Source: event.Source,
-		ContentDigest: event.ContentDigest, Kind: event.Kind, ItemID: event.ItemID,
+		ContentDigest: event.ContentDigest, Kind: event.Kind, ItemID: event.ItemID, Scope: event.Scope,
 		MandateID: event.MandateID, GrantVersion: event.GrantVersion, HolderID: event.HolderID,
 		HolderGeneration: event.HolderGeneration, PreviousHolderID: event.PreviousHolderID,
 		PreviousHolderGeneration: event.PreviousHolderGeneration,
@@ -418,6 +448,9 @@ func decisionFromStoredEvent(event journal.Event) EventDecision {
 }
 
 func (l *Loop) applyEventEffectLocked(event journal.Event) error {
+	if event.Scope == "" {
+		event.Scope = EventScopeItem
+	}
 	effect, err := eventEffect(event.Kind)
 	if err != nil {
 		return err
@@ -427,12 +460,20 @@ func (l *Loop) applyEventEffectLocked(event journal.Event) error {
 		if event.MandateID == "" || event.GrantVersion < 1 {
 			return errors.New("applied permission event grant identity is incomplete")
 		}
-		l.permissionEvents[event.ItemID] = appendEventIdentity(l.permissionEvents[event.ItemID], event)
+		key := event.ItemID
+		if event.Scope == EventScopeInitiative {
+			key = EventScopeInitiative
+		}
+		l.permissionEvents[key] = appendEventIdentity(l.permissionEvents[key], event)
 	case "holder_change":
 		if event.HolderID == "" || event.HolderGeneration < 1 || event.PreviousHolderGeneration < 1 {
 			return errors.New("applied holder event generation identity is incomplete")
 		}
-		l.holderEvents[event.ItemID] = appendEventIdentity(l.holderEvents[event.ItemID], event)
+		key := event.ItemID
+		if event.Scope == EventScopeInitiative {
+			key = EventScopeInitiative
+		}
+		l.holderEvents[key] = appendEventIdentity(l.holderEvents[key], event)
 	}
 	return nil
 }
@@ -446,7 +487,8 @@ func appendEventIdentity(events []journal.Event, incoming journal.Event) []journ
 	return append(events, incoming)
 }
 func eventItems(events map[string][]journal.Event, itemID string) []journal.Event {
-	return append([]journal.Event(nil), events[itemID]...)
+	out := append([]journal.Event(nil), events[EventScopeInitiative]...)
+	return append(out, events[itemID]...)
 }
 func (l *Loop) eventBlockReasonLocked(itemID string, grantVersion int64, holder journal.HolderState) string {
 	for _, event := range eventItems(l.permissionEvents, itemID) {
@@ -456,7 +498,7 @@ func (l *Loop) eventBlockReasonLocked(itemID string, grantVersion int64, holder 
 	}
 	for _, event := range eventItems(l.holderEvents, itemID) {
 		if holder.Generation < event.HolderGeneration {
-			return "stale_holder_generation"
+			return ErrHolderGenerationStale.Error()
 		}
 		if holder.Generation == event.HolderGeneration && event.HolderID != "" && holder.HolderID != event.HolderID {
 			return "holder_identity_fenced"
@@ -477,16 +519,30 @@ func (l *Loop) eventBlocksItemLocked(itemID string, grantVersion int64, holder j
 func (l *Loop) RecordAck(ctx context.Context, aggregate, itemID, receipt string) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	approval, err := l.readApproval(ctx)
-	if err != nil {
-		return err
-	}
 	holder, err := l.readHolderState(ctx)
 	if err != nil {
 		return err
 	}
+	if code := l.eventBlockReasonLocked(itemID, l.opts.GrantVersion, holder); code != "" {
+		return codeError(code)
+	}
+	approval, err := l.readApproval(ctx)
+	if err != nil {
+		return err
+	}
 	if code := l.eventBlockReasonLocked(itemID, approval.GrantVersion, holder); code != "" {
-		return errors.New("ack refused: " + code)
+		return codeError(code)
+	}
+	item, ok := l.item(itemID)
+	if !ok {
+		return ErrUnknownEventItem
+	}
+	claim, err := l.store.ActiveClaim(ctx, l.itemKey(item))
+	if err != nil {
+		return fmt.Errorf("%w: read ACK claim: %v", ErrMissingSavedRecord, err)
+	}
+	if claim.HolderID != holder.HolderID || claim.HolderGen != holder.Generation {
+		return ErrHolderGenerationStale
 	}
 	return l.store.RecordAck(ctx, aggregate, itemID, receipt)
 }

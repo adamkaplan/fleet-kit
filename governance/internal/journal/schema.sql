@@ -4,10 +4,30 @@ CREATE TABLE IF NOT EXISTS governance_approvals (
   grant_version bigint NOT NULL, revoked boolean NOT NULL
 );
 CREATE TABLE IF NOT EXISTS governance_holder_state (
-  namespace text NOT NULL, holder_id text NOT NULL, generation bigint NOT NULL,
+  namespace text NOT NULL, initiative_id text NOT NULL DEFAULT '',
+  holder_id text NOT NULL, generation bigint NOT NULL,
   attested boolean NOT NULL, lease_expires_epoch_s bigint NOT NULL,
   active_holder_id text NOT NULL, active_generation bigint NOT NULL,
-  PRIMARY KEY (namespace, holder_id)
+  plan_digest text NOT NULL DEFAULT '', graph_revision bigint NOT NULL DEFAULT 0,
+  expected_revision bigint NOT NULL DEFAULT 0,
+  PRIMARY KEY (namespace, initiative_id)
+);
+ALTER TABLE governance_holder_state ADD COLUMN IF NOT EXISTS initiative_id text NOT NULL DEFAULT '';
+ALTER TABLE governance_holder_state ADD COLUMN IF NOT EXISTS plan_digest text NOT NULL DEFAULT '';
+ALTER TABLE governance_holder_state ADD COLUMN IF NOT EXISTS graph_revision bigint NOT NULL DEFAULT 0;
+ALTER TABLE governance_holder_state ADD COLUMN IF NOT EXISTS expected_revision bigint NOT NULL DEFAULT 0;
+DO $lease$ BEGIN
+  IF EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conrelid='governance_holder_state'::regclass AND c.contype='p'
+      AND pg_get_constraintdef(c.oid) <> 'PRIMARY KEY (namespace, initiative_id)') THEN
+    ALTER TABLE governance_holder_state DROP CONSTRAINT governance_holder_state_pkey;
+    DELETE FROM governance_holder_state WHERE ctid IN
+      (SELECT ctid FROM (SELECT ctid,row_number() OVER (PARTITION BY namespace,initiative_id ORDER BY generation DESC,holder_id DESC) AS n FROM governance_holder_state) ranked WHERE n>1);
+    ALTER TABLE governance_holder_state ADD PRIMARY KEY(namespace, initiative_id);
+  END IF;
+END $lease$;
+CREATE TABLE IF NOT EXISTS governance_mandates (
+  mandate_id text PRIMARY KEY, grant_version bigint NOT NULL, mandate jsonb NOT NULL,
+  saved_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
 CREATE TABLE IF NOT EXISTS governance_claims (
   item_key text PRIMARY KEY, item_id text NOT NULL, plan_digest text NOT NULL,
@@ -74,6 +94,7 @@ CREATE TABLE IF NOT EXISTS governance_stream_events (
   content_digest text NOT NULL,
   kind text NOT NULL DEFAULT '',
   item_id text NOT NULL DEFAULT '',
+  event_scope text NOT NULL DEFAULT '',
   mandate_id text NOT NULL DEFAULT '',
   grant_version bigint NOT NULL DEFAULT 0,
   holder_id text NOT NULL DEFAULT '',
@@ -91,6 +112,7 @@ CREATE TABLE IF NOT EXISTS governance_stream_events (
 );
 ALTER TABLE governance_stream_events ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT '';
 ALTER TABLE governance_stream_events ADD COLUMN IF NOT EXISTS item_id text NOT NULL DEFAULT '';
+ALTER TABLE governance_stream_events ADD COLUMN IF NOT EXISTS event_scope text NOT NULL DEFAULT '';
 ALTER TABLE governance_stream_events ADD COLUMN IF NOT EXISTS mandate_id text NOT NULL DEFAULT '';
 ALTER TABLE governance_stream_events ADD COLUMN IF NOT EXISTS grant_version bigint NOT NULL DEFAULT 0;
 ALTER TABLE governance_stream_events ADD COLUMN IF NOT EXISTS holder_id text NOT NULL DEFAULT '';
