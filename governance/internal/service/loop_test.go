@@ -4,9 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -285,7 +288,28 @@ func processEnv(t *testing.T, name string) string {
 	if got == "" {
 		t.Fatalf("%s is required for real-process restart tests", name)
 	}
-	return got
+	if name != "GOVERNANCE_TEST_DATABASE_URL" {
+		return got
+	}
+	u, err := url.Parse(got)
+	if err != nil {
+		t.Fatalf("parse database URL: %v", err)
+	}
+	if u.Query().Get("options") != "" {
+		return got
+	}
+	h := sha256.Sum256([]byte(t.Name()))
+	schema := "govtest_" + hex.EncodeToString(h[:8])
+	cmd := exec.Command("psql", got, "-X", "-q", "-v", "ON_ERROR_STOP=1", "-c", `CREATE SCHEMA IF NOT EXISTS "`+schema+`"`)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("create isolated schema %s: %v: %s", schema, err, out)
+	}
+	query := u.Query()
+	query.Set("options", "-csearch_path="+schema)
+	u.RawQuery = query.Encode()
+	isolated := u.String()
+	t.Setenv(name, isolated)
+	return isolated
 }
 
 func waitForMarker(t *testing.T, path string) {

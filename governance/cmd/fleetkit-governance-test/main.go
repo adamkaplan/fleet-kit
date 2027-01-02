@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -32,7 +34,7 @@ func run() error {
 	if dsn == "" || kernelPath == "" || recipient == "" {
 		return fmt.Errorf("test service inputs are required")
 	}
-	opts := service.Options{KernelPath: kernelPath, DatabaseURL: dsn, Namespace: os.Getenv("GOVERNANCE_TEST_NAMESPACE"), ApprovalPlanDigest: "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", GraphRevision: 1, AuthorityID: "authority-1", KnownAuthorities: []string{"authority-1"}, ApproverID: "approver-1", AssessorID: "assessor-1", PermissionExpiry: 2000, NowEpochS: 1000, RecipientSocket: recipient}
+	opts := service.Options{KernelPath: kernelPath, DatabaseURL: dsn, Namespace: os.Getenv("GOVERNANCE_TEST_NAMESPACE"), ApprovalPlanDigest: "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", GraphRevision: 1, AuthorityID: "authority-1", KnownAuthorities: []string{"authority-1"}, ApproverID: "approver-1", AssessorID: "assessor-1", PermissionExpiry: 2000, NowEpochS: 1000, RecipientSocket: recipient, PermissionWithdrawn: os.Getenv("GOVERNANCE_TEST_PERMISSION_WITHDRAWN") == "1"}
 	loop, err := service.NewLoopWithOptions(opts)
 	if err != nil {
 		return err
@@ -47,7 +49,14 @@ func run() error {
 		return err
 	}
 	defer store.Close()
-	out := delivery.Outbox{Store: store, RecipientSocket: recipient, Timeout: time.Second}
+	out := delivery.Outbox{Store: store, RecipientSocket: recipient, Timeout: time.Second, Namespace: opts.Namespace, DutyOwner: "governance-service", Recheck: loop.AuthorizeOrder}
+	if raw := os.Getenv("GOVERNANCE_TEST_LOOKUP_DEADLINE_UNIX"); raw != "" {
+		deadline, parseErr := strconv.ParseInt(raw, 10, 64)
+		if parseErr != nil {
+			return fmt.Errorf("invalid lookup deadline: %w", parseErr)
+		}
+		out.LookupDeadline = time.Unix(deadline, 0)
+	}
 	ctx := context.Background()
 	// Rehydrate the durable evidence before deciding readiness after a restart.
 	admitted, err := store.OrdersForState(ctx, "admitted")
@@ -55,6 +64,9 @@ func run() error {
 		return err
 	}
 	for _, order := range admitted {
+		if !strings.HasPrefix(order.IdempotencyKey, opts.Namespace+"::") {
+			continue
+		}
 		// A durable result may have survived a kill immediately before ACK.
 		_ = store.RecordAck(ctx, "initiative-synthetic", order.ItemID, opts.Namespace+"::receipt-"+order.ItemID)
 		loop.AcceptWorkerAnswer(order.ItemID, service.Answer{Terminal: "done", Verified: true})
@@ -74,12 +86,22 @@ func run() error {
 			return err
 		}
 		for _, order := range pending {
-			work, sendErr := out.Deliver(ctx, order)
-			if crash == "after_order_saved_before_recipient_reply" {
+			if !strings.HasPrefix(order.IdempotencyKey, opts.Namespace+"::") {
+				continue
+			}
+			if crash == "after_order_saved_before_recipient_contact" && order.SubmissionState == "saved" {
+				mark(marker)
 				waitForKill()
 			}
-			if crash == "after_transport_queued_before_recipient_send" {
+			if crash == "after_transport_queued_before_recipient_send" && order.SubmissionState == "saved" {
+				if err = store.SetOrderState(ctx, order.IdempotencyKey, "transport_queued", ""); err != nil {
+					return err
+				}
 				mark(marker)
+				waitForKill()
+			}
+			work, sendErr := out.Deliver(ctx, order)
+			if crash == "after_order_saved_before_recipient_reply" {
 				waitForKill()
 			}
 			if sendErr != nil {

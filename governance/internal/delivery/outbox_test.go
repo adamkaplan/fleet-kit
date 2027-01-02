@@ -3,8 +3,11 @@ package delivery
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,14 +27,17 @@ type recipientCall struct {
 }
 
 type recipientReply struct {
-	Known  bool   `json:"known"`
-	WorkID string `json:"work_id,omitempty"`
+	Known       bool   `json:"known"`
+	WorkID      string `json:"work_id,omitempty"`
+	LookupState string `json:"lookup_state,omitempty"`
 }
 
 type countingRecipient struct {
 	t           *testing.T
 	ln          net.Listener
 	ack         atomic.Bool
+	unknown     atomic.Bool
+	dropSendAck atomic.Bool
 	first       chan recipientCall
 	mu          sync.Mutex
 	calls       []recipientCall
@@ -105,6 +111,9 @@ func (r *countingRecipient) handle(conn net.Conn) {
 	case "lookup":
 		r.lookupCount[call.IdempotencyKey]++
 		reply.WorkID, reply.Known = r.known[call.IdempotencyKey]
+		if !reply.Known && r.unknown.Load() {
+			reply.LookupState = "unknown"
+		}
 	default:
 		r.t.Errorf("unknown recipient call kind %q", call.Kind)
 	}
@@ -113,14 +122,22 @@ func (r *countingRecipient) handle(conn net.Conn) {
 	case r.first <- call:
 	default:
 	}
-	if r.ack.Load() {
+	if r.ack.Load() && !(r.dropSendAck.Load() && call.Kind == "send") {
 		if err := json.NewEncoder(conn).Encode(reply); err != nil {
 			r.t.Errorf("write recipient reply: %v", err)
 		}
 	}
 }
 
-func (r *countingRecipient) allowReplies() { r.ack.Store(true) }
+func (r *countingRecipient) allowReplies()           { r.ack.Store(true) }
+func (r *countingRecipient) keepLookupUnknown()      { r.unknown.Store(true); r.ack.Store(true) }
+func (r *countingRecipient) dropAdmissionReplies()   { r.ack.Store(true); r.dropSendAck.Store(true) }
+func (r *countingRecipient) resumeAdmissionReplies() { r.dropSendAck.Store(false) }
+func (r *countingRecipient) callCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.calls)
+}
 
 func (r *countingRecipient) distinctKeys() map[string]int {
 	r.mu.Lock()
@@ -162,7 +179,28 @@ func requiredEnv(t *testing.T, name string) string {
 	if value == "" {
 		t.Fatalf("%s is required for real-process crash tests", name)
 	}
-	return value
+	if name != "GOVERNANCE_TEST_DATABASE_URL" {
+		return value
+	}
+	u, err := url.Parse(value)
+	if err != nil {
+		t.Fatalf("parse database URL: %v", err)
+	}
+	if u.Query().Get("options") != "" {
+		return value
+	}
+	h := sha256.Sum256([]byte(t.Name()))
+	schema := "govtest_" + hex.EncodeToString(h[:8])
+	cmd := exec.Command("psql", value, "-X", "-q", "-v", "ON_ERROR_STOP=1", "-c", `CREATE SCHEMA IF NOT EXISTS "`+schema+`"`)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("create isolated schema %s: %v: %s", schema, err, out)
+	}
+	query := u.Query()
+	query.Set("options", "-csearch_path="+schema)
+	u.RawQuery = query.Encode()
+	isolated := u.String()
+	t.Setenv(name, isolated)
+	return isolated
 }
 
 func startSyntheticProcess(t *testing.T, recipientPath, crashPoint string) *exec.Cmd {

@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"example.com/acme-org/fleet-kit/governance/internal/delivery"
 	"example.com/acme-org/fleet-kit/governance/internal/journal"
 	"example.com/acme-org/fleet-kit/governance/internal/kernel"
 )
@@ -216,6 +217,79 @@ func (l *Loop) tryDispatch(ctx context.Context, id string, graph any, facts, bas
 	}
 	l.orders[id] = got.Inserted || got.Idempotent
 	return l.orders[id]
+}
+
+// AuthorizeOrder rechecks a durable, previously admitted policy decision at a
+// transport boundary. It deliberately reads the claim's captured operation and
+// base from the journal; it never fresh-calculates a different base after capture.
+func (l *Loop) AuthorizeOrder(ctx context.Context, order journal.Order, lastLookup string) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.initiative == nil {
+		return errors.New("initiative is not loaded")
+	}
+	claim, err := l.store.ActiveClaim(ctx, order.ItemKey)
+	if err != nil {
+		return fmt.Errorf("read captured claim: %w", err)
+	}
+	if claim.OperationID == "" || claim.ResolvedBase == "" {
+		return errors.New("captured claim has no operation or resolved base")
+	}
+	if claim.OperationID != order.OperationID || claim.ItemID != order.ItemID {
+		return errors.New("saved order does not match captured claim")
+	}
+	var base map[string]any
+	if err := json.Unmarshal([]byte(claim.ResolvedBase), &base); err != nil {
+		return fmt.Errorf("decode captured base: %w", err)
+	}
+	var item Item
+	found := false
+	for _, candidate := range l.initiative.Items {
+		if candidate.ID == order.ItemID {
+			item, found = candidate, true
+			break
+		}
+	}
+	if !found {
+		return errors.New("saved order item is not in initiative")
+	}
+	if item.OperationID != claim.OperationID || item.SpecSHA256 != order.SpecSHA256 {
+		return errors.New("saved order no longer matches item")
+	}
+	op := operation(order.ItemID, claim.OperationID, l.initiative.Revision)
+	claimView := map[string]any{"item_id": claim.ItemID, "plan_digest": claim.PlanDigest, "graph_revision": claim.GraphRevision, "holder_id": claim.HolderID, "holder_gen": claim.HolderGen, "operation": op, "resolved_base": base, "ended": false}
+	policyState := order.SubmissionState
+	if policyState == "saved" {
+		// The outbox model reaches transport_queued durably before any contact.
+		// Rechecking a saved journal row asks the same kernel question as the
+		// immediately following transport transition, without changing the row.
+		policyState = "transport_queued"
+	}
+	orderView := map[string]any{"idempotency_key": order.IdempotencyKey, "item_id": order.ItemID, "goal": l.initiative.Goal, "commission": l.initiative.Commission + "-" + order.ItemID, "revision": l.initiative.Revision, "plan_digest": order.PlanDigest, "graph_revision": order.GraphRevision, "spec_sha256": order.SpecSHA256, "resolved_base": base, "submission_state": policyState, "work_id": order.WorkID, "operation": op}
+	graph, facts, bases, evidence := l.graph(), l.facts(), l.baseJSON(), l.evidenceJSON()
+	params := map[string]any{"graph": graph, "evidences": evidence, "resolved_bases": bases, "resolved_base": base, "completion_facts": facts, "permitted_ids": []string{order.ItemID}, "existing_claim": claimView, "existing_order": orderView, "last_lookup": lastLookup, "item_id": order.ItemID, "operation": op, "idempotency_key": order.IdempotencyKey, "spec_sha256": order.SpecSHA256, "authority_id": l.opts.AuthorityID, "known_authorities": l.opts.KnownAuthorities, "approval_plan_digest": l.opts.ApprovalPlanDigest, "approval_graph_revision": l.opts.GraphRevision, "permission_expires_epoch_s": l.opts.PermissionExpiry, "now_epoch_s": l.opts.NowEpochS, "holder": holder(l.opts), "active_holder": activeHolder(), "mandate_input": l.mandateInput(), "decision_class": "approved"}
+	out, err := l.kernel.Call(ctx, "gov.step_dispatch", mustJSON(params))
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrKernelUnavailable, err)
+	}
+	var decision struct {
+		EmitOrder bool   `json:"emit_order"`
+		NextStep  string `json:"next_step"`
+		ErrorCode string `json:"error_code"`
+	}
+	if err := json.Unmarshal(out, &decision); err != nil {
+		return err
+	}
+	if decision.EmitOrder || decision.NextStep == "send_same_key" {
+		return nil
+	}
+	if decision.NextStep == "lookup_by_key" {
+		return delivery.ErrLookupRequired
+	}
+	if decision.ErrorCode == "" {
+		decision.ErrorCode = decision.NextStep
+	}
+	return fmt.Errorf("dispatch refused: %s", decision.ErrorCode)
 }
 
 func (l *Loop) ApplyEvent(ctx context.Context, e DecisionEvent) (EventDecision, error) {

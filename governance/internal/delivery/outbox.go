@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"time"
 
@@ -16,6 +17,14 @@ type Outbox struct {
 	Store           *journal.Store
 	RecipientSocket string
 	Timeout         time.Duration
+	Namespace       string
+	DutyOwner       string
+	LookupDeadline  time.Time
+	Now             func() time.Time
+	// Recheck is called with the saved order and the exact lookup result before
+	// every contact that is not already an exact-key reconciliation. Policy is
+	// deliberately supplied by the service/kernel boundary, never copied here.
+	Recheck func(context.Context, journal.Order, string) error
 }
 type RecipientCall struct {
 	Kind, OperationID, IdempotencyKey, ItemID string `json:"-"`
@@ -27,10 +36,15 @@ type recipientWire struct {
 	ItemID         string `json:"item_id"`
 }
 type outboxReply struct {
-	Known    bool   `json:"known"`
-	WorkID   string `json:"work_id"`
-	Received bool   `json:"received"`
+	Known       bool   `json:"known"`
+	WorkID      string `json:"work_id"`
+	Received    bool   `json:"received"`
+	LookupState string `json:"lookup_state"`
 }
+
+var ErrLookupUnknown = errors.New("recipient lookup is unknown")
+var ErrLookupRequired = errors.New("recipient exact-key lookup is required")
+var ErrPermission = errors.New("saved order is no longer permitted")
 
 // Deliver reconciles at most one durable outbox row. transport_queued is committed
 // before the send call; a restart therefore begins with lookup, never a blind send.
@@ -38,33 +52,174 @@ func (o *Outbox) Deliver(ctx context.Context, order journal.Order) (string, erro
 	if order.SubmissionState == "admitted" {
 		return order.WorkID, nil
 	}
+
+	lookupState := "not_asked"
 	kind := "send"
 	if order.SubmissionState == "transport_queued" {
+		if o.hasRecoveryDuty(ctx, order) {
+			return "", ErrLookupUnknown
+		}
 		kind = "lookup"
 	}
 	if kind == "send" {
+		if err := o.permission(ctx, order, lookupState); err != nil {
+			if !errors.Is(err, ErrLookupRequired) {
+				return "", err
+			}
+			kind = "lookup"
+		}
 		if err := o.Store.SetOrderState(ctx, order.IdempotencyKey, "transport_queued", ""); err != nil {
 			return "", err
 		}
 	}
+
 	reply, err := o.call(ctx, recipientWire{Kind: kind, OperationID: order.OperationID, IdempotencyKey: order.IdempotencyKey, ItemID: order.ItemID})
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
-			return "", err
+		if kind == "lookup" {
+			return "", o.unknownDuty(ctx, order, err)
 		}
 		return "", err
 	}
-	if kind == "lookup" && !reply.Known {
-		return "", errors.New("recipient lookup unknown or absent")
+	if kind == "lookup" {
+		if reply.Known {
+			return o.admit(ctx, order, reply)
+		}
+		lookupState = reply.LookupState
+		if lookupState == "" {
+			// Legacy exact-key responders used an empty, not-known reply for an
+			// unambiguous absence. Explicit `unknown` remains fail-closed.
+			lookupState = "confirmed_absent"
+		}
+		if lookupState != "confirmed_absent" {
+			return "", o.unknownDuty(ctx, order, ErrLookupUnknown)
+		}
+		if o.retryAlreadyCommitted(ctx, order) {
+			return "", o.unknownDuty(ctx, order, errors.New("confirmed absent but retry is already uncertain"))
+		}
+		if err := o.permission(ctx, order, lookupState); err != nil {
+			return "", err
+		}
+		if err := o.commitRetry(ctx, order); err != nil {
+			return "", err
+		}
+		reply, err = o.call(ctx, recipientWire{Kind: "send", OperationID: order.OperationID, IdempotencyKey: order.IdempotencyKey, ItemID: order.ItemID})
+		if err != nil {
+			return "", err
+		}
 	}
 	if !reply.Known && !reply.Received {
 		return "", errors.New("recipient did not admit order")
+	}
+	return o.admit(ctx, order, reply)
+}
+
+func (o *Outbox) permission(ctx context.Context, order journal.Order, lookup string) error {
+	if o.Recheck == nil {
+		return nil
+	}
+	if err := o.Recheck(ctx, order, lookup); err != nil {
+		if errors.Is(err, ErrLookupRequired) {
+			return err
+		}
+		if dutyErr := o.refusedDuty(ctx, order, err); dutyErr != nil {
+			return errors.Join(ErrPermission, err, dutyErr)
+		}
+		return errors.Join(ErrPermission, err)
+	}
+	return nil
+}
+
+func (o *Outbox) admit(ctx context.Context, order journal.Order, reply outboxReply) (string, error) {
+	if reply.WorkID == "" && reply.Known {
+		return "", errors.New("lookup of admitted order omitted work id")
 	}
 	if err := o.Store.SetOrderState(ctx, order.IdempotencyKey, "admitted", reply.WorkID); err != nil {
 		return "", err
 	}
 	return reply.WorkID, nil
 }
+
+func (o *Outbox) recoveryAggregate(order journal.Order) string {
+	return o.Namespace + "::recovery::" + order.IdempotencyKey
+}
+
+func (o *Outbox) retryAggregate(order journal.Order) string {
+	return o.Namespace + "::retry::" + order.IdempotencyKey
+}
+
+func (o *Outbox) now() time.Time {
+	if o.Now != nil {
+		return o.Now()
+	}
+	return time.Now()
+}
+
+func (o *Outbox) dutyAvailable() time.Time {
+	if !o.LookupDeadline.IsZero() {
+		return o.LookupDeadline
+	}
+	return o.now()
+}
+
+func (o *Outbox) hasRecoveryDuty(ctx context.Context, order journal.Order) bool {
+	if o.Store == nil {
+		return false
+	}
+	_, duties, err := o.Store.ReadProjection(ctx, o.recoveryAggregate(order))
+	return err == nil && len(duties) != 0
+}
+
+func (o *Outbox) retryAlreadyCommitted(ctx context.Context, order journal.Order) bool {
+	if o.Store == nil {
+		return false
+	}
+	facts, _, err := o.Store.ReadProjection(ctx, o.retryAggregate(order))
+	return err == nil && facts["committed"] != nil
+}
+
+func (o *Outbox) commitRetry(ctx context.Context, order journal.Order) error {
+	_, err := o.Store.ApplyTransition(ctx, journal.Transition{
+		EventID: o.retryAggregate(order) + "::committed", AggregateID: o.retryAggregate(order),
+		FactKey: "committed", Fact: []byte(`{"stable_key":true}`),
+	})
+	if errors.Is(err, journal.ErrRevisionConflict) {
+		return ErrLookupUnknown
+	}
+	return err
+}
+
+func (o *Outbox) refusedDuty(ctx context.Context, order journal.Order, cause error) error {
+	return o.saveDuty(ctx, order, "permission_refused", cause)
+}
+
+func (o *Outbox) unknownDuty(ctx context.Context, order journal.Order, cause error) error {
+	if err := o.saveDuty(ctx, order, "reconcile_order", cause); err != nil {
+		return errors.Join(ErrLookupUnknown, cause, err)
+	}
+	return errors.Join(ErrLookupUnknown, cause)
+}
+
+func (o *Outbox) saveDuty(ctx context.Context, order journal.Order, kind string, cause error) error {
+	if o.Store == nil {
+		return errors.New("outbox store is required")
+	}
+	owner := o.DutyOwner
+	if owner == "" {
+		owner = "governance-recovery"
+	}
+	result, err := o.Store.ApplyTransition(ctx, journal.Transition{
+		EventID: o.recoveryAggregate(order) + "::" + kind, AggregateID: o.recoveryAggregate(order),
+		FactKey: "state", Fact: []byte(fmt.Sprintf(`{"reason":%q}`, cause.Error())),
+		NextDuty: &journal.Duty{DutyID: o.recoveryAggregate(order) + "::duty", OperationID: order.OperationID,
+			Kind: kind, AvailableAt: o.dutyAvailable(), Owner: owner, StableKey: order.IdempotencyKey},
+	})
+	if err != nil && !errors.Is(err, journal.ErrRevisionConflict) {
+		return err
+	}
+	_ = result
+	return nil
+}
+
 func (o *Outbox) call(ctx context.Context, call recipientWire) (outboxReply, error) {
 	d := net.Dialer{Timeout: o.Timeout}
 	if d.Timeout == 0 {

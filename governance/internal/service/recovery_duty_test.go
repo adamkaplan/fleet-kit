@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"os"
 	"testing"
 	"time"
 
@@ -10,10 +9,7 @@ import (
 )
 
 func TestConfirmedAbsentRefusalCreatesOneVisibleDuty(t *testing.T) {
-	dsn := os.Getenv("GOVERNANCE_TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Fatal("GOVERNANCE_TEST_DATABASE_URL is required")
-	}
+	dsn := processEnv(t, "GOVERNANCE_TEST_DATABASE_URL")
 	store, err := journal.Open(context.Background(), dsn)
 	if err != nil {
 		t.Fatal(err)
