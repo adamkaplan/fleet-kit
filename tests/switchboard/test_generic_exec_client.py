@@ -281,7 +281,11 @@ class TestGenericExecClient(Base):
                     "work_id": f"wrk_{index:06d}" if state == "admitted" else "",
                 }
                 if state == "rejected":
-                    entry.update(error_code="commissioning_refused", settlement_ack=f"ack-{index}")
+                    entry.update(
+                        error_code="commissioning_refused", settlement_ack=f"ack-{index}",
+                        owner="owner-scope", supervisor_id="supervisor-scope",
+                        environment="production", worker=f"worker-{index}", idempotency_key=f"idem-{index}",
+                    )
                 entries[f"exact-key-{index}"] = entry
             path.write_text(json.dumps({"entries": entries}), encoding="utf-8")
 
@@ -290,6 +294,14 @@ class TestGenericExecClient(Base):
                 self.assertEqual(store.get(key), entries[key], "generated member %d was omitted" % index)
             self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["schema"], store._MANIFEST_SCHEMA)
             self.assertTrue(store._legacy_path.is_file())
+            listed = store.list_authorized_refusals(
+                owner="owner-scope", supervisor_id="supervisor-scope", environment="production"
+            )
+            listed_keys = {
+                item["domain_key"] for items in listed.values() for item in items
+            }
+            expected_refusals = {key for key, value in entries.items() if value["state"] == "rejected"}
+            self.assertEqual(listed_keys, expected_refusals)
 
     def test_submission_store_migration_phase_crashes_recover_one_exact_source(self):
         from fleetkit.exec_client import SubmissionStore
@@ -532,6 +544,77 @@ class TestGenericExecClient(Base):
             with self.assertRaises(CodecError) as foreign:
                 store.get(key)
             self.assertEqual(foreign.exception.code, "submission_entry_namespace_mismatch")
+
+    def test_submission_store_recovers_exact_membership_and_supports_max_domain_key(self):
+        from fleetkit.exec_client import CodecError, SubmissionStore
+
+        with tempfile.TemporaryDirectory() as td:
+            store = SubmissionStore(Path(td) / "submissions.json")
+            exact_key = "\"" + ("k" * (store._MAX_DOMAIN_KEY_BYTES - 1))
+            entry = {
+                "state": "rejected", "spec_sha256": "a" * 64, "work_id": "",
+                "owner": "owner-scope", "supervisor_id": "supervisor-scope",
+                "worker": "worker-exact", "idempotency_key": "idem-exact",
+                "environment": "production", "error_code": "approval_revoked",
+            }
+            store._save({"entries": {exact_key: entry}})
+            index_path = store._index_path(exact_key)
+            index_path.unlink()
+            self.assertEqual(store.get(exact_key), entry)
+            self.assertTrue(index_path.is_file())
+            index_path.unlink()
+            page = store.list_authorized_refusal_page(
+                owner="owner-scope", supervisor_id="supervisor-scope", environment="production"
+            )
+            self.assertEqual(page["by_worker"]["worker-exact"][0]["domain_key"], exact_key)
+            self.assertTrue(index_path.is_file())
+
+            copied = index_path.with_name("f" * 64 + ".idx")
+            copied.write_bytes(index_path.read_bytes())
+            os.chmod(copied, 0o600)
+            with self.assertRaises(CodecError) as mismatch:
+                store.list_authorized_refusal_page(
+                    owner="owner-scope", supervisor_id="supervisor-scope", environment="production"
+                )
+            self.assertEqual(mismatch.exception.code, "submission_entry_index_mismatch")
+
+    def test_submission_store_rebases_preparation_and_fences_mutating_pages(self):
+        from fleetkit.exec_client import CodecError, SubmissionStore
+
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "submissions.json"
+            path.write_text(json.dumps({"entries": {"old": {
+                "state": "transport_queued", "spec_sha256": "a" * 64, "work_id": "",
+            }}}), encoding="utf-8")
+            store = SubmissionStore(path)
+            with mock.patch.object(store, "_migration_after_entry_files", side_effect=RuntimeError("crash")):
+                with self.assertRaisesRegex(RuntimeError, "crash"):
+                    store.get("old")
+            path.write_text(json.dumps({"entries": {"new": {
+                "state": "transport_queued", "spec_sha256": "b" * 64, "work_id": "",
+            }}}), encoding="utf-8")
+            restarted = SubmissionStore(path)
+            self.assertIsNone(restarted.get("old"))
+            self.assertEqual(restarted.get("new")["spec_sha256"], "b" * 64)
+
+            refusal = {
+                "state": "rejected", "spec_sha256": "c" * 64, "work_id": "",
+                "owner": "owner-scope", "supervisor_id": "supervisor-scope",
+                "worker": "worker-exact", "idempotency_key": "idem-exact",
+                "environment": "production", "error_code": "approval_revoked",
+            }
+            restarted._write_entry("refusal", refusal)
+            page = restarted.list_authorized_refusal_page(
+                owner="owner-scope", supervisor_id="supervisor-scope",
+                environment="production", page_size=1,
+            )
+            restarted._write_entry("later", dict(refusal, idempotency_key="idem-later", worker="worker-later"))
+            with self.assertRaises(CodecError) as changed:
+                restarted.list_authorized_refusal_page(
+                    owner="owner-scope", supervisor_id="supervisor-scope",
+                    environment="production", cursor=page["next_cursor"], page_size=1,
+                )
+            self.assertEqual(changed.exception.code, "submission_store_snapshot_changed")
 
     def test_t1_direct_invented_roles_and_utf8_brief_digests(self):
         # Verify ASCII and Unicode shared brief digest vectors

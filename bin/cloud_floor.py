@@ -11524,9 +11524,9 @@ def _status_authorized_refusals(state, seen_workers):
             if w not in seen_workers
         }
     except CodecError as err:
-        return ["      cloud submission-store: Floor refusal lookup failed (error=%s)" % scrub(err.code, 80)], [
-            {"worker": "submission-store", "backend": "floor", "state": "rejected", "error_code": err.code}
-        ]
+        # Storage integrity/incomplete evidence is not a worker refusal.
+        # Report the failure without fabricating admission state.
+        return ["      cloud submission-store: Floor refusal lookup failed (error=%s)" % scrub(err.code, 80)], []
     lines, rows = [], []
     for w in sorted(by_worker):
         items = by_worker[w]

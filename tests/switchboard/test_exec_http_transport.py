@@ -692,7 +692,7 @@ class TestExecHttpTransportAndSupervisor(Base):
             self.assertEqual(r_rej["decision"]["error_code"], "authority_widening")
             r_rej2 = client.submit(spec_rej, dk_rej)
             self.assertFalse(r_rej2["http_called"])
-            self.assertEqual(r_rej2["decision"]["error_code"], "invalid_state_transition")
+            self.assertEqual(r_rej2["decision"]["error_code"], "authority_widening")
 
     def test_real_http_lost_submit_reply_indeterminate_no_blind_replay_and_lookup_recovery(self):
         state, base_url = self._start_server()

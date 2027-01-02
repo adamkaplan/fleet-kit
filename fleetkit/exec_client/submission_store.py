@@ -7,7 +7,7 @@ the compiled Lean kernel.
 """
 from __future__ import annotations
 
-import bisect
+import base64
 import contextlib
 import errno
 import fcntl
@@ -28,7 +28,6 @@ from fleetkit.exec_client.kernel import decide_admission_step
 
 _PROCESS_LOCKS_GUARD = threading.Lock()
 _PROCESS_LOCKS: dict[str, threading.Lock] = {}
-_LEGACY_VALIDATIONS: dict[tuple[str, int, int, int, str], tuple[int, int]] = {}
 
 
 @contextlib.contextmanager
@@ -61,7 +60,10 @@ def _store_lock(path: Path):
 class SubmissionStore:
     """Exact submission identities in one bounded file per domain key."""
 
-    _MANIFEST_SCHEMA = "submission-store.v2"
+    # v2 was materialized by the capacity candidate.  It is accepted only by
+    # the explicit v2->v3 manifest migration below; all new bytes use v3.
+    _MANIFEST_SCHEMA = "submission-store.v3"
+    _LEGACY_MANIFEST_SCHEMA = "submission-store.v2"
     _ENTRY_SCHEMA = "submission-entry.v1"
     _MAX_ENTRY_BYTES = 4 * 1024 * 1024
     _MAX_MANIFEST_BYTES = 64 * 1024
@@ -70,6 +72,10 @@ class SubmissionStore:
     _MAX_DOMAIN_KEY_BYTES = 16 * 1024
     _MAX_PAGE_FILES = 1024
     _MAX_PAGE_BYTES = 8 * 1024 * 1024
+    _MAX_CURSOR_BYTES = 4096
+    _MAX_REVISION_BYTES = 256
+    _MAX_TRANSACTION_BYTES = 64 * 1024
+    _TEMP_PREFIXES = (".exec-submission-", ".legacy-migration-")
     _MAX_SCAN_SECONDS = 1.0
     _ENTRY_FIELDS = frozenset({
         "state", "spec_sha256", "work_id", "error_code", "owner", "supervisor_id",
@@ -97,8 +103,39 @@ class SubmissionStore:
         return self.archive_path.with_name(self.archive_path.name + ".legacy-migration")
 
     @property
+    def _revision_path(self) -> Path:
+        return self.entries_dir / "mutation-revision"
+
+    @property
     def _migration_tx_path(self) -> Path:
         return self.path.with_name(self.path.name + ".migration-transaction")
+
+    def _cleanup_private_temps(self, directory: Path) -> None:
+        """Remove only files named by this writer, without hiding unknown names."""
+        try:
+            with os.scandir(directory) as children:
+                for child in children:
+                    if not any(child.name.startswith(prefix) for prefix in self._TEMP_PREFIXES):
+                        continue
+                    try:
+                        info = child.stat(follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1:
+                        raise CodecError("unsafe_submission_store", "recognized submission temporary path is unsafe")
+                    try:
+                        os.unlink(child.path)
+                    except FileNotFoundError:
+                        pass
+                    except OSError as err:
+                        self._raise_io(err, "interrupted submission temporary file cannot be cleaned")
+            self._fsync_dir(directory)
+        except FileNotFoundError:
+            return
+        except CodecError:
+            raise
+        except OSError as err:
+            self._raise_io(err, "submission temporary directory cannot be inspected")
 
     @staticmethod
     def _safe_parent(path: Path) -> None:
@@ -111,9 +148,9 @@ class SubmissionStore:
             raise CodecError("unreadable_submission_store", "submission store parent cannot be inspected") from None
         if (
             not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
-            or info.st_uid != os.geteuid() or (info.st_mode & 0o077)
+            or info.st_uid != os.geteuid() or (info.st_mode & 0o022)
         ):
-            raise CodecError("unsafe_submission_store", "submission store parent is not an owned private directory")
+            raise CodecError("unsafe_submission_store", "submission store parent is not an owned non-writable directory")
 
     def _ensure_entries_dir(self) -> None:
         self._safe_parent(self.path)
@@ -135,7 +172,9 @@ class SubmissionStore:
             os.chmod(self.entries_dir, 0o700)
         except OSError:
             raise CodecError("unsafe_submission_store", "submission entries directory permissions cannot be enforced") from None
+        self._cleanup_private_temps(self.entries_dir)
         self._safe_dir(self.entries_dir / "index")
+        self._cleanup_private_temps(self.entries_dir / "index")
 
     def _safe_dir(self, path: Path) -> None:
         missing = []
@@ -152,13 +191,17 @@ class SubmissionStore:
                 self._raise_io(err, "submission storage directory cannot be created")
         try:
             info = os.lstat(path)
-            if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
-                raise CodecError("unsafe_submission_store", "submission storage directory is not a real directory")
+            if (
+                not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                or info.st_uid != os.geteuid() or (info.st_mode & 0o077)
+            ):
+                raise CodecError("unsafe_submission_store", "submission storage directory is not a private owned directory")
             os.chmod(path, 0o700)
         except CodecError:
             raise
         except OSError:
             raise CodecError("unsafe_submission_store", "submission storage directory cannot be secured") from None
+        self._cleanup_private_temps(path)
 
     @staticmethod
     def _raise_io(err: OSError, detail: str) -> None:
@@ -196,6 +239,38 @@ class SubmissionStore:
             raise
         except OSError as err:
             self._raise_io(err, "submission record cannot be committed")
+        finally:
+            if fd >= 0:
+                os.close(fd)
+            if temp:
+                try:
+                    os.unlink(temp)
+                except OSError:
+                    pass
+
+    def _atomic_bytes(self, path: Path, encoded: bytes, limit: int) -> None:
+        self._safe_parent(path)
+        # `_atomic_json` cannot be used for arbitrary legacy bytes.  This
+        # second implementation has the same fsync/replace protocol.
+        if len(encoded) > limit:
+            raise CodecError("store_capacity_exceeded", "bounded submission record exceeds its exact byte limit")
+        fd = -1
+        temp = ""
+        try:
+            fd, temp = tempfile.mkstemp(prefix=".exec-submission-raw-", dir=str(path.parent))
+            with os.fdopen(fd, "wb") as handle:
+                fd = -1
+                handle.write(encoded)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(temp, 0o600)
+            os.replace(temp, path)
+            temp = ""
+            self._fsync_dir(path.parent)
+        except CodecError:
+            raise
+        except OSError as err:
+            self._raise_io(err, "submission artifact cannot be committed")
         finally:
             if fd >= 0:
                 os.close(fd)
@@ -368,8 +443,11 @@ class SubmissionStore:
         if len(raw) > self._MAX_MANIFEST_BYTES:
             raise CodecError("corrupt_submission_store_manifest", "submission store manifest exceeds its byte bound")
         expected = {"schema", "store_id", "generation", "base_path", "entries_dir", "legacy_files"}
-        if not isinstance(doc, dict) or set(doc) != expected or doc.get("schema") != self._MANIFEST_SCHEMA:
+        if not isinstance(doc, dict) or set(doc) != expected:
             raise CodecError("corrupt_submission_store_manifest", "submission store manifest is corrupt")
+        if doc.get("schema") not in (self._MANIFEST_SCHEMA, self._LEGACY_MANIFEST_SCHEMA):
+            raise CodecError("submission_store_schema_migration_required", "submission store uses an unsupported manifest schema")
+        old_manifest_schema = doc.get("schema") == self._LEGACY_MANIFEST_SCHEMA
         store_id = doc.get("store_id")
         try:
             uuid.UUID(store_id) if isinstance(store_id, str) else (_ for _ in ()).throw(ValueError())
@@ -391,24 +469,20 @@ class SubmissionStore:
                 not name or Path(name).name != name
                 or name not in (self._legacy_path.name, self._legacy_archive_path.name)
                 or not isinstance(sha, str) or len(sha) != 64
-                or not isinstance(size, int) or isinstance(size, bool) or size < 0
+                or any(ch not in "0123456789abcdef" for ch in sha)
+                or not isinstance(size, int) or isinstance(size, bool)
+                or not 0 <= size <= self._MAX_LEGACY_BYTES
             ):
                 raise CodecError("corrupt_submission_store_manifest", "legacy manifest path is unsafe")
-            artifact_path = self.path.parent / name
-            self._private_regular(artifact_path)
-            try:
-                artifact_stat = os.lstat(artifact_path)
-            except OSError:
-                raise CodecError("corrupt_submission_store_manifest", "legacy migration artifact is missing") from None
-            cache_key = (str(artifact_path), int(artifact_stat.st_dev), int(artifact_stat.st_ino), size, sha)
-            with _PROCESS_LOCKS_GUARD:
-                cached = _LEGACY_VALIDATIONS.get(cache_key)
-            if cached != (int(artifact_stat.st_size), int(artifact_stat.st_mtime_ns)):
-                artifact = self._read_regular(artifact_path, self._MAX_LEGACY_BYTES, missing=False)
-                if len(artifact or b"") != size or hashlib.sha256(artifact or b"").hexdigest() != sha:
-                    raise CodecError("corrupt_submission_store_manifest", "legacy migration artifact does not match its exact manifest fact")
-                with _PROCESS_LOCKS_GUARD:
-                    _LEGACY_VALIDATIONS[cache_key] = (size, int(artifact_stat.st_mtime_ns))
+        # Legacy artifacts are recovery evidence, not ordinary read authority.
+        # A missing/corrupt archive body therefore cannot make an unrelated
+        # exact v3 key unreadable.
+        if old_manifest_schema:
+            upgraded = dict(doc)
+            upgraded["schema"] = self._MANIFEST_SCHEMA
+            self._atomic_json(self.path, upgraded, self._MAX_MANIFEST_BYTES)
+            self._migration_after_manifest()
+            return upgraded
         return doc
 
     def _migration_after_entry_prepare(self, domain_key: str) -> None:
@@ -432,6 +506,20 @@ class SubmissionStore:
     def _migration_after_manifest(self) -> None:
         """Fault-injection seam: after the authoritative manifest commits."""
 
+    def _discard_preparation(self) -> None:
+        try:
+            info = os.lstat(self.entries_dir)
+        except FileNotFoundError:
+            return
+        if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode) or info.st_uid != os.geteuid():
+            raise CodecError("unsafe_submission_store", "migration preparation directory is unsafe")
+        discarded = self.entries_dir.with_name("." + self.entries_dir.name + ".discard-" + uuid.uuid4().hex)
+        try:
+            os.replace(self.entries_dir, discarded)
+            self._fsync_dir(self.entries_dir.parent)
+        except OSError as err:
+            self._raise_io(err, "stale migration preparation cannot be discarded")
+
     @staticmethod
     def _compatible_rejected_records(live: dict, tombstone: dict) -> bool:
         if live.get("state") != "rejected" or tombstone.get("state") != "rejected":
@@ -443,6 +531,7 @@ class SubmissionStore:
         return all(not tombstone.get(field) or str(tombstone[field]) == str(live.get(field) or "") for field in identity)
 
     def _ensure_manifest(self) -> dict:
+        self._cleanup_private_temps(self.path.parent)
         manifest = self._read_manifest()
         if manifest is not None:
             self._ensure_entries_dir()
@@ -454,8 +543,13 @@ class SubmissionStore:
         for original, artifact, is_archive in sources:
             raw_original = self._read_regular(original, self._MAX_LEGACY_BYTES, missing=True)
             raw_artifact = self._read_regular(artifact, self._MAX_LEGACY_BYTES, missing=True)
-            if raw_original is not None and raw_artifact is not None and raw_original != raw_artifact:
-                raise CodecError("submission_store_migration_conflict", "legacy source changed during an incomplete migration")
+            if raw_original is not None and os.lstat(original).st_uid != os.geteuid():
+                raise CodecError("unsafe_submission_store", "legacy migration source is owned by a foreign identity")
+            if raw_original is None and raw_artifact is not None:
+                self._private_regular(artifact)
+            # The canonical v1 bytes are authoritative until the manifest is
+            # installed.  An artifact from an older preparation is never a
+            # reason to wedge or overwrite a changed canonical source.
             raw = raw_original if raw_original is not None else raw_artifact
             if raw is not None:
                 chosen.append((original, artifact, raw, is_archive))
@@ -477,20 +571,33 @@ class SubmissionStore:
                     continue
                 raise CodecError("submission_store_migration_conflict", "live and archived legacy identity conflict")
 
-        tx_raw = self._read_regular(self._migration_tx_path, 4096, missing=True)
+        tx_raw = self._read_regular(self._migration_tx_path, self._MAX_TRANSACTION_BYTES, missing=True)
         if tx_raw is None:
             prepared_store_id = str(uuid.uuid4())
             source_facts = [{"path": original.name, "size": len(raw), "sha256": hashlib.sha256(raw).hexdigest()} for original, _artifact, raw, _is_archive in chosen]
-            self._atomic_json(self._migration_tx_path, {"store_id": prepared_store_id, "generation": 1, "base_path": self._store_namespace(), "sources": source_facts}, 4096)
+            tx_doc = {"store_id": prepared_store_id, "generation": 1, "base_path": self._store_namespace(), "sources": source_facts}
+            self._atomic_json(self._migration_tx_path, tx_doc, self._MAX_TRANSACTION_BYTES)
         else:
             self._private_regular(self._migration_tx_path)
             tx = self._parse(tx_raw, "submission_store_migration_conflict")
-            prepared_store_id = tx.get("store_id") if isinstance(tx, dict) else ""
-            if not isinstance(prepared_store_id, str) or len(prepared_store_id) != 36:
+            if not isinstance(tx, dict) or set(tx) != {"store_id", "generation", "base_path", "sources"}:
                 raise CodecError("submission_store_migration_conflict", "migration transaction is corrupt")
+            prepared_store_id = tx.get("store_id")
+            try:
+                uuid.UUID(prepared_store_id) if isinstance(prepared_store_id, str) else (_ for _ in ()).throw(ValueError())
+            except (ValueError, AttributeError):
+                raise CodecError("submission_store_migration_conflict", "migration transaction is corrupt") from None
             expected_sources = [{"path": original.name, "size": len(raw), "sha256": hashlib.sha256(raw).hexdigest()} for original, _artifact, raw, _is_archive in chosen]
             if tx.get("generation") != 1 or tx.get("base_path") != self._store_namespace() or tx.get("sources") != expected_sources:
-                raise CodecError("submission_store_migration_conflict", "migration transaction no longer matches its exact legacy sources")
+                self._discard_preparation()
+                self._ensure_entries_dir()
+                prepared_store_id = str(uuid.uuid4())
+                self._atomic_json(self._migration_tx_path, {
+                    "store_id": prepared_store_id,
+                    "generation": 1,
+                    "base_path": self._store_namespace(),
+                    "sources": expected_sources,
+                }, self._MAX_TRANSACTION_BYTES)
         prepared_manifest = {
             "schema": self._MANIFEST_SCHEMA,
             "store_id": prepared_store_id,
@@ -502,7 +609,10 @@ class SubmissionStore:
         for domain_key, entry in merged.items():
             self._write_entry(domain_key, entry, migration=True, manifest=prepared_manifest)
             self._migration_after_entry_prepare(domain_key)
-        self._fsync_dir(self.entries_dir)
+        try:
+            self._fsync_dir(self.entries_dir)
+        except OSError as err:
+            self._raise_io(err, "prepared submission directory cannot be synchronized")
         self._migration_after_entry_files()
 
         legacy_facts = []
@@ -512,6 +622,8 @@ class SubmissionStore:
                     info = os.lstat(original)
                     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
                         raise CodecError("unsafe_submission_store", "legacy migration source is not an owned regular file")
+                    if self._read_regular(original, self._MAX_LEGACY_BYTES, missing=False) != raw:
+                        raise CodecError("submission_store_migration_conflict", "legacy source changed before atomic switch")
                     os.chmod(original, 0o600)
                     fd, temp = tempfile.mkstemp(prefix=".legacy-migration-", dir=str(self.path.parent))
                     try:
@@ -531,7 +643,16 @@ class SubmissionStore:
                 except FileExistsError:
                     existing = self._read_regular(artifact, self._MAX_LEGACY_BYTES, missing=False)
                     if existing != raw:
-                        raise CodecError("submission_store_migration_conflict", "legacy artifact differs from its source") from None
+                        # The canonical v1 bytes won.  Replace the stale
+                        # preparation artifact atomically, never blind-link it.
+                        self._atomic_bytes(artifact, raw, self._MAX_LEGACY_BYTES)
+                    else:
+                        artifact_info = os.lstat(artifact)
+                        if artifact_info.st_nlink != 1:
+                            # A kill after os.link left the temporary and
+                            # artifact sharing an inode.  Recreate an ordinary
+                            # private single-link artifact before commit.
+                            self._atomic_bytes(artifact, raw, self._MAX_LEGACY_BYTES)
                 except CodecError:
                     raise
                 except OSError as err:
@@ -541,6 +662,9 @@ class SubmissionStore:
             legacy_facts.append({"path": artifact.name, "size": len(raw), "sha256": hashlib.sha256(raw).hexdigest()})
 
         self._migration_after_legacy_rename()
+        for original, _artifact, raw, _is_archive in chosen:
+            if original.exists() and self._read_regular(original, self._MAX_LEGACY_BYTES, missing=False) != raw:
+                raise CodecError("submission_store_migration_conflict", "legacy source changed before atomic switch")
         prepared_manifest["legacy_files"] = legacy_facts
         self._atomic_json(self.path, prepared_manifest, self._MAX_MANIFEST_BYTES)
         self._migration_after_manifest()
@@ -550,33 +674,108 @@ class SubmissionStore:
         manifest = manifest or self._read_manifest() or self._ensure_manifest()
         path = self._entry_path(domain_key)
         index_path = self._index_path(domain_key)
-        index_raw = self._read_regular(index_path, 2048, missing=True)
-        raw = self._read_regular(path, self._MAX_ENTRY_BYTES, missing=True)
-        if index_raw is None:
-            if raw is not None:
-                raise CodecError("corrupt_submission_entry", "submission entry lacks its exact membership proof")
-            return None
-        if raw is None:
-            raise CodecError("missing_submission_entry", f"exact submission file is missing: {path.name}")
-        self._private_regular(index_path)
-        self._private_regular(path)
-        try:
-            index = self._parse(index_raw, "corrupt_submission_entry_index")
-        except CodecError:
-            raise
         expected_index = self._entry_binding(domain_key, path, manifest)
-        if index != expected_index:
-            raise CodecError("submission_entry_index_mismatch", "submission membership index has a foreign or changed binding")
+        index_limit = self._index_limit(expected_index)
+        index_raw = self._read_regular(index_path, index_limit, missing=True)
+        raw = self._read_regular(path, self._MAX_ENTRY_BYTES, missing=True)
+        if raw is None:
+            if index_raw is not None:
+                raise CodecError("missing_submission_entry", f"exact submission file is missing: {path.name}")
+            return None
+        self._private_regular(path)
         doc = self._parse(raw, "corrupt_submission_entry")
         expected_keys = {"schema", "domain_key", "entry", "store_id", "generation", "base_path", "entry_path", "shard"}
         if not isinstance(doc, dict) or set(doc) != expected_keys or doc.get("schema") != self._ENTRY_SCHEMA:
             raise CodecError("corrupt_submission_entry", "submission entry envelope is corrupt")
-        binding = self._entry_binding(domain_key, path, manifest)
-        if any(doc.get(field) != binding[field] for field in ("store_id", "generation", "base_path", "entry_path", "shard")):
+        if any(doc.get(field) != expected_index[field] for field in ("store_id", "generation", "base_path", "entry_path", "shard")):
             raise CodecError("submission_entry_namespace_mismatch", "submission entry belongs to a foreign store or path")
         if doc.get("domain_key") != domain_key:
             raise CodecError("submission_entry_identity_mismatch", "submission entry does not bind its exact domain key")
-        return self._validate_entry(doc["entry"])
+        checked = self._validate_entry(doc["entry"])
+        if index_raw is None:
+            # The entry is already fully bound and authoritative.  A crash may
+            # have occurred between its publication and membership index;
+            # recover that exact index under the caller's store lock.
+            self._safe_dir(index_path.parent)
+            self._atomic_json(index_path, expected_index, index_limit)
+            return checked
+        self._private_regular(index_path)
+        index = self._parse(index_raw, "corrupt_submission_entry_index")
+        if index != expected_index:
+            raise CodecError("submission_entry_index_mismatch", "submission membership index has a foreign or changed binding")
+        return checked
+
+    def _mutation_revision(self) -> int:
+        raw = self._read_regular(self._revision_path, self._MAX_REVISION_BYTES, missing=True)
+        if raw is None:
+            return 0
+        self._private_regular(self._revision_path)
+        doc = self._parse(raw, "corrupt_submission_store_revision")
+        if not isinstance(doc, dict) or set(doc) != {"revision"}:
+            raise CodecError("corrupt_submission_store_revision", "submission mutation revision is corrupt")
+        revision = doc["revision"]
+        if not isinstance(revision, int) or isinstance(revision, bool) or revision < 0:
+            raise CodecError("corrupt_submission_store_revision", "submission mutation revision is invalid")
+        return revision
+
+    def _advance_mutation_revision(self) -> int:
+        revision = self._mutation_revision() + 1
+        self._atomic_json(self._revision_path, {"revision": revision}, self._MAX_REVISION_BYTES)
+        return revision
+
+    def _encode_page_cursor(self, token: str, manifest: dict, revision: int) -> str:
+        raw = json.dumps({
+            "store_id": manifest["store_id"], "generation": manifest["generation"],
+            "revision": revision, "token": token,
+        }, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+    def _decode_page_cursor(self, cursor: str, manifest: dict) -> tuple[str, int | None]:
+        if not cursor:
+            return "", None
+        if len(cursor.encode("utf-8")) > self._MAX_CURSOR_BYTES:
+            raise CodecError("invalid_submission_page", "submission page cursor exceeds its bound")
+        try:
+            padded = cursor + "=" * (-len(cursor) % 4)
+            raw = base64.b64decode(padded, altchars=b"-_", validate=True)
+            doc = self._parse(raw, "invalid_submission_page")
+        except (ValueError, UnicodeError, CodecError):
+            # No production v3 cursor was emitted in the previous shape; keep
+            # a narrowly checked initial token for interrupted client retries.
+            parts = cursor.split("/")
+            if len(parts) != 2 or len(parts[0]) != 2 or len(parts[1]) != 69:
+                raise CodecError("invalid_submission_page", "submission page cursor is invalid") from None
+            return self._validate_page_token(cursor), None
+        if not isinstance(doc, dict) or set(doc) != {"store_id", "generation", "revision", "token"}:
+            raise CodecError("invalid_submission_page", "submission page cursor fields are invalid")
+        if doc.get("store_id") != manifest["store_id"] or doc.get("generation") != manifest["generation"]:
+            raise CodecError("submission_store_snapshot_changed", "submission page belongs to another store generation")
+        revision = doc.get("revision")
+        if not isinstance(revision, int) or isinstance(revision, bool) or revision < 0:
+            raise CodecError("invalid_submission_page", "submission page revision is invalid")
+        return self._validate_page_token(doc.get("token")), revision
+
+    @staticmethod
+    def _validate_page_token(token: object) -> str:
+        if not isinstance(token, str):
+            raise CodecError("invalid_submission_page", "submission page token is invalid")
+        if not token:
+            return token
+        parts = token.split("/")
+        if not (
+            len(parts) == 2 and len(parts[0]) == 2
+            and all(ch in "0123456789abcdef" for ch in parts[0])
+            and len(parts[1]) == 69 and parts[1].endswith(".json")
+            and all(ch in "0123456789abcdef" for ch in parts[1][:-5])
+        ):
+            raise CodecError("invalid_submission_page", "submission page token is invalid")
+        return token
+
+    @staticmethod
+    def _index_limit(binding: dict) -> int:
+        # Exact canonical bytes plus a safety byte, derived from the actual
+        # maximum key and namespace binding rather than a fixed 2048 ceiling.
+        return len(json.dumps(binding, sort_keys=True, indent=2, ensure_ascii=False).encode("utf-8")) + 1
 
     def _entry_binding(self, domain_key: str, path: Path, manifest: dict) -> dict:
         return {
@@ -591,11 +790,13 @@ class SubmissionStore:
         """Probe v1/v2 and recovery authority without creating or migrating it."""
         if self._read_regular(self.path, self._MAX_LEGACY_BYTES, missing=True) is not None:
             return True
+        if self._read_regular(self.archive_path, self._MAX_ARCHIVE_LEGACY_BYTES, missing=True) is not None:
+            return True
         if self._read_regular(self._legacy_path, self._MAX_LEGACY_BYTES, missing=True) is not None:
             raise CodecError("submission_store_migration_incomplete", "canonical authority is absent but a legacy recovery source exists")
         if self._read_regular(self._legacy_archive_path, self._MAX_LEGACY_BYTES, missing=True) is not None:
             raise CodecError("submission_store_migration_incomplete", "canonical authority is absent but legacy archive recovery exists")
-        if self._read_regular(self._migration_tx_path, 4096, missing=True) is not None:
+        if self._read_regular(self._migration_tx_path, self._MAX_TRANSACTION_BYTES, missing=True) is not None:
             raise CodecError("submission_store_migration_incomplete", "submission migration transaction is incomplete")
         return False
 
@@ -635,9 +836,12 @@ class SubmissionStore:
                 return
             if migration:
                 raise CodecError("submission_store_migration_conflict", "per-entry migration conflicts with exact persisted state")
-        envelope = {**self._entry_binding(domain_key, path, active_manifest), "entry": checked}
+        binding = self._entry_binding(domain_key, path, active_manifest)
+        envelope = {**binding, "entry": checked}
+        if not migration:
+            self._advance_mutation_revision()
         self._atomic_json(path, envelope, self._MAX_ENTRY_BYTES)
-        self._atomic_json(index_path, self._entry_binding(domain_key, path, active_manifest), 2048)
+        self._atomic_json(index_path, binding, self._index_limit(binding))
 
     def _save(self, doc: dict, *, protect_key: str | None = None) -> None:
         del protect_key
@@ -710,7 +914,7 @@ class SubmissionStore:
             self._ensure_manifest()
             current = self._read_entry_unlocked(domain_key)
             if current is not None and current.get("state") == "rejected":
-                return self._existing_rejection_reply(current, spec_sha256, None)
+                return self._existing_rejection_reply(current, spec_sha256, exact_identity)
             if exact_identity is not None:
                 if not isinstance(exact_identity, dict) or current is None:
                     raise CodecError("incomplete_admission_binding" if isinstance(exact_identity, dict) else "incomplete_admission_binding", "exact submission entry is missing")
@@ -757,6 +961,7 @@ class SubmissionStore:
 
     def check_confirmed_work_id(self, domain_key: str, spec_sha256: str, idempotency_key: str, work_id: str, *, owner: str = "", worker: str = "", supervisor_id: str = "", environment: str = "") -> dict:
         domain_key, wid, idem, sha = str(domain_key or "").strip(), str(work_id or "").strip(), str(idempotency_key or "").strip(), str(spec_sha256 or "").strip()
+        owner, worker, supervisor_id, environment = (str(value or "").strip() for value in (owner, worker, supervisor_id, environment))
         if not wid or not idem or len(sha) != 64 or not domain_key.endswith(":" + str(len(idem)) + ":" + idem):
             return {"ok": False, "created": False, "refusal": "incomplete_admission_binding"}
         with _store_lock(self.path):
@@ -782,16 +987,18 @@ class SubmissionStore:
             return {"ok": True, "created": not stored_wid or stored_idem != idem or needs, "refusal": ""}
 
     def bind_confirmed_work_id(self, domain_key: str, spec_sha256: str, idempotency_key: str, work_id: str, *, owner: str = "", worker: str = "", supervisor_id: str = "", environment: str = "") -> dict:
-        preflight = self.check_confirmed_work_id(domain_key, spec_sha256, idempotency_key, work_id, owner=owner, worker=worker, supervisor_id=supervisor_id, environment=environment)
-        if not preflight.get("ok"):
-            return preflight
-        domain_key, wid, idem = str(domain_key).strip(), str(work_id).strip(), str(idempotency_key).strip()
+        # Normalize exactly once and use the same values for this single locked
+        # CAS and commit.  No preflight values can drift before publication.
+        domain_key, wid, idem, sha = (str(value or "").strip() for value in (domain_key, work_id, idempotency_key, spec_sha256))
+        owner, worker, supervisor_id, environment = (str(value or "").strip() for value in (owner, worker, supervisor_id, environment))
+        if not wid or not idem or len(sha) != 64 or not domain_key.endswith(":" + str(len(idem)) + ":" + idem):
+            return {"ok": False, "created": False, "refusal": "incomplete_admission_binding"}
         with _store_lock(self.path):
             self._ensure_manifest()
             entry = self._read_entry_unlocked(domain_key)
             if not isinstance(entry, dict) or entry.get("state") != "admitted":
                 return {"ok": False, "created": False, "refusal": "missing_submission_entry" if entry is None else "submission_not_admitted"}
-            if str(entry.get("spec_sha256") or "").strip() != str(spec_sha256 or "").strip():
+            if str(entry.get("spec_sha256") or "").strip() != sha:
                 return {"ok": False, "created": False, "refusal": "spec_digest_mismatch"}
             stored_idem = str(entry.get("idempotency_key") or "").strip()
             stored_wid = str(entry.get("work_id") or "").strip()
@@ -884,103 +1091,140 @@ class SubmissionStore:
             return pre
 
     def list_authorized_refusal_page(self, *, owner: str, supervisor_id: str, environment: str = "", cursor: str = "", page_size: int = 256, _already_locked: bool = False) -> dict:
+        """Bounded exact page with a generation and mutation fence in its cursor."""
         own, sup = str(owner or "").strip(), str(supervisor_id or "").strip()
         env = str(environment or "").strip()
         if not own or not sup:
             return {"by_worker": {}, "next_cursor": "", "truncated": False}
-        if not isinstance(page_size, int) or isinstance(page_size, bool) or not 1 <= page_size <= 1024:
+        if not isinstance(page_size, int) or isinstance(page_size, bool) or not 1 <= page_size <= self._MAX_PAGE_FILES:
             raise CodecError("invalid_submission_page", "submission page size is invalid")
         lock_context = contextlib.nullcontext() if _already_locked else _store_lock(self.path)
         with lock_context:
-            self._ensure_manifest()
-            start = str(cursor or "")
-            cursor_parts = start.split("/") if start else []
-            if start and not (
-                len(cursor_parts) == 2
-                and len(cursor_parts[0]) == 2
-                and all(ch in "0123456789abcdef" for ch in cursor_parts[0])
-                and len(cursor_parts[1]) == 69
-                and cursor_parts[1].endswith(".json")
-                and all(ch in "0123456789abcdef" for ch in cursor_parts[1][:-5])
-            ):
-                raise CodecError("invalid_submission_page", "submission page cursor is invalid")
-            by_worker: dict[str, list[dict]] = {}
-            names: list[tuple[str, Path]] = []
-            examined = 0
+            manifest = self._ensure_manifest()
+            start, fence_revision = self._decode_page_cursor(str(cursor or ""), manifest)
+            revision = self._mutation_revision()
+            if fence_revision is not None and fence_revision != revision:
+                raise CodecError("submission_store_snapshot_changed", "submission store changed between snapshot pages")
+            index_root = self.entries_dir / "index"
+            root_info = os.lstat(index_root)
+            if not stat.S_ISDIR(root_info.st_mode) or stat.S_ISLNK(root_info.st_mode) or root_info.st_uid != os.geteuid():
+                raise CodecError("unsafe_submission_store", "submission membership index directory is unsafe")
+            self._cleanup_private_temps(index_root)
             started = time.monotonic()
-            complete = True
-            scan_interrupted = False
+            shard_names: set[str] = set()
+            candidates: list[tuple[str, Path, Path]] = []
+            examined = 0
             try:
-                index_root = self.entries_dir / "index"
-                root_info = os.lstat(index_root)
-                if not stat.S_ISDIR(root_info.st_mode) or stat.S_ISLNK(root_info.st_mode):
-                    raise CodecError("unsafe_submission_store", "submission membership index directory is unsafe")
-                with os.scandir(index_root) as shards:
-                    shard_names = []
-                    for shard in shards:
-                        if len(shard.name) == 2 and all(ch in "0123456789abcdef" for ch in shard.name):
-                            shard_names.append(shard.name)
-                        else:
-                            raise CodecError("corrupt_submission_entry_index", "submission membership index has an invalid shard")
-                        examined += 1
-                        if time.monotonic() - started >= self._MAX_SCAN_SECONDS:
-                            complete = False
-                            scan_interrupted = True
-                            break
-                for shard_name in sorted(shard_names):
-                    shard_path = index_root / shard_name
-                    info = os.lstat(shard_path)
-                    if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
-                        raise CodecError("unsafe_submission_store", "submission shard is unsafe")
-                    with os.scandir(shard_path) as files:
-                        for item in files:
+                roots = ((index_root, "index"), (self.entries_dir, "entry"))
+                for root, family in roots:
+                    with os.scandir(root) as children:
+                        for child in children:
+                            if family == "entry" and child.name in ("index", self._revision_path.name):
+                                continue
                             examined += 1
-                            entry_name = item.name[:-4] + ".json" if item.name.endswith(".idx") else ""
-                            token = shard_name + "/" + entry_name
-                            if not (len(item.name) == 68 and item.name.endswith(".idx") and all(ch in "0123456789abcdef" for ch in item.name[:-4])):
-                                raise CodecError("corrupt_submission_entry_index", "submission membership index has an invalid candidate")
-                            if token > start:
-                                bisect.insort(names, (token, Path(item.path)))
-                                if len(names) > page_size + 1:
-                                    names.pop()
-                            if time.monotonic() - started >= self._MAX_SCAN_SECONDS:
-                                complete = False
-                                scan_interrupted = True
-                                break
-                    if not complete:
+                            if not (len(child.name) == 2 and all(ch in "0123456789abcdef" for ch in child.name)):
+                                raise CodecError("corrupt_submission_entry_index", "submission membership index has an invalid shard")
+                            shard_names.add(child.name)
+                            if examined > self._MAX_PAGE_FILES or time.monotonic() - started >= self._MAX_SCAN_SECONDS:
+                                raise CodecError("submission_store_scan_bound", "submission index root scan exceeded its bound")
+                start_shard = start[:2] if start else ""
+                for shard_name in sorted(shard_names):
+                    if start_shard and shard_name < start_shard:
+                        continue
+                    local: set[str] = set()
+                    shard_examined = 0
+                    for family, suffix, shard_path in (
+                        ("index", ".idx", index_root / shard_name),
+                        ("entry", ".json", self.entries_dir / shard_name),
+                    ):
+                        try:
+                            info = os.lstat(shard_path)
+                        except FileNotFoundError:
+                            continue
+                        if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode) or info.st_uid != os.geteuid():
+                            raise CodecError("unsafe_submission_store", "submission membership shard is unsafe")
+                        self._cleanup_private_temps(shard_path)
+                        with os.scandir(shard_path) as files:
+                            for item in files:
+                                shard_examined += 1
+                                examined += 1
+                                if examined > self._MAX_PAGE_FILES * 3:
+                                    raise CodecError("submission_store_scan_bound", "submission page file scan exceeded its bound")
+                                stem_len = 64
+                                if not (len(item.name) == stem_len + len(suffix) and item.name.endswith(suffix) and all(ch in "0123456789abcdef" for ch in item.name[:-len(suffix)])):
+                                    raise CodecError("corrupt_submission_entry_index", "submission membership has an invalid " + family + " candidate")
+                                token = shard_name + "/" + (item.name[:-len(suffix)] + ".json")
+                                if token > start:
+                                    local.add(token)
+                                if shard_examined > self._MAX_PAGE_FILES * 2:
+                                    raise CodecError("submission_store_scan_bound", "submission membership shard exceeds the bounded page")
+                    for token in sorted(local):
+                        entry_name = token.split("/", 1)[1]
+                        candidates.append((token, self.entries_dir / shard_name / entry_name, index_root / shard_name / (entry_name[:-5] + ".idx")))
+                    if len(candidates) > page_size:
                         break
+                    if time.monotonic() - started >= self._MAX_SCAN_SECONDS:
+                        raise CodecError("submission_store_scan_bound", "submission page scan exceeded its time bound")
             except OSError:
                 raise CodecError("unreadable_submission_store", "submission directory cannot be enumerated safely") from None
-            if scan_interrupted:
-                return {"by_worker": {}, "next_cursor": start, "truncated": True}
-            selected = names[:page_size]
-            next_cursor = start
-            scanned_bytes = 0
-            for token, path in selected:
+            selected = candidates[:page_size]
+            has_more = len(candidates) > page_size
+            by_worker: dict[str, list[dict]] = {}
+            retained_bytes = 0
+            next_token = start
+            for token, entry_path, index_path in selected:
+                # Conservative accounting includes the exact index and body
+                # passed through the point read plus each byte that page code
+                # itself parses.  It cannot grow toward a gigabyte under an
+                # 8 MiB page label.
                 try:
-                    info = os.lstat(path)
+                    entry_info = os.lstat(entry_path)
                 except FileNotFoundError:
-                    next_cursor = token
-                    complete = False
-                    continue
-                except OSError:
-                    raise CodecError("unreadable_submission_store", "submission entry cannot be inspected") from None
-                if scanned_bytes + int(info.st_size) > self._MAX_PAGE_BYTES:
-                    complete = False
+                    raw_orphan_index = self._read_regular(index_path, self._MAX_ENTRY_BYTES, missing=True)
+                    if raw_orphan_index is not None:
+                        orphan = self._parse(raw_orphan_index, "corrupt_submission_entry_index")
+                        if isinstance(orphan, dict) and isinstance(orphan.get("domain_key"), str):
+                            if index_path != self._index_path(orphan["domain_key"]):
+                                raise CodecError("submission_entry_index_mismatch", "submission index candidate is under a copied or foreign path") from None
+                    raise CodecError("missing_submission_entry", "exact indexed submission entry is absent") from None
+                if not stat.S_ISREG(entry_info.st_mode) or stat.S_ISLNK(entry_info.st_mode):
+                    raise CodecError("unsafe_submission_store", "submission entry candidate is unsafe")
+                self._private_regular(entry_path)
+                raw_entry = self._read_regular(entry_path, self._MAX_ENTRY_BYTES, missing=False) or b""
+                envelope = self._parse(raw_entry, "corrupt_submission_entry")
+                if not isinstance(envelope, dict) or not isinstance(envelope.get("domain_key"), str):
+                    raise CodecError("corrupt_submission_entry", "submission entry envelope is corrupt")
+                domain_key = envelope["domain_key"]
+                if entry_path != self._entry_path(domain_key):
+                    raise CodecError("submission_entry_namespace_mismatch", "submission entry is under a copied or foreign path")
+                index_limit = 6 * self._MAX_DOMAIN_KEY_BYTES + 6 * len(manifest["base_path"].encode("utf-8")) + 2048
+                raw_index = self._read_regular(index_path, index_limit, missing=True) or b""
+                if raw_index:
+                    self._private_regular(index_path)
+                    index = self._parse(raw_index, "corrupt_submission_entry_index")
+                    if not isinstance(index, dict) or index.get("domain_key") != domain_key:
+                        raise CodecError("corrupt_submission_entry_index", "submission membership index is corrupt")
+                    if index_path != self._index_path(domain_key) or index_path.parent.name != index.get("shard"):
+                        raise CodecError("submission_entry_index_mismatch", "submission index candidate is under a copied or foreign path")
+                cost = len(raw_entry) + len(raw_index)
+                if retained_bytes + cost > self._MAX_PAGE_BYTES:
+                    if retained_bytes == 0:
+                        raise CodecError("submission_store_page_bound", "one exact submission candidate exceeds the page byte bound")
+                    has_more = True
                     break
-                raw = self._read_regular(path, self._MAX_ENTRY_BYTES, missing=True)
-                next_cursor = token
-                scanned_bytes += len(raw) if raw is not None else 0
-                if raw is None:
-                    complete = False
-                    continue
-                index = self._parse(raw, "corrupt_submission_entry_index")
-                if not isinstance(index, dict) or not isinstance(index.get("domain_key"), str):
-                    raise CodecError("corrupt_submission_entry_index", "submission membership index is corrupt")
-                entry = self._read_entry_unlocked(index["domain_key"])
-                if entry is None:
-                    raise CodecError("missing_submission_entry", "exact indexed submission entry is absent")
-                doc = dict(index, entry=entry)
+                retained_bytes += cost
+                expected_binding = self._entry_binding(domain_key, entry_path, manifest)
+                if raw_index and index != expected_binding:
+                    raise CodecError("submission_entry_index_mismatch", "submission membership index has a foreign or changed binding")
+                expected_keys = {"schema", "domain_key", "entry", "store_id", "generation", "base_path", "entry_path", "shard"}
+                if not isinstance(envelope, dict) or set(envelope) != expected_keys or envelope.get("schema") != self._ENTRY_SCHEMA:
+                    raise CodecError("corrupt_submission_entry", "submission entry envelope is corrupt")
+                if any(envelope.get(field) != expected_binding[field] for field in ("store_id", "generation", "base_path", "entry_path", "shard")):
+                    raise CodecError("submission_entry_namespace_mismatch", "submission entry belongs to a foreign store or path")
+                entry = self._validate_entry(envelope["entry"])
+                if not raw_index:
+                    self._atomic_json(index_path, expected_binding, self._index_limit(expected_binding))
+                next_token = token
                 if entry.get("state") != "rejected" or entry.get("owner") != own or entry.get("supervisor_id") != sup:
                     continue
                 if env and entry.get("environment") != env:
@@ -989,10 +1233,12 @@ class SubmissionStore:
                 if not worker:
                     continue
                 item = dict(entry)
-                item["domain_key"] = str(doc["domain_key"])
+                item["domain_key"] = domain_key
                 by_worker.setdefault(worker, []).append(item)
-            has_more_names = len(names) > page_size or next_cursor != (selected[-1][0] if selected else start)
-            return {"by_worker": by_worker, "next_cursor": next_cursor, "truncated": not complete or has_more_names}
+            if has_more and not selected:
+                raise CodecError("submission_store_scan_bound", "submission page cannot make cursor progress")
+            next_cursor = self._encode_page_cursor(next_token, manifest, revision)
+            return {"by_worker": by_worker, "next_cursor": next_cursor, "truncated": bool(has_more)}
 
     def list_authorized_refusals(self, *, owner: str, supervisor_id: str, environment: str = "") -> dict[str, list[dict]]:
         by_worker: dict[str, list[dict]] = {}
