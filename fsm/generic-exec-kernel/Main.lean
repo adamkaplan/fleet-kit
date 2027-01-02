@@ -1332,22 +1332,44 @@ private def parseMandateCommissionInput (p : Json) : Except String MandateCommis
   let modeChooserId ← p.getObjValAs? String "mode_chooser_id"
   let actionHeld ← p.getObjValAs? Bool "action_held"
   let requestedGoalRev ← p.getObjValAs? String "requested_goal_rev"
+  let requestedSourceRepo := (p.getObjValAs? String "requested_source_repo").toOption.getD ""
+  let requestedSourceIssue := (p.getObjValAs? Nat "requested_source_issue").toOption.getD 0
+  let requestedSourceBodySha256 := (p.getObjValAs? String "requested_source_body_sha256").toOption.getD ""
+  let requestedSnapshotSha256 := (p.getObjValAs? String "requested_snapshot_sha256").toOption.getD ""
   let requestedTenantId ← p.getObjValAs? String "requested_tenant_id"
   let requestedEnvironment ← p.getObjValAs? String "requested_environment"
   let requestedRepo ← p.getObjValAs? String "requested_repo"
   let requestedSourceRef ← p.getObjValAs? String "requested_source_ref"
+  let requestedPreviewAccess ← match (p.getObjValAs? String "requested_preview_access").toOption with
+    | some s => parsePreviewAccess s
+    | none => pure .none
+  let requestedEgressProfile ← match (p.getObjValAs? String "requested_egress_profile").toOption with
+    | some s => parseEgressProfile s
+    | none => pure .standard
+  let requestedGithubApiAccess ← match (p.getObjValAs? String "requested_github_api_access").toOption with
+    | some s => parseGithubApiAccess s
+    | none => pure .none
   let requestedDeadlineEpochS ← p.getObjValAs? Nat "requested_deadline_epoch_s"
   let requestedTimeoutSeconds ← p.getObjValAs? Nat "requested_timeout_seconds"
   let requestedSeats ← p.getObjValAs? Nat "requested_seats"
   let requestedBriefBytes ← p.getObjValAs? Nat "requested_brief_bytes"
   let requestedDelegDepth ← p.getObjValAs? Nat "requested_deleg_depth"
   let requestedDelegChildren ← p.getObjValAs? Nat "requested_deleg_children"
+  let childCeilingOpt := (p.getObjVal? "child_ceiling").toOption
+  let hasChildCeiling := childCeilingOpt.isSome
+  let childCeiling ←
+    match childCeilingOpt with
+    | some cc => parseChildCeilingValue cc
+    | none => pure defaultChildCeiling
   let base ← parseCommissionCheckInput (← p.getObjVal? "base")
   pure {
     lookup, events, mandateId, grantVersion, commissionerId, modeChooserId, actionHeld,
-    requestedGoalRev, requestedTenantId, requestedEnvironment, requestedRepo, requestedSourceRef,
+    requestedGoalRev,
+    requestedSourceRepo, requestedSourceIssue, requestedSourceBodySha256, requestedSnapshotSha256,
+    requestedTenantId, requestedEnvironment, requestedRepo, requestedSourceRef,
+    requestedPreviewAccess, requestedEgressProfile, requestedGithubApiAccess,
     requestedDeadlineEpochS, requestedTimeoutSeconds, requestedSeats, requestedBriefBytes,
-    requestedDelegDepth, requestedDelegChildren, base
+    requestedDelegDepth, requestedDelegChildren, hasChildCeiling, childCeiling, base
   }
 
 private def dispatchNextStepWord : DispatchNextStep → String
