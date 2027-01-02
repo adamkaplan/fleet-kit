@@ -5,6 +5,7 @@ Used ONLY by unit tests when no compiled Lean `fleet-generic-exec-kernel` binary
 production code (`fleetkit/exec_client/kernel.py`) NEVER falls back to this fixture.
 """
 import json
+import os
 import re
 import sys
 
@@ -393,6 +394,18 @@ def _handle_cancel_step(p):
     raise ValueError(f"invalid cancel event: {ev}")
 
 
+def _handle_cancel_merge(p):
+    """Differential oracle: checked-in compiled-vector family, never production policy."""
+    from pathlib import Path
+    configured = os.environ.get("FLEET_EXEC_CANCEL_VECTOR_PATH")
+    path = Path(configured) if configured else Path(__file__).resolve().parents[2] / "fsm" / "generic-exec-kernel" / "cancel-merge-vectors.json"
+    vectors = json.loads(path.read_text(encoding="utf-8"))["vectors"]
+    for vector in vectors:
+        if vector.get("method") == "exec.cancel_merge" and vector.get("params") == p:
+            return dict(vector["expected"])
+    raise ValueError("unregistered cancel_merge vector")
+
+
 def _handle_observe_state(p):
     ls = str(p.get("lookup_status") or "pending_or_unknown")
     ps = str(p.get("platform_state") or "")
@@ -489,6 +502,7 @@ _HANDLERS = {
     "exec.delivery_ack": _handle_delivery_ack,
     "exec.supervisor_register": _handle_supervisor_register,
     "exec.cancel_step": _handle_cancel_step,
+    "exec.cancel_merge": _handle_cancel_merge,
     "exec.observe_state": _handle_observe_state,
     "exec.poll_obligation": _handle_poll_obligation,
     "exec.artifact_read_auth": _handle_artifact_read_auth,

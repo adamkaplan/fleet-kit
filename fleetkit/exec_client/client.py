@@ -56,11 +56,22 @@ def _file_lock(path: Path):
             tlock = threading.Lock()
             _PROCESS_LOCKS[key] = tlock
     with tlock:
-        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
         try:
-            os.chmod(lock_path, 0o600)
-        except OSError:
-            pass
+            fd = os.open(
+                str(lock_path),
+                os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+                0o600,
+            )
+        except OSError as err:
+            raise CodecError("unsafe_submission_store_lock", "submission store lock is unsafe") from err
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 4096:
+                raise CodecError("unsafe_submission_store_lock", "submission store lock is unsafe")
+            os.fchmod(fd, 0o600)
+        except (OSError, CodecError):
+            os.close(fd)
+            raise
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
             try:
@@ -640,6 +651,14 @@ class SubmissionStore:
         except UnicodeDecodeError:
             raise CodecError("unknown_field", "corrupt submission store") from None
         if len(doc["entries"]) <= self._MAX_ENTRIES and len(raw_bytes) <= self._MAX_BYTES:
+            archive = self._load_archive()["entries"]
+            for domain_key, archived in archive.items():
+                live = doc["entries"].get(domain_key)
+                if isinstance(live, dict) and live != archived and self._tombstone(live) != archived:
+                    raise CodecError(
+                        "settlement_archive_identity_conflict",
+                        "settled submission identity conflicts with archive",
+                    )
             return doc
         # Legacy recovery is proof-driven only. Move settled exact identities to the
         # bounded read-through archive and leave every active/malformed byte untouched

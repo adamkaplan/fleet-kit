@@ -5,6 +5,7 @@ decides by the RECORD (`backend` is `floor` or a pod), never by the setting of t
 live in cloud.env or the environment. The transport has six calls (submit, message, act, cancel, observe, result); commands are idempotent by key.
 """
 import base64
+import contextlib
 import datetime
 import fcntl
 import hashlib
@@ -21,6 +22,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import types
 import urllib.error
 import urllib.parse
@@ -608,7 +610,12 @@ def _exec_http_token_and_scheme(env=None):
 def _verify_exec_kernel(binary=None, expected_sha256=None, require_pin=None):
     """Verify the compiled Lean `fleet-generic-exec-kernel` exists, matches any pin, and answers RPC before sending anything."""
     from fleetkit.core.kernel_client import KernelError
-    from fleetkit.exec_client.kernel import decide_admission_step, resolve_exec_kernel_bin
+    from fleetkit.exec_client.kernel import decide_admission_step, resolve_exec_kernel_bin, current_exec_kernel_context
+    context = current_exec_kernel_context()
+    if context is not None:
+        binary = binary or context.binary
+        expected_sha256 = expected_sha256 or context.sha256
+        require_pin = "1"
     try:
         if require_pin is not None and str(require_pin).strip().lower() in ("1", "true", "yes"):
             eff_sha = (expected_sha256 or os.environ.get("FLEET_EXEC_KERNEL_SHA256") or "").strip()
@@ -1577,6 +1584,37 @@ def _resolve_launch_mandate_optin(args, env=None):
 
 
 def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base, who, session_id, existing, brief, pclass, exec_mode="http", mandate_optin=None, check_only=False, prefetched_raw_facts=None, snapshot_meta=None):
+    """Bind one verified kernel to the complete direct/bulk launch lifecycle."""
+    source = env_of()
+    resolved = _verify_exec_kernel(
+        binary=(source.get("FLEET_EXEC_KERNEL_BIN") or "").strip() or None,
+        expected_sha256=(source.get("FLEET_EXEC_KERNEL_SHA256") or "").strip() or None,
+        require_pin=(source.get("FLEET_EXEC_KERNEL_REQUIRE_PIN") or "").strip() or None,
+    )
+    # Unit controls may replace the verifier to isolate transport wiring; production
+    # always returns a real path. Keep the binding seam explicit without inventing one.
+    if not isinstance(resolved, (str, os.PathLike)) or not str(resolved):
+        return _launch_floor_exec_http_impl(
+            args, engine, state, config, now, repo, branch, base, who, session_id,
+            existing, brief, pclass, exec_mode=exec_mode, mandate_optin=mandate_optin,
+            check_only=check_only, prefetched_raw_facts=prefetched_raw_facts,
+            snapshot_meta=snapshot_meta,
+        )
+    pin = (source.get("FLEET_EXEC_KERNEL_SHA256") or "").strip().lower() or hashlib.sha256(Path(resolved).read_bytes()).hexdigest()
+    from fleetkit.exec_client.kernel import bind_exec_kernel_context, reset_exec_kernel_context
+    token = bind_exec_kernel_context(resolved, pin, require_pin=True)
+    try:
+        return _launch_floor_exec_http_impl(
+            args, engine, state, config, now, repo, branch, base, who, session_id,
+            existing, brief, pclass, exec_mode=exec_mode, mandate_optin=mandate_optin,
+            check_only=check_only, prefetched_raw_facts=prefetched_raw_facts,
+            snapshot_meta=snapshot_meta,
+        )
+    finally:
+        reset_exec_kernel_context(token)
+
+
+def _launch_floor_exec_http_impl(args, engine, state, config, now, repo, branch, base, who, session_id, existing, brief, pclass, exec_mode="http", mandate_optin=None, check_only=False, prefetched_raw_facts=None, snapshot_meta=None):
     """Opt-in generic execution launch (`CW_FLOOR_EXEC_HTTP=1` or `CW_FLOOR_EXEC_QUEUE=1`): check existing, verify kernel, translate role, submit/reconcile durably, write cloud record."""
     from fleetkit.core.kernel_client import KernelError
     from fleetkit.exec_client import CodecError, ExecHttpClient, RoleCatalogError, SubmissionStore, TransportError, resolve_role
@@ -2101,7 +2139,9 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
     saved_approved_order = _cached_exec_approved_order(state, domain_key)
     if (
         isinstance(cur, dict)
-        and str(cur.get("state") or "") in ("transport_queued", "in_flight", "indeterminate", "admitted")
+        and str(cur.get("state") or "") in (
+            "not_submitted", "pending", "queued", "transport_queued", "in_flight", "indeterminate", "admitted"
+        )
         and not isinstance(saved_approved_order, dict)
     ):
         raise D["Refusal"](
@@ -2827,11 +2867,17 @@ def _format_saved_artifacts_for_read(state_dir, paths):
     return json.dumps(out)
 
 
+def _read_delivered_journal_doc(state):
+    """One globally locked bounded read of the shared delivered-result journal."""
+    with _exec_shared_state_lock(state):
+        path = os.path.join(str(state), "exec-delivered-results.json")
+        return _read_safe_json_obj(path, max_bytes=2 * 1024 * 1024)
+
+
 def _lookup_delivered_results_for_read(state, worker_name="", work_id=""):
     """Read-only lookup of all durably saved delivered results in exec-delivered-results.json
     matching `worker_name` or `work_id`, sorted oldest-first by `seq`."""
-    path = os.path.join(str(state), "exec-delivered-results.json")
-    doc = _read_safe_json_obj(path, max_bytes=2 * 1024 * 1024)
+    doc = _read_delivered_journal_doc(state)
     if not isinstance(doc, dict) or not isinstance(doc.get("delivered"), dict):
         return []
     matches = []
@@ -3708,9 +3754,7 @@ def _objective_lifecycle_poll_obligation(state_dir, record, *, delivered_map=Non
     wid = str(rec.get("work_id") or "").strip()
     idem = str(rec.get("exec_idempotency_key") or "").strip()
     if delivered_map is None:
-        journal = _read_safe_json_obj(
-            os.path.join(str(state_dir), "exec-delivered-results.json"), max_bytes=2 * 1024 * 1024
-        )
+        journal = _read_delivered_journal_doc(state_dir)
         delivered = journal.get("delivered") if isinstance(journal, dict) and isinstance(journal.get("delivered"), dict) else {}
     else:
         delivered = delivered_map if isinstance(delivered_map, dict) else {}
@@ -6857,6 +6901,55 @@ def _admission_observation(*, idem_key, lookup_status, platform_state="", work_i
     }
 
 
+_EXEC_SHARED_LOCKS_GUARD = threading.Lock()
+_EXEC_SHARED_LOCKS = {}
+_EXEC_SHARED_LOCK_LOCAL = threading.local()
+
+
+@contextlib.contextmanager
+def _exec_shared_state_lock(state_dir):
+    """The one process-thread/cross-process lock for all shared exec duties and journals."""
+    base = str(Path(state_dir).resolve())
+    lock_path = Path(base) / "exec-shared-state.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    key = str(lock_path)
+    held = getattr(_EXEC_SHARED_LOCK_LOCAL, "held", None)
+    if held and key in held:
+        yield
+        return
+    with _EXEC_SHARED_LOCKS_GUARD:
+        thread_lock = _EXEC_SHARED_LOCKS.get(key)
+        if thread_lock is None:
+            thread_lock = threading.RLock()
+            _EXEC_SHARED_LOCKS[key] = thread_lock
+    with thread_lock:
+        try:
+            fd = os.open(
+                str(lock_path),
+                os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+                0o600,
+            )
+        except OSError as err:
+            raise FloorError("shared exec state lock is unsafe") from err
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 4096:
+                raise FloorError("shared exec state lock is unsafe")
+            os.fchmod(fd, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            if held is None:
+                held = set()
+                _EXEC_SHARED_LOCK_LOCAL.held = held
+            held.add(key)
+            try:
+                yield
+            finally:
+                held.discard(key)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
 def _persist_admission_recovery_duty(state_dir, rec, error_code, *, resolved=False, reason_out=None):
     """One durable bounded visibility record for kernel/binding recovery; never a policy fallback."""
     if not state_dir or not isinstance(rec, dict):
@@ -6902,20 +6995,22 @@ def _persist_admission_recovery_duty(state_dir, rec, error_code, *, resolved=Fal
         "exec_supervisor_id", "exec_environment",
     ) if not str(rec.get(name) or "").strip()]
     path = os.path.join(str(state_dir), "exec-admission-recovery-duties.json")
-    lock_path = path + ".lock"
     os.makedirs(str(state_dir), mode=0o700, exist_ok=True)
     try:
-        lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-        os.fchmod(lock_fd, 0o600)
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
-    except OSError:
+        lock = _exec_shared_state_lock(state_dir)
+        lock.__enter__()
+    except (FloorError, OSError):
         return False
     try:
         try:
             doc = _read_safe_json_obj(path, max_bytes=1024 * 1024) if os.path.exists(path) else {"duties": {}}
         except (OSError, ValueError, FloorError, D["CloudError"]):
+            if reason_out is not None:
+                reason_out.append("admission_duty_journal_unreadable")
             return False
         if not isinstance(doc, dict) or not isinstance(doc.get("duties"), dict):
+            if reason_out is not None:
+                reason_out.append("admission_duty_journal_wrong_shape")
             return False
         # Resolved rows are closed, not retained. A repeated close is a no-op.
         duties = doc["duties"]
@@ -6964,8 +7059,7 @@ def _persist_admission_recovery_duty(state_dir, rec, error_code, *, resolved=Fal
         _write_private(path, payload)
         return True
     finally:
-        fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        os.close(lock_fd)
+        lock.__exit__(None, None, None)
 
 
 def _exec_domain_record_owner(domain_key, idempotency_key):
@@ -7321,8 +7415,7 @@ def caretaker_admission_ended(state_dir, rec):
         return (True, "caretaker_record_not_found")
     idem_key = str(rec.get("exec_idempotency_key") or "").strip()
     if state_dir and idem_key:
-        jpath = os.path.join(str(state_dir), "exec-delivered-results.json")
-        jdoc = _read_safe_json_obj(jpath, max_bytes=4 * 1024 * 1024) if os.path.exists(jpath) else None
+        jdoc = _read_delivered_journal_doc(state_dir)
         delivered = jdoc.get("delivered") if isinstance(jdoc, dict) else None
         if isinstance(delivered, dict):
             rej = delivered.get("rejected:" + idem_key)
@@ -8817,13 +8910,25 @@ class ExecSupervisorRunner:
         return doc, path
 
     def _load_delivered_journal(self):
-        path = os.path.join(self.state_dir, "exec-delivered-results.json")
-        doc = _read_safe_json_obj(path, max_bytes=2 * 1024 * 1024) or {"delivered": {}}
-        if not isinstance(doc.get("delivered"), dict):
-            doc = {"delivered": {}}
-        return doc, path
+        with _exec_shared_state_lock(self.state_dir):
+            path = os.path.join(self.state_dir, "exec-delivered-results.json")
+            try:
+                doc = _read_safe_json_obj(path, max_bytes=2 * 1024 * 1024)
+            except (FloorError, OSError, ValueError):
+                # Preserve the exact bad bytes in place. The caller reports a typed
+                # journal failure; another identity's files remain processable.
+                raise ValueError("delivered_journal_unreadable") from None
+            if doc is None:
+                doc = {"delivered": {}}
+            if not isinstance(doc, dict) or set(doc) != {"delivered"} or not isinstance(doc.get("delivered"), dict):
+                raise ValueError("delivered_journal_wrong_shape")
+            return doc, path
 
     def _save_delivered_journal(self, doc, path):
+        with _exec_shared_state_lock(self.state_dir):
+            self._save_delivered_journal_locked(doc, path)
+
+    def _save_delivered_journal_locked(self, doc, path):
         delivered = doc.get("delivered") if isinstance(doc.get("delivered"), dict) else {}
 
         def order_key(item):
@@ -8842,6 +8947,7 @@ class ExecSupervisorRunner:
                 isinstance(entry, dict)
                 and entry.get("notice_sent", True) is True
                 and entry.get("objective_issue_comment_pending") is not True
+                and entry.get("settlement_ack_pending") is not True
             )
 
         bounded = dict(doc)
@@ -9004,6 +9110,21 @@ class ExecSupervisorRunner:
         return True
 
     def tick(self, engine=None, env=None):
+        """Run one bounded poll under one task-local verified kernel binding."""
+        self._kernel_scope_token = None
+        try:
+            with _exec_shared_state_lock(self.state_dir):
+                return self._tick_impl(engine=engine, env=env)
+        except (FloorError, OSError):
+            return {"enabled": True, "error": "shared_state_lock_unavailable", "delivered": 0, "acked": []}
+        finally:
+            token = self._kernel_scope_token
+            self._kernel_scope_token = None
+            if token is not None:
+                from fleetkit.exec_client.kernel import reset_exec_kernel_context
+                reset_exec_kernel_context(token)
+
+    def _tick_impl(self, engine=None, env=None):
         """Run one bounded, non-blocking supervisor poll/deliver/ack pass. Never raises."""
         source = self._env if env is None else env
         from fleetkit.exec_client import TransportError
@@ -9044,10 +9165,15 @@ class ExecSupervisorRunner:
         )
         if self._verified_kernel_key != kernel_key:
             try:
-                _verify_exec_kernel(
+                resolved_kernel = _verify_exec_kernel(
                     binary=kernel_key[0] or None,
                     expected_sha256=kernel_key[1] or None,
                     require_pin=kernel_key[2] or None,
+                )
+                verified_sha = (kernel_key[1] or hashlib.sha256(Path(resolved_kernel).read_bytes()).hexdigest()).strip().lower()
+                from fleetkit.exec_client.kernel import bind_exec_kernel_context
+                self._kernel_scope_token = bind_exec_kernel_context(
+                    resolved_kernel, verified_sha, require_pin=True,
                 )
                 self._verified_kernel_key = kernel_key
                 self._kernel_error_reported = False
@@ -9056,6 +9182,20 @@ class ExecSupervisorRunner:
                     self._kernel_error_reported = True
                     print("exec_supervisor: %s" % scrub(err, 180), file=sys.stderr)
                 return {"enabled": True, "error": "kernel_unavailable", "delivered": 0, "acked": []}
+
+        # A previously verified key is still checked byte-for-byte on every tick.
+        # This closes process-environment and path-replacement drift while reusing
+        # the cached runner.
+        if self._kernel_scope_token is None:
+            resolved_kernel = kernel_key[0] or _verify_exec_kernel()
+            verified_sha = hashlib.sha256(Path(resolved_kernel).read_bytes()).hexdigest()
+            configured_sha = (kernel_key[1] or "").strip().lower()
+            if configured_sha and configured_sha != verified_sha:
+                return {"enabled": True, "error": "kernel_unavailable", "delivered": 0, "acked": []}
+            from fleetkit.exec_client.kernel import bind_exec_kernel_context
+            self._kernel_scope_token = bind_exec_kernel_context(
+                resolved_kernel, configured_sha or verified_sha, require_pin=True,
+            )
 
         try:
             journal_doc, journal_path = self._load_delivered_journal()
@@ -10619,7 +10759,7 @@ class ExecSupervisorRunner:
         confirmed_wids = set()
         confirmed_idems = set()
         confirmed_objective_answers = {}
-        delivered_doc = _read_safe_json_obj(os.path.join(self.state_dir, "exec-delivered-results.json"), max_bytes=2 * 1024 * 1024)
+        delivered_doc = _read_delivered_journal_doc(self.state_dir)
         if isinstance(delivered_doc, dict) and isinstance(delivered_doc.get("delivered"), dict):
             for result_id, ent in delivered_doc["delivered"].items():
                 if _terminal_delivered_at_boundary(ent):
@@ -10684,7 +10824,7 @@ class ExecSupervisorRunner:
         records_dir = os.path.join(self.state_dir, "cloud")
         if not os.path.isdir(records_dir):
             return False
-        delivered_doc = _read_safe_json_obj(os.path.join(self.state_dir, "exec-delivered-results.json"), max_bytes=2 * 1024 * 1024)
+        delivered_doc = _read_delivered_journal_doc(self.state_dir)
         delivered_map = delivered_doc.get("delivered") if isinstance(delivered_doc, dict) and isinstance(delivered_doc.get("delivered"), dict) else {}
         for ent in delivered_map.values():
             if (
@@ -10756,7 +10896,7 @@ class ExecSupervisorRunner:
         terminal_work_ids, terminal_idem_keys, _confirmed_objective_answers = self._confirmed_acked_keys()
         if not os.path.isfile(os.path.join(self.state_dir, EXEC_SUPERVISOR_RECEIPTS_FILENAME)):
             # Backward-compatible for unit tests without a SupervisorReceiptStore file:
-            delivered_doc = _read_safe_json_obj(os.path.join(self.state_dir, "exec-delivered-results.json"), max_bytes=2 * 1024 * 1024)
+            delivered_doc = _read_delivered_journal_doc(self.state_dir)
             if isinstance(delivered_doc, dict) and isinstance(delivered_doc.get("delivered"), dict):
                 for ent in delivered_doc["delivered"].values():
                     if _terminal_delivered_at_boundary(ent):
@@ -11007,9 +11147,8 @@ def _caretaker_runner_envs(state_dir, base_source):
         return []
     delivered_wids = set()
     delivered_idems = set()
-    jpath = os.path.join(str(state_dir), "exec-delivered-results.json")
     try:
-        jdoc = _read_safe_json_obj(jpath, max_bytes=_EXEC_DELIVERED_MAX_BYTES) if os.path.exists(jpath) else None
+        jdoc = _read_delivered_journal_doc(state_dir)
     except (FloorError, OSError, ValueError, UnicodeError) as err:
         print("exec_supervisor: caretaker discovery skipped unreadable delivered journal (%s)" % scrub(type(err).__name__, 40), file=sys.stderr)
         return []
@@ -11323,12 +11462,9 @@ def reconcile_closed_cloud_records(state_dir, delivered_doc=None):
     if not os.path.isdir(cloud_dir):
         return 0
     if delivered_doc is None:
-        jpath = os.path.join(str(state_dir), "exec-delivered-results.json")
-        if not os.path.isfile(jpath):
-            return 0
         try:
-            delivered_doc = _read_safe_json_obj(jpath, max_bytes=4 * 1024 * 1024)
-        except (OSError, ValueError):
+            delivered_doc = _read_delivered_journal_doc(state_dir)
+        except (FloorError, OSError, ValueError):
             return 0
     delivered = (delivered_doc or {}).get("delivered") if isinstance(delivered_doc, dict) else None
     if not isinstance(delivered, dict) or not delivered:

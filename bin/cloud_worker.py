@@ -324,14 +324,21 @@ def record_lock(state, name):
             os.close(fd)
 
 
+# Production public-schema deny table. Prefixes are intentional: a newly added
+# local-only token/proof cannot silently become relay data through another caller.
 LOCAL_RECORD_FIELDS = frozenset({"_local_record_token", "exec_approved_order_sha256"})
+LOCAL_RECORD_PREFIXES = ("_local_", "exec_approved_order_")
 
 
 def relay_record(record):
-    """Return the public cloud record shape; local CAS/approval proof never egresses."""
+    """Return the one public cloud-record shape; never relay local custody/proof."""
     if not isinstance(record, dict):
         raise CloudError("the record to relay is not an object")
-    return {key: value for key, value in record.items() if key not in LOCAL_RECORD_FIELDS}
+    return {
+        key: value
+        for key, value in record.items()
+        if key not in LOCAL_RECORD_FIELDS and not str(key).startswith(LOCAL_RECORD_PREFIXES)
+    }
 
 
 def canonical_record_bytes(record, *, fresh_token=False):

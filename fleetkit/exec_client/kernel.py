@@ -9,6 +9,8 @@ from __future__ import annotations
 import hashlib
 import os
 import threading
+from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 
 from fleetkit.core.kernel_client import KernelClient, KernelError
@@ -17,12 +19,40 @@ _REPO = Path(__file__).resolve().parents[2]
 _INSTALLED_BIN = Path.home() / ".local" / "share" / "fleet-switchboard" / "bin" / "fleet-generic-exec-kernel"
 _DEFAULT_BIN = _REPO / "fsm" / "generic-exec-kernel" / ".lake" / "build" / "bin" / "fleet-generic-exec-kernel"
 _LOCK = threading.Lock()
-_CLIENTS: dict[str, tuple[KernelClient, threading.Lock]] = {}
+# A persistent client is safe only while its configured executable is byte-identical.
+# Calls are re-pinned before use so replacing a path cannot silently retarget policy.
+_CLIENTS: dict[tuple[str, str], tuple[KernelClient, threading.Lock]] = {}
 
 _ADMIT_DECISIONS = frozenset({"admit", "reject"})
 _SUBMISSION_STATES = frozenset({"not_submitted", "transport_queued", "admitted", "indeterminate", "rejected"})
 _TERMINAL_STATES = frozenset({"done", "failed", "cancelled", "indeterminate"})
 _POLL_DISPOSITIONS = frozenset({"coding", "objective_waiting", "objective_answer", "objective_not_needed", "admission_rejected", "coding_cancelled"})
+
+
+@dataclass(frozen=True)
+class ExecKernelContext:
+    """Immutable, byte-pinned kernel selection for one lifecycle transaction."""
+
+    binary: str
+    sha256: str
+    require_pin: bool = True
+
+
+_EXEC_KERNEL_CONTEXT: ContextVar[ExecKernelContext | None] = ContextVar("exec_kernel_context", default=None)
+
+
+def bind_exec_kernel_context(binary: str, sha256: str, *, require_pin: bool = True):
+    """Bind the verified kernel for this task/thread and return a reset token."""
+    path = resolve_exec_kernel_bin(binary=binary, expected_sha256=sha256, require_pin=require_pin)
+    return _EXEC_KERNEL_CONTEXT.set(ExecKernelContext(path, sha256.strip().lower(), require_pin))
+
+
+def current_exec_kernel_context() -> ExecKernelContext | None:
+    return _EXEC_KERNEL_CONTEXT.get()
+
+
+def reset_exec_kernel_context(token) -> None:
+    _EXEC_KERNEL_CONTEXT.reset(token)
 
 
 def _sha256_file(path: str) -> str:
@@ -61,18 +91,46 @@ def resolve_exec_kernel_bin(binary: str | None = None, expected_sha256: str | No
 
 def _client_and_lock(binary: str | None = None, expected_sha256: str | None = None):
     path = resolve_exec_kernel_bin(binary=binary, expected_sha256=expected_sha256)
+    # If the caller has no external pin, establish one from the exact bytes selected
+    # at this point. Every subsequent call through this entry verifies that same pin.
+    pin = (expected_sha256 or "").strip().lower() or _sha256_file(path)
+    key = (path, pin)
     with _LOCK:
-        entry = _CLIENTS.get(path)
+        entry = _CLIENTS.get(key)
         if entry is None:
             entry = (KernelClient(binary=path, timeout=5.0), threading.Lock())
-            _CLIENTS[path] = entry
-        return entry
+            _CLIENTS[key] = entry
+        return entry[0], entry[1], pin
 
 
 def _call_serialized(method: str, params: dict, binary: str | None = None, expected_sha256: str | None = None) -> dict:
-    client, call_lock = _client_and_lock(binary=binary, expected_sha256=expected_sha256)
+    context = _EXEC_KERNEL_CONTEXT.get()
+    if context is not None:
+        if binary is None:
+            binary = context.binary
+        if expected_sha256 is None:
+            expected_sha256 = context.sha256
+        if binary != context.binary or expected_sha256.strip().lower() != context.sha256:
+            raise KernelError("generic exec kernel binding changed within lifecycle transaction")
+    client, call_lock, pin = _client_and_lock(binary=binary, expected_sha256=expected_sha256)
+    # Recheck under the serialized call lock: the path may have been replaced since
+    # client creation, including by a restart/install in another process.
     with call_lock:
+        try:
+            actual = _sha256_file(client._binary)
+        except OSError as err:
+            raise KernelError("generic exec kernel binary became unavailable at point of use") from err
+        if actual != pin:
+            raise KernelError("generic exec kernel binary sha256 mismatch at point of use")
         res = client.call(method, params)
+        # Recheck after RPC as well. If the executable changed between preflight and
+        # a restart, no response from the replacement may leave this boundary.
+        try:
+            actual = _sha256_file(client._binary)
+        except OSError as err:
+            raise KernelError("generic exec kernel binary became unavailable at point of use") from err
+        if actual != pin:
+            raise KernelError("generic exec kernel binary sha256 mismatch at point of use")
     if not isinstance(res, dict):
         raise KernelError(f"invalid {method} response type")
     return res

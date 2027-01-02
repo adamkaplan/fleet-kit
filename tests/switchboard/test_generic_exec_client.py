@@ -45,6 +45,7 @@ from fleetkit.core.kernel_client import KernelError
 from fleetkit import exec_client as ec
 
 VECTORS_PATH = REPO_ROOT / "fsm" / "generic-exec-kernel" / "vectors.json"
+CANCEL_MERGE_VECTORS_PATH = REPO_ROOT / "fsm" / "generic-exec-kernel" / "cancel-merge-vectors.json"
 _REAL_BIN = REPO_ROOT / "fsm" / "generic-exec-kernel" / ".lake" / "build" / "bin" / "fleet-generic-exec-kernel"
 _FAKE_BIN = REPO_ROOT / "tests" / "fixtures" / "fake_generic_exec_kernel.py"
 
@@ -114,7 +115,10 @@ class TestGenericExecClient(Base):
 
     def test_checked_in_golden_vectors_zero_diff_over_json_rpc(self):
         vectors = json.loads(VECTORS_PATH.read_text(encoding="utf-8"))["vectors"]
+        cancel_vectors = json.loads(CANCEL_MERGE_VECTORS_PATH.read_text(encoding="utf-8"))["vectors"]
         self.assertTrue(vectors)
+        self.assertTrue(cancel_vectors)
+        vectors = vectors + cancel_vectors
         from fleetkit.exec_client import kernel as ec_kernel
         dispatch = {
             "exec.admit": ec.decide_admit,
@@ -123,6 +127,7 @@ class TestGenericExecClient(Base):
             "exec.delivery_ack": ec.decide_delivery_ack,
             "exec.supervisor_register": ec.decide_supervisor_register,
             "exec.cancel_step": ec.decide_cancel_step,
+            "exec.cancel_merge": ec.decide_cancel_merge,
             "exec.observe_state": ec.decide_observe_state,
             "exec.poll_obligation": ec.decide_poll_obligation,
             "exec.artifact_read_auth": ec.decide_artifact_read_auth,
@@ -145,6 +150,35 @@ class TestGenericExecClient(Base):
         expected_poll_ids = [vec["id"] for vec in vectors if vec["method"] == "exec.poll_obligation"]
         self.assertEqual(replayed_poll_vectors, expected_poll_ids)
         self.assertTrue(expected_poll_ids)
+
+    def test_task_local_kernel_context_ignores_process_environment_drift(self):
+        from fleetkit.exec_client.kernel import bind_exec_kernel_context, reset_exec_kernel_context
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake = _FAKE_BIN.read_text(encoding="utf-8")
+            seen_a, seen_b = root / "a.calls", root / "b.calls"
+            wrapper = """#!/usr/bin/env python3\nfrom pathlib import Path\nPath({log!r}).write_text(Path({log!r}).read_text() + 'called\\n') if Path({log!r}).exists() else Path({log!r}).write_text('called\\n')\n"""
+            a = root / "kernel-a"
+            b = root / "kernel-b"
+            a.write_text(wrapper.format(log=str(seen_a)) + fake, encoding="utf-8")
+            b.write_text(wrapper.format(log=str(seen_b)) + fake, encoding="utf-8")
+            a.chmod(0o700)
+            b.chmod(0o700)
+            pin_a = hashlib.sha256(a.read_bytes()).hexdigest()
+            token = bind_exec_kernel_context(str(a), pin_a, require_pin=True)
+            try:
+                with mock.patch.dict(os.environ, {
+                    "FLEET_EXEC_KERNEL_BIN": str(b),
+                    "FLEET_EXEC_KERNEL_SHA256": hashlib.sha256(b.read_bytes()).hexdigest(),
+                    "FLEET_EXEC_CANCEL_VECTOR_PATH": str(CANCEL_MERGE_VECTORS_PATH),
+                }):
+                    vector = json.loads(CANCEL_MERGE_VECTORS_PATH.read_text(encoding="utf-8"))["vectors"][0]
+                    self.assertEqual(ec.decide_cancel_merge(vector["params"]), vector["expected"])
+            finally:
+                reset_exec_kernel_context(token)
+            self.assertTrue(seen_a.exists())
+            self.assertFalse(seen_b.exists())
 
     def test_poll_obligation_fake_and_compiled_share_complete_terminal_matrix(self):
         base = {
@@ -203,6 +237,44 @@ class TestGenericExecClient(Base):
             ec.decide_poll_obligation(unknown)
         with self.assertRaises(KernelError):
             ec.decide_poll_obligation({"objective_registered": True})
+
+    def test_submission_store_2049_settlement_recovery_preserves_active_capacity(self):
+        from fleetkit.exec_client import CodecError, SubmissionStore
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            settled_path = root / "settled.json"
+            settled = {
+                "entries": {
+                    "direct:4:fleet:4:test:4:key%d" % n: {
+                        "state": "rejected",
+                        "spec_sha256": "%064x" % (n + 1),
+                        "work_id": "",
+                        "settlement_ack": "acked:%d" % n,
+                    }
+                    for n in range(SubmissionStore._MAX_ENTRIES + 1)
+                }
+            }
+            settled_path.write_text(json.dumps(settled, sort_keys=True), encoding="utf-8")
+            store = SubmissionStore(settled_path)
+            recovered = store.get("direct:4:fleet:4:test:4:key2048")
+            self.assertEqual(recovered["settlement_ack"], "acked:2048")
+            live = json.loads(settled_path.read_text(encoding="utf-8"))["entries"]
+            archived = json.loads(store.archive_path.read_text(encoding="utf-8"))["entries"]
+            self.assertFalse(set(settled["entries"]) - (set(live) | set(archived)))
+            self.assertTrue(set(live).isdisjoint(set(archived)))
+
+            active_path = root / "active.json"
+            active_path.write_text(json.dumps({
+                "entries": {
+                    "active:%d" % n: {"state": "transport_queued", "spec_sha256": "0" * 64, "work_id": ""}
+                    for n in range(SubmissionStore._MAX_ENTRIES + 1)
+                }
+            }, sort_keys=True), encoding="utf-8")
+            before = active_path.read_bytes()
+            with self.assertRaises(CodecError):
+                SubmissionStore(active_path).get("active:0")
+            self.assertEqual(active_path.read_bytes(), before)
 
     def test_submission_store_reader_is_bounded_and_refuses_special_paths(self):
         from fleetkit.exec_client import CodecError, SubmissionStore
