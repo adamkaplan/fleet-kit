@@ -358,15 +358,35 @@ func TestJournalProcessHelper(t *testing.T) {
 			ExpectedRevision: 0, OperationAssignment: "assignment-1", OperationItem: "A",
 			ItemRevision: "revision-1", Role: "coder", RunningNumber: 1,
 			Cause: "check_failure", CheckOrRule: "checks", FailingTarget: "A", EvidenceDigest: "failure-1"}
-		_, _ = store.SaveOperationFailure(context.Background(), failure)
+		if _, err := store.SaveOperationFailure(context.Background(), failure); err != nil {
+			fmt.Printf("C3_SAVE_OPERATION_FAILURE_ERROR=%v\n", err)
+			t.Fatal(err)
+		}
+		fmt.Println("C3_CHILD_COMMITTED")
 	}
+}
+
+func childEnv(base []string, replacements map[string]string) []string {
+	env := make([]string, 0, len(base)+len(replacements))
+	for _, entry := range base {
+		key := strings.SplitN(entry, "=", 2)[0]
+		if _, replace := replacements[key]; !replace {
+			env = append(env, entry)
+		}
+	}
+	for key, value := range replacements {
+		env = append(env, key+"="+value)
+	}
+	return env
 }
 
 func crashChild(t *testing.T, store *Store, mode string) *exec.Cmd {
 	t.Helper()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestJournalProcessHelper$")
-	cmd.Env = append(os.Environ(), "GOVERNANCE_JOURNAL_CRASH_MODE="+mode,
-		"GOVERNANCE_TEST_DATABASE_URL="+store.dsn)
+	cmd.Env = childEnv(os.Environ(), map[string]string{
+		"GOVERNANCE_JOURNAL_CRASH_MODE": mode,
+		"GOVERNANCE_TEST_DATABASE_URL":  store.dsn,
+	})
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	return cmd
 }
@@ -429,48 +449,128 @@ func TestB3HardKillRestartRetainsExactlyOneWaitingEvent(t *testing.T) {
 	}
 }
 
+type c3ObservedChild struct {
+	cmd     *exec.Cmd
+	logPath string
+	log     *os.File
+	done    chan struct{}
+	err     error
+}
+
+func startC3ObservedChild(t *testing.T, store *Store) *c3ObservedChild {
+	t.Helper()
+	log, err := os.CreateTemp(t.TempDir(), "c3-child-*.log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := &c3ObservedChild{cmd: crashChild(t, store, "C3"), logPath: log.Name(), log: log, done: make(chan struct{})}
+	child.cmd.Stdout = log
+	child.cmd.Stderr = log
+	if err := child.cmd.Start(); err != nil {
+		_ = log.Close()
+		t.Fatal(err)
+	}
+	go func() {
+		child.err = child.cmd.Wait()
+		close(child.done)
+	}()
+	return child
+}
+
+func (c *c3ObservedChild) output(t *testing.T) string {
+	t.Helper()
+	out, err := os.ReadFile(c.logPath)
+	if err != nil {
+		t.Fatalf("read C3 child output: %v", err)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func (c *c3ObservedChild) stop(t *testing.T) {
+	t.Helper()
+	select {
+	case <-c.done:
+		_ = c.log.Close()
+		return
+	default:
+	}
+	if err := syscall.Kill(-c.cmd.Process.Pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+		t.Errorf("hard kill C3 journal process group: %v", err)
+	}
+	select {
+	case <-c.done:
+		_ = c.log.Close()
+	case <-time.After(5 * time.Second):
+		t.Errorf("C3 journal process group did not stop; output:\n%s", c.output(t))
+	}
+}
+
+func waitForC3CrashPoint(t *testing.T, store *Store, child *c3ObservedChild) (string, error) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	var lastQueryErr error
+	for {
+		pid, err := store.psql(context.Background(), `SELECT pid::text FROM pg_locks WHERE locktype='advisory' AND classid=0 AND objid=424242 AND granted AND pid<>pg_backend_pid() LIMIT 1`)
+		if err == nil && pid != "" {
+			fmt.Println("C3_CRASH_POINT_REACHED")
+			return pid, nil
+		}
+		lastQueryErr = err
+		select {
+		case <-child.done:
+			return "", fmt.Errorf("C3 child exited before crash point: %v; child stdout/stderr:\n%s", child.err, child.output(t))
+		case <-time.After(20 * time.Millisecond):
+		}
+		if time.Now().After(deadline) {
+			return "", fmt.Errorf("C3 process never reached the transaction crash point (last lock query: %v); child stdout/stderr:\n%s", lastQueryErr, child.output(t))
+		}
+	}
+}
+
+func installC3PauseTrigger(t *testing.T, store *Store) {
+	t.Helper()
+	if _, err := store.psql(context.Background(), `CREATE FUNCTION crash_c3_before_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock(424242); PERFORM pg_sleep(30); RETURN NEW; END $$; CREATE TRIGGER crash_c3_before_commit BEFORE INSERT ON governance_operation_failures FOR EACH ROW WHEN (NEW.event_id = 'event-c3') EXECUTE FUNCTION crash_c3_before_commit();`); err != nil {
+		t.Fatalf("install C3 crash trigger: %v", err)
+	}
+}
+
+func removeC3PauseTrigger(t *testing.T, store *Store) {
+	t.Helper()
+	if _, err := store.psql(context.Background(), `DROP TRIGGER crash_c3_before_commit ON governance_operation_failures; DROP FUNCTION crash_c3_before_commit();`); err != nil {
+		t.Fatalf("remove C3 crash control: %v", err)
+	}
+}
+
 func TestC3HardKillBetweenWriteAndCommitLeavesNoPartialPair(t *testing.T) {
 	store := postgresStore(t)
 	ctx := context.Background()
-	if _, err := store.psql(ctx, `CREATE FUNCTION crash_c3_before_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock(424242); PERFORM pg_sleep(30); RETURN NEW; END $$; CREATE TRIGGER crash_c3_before_commit BEFORE INSERT ON governance_operation_failures FOR EACH ROW WHEN (NEW.event_id = 'event-c3') EXECUTE FUNCTION crash_c3_before_commit();`); err != nil {
-		t.Fatalf("install crash trigger: %v", err)
-	}
-	cmd := crashChild(t, store, "C3")
-	if err := cmd.Start(); err != nil {
+	installC3PauseTrigger(t, store)
+	child := startC3ObservedChild(t, store)
+	defer child.stop(t)
+
+	backendPID, err := waitForC3CrashPoint(t, store, child)
+	if err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(10 * time.Second)
-	backendPID := ""
-	for {
-		pid, err := store.psql(ctx, `SELECT pid::text FROM pg_locks WHERE locktype='advisory' AND classid=0 AND objid=424242 AND granted LIMIT 1`)
-		if err == nil && pid != "" {
-			backendPID = pid
-			break
-		}
-		if time.Now().After(deadline) {
-			killProcessGroup(t, cmd)
-			t.Fatal("C3 process never reached the transaction crash point")
-		}
-		time.Sleep(20 * time.Millisecond)
+	// Terminate the exact PostgreSQL backend as well as the process group. This
+	// closes the possibility that a descendant psql can later finish the pair.
+	if terminated, err := store.psql(ctx, `SELECT pg_terminate_backend(`+backendPID+`)::text`); err != nil || terminated != "true" {
+		t.Fatalf("terminate C3 transaction backend: result=%q err=%v; child stdout/stderr:\n%s", terminated, err, child.output(t))
 	}
-	// The journal process is SIGKILLed at the control point. Also terminate the
-	// backend so a descendant psql cannot outlive its killed parent and commit.
-	if _, err := store.psql(ctx, `SELECT pg_terminate_backend(`+backendPID+`)`); err != nil {
-		killProcessGroup(t, cmd)
-		t.Fatalf("terminate C3 transaction backend: %v", err)
-	}
-	killProcessGroup(t, cmd)
+	child.stop(t)
+
 	partial, err := store.psql(ctx, `SELECT (SELECT count(*) FROM governance_operations WHERE event_id='event-c3') || '/' || (SELECT count(*) FROM governance_operation_failures WHERE event_id='event-c3')`)
 	if err != nil || partial != "0/0" {
-		t.Fatalf("partial C3 operation/failure rows=%q err=%v, want 0/0", partial, err)
+		t.Fatalf("C3 partial operation/failure rows=%q err=%v, want 0/0; child stdout/stderr:\n%s", partial, err, child.output(t))
 	}
-	if _, err := store.psql(ctx, `DROP TRIGGER crash_c3_before_commit ON governance_operation_failures; DROP FUNCTION crash_c3_before_commit();`); err != nil {
-		t.Fatalf("remove C3 crash control: %v", err)
-	}
+	fmt.Printf("C3_PARTIAL_PAIR=%s\n", partial)
+	removeC3PauseTrigger(t, store)
+
 	restarted, err := Open(ctx, store.dsn)
 	if err != nil {
 		t.Fatalf("restart C3 journal: %v", err)
 	}
+	defer restarted.Close()
 	failure := OperationFailure{EventID: "event-c3", StreamKey: "assignment-1/A/revision-1/coder",
 		ExpectedRevision: 0, OperationAssignment: "assignment-1", OperationItem: "A",
 		ItemRevision: "revision-1", Role: "coder", RunningNumber: 1,
@@ -481,10 +581,44 @@ func TestC3HardKillBetweenWriteAndCommitLeavesNoPartialPair(t *testing.T) {
 	if saved, err := restarted.SaveOperationFailure(ctx, failure); err != nil || !saved.Replay {
 		t.Fatalf("C3 replay after restart=%+v err=%v", saved, err)
 	}
-	count, err := restarted.CountOperationFailureRecords(ctx, failure.StreamKey)
-	if err != nil || count != 2 {
-		t.Fatalf("complete C3 operation/failure count=%d err=%v, want 2", count, err)
+	pair, err := restarted.psql(ctx, `SELECT (SELECT count(*) FROM governance_operations WHERE event_id='event-c3') || '/' || (SELECT count(*) FROM governance_operation_failures WHERE event_id='event-c3')`)
+	if err != nil || pair != "1/1" {
+		t.Fatalf("C3 restart operation/failure pair=%q err=%v, want 1/1", pair, err)
 	}
+	fmt.Printf("C3_RESTART_PAIR=%s\n", pair)
+}
+
+func TestC3CrashPointControls(t *testing.T) {
+	t.Run("child_save_error_is_propagated", func(t *testing.T) {
+		store := postgresStore(t)
+		if _, err := store.psql(context.Background(), `CREATE FUNCTION fail_c3_control() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'c3_control_save_error'; END $$; CREATE TRIGGER fail_c3_control BEFORE INSERT ON governance_operation_failures FOR EACH ROW WHEN (NEW.event_id = 'event-c3') EXECUTE FUNCTION fail_c3_control();`); err != nil {
+			t.Fatalf("install C3 child-error control: %v", err)
+		}
+		child := startC3ObservedChild(t, store)
+		defer child.stop(t)
+		if _, err := waitForC3CrashPoint(t, store, child); err == nil {
+			t.Fatal("C3 child-error control unexpectedly reached crash point")
+		} else if out := child.output(t); !strings.Contains(err.Error(), "C3 child exited before crash point") || !strings.Contains(out, "C3_SAVE_OPERATION_FAILURE_ERROR=") || !strings.Contains(out, "c3_control_save_error") {
+			t.Fatalf("C3 child-error control did not surface SaveOperationFailure: %v; output:\n%s", err, out)
+		}
+		fmt.Println("C3_CHILD_ERROR_CONTROL=PASS")
+	})
+
+	t.Run("trigger_miss_is_rejected", func(t *testing.T) {
+		store := postgresStore(t)
+		child := startC3ObservedChild(t, store)
+		defer child.stop(t)
+		if _, err := waitForC3CrashPoint(t, store, child); err == nil {
+			t.Fatal("C3 trigger-miss control unexpectedly reached crash point")
+		} else if out := child.output(t); !strings.Contains(err.Error(), "C3 child exited before crash point") || !strings.Contains(out, "C3_CHILD_COMMITTED") {
+			t.Fatalf("C3 trigger-miss control did not anchor the missed pause: %v; output:\n%s", err, out)
+		}
+		pair, err := store.psql(context.Background(), `SELECT (SELECT count(*) FROM governance_operations WHERE event_id='event-c3') || '/' || (SELECT count(*) FROM governance_operation_failures WHERE event_id='event-c3')`)
+		if err != nil || pair != "1/1" {
+			t.Fatalf("C3 trigger-miss committed pair=%q err=%v, want 1/1", pair, err)
+		}
+		fmt.Println("C3_TRIGGER_MISS_CONTROL=PASS")
+	})
 }
 
 func TestEventRevisionAndOpenDutyAreAtomic(t *testing.T) {
