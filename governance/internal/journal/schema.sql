@@ -111,6 +111,9 @@ CREATE INDEX IF NOT EXISTS governance_caretaker_replacements_key_order
   ON governance_caretaker_replacements(registry_key);
 CREATE INDEX IF NOT EXISTS governance_caretaker_runtimes_key_order
   ON governance_caretaker_runtimes(registration_id);
+CREATE TABLE IF NOT EXISTS governance_schema_migrations (
+  version text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
 
 -- Step-2 Rule B.  The stream key is deliberately the exact initiative plus source, so one
 -- stopped stream cannot freeze unrelated event sources in the same initiative.

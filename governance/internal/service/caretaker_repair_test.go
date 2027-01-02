@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -63,6 +64,27 @@ func TestCaretakerServiceBindsActorCommitsThenReplaysAndAdvancesProgress(t *test
 	}
 
 	req.ActorOperationID = operation
+	_, overlapRevision, err := store.CaretakerRegistrySnapshotForNamespace(ctx, namespace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	overlap := journal.LiveCaretaker{Role: req.Role, Identity: identity, InitiativeID: req.InitiativeID, ItemKey: req.ItemKey, PlanDigest: req.PlanDigest, OperationID: req.OperationID, GraphRevision: req.GraphRevision, ApprovedAreas: req.ApprovedAreas, Charter: req.Charter, PermissionID: req.PermissionID, GrantVersion: req.GrantVersion, ServiceID: service.ServiceID, ServiceRegistrationID: service.RegistrationID, HolderID: service.HolderID, Endpoint: service.Endpoint, Repository: service.Repository, LandingDestination: service.LandingDestination, QueueName: service.QueueName, BlobNamespace: service.BlobNamespace, SupervisorID: service.SupervisorID, CharterID: service.CharterID, EpicID: service.EpicID, ChildLanding: service.ChildLanding, RegistrationID: "overlap-runtime", Generation: 1, Status: "live", RequestKey: "overlap-request"}
+	svc.afterRegistrySnapshot = func() {
+		if saveErr := store.SaveCaretakerLaunchEffect(ctx, overlap, "overlap-digest", "overlap-lock", overlapRevision, permission, lease, service, claim); saveErr != nil {
+			t.Errorf("commit overlap: %v", saveErr)
+		}
+	}
+	if out, err := svc.Launch(ctx, req); err == nil || out != (kernel.CaretakerLaunchResult{}) {
+		t.Fatalf("stale registry launch out=%+v err=%v", out, err)
+	}
+	svc.afterRegistrySnapshot = nil
+	rows, err := store.CaretakerRegistryForNamespace(ctx, namespace)
+	if err != nil || len(rows) != 1 || rows[0].RegistrationID != overlap.RegistrationID {
+		t.Fatalf("overlap registry=%+v err=%v", rows, err)
+	}
+	if out, err := exec.Command("psql", dsn, "-v", "ON_ERROR_STOP=1", "-At", "-c", fmt.Sprintf("DELETE FROM governance_caretaker_registry WHERE request_key=%s; DELETE FROM governance_caretaker_runtimes WHERE request_key=%s", sqlLiteral(overlap.RequestKey), sqlLiteral(overlap.RequestKey))).CombinedOutput(); err != nil {
+		t.Fatalf("remove overlap fixture: %v: %s", err, out)
+	}
 	launched, err := svc.Launch(ctx, req)
 	if err != nil || launched.Decision != "launched" {
 		t.Fatalf("launch out=%+v err=%v", launched, err)
@@ -112,7 +134,7 @@ func TestCaretakerServiceBindsActorCommitsThenReplaysAndAdvancesProgress(t *test
 	if err != nil || replacement.Decision != "spawn" {
 		t.Fatalf("replacement out=%+v err=%v", replacement, err)
 	}
-	rows, err := store.CaretakerRegistryForNamespace(ctx, namespace)
+	rows, err = store.CaretakerRegistryForNamespace(ctx, namespace)
 	if err != nil || len(rows) != 2 {
 		t.Fatalf("replacement registry rows=%+v err=%v", rows, err)
 	}
@@ -146,6 +168,67 @@ func TestCaretakerServiceBindsActorCommitsThenReplaysAndAdvancesProgress(t *test
 	progressReplay, err := svc.ApplyInitiativeProgress(ctx, progressReq)
 	if err != nil || progressReplay.Decision != "replayed" {
 		t.Fatalf("progress replay out=%+v err=%v", progressReplay, err)
+	}
+}
+
+func TestCaretakerRuntimeCollisionRetriesOnlyInsideTrustedNamespace(t *testing.T) {
+	ctx := context.Background()
+	dsn := processEnv(t, "GOVERNANCE_TEST_DATABASE_URL")
+	store, err := journal.Open(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kernelPath := processEnv(t, "GOVERNANCE_TEST_KERNEL")
+	client, err := kernel.NewClient(kernelPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	suffix := fmt.Sprint(time.Now().UnixNano())
+	namespaceA, namespaceB := "runtime-allocation-a-"+suffix, "runtime-allocation-b-"+suffix
+	svc, err := NewCaretakerService(client, store, namespaceA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidate := func(fill byte) string {
+		value := make([]byte, 16)
+		for i := range value {
+			value[i] = fill
+		}
+		return "caretaker-" + hex.EncodeToString(value)
+	}
+	seedRuntime := func(namespace, registration string) {
+		identity := journal.CaretakerIdentity{Tenant: "tenant", Environment: "production", Repo: "repo", Namespace: namespace}
+		request := "request-" + namespace
+		key := caretakerSeedNamespaceKey(namespace, registration)
+		scope := caretakerSeedScope(namespace, identity)
+		live := journal.LiveCaretaker{Role: "caretaker", Identity: identity, InitiativeID: "initiative", ItemKey: "item", PlanDigest: "plan", OperationID: "operation", GraphRevision: 1, ApprovedAreas: []string{"area"}, Charter: journal.CaretakerCharter{Objective: "objective", KeyResults: []string{"result"}, Readable: true}, PermissionID: "permission", GrantVersion: 1, ServiceID: "service", ServiceRegistrationID: "service-runtime", HolderID: "holder", Endpoint: "endpoint", Repository: "repo", LandingDestination: "landing", QueueName: "queue", BlobNamespace: "blob", SupervisorID: "supervisor", CharterID: "charter", EpicID: "epic", ChildLanding: "child", RegistrationID: registration, Generation: 1, Status: "live", RequestKey: request}
+		raw, err := json.Marshal(live)
+		if err != nil {
+			t.Fatal(err)
+		}
+		registryKey := scope + fmt.Sprintf("%d:%s", len(request), request)
+		stmt := fmt.Sprintf("INSERT INTO governance_caretaker_runtimes(registration_id,request_key,scope_key,content_digest) VALUES (%s,%s,%s,%s); INSERT INTO governance_caretaker_registry(registry_key,request_key,registration_id,record) VALUES (%s,%s,%s,%s::jsonb)", sqlLiteral(key), sqlLiteral(request), sqlLiteral(scope), sqlLiteral("digest-"+namespace), sqlLiteral(registryKey), sqlLiteral(request), sqlLiteral(key), sqlLiteral(string(raw)))
+		if out, err := exec.Command("psql", dsn, "-v", "ON_ERROR_STOP=1", "-At", "-c", stmt).CombinedOutput(); err != nil {
+			t.Fatalf("seed runtime: %v: %s", err, out)
+		}
+	}
+	seedRuntime(namespaceA, candidate(1))
+	seedRuntime(namespaceB, candidate(2))
+	fills := []byte{1, 2, 3}
+	svc.random = func(dst []byte) (int, error) {
+		if len(fills) == 0 {
+			t.Fatal("allocator repeated collided candidates without progress")
+		}
+		for i := range dst {
+			dst[i] = fills[0]
+		}
+		fills = fills[1:]
+		return len(dst), nil
+	}
+	got, err := svc.newFreshRuntimeID(ctx, "not-a-runtime")
+	if err != nil || got != candidate(2) || len(fills) != 1 {
+		t.Fatalf("allocated=%q remaining=%d err=%v", got, len(fills), err)
 	}
 }
 

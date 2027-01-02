@@ -14,6 +14,7 @@ type caretakerFixture struct {
 	permission SavedCaretakerPermission
 	lease      SavedCaretakerLease
 	service    CaretakerServiceIsolation
+	claim      Claim
 }
 
 func newCaretakerFixture(t *testing.T, store *Store, namespace, suffix string) caretakerFixture {
@@ -25,6 +26,7 @@ func newCaretakerFixture(t *testing.T, store *Store, namespace, suffix string) c
 		permission: SavedCaretakerPermission{Readable: true, Present: true, PermissionID: "permission-" + suffix, State: "active", InitiativeID: "initiative-" + suffix, ItemKey: "item-" + suffix, PlanDigest: "plan", OperationID: "operation", GraphRevision: 1, GrantVersion: 1, Identity: identity, ExpiresEpochS: future, ApprovedAreas: []string{"area"}, AllowedEndpoints: []string{"endpoint"}, AllowedRepos: []string{"repo"}, AllowedLandingDestinations: []string{"landing"}, AllowedQueues: []string{"queue"}, AllowedBlobs: []string{"blob"}, AllowedSupervisors: []string{"supervisor"}, AllowedCharters: []string{"charter"}, AllowedEpics: []string{"epic"}, AllowedChildLandings: []string{"child"}},
 		lease:      SavedCaretakerLease{Readable: true, Present: true, Identity: identity, HolderID: "holder-" + suffix, HolderGeneration: 1, ExpiresEpochS: future, ServiceRegistrationID: "service-registration-" + suffix},
 		service:    CaretakerServiceIsolation{Identity: identity, ServiceID: "service-" + suffix, HolderID: "holder-" + suffix, HolderGeneration: 1, Endpoint: "endpoint", Repository: "repo", LandingDestination: "landing", QueueName: "queue", BlobNamespace: "blob", SupervisorID: "supervisor", CharterID: "charter", EpicID: "epic", ChildLanding: "child", RegistrationID: "service-registration-" + suffix},
+		claim:      Claim{ItemKey: "item-" + suffix, ItemID: "item-id", PlanDigest: "plan", GraphRevision: 1, HolderID: "holder-" + suffix, HolderGen: 1, OperationID: "operation", ResolvedBase: `{}`},
 	}
 	ctx := context.Background()
 	if err := store.saveCaretakerPermission(ctx, f.permission); err != nil {
@@ -35,6 +37,9 @@ func newCaretakerFixture(t *testing.T, store *Store, namespace, suffix string) c
 	}
 	if err := store.saveCaretakerService(ctx, f.service); err != nil {
 		t.Fatalf("save service: %v", err)
+	}
+	if _, err := store.SaveClaim(ctx, f.claim); err != nil {
+		t.Fatalf("save claim: %v", err)
 	}
 	return f
 }
@@ -50,7 +55,7 @@ func saveCaretakerLaunchFixture(t *testing.T, store *Store, f caretakerFixture, 
 		t.Fatal(err)
 	}
 	live := f.live(request, registration)
-	if err := store.SaveCaretakerLaunchEffect(context.Background(), live, "digest-"+request, "narrow-lock-"+request, revision, f.permission, f.lease, f.service); err != nil {
+	if err := store.SaveCaretakerLaunchEffect(context.Background(), live, "digest-"+request, "narrow-lock-"+request, revision, f.permission, f.lease, f.service, f.claim); err != nil {
 		t.Fatal(err)
 	}
 	return live
@@ -122,7 +127,7 @@ func TestCaretakerIdentityWideCASSerializesDisjointRequestKeys(t *testing.T) {
 			<-start
 			request := fmt.Sprintf("request-%d", i)
 			live := f.live(request, fmt.Sprintf("registration-%d", i))
-			results <- store.SaveCaretakerLaunchEffect(context.Background(), live, "digest-"+request, "different-supplied-lock-"+request, revision, f.permission, f.lease, f.service)
+			results <- store.SaveCaretakerLaunchEffect(context.Background(), live, "digest-"+request, "different-supplied-lock-"+request, revision, f.permission, f.lease, f.service, f.claim)
 		}(i)
 	}
 	close(start)
@@ -149,13 +154,19 @@ func TestCaretakerIdentityWideCASSerializesDisjointRequestKeys(t *testing.T) {
 	fresh.InitiativeID = "different-initiative"
 	fresh.ItemKey = "different-item"
 	fresh.OperationID = "different-operation"
-	if err := store.SaveCaretakerLaunchEffect(context.Background(), fresh, "fresh-digest", "different-lock", freshRevision, f.permission, f.lease, f.service); err != nil {
+	freshClaim := f.claim
+	freshClaim.ItemKey = fresh.ItemKey
+	freshClaim.OperationID = fresh.OperationID
+	if _, err := store.SaveClaim(context.Background(), freshClaim); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveCaretakerLaunchEffect(context.Background(), fresh, "fresh-digest", "different-lock", freshRevision, f.permission, f.lease, f.service, freshClaim); err != nil {
 		t.Fatalf("fresh retry: %v", err)
 	}
 }
 
 func TestCaretakerCommitCASRejectsChangedAuthority(t *testing.T) {
-	for _, changed := range []string{"permission", "lease", "service"} {
+	for _, changed := range []string{"permission", "lease", "service", "claim"} {
 		t.Run(changed, func(t *testing.T) {
 			store := postgresStore(t)
 			f := newCaretakerFixture(t, store, "namespace-"+changed, changed)
@@ -182,8 +193,15 @@ func TestCaretakerCommitCASRejectsChangedAuthority(t *testing.T) {
 				if err := store.saveCaretakerService(context.Background(), next); err != nil {
 					t.Fatal(err)
 				}
+			case "claim":
+				next := f.claim
+				next.HolderID = "replacement-holder"
+				next.HolderGen++
+				if _, err := store.SaveClaim(context.Background(), next); err != nil {
+					t.Fatal(err)
+				}
 			}
-			if err := store.SaveCaretakerLaunchEffect(context.Background(), live, "digest", "lock", revision, f.permission, f.lease, f.service); !errors.Is(err, ErrCaretakerFactConflict) {
+			if err := store.SaveCaretakerLaunchEffect(context.Background(), live, "digest", "lock", revision, f.permission, f.lease, f.service, f.claim); !errors.Is(err, ErrCaretakerFactConflict) {
 				t.Fatalf("stale %s save error=%v", changed, err)
 			}
 			registry, _, err := store.CaretakerRegistrySnapshotForNamespace(context.Background(), f.identity.Namespace)
@@ -238,7 +256,7 @@ func TestCaretakerCommitUsesDatabaseExpiryFence(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if err := store.SaveCaretakerLaunchEffect(context.Background(), live, "expiry-digest", "expiry-lock", revision, f.permission, f.lease, f.service); !errors.Is(err, ErrCaretakerFactConflict) {
+			if err := store.SaveCaretakerLaunchEffect(context.Background(), live, "expiry-digest", "expiry-lock", revision, f.permission, f.lease, f.service, f.claim); !errors.Is(err, ErrCaretakerFactConflict) {
 				t.Fatalf("expired %s error=%v", authority, err)
 			}
 			registry, _, err := store.CaretakerRegistrySnapshotForNamespace(context.Background(), f.identity.Namespace)
@@ -246,6 +264,83 @@ func TestCaretakerCommitUsesDatabaseExpiryFence(t *testing.T) {
 				t.Fatalf("expired save registry=%v err=%v", registry, err)
 			}
 		})
+	}
+}
+
+func TestCaretakerReplacementGenerationAndClaimCASAreExact(t *testing.T) {
+	store := postgresStore(t)
+	f := newCaretakerFixture(t, store, "namespace-generation-claim", "generation-claim")
+	predecessor := saveCaretakerLaunchFixture(t, store, f, "generation-launch", "generation-predecessor")
+	event := SavedCaretakerReplacementEvent{Identity: f.identity, RegistrationID: predecessor.RegistrationID, Generation: 1, Enabled: true, HealthAction: "surface_dead", ReplacementTrigger: true, Reconciled: true, RequestKey: "generation-replacement", SourceEvent: "generation-source"}
+	if err := store.saveCaretakerReplacementEvent(context.Background(), event); err != nil {
+		t.Fatal(err)
+	}
+	_, revision, err := store.CaretakerRegistrySnapshotForNamespace(context.Background(), f.identity.Namespace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := CaretakerReplacementRecord{RequestKey: event.RequestKey, SourceEvent: event.SourceEvent, CurrentGeneration: 1, SuccessorGeneration: 2, Identity: f.identity, InitiativeID: predecessor.InitiativeID, ItemKey: predecessor.ItemKey, PlanDigest: predecessor.PlanDigest, OperationID: predecessor.OperationID, GraphRevision: predecessor.GraphRevision, CharterKey: predecessor.CharterID, ApprovedAreas: predecessor.ApprovedAreas, PermissionID: predecessor.PermissionID, GrantVersion: predecessor.GrantVersion, ServiceID: predecessor.ServiceID, ServiceRegistrationID: predecessor.ServiceRegistrationID, HolderID: predecessor.HolderID, Endpoint: predecessor.Endpoint, Repository: predecessor.Repository, LandingDestination: predecessor.LandingDestination, QueueName: predecessor.QueueName, BlobNamespace: predecessor.BlobNamespace, SupervisorID: predecessor.SupervisorID, CharterID: predecessor.CharterID, EpicID: predecessor.EpicID, ChildLanding: predecessor.ChildLanding, RegistrationID: "generation-successor", ReplacementCount: 1}
+	successor := predecessor
+	successor.RegistrationID = base.RegistrationID
+	successor.Generation = base.SuccessorGeneration
+	successor.RequestKey = base.RequestKey
+	wrongRegistration := predecessor
+	wrongRegistration.RegistrationID = base.RegistrationID
+	variants := []struct {
+		modifyReplacement func(*CaretakerReplacementRecord)
+		modifySuccessor   func(*LiveCaretaker)
+		predecessor       LiveCaretaker
+	}{
+		{func(v *CaretakerReplacementRecord) { v.SuccessorGeneration = 3 }, func(v *LiveCaretaker) { v.Generation = 3 }, predecessor},
+		{func(v *CaretakerReplacementRecord) { v.CurrentGeneration = 0; v.SuccessorGeneration = 1 }, func(v *LiveCaretaker) { v.Generation = 1 }, predecessor},
+		{func(*CaretakerReplacementRecord) {}, func(*LiveCaretaker) {}, wrongRegistration},
+	}
+	for i, variant := range variants {
+		replacement, live := base, successor
+		variant.modifyReplacement(&replacement)
+		variant.modifySuccessor(&live)
+		if err := store.SaveCaretakerReplacementEffectExact(context.Background(), replacement, variant.predecessor, "generation-digest", "generation-lock", revision, live, f.permission, f.lease, f.service, event, f.claim); !errors.Is(err, ErrCaretakerFactConflict) {
+			t.Fatalf("variant %d error=%v", i, err)
+		}
+	}
+	changedClaim := f.claim
+	changedClaim.HolderID = "holder-taken"
+	changedClaim.HolderGen++
+	if _, err := store.SaveClaim(context.Background(), changedClaim); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveCaretakerReplacementEffectExact(context.Background(), base, predecessor, "generation-digest", "generation-lock", revision, successor, f.permission, f.lease, f.service, event, f.claim); !errors.Is(err, ErrCaretakerFactConflict) {
+		t.Fatalf("stale claim error=%v", err)
+	}
+	registry, _, err := store.CaretakerRegistrySnapshotForNamespace(context.Background(), f.identity.Namespace)
+	if err != nil || len(registry) != 1 || registry[0].RegistrationID != predecessor.RegistrationID {
+		t.Fatalf("stale replacement wrote registry=%+v err=%v", registry, err)
+	}
+}
+
+func TestCaretakerReplacementExactReplayIsIdempotent(t *testing.T) {
+	store := postgresStore(t)
+	f := newCaretakerFixture(t, store, "namespace-replay-replacement", "replay-replacement")
+	predecessor := saveCaretakerLaunchFixture(t, store, f, "replay-launch", "replay-predecessor")
+	event := SavedCaretakerReplacementEvent{Identity: f.identity, RegistrationID: predecessor.RegistrationID, Generation: 1, Enabled: true, HealthAction: "surface_dead", ReplacementTrigger: true, Reconciled: true, RequestKey: "replay-replacement", SourceEvent: "replay-source"}
+	if err := store.saveCaretakerReplacementEvent(context.Background(), event); err != nil {
+		t.Fatal(err)
+	}
+	_, revision, err := store.CaretakerRegistrySnapshotForNamespace(context.Background(), f.identity.Namespace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacement := CaretakerReplacementRecord{RequestKey: event.RequestKey, SourceEvent: event.SourceEvent, CurrentGeneration: 1, SuccessorGeneration: 2, Identity: f.identity, InitiativeID: predecessor.InitiativeID, ItemKey: predecessor.ItemKey, PlanDigest: predecessor.PlanDigest, OperationID: predecessor.OperationID, GraphRevision: predecessor.GraphRevision, CharterKey: predecessor.CharterID, ApprovedAreas: predecessor.ApprovedAreas, PermissionID: predecessor.PermissionID, GrantVersion: predecessor.GrantVersion, ServiceID: predecessor.ServiceID, ServiceRegistrationID: predecessor.ServiceRegistrationID, HolderID: predecessor.HolderID, Endpoint: predecessor.Endpoint, Repository: predecessor.Repository, LandingDestination: predecessor.LandingDestination, QueueName: predecessor.QueueName, BlobNamespace: predecessor.BlobNamespace, SupervisorID: predecessor.SupervisorID, CharterID: predecessor.CharterID, EpicID: predecessor.EpicID, ChildLanding: predecessor.ChildLanding, RegistrationID: "replay-successor", ReplacementCount: 1}
+	successor := predecessor
+	successor.RegistrationID, successor.Generation, successor.RequestKey = replacement.RegistrationID, 2, event.RequestKey
+	for i := 0; i < 2; i++ {
+		if err := store.SaveCaretakerReplacementEffectExact(context.Background(), replacement, predecessor, "replay-digest", "replay-lock", revision, successor, f.permission, f.lease, f.service, event, f.claim); err != nil {
+			t.Fatalf("save %d: %v", i, err)
+		}
+	}
+	registry, _, err := store.CaretakerRegistrySnapshotForNamespace(context.Background(), f.identity.Namespace)
+	if err != nil || len(registry) != 2 {
+		t.Fatalf("registry=%+v err=%v", registry, err)
 	}
 }
 
@@ -271,7 +366,7 @@ func TestCaretakerReplacementDoubleCommitHasOneSuccessorAndRetirement(t *testing
 	for i := 0; i < 2; i++ {
 		go func() {
 			<-start
-			results <- store.SaveCaretakerReplacementEffectExact(context.Background(), replacement, predecessor.RegistrationID, "replacement-digest", "supplied-lock", revision, successor, f.permission, f.lease, f.service, event)
+			results <- store.SaveCaretakerReplacementEffectExact(context.Background(), replacement, predecessor, "replacement-digest", "supplied-lock", revision, successor, f.permission, f.lease, f.service, event, f.claim)
 		}()
 	}
 	close(start)

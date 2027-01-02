@@ -595,11 +595,11 @@ func (s *Store) caretakerRegistryRevision(ctx context.Context, namespace string)
 // SaveCaretakerLaunchEffect commits the allocated runtime and exact allowing
 // registry answer in one transaction. It is the only production launch save:
 // a failed transaction can never leave an allocated authoritative runtime.
-func (s *Store) SaveCaretakerLaunchEffect(ctx context.Context, v LiveCaretaker, contentDigest, scopeLock, registryRevision string, permission SavedCaretakerPermission, lease SavedCaretakerLease, service CaretakerServiceIsolation) error {
+func (s *Store) SaveCaretakerLaunchEffect(ctx context.Context, v LiveCaretaker, contentDigest, scopeLock, registryRevision string, permission SavedCaretakerPermission, lease SavedCaretakerLease, service CaretakerServiceIsolation, claim Claim) error {
 	if v.RegistrationID == "" || v.RequestKey == "" || contentDigest == "" || scopeLock == "" || registryRevision == "" || v.Identity.Namespace == "" {
 		return errors.New("caretaker launch effect is incomplete")
 	}
-	if permission.Identity != v.Identity || lease.Identity != v.Identity || service.Identity != v.Identity || v.PermissionID != permission.PermissionID || v.GrantVersion != permission.GrantVersion || v.ServiceID != service.ServiceID || v.ServiceRegistrationID != service.RegistrationID || v.HolderID != service.HolderID || v.Endpoint != service.Endpoint || v.Repository != service.Repository || v.LandingDestination != service.LandingDestination || v.QueueName != service.QueueName || v.BlobNamespace != service.BlobNamespace || v.SupervisorID != service.SupervisorID || v.CharterID != service.CharterID || v.EpicID != service.EpicID || v.ChildLanding != service.ChildLanding || lease.Present && (lease.HolderID != service.HolderID || lease.HolderGeneration != service.HolderGeneration || lease.ServiceRegistrationID != service.RegistrationID) {
+	if claim.ItemKey != v.ItemKey || claim.PlanDigest != v.PlanDigest || claim.GraphRevision != v.GraphRevision || claim.OperationID != v.OperationID || claim.HolderID != service.HolderID || claim.HolderGen != service.HolderGeneration || permission.Identity != v.Identity || lease.Identity != v.Identity || service.Identity != v.Identity || v.PermissionID != permission.PermissionID || v.GrantVersion != permission.GrantVersion || v.ServiceID != service.ServiceID || v.ServiceRegistrationID != service.RegistrationID || v.HolderID != service.HolderID || v.Endpoint != service.Endpoint || v.Repository != service.Repository || v.LandingDestination != service.LandingDestination || v.QueueName != service.QueueName || v.BlobNamespace != service.BlobNamespace || v.SupervisorID != service.SupervisorID || v.CharterID != service.CharterID || v.EpicID != service.EpicID || v.ChildLanding != service.ChildLanding || lease.Present && (lease.HolderID != service.HolderID || lease.HolderGeneration != service.HolderGeneration || lease.ServiceRegistrationID != service.RegistrationID) {
 		return ErrCaretakerFactConflict
 	}
 	raw, err := exactCaretakerJSON(v)
@@ -640,6 +640,7 @@ func (s *Store) SaveCaretakerLaunchEffect(ctx context.Context, v LiveCaretaker, 
 		leaseExpiry = q(strconv.FormatInt(lease.ExpiresEpochS, 10)) + `::bigint > extract(epoch from clock_timestamp())::bigint`
 	}
 	serviceSnapshot := `EXISTS (SELECT 1 FROM governance_caretaker_services WHERE service_id=` + q(serviceKey) + ` AND record=` + q(serviceRaw) + `::jsonb)`
+	claimSnapshot := `EXISTS (SELECT 1 FROM governance_claims WHERE item_key=` + q(claim.ItemKey) + ` AND item_id=` + q(claim.ItemID) + ` AND plan_digest=` + q(claim.PlanDigest) + ` AND graph_revision=` + strconv.FormatInt(claim.GraphRevision, 10) + ` AND holder_id=` + q(claim.HolderID) + ` AND holder_gen=` + strconv.FormatInt(claim.HolderGen, 10) + ` AND operation_id=` + q(claim.OperationID) + ` AND resolved_base=` + q(claim.ResolvedBase) + `)`
 	key := caretakerTenantRequestKey(v.Identity, v.RequestKey)
 	prefix := fmt.Sprintf("%d:%s", len(v.Identity.Namespace), v.Identity.Namespace)
 	databaseID, err := caretakerNamespaceKey(v.Identity.Namespace, v.RegistrationID)
@@ -651,12 +652,14 @@ SELECT pg_advisory_xact_lock(hashtextextended(%s,0));
 SELECT pg_advisory_xact_lock(hashtextextended(%s,0));
 SELECT pg_advisory_xact_lock(hashtextextended(%s,0));
 SELECT pg_advisory_xact_lock(hashtextextended(%s,0));
+SELECT pg_advisory_xact_lock(hashtextextended(%s,0));
 DO $snapshot$ BEGIN
  PERFORM 1 FROM governance_caretaker_registry WHERE left(registry_key,length(%s))=%s FOR UPDATE;
  PERFORM 1 FROM governance_caretaker_permissions WHERE permission_id=%s FOR UPDATE;
  PERFORM 1 FROM governance_caretaker_leases WHERE scope_key=%s FOR UPDATE;
  PERFORM 1 FROM governance_caretaker_services WHERE service_id=%s FOR UPDATE;
- IF (SELECT md5(COALESCE(string_agg(record::text,E'\n' ORDER BY registry_key),'')) FROM governance_caretaker_registry WHERE left(registry_key,length(%s))=%s) <> %s OR NOT (%s) OR NOT (%s) OR NOT (%s) OR NOT (%s) OR NOT (%s) THEN RAISE EXCEPTION 'saved caretaker registry conflict'; END IF;
+ PERFORM 1 FROM governance_claims WHERE item_key=%s FOR UPDATE;
+ IF (SELECT md5(COALESCE(string_agg(record::text,E'\n' ORDER BY registry_key),'')) FROM governance_caretaker_registry WHERE left(registry_key,length(%s))=%s) <> %s OR NOT (%s) OR NOT (%s) OR NOT (%s) OR NOT (%s) OR NOT (%s) OR NOT (%s) THEN RAISE EXCEPTION 'saved caretaker registry conflict'; END IF;
 END $snapshot$;
 INSERT INTO governance_caretaker_runtimes(registration_id,request_key,scope_key,content_digest) VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING;
 INSERT INTO governance_caretaker_registry(registry_key,request_key,registration_id,record) VALUES (%s,%s,%s,%s::jsonb) ON CONFLICT DO NOTHING;
@@ -664,7 +667,7 @@ DO $check$ BEGIN
  IF NOT EXISTS (SELECT 1 FROM governance_caretaker_runtimes WHERE registration_id=%s AND request_key=%s AND scope_key=%s AND content_digest=%s)
     OR NOT EXISTS (SELECT 1 FROM governance_caretaker_registry WHERE registry_key=%s AND registration_id=%s AND record=%s::jsonb) THEN RAISE EXCEPTION 'saved caretaker launch conflict'; END IF;
 END $check$;
-COMMIT;`, q("caretaker-scope:"+scope), q("caretaker-permission:"+permissionKey), q("caretaker-service:"+serviceKey), q(scopeLock), q(prefix), q(prefix), q(permissionKey), q(scope), q(serviceKey), q(prefix), q(prefix), q(registryRevision), permissionSnapshot, leaseSnapshot, serviceSnapshot, permissionExpiry, leaseExpiry, q(databaseID), q(v.RequestKey), q(scope), q(contentDigest), q(key), q(v.RequestKey), q(databaseID), q(raw), q(databaseID), q(v.RequestKey), q(scope), q(contentDigest), q(key), q(databaseID), q(raw))
+COMMIT;`, q("caretaker-scope:"+scope), q("caretaker-permission:"+permissionKey), q("caretaker-service:"+serviceKey), q(scopeLock), q("caretaker-claim:"+claim.ItemKey), q(prefix), q(prefix), q(permissionKey), q(scope), q(serviceKey), q(claim.ItemKey), q(prefix), q(prefix), q(registryRevision), permissionSnapshot, leaseSnapshot, serviceSnapshot, permissionExpiry, leaseExpiry, claimSnapshot, q(databaseID), q(v.RequestKey), q(scope), q(contentDigest), q(key), q(v.RequestKey), q(databaseID), q(raw), q(databaseID), q(v.RequestKey), q(scope), q(contentDigest), q(key), q(databaseID), q(raw))
 	_, err = s.psql(ctx, statements)
 	if err != nil {
 		if strings.Contains(err.Error(), "saved caretaker launch conflict") || strings.Contains(err.Error(), "saved caretaker registry conflict") || strings.Contains(err.Error(), "could not serialize") {
@@ -795,12 +798,22 @@ func (s *Store) CaretakerReplacementCount(ctx context.Context, identity Caretake
 	return strconv.ParseInt(out, 10, 64)
 }
 
-func (s *Store) SaveCaretakerReplacementEffectExact(ctx context.Context, replacement CaretakerReplacementRecord, predecessorRegistration, runtimeDigest, scopeLock, registryRevision string, successor LiveCaretaker, permission SavedCaretakerPermission, lease SavedCaretakerLease, service CaretakerServiceIsolation, event SavedCaretakerReplacementEvent) error {
+func (s *Store) SaveCaretakerReplacementEffectExact(ctx context.Context, replacement CaretakerReplacementRecord, predecessor LiveCaretaker, runtimeDigest, scopeLock, registryRevision string, successor LiveCaretaker, permission SavedCaretakerPermission, lease SavedCaretakerLease, service CaretakerServiceIsolation, event SavedCaretakerReplacementEvent, claim Claim) error {
+	predecessorRegistration := predecessor.RegistrationID
 	if predecessorRegistration == "" || scopeLock == "" || runtimeDigest == "" || registryRevision == "" || replacement.Identity.Namespace == "" {
 		return errors.New("caretaker replacement effect is incomplete")
 	}
-	if successor.Generation != replacement.SuccessorGeneration || successor.RegistrationID != replacement.RegistrationID || successor.Identity != replacement.Identity || successor.RequestKey != replacement.RequestKey || successor.Status != "live" || successor.InitiativeID != replacement.InitiativeID || successor.ItemKey != replacement.ItemKey || successor.PlanDigest != replacement.PlanDigest || successor.OperationID != replacement.OperationID || successor.GraphRevision != replacement.GraphRevision || !reflect.DeepEqual(successor.ApprovedAreas, replacement.ApprovedAreas) || successor.PermissionID != replacement.PermissionID || successor.GrantVersion != replacement.GrantVersion || successor.CharterID != replacement.CharterKey || successor.ServiceID != replacement.ServiceID || successor.ServiceRegistrationID != replacement.ServiceRegistrationID || successor.HolderID != replacement.HolderID || successor.Endpoint != replacement.Endpoint || successor.Repository != replacement.Repository || successor.LandingDestination != replacement.LandingDestination || successor.QueueName != replacement.QueueName || successor.BlobNamespace != replacement.BlobNamespace || successor.SupervisorID != replacement.SupervisorID || successor.CharterID != replacement.CharterID || successor.EpicID != replacement.EpicID || successor.ChildLanding != replacement.ChildLanding || permission.Identity != replacement.Identity || permission.PermissionID != replacement.PermissionID || permission.GrantVersion != replacement.GrantVersion || lease.Identity != replacement.Identity || service.Identity != replacement.Identity || event.Identity != replacement.Identity || event.RegistrationID != predecessorRegistration || event.Generation != replacement.CurrentGeneration || event.RequestKey != replacement.RequestKey || event.SourceEvent != replacement.SourceEvent || service.ServiceID != replacement.ServiceID || service.RegistrationID != replacement.ServiceRegistrationID || service.HolderID != replacement.HolderID || service.Endpoint != replacement.Endpoint || service.Repository != replacement.Repository || service.LandingDestination != replacement.LandingDestination || service.QueueName != replacement.QueueName || service.BlobNamespace != replacement.BlobNamespace || service.SupervisorID != replacement.SupervisorID || service.CharterID != replacement.CharterID || service.EpicID != replacement.EpicID || service.ChildLanding != replacement.ChildLanding || lease.Present && (lease.HolderID != service.HolderID || lease.HolderGeneration != service.HolderGeneration || lease.ServiceRegistrationID != service.RegistrationID) {
-		return ErrCaretakerFactConflict
+	if predecessor.Identity != replacement.Identity || predecessor.Generation != replacement.CurrentGeneration || predecessor.Status != "live" || predecessor.InitiativeID != replacement.InitiativeID || predecessor.ItemKey != replacement.ItemKey || predecessor.PlanDigest != replacement.PlanDigest || predecessor.OperationID != replacement.OperationID || predecessor.GraphRevision != replacement.GraphRevision || !reflect.DeepEqual(predecessor.ApprovedAreas, replacement.ApprovedAreas) || predecessor.PermissionID != replacement.PermissionID || predecessor.GrantVersion != replacement.GrantVersion || predecessor.CharterID != replacement.CharterKey || replacement.CurrentGeneration < 1 || replacement.SuccessorGeneration != replacement.CurrentGeneration+1 || predecessorRegistration == replacement.RegistrationID {
+		return fmt.Errorf("%w: exact predecessor generation", ErrCaretakerFactConflict)
+	}
+	if claim.ItemKey != replacement.ItemKey || claim.PlanDigest != replacement.PlanDigest || claim.GraphRevision != replacement.GraphRevision || claim.OperationID != replacement.OperationID || claim.HolderID != service.HolderID || claim.HolderGen != service.HolderGeneration {
+		return fmt.Errorf("%w: exact replacement claim", ErrCaretakerFactConflict)
+	}
+	if successor.Generation != replacement.SuccessorGeneration || successor.RegistrationID != replacement.RegistrationID || successor.Identity != replacement.Identity || successor.RequestKey != replacement.RequestKey || successor.Status != "live" || successor.InitiativeID != replacement.InitiativeID || successor.ItemKey != replacement.ItemKey || successor.PlanDigest != replacement.PlanDigest || successor.OperationID != replacement.OperationID || successor.GraphRevision != replacement.GraphRevision || !reflect.DeepEqual(successor.ApprovedAreas, replacement.ApprovedAreas) || successor.PermissionID != replacement.PermissionID || successor.GrantVersion != replacement.GrantVersion || successor.CharterID != replacement.CharterID || successor.ServiceID != replacement.ServiceID || successor.ServiceRegistrationID != replacement.ServiceRegistrationID || successor.HolderID != replacement.HolderID || successor.Endpoint != replacement.Endpoint || successor.Repository != replacement.Repository || successor.LandingDestination != replacement.LandingDestination || successor.QueueName != replacement.QueueName || successor.BlobNamespace != replacement.BlobNamespace || successor.SupervisorID != replacement.SupervisorID || successor.EpicID != replacement.EpicID || successor.ChildLanding != replacement.ChildLanding {
+		return fmt.Errorf("%w: exact successor", ErrCaretakerFactConflict)
+	}
+	if permission.Identity != replacement.Identity || permission.PermissionID != replacement.PermissionID || permission.GrantVersion != replacement.GrantVersion || lease.Identity != replacement.Identity || service.Identity != replacement.Identity || event.Identity != replacement.Identity || event.RegistrationID != predecessorRegistration || event.Generation != replacement.CurrentGeneration || event.RequestKey != replacement.RequestKey || event.SourceEvent != replacement.SourceEvent || service.ServiceID != replacement.ServiceID || service.RegistrationID != replacement.ServiceRegistrationID || service.HolderID != replacement.HolderID || service.Endpoint != replacement.Endpoint || service.Repository != replacement.Repository || service.LandingDestination != replacement.LandingDestination || service.QueueName != replacement.QueueName || service.BlobNamespace != replacement.BlobNamespace || service.SupervisorID != replacement.SupervisorID || service.CharterID != replacement.CharterID || service.EpicID != replacement.EpicID || service.ChildLanding != replacement.ChildLanding || lease.Present && (lease.HolderID != service.HolderID || lease.HolderGeneration != service.HolderGeneration || lease.ServiceRegistrationID != service.RegistrationID) {
+		return fmt.Errorf("%w: exact successor authority", ErrCaretakerFactConflict)
 	}
 	rawReplacement, err := exactCaretakerJSON(replacement)
 	if err != nil {
@@ -848,6 +861,7 @@ func (s *Store) SaveCaretakerReplacementEffectExact(ctx context.Context, replace
 		leaseExpiry = q(strconv.FormatInt(lease.ExpiresEpochS, 10)) + `::bigint > extract(epoch from clock_timestamp())::bigint`
 	}
 	permissionExpiry := q(strconv.FormatInt(permission.ExpiresEpochS, 10)) + `::bigint > extract(epoch from clock_timestamp())::bigint`
+	claimSnapshot := `EXISTS (SELECT 1 FROM governance_claims WHERE item_key=` + q(claim.ItemKey) + ` AND item_id=` + q(claim.ItemID) + ` AND plan_digest=` + q(claim.PlanDigest) + ` AND graph_revision=` + strconv.FormatInt(claim.GraphRevision, 10) + ` AND holder_id=` + q(claim.HolderID) + ` AND holder_gen=` + strconv.FormatInt(claim.HolderGen, 10) + ` AND operation_id=` + q(claim.OperationID) + ` AND resolved_base=` + q(claim.ResolvedBase) + `)`
 	prefix := fmt.Sprintf("%d:%s", len(replacement.Identity.Namespace), replacement.Identity.Namespace)
 	successorDatabaseID, err := caretakerNamespaceKey(replacement.Identity.Namespace, successor.RegistrationID)
 	if err != nil {
@@ -857,12 +871,21 @@ func (s *Store) SaveCaretakerReplacementEffectExact(ctx context.Context, replace
 	if err != nil {
 		return err
 	}
-	approvedRaw, err := json.Marshal(replacement.ApprovedAreas)
+	predecessorRaw, err := exactCaretakerJSON(predecessor)
 	if err != nil {
 		return err
 	}
-	predecessorExact := `registration_id=` + q(predecessorDatabaseID) + ` AND record->>'status'='live' AND (record->>'generation')::bigint=` + strconv.FormatInt(replacement.CurrentGeneration, 10) + ` AND record->'identity'->>'tenant'=` + q(replacement.Identity.Tenant) + ` AND record->'identity'->>'environment'=` + q(replacement.Identity.Environment) + ` AND record->'identity'->>'repo'=` + q(replacement.Identity.Repo) + ` AND record->>'initiative_id'=` + q(replacement.InitiativeID) + ` AND record->>'item_key'=` + q(replacement.ItemKey) + ` AND record->>'plan_digest'=` + q(replacement.PlanDigest) + ` AND record->>'operation_id'=` + q(replacement.OperationID) + ` AND (record->>'graph_revision')::bigint=` + strconv.FormatInt(replacement.GraphRevision, 10) + ` AND record->'approved_areas'=` + q(string(approvedRaw)) + `::jsonb AND record->>'permission_id'=` + q(replacement.PermissionID) + ` AND (record->>'grant_version')::bigint=` + strconv.FormatInt(replacement.GrantVersion, 10) + ` AND record->>'service_id'=` + q(replacement.ServiceID) + ` AND record->>'service_registration_id'=` + q(replacement.ServiceRegistrationID) + ` AND record->>'holder_id'=` + q(replacement.HolderID) + ` AND record->>'endpoint'=` + q(replacement.Endpoint) + ` AND record->>'repository'=` + q(replacement.Repository) + ` AND record->>'landing_destination'=` + q(replacement.LandingDestination) + ` AND record->>'queue_name'=` + q(replacement.QueueName) + ` AND record->>'blob_namespace'=` + q(replacement.BlobNamespace) + ` AND record->>'supervisor_id'=` + q(replacement.SupervisorID) + ` AND record->>'charter_id'=` + q(replacement.CharterID) + ` AND record->>'epic_id'=` + q(replacement.EpicID) + ` AND record->>'child_landing'=` + q(replacement.ChildLanding)
+	retiredPredecessor := predecessor
+	retiredPredecessor.Status = "retired"
+	retiredPredecessorRaw, err := exactCaretakerJSON(retiredPredecessor)
+	if err != nil {
+		return err
+	}
+	committedExact := `EXISTS (SELECT 1 FROM governance_caretaker_replacements WHERE registry_key=` + q(replacementKey) + ` AND registration_id=` + q(successorDatabaseID) + ` AND record=` + q(rawReplacement) + `::jsonb)`
+	predecessorExact := `registration_id=` + q(predecessorDatabaseID) + ` AND record=` + q(predecessorRaw) + `::jsonb`
+	predecessorRetiredExact := `registration_id=` + q(predecessorDatabaseID) + ` AND record=` + q(retiredPredecessorRaw) + `::jsonb`
 	statements := fmt.Sprintf(`BEGIN ISOLATION LEVEL SERIALIZABLE;
+SELECT pg_advisory_xact_lock(hashtextextended(%s,0));
 SELECT pg_advisory_xact_lock(hashtextextended(%s,0));
 SELECT pg_advisory_xact_lock(hashtextextended(%s,0));
 SELECT pg_advisory_xact_lock(hashtextextended(%s,0));
@@ -874,14 +897,15 @@ DO $authority$ BEGIN
  PERFORM 1 FROM governance_caretaker_leases WHERE scope_key=%s FOR UPDATE;
  PERFORM 1 FROM governance_caretaker_services WHERE service_id=%s FOR UPDATE;
  PERFORM 1 FROM governance_caretaker_replacement_events WHERE registration_id=%s FOR UPDATE;
- IF (SELECT md5(COALESCE(string_agg(record::text,E'\n' ORDER BY registry_key),'')) FROM governance_caretaker_registry WHERE left(registry_key,length(%s))=%s) <> %s
+ PERFORM 1 FROM governance_claims WHERE item_key=%s FOR UPDATE;
+ IF ((SELECT md5(COALESCE(string_agg(record::text,E'\n' ORDER BY registry_key),'')) FROM governance_caretaker_registry WHERE left(registry_key,length(%s))=%s) <> %s AND NOT (%s))
     OR NOT EXISTS (SELECT 1 FROM governance_caretaker_permissions WHERE permission_id=%s AND record=%s::jsonb)
-    OR NOT (%s) OR NOT (%s) OR NOT (%s)
+    OR NOT (%s) OR NOT (%s) OR NOT (%s) OR NOT (%s)
     OR NOT EXISTS (SELECT 1 FROM governance_caretaker_services WHERE service_id=%s AND record=%s::jsonb)
     OR NOT EXISTS (SELECT 1 FROM governance_caretaker_replacement_events WHERE registration_id=%s AND record=%s::jsonb) THEN RAISE EXCEPTION 'saved caretaker authority conflict'; END IF;
 END $authority$;
 DO $predecessor$ BEGIN
- IF NOT ((SELECT EXISTS (SELECT 1 FROM governance_caretaker_registry WHERE %s)) OR (SELECT EXISTS (SELECT 1 FROM governance_caretaker_replacements WHERE registry_key=%s AND registration_id=%s AND record=%s::jsonb)) AND (SELECT EXISTS (SELECT 1 FROM governance_caretaker_registry WHERE registration_id=%s AND record->>'status'='retired'))) THEN RAISE EXCEPTION 'saved caretaker predecessor conflict'; END IF;
+ IF NOT ((SELECT EXISTS (SELECT 1 FROM governance_caretaker_registry WHERE %s)) OR (SELECT EXISTS (SELECT 1 FROM governance_caretaker_replacements WHERE registry_key=%s AND registration_id=%s AND record=%s::jsonb)) AND (SELECT EXISTS (SELECT 1 FROM governance_caretaker_registry WHERE %s))) THEN RAISE EXCEPTION 'saved caretaker predecessor conflict'; END IF;
 END $predecessor$;
 INSERT INTO governance_caretaker_runtimes(registration_id,request_key,scope_key,content_digest) VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING;
 INSERT INTO governance_caretaker_replacements(registry_key,request_key,registration_id,record) VALUES (%s,%s,%s,%s::jsonb) ON CONFLICT DO NOTHING;
@@ -891,12 +915,12 @@ INSERT INTO governance_caretaker_retirements(registration_id) VALUES (%s) ON CON
 DO $check$ BEGIN
  IF NOT EXISTS (SELECT 1 FROM governance_caretaker_runtimes WHERE registration_id=%s AND request_key=%s AND scope_key=%s AND content_digest=%s)
     OR NOT EXISTS (SELECT 1 FROM governance_caretaker_replacements WHERE registry_key=%s AND registration_id=%s AND record=%s::jsonb)
-    OR NOT EXISTS (SELECT 1 FROM governance_caretaker_registry WHERE registration_id=%s AND record->>'status'='retired' AND (record->>'generation')::bigint=%d)
+    OR NOT EXISTS (SELECT 1 FROM governance_caretaker_registry WHERE %s)
     OR NOT EXISTS (SELECT 1 FROM governance_caretaker_registry WHERE registry_key=%s AND registration_id=%s AND record=%s::jsonb)
     OR NOT EXISTS (SELECT 1 FROM governance_caretaker_retirements WHERE registration_id=%s)
     OR (SELECT count(*) FROM governance_caretaker_replacements WHERE left(registry_key,length(%s))=%s AND record->'identity'->>'tenant'=%s AND record->'identity'->>'environment'=%s AND record->'identity'->>'repo'=%s AND record->>'initiative_id'=%s AND record->>'item_key'=%s AND (record->>'graph_revision')::bigint=%d) <> %d THEN RAISE EXCEPTION 'saved caretaker replacement conflict'; END IF;
 END $check$;
-COMMIT;`, q("caretaker-scope:"+scope), q("caretaker-permission:"+permissionKey), q("caretaker-service:"+serviceKey), q("caretaker-replacement-event:"+eventKey), q(scopeLock), q(prefix), q(prefix), q(permissionKey), q(scope), q(serviceKey), q(eventKey), q(prefix), q(prefix), q(registryRevision), q(permissionKey), q(permissionRaw), leaseSnapshot, permissionExpiry, leaseExpiry, q(serviceKey), q(serviceRaw), q(eventKey), q(eventRaw), predecessorExact, q(replacementKey), q(successorDatabaseID), q(rawReplacement), q(predecessorDatabaseID), q(successorDatabaseID), q(replacement.RequestKey), q(scope), q(runtimeDigest), q(replacementKey), q(replacement.RequestKey), q(successorDatabaseID), q(rawReplacement), q(`"retired"`), predecessorExact, q(successorKey), q(successor.RequestKey), q(successorDatabaseID), q(rawSuccessor), q(predecessorDatabaseID), q(successorDatabaseID), q(replacement.RequestKey), q(scope), q(runtimeDigest), q(replacementKey), q(successorDatabaseID), q(rawReplacement), q(predecessorDatabaseID), replacement.CurrentGeneration, q(successorKey), q(successorDatabaseID), q(rawSuccessor), q(predecessorDatabaseID), q(prefix), q(prefix), q(replacement.Identity.Tenant), q(replacement.Identity.Environment), q(replacement.Identity.Repo), q(replacement.InitiativeID), q(replacement.ItemKey), replacement.GraphRevision, replacement.ReplacementCount)
+COMMIT;`, q("caretaker-scope:"+scope), q("caretaker-permission:"+permissionKey), q("caretaker-service:"+serviceKey), q("caretaker-replacement-event:"+eventKey), q(scopeLock), q("caretaker-claim:"+claim.ItemKey), q(prefix), q(prefix), q(permissionKey), q(scope), q(serviceKey), q(eventKey), q(claim.ItemKey), q(prefix), q(prefix), q(registryRevision), committedExact, q(permissionKey), q(permissionRaw), leaseSnapshot, permissionExpiry, leaseExpiry, claimSnapshot, q(serviceKey), q(serviceRaw), q(eventKey), q(eventRaw), predecessorExact, q(replacementKey), q(successorDatabaseID), q(rawReplacement), predecessorRetiredExact, q(successorDatabaseID), q(replacement.RequestKey), q(scope), q(runtimeDigest), q(replacementKey), q(replacement.RequestKey), q(successorDatabaseID), q(rawReplacement), q(`"retired"`), predecessorExact, q(successorKey), q(successor.RequestKey), q(successorDatabaseID), q(rawSuccessor), q(predecessorDatabaseID), q(successorDatabaseID), q(replacement.RequestKey), q(scope), q(runtimeDigest), q(replacementKey), q(successorDatabaseID), q(rawReplacement), predecessorRetiredExact, q(successorKey), q(successorDatabaseID), q(rawSuccessor), q(predecessorDatabaseID), q(prefix), q(prefix), q(replacement.Identity.Tenant), q(replacement.Identity.Environment), q(replacement.Identity.Repo), q(replacement.InitiativeID), q(replacement.ItemKey), replacement.GraphRevision, replacement.ReplacementCount)
 	_, err = s.psql(ctx, statements)
 	if err != nil && (strings.Contains(err.Error(), "saved caretaker") || strings.Contains(err.Error(), "could not serialize")) {
 		return fmt.Errorf("%w: %s", ErrCaretakerFactConflict, err)
@@ -936,31 +960,37 @@ func (s *Store) saveCaretakerReplacementEffect(ctx context.Context, replacement 
 	if err != nil {
 		return err
 	}
+	registry, err := s.CaretakerRegistryForNamespace(ctx, replacement.Identity.Namespace)
+	if err != nil {
+		return err
+	}
+	predecessor := LiveCaretaker{}
+	for _, row := range registry {
+		if row.RegistrationID == predecessorRegistration {
+			predecessor = row
+			break
+		}
+	}
+	if predecessor.RegistrationID == "" {
+		return ErrCaretakerFactConflict
+	}
+	claim, err := s.ActiveClaim(ctx, replacement.ItemKey)
+	if err != nil {
+		return err
+	}
 	revision, err := s.CaretakerRegistryRevisionForNamespace(ctx, replacement.Identity.Namespace)
 	if err != nil {
 		return err
 	}
-	return s.SaveCaretakerReplacementEffectExact(ctx, replacement, predecessorRegistration, p[2], replacement.RequestKey, revision, successor, permission, lease, service, event)
+	return s.SaveCaretakerReplacementEffectExact(ctx, replacement, predecessor, p[2], replacement.RequestKey, revision, successor, permission, lease, service, event, claim)
 }
-func (s *Store) CaretakerReplacedRegistrations(ctx context.Context, namespaces ...string) ([]string, error) {
-	if len(namespaces) == 0 {
-		// A caller without a trusted namespace cannot receive a global history;
-		// exact namespace reads are supplied through the optional argument.
-		return []string{}, nil
+func (s *Store) CaretakerReplacedRegistrations(ctx context.Context, namespace string) ([]string, error) {
+	if namespace == "" {
+		return nil, errors.New("caretaker retirement namespace is required")
 	}
-	where := ""
-	var wanted string
-	if len(namespaces) > 1 {
-		return nil, errors.New("caretaker retirement history accepts one namespace")
-	}
-	if len(namespaces) == 1 {
-		if namespaces[0] == "" {
-			return nil, errors.New("caretaker retirement namespace is required")
-		}
-		wanted = namespaces[0]
-		prefix := fmt.Sprintf("%d:%s", len(wanted), wanted)
-		where = ` WHERE left(registration_id,length(` + q(prefix) + `))=` + q(prefix)
-	}
+	wanted := namespace
+	prefix := fmt.Sprintf("%d:%s", len(wanted), wanted)
+	where := ` WHERE left(registration_id,length(` + q(prefix) + `))=` + q(prefix)
 	out, err := s.psql(ctx, `SELECT registration_id FROM governance_caretaker_retirements`+where+` ORDER BY registration_id LIMIT 1025`)
 	if err != nil {
 		return nil, err
@@ -1022,25 +1052,13 @@ func (s *Store) ApplyCaretakerLifecycle(ctx context.Context, saved LiveCaretaker
 		return errors.New("kernel lifecycle decision is unknown")
 	}
 }
-func (s *Store) CaretakerRegistrationHistory(ctx context.Context, namespaces ...string) ([]string, error) {
-	if len(namespaces) == 0 {
-		// Runtime allocation uses an exact candidate-key CAS. Returning an
-		// unscoped global list would let another namespace veto that candidate.
-		return []string{}, nil
+func (s *Store) CaretakerRegistrationHistory(ctx context.Context, namespace string) ([]string, error) {
+	if namespace == "" {
+		return nil, errors.New("caretaker registration namespace is required")
 	}
-	where := ""
-	var wanted string
-	if len(namespaces) > 1 {
-		return nil, errors.New("caretaker registration history accepts one namespace")
-	}
-	if len(namespaces) == 1 {
-		if namespaces[0] == "" {
-			return nil, errors.New("caretaker registration namespace is required")
-		}
-		wanted = namespaces[0]
-		prefix := fmt.Sprintf("%d:%s", len(wanted), wanted)
-		where = ` WHERE left(registration_id,length(` + q(prefix) + `))=` + q(prefix)
-	}
+	wanted := namespace
+	prefix := fmt.Sprintf("%d:%s", len(wanted), wanted)
+	where := ` WHERE left(registration_id,length(` + q(prefix) + `))=` + q(prefix)
 	out, err := s.psql(ctx, `SELECT registration_id FROM governance_caretaker_runtimes`+where+` ORDER BY registration_id LIMIT 1025`)
 	if err != nil {
 		return nil, err
@@ -1109,6 +1127,94 @@ func (s *Store) ReadCaretakerProgress(ctx context.Context, identity CaretakerIde
 		return nil, ErrCaretakerFactConflict
 	}
 	return &v, nil
+}
+
+const caretakerRuntimeCustodyUpgrade = `BEGIN ISOLATION LEVEL SERIALIZABLE;
+SELECT pg_advisory_xact_lock(hashtextextended('governance-caretaker-runtime-custody-upgrade',0));
+CREATE TEMP TABLE caretaker_upgrade_state(skip boolean NOT NULL) ON COMMIT DROP;
+INSERT INTO caretaker_upgrade_state(skip) SELECT EXISTS (SELECT 1 FROM governance_schema_migrations WHERE version='caretaker-runtime-namespace-v1');
+CREATE OR REPLACE FUNCTION pg_temp.caretaker_parts(key text) RETURNS text[] LANGUAGE plpgsql AS $parts$
+DECLARE rest text:=key; piece text; ntext text; n integer; colon integer; out text[]:=ARRAY[]::text[];
+BEGIN
+ WHILE rest<>'' LOOP
+  colon:=strpos(rest,':');
+  IF colon<2 THEN RAISE EXCEPTION 'malformed encoded caretaker key'; END IF;
+  ntext:=left(rest,colon-1);
+  IF ntext !~ '^[0-9]+$' THEN RAISE EXCEPTION 'malformed encoded caretaker length'; END IF;
+  n:=ntext::integer;
+  piece:=substr(rest,colon+1,n);
+  IF n<1 OR length(piece)<>n THEN RAISE EXCEPTION 'malformed encoded caretaker component'; END IF;
+  out:=array_append(out,piece);
+  rest:=substr(rest,colon+1+n);
+ END LOOP;
+ RETURN out;
+END $parts$;
+CREATE TEMP TABLE caretaker_runtime_upgrade(old_id text PRIMARY KEY,new_id text NOT NULL UNIQUE,namespace text NOT NULL) ON COMMIT DROP;
+DO $validate$
+DECLARE r record; scope_parts text[]; registry_parts text[]; raw_id text; encoded_id text;
+BEGIN
+ IF (SELECT skip FROM caretaker_upgrade_state) THEN RETURN; END IF;
+ FOR r IN SELECT rt.registration_id,rt.request_key,rt.scope_key,g.registry_key,g.request_key AS registry_request,g.record AS registry_record
+          FROM governance_caretaker_runtimes rt
+          LEFT JOIN governance_caretaker_registry g ON g.registration_id=rt.registration_id LOOP
+  scope_parts:=pg_temp.caretaker_parts(r.scope_key);
+  IF array_length(scope_parts,1)<>4 THEN RAISE EXCEPTION 'caretaker runtime scope is not exact'; END IF;
+  IF r.registry_key IS NULL THEN RAISE EXCEPTION 'caretaker runtime has no exact registry owner'; END IF;
+  registry_parts:=pg_temp.caretaker_parts(r.registry_key);
+  IF array_length(registry_parts,1)<>5 OR registry_parts[1]<>scope_parts[1] OR registry_parts[2]<>scope_parts[2] OR registry_parts[3]<>scope_parts[3] OR registry_parts[4]<>scope_parts[4] OR registry_parts[5]<>r.registry_request OR r.registry_request<>r.request_key THEN
+   RAISE EXCEPTION 'caretaker runtime registry scope conflicts';
+  END IF;
+  raw_id:=r.registry_record->>'registration_id';
+  IF raw_id IS NULL OR raw_id='' OR r.registry_record->>'request_key'<>r.request_key OR r.registry_record->'identity'->>'tenant'<>scope_parts[2] OR r.registry_record->'identity'->>'environment'<>scope_parts[3] OR r.registry_record->'identity'->>'repo'<>scope_parts[4] THEN
+   RAISE EXCEPTION 'caretaker runtime registry record conflicts';
+  END IF;
+  encoded_id:=length(scope_parts[1])||':'||scope_parts[1]||length(raw_id)||':'||raw_id;
+  IF r.registration_id<>raw_id AND r.registration_id<>encoded_id THEN RAISE EXCEPTION 'caretaker runtime ownership is ambiguous'; END IF;
+  INSERT INTO caretaker_runtime_upgrade(old_id,new_id,namespace) VALUES(r.registration_id,encoded_id,scope_parts[1]);
+ END LOOP;
+ IF EXISTS (SELECT 1 FROM (SELECT rt.request_key,rt.scope_key,count(*) n FROM governance_caretaker_runtimes rt GROUP BY 1,2) x WHERE n>1) THEN RAISE EXCEPTION 'caretaker runtime replay target is ambiguous'; END IF;
+ FOR r IN SELECT registry_key,registration_id,request_key,record FROM governance_caretaker_replacements LOOP
+  scope_parts:=pg_temp.caretaker_parts(r.registry_key);
+  IF array_length(scope_parts,1)<>5 OR scope_parts[5]<>r.request_key OR r.record->>'request_key'<>r.request_key THEN RAISE EXCEPTION 'caretaker replacement key conflicts'; END IF;
+  IF NOT EXISTS (SELECT 1 FROM caretaker_runtime_upgrade m JOIN governance_caretaker_runtimes rt ON rt.registration_id=m.old_id WHERE m.old_id=r.registration_id AND rt.scope_key=length(scope_parts[1])||':'||scope_parts[1]||length(scope_parts[2])||':'||scope_parts[2]||length(scope_parts[3])||':'||scope_parts[3]||length(scope_parts[4])||':'||scope_parts[4] AND m.new_id=length(scope_parts[1])||':'||scope_parts[1]||length(r.record->>'registration_id')||':'||(r.record->>'registration_id') AND r.record->'identity'->>'tenant'=scope_parts[2] AND r.record->'identity'->>'environment'=scope_parts[3] AND r.record->'identity'->>'repo'=scope_parts[4]) THEN
+   RAISE EXCEPTION 'caretaker replacement target conflicts';
+  END IF;
+ END LOOP;
+ FOR r IN SELECT permission_id,record FROM governance_caretaker_permissions LOOP
+  scope_parts:=pg_temp.caretaker_parts(r.permission_id); IF array_length(scope_parts,1)<>2 OR scope_parts[2]<>r.record->>'permission_id' THEN RAISE EXCEPTION 'caretaker permission key conflicts'; END IF;
+ END LOOP;
+ FOR r IN SELECT service_id,record FROM governance_caretaker_services LOOP
+  scope_parts:=pg_temp.caretaker_parts(r.service_id); IF array_length(scope_parts,1)<>2 OR scope_parts[2]<>r.record->>'service_id' THEN RAISE EXCEPTION 'caretaker service key conflicts'; END IF;
+ END LOOP;
+ FOR r IN SELECT scope_key,record FROM governance_caretaker_leases LOOP
+  scope_parts:=pg_temp.caretaker_parts(r.scope_key); IF array_length(scope_parts,1)<>4 OR scope_parts[2]<>r.record->'identity'->>'tenant' OR scope_parts[3]<>r.record->'identity'->>'environment' OR scope_parts[4]<>r.record->'identity'->>'repo' THEN RAISE EXCEPTION 'caretaker lease key conflicts'; END IF;
+ END LOOP;
+ FOR r IN SELECT registration_id,record FROM governance_caretaker_replacement_events LOOP
+  scope_parts:=pg_temp.caretaker_parts(r.registration_id); IF array_length(scope_parts,1)<>2 OR scope_parts[2]<>r.record->>'registration_id' THEN RAISE EXCEPTION 'caretaker event key conflicts'; END IF;
+ END LOOP;
+ FOR r IN SELECT progress_key,request_key,record FROM governance_caretaker_progress LOOP
+  scope_parts:=pg_temp.caretaker_parts(r.progress_key); IF array_length(scope_parts,1)<>5 OR scope_parts[5]<>r.request_key OR r.record->>'request_key'<>r.request_key THEN RAISE EXCEPTION 'caretaker progress key conflicts'; END IF;
+ END LOOP;
+END $validate$;
+DO $migrate$ BEGIN
+ IF (SELECT skip FROM caretaker_upgrade_state) THEN RETURN; END IF;
+ ALTER TABLE governance_caretaker_registry DROP CONSTRAINT IF EXISTS governance_caretaker_registry_registration_id_fkey;
+ ALTER TABLE governance_caretaker_replacements DROP CONSTRAINT IF EXISTS governance_caretaker_replacements_registration_id_fkey;
+ ALTER TABLE governance_caretaker_retirements DROP CONSTRAINT IF EXISTS governance_caretaker_retirements_registration_id_fkey;
+ UPDATE governance_caretaker_registry g SET registration_id=m.new_id FROM caretaker_runtime_upgrade m WHERE g.registration_id=m.old_id AND m.old_id<>m.new_id;
+ UPDATE governance_caretaker_replacements g SET registration_id=m.new_id FROM caretaker_runtime_upgrade m WHERE g.registration_id=m.old_id AND m.old_id<>m.new_id;
+ UPDATE governance_caretaker_retirements g SET registration_id=m.new_id FROM caretaker_runtime_upgrade m WHERE g.registration_id=m.old_id AND m.old_id<>m.new_id;
+ UPDATE governance_caretaker_runtimes r SET registration_id=m.new_id FROM caretaker_runtime_upgrade m WHERE r.registration_id=m.old_id AND m.old_id<>m.new_id;
+ ALTER TABLE governance_caretaker_registry ADD CONSTRAINT governance_caretaker_registry_registration_id_fkey FOREIGN KEY(registration_id) REFERENCES governance_caretaker_runtimes(registration_id);
+ ALTER TABLE governance_caretaker_replacements ADD CONSTRAINT governance_caretaker_replacements_registration_id_fkey FOREIGN KEY(registration_id) REFERENCES governance_caretaker_runtimes(registration_id);
+ ALTER TABLE governance_caretaker_retirements ADD CONSTRAINT governance_caretaker_retirements_registration_id_fkey FOREIGN KEY(registration_id) REFERENCES governance_caretaker_runtimes(registration_id);
+ INSERT INTO governance_schema_migrations(version) VALUES('caretaker-runtime-namespace-v1');
+END $migrate$;
+COMMIT;`
+
+func (s *Store) upgradeCaretakerRuntimeCustody(ctx context.Context) error {
+	_, err := s.psql(ctx, caretakerRuntimeCustodyUpgrade)
+	return err
 }
 
 func splitPSQLRows(out string) []string {

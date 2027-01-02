@@ -40,6 +40,9 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 	if _, err := s.psql(ctx, schema); err != nil {
 		return nil, fmt.Errorf("apply governance schema: %w", err)
 	}
+	if err := s.upgradeCaretakerRuntimeCustody(ctx); err != nil {
+		return nil, fmt.Errorf("upgrade caretaker runtime custody: %w", err)
+	}
 	return s, nil
 }
 func (s *Store) Close() error { return nil }
@@ -86,7 +89,7 @@ func (s *Store) psql(ctx context.Context, sql string) (string, error) {
 	var stdout, stderr boundedOutput
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
-		for _, marker := range []string{"governance_revision_conflict", "governance_event_replay", "governance_event_conflict", "governance_operation_failure_conflict", "saved caretaker launch conflict", "saved caretaker registry conflict", "caretaker retirement not exact", "c3_control_save_error"} {
+		for _, marker := range []string{"governance_revision_conflict", "governance_event_replay", "governance_event_conflict", "governance_operation_failure_conflict", "saved caretaker launch conflict", "saved caretaker registry conflict", "saved caretaker authority conflict", "saved caretaker predecessor conflict", "saved caretaker replacement conflict", "caretaker retirement not exact", "could not serialize access", "c3_control_save_error"} {
 			if strings.Contains(string(stderr.b), marker) || strings.Contains(string(stdout.b), marker) {
 				return "", fmt.Errorf("psql: %w: %s", err, marker)
 			}
