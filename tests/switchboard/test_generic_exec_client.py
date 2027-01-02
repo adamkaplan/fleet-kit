@@ -172,7 +172,11 @@ class TestGenericExecClient(Base):
             params = dict(base, **changes)
             with self.subTest(case=name):
                 for binary in binaries:
-                    self.assertEqual(ec.decide_poll_obligation(params, binary=binary), expected)
+                    binary_pin = hashlib.sha256(Path(binary).read_bytes()).hexdigest()
+                    self.assertEqual(
+                        ec.decide_poll_obligation(params, binary=binary, expected_sha256=binary_pin),
+                        expected,
+                    )
         self.assertTrue({"met", "missed", "could_not_run", "not_needed", "admission_rejected", "coding_cancelled", "pending"} <= covered)
 
     def test_poll_obligation_fake_rejects_unregistered_result(self):
