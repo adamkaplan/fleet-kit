@@ -166,7 +166,7 @@ func Run(ctx context.Context, cfg Config, src Sources) error {
 			return nil
 		}
 		observe(eventErr)
-		observe(reconcileUnackedResults(ctx, cfg, loop, store, src.Results, blocked))
+		observe(reconcileUnackedResultsWithHook(ctx, cfg, loop, store, src.Results, blocked, src.CrashHook))
 		if err := loop.RecoverClaimsBlocked(ctx, blocked); err != nil {
 			observe(fmt.Errorf("claim recovery: %w", err))
 
@@ -461,6 +461,9 @@ func readAndSaveResult(ctx context.Context, cfg Config, loop *Loop, store *journ
 			dutyErr := loop.visibleDuty(ctx, order.OperationID, dispatchErrorCode(err), order.IdempotencyKey+"::"+record.Result.ReceiptID)
 			return errors.Join(fmt.Errorf("record ack %s: %w", order.ItemID, err), dutyErr)
 		}
+		if src.CrashHook != nil {
+			src.CrashHook.Reach("after_ack_committed_before_result_duties_closed", loop)
+		}
 		if err := closeResultDuties(ctx, cfg, loop, order, record.Result.ReceiptID); err != nil {
 			return err
 		}
@@ -482,15 +485,37 @@ func srcIsNotExactInitiative(loop *Loop, order journal.Order) bool {
 }
 
 func closeResultDuties(ctx context.Context, cfg Config, loop *Loop, order journal.Order, receipt string) error {
+	// Closing is intentionally restricted to the recovery kinds emitted by the
+	// result/ACK path. A duty for the same aggregate with another authority or
+	// event cause is never consumed as collateral.
 	for _, stable := range []string{order.IdempotencyKey, order.IdempotencyKey + "::" + receipt} {
-		if err := loop.Journal().CloseDuties(ctx, cfg.Options.Namespace+"::run-duty::"+stable, ""); err != nil {
-			return fmt.Errorf("close result recovery duties %s: %w", order.ItemID, err)
+		for _, kind := range journal.ResultRecoveryDutyKinds {
+			if err := loop.Journal().CloseDuties(ctx, cfg.Options.Namespace+"::run-duty::"+stable, kind); err != nil {
+				return fmt.Errorf("close result recovery duties %s: %w", order.ItemID, err)
+			}
 		}
 	}
 	return nil
 }
 
 func reconcileUnackedResults(ctx context.Context, cfg Config, loop *Loop, store *journal.Store, source ResultSource, blocked BlockedScope) error {
+	return reconcileUnackedResultsWithHook(ctx, cfg, loop, store, source, blocked, nil)
+}
+
+func reconcileUnackedResultsWithHook(ctx context.Context, cfg Config, loop *Loop, store *journal.Store, source ResultSource, blocked BlockedScope, hook CrashHook) error {
+	acked, err := store.AckedResults(ctx, cfg.DutyAggregate, loop.ItemKeys()...)
+	if err != nil {
+		return fmt.Errorf("read committed ACKs: %w", err)
+	}
+	var closeFailures []error
+	for _, row := range acked {
+		if closeErr := closeResultDuties(ctx, cfg, loop, row.Order, row.Result.ReceiptID); closeErr != nil {
+			closeFailures = append(closeFailures, closeErr)
+		}
+	}
+	if err := errors.Join(closeFailures...); err != nil {
+		return err
+	}
 	rows, err := store.UnackedResults(ctx, cfg.DutyAggregate, loop.ItemKeys()...)
 	if err != nil {
 		return fmt.Errorf("read unacked results: %w", err)
@@ -520,6 +545,9 @@ func reconcileUnackedResults(ctx context.Context, cfg Config, loop *Loop, store 
 		if ackErr := loop.RecordAck(ctx, cfg.DutyAggregate, row.Result.ItemID, row.Result.ReceiptID); ackErr != nil {
 			failures = append(failures, errors.Join(fmt.Errorf("record ack %s: %w", row.Result.ItemID, ackErr), loop.visibleDuty(ctx, row.Order.OperationID, dispatchErrorCode(ackErr), row.Order.IdempotencyKey+"::"+row.Result.ReceiptID)))
 			continue
+		}
+		if hook != nil {
+			hook.Reach("after_unacked_ack_committed_before_result_duties_closed", loop)
 		}
 		if closeErr := closeResultDuties(ctx, cfg, loop, row.Order, row.Result.ReceiptID); closeErr != nil {
 			failures = append(failures, closeErr)
