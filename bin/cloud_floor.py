@@ -7043,8 +7043,10 @@ def _admission_lookup_problem(lookup, *, idem_key, spec_sha256):
         if error or state in ("indeterminate", "rejected"):
             return "admission_lookup_status_mismatch"
     elif status == "rejected":
-        if wid or (sha and sha != spec_sha256) or first or last or state not in ("", "rejected"):
+        if wid or (sha and sha != spec_sha256) or state not in ("", "rejected"):
             return "admission_lookup_status_mismatch"
+        if bool(first) != bool(last):
+            return "admission_lookup_source_mismatch"
     elif wid or (sha and sha != spec_sha256):
         return "admission_lookup_status_mismatch"
     return ""

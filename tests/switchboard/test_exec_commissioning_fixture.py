@@ -2816,25 +2816,16 @@ class TestExecCommissioningFixture(Base):
         from fleetkit.exec_client import observe_http_work
         from fleetkit.exec_client.codec import blob_lookup_path_for_key
 
-        rej_idem = "c-0f7fd5de3ea44357"
+        vectors_path = REPO_ROOT / "tests" / "fixtures" / "workspec_queue_ops_vectors.json"
+        queue_vectors = json.loads(vectors_path.read_text(encoding="utf-8"))
+        real_rejected_blob = dict(queue_vectors["blob_lookup"]["rejected_snapshot"])
+        self.assertEqual(real_rejected_blob["first_operation_id"], "op_vec_001")
+        self.assertEqual(real_rejected_blob["last_operation_id"], "op_vec_001")
+        rej_idem = real_rejected_blob["idempotency_key"]
         rej_domain = "direct:7:owner-1:8:caller-1:%d:%s" % (len(rej_idem), rej_idem)
-        real_rejected_blob = {
-            "error_code": "delegation_forbidden",
-            "first_operation_id": "",
-            "idempotency_key": rej_idem,
-            "last_operation_id": "",
-            "lookup_seq": 1,
-            "lookup_status": "rejected",
-            "resolved_rev": "",
-            "result_id": "",
-            "schema": "workspec.lookup.v1",
-            "spec_sha256": "7f88a637d6bf0c3cf4ba3cb9f8065afe46d66ae7d5ee1f333b403b96994e7b7b",
-            "state": "rejected",
-            "updated_at": "2026-12-25T07:16:47Z",
-            "updated_epoch_s": 1798183007,
-            "work_id": "",
-        }
+        rej_spec_sha = canonical_spec_sha256(queue_vectors["queue_inline_admit"]["envelope"]["spec"])
         rej_blob_path = blob_lookup_path_for_key(rej_idem)
+        rej_lookup_url = "https://example.blob.core.windows.net/floor-stg/" + rej_blob_path
         rej_queue_posts = []
         rej_http_calls = []
 
@@ -2859,56 +2850,64 @@ class TestExecCommissioningFixture(Base):
 
         tr_rej._http_once = _fake_http_rej
 
-        # (a) Direct observe_http_work + ordinary `_read_floor`: prints 'floor: state rejected' + 'error: delegation_forbidden' (never 'unknown')!
+        # (a) Direct observe_http_work + ordinary `_read_floor`: the canonical rejection stays terminal and typed.
         obs_rej = observe_http_work(transport=tr_rej, idempotency_key=rej_idem)
         self.assertEqual(obs_rej["status"], "rejected")
         self.assertTrue(obs_rej["is_terminal"])
-        self.assertEqual(obs_rej["error_code"], "delegation_forbidden")
+        self.assertEqual(obs_rej["error_code"], "authority_widening")
 
         rej_state = Path(self._td.name) / "rej-state"
         (rej_state / "cloud").mkdir(parents=True, exist_ok=True)
-        rej_rec = {
-            "worker": "pre-stg-p-085",
-            "backend": "floor",
-            "exec_transport": "queue",
-            "exec_owner": "owner-1",
-            "exec_supervisor_id": "sup-1",
-            "exec_environment": "production",
-            "work_id": "",
-            "exec_idempotency_key": rej_idem,
-            "exec_domain_key": rej_domain,
-            "exec_spec_sha256": real_rejected_blob["spec_sha256"],
-            "exec_objective_check_status": "registered",
-            "exec_objective_check_sha256": "b" * 64,
-            "exec_client_label": "mnd-rej.v1",
-            "repo": REPO_NAME,
-            "exec_mandate_repo": "acme-org/proj",
-            "exec_mandate_issue": 42,
-            "issue": 42,
-            "reports_to": "floor-landing-design",
-        }
-        self.cw.save_record(rej_state, rej_rec)
-        (rej_state / "exec-spec-cache.json").write_text(json.dumps({"specs": {rej_domain: {
-            "spec_sha256": real_rejected_blob["spec_sha256"], "work_id": "",
-            "launch_meta": {"worker": "pre-stg-p-085", "idempotency_key": rej_idem},
-        }}}), encoding="utf-8")
-        (rej_state / "exec-submissions.json").write_text(json.dumps({"entries": {rej_domain: {
-            "state": "transport_queued", "spec_sha256": real_rejected_blob["spec_sha256"], "work_id": "",
-        }}}), encoding="utf-8")
-        # Item 5: Add an already-admitted record (has work_id) and a saved-result record; neither should cause a lookup!
-        self.cw.save_record(rej_state, {
-            "worker": "w-admitted", "backend": "floor", "exec_transport": "queue",
-            "exec_owner": "owner-1", "exec_supervisor_id": "sup-1", "exec_environment": "production",
-            "work_id": "wrk-already-admitted", "exec_idempotency_key": "c-admitted-skip",
-            "repo": REPO_NAME,
-        })
-        self.cw.save_record(rej_state, {
-            "worker": "w-saved-done", "backend": "floor", "exec_transport": "queue",
-            "exec_owner": "owner-1", "exec_supervisor_id": "sup-1", "exec_environment": "production",
-            "work_id": "", "exec_idempotency_key": "c-saved-skip", "repo": REPO_NAME,
-        })
+        def _bound_admission_fixture(worker, idem, work_id="", *, store_state="transport_queued"):
+            domain = "direct:7:owner-1:8:caller-1:%d:%s" % (len(idem), idem)
+            rec = {
+                "worker": worker,
+                "backend": "floor",
+                "exec_transport": "queue",
+                "exec_owner": "owner-1",
+                "exec_supervisor_id": "sup-1",
+                "exec_environment": "production",
+                "work_id": work_id,
+                "exec_idempotency_key": idem,
+                "exec_domain_key": domain,
+                "exec_spec_sha256": rej_spec_sha,
+                "exec_client_label": "mnd-rej.v1",
+                "repo": REPO_NAME,
+                "reports_to": "floor-landing-design",
+            }
+            cache = {
+                "spec_sha256": rej_spec_sha, "work_id": work_id,
+                "launch_meta": {"worker": worker, "idempotency_key": idem},
+            }
+            entry = {
+                "state": store_state, "spec_sha256": rej_spec_sha, "work_id": work_id,
+                "idempotency_key": idem, "owner": "owner-1", "worker": worker,
+                "supervisor_id": "sup-1", "environment": "production",
+            }
+            self.cw.save_record(rej_state, rec)
+            return rec, domain, cache, entry
+
+        rej_rec, rej_domain, rej_cache, rej_entry = _bound_admission_fixture(
+            "w-rejected-canonical", rej_idem,
+        )
+        admitted_rec, admitted_domain, admitted_cache, admitted_entry = _bound_admission_fixture(
+            "w-admitted", "c-admitted-skip", "wrk-already-admitted", store_state="admitted",
+        )
+        saved_rec, saved_domain, saved_cache, saved_entry = _bound_admission_fixture(
+            "w-saved-done", "c-saved-skip",
+        )
+        self.assertEqual(admitted_rec["work_id"], admitted_entry["work_id"])
+        (rej_state / "exec-spec-cache.json").write_text(json.dumps({"specs": {
+            rej_domain: rej_cache, admitted_domain: admitted_cache, saved_domain: saved_cache,
+        }}), encoding="utf-8")
+        (rej_state / "exec-submissions.json").write_text(json.dumps({"entries": {
+            rej_domain: rej_entry, admitted_domain: admitted_entry, saved_domain: saved_entry,
+        }}), encoding="utf-8")
         (rej_state / "exec-delivered-results.json").write_text(json.dumps({
-            "delivered": {"res-saved": {"worker": "w-saved-done", "idempotency_key": "c-saved-skip", "work_id": "wrk-s", "status": "done", "seq": 1}}
+            "delivered": {"res-saved": {
+                "worker": "w-saved-done", "idempotency_key": "c-saved-skip",
+                "work_id": "wrk-s", "status": "done", "seq": 1,
+            }}
         }), encoding="utf-8")
 
         orig_lt = self.cf._exec_http_lifecycle_transport
@@ -2918,11 +2917,11 @@ class TestExecCommissioningFixture(Base):
         try:
             buf = _io.StringIO()
             with contextlib.redirect_stdout(buf):
-                rc_read = self.cf._read_floor(types.SimpleNamespace(name="pre-stg-p-085", limit=20), rej_rec)
+                rc_read = self.cf._read_floor(types.SimpleNamespace(name="w-rejected-canonical", limit=20), rej_rec)
             self.assertEqual(rc_read, 0)
             read_out = buf.getvalue()
             self.assertIn("floor: state rejected, resolved_rev", read_out)
-            self.assertIn("error: delegation_forbidden", read_out)
+            self.assertIn("error: authority_widening", read_out)
             self.assertNotIn("state unknown", read_out)
         finally:
             self.cf._exec_http_lifecycle_transport = orig_lt
@@ -2953,8 +2952,7 @@ class TestExecCommissioningFixture(Base):
             # Send failed -> saved as notice_sent=False, NOT marked sent yet, ONLY 1 lookup (admitted & saved skipped)!
             self.assertEqual(noticed1, [])
             self.assertEqual(len(sent_notices), 0)
-            self.assertEqual(len(rej_http_calls), 1)
-            self.assertIn(rej_blob_path, rej_http_calls[0][1])
+            self.assertEqual(rej_http_calls, [("GET", rej_lookup_url)])
             saved_after_fail = json.loads(journal_file.read_text(encoding="utf-8"))
             self.assertIs(saved_after_fail["delivered"]["rejected:" + rej_idem]["notice_sent"], False)
             self.assertTrue(r_rej1._has_active_exec_works(source=prod_env))  # Still active until notice is sent!
@@ -2972,14 +2970,20 @@ class TestExecCommissioningFixture(Base):
             self.assertTrue(r_rej2._has_active_exec_works(source=prod_env))
             noticed2 = r_rej2._reconcile_rejected_admissions(tr_rej, engine=_FlakyThenOkEngine(), source=prod_env)
             self.assertEqual(len(noticed2), 1)
-            self.assertEqual(noticed2[0]["error_code"], "delegation_forbidden")
+            self.assertEqual(noticed2[0]["error_code"], "authority_widening")
             self.assertEqual(len(sent_notices), 1)
             self.assertEqual(sent_notices[0][0], "floor-landing-design")
-            self.assertIn("delegation_forbidden", sent_notices[0][1])
+            self.assertIn("authority_widening", sent_notices[0][1])
             self.assertEqual(rej_http_calls, [])               # ZERO repeat lookup!
             self.assertEqual(rej_queue_posts, [])              # ZERO ACKs and ZERO resends!
             saved_after_ok = json.loads(journal_file.read_text(encoding="utf-8"))
             self.assertIs(saved_after_ok["delivered"]["rejected:" + rej_idem]["notice_sent"], True)
+            terminal_record = json.loads((rej_state / "cloud" / "w-rejected-canonical.json").read_text(encoding="utf-8"))
+            self.assertEqual(terminal_record["work_id"], "")
+            self.assertEqual(terminal_record["exec_cancel_state"], "terminal_preserved")
+            stored_rejection = json.loads((rej_state / "exec-submissions.json").read_text(encoding="utf-8"))["entries"][rej_domain]
+            self.assertEqual(stored_rejection["state"], "rejected")
+            self.assertEqual(stored_rejection["error_code"], "authority_widening")
             self.assertFalse(r_rej2._has_active_exec_works(source=prod_env))  # Polling stopped!
             # Subsequent tick after restart: ZERO second notice, ZERO HTTP calls!
             self.assertEqual(r_rej2.tick(engine=_FlakyThenOkEngine(), env=prod_env), {"enabled": False})
@@ -5260,6 +5264,32 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
         }}}), encoding="utf-8")
         store_path = st / "exec-submissions.json"
         store_path.write_text(json.dumps({"entries": {domain: dict(entry)}}), encoding="utf-8")
+
+        rejected_snapshot = json.loads(
+            (REPO_ROOT / "tests" / "fixtures" / "workspec_queue_ops_vectors.json").read_text(encoding="utf-8")
+        )["blob_lookup"]["rejected_snapshot"]
+        rejected = dict(rejected_snapshot, idempotency_key=idem)
+        for first_id, last_id in (("op_vec_001", "op_vec_001"), ("", "")):
+            with self.subTest(rejected_source_ids=(first_id, last_id)):
+                candidate = dict(rejected, first_operation_id=first_id, last_operation_id=last_id)
+                self.assertEqual(self.cf._admission_lookup_problem(
+                    candidate, idem_key=idem, spec_sha256=spec_sha,
+                ), "")
+        for field in ("first_operation_id", "last_operation_id"):
+            with self.subTest(rejected_source_mutation=field):
+                one_sided = dict(rejected, first_operation_id="op_vec_001", last_operation_id="op_vec_001")
+                one_sided[field] = ""
+                transport = mock.Mock()
+                transport.lookup_by_idempotency_key.return_value = one_sided
+                record_before = (st / "cloud" / (worker + ".json")).read_bytes()
+                store_before = store_path.read_bytes()
+                with mock.patch.object(SubmissionStore, "step", side_effect=AssertionError("one-sided rejection reached store step")):
+                    obs = self.cf._observe_pending_exec_admission(st, rec, transport)
+                self.assertEqual(obs["error_code"], "admission_lookup_source_mismatch")
+                self.assertEqual(obs["lookup_status"], "pending_or_unknown")
+                self.assertEqual((st / "cloud" / (worker + ".json")).read_bytes(), record_before)
+                self.assertEqual(store_path.read_bytes(), store_before)
+                transport.lookup_by_idempotency_key.assert_called_once_with(idem)
 
         real_step = SubmissionStore.step
         step_rows = []
