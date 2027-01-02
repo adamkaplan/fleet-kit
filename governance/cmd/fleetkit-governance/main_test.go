@@ -11,6 +11,23 @@ import (
 	"time"
 )
 
+func TestStrictProductionJSONRejectsExcessBeforeDecode(t *testing.T) {
+	path := t.TempDir() + "/request.json"
+	if err := os.WriteFile(path, []byte(strings.Repeat("x", (1<<20)+1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := readStrictJSON(path, &got); err == nil || !strings.Contains(err.Error(), "exceeds 1 MiB") {
+		t.Fatalf("bounded reader accepted excess: %v", err)
+	}
+	if err := os.WriteFile(path, []byte(`{"role":"caretaker","role":"other"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := readStrictJSON(path, &got); err == nil || !strings.Contains(err.Error(), "duplicate JSON member") {
+		t.Fatalf("strict reader accepted duplicate: %v", err)
+	}
+}
+
 func TestProductionAndTestCommandsShareServiceRun(t *testing.T) {
 	for _, path := range []string{"main.go", "../fleetkit-governance-test/main.go"} {
 		raw, err := os.ReadFile(path)

@@ -213,8 +213,22 @@ func readStrictJSON(path string, value any) error {
 	if err != nil {
 		return err
 	}
-	raw, err := os.ReadFile(clean)
+	const maxProductionJSON = 1 << 20
+	f, err := os.Open(clean)
 	if err != nil {
+		return err
+	}
+	defer f.Close()
+	// Read one byte beyond the closed production limit, so excess is rejected
+	// before the decoder can allocate objects from the suffix.
+	raw, err := io.ReadAll(io.LimitReader(f, maxProductionJSON+1))
+	if err != nil {
+		return err
+	}
+	if len(raw) > maxProductionJSON {
+		return errors.New("production JSON exceeds 1 MiB")
+	}
+	if err := rejectDuplicateJSON(raw); err != nil {
 		return err
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
@@ -224,6 +238,65 @@ func readStrictJSON(path string, value any) error {
 	}
 	var extra any
 	if err := dec.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return errors.New("trailing JSON")
+		}
+		return err
+	}
+	return nil
+}
+
+func rejectDuplicateJSON(raw []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	var walk func() error
+	walk = func() error {
+		token, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		delim, ok := token.(json.Delim)
+		if !ok {
+			return nil
+		}
+		switch delim {
+		case '{':
+			seen := map[string]bool{}
+			for dec.More() {
+				member, err := dec.Token()
+				if err != nil {
+					return err
+				}
+				name, ok := member.(string)
+				if !ok {
+					return errors.New("JSON member is not a string")
+				}
+				if seen[name] {
+					return fmt.Errorf("duplicate JSON member %q", name)
+				}
+				seen[name] = true
+				if err := walk(); err != nil {
+					return err
+				}
+			}
+			_, err = dec.Token()
+			return err
+		case '[':
+			for dec.More() {
+				if err := walk(); err != nil {
+					return err
+				}
+			}
+			_, err = dec.Token()
+			return err
+		default:
+			return errors.New("unexpected JSON delimiter")
+		}
+	}
+	if err := walk(); err != nil {
+		return err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
 		if err == nil {
 			return errors.New("trailing JSON")
 		}

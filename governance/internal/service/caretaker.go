@@ -52,6 +52,10 @@ type LaunchRequest struct {
 }
 
 func (s *CaretakerService) Launch(ctx context.Context, req LaunchRequest) (kernel.CaretakerLaunchResult, error) {
+	if err := validateBoundedLaunch(req); err != nil {
+		return kernel.CaretakerLaunchResult{}, err
+	}
+	req.Identity.Namespace = s.namespace
 	permission, err := s.store.ReadCaretakerPermission(ctx, req.PermissionID)
 	if errors.Is(err, journal.ErrCaretakerFactMissing) {
 		permission = journal.SavedCaretakerPermission{Readable: true, Present: false, PermissionID: req.PermissionID}
@@ -68,7 +72,11 @@ func (s *CaretakerService) Launch(ctx context.Context, req LaunchRequest) (kerne
 	} else if err != nil {
 		return kernel.CaretakerLaunchResult{}, s.dutyError(ctx, req.ActorOperationID, req.OperationID, "lease_unreadable", req.RequestKey, err)
 	}
-	registry, err := s.store.CaretakerRegistry(ctx)
+	registry, err := s.store.CaretakerRegistryForNamespace(ctx, s.namespace)
+	if err != nil {
+		return kernel.CaretakerLaunchResult{}, s.dutyError(ctx, req.ActorOperationID, req.OperationID, "registry_unreadable", req.RequestKey, err)
+	}
+	registryRevision, err := s.store.CaretakerRegistryRevision(ctx)
 	if err != nil {
 		return kernel.CaretakerLaunchResult{}, s.dutyError(ctx, req.ActorOperationID, req.OperationID, "registry_unreadable", req.RequestKey, err)
 	}
@@ -82,12 +90,7 @@ func (s *CaretakerService) Launch(ctx context.Context, req LaunchRequest) (kerne
 		if historyErr != nil {
 			return kernel.CaretakerLaunchResult{}, s.dutyError(ctx, req.ActorOperationID, req.OperationID, "runtime_registration_unreadable", req.RequestKey, historyErr)
 		}
-		candidate, allocateErr := s.newFreshRuntimeID(service.RegistrationID, history)
-		if allocateErr == nil {
-			registration, err = s.store.SaveCaretakerRuntime(ctx, candidate, req.RequestKey, requestDigest, req.Identity)
-		} else {
-			err = allocateErr
-		}
+		registration, err = s.newFreshRuntimeID(service.RegistrationID, history)
 	}
 	if err != nil {
 		return kernel.CaretakerLaunchResult{}, s.dutyError(ctx, req.ActorOperationID, req.OperationID, "runtime_registration_unreadable", req.RequestKey, err)
@@ -115,8 +118,11 @@ func (s *CaretakerService) Launch(ctx context.Context, req LaunchRequest) (kerne
 		return out, s.openNamedDuty(ctx, req.ActorOperationID, req.OperationID, "kernel_result_unknown", req.RequestKey)
 	}
 	live := journal.LiveCaretaker{Role: req.Role, Identity: req.Identity, InitiativeID: req.InitiativeID, ItemKey: req.ItemKey, PlanDigest: req.PlanDigest, OperationID: req.OperationID, GraphRevision: req.GraphRevision, ApprovedAreas: req.ApprovedAreas, Charter: req.Charter, PermissionID: req.PermissionID, GrantVersion: req.GrantVersion, ServiceID: service.ServiceID, ServiceRegistrationID: service.RegistrationID, HolderID: service.HolderID, Endpoint: service.Endpoint, Repository: service.Repository, LandingDestination: service.LandingDestination, QueueName: service.QueueName, BlobNamespace: service.BlobNamespace, SupervisorID: service.SupervisorID, CharterID: service.CharterID, EpicID: service.EpicID, ChildLanding: service.ChildLanding, RegistrationID: out.RegistrationID, Generation: out.Generation, Status: out.Status, RequestKey: req.RequestKey}
-	if err := s.store.SaveCaretakerLaunch(ctx, live); err != nil {
-		return out, s.dutyError(ctx, req.ActorOperationID, req.OperationID, "launch_save_unreadable", req.RequestKey, err)
+	lock := requestScopeLock(s.namespace, req.Identity, req.InitiativeID, req.GraphRevision)
+	if err := s.store.SaveCaretakerLaunchEffect(ctx, live, requestDigest, lock, registryRevision, permission, lease, service); err != nil {
+		// A kernel allow is not an external decision until the exact registration
+		// commits. On CAS or I/O failure, return no launch-shaped output.
+		return kernel.CaretakerLaunchResult{}, s.dutyError(ctx, req.ActorOperationID, req.OperationID, "launch_save_unreadable", req.RequestKey, err)
 	}
 	return out, nil
 }
@@ -124,21 +130,14 @@ func (s *CaretakerService) Launch(ctx context.Context, req LaunchRequest) (kerne
 // ReplacementRequest names saved current coordinates; the registry row,
 // authority, lease, histories and successor are all fetched from storage.
 type ReplacementRequest struct {
-	Enabled               bool                      `json:"enabled"`
-	CurrentRegistrationID string                    `json:"current_registration_id"`
-	HealthAction          string                    `json:"health_action"`
-	ReplacementTrigger    bool                      `json:"replacement_trigger"`
-	Reconciled            bool                      `json:"reconciled"`
-	RequestIdentity       journal.CaretakerIdentity `json:"request_identity"`
-	RequestKey            string                    `json:"request_key"`
-	SourceEvent           string                    `json:"source_event"`
-	ActorOperationID      string                    `json:"-"`
+	CurrentRegistrationID string `json:"current_registration_id"`
+	ActorOperationID      string `json:"-"`
 }
 
 func (s *CaretakerService) Replacement(ctx context.Context, req ReplacementRequest) (kernel.CaretakerReplacementResult, error) {
-	registry, err := s.store.CaretakerRegistry(ctx)
+	registry, err := s.store.CaretakerRegistryForNamespace(ctx, s.namespace)
 	if err != nil {
-		return kernel.CaretakerReplacementResult{}, s.dutyError(ctx, req.ActorOperationID, "", "replacement_facts_unreadable", req.RequestKey, err)
+		return kernel.CaretakerReplacementResult{}, s.dutyError(ctx, req.ActorOperationID, "", "replacement_facts_unreadable", req.CurrentRegistrationID, err)
 	}
 	var current *journal.LiveCaretaker
 	for i := range registry {
@@ -148,29 +147,37 @@ func (s *CaretakerService) Replacement(ctx context.Context, req ReplacementReque
 		}
 	}
 	if current == nil {
-		return kernel.CaretakerReplacementResult{}, s.openNamedDuty(ctx, req.ActorOperationID, "", "stale_caretaker_generation", req.RequestKey)
+		return kernel.CaretakerReplacementResult{}, s.openNamedDuty(ctx, req.ActorOperationID, "", "stale_caretaker_generation", req.CurrentRegistrationID)
+	}
+	event, err := s.store.ReadCaretakerReplacementEvent(ctx, current.RegistrationID)
+	if err != nil {
+		return kernel.CaretakerReplacementResult{}, s.dutyError(ctx, req.ActorOperationID, current.OperationID, "replacement_facts_unreadable", req.CurrentRegistrationID, err)
+	}
+	event.Identity.Namespace = s.namespace
+	if event.Identity != current.Identity || event.Generation != current.Generation || event.RegistrationID != current.RegistrationID {
+		return kernel.CaretakerReplacementResult{}, s.openNamedDuty(ctx, req.ActorOperationID, current.OperationID, "stale_caretaker_generation", req.CurrentRegistrationID)
 	}
 	permission, err := s.store.ReadCaretakerPermission(ctx, current.PermissionID)
 	if err != nil {
-		return kernel.CaretakerReplacementResult{}, s.dutyError(ctx, req.ActorOperationID, current.OperationID, "replacement_not_granted", req.RequestKey, err)
+		return kernel.CaretakerReplacementResult{}, s.dutyError(ctx, req.ActorOperationID, current.OperationID, "replacement_not_granted", event.RequestKey, err)
 	}
 	service, err := s.store.ReadCaretakerService(ctx, current.ServiceID)
 	if err != nil {
-		return kernel.CaretakerReplacementResult{}, s.dutyError(ctx, req.ActorOperationID, current.OperationID, "service_fact_unreadable", req.RequestKey, err)
+		return kernel.CaretakerReplacementResult{}, s.dutyError(ctx, req.ActorOperationID, current.OperationID, "service_fact_unreadable", event.RequestKey, err)
 	}
 	lease, err := s.store.ReadCaretakerLease(ctx, current.Identity)
 	if errors.Is(err, journal.ErrCaretakerFactMissing) {
 		lease = journal.SavedCaretakerLease{Readable: true, Present: false, Identity: current.Identity}
 	} else if err != nil {
-		return kernel.CaretakerReplacementResult{}, s.dutyError(ctx, req.ActorOperationID, current.OperationID, "lease_unreadable", req.RequestKey, err)
+		return kernel.CaretakerReplacementResult{}, s.dutyError(ctx, req.ActorOperationID, current.OperationID, "lease_unreadable", event.RequestKey, err)
 	}
 	replacementCount, err := s.store.CaretakerReplacementCount(ctx, current.Identity, current.InitiativeID, current.ItemKey, current.GraphRevision)
 	if err != nil {
-		return kernel.CaretakerReplacementResult{}, s.dutyError(ctx, req.ActorOperationID, current.OperationID, "replacement_facts_unreadable", req.RequestKey, err)
+		return kernel.CaretakerReplacementResult{}, s.dutyError(ctx, req.ActorOperationID, current.OperationID, "replacement_facts_unreadable", event.RequestKey, err)
 	}
-	successor, err := s.store.CaretakerReplacement(ctx, req.RequestKey, current.Identity, current.InitiativeID, current.ItemKey, current.GraphRevision, current.Generation)
+	successor, err := s.store.CaretakerReplacement(ctx, event.RequestKey, current.Identity, current.InitiativeID, current.ItemKey, current.GraphRevision, current.Generation)
 	if err != nil {
-		return kernel.CaretakerReplacementResult{}, s.dutyError(ctx, req.ActorOperationID, current.OperationID, "replacement_facts_unreadable", req.RequestKey, err)
+		return kernel.CaretakerReplacementResult{}, s.dutyError(ctx, req.ActorOperationID, current.OperationID, "replacement_facts_unreadable", event.RequestKey, err)
 	}
 	replaced, err := s.store.CaretakerReplacedRegistrations(ctx)
 	if err != nil {
@@ -180,82 +187,82 @@ func (s *CaretakerService) Replacement(ctx context.Context, req ReplacementReque
 	if err != nil {
 		return kernel.CaretakerReplacementResult{}, err
 	}
-	digest, err := requestContentDigest(req)
+	digest, err := requestContentDigest(event)
 	if err != nil {
 		return kernel.CaretakerReplacementResult{}, err
 	}
-	runtimeID, err := s.store.ReadCaretakerRuntime(ctx, req.RequestKey, digest, current.Identity)
+	runtimeID, err := s.store.ReadCaretakerRuntime(ctx, event.RequestKey, digest, current.Identity)
 	if errors.Is(err, journal.ErrCaretakerFactMissing) {
 		runtimeID, err = s.newFreshRuntimeID(service.RegistrationID, history)
-		if err == nil {
-			runtimeID, err = s.store.SaveCaretakerRuntime(ctx, runtimeID, req.RequestKey, digest, current.Identity)
-		}
 	}
 	if err != nil {
 		return kernel.CaretakerReplacementResult{}, err
 	}
-	params := map[string]any{"enabled": req.Enabled, "replacement_count": replacementCount, "current_generation": current.Generation, "observed_generation": current.Generation, "live": current.Status == "live", "successor": successor, "health_action": req.HealthAction, "replacement_trigger": req.ReplacementTrigger, "facts_readable": true, "reconciled": req.Reconciled, "identity": current.Identity, "expected_permission_id": current.PermissionID, "expected_grant_version": current.GrantVersion, "saved_permission": permission, "saved_lease": lease, "record_identity": current.Identity, "requested_identity": req.RequestIdentity, "initiative_id": current.InitiativeID, "item_key": current.ItemKey, "plan_digest": current.PlanDigest, "operation_id": current.OperationID, "graph_revision": current.GraphRevision, "approved_areas": current.ApprovedAreas, "charter_key": current.CharterID, "request_key": req.RequestKey, "source_event": req.SourceEvent, "runtime_identity": runtimeID, "current_registration_id": current.RegistrationID, "replaced_registration_ids": replaced, "caretaker_registration_history": history, "service": service, "now_epoch_s": s.now().Unix()}
+	params := map[string]any{"enabled": event.Enabled, "replacement_count": replacementCount, "current_generation": current.Generation, "observed_generation": event.Generation, "live": current.Status == "live", "successor": successor, "health_action": event.HealthAction, "replacement_trigger": event.ReplacementTrigger, "facts_readable": true, "reconciled": event.Reconciled, "identity": current.Identity, "expected_permission_id": current.PermissionID, "expected_grant_version": current.GrantVersion, "saved_permission": permission, "saved_lease": lease, "record_identity": current.Identity, "requested_identity": event.Identity, "initiative_id": current.InitiativeID, "item_key": current.ItemKey, "plan_digest": current.PlanDigest, "operation_id": current.OperationID, "graph_revision": current.GraphRevision, "approved_areas": current.ApprovedAreas, "charter_key": current.CharterID, "request_key": event.RequestKey, "source_event": event.SourceEvent, "runtime_identity": runtimeID, "current_registration_id": current.RegistrationID, "replaced_registration_ids": replaced, "caretaker_registration_history": history, "service": service, "now_epoch_s": s.now().Unix()}
 	out, err := s.kernel.CaretakerReplacement(ctx, params)
 	if err != nil {
 		return out, err
 	}
 	if out.Decision == "refused" {
-		return out, s.openNamedDuty(ctx, req.ActorOperationID, current.OperationID, out.ErrorCode, req.RequestKey)
+		return out, s.openNamedDuty(ctx, req.ActorOperationID, current.OperationID, out.ErrorCode, event.RequestKey)
 	}
 	if out.Decision == "replayed" {
 		return out, nil
 	}
 	if out.Decision != "spawn" {
-		return out, s.openNamedDuty(ctx, req.ActorOperationID, current.OperationID, "kernel_result_unknown", req.RequestKey)
+		return out, s.openNamedDuty(ctx, req.ActorOperationID, current.OperationID, "kernel_result_unknown", event.RequestKey)
 	}
-	next := journal.CaretakerReplacementRecord{RequestKey: req.RequestKey, SourceEvent: out.SourceEvent, CurrentGeneration: current.Generation, SuccessorGeneration: out.Generation, Identity: current.Identity, InitiativeID: current.InitiativeID, ItemKey: current.ItemKey, PlanDigest: current.PlanDigest, OperationID: current.OperationID, GraphRevision: current.GraphRevision, CharterKey: out.CharterKey, ApprovedAreas: current.ApprovedAreas, PermissionID: current.PermissionID, GrantVersion: current.GrantVersion, ServiceID: current.ServiceID, ServiceRegistrationID: current.ServiceRegistrationID, HolderID: service.HolderID, Endpoint: current.Endpoint, Repository: current.Repository, LandingDestination: current.LandingDestination, QueueName: current.QueueName, BlobNamespace: current.BlobNamespace, SupervisorID: current.SupervisorID, CharterID: current.CharterID, EpicID: current.EpicID, ChildLanding: current.ChildLanding, RegistrationID: out.RegistrationID, ReplacementCount: out.Count}
+	next := journal.CaretakerReplacementRecord{RequestKey: event.RequestKey, SourceEvent: out.SourceEvent, CurrentGeneration: current.Generation, SuccessorGeneration: out.Generation, Identity: current.Identity, InitiativeID: current.InitiativeID, ItemKey: current.ItemKey, PlanDigest: current.PlanDigest, OperationID: current.OperationID, GraphRevision: current.GraphRevision, CharterKey: out.CharterKey, ApprovedAreas: current.ApprovedAreas, PermissionID: current.PermissionID, GrantVersion: current.GrantVersion, ServiceID: current.ServiceID, ServiceRegistrationID: current.ServiceRegistrationID, HolderID: service.HolderID, Endpoint: current.Endpoint, Repository: current.Repository, LandingDestination: current.LandingDestination, QueueName: current.QueueName, BlobNamespace: current.BlobNamespace, SupervisorID: current.SupervisorID, CharterID: current.CharterID, EpicID: current.EpicID, ChildLanding: current.ChildLanding, RegistrationID: out.RegistrationID, ReplacementCount: out.Count}
 	successorLive := *current
 	successorLive.RegistrationID = out.RegistrationID
 	successorLive.Generation = out.Generation
 	successorLive.Status = "live"
-	successorLive.RequestKey = req.RequestKey
+	successorLive.RequestKey = event.RequestKey
 	successorLive.ServiceRegistrationID = service.RegistrationID
 	successorLive.HolderID = service.HolderID
 	successorLive.CharterID = out.CharterKey
-	if err := s.store.SaveCaretakerReplacementEffect(ctx, next, current.RegistrationID, successorLive); err != nil {
-		return out, err
+	lock := requestScopeLock(s.namespace, current.Identity, current.InitiativeID, current.GraphRevision)
+	if err := s.store.SaveCaretakerReplacementEffectExact(ctx, next, current.RegistrationID, digest, lock, successorLive, permission, lease, service, event); err != nil {
+		return kernel.CaretakerReplacementResult{}, s.dutyError(ctx, req.ActorOperationID, current.OperationID, "replacement_save_unreadable", event.RequestKey, err)
 	}
 	return out, nil
 }
 
-// The remaining wrappers intentionally accept exact method params and add no
-// classification in Go.
-func (s *CaretakerService) Lifecycle(ctx context.Context, p any) (kernel.CaretakerLifecycleResult, error) {
-	return s.kernel.CaretakerLifecycle(ctx, p)
+// Narrow authenticated selectors below intentionally do not expose arbitrary
+// policy fact wrappers. Authority must be reconstructed from durable storage.
+type LifecycleRequest struct {
+	RegistrationID   string `json:"registration_id"`
+	ActorOperationID string `json:"-"`
 }
-func (s *CaretakerService) Health(ctx context.Context, p any) (kernel.CaretakerHealthResult, error) {
-	return s.kernel.CaretakerHealth(ctx, p)
-}
-func (s *CaretakerService) ScopedHealth(ctx context.Context, p any) (kernel.CaretakerScopedHealthResult, error) {
-	return s.kernel.CaretakerScopedHealth(ctx, p)
-}
-func (s *CaretakerService) Fence(ctx context.Context, p any) (kernel.CaretakerFenceResult, error) {
-	return s.kernel.CaretakerFence(ctx, p)
-}
-func (s *CaretakerService) Isolation(ctx context.Context, p any) (kernel.CaretakerIsolationResult, error) {
-	return s.kernel.CaretakerIsolation(ctx, p)
-}
-func (s *CaretakerService) Progress(ctx context.Context, p any) (kernel.CaretakerProgressResult, error) {
-	return s.kernel.CaretakerProgress(ctx, p)
+
+func (s *CaretakerService) ApplyLifecycle(ctx context.Context, req LifecycleRequest) (kernel.CaretakerLifecycleResult, error) {
+	registry, err := s.store.CaretakerRegistryForNamespace(ctx, s.namespace)
+	if err != nil {
+		return kernel.CaretakerLifecycleResult{}, s.dutyError(ctx, req.ActorOperationID, "", "lifecycle_facts_unreadable", req.RegistrationID, err)
+	}
+	var saved *journal.LiveCaretaker
+	for i := range registry {
+		if registry[i].RegistrationID == req.RegistrationID {
+			saved = &registry[i]
+			break
+		}
+	}
+	if saved == nil {
+		return kernel.CaretakerLifecycleResult{}, s.openNamedDuty(ctx, req.ActorOperationID, "", "stale_caretaker_generation", req.RegistrationID)
+	}
+	out, err := s.kernel.CaretakerLifecycle(ctx, map[string]any{"role": saved.Role, "key_results": saved.Charter.KeyResults})
+	if err != nil {
+		return kernel.CaretakerLifecycleResult{}, s.dutyError(ctx, req.ActorOperationID, saved.OperationID, "kernel_unavailable", req.RegistrationID, err)
+	}
+	if err := s.store.ApplyCaretakerLifecycle(ctx, saved.RegistrationID, saved.Generation, saved.Identity, out.Decision); err != nil {
+		return kernel.CaretakerLifecycleResult{}, s.dutyError(ctx, req.ActorOperationID, saved.OperationID, "lifecycle_save_unreadable", req.RegistrationID, err)
+	}
+	return out, nil
 }
 
 type InitiativeProgressRequest struct {
-	FactsReadable       bool                            `json:"facts_readable"`
-	Identity            journal.CaretakerIdentity       `json:"identity"`
-	SavedIdentity       journal.CaretakerIdentity       `json:"saved_identity"`
-	InitiativeID        string                          `json:"initiative_id"`
-	RequiredItemKeys    []string                        `json:"required_item_keys"`
-	OwnedItemResults    []journal.CaretakerProgressItem `json:"owned_item_results"`
-	PlanDigest          string                          `json:"plan_digest"`
-	RequestedPlanDigest string                          `json:"requested_plan_digest"`
-	OperationID         string                          `json:"operation_id"`
-	WorkID              string                          `json:"work_id"`
-	RequestKey          string                          `json:"request_key"`
+	Identity   journal.CaretakerIdentity `json:"identity"`
+	RequestKey string                    `json:"request_key"`
 }
 
 func (s *CaretakerService) ApplyInitiativeProgress(ctx context.Context, req InitiativeProgressRequest) (kernel.CaretakerProgressResult, error) {
@@ -263,53 +270,24 @@ func (s *CaretakerService) ApplyInitiativeProgress(ctx context.Context, req Init
 	if err != nil {
 		return kernel.CaretakerProgressResult{}, err
 	}
-	params := map[string]any{"facts_readable": req.FactsReadable, "identity": req.Identity, "saved_identity": req.SavedIdentity, "initiative_id": req.InitiativeID, "required_item_keys": req.RequiredItemKeys, "owned_item_results": req.OwnedItemResults, "plan_digest": req.PlanDigest, "requested_plan_digest": req.RequestedPlanDigest, "operation_id": req.OperationID, "work_id": req.WorkID, "saved_progress": saved, "request_key": req.RequestKey}
+	if saved == nil {
+		return kernel.CaretakerProgressResult{}, codeError("saved_progress_missing")
+	}
+	if saved.Identity != req.Identity || saved.RequestKey != req.RequestKey {
+		return kernel.CaretakerProgressResult{}, codeError("saved_progress_identity_mismatch")
+	}
+	params := map[string]any{"facts_readable": true, "identity": saved.Identity, "saved_identity": saved.Identity, "initiative_id": saved.InitiativeID, "required_item_keys": saved.RequiredItemKeys, "owned_item_results": saved.OwnedItemResults, "plan_digest": saved.PlanDigest, "requested_plan_digest": saved.PlanDigest, "operation_id": saved.OperationID, "work_id": saved.WorkID, "saved_progress": saved, "request_key": saved.RequestKey}
 	out, err := s.kernel.CaretakerProgress(ctx, params)
 	if err != nil {
 		return out, err
 	}
 	if out.Decision == "advance" {
-		record := journal.SavedCaretakerProgress{RequestKey: req.RequestKey, Identity: req.Identity, InitiativeID: req.InitiativeID, PlanDigest: req.PlanDigest, OperationID: req.OperationID, WorkID: req.WorkID, RequiredItemKeys: req.RequiredItemKeys, OwnedItemResults: req.OwnedItemResults}
-		if err := s.store.SaveCaretakerProgress(ctx, record); err != nil {
+		if err := s.store.SaveCaretakerProgress(ctx, *saved); err != nil {
 			return out, err
 		}
 	}
 	return out, nil
 }
-func (s *CaretakerService) VisibleDuty(ctx context.Context, p any) (kernel.CaretakerDutyResult, error) {
-	return s.kernel.CaretakerVisibleDuty(ctx, p)
-}
-
-type VisibleDutyRequest struct {
-	Fact              string `json:"fact"`
-	DutyID            string `json:"duty_id"`
-	PreviouslyVisible bool   `json:"previously_visible"`
-	AggregateID       string `json:"aggregate_id"`
-	OperationID       string `json:"operation_id"`
-	Kind              string `json:"kind"`
-	StableKey         string `json:"stable_key"`
-}
-
-func (s *CaretakerService) ApplyVisibleDuty(ctx context.Context, req VisibleDutyRequest) (kernel.CaretakerDutyResult, error) {
-	out, err := s.kernel.CaretakerVisibleDuty(ctx, map[string]any{"fact": req.Fact, "duty_id": req.DutyID, "previously_visible": req.PreviouslyVisible})
-	if err != nil {
-		return out, err
-	}
-	switch out.Decision {
-	case "open":
-		return out, s.store.SaveVisibleDuty(ctx, req.AggregateID, journal.Duty{DutyID: req.DutyID, OperationID: req.OperationID, Kind: req.Kind, Owner: "governance-service", StableKey: req.StableKey, AvailableAt: s.now()})
-	case "keep":
-		return out, nil
-	case "close":
-		return out, s.store.CloseDuty(ctx, req.DutyID)
-	default:
-		return out, codeError("visible_duty_refused")
-	}
-}
-func (s *CaretakerService) RunningPlan(ctx context.Context, p any) (kernel.CaretakerRunningPlanResult, error) {
-	return s.kernel.CaretakerRunningPlan(ctx, p)
-}
-
 func (s *CaretakerService) newFreshRuntimeID(serviceRegistration string, history []string) (string, error) {
 	used := make(map[string]bool, len(history)+1)
 	used[serviceRegistration] = true
@@ -327,6 +305,34 @@ func (s *CaretakerService) newFreshRuntimeID(serviceRegistration string, history
 		}
 	}
 	return "", errors.New("fresh caretaker runtime ID allocation exhausted")
+}
+func validateBoundedLaunch(req LaunchRequest) error {
+	const maxString = 4096
+	const maxMembers = 128
+	strings := []string{req.Role, req.Identity.Tenant, req.Identity.Environment, req.Identity.Repo, req.Key, req.InitiativeID, req.ItemKey, req.PlanDigest, req.OperationID, req.Charter.Objective, req.PermissionID, req.ServiceID, req.RequestKey, req.ActorOperationID}
+	for _, value := range strings {
+		if len(value) > maxString {
+			return errors.New("caretaker request field exceeds production limit")
+		}
+	}
+	lists := [][]string{req.ApprovedAreas, req.Charter.KeyResults}
+	for _, values := range lists {
+		if len(values) > maxMembers {
+			return errors.New("caretaker request list exceeds production limit")
+		}
+		for _, value := range values {
+			if len(value) > maxString {
+				return errors.New("caretaker request list member exceeds production limit")
+			}
+		}
+	}
+	return nil
+}
+
+func requestScopeLock(namespace string, identity journal.CaretakerIdentity, initiative string, graph int64) string {
+	raw, _ := json.Marshal([]any{namespace, identity, initiative, graph})
+	sum := sha256.Sum256(raw)
+	return "caretaker-launch:" + hex.EncodeToString(sum[:])
 }
 func requestContentDigest(v any) (string, error) {
 	raw, err := json.Marshal(v)

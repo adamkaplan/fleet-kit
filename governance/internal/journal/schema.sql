@@ -90,6 +90,10 @@ CREATE TABLE IF NOT EXISTS governance_caretaker_replacements (
   registry_key text PRIMARY KEY, request_key text NOT NULL, registration_id text NOT NULL UNIQUE REFERENCES governance_caretaker_runtimes(registration_id),
   record jsonb NOT NULL, saved_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
+CREATE TABLE IF NOT EXISTS governance_caretaker_replacement_events (
+  registration_id text PRIMARY KEY, record jsonb NOT NULL,
+  saved_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
 CREATE TABLE IF NOT EXISTS governance_caretaker_retirements (
   registration_id text PRIMARY KEY REFERENCES governance_caretaker_runtimes(registration_id),
   saved_at timestamptz NOT NULL DEFAULT clock_timestamp()

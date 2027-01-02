@@ -11,6 +11,10 @@ func TestCaretakerResultRejectsUnknownMissingAndTrailingShape(t *testing.T) {
 	for _, raw := range []string{
 		`{"decision":"launched","generation":1,"registration_id":"r","status":"live"}`,
 		`{"decision":"launched","generation":1,"registration_id":"r","status":"live","error_code":"","extra":true}`,
+		`{"decision":"launched","decision":"launched","generation":1,"registration_id":"r","status":"live","error_code":""}`,
+		`{"decision":null,"generation":1,"registration_id":"r","status":"live","error_code":""}`,
+		`{"decision":"launched","generation":"1","registration_id":"r","status":"live","error_code":""}`,
+		`{"decision":"launched","generation":0,"registration_id":"r","status":"live","error_code":""}`,
 		valid + `{}`,
 	} {
 		if _, err := strictResult[CaretakerLaunchResult]([]byte(raw), keys); err == nil {

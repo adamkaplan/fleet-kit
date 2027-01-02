@@ -2,34 +2,34 @@
 
 ## Immutable input
 
-- Required immutable base: `557d245ce15a1f8d37132189ab80140df0fbc561`
-- Verified base tree: `46a5cb1b61445dc3db1d992ff0f7714828f2ef2d`
-- Verified merge parents: `c494837488f9d6d96a4bf3c2dbe1121239306723` and `16db3b48f6ae31ce13b884a710f48985f98d2309`
+- Required immutable base: `2511143447fa32cb7885382916de95e069b1320e`
+- Verified base tree: `8d38d642879b91a93034527a4afd173d42963cc7`
+- Verified merge parents: `376a0665687d6314c3040cc118f9474544cd2924` and `13ace6b130d6dc8fc9658d3fff80865cd6421a78`
 - Before editing, both parents passed `git merge-base --is-ancestor` at the exact base.
 - No fetch, in-pod merge, push or deployment command was used.
 
 ## Production boundary
 
-`governance/internal/kernel/caretaker.go` exposes closed, fail-closed wrappers for all accepted Caretaker JSON-RPC methods. Unknown, missing and trailing result shape is rejected. `governance/internal/service/caretaker.go` is an I/O shell: it reads exact PostgreSQL facts, allocates and durably records a non-reused runtime identity, calls the compiled kernel once, persists the returned answer, or opens one named visible duty. It does not reclassify launch, generation, overlap, lifecycle, health, replacement, progress or duty decisions.
+`governance/internal/kernel/caretaker.go` exposes closed, fail-closed wrappers for all accepted Caretaker JSON-RPC methods. Duplicate, unknown, missing, null, trailing and decision-inconsistent result shapes are rejected. `governance/internal/service/caretaker.go` is an I/O shell: it reads exact PostgreSQL facts, allocates a runtime identity in memory, calls the compiled kernel once, and emits a launch or replacement result only after the runtime and registry effect commit together. Refusal and save failure do not claim a runtime. Production methods accepting arbitrary authority, health, progress, generation or duty facts are not exposed.
 
-`governance/internal/journal/caretaker_store.go` and the adjacent schema additions persist permissions, independent service leases, fixed service/resource identity, full registry and replacement history, runtime allocation, retirements and progress. Permission and lease tables remain independently written; launch request data cannot seed either one. Missing saved authority is represented only as a typed absent fact and cannot create an external effect.
+`governance/internal/journal/caretaker_store.go` and the adjacent schema additions persist permissions, independent service leases, fixed service/resource identity, full registry and replacement history, runtime allocation, retirements and progress. Persisted records require closed, non-null member sets recursively, including nested identities and progress items. Permission and lease tables remain independently written; launch request data cannot seed either one. Launch save checks the exact registry, authority, lease and service snapshots read by Lean. Registry and progress/replacement request keys include the full tenant, environment and repository scope using length-prefixed composition.
 
-The `fleetkit-governance caretaker-launch` command accepts a strict JSON request and obtains authority and service facts from PostgreSQL. Unknown request keys and trailing JSON fail before a kernel call.
+The `fleetkit-governance caretaker-launch` command accepts strict, bounded JSON and obtains authority and service facts from PostgreSQL. Excess input is rejected before decoding; duplicate, unknown and trailing JSON fails before a kernel call. Kernel stdout is also bounded.
 
 ## Crash/durability control
 
-`reconcileUnackedResults` now closes exact result recovery duties for every result whose ACK is already durable, on every tick before processing unacked results. This closes the crash window after ACK insert commit and before `closeResultDuties`, without creating a second ACK row or changing result data. Completion continues to require both zero unacked results and zero open result-recovery duties. A test-only crash point exists immediately after the committed ACK and before duty close; production command wiring does not expose it.
+`reconcileUnackedResults` closes exact result recovery duties for every result whose ACK is already durable, on every tick before processing unacked results. ACK-driven closure is restricted to the closed recovery kinds emitted by result handling; unrelated approval, transport and event duties remain untouched. Completion continues to require zero unacked results and zero open result-recovery duties. A test-only crash point exists immediately after the committed ACK and before duty close; production command wiring does not expose it.
 
 ## Verification run in this worker
 
 ```text
 cd governance
-GOTOOLCHAIN=local go test ./internal/kernel -run 'TestCaretaker'
-exit 0; ok example.com/acme-org/fleet-kit/governance/internal/kernel
+go test -run 'TestStrictProductionJSONRejectsExcessBeforeDecode|^TestCaretakerResult' ./cmd/fleetkit-governance ./internal/kernel
+exit 0; command and kernel strict-result controls passed
 
 cd governance
-GOTOOLCHAIN=local go test -race ./internal/kernel -run 'TestCaretaker'
-exit 0; ok internal/kernel
+go test -run '^TestCaretakerSavedFactRequiresClosedNonNullShape$' ./internal/journal
+exit 0; persisted-fact closed-shape control passed
 
 cd governance
 GOTOOLCHAIN=local go test ./... -run '^$'
