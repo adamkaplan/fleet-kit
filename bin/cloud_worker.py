@@ -325,7 +325,7 @@ def record_lock(state, name):
 
 
 def save_record(state, record):
-    """CAS-like write: a stale object can neither replace nor resurrect a different record generation."""
+    """CAS-like bounded write: a stale or oversize object never replaces a generation."""
     name = record["worker"]
     with record_lock(state, name):
         path = record_path(state, name)
@@ -351,7 +351,14 @@ def save_record(state, record):
         elif marker:
             raise CloudError("the record of %s was removed before a stale save" % name)
         record["_local_record_token"] = secrets_module.token_hex(16)
-        _write_private(path, json.dumps(record, indent=1, sort_keys=True) + "\n")
+        text = json.dumps(record, indent=1, sort_keys=True) + "\n"
+        size = len(text.encode("utf-8"))
+        if size > RECORD_MAX:
+            raise CloudError("the record of %s is too large to save (%d bytes; limit %d)" % (
+                name, size, RECORD_MAX,
+            ))
+        _write_private(path, text)
+
 
 
 def remove_record(state, name):

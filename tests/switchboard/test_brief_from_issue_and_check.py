@@ -51,6 +51,62 @@ class TestBriefFromIssueAndLaunchCheck(unittest.TestCase):
         cls.cw = cls.sb.load_module("cloud_worker").bind(vars(cls.sb))
         cls.cf = cls.cw.cloud_floor
 
+    def test_real_launch_mandate_refuses_brief_file_and_flagless_relaunch_before_spec(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td) / "state"
+            (state / "cloud").mkdir(parents=True)
+            brief = Path(td) / "brief.txt"
+            brief.write_text("Unapproved local text.\n", encoding="utf-8")
+            fake_engine = types.SimpleNamespace(intents=None, config={}, audit=None, actor="cli")
+            env_map = {"CW_FLOOR_EXEC_QUEUE": "1", "CW_REMOTE_BACKEND": "floor"}
+            base_args = dict(
+                name="ws-41-file-refusal", agent="coder", role="coder", repo="acme-org/widget-service",
+                issue=41, branch="work/refusal", base="main", hard="30m", idle=None,
+                reports_to="acme-lead", brief_file=str(brief), brief_from_issue=False,
+                snapshot_issue=False, check=False, shape=None, stack=False, preview=False,
+                priority_class="production", no_commit=False, charter=None, pr_label=None,
+                mandate_id="mnd-41-1", mandate_version=1, mandate_repo="acme-org/widget-service",
+                child_landing_destinations=None, child_delegatable_roles=None, dir=None,
+            )
+            read_calls = []
+            reserve_calls = []
+            with (
+                mock.patch.object(self.cf, "env_of", return_value=env_map),
+                mock.patch.dict(self.cf.D["H"], {
+                    "build_engine": lambda r, n, m: (fake_engine, state, {}),
+                    "read_brief": lambda *a: read_calls.append(True),
+                }),
+                mock.patch.object(self.cw, "load_record", return_value=None),
+            ):
+                with self.assertRaises(self.cw.Refusal) as refused:
+                    self.cf.launch_floor(types.SimpleNamespace(**base_args), mock.Mock(), lambda: 1900000000.0, reserve_calls.append, "acme-org/widget-service", "work/refusal", mock.Mock())
+            self.assertIn("local, stdin, or --brief-file text is not an approved exact source", str(refused.exception))
+            self.assertEqual(read_calls, [])
+            self.assertEqual(reserve_calls, [])
+
+            existing = {
+                "worker": "ws-41-file-refusal", "backend": "floor", "exec_transport": "queue",
+                "exec_client_label": "mnd-41-1.v1", "exec_mandate_repo": "acme-org/widget-service",
+                "exec_mandate_issue": 41, "issue": 41,
+                "exec_spec_sha256": "a" * 64, "exec_deadline_epoch_s": 1900001000,
+            }
+            relaunch_args = dict(base_args, mandate_id=None, mandate_version=None, mandate_repo=None)
+            original = (state / "cloud" / "existing.json")
+            original.write_text(json.dumps(existing), encoding="utf-8")
+            with (
+                mock.patch.object(self.cf, "env_of", return_value=env_map),
+                mock.patch.dict(self.cf.D["H"], {
+                    "build_engine": lambda r, n, m: (fake_engine, state, {}),
+                    "read_brief": lambda *a: read_calls.append(True),
+                }),
+                mock.patch.object(self.cw, "load_record", return_value=existing),
+            ):
+                with self.assertRaises(self.cw.Refusal) as restored:
+                    self.cf.launch_floor(types.SimpleNamespace(**relaunch_args), mock.Mock(), lambda: 1900000000.0, reserve_calls.append, "acme-org/widget-service", "work/refusal", mock.Mock())
+            self.assertIn("local, stdin, or --brief-file text is not an approved exact source", str(restored.exception))
+            self.assertEqual(read_calls, [])
+            self.assertEqual(json.loads(original.read_text(encoding="utf-8")), existing)
+
     def test_extract_brief_from_issue_body_verbatim_and_excludes_delivery(self) -> None:
         body = _sample_issue_body()
         brief = self.cf.extract_brief_from_issue_body(body)
@@ -123,6 +179,9 @@ class TestBriefFromIssueAndLaunchCheck(unittest.TestCase):
         mandate_rec = {
             "mandate_id": "mnd-42-1",
             "grant_version": 1,
+            "mandate_repo": "acme-org/widget-service",
+            "mandate_issue": 42,
+            "source_body_sha256": hashlib.sha256(body.encode("utf-8")).hexdigest(),
             "principal_id": "principal-oid-1",
             "tenant_id": "tenant-acme",
             "environment": "staging",
@@ -259,7 +318,7 @@ class TestBriefFromIssueAndLaunchCheck(unittest.TestCase):
             expected_brief = self.cf.extract_brief_from_issue_body(body)
             self.assertEqual(doc["brief_sha256"], hashlib.sha256(expected_brief.encode("utf-8")).hexdigest())
 
-            # Now simulate an issue edit after approval: MUST refuse (plan_revision_mismatch) and send nothing.
+            # Any body edit must fail the exact approved source digest before send.
             edited_body = _sample_issue_body(extra_plan_note=" TAMPERED")
 
             def fake_fetch_edited(repo, issue, **kwargs):
@@ -277,7 +336,7 @@ class TestBriefFromIssueAndLaunchCheck(unittest.TestCase):
             ):
                 with self.assertRaises(self.cw.Refusal) as ctx:
                     self.cf.launch_floor(args, None, lambda: float(now_s), fake_reserve, "acme-org/widget-service", "main", None)
-            self.assertIn("plan_revision_mismatch", str(ctx.exception))
+            self.assertIn("mandate_source_binding_mismatch", str(ctx.exception))
             self.assertEqual(list(state.iterdir()), [])
 
     def test_uncached_read_bypasses_gh_shim_cache_and_refuses_fresh_edit_and_quota_failure(self) -> None:
@@ -310,6 +369,9 @@ class TestBriefFromIssueAndLaunchCheck(unittest.TestCase):
         mandate_rec = {
             "mandate_id": "mnd-43-1",
             "grant_version": 1,
+            "mandate_repo": "acme-org/widget-service",
+            "mandate_issue": 43,
+            "source_body_sha256": hashlib.sha256(old_body.encode("utf-8")).hexdigest(),
             "principal_id": "principal-oid-1",
             "tenant_id": "tenant-acme",
             "environment": "staging",
@@ -439,7 +501,7 @@ class TestBriefFromIssueAndLaunchCheck(unittest.TestCase):
             ):
                 with self.assertRaises(self.cw.Refusal) as ctx:
                     self.cf.launch_floor(args, None, lambda: float(now_s), lambda _s: None, "acme-org/widget-service", "main", None)
-            self.assertIn("plan_revision_mismatch", str(ctx.exception))
+            self.assertIn("mandate_source_binding_mismatch", str(ctx.exception))
 
             # 2) Fresh read fails (e.g. GitHub quota exhausted) -> refused fail-closed, never falls back to cache!
             fx = json.loads(fixtures.read_text(encoding="utf-8"))
@@ -461,7 +523,8 @@ class TestBriefFromIssueAndLaunchCheck(unittest.TestCase):
         """On a real launch with --brief-from-issue, the 2nd commission check directly before
         sending MUST re-read uncached and refuse if the approval was withdrawn or the issue edited."""
         body = _sample_issue_body()
-        edited_body = _sample_issue_body(extra_plan_note=" EDITED_BETWEEN_CHECKS")
+        edited_body = body.replace("bounded retries", "limited retries")
+        self.assertEqual(len(edited_body), len(body))
         revs = self.cf.extract_exact_plan_revisions(body)
         now_s = int(time.time())
         deadline = now_s + 7200
@@ -487,6 +550,9 @@ class TestBriefFromIssueAndLaunchCheck(unittest.TestCase):
         mandate_rec = {
             "mandate_id": "mnd-44-1",
             "grant_version": 1,
+            "mandate_repo": "acme-org/widget-service",
+            "mandate_issue": 44,
+            "source_body_sha256": hashlib.sha256(body.encode("utf-8")).hexdigest(),
             "principal_id": "principal-oid-1",
             "tenant_id": "tenant-acme",
             "environment": "staging",
