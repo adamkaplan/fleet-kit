@@ -2817,11 +2817,12 @@ class TestExecCommissioningFixture(Base):
         from fleetkit.exec_client.codec import blob_lookup_path_for_key
 
         rej_idem = "c-0f7fd5de3ea44357"
+        rej_domain = "direct:7:owner-1:8:caller-1:%d:%s" % (len(rej_idem), rej_idem)
         real_rejected_blob = {
             "error_code": "delegation_forbidden",
-            "first_operation_id": "op_d10a09f7a1817e77",
+            "first_operation_id": "",
             "idempotency_key": rej_idem,
-            "last_operation_id": "op_d10a09f7a1817e77",
+            "last_operation_id": "",
             "lookup_seq": 1,
             "lookup_status": "rejected",
             "resolved_rev": "",
@@ -2875,6 +2876,8 @@ class TestExecCommissioningFixture(Base):
             "exec_environment": "production",
             "work_id": "",
             "exec_idempotency_key": rej_idem,
+            "exec_domain_key": rej_domain,
+            "exec_spec_sha256": real_rejected_blob["spec_sha256"],
             "exec_objective_check_status": "registered",
             "exec_objective_check_sha256": "b" * 64,
             "exec_client_label": "mnd-rej.v1",
@@ -2885,6 +2888,13 @@ class TestExecCommissioningFixture(Base):
             "reports_to": "floor-landing-design",
         }
         self.cw.save_record(rej_state, rej_rec)
+        (rej_state / "exec-spec-cache.json").write_text(json.dumps({"specs": {rej_domain: {
+            "spec_sha256": real_rejected_blob["spec_sha256"], "work_id": "",
+            "launch_meta": {"worker": "pre-stg-p-085", "idempotency_key": rej_idem},
+        }}}), encoding="utf-8")
+        (rej_state / "exec-submissions.json").write_text(json.dumps({"entries": {rej_domain: {
+            "state": "transport_queued", "spec_sha256": real_rejected_blob["spec_sha256"], "work_id": "",
+        }}}), encoding="utf-8")
         # Item 5: Add an already-admitted record (has work_id) and a saved-result record; neither should cause a lookup!
         self.cw.save_record(rej_state, {
             "worker": "w-admitted", "backend": "floor", "exec_transport": "queue",
@@ -5339,7 +5349,7 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
             ("store", "worker", "w-foreign", "stored_worker_mismatch"),
             ("store", "supervisor_id", "sup-foreign", "stored_supervisor_mismatch"),
             ("store", "environment", "staging", "stored_environment_mismatch"),
-            ("store", "state", "indeterminate", "stored_submission_state_mismatch"),
+            ("store", "state", "rejected", "stored_submission_state_mismatch"),
             ("store", "work_id", "wrk_foreign", "stored_work_id_state_mismatch"),
         ):
             with self.subTest(source=source, field=field):
