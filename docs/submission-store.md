@@ -1,9 +1,11 @@
 # Submission store format
 
-`SubmissionStore` is a thin filesystem shell around the compiled Lean admission
-machine. The authoritative policy decision still comes from
-`exec.admission_step`; Python only maps an exact domain key to a file, validates
-its bound and binding, and commits the resulting bytes.
+`SubmissionStore` is implemented in `fleetkit/exec_client/client.py` and is a
+thin filesystem shell around the compiled Lean admission machine. The
+authoritative policy decision still comes from `exec.admission_step`; Python only
+maps an exact domain key to a file, validates its bound and binding, and commits
+the resulting bytes. It remains importable from both `fleetkit.exec_client` and
+`fleetkit.exec_client.client`.
 
 ## Current generation
 
@@ -20,10 +22,11 @@ aliases and a different manifest path are refused. Each
 domain key is hashed with SHA-256 into a sharded `*-entries/` directory and a
 separate exact membership index. The envelope, index, hash path, shard, store ID,
 generation, and base namespace must agree. An indexed but absent entry is a
-`missing_submission_entry` integrity failure, never first use. Conversely, a
-fully bound entry with no index is recoverable publication: the exact index is
-rebuilt under the store lock. Reads of one key open only its bounded entry and
-membership record. There is no aggregate entry count ceiling. Authorization
+`missing_submission_entry` integrity failure, never first use. A missing index
+is not admitted as a complete v3 entry by read-only inspection. Mutating,
+store-locked recovery may repair only an exactly bound entry and durably fsyncs
+the membership file before commit/cutover. Reads of one key open only its bounded
+entry and membership record and never migrate storage. There is no aggregate entry count ceiling. Authorization
 listing has one exact, fail-closed residual: a single shard may return forward
 pages through 8192 entries, then raises `submission_store_scan_bound`; it never
 claims that tail complete. The logical entry limit remains 4 MiB, while its envelope/index have a separate
@@ -53,7 +56,12 @@ Follow-up: must close before any new guarantee beyond 8192 hot-shard refusals.
 
 ## Legacy migration
 
-A v2 manifest keeps its old entries directory as authority while all bound v3
+Installed writer compatibility is lazy: a mutating operation may migrate a
+recognized old store while holding the exact store lock. The supported
+production cutover is explicit and offline, however: operators quiesce writers
+and invoke `SubmissionStore.migrate()` directly. Refusal inspection, listing,
+`floor read`, and `floor status` never create or migrate a v3 store. A v2
+manifest keeps its old entries directory as authority while all bound v3
 entry files are prepared in a separate generation-scoped directory. A reused
 transaction is normalized from the finite installed v1/v2 tables or the current
 versioned `preparing`/`cutover_pending`/`committed` table. It replays exact
@@ -101,8 +109,11 @@ authorization decision is allowed while preparation is incomplete.
 
 Operational cutover/rollback statement: quiesce every old/new writer, stop the
 old daemon, invoke `SubmissionStore.migrate()` once, verify the v3 manifest, and
-start only the new daemon; if verification fails, keep the service stopped, restore the exact preserved
-v1 or v2 canonical bytes (the v2 entries directory is still present), remove no
-v3 migration files, and start the matching old daemon only after the canonical
-SHA/size matches the saved transaction fact. The operation is offline and
-must never be run concurrently with install or daemon startup.
+start only the new daemon. Before the canonical v3 manifest is written, a
+failure can retain the exact preserved v1/v2 bytes and retry offline. Rollback
+cannot restore old bytes after any v3 write has become available to a writer:
+newer admission and settlement state may then exist only in the v3 generation,
+so rollback requires explicit replay/reconciliation of that newer state. Never
+restart an old daemon merely from an old aggregate backup after a v3 write. The
+operation is offline and must never run concurrently with install or daemon
+startup.

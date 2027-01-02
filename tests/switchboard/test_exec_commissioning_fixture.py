@@ -811,6 +811,51 @@ class TestExecCommissioningFixture(Base):
             dec = decide_commission_check(p)
             self.assertEqual(dec, {"eligible": False, "error_code": "contradictory_proof"})
 
+    def test_foreign_refusal_settlement_ack_remains_pending_without_resend_or_mutation(self):
+        env = self._env()
+        state = self.state
+        worker, idem, domain = "w-foreign-ack", "idem-foreign-ack", "direct:exact-foreign-ack"
+        spec_sha = "a" * 64
+        record = {
+            "worker": worker, "backend": "floor", "runtime_id": "floor/" + worker,
+            "exec_transport": "http", "exec_owner": "owner-1", "exec_supervisor_id": "sup-1",
+            "exec_environment": "production", "exec_idempotency_key": idem,
+            "exec_domain_key": domain, "exec_spec_sha256": spec_sha,
+        }
+        self.cw.save_record(state, record)
+        store = SubmissionStore(state / "exec-submissions.json")
+        store._save({"entries": {domain: {
+            "state": "rejected", "spec_sha256": spec_sha, "work_id": "",
+            "error_code": "approval_revoked", "idempotency_key": idem,
+            "owner": "owner-1", "supervisor_id": "sup-1", "environment": "production",
+            "worker": worker, "settlement_ack": "rejected:foreign-proof",
+        }}})
+        rejection = {
+            "disposition": "rejected", "status": "rejected", "notice_sent": True,
+            "settlement_ack_pending": True, "worker": worker, "idempotency_key": idem,
+            "domain_key": domain, "spec_sha256": spec_sha, "error_code": "approval_revoked",
+            "owner": "owner-1", "supervisor_id": "sup-1", "environment": "production",
+        }
+        journal = state / "exec-delivered-results.json"
+        journal.write_text(json.dumps({"delivered": {"rejected:" + idem: rejection}}, sort_keys=True), encoding="utf-8")
+        before_entry = store._entry_path(domain).read_bytes()
+        before_journal = journal.read_bytes()
+        transport = mock.Mock(side_effect=AssertionError("foreign settlement ACK reached HTTP"))
+        engine = mock.Mock()
+        runner = self.cf.ExecSupervisorRunner(state, env=env)
+        try:
+            with redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(runner._reconcile_rejected_admissions(transport, engine=engine, source=env), [])
+            self.assertIn("settlement_ack_conflict", err.getvalue())
+        finally:
+            runner.close()
+        engine.send.assert_not_called()
+        self.assertEqual(store._entry_path(domain).read_bytes(), before_entry)
+        self.assertEqual(journal.read_bytes(), before_journal)
+        persisted = json.loads(journal.read_text(encoding="utf-8"))["delivered"]["rejected:" + idem]
+        self.assertIs(persisted["notice_sent"], True)
+        self.assertIs(persisted["settlement_ack_pending"], True)
+
     def test_s_com_6_restart_read_status_changed_issue_recipient_corrupt_cache_and_catalog_drift(self):
         with self.assertRaises(self.cf.D["Refusal"]) as cm:
             self._launch_outer(

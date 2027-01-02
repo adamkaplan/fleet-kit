@@ -10355,6 +10355,15 @@ class ExecSupervisorRunner:
                 saved_idem_keys.add(ek)
         noticed = []
         seen_pending_rejections = set()
+        settlement_errors_logged = set()
+
+        def _log_settlement_duty_once(err):
+            code = err.code if isinstance(err, CodecError) else type(err).__name__
+            marker = str(code)
+            if marker in settlement_errors_logged:
+                return
+            settlement_errors_logged.add(marker)
+            print("exec_supervisor: refusal settlement/store recovery pending (error=%s)" % scrub(marker, 80), file=sys.stderr)
         for fname in sorted(os.listdir(records_dir)) if os.path.isdir(records_dir) else ():
             if tick_deadline is not None and time.monotonic() >= tick_deadline:
                 break
@@ -10389,8 +10398,9 @@ class ExecSupervisorRunner:
                     )
                     existing_rej["settlement_ack_pending"] = not settled
                     self._save_delivered_journal(journal_doc, journal_path)
-                except (OSError, ValueError, CodecError, FloorError, D["CloudError"]):
+                except (OSError, ValueError, CodecError, FloorError, D["CloudError"]) as err:
                     existing_rej["settlement_ack_pending"] = True
+                    _log_settlement_duty_once(err)
                 continue
             pending_retry = isinstance(existing_rej, dict) and existing_rej.get("notice_sent") is False
             if pending_retry:
@@ -10562,6 +10572,7 @@ class ExecSupervisorRunner:
                             existing_rej["settlement_ack_pending"] = False
                             self._save_delivered_journal(journal_doc, journal_path)
                     except Exception as err:
+                        _log_settlement_duty_once(err)
                         print("exec_supervisor: refusal settlement proof not saved for %s (%s)" %
                               (scrub(worker_name, 48), scrub(type(err).__name__, 40)), file=sys.stderr)
                 except OSError:
@@ -10598,8 +10609,8 @@ class ExecSupervisorRunner:
                 ):
                     rejection["settlement_ack_pending"] = False
                     settlement_changed = True
-            except (OSError, ValueError, CodecError, FloorError, D["CloudError"]):
-                pass
+            except (OSError, ValueError, CodecError, FloorError, D["CloudError"]) as err:
+                _log_settlement_duty_once(err)
         if settlement_changed:
             try:
                 self._save_delivered_journal(journal_doc, journal_path)
