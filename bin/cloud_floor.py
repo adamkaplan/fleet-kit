@@ -1897,6 +1897,7 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
         refusal_meta = {
             "owner": owner,
             "supervisor_id": supervisor_id,
+            "environment": (env_of().get("CW_FLOOR_ENVIRONMENT") or "production").strip() or "production",
             "worker": name,
             "idempotency_key": idem_key,
             "caller_fingerprint": caller_fp,
@@ -2134,6 +2135,16 @@ def _launch_floor_exec_http(args, engine, state, config, now, repo, branch, base
             if isinstance(confirmed_sha, str) and len(confirmed_sha) == 64:
                 spec_sha256 = confirmed_sha
         else:
+            if refusal_meta is None:
+                refusal_meta = {
+                    "owner": owner,
+                    "supervisor_id": supervisor_id,
+                    "environment": (env_of().get("CW_FLOOR_ENVIRONMENT") or "production").strip() or "production",
+                    "worker": name,
+                    "idempotency_key": idem_key,
+                    "caller_fingerprint": caller_fp,
+                    "deadline_epoch_s": int(spec["limits"]["deadline_epoch_s"]),
+                }
             if obj_check_spec is not None:
                 from fleetkit.exec_client.lifecycle import submit_objective_check_before_coding
 
@@ -6529,9 +6540,9 @@ def _exec_spec_bind_failure_reason(state_dir, domain_key, *, spec_sha256, worker
 
 def _persist_confirmed_exec_work_id_unchecked(
     state_dir, worker_name, idempotency_key, confirmed_wid, *, domain_key="", spec_sha256="",
-    admitted_lookup=None, refusal_out=None
+    admitted_lookup=None, expected_record=None, refusal_out=None
 ):
-    """Recoverably bind one exact admitted ID to record + cached spec under the record writer's lock."""
+    """Bind one fully identified queued admission under the exact record writer lock."""
     wid = str(confirmed_wid or "").strip()
     wname = str(worker_name or "").strip()
     idem_key = str(idempotency_key or "").strip()
@@ -6543,61 +6554,121 @@ def _persist_confirmed_exec_work_id_unchecked(
         return ""
 
     if (
-        not state_dir
-        or not D["valid_name"](wname)
-        or not idem_key
-        or not wid
-        or not expected_domain
-        or not re.fullmatch(r"[0-9a-f]{64}", expected_sha)
-        or not expected_domain.endswith(":%d:%s" % (len(idem_key), idem_key))
+        not state_dir or not D["valid_name"](wname) or not idem_key or not wid
+        or not expected_domain or not re.fullmatch(r"[0-9a-f]{64}", expected_sha)
+        or _exec_domain_record_owner(expected_domain, idem_key) == ""
+        or not isinstance(expected_record, dict)
     ):
         return refuse("incomplete_admission_binding")
+    expected_values = {
+        "worker": wname,
+        "exec_idempotency_key": idem_key,
+        "exec_domain_key": expected_domain,
+        "exec_spec_sha256": expected_sha,
+        "exec_owner": str(expected_record.get("exec_owner") or "").strip(),
+        "exec_supervisor_id": str(expected_record.get("exec_supervisor_id") or "").strip(),
+        "exec_environment": str(expected_record.get("exec_environment") or "").strip(),
+        "runtime_id": str(expected_record.get("runtime_id") or "").strip(),
+    }
+    if any(not value for value in expected_values.values()):
+        return refuse("incomplete_admission_binding")
+    expected_snapshot_refusals = {
+        "worker": "worker_mismatch",
+        "exec_idempotency_key": "idempotency_key_mismatch",
+        "exec_domain_key": "domain_key_mismatch",
+        "exec_spec_sha256": "spec_digest_mismatch",
+    }
+    for field, refusal in expected_snapshot_refusals.items():
+        if str(expected_record.get(field) or "").strip() != expected_values[field]:
+            return refuse(refusal)
+    expected_work_id = str(expected_record.get("work_id") or "").strip()
+
     with D["record_lock"](state_dir, wname):
         rpath = os.path.join(str(state_dir), "cloud", wname + ".json")
         fresh = _read_safe_json_obj(rpath, max_bytes=65536)
-        if not isinstance(fresh, dict) or str(fresh.get("worker") or "").strip() != wname:
+        if not isinstance(fresh, dict):
             return refuse("record_removed")
-        if str(fresh.get("exec_idempotency_key") or "").strip() != idem_key:
-            return refuse("idempotency_key_mismatch")
-        if str(fresh.get("exec_domain_key") or "").strip() != expected_domain:
-            return refuse("domain_key_mismatch")
-        if str(fresh.get("exec_spec_sha256") or "").strip() != expected_sha:
-            return refuse("spec_digest_mismatch")
-        owner = str(fresh.get("exec_owner") or "").strip()
-        if not owner or _exec_domain_record_owner(expected_domain, idem_key) != owner:
+        record_refusals = {
+            "worker": "worker_mismatch",
+            "exec_idempotency_key": "idempotency_key_mismatch",
+            "exec_domain_key": "domain_key_mismatch",
+            "exec_spec_sha256": "spec_digest_mismatch",
+            "exec_owner": "owner_mismatch",
+            "exec_supervisor_id": "supervisor_mismatch",
+            "exec_environment": "environment_mismatch",
+            "runtime_id": "runtime_generation_mismatch",
+        }
+        for field, wanted in expected_values.items():
+            if str(fresh.get(field) or "").strip() != wanted:
+                return refuse(record_refusals[field])
+        owner = expected_values["exec_owner"]
+        supervisor_id = expected_values["exec_supervisor_id"]
+        if _exec_domain_record_owner(expected_domain, idem_key) != owner:
             return refuse("domain_owner_mismatch")
         if str(fresh.get("exec_cancel_state") or "") in ("cancelled", "terminal_preserved") or fresh.get("ended_at"):
             return refuse("record_terminal")
         existing = str(fresh.get("work_id") or "").strip()
+        if existing != expected_work_id:
+            return refuse("work_id_state_mismatch")
         if existing and existing != wid:
-            _log_exec_admission_lookup_error(wname, "work_id_conflict domain=%s idem=%s" % (expected_domain, idem_key))
             return refuse("work_id_conflict")
-        exact_lookup = admitted_lookup if isinstance(admitted_lookup, dict) else None
-        lookup_proves = bool(
-            exact_lookup
-            and str(exact_lookup.get("lookup_status") or "").strip() == "admitted"
-            and str(exact_lookup.get("idempotency_key") or "").strip() == idem_key
-            and str(exact_lookup.get("work_id") or "").strip() == wid
-            and str(exact_lookup.get("spec_sha256") or "").strip() == expected_sha
+
+        spec_problem = _exec_spec_admission_problem(
+            state_dir, expected_domain, expected_sha, wname, idem_key, owner,
         )
-        if exact_lookup is not None and not lookup_proves:
-            return refuse("admission_lookup_mismatch")
+        if spec_problem:
+            return refuse(spec_problem)
         try:
             from fleetkit.exec_client import SubmissionStore
             submission_store = SubmissionStore(os.path.join(str(state_dir), "exec-submissions.json"))
-            preflight = submission_store.check_confirmed_work_id(
-                expected_domain, expected_sha, idem_key, wid,
-                owner=owner, worker=wname,
-                supervisor_id=str(fresh.get("exec_supervisor_id") or ""),
-            )
-            if (
-                not preflight.get("ok")
-                and preflight.get("refusal") == "submission_not_admitted"
-                and lookup_proves
-            ):
-                # The exact point read is durable evidence for the same queued admission.
-                # SubmissionStore executes the compiled transition; Python supplies facts only.
-                submission_store.step(
+            stored = submission_store.get(expected_domain)
+            if not isinstance(stored, dict):
+                return refuse("missing_submission_entry")
+            stored_refusals = {
+                "spec_sha256": "stored_spec_digest_mismatch",
+                "idempotency_key": "stored_idempotency_key_mismatch",
+                "owner": "stored_owner_mismatch",
+                "worker": "stored_worker_mismatch",
+                "supervisor_id": "stored_supervisor_mismatch",
+                "environment": "stored_environment_mismatch",
+            }
+            stored_expected = {
+                "spec_sha256": expected_sha,
+                "idempotency_key": idem_key,
+                "owner": owner,
+                "worker": wname,
+                "supervisor_id": supervisor_id,
+                "environment": expected_values["exec_environment"],
+            }
+            for field, wanted in stored_expected.items():
+                if str(stored.get(field) or "").strip() != wanted:
+                    return refuse(stored_refusals[field])
+            stored_state = str(stored.get("state") or "").strip()
+            stored_wid = str(stored.get("work_id") or "").strip()
+            if stored_state not in ("transport_queued", "admitted"):
+                return refuse("stored_submission_state_mismatch")
+            if stored_state == "transport_queued" and stored_wid:
+                return refuse("stored_work_id_state_mismatch")
+            if stored_wid and stored_wid != wid:
+                return refuse("stored_work_id_conflict")
+
+            if stored_state == "transport_queued":
+                exact_lookup = admitted_lookup if isinstance(admitted_lookup, dict) else None
+                if exact_lookup is None:
+                    return refuse("admission_lookup_missing")
+                lookup_checks = (
+                    ("lookup_status", "admitted", "admission_lookup_status_mismatch"),
+                    ("idempotency_key", idem_key, "admission_lookup_idempotency_mismatch"),
+                    ("work_id", wid, "admission_lookup_work_id_mismatch"),
+                    ("spec_sha256", expected_sha, "admission_lookup_spec_mismatch"),
+                )
+                for field, wanted, refusal in lookup_checks:
+                    if str(exact_lookup.get(field) or "").strip() != wanted:
+                        return refuse(refusal)
+                for field in ("first_operation_id", "last_operation_id"):
+                    if not str(exact_lookup.get(field) or "").strip():
+                        return refuse("admission_lookup_source_mismatch")
+                decision = submission_store.step(
                     expected_domain, expected_sha, "stored_observation",
                     expected_idempotency_key=idem_key,
                     lookup_status="admitted",
@@ -6606,11 +6677,27 @@ def _persist_confirmed_exec_work_id_unchecked(
                     found_spec_sha256=expected_sha,
                     lookup_error_code=str(exact_lookup.get("error_code") or ""),
                 )
-                preflight = submission_store.check_confirmed_work_id(
-                    expected_domain, expected_sha, idem_key, wid,
-                    owner=owner, worker=wname,
-                    supervisor_id=str(fresh.get("exec_supervisor_id") or ""),
-                )
+                if str(decision.get("next_state") or "") != "admitted" or str(decision.get("work_id") or "") != wid:
+                    return refuse("stored_observation_refused")
+                stored = submission_store.get(expected_domain)
+                if (
+                    not isinstance(stored, dict)
+                    or str(stored.get("state") or "") != "admitted"
+                    or str(stored.get("spec_sha256") or "") != expected_sha
+                    or str(stored.get("idempotency_key") or "") != idem_key
+                    or str(stored.get("work_id") or "") != wid
+                    or str(stored.get("owner") or "") != owner
+                    or str(stored.get("worker") or "") != wname
+                    or str(stored.get("supervisor_id") or "") != supervisor_id
+                    or str(stored.get("environment") or "") != expected_values["exec_environment"]
+                ):
+                    return refuse("stored_observation_bind_mismatch")
+
+            preflight = submission_store.check_confirmed_work_id(
+                expected_domain, expected_sha, idem_key, wid,
+                owner=owner, worker=wname, supervisor_id=supervisor_id,
+                environment=expected_values["exec_environment"],
+            )
         except Exception as err:
             code = str(getattr(err, "code", "") or "")
             return refuse(code or ("submission_store_io:%s" % type(err).__name__))
@@ -6640,8 +6727,8 @@ def _persist_confirmed_exec_work_id_unchecked(
         try:
             store_result = submission_store.bind_confirmed_work_id(
                 expected_domain, expected_sha, idem_key, wid,
-                owner=owner, worker=wname,
-                supervisor_id=str(fresh.get("exec_supervisor_id") or ""),
+                owner=owner, worker=wname, supervisor_id=supervisor_id,
+                environment=expected_values["exec_environment"],
             )
         except Exception as err:
             if created_bind == [True]:
@@ -6674,13 +6761,14 @@ def _persist_confirmed_exec_work_id_unchecked(
 
 def _persist_confirmed_exec_work_id(
     state_dir, worker_name, idempotency_key, confirmed_wid, *, domain_key="", spec_sha256="",
-    admitted_lookup=None, refusal_out=None
+    admitted_lookup=None, expected_record=None, refusal_out=None
 ):
     try:
         return _persist_confirmed_exec_work_id_unchecked(
             state_dir, worker_name, idempotency_key, confirmed_wid,
             domain_key=domain_key, spec_sha256=spec_sha256,
-            admitted_lookup=admitted_lookup, refusal_out=refusal_out,
+            admitted_lookup=admitted_lookup, expected_record=expected_record,
+            refusal_out=refusal_out,
         )
     except (OSError, ValueError, FloorError) as err:
         _log_exec_admission_lookup_error(worker_name, "record_io_error:%s" % type(err).__name__)
@@ -6725,11 +6813,25 @@ def _persist_admission_recovery_duty(state_dir, rec, error_code, *, resolved=Fal
     if raw_code.startswith("compiled_kernel_incompatible"):
         code = "kernel_upgrade_required"
     elif raw_code in (
-        "incomplete_admission_binding", "domain_key_mismatch", "spec_digest_mismatch",
-        "domain_owner_mismatch", "idempotency_key_mismatch", "submission_not_admitted",
-        "spec_entry_missing", "spec_launch_meta_mismatch", "missing_submission_entry",
+        "incomplete_admission_binding", "domain_owner_mismatch", "submission_not_admitted",
+        "spec_entry_missing", "missing_submission_entry",
     ):
         code = "incomplete_admission_binding"
+    elif raw_code in (
+        "record_removed", "worker_mismatch", "idempotency_key_mismatch", "domain_key_mismatch",
+        "spec_digest_mismatch", "owner_mismatch", "supervisor_mismatch", "environment_mismatch",
+        "runtime_generation_mismatch", "work_id_state_mismatch", "work_id_conflict",
+        "record_terminal", "spec_cache_unreadable", "spec_launch_meta_mismatch",
+        "stored_spec_digest_mismatch", "stored_idempotency_key_mismatch",
+        "stored_owner_mismatch", "stored_worker_mismatch", "stored_supervisor_mismatch",
+        "stored_environment_mismatch", "stored_submission_state_mismatch", "stored_work_id_state_mismatch",
+        "stored_work_id_conflict", "admission_lookup_missing",
+        "admission_lookup_status_mismatch", "admission_lookup_idempotency_mismatch",
+        "admission_lookup_work_id_mismatch", "admission_lookup_spec_mismatch",
+        "admission_lookup_source_mismatch", "stored_observation_refused",
+        "stored_observation_bind_mismatch",
+    ):
+        code = raw_code
     else:
         return False
     worker = str(rec.get("worker") or "").strip()
@@ -6898,19 +7000,14 @@ def _observe_pending_exec_admission(state_dir, rec, exec_transport):
         lookup = exec_transport.lookup_by_idempotency_key(idem_key)
         if not isinstance(lookup, dict):
             lookup = {"lookup_status": "pending_or_unknown", "idempotency_key": ""}
-        lookup_key = str(lookup.get("idempotency_key") or "").strip()
-        lookup_status = str(lookup.get("lookup_status") or "pending_or_unknown")
         try:
-            decision = store.step(
-                domain_key, spec_sha256, "stored_observation",
-                expected_idempotency_key=idem_key,
-                stored_error_code=str(prior.get("error_code") or ""),
-                lookup_status=str(lookup.get("lookup_status") or "pending_or_unknown"),
-                lookup_idempotency_key=str(lookup.get("idempotency_key") or ""),
-                work_id=str(lookup.get("work_id") or ""),
-                found_spec_sha256=str(lookup.get("spec_sha256") or ""),
-                lookup_error_code=str(lookup.get("error_code") or ""),
-            )
+            decision = decide_admission_step(dict(common, **{
+                "lookup_status": str(lookup.get("lookup_status") or "pending_or_unknown"),
+                "lookup_idempotency_key": str(lookup.get("idempotency_key") or ""),
+                "work_id": str(lookup.get("work_id") or ""),
+                "found_spec_sha256": str(lookup.get("spec_sha256") or ""),
+                "lookup_error_code": str(lookup.get("error_code") or ""),
+            }))
         except KernelError as err:
             return _admission_observation(
                 idem_key=idem_key, lookup_status="pending_or_unknown",
@@ -7069,7 +7166,8 @@ def confirm_caretaker_work_id(state_dir, rec, *, exec_transport=None):
             state_dir, worker, idem_key, confirmed_wid,
             domain_key=str(rec.get("exec_domain_key") or ""),
             spec_sha256=str(rec.get("exec_spec_sha256") or ""),
-            refusal_out=refusal,
+            admitted_lookup=obs.get("lookup") if isinstance(obs.get("lookup"), dict) else None,
+            expected_record=rec, refusal_out=refusal,
         )
         if saved_wid:
             rec["work_id"] = saved_wid
@@ -8074,6 +8172,16 @@ def _bounded_journal_text(value, limit):
     return str(value or "")[:limit]
 
 
+def _durable_observed_landed_sha(value):
+    """Return one bounded exact Git commit identifier, or empty for absent/invalid evidence."""
+    if not isinstance(value, str) or len(value) > 128:
+        return ""
+    exact = value.strip()
+    if not re.fullmatch(r"[0-9a-f]{7,64}", exact):
+        return ""
+    return exact
+
+
 def _result_artifact_manifest(artifacts):
     """Return a bounded allow-list of receipt metadata; never retain URLs or arbitrary fields."""
     if not isinstance(artifacts, list):
@@ -8597,6 +8705,7 @@ class ExecSupervisorRunner:
                     )
                     if match_wid or match_idem:
                         fallback = {
+                            "_cloud_record_persisted": isinstance(matched, dict),
                             "worker": str(lm.get("worker") or ""),
                             "reports_to": str(lm.get("reports_to") or ""),
                             "repo": str(lm.get("repo") or ""),
@@ -8997,6 +9106,17 @@ class ExecSupervisorRunner:
             bundle_guard_error = ""
             bundle_role_unavailable = False
             proof_obj = rcpt.get("proof") if isinstance(rcpt.get("proof"), dict) else {}
+            raw_observed_sha = proof_obj.get("landed_sha")
+            prior_observed_sha = _durable_observed_landed_sha(prior.get("landed_sha")) if isinstance(prior, dict) else ""
+            observed_landed_sha = _durable_observed_landed_sha(raw_observed_sha)
+            if raw_observed_sha not in (None, "") and not observed_landed_sha:
+                no_progress_reason[0] = "observed_landed_sha_invalid"
+                return ""
+            if prior_observed_sha and observed_landed_sha and prior_observed_sha != observed_landed_sha:
+                no_progress_reason[0] = "observed_landed_sha_conflict"
+                return ""
+            if not observed_landed_sha:
+                observed_landed_sha = prior_observed_sha
             names_bundle_candidate = any(
                 isinstance(a, dict) and str(a.get("path") or "") == "candidate.bundle"
                 for a in arts
@@ -9028,12 +9148,12 @@ class ExecSupervisorRunner:
             for a in arts:
                 if isinstance(a, dict) and a.get("kind") == "git_bundle":
                     if not commit_sha and a.get("head_sha"):
-                        commit_sha = str(a.get("head_sha") or "")
+                        commit_sha = _durable_observed_landed_sha(a.get("head_sha"))
                     if not base_sha and a.get("base_sha"):
-                        base_sha = str(a.get("base_sha") or "")
+                        base_sha = _durable_observed_landed_sha(a.get("base_sha"))
             proof_obj_pre = rcpt.get("proof") if isinstance(rcpt.get("proof"), dict) else {}
             if not commit_sha:
-                commit_sha = str(proof_obj_pre.get("landed_sha") or rcpt.get("resolved_rev") or "")
+                commit_sha = observed_landed_sha or _durable_observed_landed_sha(rcpt.get("resolved_rev"))
 
             now_s = int(time.time())
             raw_hold = pending_art_doc["pending"].get(rid)
@@ -9315,6 +9435,8 @@ class ExecSupervisorRunner:
                 # exempt from custody: the block above had to reverify every declared file,
                 # or recover it from the authorized artifact source, before reaching here.
                 prior["artifact_paths"] = [str(path)[:4096] for path in saved_paths[:_EXEC_RESULT_ARTIFACT_MAX_ITEMS]]
+                if observed_landed_sha and str(prior.get("landed_sha") or "") != observed_landed_sha:
+                    prior["landed_sha"] = observed_landed_sha
                 try:
                     runner_self._save_delivered_journal(journal_doc, journal_path)
                 except OSError as err:
@@ -9328,8 +9450,12 @@ class ExecSupervisorRunner:
                 rec_worker = str((record or {}).get("worker") or "").strip()
                 rcpt_wid = str(rcpt.get("work_id") or "").strip()
                 rcpt_idem = str(prior.get("idempotency_key") or rcpt.get("idempotency_key") or "").strip()
-                if rec_worker and not rcpt_wid.endswith(":objective_check"):
-                    _close_cloud_record_from_result(
+                if (
+                    rec_worker
+                    and (record or {}).get("_cloud_record_persisted", True) is not False
+                    and not rcpt_wid.endswith(":objective_check")
+                ):
+                    if not _close_cloud_record_from_result(
                         runner_self.state_dir,
                         rec_worker,
                         work_id=rcpt_wid,
@@ -9337,10 +9463,12 @@ class ExecSupervisorRunner:
                         status=str(rcpt.get("terminal_state") or prior.get("status") or "done"),
                         result_id=rid,
                         ended_at_epoch=prior.get("delivered_at") or now_s,
-                        landed_sha=str(prior.get("landed_sha") or "").strip(),
+                        landed_sha=observed_landed_sha,
                         proof_requirement=str(prior.get("proof_requirement") or ""),
                         proof_satisfied=prior.get("proof_satisfied") is True,
-                    )
+                    ):
+                        no_progress_reason[0] = "record_close_failed"
+                        return ""
                 delivered_budget[0] += 1
                 return str(prior["disposition"])
 
@@ -9377,15 +9505,7 @@ class ExecSupervisorRunner:
                 "status": _bounded_journal_text(rcpt.get("terminal_state") or "", 64),
                 "notice_sent": False,
                 "resolved_rev": _bounded_journal_text(rcpt.get("resolved_rev") or "", 128),
-                "landed_sha": _bounded_journal_text(
-                    proof_obj.get("landed_sha") or "", 128
-                ) if (
-                    (
-                        bool(proof_obj.get("satisfied", False))
-                        and str(proof_obj.get("requirement") or "") in ("landed_commit", "verify_verdict")
-                    )
-                    or str(rcpt.get("resolution_kind") or "") == "late_observed_land"
-                ) else "",
+                "landed_sha": observed_landed_sha,
                 "proof_requirement": _bounded_journal_text(proof_obj.get("requirement") or "", 64),
                 "proof_satisfied": bool(proof_obj.get("satisfied", False)),
                 "summary": _bounded_journal_text(rcpt.get("summary") or "", 4096),
@@ -9566,8 +9686,12 @@ class ExecSupervisorRunner:
             rcpt_wid = str(rcpt.get("work_id") or "").strip()
             rcpt_idem = str(journal_entry.get("idempotency_key") or rcpt.get("idempotency_key") or "").strip()
             rec_worker = str((record or {}).get("worker") or "").strip()
-            if rec_worker and not rcpt_wid.endswith(":objective_check"):
-                _close_cloud_record_from_result(
+            if (
+                rec_worker
+                and (record or {}).get("_cloud_record_persisted", True) is not False
+                and not rcpt_wid.endswith(":objective_check")
+            ):
+                if not _close_cloud_record_from_result(
                     runner_self.state_dir,
                     rec_worker,
                     work_id=rcpt_wid,
@@ -9575,10 +9699,12 @@ class ExecSupervisorRunner:
                     status=str(rcpt.get("terminal_state") or journal_entry.get("status") or "done"),
                     result_id=rid,
                     ended_at_epoch=journal_entry.get("delivered_at") or now_s,
-                    landed_sha=str(proof_obj.get("landed_sha") or ""),
+                    landed_sha=observed_landed_sha,
                     proof_requirement=proof_obj.get("requirement") or "",
                     proof_satisfied=proof_obj.get("satisfied") is True,
-                )
+                ):
+                    no_progress_reason[0] = "record_close_failed"
+                    return ""
 
             delivered_budget[0] += 1
             if getattr(engine, "audit", None) is not None:
@@ -10075,7 +10201,8 @@ class ExecSupervisorRunner:
                         self.state_dir, worker_nm, idem_key, confirmed_wid,
                         domain_key=str(rec.get("exec_domain_key") or ""),
                         spec_sha256=str(rec.get("exec_spec_sha256") or ""),
-                        refusal_out=refusal,
+                        admitted_lookup=obs.get("lookup") if isinstance(obs.get("lookup"), dict) else None,
+                        expected_record=rec, refusal_out=refusal,
                     ):
                         bound_rec = dict(rec)
                         bound_rec["work_id"] = confirmed_wid
@@ -10484,7 +10611,7 @@ class ExecSupervisorRunner:
                             wid,
                             domain_key=str(expected_rec.get("exec_domain_key") or ""),
                             spec_sha256=str(expected_rec.get("exec_spec_sha256") or ""),
-                            refusal_out=refusal,
+                            expected_record=expected_rec, refusal_out=refusal,
                         )
                         if bound != wid:
                             raise D["CloudError"]("mandate work_id bind refused (%s)" % ((refusal or ["work_id_bind_failed"])[0]))
@@ -10535,7 +10662,7 @@ class ExecSupervisorRunner:
                         domain_key=str(expected_rec.get("exec_domain_key") or ""),
                         spec_sha256=str(expected_rec.get("exec_spec_sha256") or ""),
                         admitted_lookup=exact_lookup,
-                        refusal_out=refusal,
+                        expected_record=expected_rec, refusal_out=refusal,
                     )
                     if bound != wid:
                         raise D["CloudError"](
@@ -10899,20 +11026,29 @@ def _close_cloud_record_from_result(state_dir, worker, *, work_id="", idempotenc
         if rid and not str(fresh.get("result_id") or "").strip():
             fresh["result_id"] = rid
             changed = True
-        # An observed late land is still exact terminal evidence.  Satisfaction is
-        # recorded independently so the objective policy, not the writer, decides it.
-        evidence = str(landed_sha or "").strip()
-        if str(fresh.get("exec_result_landed_sha") or "").strip() != evidence:
+        # Observed terminal evidence is durable independently of proof satisfaction.
+        # A retry without a SHA is a no-op; a different exact SHA is an ownership conflict.
+        raw_evidence = landed_sha
+        evidence = _durable_observed_landed_sha(raw_evidence)
+        if raw_evidence not in (None, "") and not evidence:
+            return False
+        stored_evidence = _durable_observed_landed_sha(fresh.get("exec_result_landed_sha"))
+        if evidence and stored_evidence and evidence != stored_evidence:
+            return False
+        if evidence and not stored_evidence:
             fresh["exec_result_landed_sha"] = evidence
             changed = True
         requirement = str(proof_requirement or "")
         if str(fresh.get("exec_result_proof_requirement") or "") != requirement:
             fresh["exec_result_proof_requirement"] = requirement
             changed = True
-        if bool(fresh.get("exec_result_proof_satisfied", False)) != bool(proof_satisfied):
+        if (
+            "exec_result_proof_satisfied" not in fresh
+            or bool(fresh.get("exec_result_proof_satisfied", False)) != bool(proof_satisfied)
+        ):
             fresh["exec_result_proof_satisfied"] = bool(proof_satisfied)
             changed = True
-        return changed
+        return True
 
     return _atomic_update_cloud_record(
         rec_path, expected, close,
