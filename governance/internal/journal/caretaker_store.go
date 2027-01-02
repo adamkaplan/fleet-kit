@@ -803,13 +803,13 @@ func (s *Store) SaveCaretakerReplacementEffectExact(ctx context.Context, replace
 	if predecessorRegistration == "" || scopeLock == "" || runtimeDigest == "" || registryRevision == "" || replacement.Identity.Namespace == "" {
 		return errors.New("caretaker replacement effect is incomplete")
 	}
-	if predecessor.Identity != replacement.Identity || predecessor.Generation != replacement.CurrentGeneration || predecessor.Status != "live" || predecessor.InitiativeID != replacement.InitiativeID || predecessor.ItemKey != replacement.ItemKey || predecessor.PlanDigest != replacement.PlanDigest || predecessor.OperationID != replacement.OperationID || predecessor.GraphRevision != replacement.GraphRevision || !reflect.DeepEqual(predecessor.ApprovedAreas, replacement.ApprovedAreas) || predecessor.PermissionID != replacement.PermissionID || predecessor.GrantVersion != replacement.GrantVersion || predecessor.CharterID != replacement.CharterKey || replacement.CurrentGeneration < 1 || replacement.SuccessorGeneration != replacement.CurrentGeneration+1 || predecessorRegistration == replacement.RegistrationID {
+	if predecessor.Identity != replacement.Identity || predecessor.Generation != replacement.CurrentGeneration || predecessor.Status != "live" || predecessor.InitiativeID != replacement.InitiativeID || predecessor.ItemKey != replacement.ItemKey || predecessor.PlanDigest != replacement.PlanDigest || predecessor.OperationID != replacement.OperationID || predecessor.GraphRevision != replacement.GraphRevision || !reflect.DeepEqual(predecessor.ApprovedAreas, replacement.ApprovedAreas) || predecessor.PermissionID != replacement.PermissionID || predecessor.GrantVersion != replacement.GrantVersion || replacement.CurrentGeneration < 1 || replacement.SuccessorGeneration != replacement.CurrentGeneration+1 || predecessorRegistration == replacement.RegistrationID {
 		return fmt.Errorf("%w: exact predecessor generation", ErrCaretakerFactConflict)
 	}
 	if claim.ItemKey != replacement.ItemKey || claim.PlanDigest != replacement.PlanDigest || claim.GraphRevision != replacement.GraphRevision || claim.OperationID != replacement.OperationID || claim.HolderID != service.HolderID || claim.HolderGen != service.HolderGeneration {
 		return fmt.Errorf("%w: exact replacement claim", ErrCaretakerFactConflict)
 	}
-	if successor.Generation != replacement.SuccessorGeneration || successor.RegistrationID != replacement.RegistrationID || successor.Identity != replacement.Identity || successor.RequestKey != replacement.RequestKey || successor.Status != "live" || successor.InitiativeID != replacement.InitiativeID || successor.ItemKey != replacement.ItemKey || successor.PlanDigest != replacement.PlanDigest || successor.OperationID != replacement.OperationID || successor.GraphRevision != replacement.GraphRevision || !reflect.DeepEqual(successor.ApprovedAreas, replacement.ApprovedAreas) || successor.PermissionID != replacement.PermissionID || successor.GrantVersion != replacement.GrantVersion || successor.CharterID != replacement.CharterID || successor.ServiceID != replacement.ServiceID || successor.ServiceRegistrationID != replacement.ServiceRegistrationID || successor.HolderID != replacement.HolderID || successor.Endpoint != replacement.Endpoint || successor.Repository != replacement.Repository || successor.LandingDestination != replacement.LandingDestination || successor.QueueName != replacement.QueueName || successor.BlobNamespace != replacement.BlobNamespace || successor.SupervisorID != replacement.SupervisorID || successor.EpicID != replacement.EpicID || successor.ChildLanding != replacement.ChildLanding {
+	if successor.Generation != replacement.SuccessorGeneration || successor.RegistrationID != replacement.RegistrationID || successor.Identity != replacement.Identity || successor.RequestKey != replacement.RequestKey || successor.Status != "live" || successor.InitiativeID != replacement.InitiativeID || successor.ItemKey != replacement.ItemKey || successor.PlanDigest != replacement.PlanDigest || successor.OperationID != replacement.OperationID || successor.GraphRevision != replacement.GraphRevision || !reflect.DeepEqual(successor.ApprovedAreas, replacement.ApprovedAreas) || successor.PermissionID != replacement.PermissionID || successor.GrantVersion != replacement.GrantVersion || replacement.CharterKey != replacement.CharterID || successor.CharterID != replacement.CharterID || successor.ServiceID != replacement.ServiceID || successor.ServiceRegistrationID != replacement.ServiceRegistrationID || successor.HolderID != replacement.HolderID || successor.Endpoint != replacement.Endpoint || successor.Repository != replacement.Repository || successor.LandingDestination != replacement.LandingDestination || successor.QueueName != replacement.QueueName || successor.BlobNamespace != replacement.BlobNamespace || successor.SupervisorID != replacement.SupervisorID || successor.EpicID != replacement.EpicID || successor.ChildLanding != replacement.ChildLanding {
 		return fmt.Errorf("%w: exact successor", ErrCaretakerFactConflict)
 	}
 	if permission.Identity != replacement.Identity || permission.PermissionID != replacement.PermissionID || permission.GrantVersion != replacement.GrantVersion || lease.Identity != replacement.Identity || service.Identity != replacement.Identity || event.Identity != replacement.Identity || event.RegistrationID != predecessorRegistration || event.Generation != replacement.CurrentGeneration || event.RequestKey != replacement.RequestKey || event.SourceEvent != replacement.SourceEvent || service.ServiceID != replacement.ServiceID || service.RegistrationID != replacement.ServiceRegistrationID || service.HolderID != replacement.HolderID || service.Endpoint != replacement.Endpoint || service.Repository != replacement.Repository || service.LandingDestination != replacement.LandingDestination || service.QueueName != replacement.QueueName || service.BlobNamespace != replacement.BlobNamespace || service.SupervisorID != replacement.SupervisorID || service.CharterID != replacement.CharterID || service.EpicID != replacement.EpicID || service.ChildLanding != replacement.ChildLanding || lease.Present && (lease.HolderID != service.HolderID || lease.HolderGeneration != service.HolderGeneration || lease.ServiceRegistrationID != service.RegistrationID) {
@@ -884,6 +884,17 @@ func (s *Store) SaveCaretakerReplacementEffectExact(ctx context.Context, replace
 	committedExact := `EXISTS (SELECT 1 FROM governance_caretaker_replacements WHERE registry_key=` + q(replacementKey) + ` AND registration_id=` + q(successorDatabaseID) + ` AND record=` + q(rawReplacement) + `::jsonb)`
 	predecessorExact := `registration_id=` + q(predecessorDatabaseID) + ` AND record=` + q(predecessorRaw) + `::jsonb`
 	predecessorRetiredExact := `registration_id=` + q(predecessorDatabaseID) + ` AND record=` + q(retiredPredecessorRaw) + `::jsonb`
+	// Record whether this call observed an exact replay before entering the
+	// serialized commit. A caller that observed no replacement must insert it;
+	// seeing an exact row only after waiting for the winner is a CAS conflict.
+	preexisting, err := s.psql(ctx, `SELECT `+committedExact)
+	if err != nil {
+		return err
+	}
+	if preexisting != "t" && preexisting != "f" {
+		return fmt.Errorf("%w: replacement pre-read result %q", ErrCaretakerFactConflict, preexisting)
+	}
+	wasCommitted := preexisting == "t"
 	statements := fmt.Sprintf(`BEGIN ISOLATION LEVEL SERIALIZABLE;
 SELECT pg_advisory_xact_lock(hashtextextended(%s,0));
 SELECT pg_advisory_xact_lock(hashtextextended(%s,0));
@@ -908,7 +919,7 @@ DO $predecessor$ BEGIN
  IF NOT ((SELECT EXISTS (SELECT 1 FROM governance_caretaker_registry WHERE %s)) OR (SELECT EXISTS (SELECT 1 FROM governance_caretaker_replacements WHERE registry_key=%s AND registration_id=%s AND record=%s::jsonb)) AND (SELECT EXISTS (SELECT 1 FROM governance_caretaker_registry WHERE %s))) THEN RAISE EXCEPTION 'saved caretaker predecessor conflict'; END IF;
 END $predecessor$;
 INSERT INTO governance_caretaker_runtimes(registration_id,request_key,scope_key,content_digest) VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING;
-INSERT INTO governance_caretaker_replacements(registry_key,request_key,registration_id,record) VALUES (%s,%s,%s,%s::jsonb) ON CONFLICT DO NOTHING;
+WITH ins AS (INSERT INTO governance_caretaker_replacements(registry_key,request_key,registration_id,record) VALUES (%s,%s,%s,%s::jsonb) ON CONFLICT DO NOTHING RETURNING true) SELECT CASE WHEN EXISTS (SELECT 1 FROM ins) THEN 'inserted' ELSE 'replayed' END;
 UPDATE governance_caretaker_registry SET record=jsonb_set(record,'{status}',%s::jsonb) WHERE %s;
 INSERT INTO governance_caretaker_registry(registry_key,request_key,registration_id,record) VALUES (%s,%s,%s,%s::jsonb) ON CONFLICT DO NOTHING;
 INSERT INTO governance_caretaker_retirements(registration_id) VALUES (%s) ON CONFLICT DO NOTHING;
@@ -921,11 +932,18 @@ DO $check$ BEGIN
     OR (SELECT count(*) FROM governance_caretaker_replacements WHERE left(registry_key,length(%s))=%s AND record->'identity'->>'tenant'=%s AND record->'identity'->>'environment'=%s AND record->'identity'->>'repo'=%s AND record->>'initiative_id'=%s AND record->>'item_key'=%s AND (record->>'graph_revision')::bigint=%d) <> %d THEN RAISE EXCEPTION 'saved caretaker replacement conflict'; END IF;
 END $check$;
 COMMIT;`, q("caretaker-scope:"+scope), q("caretaker-permission:"+permissionKey), q("caretaker-service:"+serviceKey), q("caretaker-replacement-event:"+eventKey), q(scopeLock), q("caretaker-claim:"+claim.ItemKey), q(prefix), q(prefix), q(permissionKey), q(scope), q(serviceKey), q(eventKey), q(claim.ItemKey), q(prefix), q(prefix), q(registryRevision), committedExact, q(permissionKey), q(permissionRaw), leaseSnapshot, permissionExpiry, leaseExpiry, claimSnapshot, q(serviceKey), q(serviceRaw), q(eventKey), q(eventRaw), predecessorExact, q(replacementKey), q(successorDatabaseID), q(rawReplacement), predecessorRetiredExact, q(successorDatabaseID), q(replacement.RequestKey), q(scope), q(runtimeDigest), q(replacementKey), q(replacement.RequestKey), q(successorDatabaseID), q(rawReplacement), q(`"retired"`), predecessorExact, q(successorKey), q(successor.RequestKey), q(successorDatabaseID), q(rawSuccessor), q(predecessorDatabaseID), q(successorDatabaseID), q(replacement.RequestKey), q(scope), q(runtimeDigest), q(replacementKey), q(successorDatabaseID), q(rawReplacement), predecessorRetiredExact, q(successorKey), q(successorDatabaseID), q(rawSuccessor), q(predecessorDatabaseID), q(prefix), q(prefix), q(replacement.Identity.Tenant), q(replacement.Identity.Environment), q(replacement.Identity.Repo), q(replacement.InitiativeID), q(replacement.ItemKey), replacement.GraphRevision, replacement.ReplacementCount)
-	_, err = s.psql(ctx, statements)
+	out, err := s.psql(ctx, statements)
 	if err != nil && (strings.Contains(err.Error(), "saved caretaker") || strings.Contains(err.Error(), "could not serialize")) {
 		return fmt.Errorf("%w: %s", ErrCaretakerFactConflict, err)
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	markers := strings.Fields(out)
+	if len(markers) != 1 || (!wasCommitted && markers[0] != "inserted") || (wasCommitted && markers[0] != "replayed") {
+		return fmt.Errorf("%w: replacement transaction marker %q", ErrCaretakerFactConflict, out)
+	}
+	return nil
 }
 
 // SaveCaretakerReplacementEffect is retained as an adapter for journal
