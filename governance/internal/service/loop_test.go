@@ -75,6 +75,7 @@ func TestOnlyVerifiedLandedAUnlocksBWhileCCanRun(t *testing.T) {
 	if _, err := loop.Journal().SaveResult(context.Background(), journal.Result{ReceiptID: t.Name() + "::A", OperationID: "operation-A", ItemID: "A", WorkID: "work-A", ResultID: "result-A", Digest: "digest-A", EndState: "done", OperationState: "succeeded", ProofSatisfied: true, EventID: t.Name() + "::A-result", ExpectedRev: 0}); err != nil {
 		t.Fatalf("save A result: %v", err)
 	}
+	loop.AcceptWorkerAnswer("A", Answer{Terminal: "done", Verified: true, WorkID: "work-A", ResultID: "result-A", Digest: "digest-A"})
 	loop.AcceptLandedEvidence("A", LandingEvidence{
 		Verified:     true,
 		Destination:  "refs/heads/main",

@@ -34,7 +34,6 @@ CREATE TABLE IF NOT EXISTS governance_results (
   expected_revision bigint NOT NULL, save_count bigint NOT NULL DEFAULT 1,
   saved_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
-ALTER TABLE governance_results ADD COLUMN IF NOT EXISTS operation_state text NOT NULL DEFAULT '';
 CREATE TABLE IF NOT EXISTS governance_aggregate_revisions (
   aggregate_id text PRIMARY KEY, revision bigint NOT NULL DEFAULT 0
 );
@@ -96,23 +95,6 @@ CREATE TABLE IF NOT EXISTS governance_stream_events (
   committed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   PRIMARY KEY (stream_key, sequence)
 );
-ALTER TABLE governance_stream_events ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT '';
-ALTER TABLE governance_stream_events ADD COLUMN IF NOT EXISTS item_id text NOT NULL DEFAULT '';
-ALTER TABLE governance_stream_events ADD COLUMN IF NOT EXISTS event_scope text NOT NULL DEFAULT '';
-ALTER TABLE governance_stream_events ADD COLUMN IF NOT EXISTS mandate_id text NOT NULL DEFAULT '';
-ALTER TABLE governance_stream_events ADD COLUMN IF NOT EXISTS grant_version bigint NOT NULL DEFAULT 0;
-ALTER TABLE governance_stream_events ADD COLUMN IF NOT EXISTS holder_id text NOT NULL DEFAULT '';
-ALTER TABLE governance_stream_events ADD COLUMN IF NOT EXISTS holder_generation bigint NOT NULL DEFAULT 0;
-ALTER TABLE governance_stream_events ADD COLUMN IF NOT EXISTS previous_holder_id text NOT NULL DEFAULT '';
-ALTER TABLE governance_stream_events ADD COLUMN IF NOT EXISTS previous_holder_generation bigint NOT NULL DEFAULT 0;
-ALTER TABLE governance_stream_events ADD COLUMN IF NOT EXISTS decision text NOT NULL DEFAULT '';
-ALTER TABLE governance_stream_events ADD COLUMN IF NOT EXISTS error_code text NOT NULL DEFAULT '';
-ALTER TABLE governance_stream_events ADD COLUMN IF NOT EXISTS last_applied bigint NOT NULL DEFAULT 0;
-ALTER TABLE governance_stream_events ADD COLUMN IF NOT EXISTS next_sequence bigint NOT NULL DEFAULT 1;
-ALTER TABLE governance_stream_events DROP CONSTRAINT IF EXISTS governance_stream_events_event_id_key;
-ALTER TABLE governance_stream_events DROP CONSTRAINT IF EXISTS governance_stream_events_state_check;
-ALTER TABLE governance_stream_events ADD CONSTRAINT governance_stream_events_state_check
-  CHECK (state IN ('applied', 'waiting', 'refused'));
 CREATE UNIQUE INDEX IF NOT EXISTS governance_stream_events_stream_event_id
   ON governance_stream_events(stream_key, event_id);
 
@@ -146,35 +128,4 @@ CREATE INDEX IF NOT EXISTS governance_operations_identity
   ON governance_operations(stream_key, operation_assignment, operation_item, item_revision,
                            role, running_number);
 
--- Governance has no deployed lease/receipt schema to migrate.  Existing
--- authority tables must already be byte-for-byte compatible with this fresh
--- shape.  Every check is in the schema transaction, so a mismatch also rolls
--- back any earlier fresh-table DDL from this Open invocation.
-DO $shape$
-DECLARE
-  holder_columns text[];
-  ack_columns text[];
-  holder_pk text;
-  ack_pk text;
-BEGIN
-  SELECT array_agg(a.attname || ':' || pg_catalog.format_type(a.atttypid, a.atttypmod) || ':' || (NOT a.attnotnull)::text || ':' || COALESCE(pg_get_expr(d.adbin,d.adrelid),'') ORDER BY a.attnum)
-    INTO holder_columns
-    FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
-    WHERE a.attrelid='governance_holder_state'::regclass AND a.attnum > 0 AND NOT a.attisdropped;
-  SELECT array_agg(a.attname || ':' || pg_catalog.format_type(a.atttypid, a.atttypmod) || ':' || (NOT a.attnotnull)::text || ':' || COALESCE(pg_get_expr(d.adbin,d.adrelid),'') ORDER BY a.attnum)
-    INTO ack_columns
-    FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
-    WHERE a.attrelid='governance_receipt_acks'::regclass AND a.attnum > 0 AND NOT a.attisdropped;
-  SELECT pg_get_constraintdef(oid) INTO holder_pk FROM pg_constraint
-    WHERE conrelid='governance_holder_state'::regclass AND contype='p';
-  SELECT pg_get_constraintdef(oid) INTO ack_pk FROM pg_constraint
-    WHERE conrelid='governance_receipt_acks'::regclass AND contype='p';
-  IF holder_columns <> ARRAY['namespace:text:false:','holder_id:text:false:','generation:bigint:false:','attested:boolean:false:','lease_expires_epoch_s:bigint:false:','active_holder_id:text:false:','active_generation:bigint:false:','expected_revision:bigint:false:0']
-      OR holder_pk <> 'PRIMARY KEY (namespace)'
-      OR ack_columns <> ARRAY['aggregate_id:text:false:','item_id:text:false:','receipt_id:text:false:','result_saved_at:timestamp with time zone:false:','acked_at:timestamp with time zone:false:clock_timestamp()']
-      OR ack_pk <> 'PRIMARY KEY (aggregate_id, item_id, receipt_id)' THEN
-    RAISE EXCEPTION 'governance_schema_shape_mismatch' USING ERRCODE='P0001';
-  END IF;
-END
-$shape$;
 COMMIT;

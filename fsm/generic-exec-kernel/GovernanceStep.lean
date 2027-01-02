@@ -541,6 +541,8 @@ structure AckAuthorityInput where
   expectedOperationId : String
   expectedItemId : String
   expectedSpecSha256 : String
+  expectedItemKey : String
+  expectedReceiptId : String
   claimItemKey : String
   claimItemId : String
   claimOperationId : String
@@ -569,7 +571,7 @@ structure AckAuthorityDecision where
 
 def decideAckAuthority (inp : AckAuthorityInput) : AckAuthorityDecision :=
   let missing := inp.expectedItemId.isEmpty || inp.expectedSpecSha256.isEmpty ||
-    inp.claimItemKey.isEmpty || inp.claimItemId.isEmpty || inp.claimHolderId.isEmpty ||
+    inp.expectedItemKey.isEmpty || inp.expectedReceiptId.isEmpty || inp.claimItemKey.isEmpty || inp.claimItemId.isEmpty || inp.claimHolderId.isEmpty ||
     inp.expectedOperationId.isEmpty || inp.claimOperationId.isEmpty || inp.orderOperationId.isEmpty ||
     inp.resultOperationId.isEmpty || inp.claimHolderGen == 0 || inp.orderIdempotencyKey.isEmpty || inp.orderItemKey.isEmpty ||
     inp.orderItemId.isEmpty || inp.orderSpecSha256.isEmpty || inp.orderWorkId.isEmpty ||
@@ -581,6 +583,10 @@ def decideAckAuthority (inp : AckAuthorityInput) : AckAuthorityDecision :=
     match checkHolder inp.holder inp.activeHolder inp.nowEpochS with
     | .error "holder_lease_expired" =>
         { allowAck := false, errorCode := "holder_lease_expired" }
+    | .error "missing_holder" =>
+        { allowAck := false, errorCode := "holder_lease_missing" }
+    | .error "unattested_holder" =>
+        { allowAck := false, errorCode := "holder_unattested" }
     | .error _ =>
         { allowAck := false, errorCode := "holder_generation_stale" }
     | .ok () =>
@@ -588,11 +594,13 @@ def decideAckAuthority (inp : AckAuthorityInput) : AckAuthorityDecision :=
           (inp.claimHolderGen < inp.holder.generation || inp.claimHolderId == inp.holder.holderId)
         if !claimEligible then
           { allowAck := false, errorCode := "holder_generation_stale" }
-        else if inp.claimItemId != inp.expectedItemId || inp.claimOperationId != inp.expectedOperationId ||
-            inp.orderItemKey != inp.claimItemKey || inp.orderItemId != inp.expectedItemId ||
+        else if inp.claimItemKey != inp.expectedItemKey || inp.claimItemId != inp.expectedItemId ||
+            inp.claimOperationId != inp.expectedOperationId || inp.orderItemKey != inp.expectedItemKey ||
+            inp.orderIdempotencyKey != inp.expectedItemKey || inp.orderItemId != inp.expectedItemId ||
             inp.orderOperationId != inp.expectedOperationId || inp.orderSpecSha256 != inp.expectedSpecSha256 ||
             inp.orderSubmissionState != .admitted || inp.orderWorkId != inp.resultWorkId ||
-            inp.resultItemId != inp.expectedItemId || inp.resultOperationId != inp.expectedOperationId then
+            inp.resultItemId != inp.expectedItemId || inp.resultOperationId != inp.expectedOperationId ||
+            inp.receiptId != inp.expectedReceiptId then
           { allowAck := false, errorCode := "receipt_binding_mismatch" }
         else if inp.endState == .unknown then
           { allowAck := false, errorCode := "result_end_state_unknown" }

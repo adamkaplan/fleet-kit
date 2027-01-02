@@ -515,6 +515,34 @@ func (l *Loop) eventBlocksItemLocked(itemID string, grantVersion int64, holder j
 	return l.eventBlockReasonLocked(itemID, grantVersion, holder) != ""
 }
 
+type kernelAckAuthorityDecision struct {
+	AllowAck  bool   `json:"allow_ack"`
+	ErrorCode string `json:"error_code"`
+}
+
+func decodeKernelAckAuthority(raw []byte) (kernelAckAuthorityDecision, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return kernelAckAuthorityDecision{}, err
+	}
+	allowRaw, hasAllow := fields["allow_ack"]
+	codeRaw, hasCode := fields["error_code"]
+	if !hasAllow || !hasCode {
+		return kernelAckAuthorityDecision{}, errors.New("ACK decision is missing required fields")
+	}
+	var decision kernelAckAuthorityDecision
+	if err := json.Unmarshal(allowRaw, &decision.AllowAck); err != nil {
+		return kernelAckAuthorityDecision{}, err
+	}
+	if err := json.Unmarshal(codeRaw, &decision.ErrorCode); err != nil {
+		return kernelAckAuthorityDecision{}, err
+	}
+	if decision.AllowAck == (decision.ErrorCode != "") {
+		return kernelAckAuthorityDecision{}, errors.New("ACK decision fields contradict")
+	}
+	return decision, nil
+}
+
 // RecordAck is the service ACK boundary. It observes the same durable event effects as dispatch
 // and outbox recheck, preventing an old holder from recording an ACK after holder change.
 func (l *Loop) RecordAck(ctx context.Context, aggregate, itemID, receipt string) error {
@@ -566,6 +594,7 @@ func (l *Loop) RecordAck(ctx context.Context, aggregate, itemID, receipt string)
 	params := map[string]any{
 		"holder": holderView(holder), "active_holder": activeHolderView(holder), "now_epoch_s": l.nowEpoch(),
 		"operation_id": item.OperationID, "item_id": itemID, "spec_sha256": item.SpecSHA256,
+		"expected_item_key": l.itemKey(item), "expected_receipt_id": receipt,
 		"claim": map[string]any{"item_key": claim.ItemKey, "item_id": claim.ItemID,
 			"operation_id": claim.OperationID, "holder_id": claim.HolderID, "holder_gen": claim.HolderGen},
 		"order": map[string]any{"idempotency_key": order.IdempotencyKey, "item_key": order.ItemKey,
@@ -579,12 +608,9 @@ func (l *Loop) RecordAck(ctx context.Context, aggregate, itemID, receipt string)
 	if err != nil {
 		return fmt.Errorf("%w: step_ack_authority: %v", delivery.ErrPolicyUnknown, err)
 	}
-	var decision struct {
-		AllowAck  bool   `json:"allow_ack"`
-		ErrorCode string `json:"error_code"`
-	}
-	if err := json.Unmarshal(out, &decision); err != nil {
-		return delivery.PolicyUnknown("ack_decision_decode_failed", err)
+	decision, decodeErr := decodeKernelAckAuthority(out)
+	if decodeErr != nil {
+		return delivery.PolicyUnknown("ack_decision_decode_failed", decodeErr)
 	}
 	if !decision.AllowAck {
 		return codeError(decision.ErrorCode)
@@ -600,8 +626,19 @@ func (l *Loop) RecordAck(ctx context.Context, aggregate, itemID, receipt string)
 			ResultWorkID: result.WorkID, ResultID: result.ResultID, ResultDigest: result.Digest, ResultEndState: result.EndState,
 			LeaseExpiresEpochS: holder.LeaseExpiresEpochS, ExpectedRevision: holder.ExpectedRevision,
 		}); err != nil {
-		if errors.Is(err, journal.ErrHolderStateNotFound) {
+		switch {
+		case errors.Is(err, journal.ErrHolderLeaseExpired):
+			return ErrHolderLeaseExpired
+		case errors.Is(err, journal.ErrHolderLeaseMissing):
+			return ErrHolderLeaseMissing
+		case errors.Is(err, journal.ErrHolderGenerationStale):
 			return ErrHolderGenerationStale
+		case errors.Is(err, journal.ErrHolderUnattested):
+			return ErrHolderUnattested
+		case errors.Is(err, journal.ErrMissingSavedRecord):
+			return ErrMissingSavedRecord
+		case errors.Is(err, journal.ErrAckBindingMismatch):
+			return codeError("receipt_binding_mismatch")
 		}
 		return fmt.Errorf("%w: record exact ACK: %v", delivery.ErrPolicyUnknown, err)
 	}

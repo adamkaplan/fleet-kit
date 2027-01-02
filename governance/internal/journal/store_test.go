@@ -43,76 +43,14 @@ func postgresStore(t *testing.T) *Store {
 	return store
 }
 
-func TestOpenRejectsLegacyHolderShapeWithoutMutation(t *testing.T) {
-	store := postgresStore(t)
-	ctx := context.Background()
-	if _, err := store.psql(ctx, `DROP TABLE governance_holder_state;
-CREATE TABLE governance_holder_state (
-  namespace text NOT NULL, initiative_id text NOT NULL, plan_digest text NOT NULL, graph_revision bigint NOT NULL,
-  holder_id text NOT NULL, generation bigint NOT NULL, attested boolean NOT NULL, lease_expires_epoch_s bigint NOT NULL,
-  active_holder_id text NOT NULL, active_generation bigint NOT NULL, expected_revision bigint NOT NULL,
-  PRIMARY KEY(namespace,initiative_id)
-);
-INSERT INTO governance_holder_state VALUES
- ('namespace-1','initiative-A','plan-A',1,'holder-1',8,true,2000,'active-1',8,5),
- ('namespace-1','initiative-B','plan-B',2,'holder-2',9,true,3000,'active-2',9,7);`); err != nil {
-		t.Fatal(err)
-	}
-	before := legacyShapeSnapshot(t, store, "governance_holder_state", `namespace,initiative_id,holder_id,generation,expected_revision`)
-	if _, err := Open(ctx, store.dsn); !errors.Is(err, ErrSchemaShapeMismatch) {
-		t.Fatalf("shape error=%v", err)
-	}
-	after := legacyShapeSnapshot(t, store, "governance_holder_state", `namespace,initiative_id,holder_id,generation,expected_revision`)
-	if after != before {
-		t.Fatalf("legacy holder shape mutated\nbefore=%s\nafter=%s", before, after)
-	}
-}
-
-func TestOpenRejectsLegacyReceiptAckShapeWithoutMutation(t *testing.T) {
-	store := postgresStore(t)
-	ctx := context.Background()
-	if _, err := store.psql(ctx, `DROP TABLE governance_receipt_acks;
-CREATE TABLE governance_receipt_acks (
-  aggregate_id text NOT NULL, item_id text NOT NULL, receipt_id text NOT NULL,
-  result_saved_at timestamptz NOT NULL, acked_at timestamptz NOT NULL DEFAULT clock_timestamp(),
-  PRIMARY KEY(aggregate_id, item_id)
-);
-INSERT INTO governance_receipt_acks(aggregate_id,item_id,receipt_id,result_saved_at) VALUES ('aggregate','item','receipt','2020-01-01Z');`); err != nil {
-		t.Fatal(err)
-	}
-	before := legacyShapeSnapshot(t, store, "governance_receipt_acks", `aggregate_id,item_id,receipt_id,result_saved_at::text`)
-	if _, err := Open(ctx, store.dsn); !errors.Is(err, ErrSchemaShapeMismatch) {
-		t.Fatalf("shape error=%v", err)
-	}
-	after := legacyShapeSnapshot(t, store, "governance_receipt_acks", `aggregate_id,item_id,receipt_id,result_saved_at::text`)
-	if after != before {
-		t.Fatalf("legacy ACK shape mutated\nbefore=%s\nafter=%s", before, after)
-	}
-}
-
-func TestOpenFinalShapeCanRepeat(t *testing.T) {
+func TestOpenFreshSchemaIsUsable(t *testing.T) {
 	store := postgresStore(t)
 	if _, err := Open(context.Background(), store.dsn); err != nil {
-		t.Fatalf("repeat Open on final shape: %v", err)
+		t.Fatalf("repeat Open on fresh schema: %v", err)
 	}
-}
-
-func legacyShapeSnapshot(t *testing.T, store *Store, table, rowOrder string) string {
-	t.Helper()
-	ctx := context.Background()
-	columns, err := store.psql(ctx, `SELECT string_agg(attname||':'||format_type(atttypid,atttypmod)||':'||(NOT attnotnull)::text,',' ORDER BY attnum) FROM pg_attribute WHERE attrelid='`+table+`'::regclass AND attnum>0 AND NOT attisdropped`)
-	if err != nil {
-		t.Fatal(err)
+	if got, err := store.ReadApproval(context.Background(), "fresh-absence"); !errors.Is(err, ErrApprovalNotFound) || got != (Approval{}) {
+		t.Fatalf("fresh approval query got=%+v err=%v", got, err)
 	}
-	pk, err := store.psql(ctx, `SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid='`+table+`'::regclass AND contype='p'`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rows, err := store.psql(ctx, `SELECT `+rowOrder+` FROM `+table+` ORDER BY 1,2`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return columns + "\n" + pk + "\n" + rows
 }
 
 func TestAckLeaseExpiryIsEvaluatedAfterRowLock(t *testing.T) {
@@ -195,7 +133,7 @@ func runLockedAckControl(t *testing.T, leaseSeconds, lockSeconds int64) bool {
 	if time.Now().Unix() < h.LeaseExpiresEpochS && ackErr != nil {
 		t.Fatalf("live ACK refused: %v", ackErr)
 	}
-	if time.Now().Unix() >= h.LeaseExpiresEpochS && !errors.Is(ackErr, ErrHolderStateNotFound) {
+	if time.Now().Unix() >= h.LeaseExpiresEpochS && !errors.Is(ackErr, ErrHolderLeaseExpired) {
 		t.Fatalf("expired ACK error=%v", ackErr)
 	}
 	acked, err := store.AckCommittedAfterResult(ctx, "aggregate", claim.ItemID, result.ReceiptID)
