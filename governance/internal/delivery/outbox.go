@@ -45,6 +45,7 @@ type outboxReply struct {
 var ErrLookupUnknown = errors.New("recipient lookup is unknown")
 var ErrLookupRequired = errors.New("recipient exact-key lookup is required")
 var ErrPermission = errors.New("saved order is no longer permitted")
+var ErrPolicyUnknown = errors.New("saved order policy is unknown")
 
 // Deliver reconciles at most one durable outbox row. transport_queued is committed
 // before the send call; a restart therefore begins with lookup, never a blind send.
@@ -56,7 +57,11 @@ func (o *Outbox) Deliver(ctx context.Context, order journal.Order) (string, erro
 	lookupState := "not_asked"
 	kind := "send"
 	if order.SubmissionState == "transport_queued" {
-		if o.hasRecoveryDuty(ctx, order) {
+		hasDuty, err := o.hasRecoveryDuty(ctx, order)
+		if err != nil {
+			return "", o.unknownDuty(ctx, order, err)
+		}
+		if hasDuty {
 			return "", ErrLookupUnknown
 		}
 		kind = "lookup"
@@ -75,25 +80,28 @@ func (o *Outbox) Deliver(ctx context.Context, order journal.Order) (string, erro
 
 	reply, err := o.call(ctx, recipientWire{Kind: kind, OperationID: order.OperationID, IdempotencyKey: order.IdempotencyKey, ItemID: order.ItemID})
 	if err != nil {
-		if kind == "lookup" {
-			return "", o.unknownDuty(ctx, order, err)
-		}
-		return "", err
+		return "", o.unknownDuty(ctx, order, err)
 	}
 	if kind == "lookup" {
 		if reply.Known {
-			return o.admit(ctx, order, reply)
+			work, err := o.admit(ctx, order, reply)
+			if err != nil {
+				return "", o.unknownDuty(ctx, order, err)
+			}
+			return work, nil
 		}
 		lookupState = reply.LookupState
 		if lookupState == "" {
-			// Legacy exact-key responders used an empty, not-known reply for an
-			// unambiguous absence. Explicit `unknown` remains fail-closed.
-			lookupState = "confirmed_absent"
+			return "", o.unknownDuty(ctx, order, ErrLookupUnknown)
 		}
 		if lookupState != "confirmed_absent" {
 			return "", o.unknownDuty(ctx, order, ErrLookupUnknown)
 		}
-		if o.retryAlreadyCommitted(ctx, order) {
+		retried, err := o.retryAlreadyCommitted(ctx, order)
+		if err != nil {
+			return "", o.unknownDuty(ctx, order, err)
+		}
+		if retried {
 			return "", o.unknownDuty(ctx, order, errors.New("confirmed absent but retry is already uncertain"))
 		}
 		if err := o.permission(ctx, order, lookupState); err != nil {
@@ -104,11 +112,11 @@ func (o *Outbox) Deliver(ctx context.Context, order journal.Order) (string, erro
 		}
 		reply, err = o.call(ctx, recipientWire{Kind: "send", OperationID: order.OperationID, IdempotencyKey: order.IdempotencyKey, ItemID: order.ItemID})
 		if err != nil {
-			return "", err
+			return "", o.unknownDuty(ctx, order, err)
 		}
 	}
 	if !reply.Known && !reply.Received {
-		return "", errors.New("recipient did not admit order")
+		return "", o.unknownDuty(ctx, order, errors.New("recipient did not admit order"))
 	}
 	return o.admit(ctx, order, reply)
 }
@@ -121,6 +129,9 @@ func (o *Outbox) permission(ctx context.Context, order journal.Order, lookup str
 		if errors.Is(err, ErrLookupRequired) {
 			return err
 		}
+		if errors.Is(err, ErrPolicyUnknown) {
+			return o.unknownDuty(ctx, order, err)
+		}
 		if dutyErr := o.refusedDuty(ctx, order, err); dutyErr != nil {
 			return errors.Join(ErrPermission, err, dutyErr)
 		}
@@ -131,7 +142,7 @@ func (o *Outbox) permission(ctx context.Context, order journal.Order, lookup str
 
 func (o *Outbox) admit(ctx context.Context, order journal.Order, reply outboxReply) (string, error) {
 	if reply.WorkID == "" && reply.Known {
-		return "", errors.New("lookup of admitted order omitted work id")
+		return "", o.unknownDuty(ctx, order, errors.New("known admission omitted work id"))
 	}
 	if err := o.Store.SetOrderState(ctx, order.IdempotencyKey, "admitted", reply.WorkID); err != nil {
 		return "", err
@@ -161,31 +172,67 @@ func (o *Outbox) dutyAvailable() time.Time {
 	return o.now()
 }
 
-func (o *Outbox) hasRecoveryDuty(ctx context.Context, order journal.Order) bool {
+func (o *Outbox) hasRecoveryDuty(ctx context.Context, order journal.Order) (bool, error) {
 	if o.Store == nil {
-		return false
+		return false, errors.New("outbox store is required")
 	}
 	_, duties, err := o.Store.ReadProjection(ctx, o.recoveryAggregate(order))
-	return err == nil && len(duties) != 0
+	if err != nil {
+		return false, err
+	}
+	return len(duties) != 0, nil
 }
 
-func (o *Outbox) retryAlreadyCommitted(ctx context.Context, order journal.Order) bool {
+func (o *Outbox) retryAlreadyCommitted(ctx context.Context, order journal.Order) (bool, error) {
 	if o.Store == nil {
-		return false
+		return false, errors.New("outbox store is required")
 	}
 	facts, _, err := o.Store.ReadProjection(ctx, o.retryAggregate(order))
-	return err == nil && facts["committed"] != nil
+	if err != nil {
+		return false, err
+	}
+	if facts["committed"] == nil {
+		return false, nil
+	}
+	return true, o.verifyRetryFact(order, facts["committed"])
+}
+
+func (o *Outbox) verifyRetryFact(order journal.Order, raw []byte) error {
+	var fact struct {
+		IdempotencyKey     string `json:"idempotency_key"`
+		ResolvedBaseDigest string `json:"resolved_base_digest"`
+	}
+	if err := json.Unmarshal(raw, &fact); err != nil || fact.IdempotencyKey != order.IdempotencyKey || fact.ResolvedBaseDigest != order.ResolvedBaseDigest {
+		return errors.New("retry fence identity or digest changed")
+	}
+	return nil
 }
 
 func (o *Outbox) commitRetry(ctx context.Context, order journal.Order) error {
-	_, err := o.Store.ApplyTransition(ctx, journal.Transition{
+	fact, _ := json.Marshal(struct {
+		IdempotencyKey     string `json:"idempotency_key"`
+		ResolvedBaseDigest string `json:"resolved_base_digest"`
+	}{order.IdempotencyKey, order.ResolvedBaseDigest})
+	result, err := o.Store.ApplyTransition(ctx, journal.Transition{
 		EventID: o.retryAggregate(order) + "::committed", AggregateID: o.retryAggregate(order),
-		FactKey: "committed", Fact: []byte(`{"stable_key":true}`),
+		FactKey: "committed", Fact: fact,
 	})
-	if errors.Is(err, journal.ErrRevisionConflict) {
-		return ErrLookupUnknown
+	if err != nil {
+		if errors.Is(err, journal.ErrRevisionConflict) {
+			return errors.Join(ErrLookupUnknown, err)
+		}
+		return err
 	}
-	return err
+	if result.Replay {
+		facts, _, readErr := o.Store.ReadProjection(ctx, o.retryAggregate(order))
+		if readErr != nil {
+			return errors.Join(ErrLookupUnknown, readErr)
+		}
+		if err := o.verifyRetryFact(order, facts["committed"]); err != nil {
+			return errors.Join(ErrLookupUnknown, err)
+		}
+	}
+	return nil
 }
 
 func (o *Outbox) refusedDuty(ctx context.Context, order journal.Order, cause error) error {

@@ -355,11 +355,18 @@ func startAckingRecipient(t *testing.T) string {
 			}
 			go func() {
 				defer conn.Close()
-				var value any
-				if err := json.NewDecoder(bufio.NewReader(conn)).Decode(&value); err != nil {
+				var call struct {
+					Kind   string `json:"kind"`
+					ItemID string `json:"item_id"`
+				}
+				if err := json.NewDecoder(bufio.NewReader(conn)).Decode(&call); err != nil {
 					return
 				}
-				_, _ = conn.Write([]byte(`{"received":true}` + "\n"))
+				if call.Kind == "lookup" {
+					_, _ = conn.Write([]byte(`{"known":false,"lookup_state":"confirmed_absent"}` + "\n"))
+					return
+				}
+				_ = json.NewEncoder(conn).Encode(map[string]any{"known": true, "received": true, "work_id": "work-" + call.ItemID})
 			}()
 		}
 	}()
@@ -370,17 +377,29 @@ func startAckingRecipient(t *testing.T) string {
 func validOptions(t *testing.T) Options {
 	t.Helper()
 	return Options{
-		KernelPath:         processEnv(t, "GOVERNANCE_TEST_KERNEL"),
-		DatabaseURL:        processEnv(t, "GOVERNANCE_TEST_DATABASE_URL"),
-		Namespace:          t.Name(),
-		ApprovalPlanDigest: "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
-		GraphRevision:      1,
-		AuthorityID:        "authority-1",
-		KnownAuthorities:   []string{"authority-1"},
-		ApproverID:         "approver-1",
-		AssessorID:         "assessor-1",
-		PermissionExpiry:   2000,
-		NowEpochS:          1000,
+		KernelPath:               processEnv(t, "GOVERNANCE_TEST_KERNEL"),
+		DatabaseURL:              processEnv(t, "GOVERNANCE_TEST_DATABASE_URL"),
+		Namespace:                t.Name(),
+		ApprovalPlanDigest:       "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+		MandateID:                "mandate-1",
+		GrantVersion:             1,
+		GraphRevision:            1,
+		AuthorityID:              "authority-1",
+		KnownAuthorities:         []string{"authority-1"},
+		ApproverID:               "approver-1",
+		AssessorID:               "assessor-1",
+		PermissionExpiry:         2000,
+		NowEpochS:                1000,
+		HolderID:                 "holder-test",
+		HolderGeneration:         8,
+		ActiveHolderID:           "holder-test",
+		ActiveHolderGeneration:   8,
+		HolderAttested:           true,
+		HolderLeaseExpiresEpochS: 2000,
+		InitialBases: map[string]ResolvedBase{
+			"A": {Tip: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Repository: "acme-org/widget-service", BaseRef: "refs/heads/main", OperationID: "operation-A", SpecSHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+			"C": {Tip: "cccccccccccccccccccccccccccccccccccccccc", Repository: "acme-org/widget-service", BaseRef: "refs/heads/main", OperationID: "operation-C", SpecSHA256: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},
+		},
 	}
 }
 

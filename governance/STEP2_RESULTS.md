@@ -106,3 +106,49 @@ Exact start head: `ede34ef85ca262facfbee2781cc60e5a831bc78f` on the local `main`
 | restart | cursor, waiting rows and holder/permission facts disappeared with the process | `Submit` rehydrates applied effects while every `ApplyEvent` rereads exact cursor/waiting and positive replay state | B3 and B2 restart truth come from the journal rather than a Go state fold |
 
 The current pre-commit patch is `94fa9111615dea82f756431e0263072e1edcebd08a07eede99ddafd6d833611a` from `git diff --binary` before the Job E result append; the committed patch hash and final bundle hash are reported by the handoff command output. No policy decision, Lean model, result schema, or outbox retry model is added or changed in Job E.
+
+# Governance step 2 Job R handoff
+
+Exact start: `ede34ef85ca262facfbee2781cc60e5a831bc78f` on `main` (tree `58feefc92b3197914ff2c32b13c1cbaae5e9f8cb`); parent `aa4a016fe629885002d47112e9bae28ce72bb2a7`. Required ancestors `37f3ee507f36d1f2d50f70dd525500017414d12d` and `6786b0107ce6636f37a172168c229b5decfe987e` remained ancestors. No fetch, merge, rebase, push, PR, or production deployment was performed.
+
+The candidate uses one normal commit from the required head. Database/kernel integration verification is a declared gap in this XS worker: `GOVERNANCE_TEST_DATABASE_URL` and the compiled kernel are not present. The final commit/tree and bundle SHA-256 are emitted after this report is committed because a committed file cannot contain the hash of the commit or bundle that contains it.
+
+| Job | row | exact command | exit | last output | source behavior | joined behavior | root disposition |
+|---|---|---|---:|---|---|---|---|
+| R | claim-without-order kill/restart | `GOVERNANCE_TEST_CRASH_POINT=after_claim_saved_before_order ... run-test-scenario synthetic-abc` (heavy ACR process pair) | gap | compiled-kernel/database inputs absent | `Loop` joined a saved exact claim and then saved the same-key order | shared runner recovers `ClaimsWithoutOrders` before new orders; same holder is not a refusal | implementation complete; process kill verification queued for heavy |
+| R | existing same-holder claim | source path in `RecoverClaims` and `tryDispatch` | compile 0 | all packages compile | an `existing` claim previously returned at SaveClaim | exact same-holder claim proceeds to `step_dispatch` and same-key SaveOrder; mismatch refuses | no copied policy; kernel remains authoritative |
+| R | stale holder | heavy package process pair with changed holder at restart | gap | kernel/database inputs absent | stale holder could be re-sent by local state | claim identity mismatch creates one visible `recover_claim` duty and no order/send | closed in source; heavy assertion remains |
+| R | saved approval | focused service run with changed plan/withdrawal | gap | kernel/database inputs absent | one-tick memory approval was accepted in process memory | exact typed approval is persisted in `governance_approvals`; restart compares identity/version/expiry/revocation | no memory-only permission remains |
+| R | empty lookup | `go test ./internal/delivery -run '^TestEmptyLookupIsUnknownWithOneDutyAndZeroSend$'` | compile 0 / run gap | test compiled; database input absent | empty not-known reply became `confirmed_absent` | empty reply is `ErrLookupUnknown`, one stable visible duty and zero send | fixed; exact zero-send/duty/unknown anchors added |
+| R | DB duty-read error | `go test ./internal/delivery -run` recovery DB-error cases (heavy) | gap | database fault injector absent | `hasRecoveryDuty` treated read error as false | read error is returned as unknown and routed to one visible duty | fixed; no false/no-duty conversion |
+| R | DB retry-read error | retry projection fault case (heavy) | gap | database fault injector absent | `retryAlreadyCommitted` treated error as false | read error is unknown; no send/retry commit proceeds | fixed |
+| R | retry replay | `ApplyTransition` exact replay plus outbox retry | compile 0 / run gap | database input absent | any replay returned safe | replay requires exact stable key and unchanged resolved-base digest; ambiguity is unknown | fixed with exact persisted replay fence |
+| R | result-save-before-ACK | existing `TestRealProcessRestartPersistsExactlyOneResultPerItem` | gap | kernel/database/service inputs absent | ACK could precede custody | shared runner saves result, records save event, then ACK, then rehydrates; production and fixture use it | inherited crash anchor retained |
+| R | production/test shared run | `(cd governance && GOVERNANCE_PRODUCTION_BINARY=/tmp/fleetkit-governance-jobr go test -count=1 -v ./cmd/fleetkit-governance)` | 0 | `--- PASS: TestProductionAndTestCommandsShareServiceRun` | two independent process loops | both commands call `service.Run` with interfaces; only test command supplies crash hook | source anchor passes |
+| R | production binary no hooks | same command, plus `strings /tmp/fleetkit-governance-jobr | rg 'GOVERNANCE_TEST_CRASH_POINT|GOVERNANCE_TEST_CRASH_MARKER|run-test-scenario'` | 0 / no match | `PASS: TestProductionBinaryHasNoScenarioOrCrashHooks` | production could expose fixture controls | no scenario, marker, crash-point string or test environment accepted | AST/binary checks pass |
+| R | missing production configuration | `env -i /tmp/fleetkit-governance-jobr run` | 1 | `production run requires GOVERNANCE_STATE_FILE, ...` | prior command ended with `not configured` | bounded specific missing-input error before side effects | fixed |
+| R | A1–A5 | package-isolated delivery suite with exact compiled kernel/database | gap | exact compiled kernel absent | crash and uncertainty controls are inherited | shared runner preserves exact-key lookup, queued recovery, duty and withdrawal paths | code compiled; heavy zero-skip run required |
+| R | known admitted missing work ID | `TestKnownAdmissionWithoutWorkIDIsUnknown` | compile 0 / run gap | database input absent | known admission with empty WorkID could become a nominal result | it is unknown with one duty and no send | fixed with source anchor |
+| R | C3 unaffected | `go test -run '^$' ./internal/journal` as part compile command; focused C3 not rerun | 0 compile / gap runtime | package compiled | no C3 schema, operation, or event code changed | C3 remains inherited joined evidence; focused heavy rerun required |
+| R | controls/mutants | outbox passing controls plus exact new zero-send/duty/unknown assertions | partial | compile passes; kernel/database process mutants not runnable here | old ambiguity/false-read/replay-unsafe paths become accepted only if controls fail | anchored source controls added for empty lookup and missing WorkID; DB/process mutants remain heavy |
+| R | guard/gaps/hashes | `(cd governance && go test -run '^$' ./...); git diff --check; bin/check-public-names` | 0 / 0 / skipped | all packages compile; no diff whitespace; no private-name list | full suite and guard are not inferred from compile | exact verification gaps recorded | public-name checker skipped only because configured private-name list is unavailable |
+
+## Job R changed rules
+
+| changed rule | old | new | reason |
+|---|---|---|---|
+| run ownership | test command implemented its own tick/delivery loop; production returned `not configured` | `service.Run` owns bounded recovery, pending delivery, result custody and ACK for both commands | one executable behavior surface prevents production divergence |
+| approval custody | successful mandate was remembered in `Loop.approved` | exact typed approval is saved and re-read by principal/approver/assessor/plan/expiry/grant/revocation key | restart permission is authoritative, not a one-tick memory grant |
+| claim/order recovery | same-key existing SaveClaim was treated as no grant and no order could be repaired | exact existing claim is represented to the kernel and repaired to one same-key order; identity mismatch becomes a duty | closes the claim-before-order crash window without takeover weakening |
+| outbox lookup | empty/not-known was legacy absence; DB read errors became false | only explicit `confirmed_absent` permits retry; DB/decode/transport/WorkID ambiguity is unknown plus duty | fail closed before a blind send |
+| retry fence | local/boolean retry state accepted a replay | persisted exact stable key and resolved-base digest fence the returned replay | replay ambiguity cannot turn into duplicate transport |
+| recipient/result interfaces | shell code directly owned sockets and result constants | recipient and exact result-source interfaces feed the shared runner; fixtures are test-command-only | production requires explicit saved records and cannot accept a fixture success path |
+
+## Hashes and disposition
+
+- Start commit: `ede34ef85ca262facfbee2781cc60e5a831bc78f`.
+- Start tree: `58feefc92b3197914ff2c32b13c1cbaae5e9f8cb`.
+- Start parent: `aa4a016fe629885002d47112e9bae28ce72bb2a7`.
+- Pre-report tracked-diff SHA-256: `49579bd20f33ea328a795b824c9bcc97029c865e6f085a37a6a50c89db8a9f5f` (the new untracked `run.go` was included by staging before commit).
+- Final tree, final parents, candidate commit and bundle SHA-256: emitted in the final handoff after commit and bundle creation; no file-self-hash is fabricated.
+- Full package-race suite, process kill, DB fault and compiled-kernel checks are exact gaps, not passes. The recorded successful checks are only compile, production command, AST/binary, diff and public-name-skip results.

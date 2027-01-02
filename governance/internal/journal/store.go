@@ -57,6 +57,47 @@ func eventStreamKey(initiativeID, source string) string {
 	return fmt.Sprintf("%d:%s|%s", len(initiativeID), initiativeID, source)
 }
 
+// Saved mandate approvals are exact typed inputs, never inferred from a prior tick.
+type Approval struct {
+	ApprovalKey, PrincipalID, ApproverID, AssessorID, PlanDigest string
+	ExpiresEpochS, GrantVersion                                  int64
+	Revoked                                                      bool
+}
+
+func (s *Store) SaveApproval(ctx context.Context, a Approval) (bool, error) {
+	if a.ApprovalKey == "" || a.PrincipalID == "" || a.ApproverID == "" || a.AssessorID == "" || a.PlanDigest == "" || a.GrantVersion < 1 {
+		return false, errors.New("saved approval identity is incomplete")
+	}
+	out, err := s.psql(ctx, fmt.Sprintf(`WITH ins AS (INSERT INTO governance_approvals(approval_key,principal_id,approver_id,assessor_id,plan_digest,expires_epoch_s,grant_version,revoked) VALUES (%s,%s,%s,%s,%s,%d,%d,%s) ON CONFLICT DO NOTHING RETURNING true) SELECT true FROM ins UNION ALL SELECT false WHERE NOT EXISTS (SELECT 1 FROM ins);`, q(a.ApprovalKey), q(a.PrincipalID), q(a.ApproverID), q(a.AssessorID), q(a.PlanDigest), a.ExpiresEpochS, a.GrantVersion, b(a.Revoked)))
+	if err != nil {
+		return false, err
+	}
+	got, err := s.ReadApproval(ctx, a.ApprovalKey)
+	if err != nil {
+		return false, err
+	}
+	if got != a {
+		return false, errors.New("saved approval identity changed")
+	}
+	return out == "t", nil
+}
+func (s *Store) ReadApproval(ctx context.Context, key string) (Approval, error) {
+	out, err := s.psql(ctx, `SELECT approval_key,principal_id,approver_id,assessor_id,plan_digest,expires_epoch_s,grant_version,revoked FROM governance_approvals WHERE approval_key=`+q(key))
+	if err != nil {
+		return Approval{}, err
+	}
+	p := strings.Split(out, "\t")
+	if len(p) != 8 {
+		return Approval{}, errors.New("saved approval not found")
+	}
+	expiry, err1 := strconv.ParseInt(p[5], 10, 64)
+	version, err2 := strconv.ParseInt(p[6], 10, 64)
+	if err1 != nil || err2 != nil {
+		return Approval{}, errors.New("saved approval is malformed")
+	}
+	return Approval{ApprovalKey: p[0], PrincipalID: p[1], ApproverID: p[2], AssessorID: p[3], PlanDigest: p[4], ExpiresEpochS: expiry, GrantVersion: version, Revoked: p[7] == "t"}, nil
+}
+
 // Claims.
 type Claim struct {
 	ItemKey, ItemID, PlanDigest string
@@ -136,6 +177,25 @@ func (s *Store) ActiveClaim(ctx context.Context, key string) (Claim, error) {
 	return Claim{ItemKey: p[0], ItemID: p[1], PlanDigest: p[2], GraphRevision: gr, HolderID: p[4], HolderGen: hg, OperationID: p[6], ResolvedBase: p[7]}, nil
 }
 
+func (s *Store) ClaimsWithoutOrders(ctx context.Context) ([]Claim, error) {
+	out, err := s.psql(ctx, `SELECT c.item_key FROM governance_claims c LEFT JOIN governance_orders o ON o.item_key=c.item_key WHERE o.idempotency_key IS NULL ORDER BY c.item_key`)
+	if err != nil {
+		return nil, err
+	}
+	var claims []Claim
+	for _, key := range strings.Split(out, "\n") {
+		if key == "" {
+			continue
+		}
+		claim, err := s.ActiveClaim(ctx, key)
+		if err != nil {
+			return nil, err
+		}
+		claims = append(claims, claim)
+	}
+	return claims, nil
+}
+
 // Orders and outbox.
 type Order struct {
 	OperationID, IdempotencyKey, ItemID, ItemKey, PlanDigest string
@@ -212,6 +272,21 @@ func (s *Store) PendingOrders(ctx context.Context) ([]Order, error) {
 	}
 	return result, nil
 }
+func (s *Store) OrderForItemKey(ctx context.Context, itemKey string) (Order, error) {
+	out, err := s.psql(ctx, `SELECT idempotency_key FROM governance_orders WHERE item_key=`+q(itemKey)+` LIMIT 2`)
+	if err != nil {
+		return Order{}, err
+	}
+	keys := strings.Fields(out)
+	if len(keys) == 0 {
+		return Order{}, errors.New("order not found")
+	}
+	if len(keys) != 1 {
+		return Order{}, ErrOrderConflict
+	}
+	return s.GetOrder(ctx, keys[0])
+}
+
 func (s *Store) OrdersForState(ctx context.Context, state string) ([]Order, error) {
 	out, err := s.psql(ctx, `SELECT idempotency_key FROM governance_orders WHERE submission_state=`+q(state)+` ORDER BY idempotency_key`)
 	if err != nil {
@@ -274,6 +349,33 @@ func (s *Store) ResultIDsByItem(ctx context.Context, aggregate string) (map[stri
 	}
 	return m, nil
 }
+func (s *Store) Results(ctx context.Context) ([]Result, error) {
+	out, err := s.psql(ctx, `SELECT receipt_id,operation_id,item_id,work_id,result_id,digest,end_state,proof_satisfied,event_id,expected_revision FROM governance_results ORDER BY item_id,receipt_id`)
+	if err != nil {
+		return nil, err
+	}
+	var result []Result
+	for _, line := range strings.Split(out, "\n") {
+		if line == "" {
+			continue
+		}
+		p := strings.Split(line, "\t")
+		if len(p) != 10 {
+			return nil, fmt.Errorf("bad saved result %q", line)
+		}
+		verified, err := strconv.ParseBool(p[7])
+		if err != nil {
+			return nil, fmt.Errorf("bad saved result proof %q", p[7])
+		}
+		rev, err := strconv.ParseInt(p[9], 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("bad saved result revision %q", p[9])
+		}
+		result = append(result, Result{ReceiptID: p[0], OperationID: p[1], ItemID: p[2], WorkID: p[3], ResultID: p[4], Digest: p[5], EndState: p[6], ProofSatisfied: verified, EventID: p[8], ExpectedRev: rev})
+	}
+	return result, nil
+}
+
 func (s *Store) ResultSaveCount(ctx context.Context, aggregate, item string) (int, error) {
 	out, err := s.psql(ctx, `SELECT count(*) FROM governance_results WHERE item_id=`+q(item))
 	if err != nil {

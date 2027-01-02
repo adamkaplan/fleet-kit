@@ -9,6 +9,35 @@ import (
 	"time"
 )
 
+func TestProductionAndTestCommandsShareServiceRun(t *testing.T) {
+	for _, path := range []string{"main.go", "../fleetkit-governance-test/main.go"} {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		if !strings.Contains(string(raw), "service.Run(") {
+			t.Fatalf("%s bypasses the shared service run loop", path)
+		}
+	}
+}
+
+func TestProductionMissingConfigurationIsSpecific(t *testing.T) {
+	binary := os.Getenv("GOVERNANCE_PRODUCTION_BINARY")
+	if binary == "" {
+		t.Fatal("GOVERNANCE_PRODUCTION_BINARY is required")
+	}
+	cmd := exec.Command(binary, "run")
+	cmd.Env = []string{}
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("production run unexpectedly succeeded: %s", out)
+	}
+	text := string(out)
+	if !strings.Contains(text, "GOVERNANCE_STATE_FILE") || strings.Contains(text, "not configured") {
+		t.Fatalf("production missing configuration error is not specific: %s", text)
+	}
+}
+
 func TestProductionBinaryHasNoScenarioOrCrashHooks(t *testing.T) {
 	entries, err := os.ReadDir(".")
 	if err != nil {
