@@ -11,6 +11,7 @@ and actual `cmd_read` / `status_lines` callers over:
 from __future__ import annotations
 
 import io
+import hashlib
 import json
 import os
 import sys
@@ -29,15 +30,84 @@ for _p in (TESTS_SWITCHBOARD_DIR, REPO_ROOT, REPO_ROOT / "bin"):
         sys.path.insert(0, str(_p))
 
 from support.core import Base, sb
-from fleetkit.exec_client import SubmissionStore, TransportError
+from fleetkit.exec_client import ExecHttpClient, SubmissionStore, TransportError
 from fleetkit.exec_client.codec import LOOKUP_SCHEMA, canonical_spec_sha256, validate_lookup_response, validate_workspec
 from fleetkit.exec_client.kernel import decide_commission_check
+from fleetkit.exec_client.lifecycle import artifact_result_prefix
 
 REPO_NAME = "acme-org/widget-service"
 
 
+def _saved_result_files(results_dir, result_id):
+    """Find one saved result's files, with an optional 16-hex identity suffix."""
+    root = Path(results_dir)
+    if not root.is_dir():
+        return []
+    prefix = artifact_result_prefix(str(result_id or ""))
+    found = []
+    for path in root.iterdir():
+        if not path.is_file() or not path.name.startswith(prefix):
+            continue
+        bare = path.name[:-19] if len(path.name) >= 19 and path.name[-19:-16] == "--" and all(c in "0123456789abcdef" for c in path.name[-16:]) else path.name
+        if bare.startswith(prefix):
+            found.append(path)
+    return found
+
+
+def _saved_bytes_with_sha(paths, expected):
+    return any(
+        path.read_bytes() == expected
+        and hashlib.sha256(path.read_bytes()).hexdigest() == hashlib.sha256(expected).hexdigest()
+        for path in paths
+    )
+
+
 def _blocked_network(*_args, **_kwargs):
     raise AssertionError("network call forbidden in isolated commissioning fixture")
+
+
+class _MandateBindingTransport:
+    """Runner-level fake transport with exact admission and cancel counters."""
+
+    def __init__(self, *, idempotency_key, spec_sha256, work_id, lookup_spec_sha256=None):
+        self.idempotency_key = idempotency_key
+        self.spec_sha256 = spec_sha256
+        self.lookup_spec_sha256 = lookup_spec_sha256 or spec_sha256
+        self.work_id = work_id
+        self.lookup_calls = []
+        self.cancel_calls = []
+        self.job_calls = []
+
+    def lookup_by_idempotency_key(self, idempotency_key):
+        self.lookup_calls.append(idempotency_key)
+        if idempotency_key != self.idempotency_key:
+            return {
+                "lookup_status": "pending_or_unknown",
+                "idempotency_key": idempotency_key,
+                "work_id": "",
+                "state": "",
+                "spec_sha256": "",
+            }
+        return {
+            "lookup_status": "admitted",
+            "idempotency_key": idempotency_key,
+            "work_id": self.work_id,
+            "state": "running",
+            "spec_sha256": self.lookup_spec_sha256,
+        }
+
+    def cancel_admission(self, work_id, operation_id=None, idempotency_key=""):
+        self.cancel_calls.append((work_id, idempotency_key))
+        return {
+            "outcome": "confirmed",
+            "work_id": work_id,
+            "state": "cancelled",
+            "terminal_preserved": False,
+        }
+
+    def submit_admission(self, spec, *, prepared=None):
+        self.job_calls.append(dict(spec))
+        raise AssertionError("mandate reconciliation must not submit a job")
 
 
 class _SyntheticQueueBlobTransport:
@@ -114,6 +184,8 @@ def _valid_raw_facts(**overrides) -> dict:
 class TestExecCommissioningFixture(Base):
     def setUp(self):
         super().setUp()
+        old_umask = os.umask(0o077)
+        self.addCleanup(os.umask, old_umask)
         self.cw = sb.load_module("cloud_worker").bind(vars(sb))
         self.cf = self.cw.cloud_floor
         self._td = tempfile.TemporaryDirectory(prefix="comm-fix-")
@@ -174,6 +246,7 @@ class TestExecCommissioningFixture(Base):
         env=None,
         transport=None,
         who="requester-1",
+        real_records=False,
     ):
         """Drive outer `cloud_floor.launch_floor` with isolated state and synthetic transport."""
         tr = self.transport if transport is None else transport
@@ -181,9 +254,31 @@ class TestExecCommissioningFixture(Base):
         cfg = {"land_repos": [REPO_NAME]}
         eng = mock.Mock()
         eng.now.return_value = self.clock[0]
-        brief_path = self.state / f"{args.name}.brief.txt"
-        brief_path.write_text(brief, encoding="utf-8")
-        args.brief_file = str(brief_path)
+        real_mandate = (
+            (os.environ.get("CW_FLOOR_REQUIRE_MANDATE") or eff_env.get("CW_FLOOR_REQUIRE_MANDATE") or "").strip().lower() in ("1", "true", "yes")
+            or bool(os.environ.get("CW_MANDATE_ID") or getattr(args, "mandate_id", None))
+        )
+        custom_mandate_issue_body = "## Goal\nSynthetic approved control.\n\n## Plan\nVerify the exact issue body.\n\n## Criteria\nOne exact submission.\n\n## Delivery\nReport only.\n"
+        effective_facts_provider = facts_provider
+        if real_mandate and facts_provider is not None:
+            def _wrapped_provider(n, r, s):
+                facts = dict(facts_provider(n, r, s) or {})
+                facts.setdefault("issue_body", custom_mandate_issue_body)
+                if isinstance(facts.get("mandate"), dict):
+                    facts["mandate"] = dict(facts["mandate"])
+                    facts["mandate"].setdefault("mandate_repo", "acme-org/project-repo")
+                    facts["mandate"].setdefault("mandate_issue", int(args.issue or 0))
+                return facts
+            effective_facts_provider = _wrapped_provider
+        if real_mandate:
+            args.brief_file = None
+            if not bool(getattr(args, "snapshot_issue", False)):
+                args.brief_from_issue = True
+            args.snapshot_issue = bool(getattr(args, "snapshot_issue", False))
+        else:
+            brief_path = self.state / f"{args.name}.brief.txt"
+            brief_path.write_text(brief, encoding="utf-8")
+            args.brief_file = str(brief_path)
 
         def _fake_build_engine(_runner, _now, _mode, writable=True):
             return eng, self.state, cfg
@@ -192,14 +287,24 @@ class TestExecCommissioningFixture(Base):
             return Path(path_arg).read_text(encoding="utf-8")
 
         def _fake_save(st, rec):
-            (Path(st) / "cloud" / f"{rec['worker']}.json").write_text(json.dumps(rec), encoding="utf-8")
+            path = Path(st) / "cloud" / f"{rec['worker']}.json"
+            path.write_text(json.dumps(rec), encoding="utf-8")
+            path.chmod(0o600)
 
         def _fake_load(st, wname):
             p = Path(st) / "cloud" / f"{wname}.json"
             return json.loads(p.read_text(encoding="utf-8")) if p.is_file() else None
 
+        real_save, real_load = self.cw.save_record, self.cw.load_record
+        save_impl, load_impl = (real_save, real_load) if real_records else (_fake_save, _fake_load)
+
+        mandate_build_patch = (
+            mock.patch.object(self.cf, "build_github_mandate_facts", side_effect=lambda *a, **k: effective_facts_provider(a[0], a[1] if len(a) > 1 else args.issue, None))
+            if real_mandate and facts_provider is not None else mock.patch.object(self.cf, "build_github_mandate_facts", wraps=self.cf.build_github_mandate_facts)
+        )
         with mock.patch.dict(os.environ, eff_env, clear=False), \
-             mock.patch.object(self.cf, "COMMISSION_FACTS_PROVIDER", facts_provider), \
+             mock.patch.object(self.cf, "COMMISSION_FACTS_PROVIDER", effective_facts_provider), \
+             mandate_build_patch, \
              mock.patch.object(self.cf, "_verify_exec_kernel", return_value=None), \
              mock.patch.object(self.cf, "floor_who", return_value=who), \
              mock.patch.object(self.cf, "_ensure_floor_settings", return_value=eff_env), \
@@ -210,8 +315,8 @@ class TestExecCommissioningFixture(Base):
                  "uses_spire_land": lambda _c, _r: True,
                  "read_brief": _fake_read_brief,
              }), \
-             mock.patch.object(self.cw, "save_record", _fake_save), \
-             mock.patch.object(self.cw, "load_record", _fake_load), \
+             mock.patch.object(self.cw, "save_record", save_impl), \
+             mock.patch.object(self.cw, "load_record", load_impl), \
              mock.patch.object(self.cw, "route", lambda wname: _fake_load(self.state, wname)), \
              mock.patch.object(self.cw, "_audit", lambda *a, **k: None), \
              mock.patch.object(self.cw, "_registry_note", lambda *a, **k: None):
@@ -228,6 +333,337 @@ class TestExecCommissioningFixture(Base):
         sid = self.cf.session_key(who, worker_name, REPO_NAME)
         ikey = self.cf.launch_key(who, sid)
         return "direct:%d:%s:%d:%s:%d:%s" % (len(owner), owner, len(who), who, len(ikey), ikey)
+
+    def test_60kb_brief_record_stays_readable_and_cache_missing_uses_bounded_digests(self):
+        """A normal large brief keeps exact cache state but only seven digests in the cloud record."""
+        args = self._args(name="w-order-large", role="caretaker", reports_to="lead-ops", issue=0)
+        args.child_landing_destinations = ["refs/heads/main"]
+        brief = "Large approved brief:\n" + ("x" * 60000)
+        facts = None
+
+        def _launch(launch_args, launch_brief):
+            def _submit(_client, spec, *_a, **_kw):
+                self.transport.queue_posts.append(dict(spec))
+                return {
+                    "decision": {"next_state": "transport_queued", "action": "allow_initial_submit", "error_code": ""},
+                    "work_id": "",
+                    "http_called": True,
+                }
+            with mock.patch.object(ExecHttpClient, "submit", _submit):
+                return self._launch_outer(
+                    launch_args, facts_provider=facts, brief=launch_brief, real_records=True,
+                )
+
+        self.assertEqual(_launch(args, brief), 0)
+        self.assertEqual(len(self.transport.queue_posts), 1)
+        self.assertEqual(self.cw.RECORD_MAX, 8192)
+        record_path = self.state / "cloud" / "w-order-large.json"
+        first_bytes = record_path.read_bytes()
+        self.assertLess(len(first_bytes), self.cw.RECORD_MAX)
+        loaded = self.cw.load_record(str(self.state), args.name)
+        self.assertIsNotNone(loaded)
+        digest_fields = loaded["exec_approved_order_sha256"]
+        self.assertEqual(
+            set(digest_fields),
+            {
+                "delegated_child_inputs", "launch_control", "source_binding", "role_grant",
+                "environment_grant", "canonical_spec", "approved_commission_request",
+            },
+        )
+        self.assertTrue(all(len(value) == 64 for value in digest_fields.values()))
+        self.assertNotIn("exec_approved_order", loaded)
+        self.assertNotIn("x" * 60000, record_path.read_text(encoding="utf-8"))
+        self.assertEqual(loaded["summary"], self.cf.brief_summary(brief, args.name))
+        cache_doc = json.loads((self.state / "exec-spec-cache.json").read_text(encoding="utf-8"))
+        saved_order = next(iter(cache_doc["specs"].values()))["approved_order"]
+        self.assertEqual(saved_order["canonical_spec"]["brief"]["text"], brief)
+
+        oversized_control = dict(loaded, exec_approved_order=saved_order)
+        with self.assertRaises(self.cw.CloudError) as oversized:
+            self.cw.save_record(str(self.state), oversized_control)
+        self.assertIn(str(self.cw.RECORD_MAX), str(oversized.exception))
+        self.assertEqual(record_path.read_bytes(), first_bytes)
+
+        self.assertEqual(_launch(types.SimpleNamespace(**vars(args)), brief), 0)
+        self.assertEqual(len(self.transport.queue_posts), 1)
+        self.assertEqual(record_path.read_bytes(), first_bytes)
+
+        (self.state / "exec-spec-cache.json").unlink()
+        self.assertEqual(_launch(types.SimpleNamespace(**vars(args)), brief), 0)
+        self.assertEqual(len(self.transport.queue_posts), 1)
+        self.assertEqual(record_path.read_bytes(), first_bytes)
+
+        original_record = json.loads(first_bytes.decode("utf-8"))
+        for field in original_record["exec_approved_order_sha256"]:
+            with self.subTest(mutant=field):
+                self.assertEqual(_launch(types.SimpleNamespace(**vars(args)), brief), 0)
+                self.assertEqual(len(self.transport.queue_posts), 1)
+                self.assertEqual(record_path.read_bytes(), first_bytes)
+                damaged_digest = dict(original_record)
+                damaged_digest["exec_approved_order_sha256"] = dict(original_record["exec_approved_order_sha256"])
+                damaged_digest["exec_approved_order_sha256"][field] = "0" * 64
+                record_path.write_text(json.dumps(damaged_digest), encoding="utf-8")
+                with self.assertRaises(self.cf.D["Refusal"]) as digest_mutant:
+                    _launch(types.SimpleNamespace(**vars(args)), brief)
+                self.assertIn("field=" + field, str(digest_mutant.exception))
+                self.assertEqual(len(self.transport.queue_posts), 1)
+                record_path.write_bytes(first_bytes)
+
+        changed_dest = types.SimpleNamespace(**vars(args))
+        changed_dest.child_landing_destinations = ["refs/heads/other"]
+        with self.assertRaises(self.cf.D["Refusal"]) as refused:
+            _launch(changed_dest, brief)
+        self.assertIn("field=delegated_child_inputs", str(refused.exception))
+        self.assertEqual(len(self.transport.queue_posts), 1)
+
+        with self.assertRaises(self.cf.D["Refusal"]) as changed_brief:
+            _launch(types.SimpleNamespace(**vars(args)), brief + " changed")
+        self.assertIn("field=canonical_spec", str(changed_brief.exception))
+        self.assertEqual(len(self.transport.queue_posts), 1)
+
+        damaged = json.loads(record_path.read_text(encoding="utf-8"))
+        del damaged["exec_approved_order_sha256"]["environment_grant"]
+        record_path.write_text(json.dumps(damaged), encoding="utf-8")
+        with self.assertRaises(self.cf.D["Refusal"]) as missing:
+            _launch(types.SimpleNamespace(**vars(args)), brief)
+        self.assertIn("field=environment_grant", str(missing.exception))
+        self.assertEqual(len(self.transport.queue_posts), 1)
+        record_path.write_bytes(first_bytes)
+
+    def test_record_save_counts_fresh_token_at_exact_limit_and_catches_lock_size_mutants(self):
+        """The generation-token bytes are inside the 8192-byte cap; bypass mutants fail controls."""
+
+        token = "t" * 32
+
+        def _record_at_limit(worker):
+            record = {"worker": worker, "url": "https://floor.example.internal", "runtime_id": "floor/" + worker}
+            low, high = 0, self.cw.RECORD_MAX
+            while low < high:
+                mid = (low + high + 1) // 2
+                candidate = dict(record, padding="x" * mid, _local_record_token=token)
+                encoded = (json.dumps(candidate, indent=1, sort_keys=True) + "\n").encode("utf-8")
+                if len(encoded) <= self.cw.RECORD_MAX:
+                    low = mid
+                else:
+                    high = mid - 1
+            result = dict(record, padding="x" * low)
+            counted = dict(result, _local_record_token=token)
+            self.assertEqual(len((json.dumps(counted, indent=1, sort_keys=True) + "\n").encode("utf-8")), self.cw.RECORD_MAX)
+            return result
+
+        worker = "record-boundary"
+        boundary = _record_at_limit(worker)
+        with mock.patch.object(self.cw.secrets_module, "token_hex", return_value=token):
+            self.cw.save_record(self.state, dict(boundary))
+        path = self.state / "cloud" / (worker + ".json")
+        old = path.read_bytes()
+        self.assertEqual(len(old), self.cw.RECORD_MAX)
+        oversized = dict(json.loads(old), padding=json.loads(old)["padding"] + "x")
+        with mock.patch.object(self.cw.secrets_module, "token_hex", return_value=token):
+            with self.assertRaises(self.cw.CloudError):
+                self.cw.save_record(self.state, oversized)
+        self.assertEqual(path.read_bytes(), old)
+
+        source = Path(self.cw.__file__).read_text(encoding="utf-8")
+        size_source = source.replace("if size > RECORD_MAX:", "if False and size > RECORD_MAX:", 1)
+        lock_source = source.replace("with record_lock(state, name):", "with contextlib.nullcontext():", 1)
+        self.assertNotEqual(size_source, source)
+        self.assertNotEqual(lock_source, source)
+
+        def _mutant(name, text):
+            module = types.ModuleType(name)
+            module.__file__ = str(Path(self.cw.__file__))
+            exec(compile(text, module.__file__, "exec"), module.__dict__)
+            module.H = dict(self.cw.H)
+            return module
+
+        size_mutant = _mutant("cloud_worker_size_mutant", size_source)
+        size_state = Path(self._td.name) / "size-mutant"
+        (size_state / "cloud").mkdir(parents=True)
+        size_worker = "size-mutant"
+        small = {"worker": size_worker, "url": "https://floor.example.internal", "runtime_id": "floor/size-mutant", "padding": "x"}
+        size_mutant.save_record(size_state, dict(small))
+        size_old = (size_state / "cloud" / (size_worker + ".json")).read_bytes()
+        size_mutant_record = dict(json.loads(size_old), padding="x" * self.cw.RECORD_MAX)
+        with mock.patch.object(size_mutant.secrets_module, "token_hex", return_value=token):
+            size_mutant.save_record(size_state, size_mutant_record)
+        self.assertGreater((size_state / "cloud" / (size_worker + ".json")).stat().st_size, size_mutant.RECORD_MAX)
+
+        lock_mutant = _mutant("cloud_worker_lock_mutant", lock_source)
+        lock_state = Path(self._td.name) / "lock-mutant"
+        (lock_state / "cloud").mkdir(parents=True)
+        lock_record = {"worker": "lock-mutant", "url": "https://floor.example.internal", "runtime_id": "floor/lock-mutant"}
+        with mock.patch.object(self.cw, "record_lock", side_effect=AssertionError("control entered lock")):
+            with self.assertRaisesRegex(AssertionError, "control entered lock"):
+                self.cw.save_record(lock_state, dict(lock_record))
+        with mock.patch.object(lock_mutant, "record_lock", side_effect=AssertionError("mutant entered lock")):
+            lock_mutant.save_record(lock_state, dict(lock_record))
+        self.assertTrue((lock_state / "cloud" / "lock-mutant.json").is_file())
+
+    def test_existing_launch_compares_complete_approved_order_before_exists(self):
+        """RED matrix at ba7d3664: positive fingerprints accepted delegated and grant drift as exists."""
+        facts = lambda _n, _r, _s: _valid_raw_facts(delegation_supported=True)
+
+        def _control_then_mutant(name, base_args, change, expected_field, *, env=None, prune=False):
+            self.assertEqual(self._launch_outer(base_args, facts_provider=facts, env=env), 0)
+            posts = len(self.transport.queue_posts)
+            record_path = self.state / "cloud" / (name + ".json")
+            original_record = record_path.read_bytes()
+            self.assertEqual(self._launch_outer(base_args, facts_provider=facts, env=env), 0)
+            self.assertEqual(len(self.transport.queue_posts), posts, "identical control posted again")
+            self.assertEqual(record_path.read_bytes(), original_record, "identical control rewrote the record")
+            if prune:
+                (self.state / "exec-spec-cache.json").unlink(missing_ok=True)
+            changed_args, changed_env = change(base_args, env)
+            with self.assertRaises(self.cf.D["Refusal"]) as refused:
+                self._launch_outer(changed_args, facts_provider=facts, env=changed_env)
+            self.assertIn("field=", str(refused.exception))
+            self.assertIn(expected_field, str(refused.exception))
+            self.assertEqual(len(self.transport.queue_posts), posts, "mismatch submitted")
+            self.assertEqual(record_path.read_bytes(), original_record, "mismatch rewrote the record")
+
+        base_dest = self._args(name="w-order-dest", role="caretaker", reports_to="lead-ops", issue=0)
+        base_dest.child_landing_destinations = ["refs/heads/main"]
+        def _change_dest(args, env):
+            changed = types.SimpleNamespace(**vars(args))
+            changed.child_landing_destinations = ["refs/heads/other"]
+            return changed, env
+        _control_then_mutant("w-order-dest", base_dest, _change_dest, "delegated_child_inputs", prune=True)
+
+        base_roles = self._args(name="w-order-roles", role="caretaker", reports_to="lead-ops", issue=0, no_child_landing=True)
+        base_roles.child_delegatable_roles = ["coder", "tester"]
+        def _change_roles(args, env):
+            changed = types.SimpleNamespace(**vars(args))
+            changed.child_delegatable_roles = ["coder", "policy-auditor"]
+            return changed, env
+        _control_then_mutant("w-order-roles", base_roles, _change_roles, "child_delegatable_roles")
+
+        base_nochild = self._args(name="w-order-nochild", role="caretaker", reports_to="lead-ops", issue=0, no_child_landing=True)
+        def _change_nochild(args, env):
+            changed = types.SimpleNamespace(**vars(args))
+            changed.no_child_landing = False
+            return changed, env
+        _control_then_mutant("w-order-nochild", base_nochild, _change_nochild, "no_child_landing")
+
+        base_nochild_order = self._args(name="w-order-nochild-field", role="policy-auditor", reports_to="lead-ops", issue=0)
+        def _change_nochild_order(args, env):
+            changed = types.SimpleNamespace(**vars(args))
+            changed.no_child_landing = True
+            return changed, env
+        _control_then_mutant("w-order-nochild-field", base_nochild_order, _change_nochild_order, "no_child_landing")
+
+        role_catalog = json.loads((REPO_ROOT / "agents" / "role-catalog.json").read_text(encoding="utf-8"))
+        role_path = self.state / "order-role-catalog.json"
+        role_path.write_text(json.dumps(role_catalog), encoding="utf-8")
+        base_env = self._env(catalog_path=role_path)
+        base_role = self._args(name="w-order-role", role="policy-auditor", reports_to="lead-ops", issue=0)
+        def _change_role_grant(args, env):
+            changed_catalog = json.loads(role_path.read_text(encoding="utf-8"))
+            changed_catalog["roles"]["policy-auditor"]["authority"]["egress_profile"] = "standard"
+            changed_path = self.state / "order-role-catalog-mutant.json"
+            changed_path.write_text(json.dumps(changed_catalog), encoding="utf-8")
+            return types.SimpleNamespace(**vars(args)), self._env(catalog_path=changed_path)
+        _control_then_mutant("w-order-role", base_role, _change_role_grant, "role_grant.authority.egress_profile", env=base_env)
+
+        env_before = self._env()
+        env_before["CW_FLOOR_ENVIRONMENT"] = "staging"
+        base_env_order = self._args(name="w-order-env", role="policy-auditor", reports_to="lead-ops", issue=0)
+        def _change_environment(args, env):
+            changed_env = dict(env)
+            changed_env["CW_FLOOR_ENVIRONMENT"] = "production"
+            return types.SimpleNamespace(**vars(args)), changed_env
+        _control_then_mutant("w-order-env", base_env_order, _change_environment, "environment_grant.environment", env=env_before)
+
+        # A future approved-order member is not allowed to disappear from the candidate representation.
+        future_args = self._args(name="w-order-complete", role="policy-auditor", reports_to="lead-ops", issue=0)
+        self.assertEqual(self._launch_outer(future_args, facts_provider=facts), 0)
+        posts = len(self.transport.queue_posts)
+        future_path = self.state / "cloud" / "w-order-complete.json"
+        future_record = json.loads(future_path.read_text(encoding="utf-8"))
+        future_record["exec_approved_order_sha256"]["future_grant_member"] = "0" * 64
+        future_path.write_text(json.dumps(future_record), encoding="utf-8")
+        with self.assertRaises(self.cf.D["Refusal"]) as future_refusal:
+            self._launch_outer(types.SimpleNamespace(**vars(future_args)), facts_provider=facts)
+        self.assertIn("field=future_grant_member", str(future_refusal.exception))
+        self.assertEqual(len(self.transport.queue_posts), posts)
+
+    def test_existing_snapshot_reuses_saved_comment_and_title_snapshot(self):
+        """Post-approval title/comment drift remains the saved approved snapshot and never posts again."""
+        issue_body = "## Goal\nExact saved body.\n\n## Plan\nVerify snapshot binding.\n\n## Criteria\nOne launch.\n\n## Delivery\nReport.\n"
+        approval = {
+            "mandate_id": "mnd-snapshot-order", "grant_version": 1,
+            "mandate_repo": "acme-org/project-repo", "mandate_issue": 991,
+            "source_body_sha256": hashlib.sha256(issue_body.encode("utf-8")).hexdigest(),
+            "principal_id": "owner-1", "tenant_id": "tenant-1", "environment": "staging",
+            "goal_rev": "goal-r1", "plan_rev": "plan-rev-1", "criteria_rev": "crit-rev-1", "delivery_rev": "deliv-rev-1",
+            "approved_assessment_id": "asmt-1", "deliverable_kind": "report",
+            "granted_approve_actor": "owner-1", "granted_commission_actor": "owner-1", "granted_choose_mode_actor": "owner-1",
+            "ceiling": {
+                "effect_class": "artifact_only", "repo_access": "read", "landing_policy": "none",
+                "preview_access": "none", "egress_profile": "read_only", "github_api_access": "none",
+                "delegation_allowed": False, "remaining_depth": 0, "remaining_children": 0,
+                "min_proof_requirement": "turn_evidence", "deadline_epoch_s": 2000000000,
+                "remaining_timeout_seconds": 3600, "remaining_seats": 1, "max_inflight": 1,
+                "current_inflight": 0, "max_brief_bytes": 65536,
+            },
+            "allowed_repos": [REPO_NAME], "allowed_source_refs": ["main"], "allowed_landing_destinations": [],
+        }
+        snapshot = {"title": "Approved title", "comments": [{"id": 1, "author": "owner-login", "body": "Approved clarification.", "created_at": "t", "updated_at": "t"}]}
+        def _snapshot_facts():
+            rendered = self.cf.build_issue_snapshot_brief(
+                "acme-org/project-repo", 991, issue_body, snapshot["comments"],
+                fetched_at=self.cf.rfc3339(self.clock[0]), owner_logins=["owner-login"], title=snapshot["title"],
+            )
+            return self.cf.issue_snapshot_brief_sha256(rendered)
+        def facts(_n, _r, _s):
+            approval["snapshot_sha256"] = _snapshot_facts()
+            return _valid_raw_facts(
+                authenticated_principal_id="owner-1", approver_id="owner-1", approval_id="mnd-snapshot-order:1",
+                issue_body=issue_body, source_repo="acme-org/project-repo", source_issue=991,
+                source_body_sha256=hashlib.sha256(issue_body.encode("utf-8")).hexdigest(),
+                snapshot_sha256=_snapshot_facts(),
+                mandate={
+                    "lookup": "present", "events": [{"kind": "issued", "record": approval}],
+                    "mandate_id": "mnd-snapshot-order", "grant_version": 1,
+                    "commissioner_id": "owner-1", "mode_chooser_id": "owner-1", "action_held": False,
+                    "requested_goal_rev": "goal-r1",
+                    "mandate_repo": "acme-org/project-repo", "mandate_issue": 991,
+                },
+            )
+        args = self._args(name="w-order-snapshot", role="policy-auditor", reports_to="lead-ops", issue=991)
+        args.snapshot_issue = True
+        args.brief_from_issue = False
+        args.mandate_id = "mnd-snapshot-order"
+        args.mandate_version = 1
+        args.mandate_repo = "acme-org/project-repo"
+        env = self._env()
+        env.update(CW_FLOOR_ENVIRONMENT="staging", CW_FLOOR_TENANT_ID="tenant-1")
+        def _fetch(*_a, **_kw):
+            return snapshot["title"], issue_body, list(snapshot["comments"]), "2026-01-01T00:00:00Z"
+
+        with mock.patch.object(self.cf, "_fetch_github_issue_snapshot", side_effect=_fetch), \
+             mock.patch.object(self.cf, "_snapshot_owner_logins", return_value=["owner-login"]):
+            self.assertEqual(self._launch_outer(args, facts_provider=facts, env=env), 0)
+            self.assertEqual(len(self.transport.queue_posts), 1)
+            record_path = self.state / "cloud" / "w-order-snapshot.json"
+            saved_record = record_path.read_bytes()
+
+            self.assertEqual(self._launch_outer(types.SimpleNamespace(**vars(args)), facts_provider=facts, env=env), 0)
+            snapshot["comments"].append({"id": 2, "author": "owner-login", "body": "Post-approval new comment.", "created_at": "u", "updated_at": "u"})
+            self.assertEqual(self._launch_outer(types.SimpleNamespace(**vars(args)), facts_provider=facts, env=env), 0)
+            snapshot["title"] = "Post-approval title drift"
+            self.assertEqual(self._launch_outer(types.SimpleNamespace(**vars(args)), facts_provider=facts, env=env), 0)
+
+        self.assertEqual(len(self.transport.queue_posts), 1)
+        self.assertEqual(record_path.read_bytes(), saved_record)
+
+        (self.state / "exec-spec-cache.json").unlink()
+        with mock.patch.object(self.cf, "_fetch_github_issue_snapshot", side_effect=AssertionError("snapshot text fetched")):
+            with self.assertRaises(self.cf.D["Refusal"]) as unprovable:
+                self._launch_outer(types.SimpleNamespace(**vars(args)), facts_provider=facts, env=env)
+        self.assertIn("field=canonical_spec", str(unprovable.exception))
+        self.assertEqual(len(self.transport.queue_posts), 1)
+        self.assertEqual(record_path.read_bytes(), saved_record)
 
     def test_s_com_1_paired_approvals_same_destination_and_eligible_gated_code_control(self):
         import fleetkit.exec_client.kernel as kmod
@@ -580,10 +1016,14 @@ class TestExecCommissioningFixture(Base):
         rec_v1 = {
             "mandate_id": "mnd-issue-580",
             "grant_version": 1,
+            "mandate_repo": "acme-org/project-repo",
+            "mandate_issue": 580,
+            "source_body_sha256": hashlib.sha256(b"approved-580").hexdigest(),
             "principal_id": "owner-1",
             "tenant_id": "tenant-1",
             "environment": "staging",
             "goal_rev": "goal-r1",
+            "plan_rev": "plan-r1",
             "criteria_rev": "crit-r1",
             "delivery_rev": "deliv-r1",
             "deliverable_kind": "required_landed_code",
@@ -653,6 +1093,10 @@ class TestExecCommissioningFixture(Base):
             "mode_chooser_id": "owner-1",
             "action_held": False,
             "requested_goal_rev": "goal-r1",
+            "requested_source_repo": "acme-org/project-repo",
+            "requested_source_issue": 580,
+            "requested_source_body_sha256": hashlib.sha256(b"approved-580").hexdigest(),
+            "requested_snapshot_sha256": "",
             "requested_tenant_id": "tenant-1",
             "requested_environment": "staging",
             "requested_repo": "acme-org/widget-service",
@@ -756,10 +1200,14 @@ class TestExecCommissioningFixture(Base):
         rec_v1 = {
             "mandate_id": "mnd-issue-581",
             "grant_version": 1,
+            "mandate_repo": "acme-org/project-repo",
+            "mandate_issue": 581,
+            "source_body_sha256": hashlib.sha256(issue_body.encode("utf-8")).hexdigest(),
             "principal_id": "owner-1",
             "tenant_id": "tenant-1",
             "environment": "staging",
             "goal_rev": revs["goal_rev"],
+            "plan_rev": revs["plan_rev"],
             "criteria_rev": revs["criteria_rev"],
             "delivery_rev": revs["delivery_rev"],
             "deliverable_kind": "required_landed_code",
@@ -850,6 +1298,10 @@ class TestExecCommissioningFixture(Base):
             "mode_chooser_id": "owner-1",
             "action_held": False,
             "requested_goal_rev": revs["goal_rev"],
+            "requested_source_repo": "acme-org/project-repo",
+            "requested_source_issue": 581,
+            "requested_source_body_sha256": hashlib.sha256(issue_body.encode("utf-8")).hexdigest(),
+            "requested_snapshot_sha256": "",
             "requested_tenant_id": "tenant-1",
             "requested_environment": "staging",
             "requested_repo": "acme-org/widget-service",
@@ -909,10 +1361,14 @@ class TestExecCommissioningFixture(Base):
         rec_v1 = {
             "mandate_id": "mnd-crash-1",
             "grant_version": 1,
+            "mandate_repo": "acme-org/project-repo",
+            "mandate_issue": 581,
+            "source_body_sha256": hashlib.sha256("## Goal\nSynthetic approved control.\n\n## Plan\nVerify the exact issue body.\n\n## Criteria\nOne exact submission.\n\n## Delivery\nReport only.\n".encode("utf-8")).hexdigest(),
             "principal_id": "owner-1",
             "tenant_id": "tenant-1",
             "environment": "staging",
             "goal_rev": "goal-r1",
+            "plan_rev": "plan-rev-1",
             "criteria_rev": "crit-rev-1",
             "delivery_rev": "deliv-rev-1",
             "deliverable_kind": "report",
@@ -967,6 +1423,9 @@ class TestExecCommissioningFixture(Base):
         try:
             os.environ["CW_FLOOR_ENVIRONMENT"] = "production"
             os.environ["CW_FLOOR_TENANT_ID"] = "tenant-1"
+            os.environ["CW_MANDATE_ID"] = "mnd-crash-1"
+            os.environ["CW_MANDATE_GRANT_VERSION"] = "1"
+            os.environ["CW_MANDATE_ISSUE_REPO"] = "acme-org/project-repo"
             tr_prod = _SyntheticQueueBlobTransport()
             with self.assertRaises(self.cf.D["Refusal"]) as cm_prod:
                 self._launch_outer(
@@ -1202,18 +1661,18 @@ class TestExecCommissioningFixture(Base):
             runner_plain.close()
         (self.state / "cloud" / "w-plain.json").unlink(missing_ok=True)
 
-        (self.state / "cloud" / "w-a.json").write_text(json.dumps({
+        self.cw.save_record(self.state, {
             "worker": "w-a", "backend": "floor", "exec_transport": "queue", "work_id": "wrk-a",
             "exec_owner": "fleet", "exec_supervisor_id": "fleet", "exec_environment": "production",
             "exec_idempotency_key": "idem-a", "exec_client_label": "mnd-gh-a.v1",
             "repo": "acme-org/widget-service", "exec_mandate_repo": "acme-org/project-repo", "exec_mandate_issue": 10,
-        }), encoding="utf-8")
-        (self.state / "cloud" / "w-b.json").write_text(json.dumps({
+        })
+        self.cw.save_record(self.state, {
             "worker": "w-b", "backend": "floor", "exec_transport": "queue", "work_id": "wrk-b",
             "exec_owner": "fleet", "exec_supervisor_id": "fleet", "exec_environment": "production",
             "exec_idempotency_key": "idem-b", "exec_client_label": "mnd-gh-b.v1",
             "repo": "acme-org/widget-service", "exec_mandate_repo": "acme-org/project-repo", "exec_mandate_issue": 99,
-        }), encoding="utf-8")
+        })
 
         tr = _MultiCancelTransport()
         runner = self.cf.ExecSupervisorRunner(self.state, env={"CW_FLOOR_EXEC_OWNER": "fleet", "CW_FLOOR_EXEC_SUPERVISOR_ID": "fleet"})
@@ -1234,7 +1693,7 @@ class TestExecCommissioningFixture(Base):
                     self.state = "running"
 
                 def lookup_by_idempotency_key(self, idem_key):
-                    return {"lookup_status": "admitted", "idempotency_key": idem_key, "work_id": "wrk-resolved-99", "state": self.state, "lookup_seq": 1}
+                    return {"lookup_status": "admitted", "idempotency_key": idem_key, "work_id": "wrk-resolved-99", "state": self.state, "spec_sha256": "9" * 64, "lookup_seq": 1}
 
                 def cancel_admission(self, work_id, operation_id=None, idempotency_key=""):
                     assert work_id == "wrk-resolved-99"
@@ -1242,7 +1701,7 @@ class TestExecCommissioningFixture(Base):
                     return {"outcome": "unknown", "work_id": work_id, "state": "", "terminal_preserved": False}
 
             qtr = _AsyncQueueCancelTransport()
-            qrec = {"worker": "w-q", "backend": "floor", "exec_transport": "queue", "work_id": "", "exec_idempotency_key": "c-async-99", "exec_client_label": "mnd-gh-b.v1"}
+            qrec = {"worker": "w-q", "backend": "floor", "exec_transport": "queue", "work_id": "", "exec_idempotency_key": "c-async-99", "exec_spec_sha256": "9" * 64, "exec_client_label": "mnd-gh-b.v1"}
             withdrawn_evs = [{"kind": "issued", "record": rec_b}, {"kind": "withdrawn", "mandate_id": "mnd-gh-b", "grant_version": 1}]
             p1 = self.cf.reconcile_mandate_running_work(qrec, lookup="present", events=withdrawn_evs, mandate_id="mnd-gh-b", grant_version=1, now_epoch_s=1900000200, transport=qtr)
             self.assertEqual(qrec["work_id"], "wrk-resolved-99")
@@ -1256,6 +1715,253 @@ class TestExecCommissioningFixture(Base):
             self.assertEqual(qrec["exec_cancel_state"], "cancelled")
         finally:
             runner.close()
+
+    def test_mandate_runner_empty_work_id_withdrawal_successful_bind(self):
+        """Empty queued binding is persisted before one exact withdrawal cancel; approved control cancels zero."""
+        worker = "w-mnd-bind-ok"
+        idem = "c-mandate-bind-ok"
+        digest = "a" * 64
+        wid = "wrk_mandate_bind_ok"
+        rec = self._mandate_binding_record(worker=worker, idempotency_key=idem, spec_sha256=digest)
+        path = self.state / "cloud" / (worker + ".json")
+        path.write_text(json.dumps(rec, sort_keys=True), encoding="utf-8")
+        path.chmod(0o600)
+        approved_before = path.read_bytes()
+        tr = _MandateBindingTransport(idempotency_key=idem, spec_sha256=digest, work_id=wid)
+        alerts = []
+
+        class _AlertEngine:
+            def send(self, sender, recipient, text, **kw):
+                alerts.append((sender, recipient, text, kw))
+                return {"sent": True}
+
+        bind_calls = []
+
+        def _bind_exact(_state_dir, _worker, _idem, confirmed_wid, **kw):
+            bind_calls.append((confirmed_wid, kw))
+            disk = json.loads(path.read_text(encoding="utf-8"))
+            disk["work_id"] = confirmed_wid
+            path.write_text(json.dumps(disk, sort_keys=True), encoding="utf-8")
+            return confirmed_wid
+
+        runner = self.cf.ExecSupervisorRunner(self.state, env={})
+        old_provider = self.cf.MANDATE_EVENTS_PROVIDER
+        try:
+            self.cf.MANDATE_EVENTS_PROVIDER = lambda _r, _e: {
+                "lookup": "present", "events": self._mandate_binding_events(withdrawn=False),
+            }
+            control = runner._reconcile_mandate_works(tr, {}, 1900000000, engine=_AlertEngine())
+            self.assertTrue(control)
+            self.assertFalse(any(item["issue_cancel"] for item in control))
+            self.assertEqual(tr.cancel_calls, [])
+            self.assertEqual(tr.job_calls, [])
+            self.assertEqual(bind_calls, [])
+            self.assertEqual(path.read_bytes(), approved_before)
+
+            self.cf.MANDATE_EVENTS_PROVIDER = lambda _r, _e: {
+                "lookup": "present", "events": self._mandate_binding_events(withdrawn=True),
+            }
+            with mock.patch.object(self.cf, "_persist_confirmed_exec_work_id", side_effect=_bind_exact):
+                out = runner._reconcile_mandate_works(tr, {}, 1900000001, engine=_AlertEngine())
+            self.assertTrue(out)
+            self.assertTrue(any(item["issue_cancel"] for item in out))
+            self.assertEqual(tr.cancel_calls, [(wid, idem)])
+            self.assertEqual(tr.job_calls, [])
+            self.assertEqual(len(bind_calls), 1)
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["work_id"], wid)
+            self.assertEqual(saved["exec_cancel_state"], "cancelled")
+            self.assertEqual(saved["exec_cancel_reason_kind"], "approval_withdrawn")
+            self.assertLessEqual(len(alerts), 1)
+        finally:
+            self.cf.MANDATE_EVENTS_PROVIDER = old_provider
+            runner.close()
+
+    def test_mandate_runner_bind_refused_still_cancels_exact_id(self):
+        """A refused bind still cancels the exact admitted ID and never writes the replacement record."""
+        worker = "w-mnd-bind-refused"
+        idem = "c-mandate-bind-refused"
+        digest = "b" * 64
+        wid = "wrk_mandate_bind_refused"
+        rec = self._mandate_binding_record(worker=worker, idempotency_key=idem, spec_sha256=digest)
+        path = self.state / "cloud" / (worker + ".json")
+        path.write_text(json.dumps(rec, sort_keys=True), encoding="utf-8")
+        path.chmod(0o600)
+        foreign = self._mandate_binding_record(
+            worker=worker, idempotency_key="c-foreign-replacement", spec_sha256="c" * 64,
+        )
+        foreign["work_id"] = "wrk_foreign_replacement"
+        foreign_bytes = None
+        tr = _MandateBindingTransport(idempotency_key=idem, spec_sha256=digest, work_id=wid)
+        alerts = []
+        bind_calls = []
+
+        class _AlertEngine:
+            def send(self, sender, recipient, text, **kw):
+                alerts.append((sender, recipient, text, kw))
+                return {"sent": True}
+
+        def _refuse_after_replacement(_state_dir, _worker, _idem, confirmed_wid, **kw):
+            nonlocal foreign_bytes
+            bind_calls.append((confirmed_wid, kw))
+            path.write_text(json.dumps(foreign, sort_keys=True), encoding="utf-8")
+            foreign_bytes = path.read_bytes()
+            return ""
+
+        runner = self.cf.ExecSupervisorRunner(self.state, env={})
+        old_provider = self.cf.MANDATE_EVENTS_PROVIDER
+        try:
+            self.cf.MANDATE_EVENTS_PROVIDER = lambda _r, _e: {
+                "lookup": "present", "events": self._mandate_binding_events(withdrawn=True),
+            }
+            with mock.patch.object(self.cf, "_persist_confirmed_exec_work_id", side_effect=_refuse_after_replacement):
+                out = runner._reconcile_mandate_works(tr, {}, 1900000010, engine=_AlertEngine())
+            self.assertEqual(tr.cancel_calls, [(wid, idem)])
+            self.assertEqual(out, [])
+            self.assertEqual(bind_calls, [(wid, mock.ANY)])
+            self.assertEqual(tr.job_calls, [])
+            self.assertIsNotNone(foreign_bytes)
+            self.assertEqual(path.read_bytes(), foreign_bytes)
+            self.assertEqual(len(alerts), 1)
+            self.assertIn("mandate work_id bind refused", alerts[0][2])
+        finally:
+            self.cf.MANDATE_EVENTS_PROVIDER = old_provider
+            runner.close()
+
+    def test_mandate_runner_bind_refused_next_tick_does_not_resend_or_change_foreign(self):
+        """After a terminal exact cancel, a replacement-only next tick sends no job/cancel and changes no bytes."""
+        worker = "w-mnd-bind-next"
+        idem = "c-mandate-bind-next"
+        digest = "d" * 64
+        wid = "wrk_mandate_bind_next"
+        rec = self._mandate_binding_record(worker=worker, idempotency_key=idem, spec_sha256=digest)
+        path = self.state / "cloud" / (worker + ".json")
+        path.write_text(json.dumps(rec, sort_keys=True), encoding="utf-8")
+        path.chmod(0o600)
+        foreign = self._mandate_binding_record(
+            worker=worker, idempotency_key="c-next-foreign", spec_sha256="e" * 64,
+        )
+        foreign["work_id"] = ""
+        foreign_bytes = None
+        tr = _MandateBindingTransport(idempotency_key=idem, spec_sha256=digest, work_id=wid)
+        alerts = []
+
+        class _AlertEngine:
+            def send(self, sender, recipient, text, **kw):
+                alerts.append((sender, recipient, text, kw))
+                return {"sent": True}
+
+        def _refuse_after_replacement(_state_dir, _worker, _idem, _confirmed_wid, **_kw):
+            nonlocal foreign_bytes
+            path.write_text(json.dumps(foreign, sort_keys=True), encoding="utf-8")
+            foreign_bytes = path.read_bytes()
+            return ""
+
+        runner = self.cf.ExecSupervisorRunner(self.state, env={})
+        old_provider = self.cf.MANDATE_EVENTS_PROVIDER
+        try:
+            self.cf.MANDATE_EVENTS_PROVIDER = lambda _r, _e: {
+                "lookup": "present", "events": self._mandate_binding_events(withdrawn=True),
+            }
+            with mock.patch.object(self.cf, "_persist_confirmed_exec_work_id", side_effect=_refuse_after_replacement):
+                runner._reconcile_mandate_works(tr, {}, 1900000020, engine=_AlertEngine())
+            self.assertEqual(tr.cancel_calls, [(wid, idem)])
+            self.assertIsNotNone(foreign_bytes)
+            self.assertEqual(path.read_bytes(), foreign_bytes)
+            self.assertEqual(len(alerts), 1)
+
+            second = runner._reconcile_mandate_works(tr, {}, 1900000021, engine=_AlertEngine())
+            self.assertFalse(any(item["confirmed"] for item in second))
+            self.assertEqual(tr.cancel_calls, [(wid, idem)])
+            self.assertEqual(tr.job_calls, [])
+            self.assertEqual(path.read_bytes(), foreign_bytes)
+            self.assertEqual(len(alerts), 1)
+        finally:
+            self.cf.MANDATE_EVENTS_PROVIDER = old_provider
+            runner.close()
+
+    def test_mandate_runner_empty_work_id_lookup_wrong_digest_is_visible_and_unchanged(self):
+        """A mismatched admission digest authorizes no bind/cancel/reason/job and is visible to the runner."""
+        worker = "w-mnd-bind-digest"
+        idem = "c-mandate-bind-digest"
+        digest = "f" * 64
+        rec = self._mandate_binding_record(worker=worker, idempotency_key=idem, spec_sha256=digest)
+        path = self.state / "cloud" / (worker + ".json")
+        path.write_text(json.dumps(rec, sort_keys=True), encoding="utf-8")
+        path.chmod(0o600)
+        before = path.read_bytes()
+        tr = _MandateBindingTransport(
+            idempotency_key=idem, spec_sha256=digest,
+            lookup_spec_sha256="1" * 64, work_id="wrk_wrong_digest",
+        )
+        alerts = []
+
+        class _AlertEngine:
+            def send(self, sender, recipient, text, **kw):
+                alerts.append((sender, recipient, text, kw))
+                return {"sent": True}
+
+        runner = self.cf.ExecSupervisorRunner(self.state, env={})
+        old_provider = self.cf.MANDATE_EVENTS_PROVIDER
+        try:
+            self.cf.MANDATE_EVENTS_PROVIDER = lambda _r, _e: {
+                "lookup": "present", "events": self._mandate_binding_events(withdrawn=True),
+            }
+            with mock.patch.object(self.cf, "_persist_confirmed_exec_work_id") as bind:
+                out = runner._reconcile_mandate_works(tr, {}, 1900000030, engine=_AlertEngine())
+            self.assertEqual(tr.cancel_calls, [])
+            self.assertEqual(out, [])
+            bind.assert_not_called()
+            self.assertEqual(tr.job_calls, [])
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual(len(alerts), 1)
+            self.assertIn("spec digest mismatch", alerts[0][2])
+        finally:
+            self.cf.MANDATE_EVENTS_PROVIDER = old_provider
+            runner.close()
+
+    def _mandate_binding_record(self, *, worker, idempotency_key, spec_sha256):
+        return {
+            "worker": worker,
+            "backend": "floor",
+            "exec_transport": "queue",
+            "work_id": "",
+            "exec_owner": "owner-1",
+            "exec_supervisor_id": "sup-1",
+            "exec_environment": "staging",
+            "exec_idempotency_key": idempotency_key,
+            "exec_domain_key": "owner-1:staging:%d:%s" % (len(idempotency_key), idempotency_key),
+            "exec_spec_sha256": spec_sha256,
+            "exec_client_label": "mnd-bind.v1",
+            "repo": REPO_NAME,
+            "issue": 2686,
+        }
+
+    def _mandate_binding_events(self, *, withdrawn):
+        issued = {
+            "mandate_id": "mnd-bind", "grant_version": 1, "principal_id": "owner-1",
+            "tenant_id": "tenant-1", "environment": "staging", "goal_rev": "goal-r1",
+            "criteria_rev": "crit-r1", "delivery_rev": "deliv-r1", "deliverable_kind": "report",
+            "granted_approve_actor": "owner-1", "granted_commission_actor": "owner-1",
+            "granted_choose_mode_actor": "owner-1",
+            "ceiling": {
+                "effect_class": "artifact_only", "repo_access": "read", "landing_policy": "none",
+                "preview_access": "none", "egress_profile": "standard", "github_api_access": "none",
+                "delegation_allowed": False, "remaining_depth": 0, "remaining_children": 0,
+                "min_proof_requirement": "turn_evidence", "deadline_epoch_s": 2000000000,
+                "remaining_timeout_seconds": 900, "remaining_seats": 1, "max_inflight": 1,
+                "current_inflight": 0, "max_brief_bytes": 65536,
+            },
+            "allowed_repos": [REPO_NAME], "allowed_source_refs": ["main"],
+            "allowed_landing_destinations": [],
+        }
+        events = [{"kind": "issued", "record": issued}]
+        if withdrawn:
+            events.append({
+                "kind": "withdrawn", "mandate_id": "mnd-bind", "grant_version": 1,
+                "reason": "approval withdrawn",
+            })
+        return events
 
     def test_real_queue_transport_codec_launch_key_cancel_and_loud_alert(self):
         """Root-cause regression test (#584):
@@ -1324,7 +2030,7 @@ class TestExecCommissioningFixture(Base):
             "allowed_repos": [REPO_NAME], "allowed_source_refs": ["main"], "allowed_landing_destinations": [],
         }
         withdrawn_evs = [{"kind": "issued", "record": rec_v1}, {"kind": "withdrawn", "mandate_id": "mnd-real-q", "grant_version": 1}]
-        qrec = {"worker": "stg-job2-real", "backend": "floor", "exec_transport": "queue", "work_id": "", "exec_idempotency_key": real_key, "exec_client_label": "mnd-real-q.v1"}
+        qrec = {"worker": "stg-job2-real", "backend": "floor", "exec_transport": "queue", "work_id": "", "exec_idempotency_key": real_key, "exec_spec_sha256": "a" * 64, "exec_client_label": "mnd-real-q.v1"}
 
         # Pass 1: Floor has not dequeued yet (404 lookup) -> no crash, no cancel posted yet.
         r1 = self.cf.reconcile_mandate_running_work(qrec, lookup="present", events=withdrawn_evs, mandate_id="mnd-real-q", grant_version=1, now_epoch_s=1900000200, transport=tr)
@@ -1389,6 +2095,8 @@ class TestExecCommissioningFixture(Base):
         orig_revs = self.cf.extract_exact_plan_revisions(orig_body)
         rec_v1 = {
             "mandate_id": "mnd-taut-1", "grant_version": 1, "principal_id": "owner-1",
+            "mandate_repo": "acme-org/project-repo", "mandate_issue": 77,
+            "source_body_sha256": hashlib.sha256(orig_body.encode("utf-8")).hexdigest(),
             "tenant_id": "tenant-1", "environment": "staging",
             "goal_rev": orig_revs["goal_rev"], "plan_rev": orig_revs["plan_rev"], "approved_assessment_id": "asmt-1",
             "criteria_rev": orig_revs["criteria_rev"], "delivery_rev": orig_revs["delivery_rev"],
@@ -1447,6 +2155,9 @@ class TestExecCommissioningFixture(Base):
                 "lookup": mf["lookup"], "events": mf["events"], "mandate_id": mf["mandate_id"], "grant_version": mf["grant_version"],
                 "commissioner_id": mf["commissioner_id"], "mode_chooser_id": mf["mode_chooser_id"], "action_held": mf["action_held"],
                 "requested_goal_rev": mf["requested_goal_rev"], "requested_tenant_id": "tenant-1", "requested_environment": "staging",
+                "requested_source_repo": "acme-org/project-repo", "requested_source_issue": 77,
+                "requested_source_body_sha256": hashlib.sha256(issue_body.encode("utf-8")).hexdigest(),
+                "requested_snapshot_sha256": "",
                 "requested_repo": REPO_NAME, "requested_source_ref": "main",
                 "requested_deadline_epoch_s": 1900000900, "requested_timeout_seconds": 600, "requested_seats": 1,
                 "requested_brief_bytes": 128, "requested_deleg_depth": 0, "requested_deleg_children": 0, "base": base,
@@ -1461,11 +2172,11 @@ class TestExecCommissioningFixture(Base):
         # 2) Plan changed after approval -> refused.
         d2 = _eval(orig_body.replace("Step 1.", "Step 1 modified."))
         self.assertFalse(d2["eligible"])
-        self.assertEqual(d2["error_code"], "plan_revision_mismatch")
+        self.assertEqual(d2["error_code"], "mandate_source_binding_mismatch")
         # 3) Delivery changed after approval -> refused.
         d3 = _eval(orig_body.replace("Report only.", "Write and push."))
         self.assertFalse(d3["eligible"])
-        self.assertIn(d3["error_code"], ("deliverable_revision_mismatch", "plan_revision_mismatch"))
+        self.assertIn(d3["error_code"], ("mandate_source_binding_mismatch", "deliverable_revision_mismatch", "plan_revision_mismatch"))
         # 4) Same person as author and assessor -> refused.
         d4 = _eval(orig_body, author_id="same-person", assessor_id="same-person")
         self.assertFalse(d4["eligible"])
@@ -1611,11 +2322,11 @@ class TestExecCommissioningFixture(Base):
                 m = _re.search(rb"<MessageText>([^<]+)</MessageText>", body or b"")
                 env_obj = json.loads(base64.b64decode(m.group(1)).decode("utf-8"))
                 ack_posts.append(env_obj)
-                art_files = list(results_dir.glob("*report.txt")) if results_dir.is_dir() else []
+                art_files = _saved_result_files(results_dir, rid)
                 saved_before_first_ack.append({
                     "receipt_store_exists": (self.state / "exec-receipts.json").is_file(),
                     "journal_exists": journal_path.is_file(),
-                    "artifact_exists": bool(art_files) and art_files[0].read_bytes() == artifact_bytes,
+                    "artifact_exists": _saved_bytes_with_sha(art_files, artifact_bytes),
                 })
                 return 201, b""
             raise AssertionError(f"unexpected HTTP {method} {url}")
@@ -1707,7 +2418,7 @@ class TestExecCommissioningFixture(Base):
         for rname, depth, children in (("deleg-two", 2, 2), ("deleg-one", 1, 1)):
             r = json.loads(json.dumps(base_cat["roles"]["policy-auditor"]))
             r["client_label"] = rname
-            r["authority"]["delegation"] = {"allowed": True, "max_depth": depth, "max_children": children, "delegatable_roles": ["policy-auditor"]}
+            r["authority"]["delegation"] = {"allowed": True, "max_depth": depth, "max_children": children, "delegatable_roles": ["coder"]}
             deleg_cat["roles"][rname] = r
         cat_path = self.state / "deleg-role-catalog.json"
         cat_path.write_text(json.dumps(deleg_cat), encoding="utf-8")
@@ -1716,6 +2427,8 @@ class TestExecCommissioningFixture(Base):
         revs_p = self.cf.extract_exact_plan_revisions(issue_body_p)
         rec_deleg = {
             "mandate_id": "mnd-deleg-1", "grant_version": 1, "principal_id": "owner-1",
+            "mandate_repo": "acme-org/project-repo", "mandate_issue": 584,
+            "source_body_sha256": hashlib.sha256(issue_body_p.encode("utf-8")).hexdigest(),
             "tenant_id": "tenant-1", "environment": "staging",
             "goal_rev": revs_p["goal_rev"], "plan_rev": revs_p["plan_rev"], "approved_assessment_id": "asmt-p-1",
             "criteria_rev": revs_p["criteria_rev"], "delivery_rev": revs_p["delivery_rev"],
@@ -1728,7 +2441,12 @@ class TestExecCommissioningFixture(Base):
                 "min_proof_requirement": "turn_evidence", "deadline_epoch_s": 2000000000,
                 "remaining_timeout_seconds": 3600, "remaining_seats": 1, "max_inflight": 1, "current_inflight": 0, "max_brief_bytes": 65536,
             },
-            "allowed_repos": [REPO_NAME], "allowed_source_refs": ["main"], "allowed_landing_destinations": [],
+            "allowed_repos": [REPO_NAME], "allowed_source_refs": ["main"], "allowed_landing_destinations": ["refs/heads/main"],
+            "child_ceiling": {
+                "effect_class": "land_gated", "repo_access": "write", "landing_policy": "main_gated",
+                "allowed_landing_destinations": ["refs/heads/main"], "preview_access": "none",
+                "egress_profile": "standard", "github_api_access": "none",
+            },
         }
         ts_p = "2026-12-25T06:30:00Z"
         asmt_p = {
@@ -1787,13 +2505,21 @@ class TestExecCommissioningFixture(Base):
 
                 # 1c) CW_FLOOR_DELEGATION_SUPPORTED=1, REAL built spec asking depth=1/children=1 vs ceiling=1 -> eligible, message sent!
                 tr_ok = _SyntheticQueueBlobTransport()
-                rc_ok = self._launch_outer(
-                    self._args(name="w-deleg-ok", role="deleg-one", issue=584, reports_to="lead-ops", no_child_landing=True),
-                    facts_provider=None,
-                    transport=tr_ok,
-                )
+                args_ok = self._args(name="w-deleg-ok", role="deleg-one", issue=584, reports_to="lead-ops")
+                args_ok.child_landing_destinations = ["refs/heads/main"]
+                rc_ok = self._launch_outer(args_ok, facts_provider=None, transport=tr_ok)
                 self.assertEqual(rc_ok, self.cf.D["H"]["EXIT_OK"])
                 self.assertEqual(len(tr_ok.queue_posts), 1)
+
+                # Only the child landing destination changes: the approved child ceiling
+                # refuses it before Floor receives even one submission.
+                tr_rogue = _SyntheticQueueBlobTransport()
+                args_rogue = self._args(name="w-deleg-rogue", role="deleg-one", issue=584, reports_to="lead-ops")
+                args_rogue.child_landing_destinations = ["refs/heads/other"]
+                with self.assertRaises(self.cf.D["Refusal"]) as cm_rogue:
+                    self._launch_outer(args_rogue, facts_provider=None, transport=tr_rogue)
+                self.assertIn("child_ceiling_destination_exceeded", str(cm_rogue.exception))
+                self.assertEqual(tr_rogue.queue_posts, [])
         finally:
             os.environ.clear()
             os.environ.update(orig_env)
@@ -1860,16 +2586,16 @@ class TestExecCommissioningFixture(Base):
                     "res_indet": {"worker": "w-indet", "work_id": "wrk-indet", "status": "indeterminate", "seq": 3},
                 }
             }), encoding="utf-8")
-            (self.state / "cloud" / "w-reused.json").write_text(json.dumps({
+            self.cw.save_record(self.state, {
                 "worker": "w-reused", "backend": "floor", "exec_transport": "queue", "work_id": "wrk-new",
                 "exec_idempotency_key": "c-reused-new", "exec_client_label": "mnd-deleg-1.v1",
                 "repo": REPO_NAME, "exec_mandate_repo": "acme-org/project-repo", "exec_mandate_issue": 502,
-            }), encoding="utf-8")
-            (self.state / "cloud" / "w-indet.json").write_text(json.dumps({
+            })
+            self.cw.save_record(self.state, {
                 "worker": "w-indet", "backend": "floor", "exec_transport": "queue", "work_id": "wrk-indet",
                 "exec_idempotency_key": "c-indet", "exec_client_label": "mnd-deleg-1.v1",
                 "repo": REPO_NAME, "exec_mandate_repo": "acme-org/project-repo", "exec_mandate_issue": 502,
-            }), encoding="utf-8")
+            })
 
             gh_calls_safety = []
 
@@ -1907,6 +2633,8 @@ class TestExecCommissioningFixture(Base):
         issue_body = "## Goal\nG\n\n## Plan\nP\n\n## Criteria\nC\n\n## Delivery\nD\n"
         revs = self.cf.extract_exact_plan_revisions(issue_body)
         rec_p = json.loads(json.dumps(rec_deleg))
+        rec_p["mandate_issue"] = 501
+        rec_p["source_body_sha256"] = hashlib.sha256(issue_body.encode("utf-8")).hexdigest()
         rec_p["goal_rev"], rec_p["criteria_rev"], rec_p["delivery_rev"] = revs["goal_rev"], revs["criteria_rev"], revs["delivery_rev"]
         rec_p.pop("plan_rev", None)
         rec_p["approved_assessment_id"] = "asmt-1"
@@ -1944,6 +2672,9 @@ class TestExecCommissioningFixture(Base):
             "lookup": mf["lookup"], "events": mf["events"], "mandate_id": mf["mandate_id"], "grant_version": mf["grant_version"],
             "commissioner_id": mf["commissioner_id"], "mode_chooser_id": mf["mode_chooser_id"], "action_held": mf["action_held"],
             "requested_goal_rev": mf["requested_goal_rev"], "requested_tenant_id": "tenant-1", "requested_environment": "staging",
+            "requested_source_repo": "acme-org/project-repo", "requested_source_issue": 501,
+            "requested_source_body_sha256": hashlib.sha256(issue_body.encode("utf-8")).hexdigest(),
+            "requested_snapshot_sha256": "",
             "requested_repo": REPO_NAME, "requested_source_ref": "main",
             "requested_deadline_epoch_s": 1900000900, "requested_timeout_seconds": 600, "requested_seats": 1,
             "requested_brief_bytes": 64, "requested_deleg_depth": 0, "requested_deleg_children": 0, "base": base_no_app,
@@ -2009,9 +2740,12 @@ class TestExecCommissioningFixture(Base):
              mock.patch.object(self.cf, "floor_who", return_value="tester"), \
              mock.patch.dict(self.cw.H, {"build_engine": lambda _r, _n, _s: (mock.Mock(), relaunch_state, {}), "read_brief": lambda _p, _in: "brief"}), \
              mock.patch.object(self.cw, "load_record", _rel_load):
-            # (1a) Re-launch with NO approval flags -> inherits record's approval (mandate_optin is populated, never None!)
-            self.cf.launch_floor(_rel_args(), mock.Mock(), lambda: 1900000000.0, lambda _s: None, REPO_NAME, "feat/x", mock.Mock())
-            self.assertEqual(captured_optins, [{"mandate_id": "mnd-rel", "grant_version": 1, "mandate_repo": "acme-org/proj", "mandate_issue": 42}])
+            # (1a) Re-launch restores the record's mandate before the brief-source guard;
+            # a flagless local file is refused before a replacement spec can be considered.
+            with self.assertRaises(self.cf.D["Refusal"]) as relaunch_file_refusal:
+                self.cf.launch_floor(_rel_args(), mock.Mock(), lambda: 1900000000.0, lambda _s: None, REPO_NAME, "feat/x", mock.Mock())
+            self.assertIn("local, stdin, or --brief-file text is not an approved exact source", str(relaunch_file_refusal.exception))
+            self.assertEqual(captured_optins, [])
             # (1b) Re-launch with DIFFERING approval flags -> Refusal!
             with self.assertRaises(self.cf.D["Refusal"]):
                 self.cf.launch_floor(_rel_args(mandate_id="mnd-other", mandate_version=1, mandate_repo="acme-org/proj"), mock.Mock(), lambda: 1900000000.0, lambda _s: None, REPO_NAME, "feat/x", mock.Mock())
@@ -2082,24 +2816,16 @@ class TestExecCommissioningFixture(Base):
         from fleetkit.exec_client import observe_http_work
         from fleetkit.exec_client.codec import blob_lookup_path_for_key
 
-        rej_idem = "c-0f7fd5de3ea44357"
-        real_rejected_blob = {
-            "error_code": "delegation_forbidden",
-            "first_operation_id": "op_d10a09f7a1817e77",
-            "idempotency_key": rej_idem,
-            "last_operation_id": "op_d10a09f7a1817e77",
-            "lookup_seq": 1,
-            "lookup_status": "rejected",
-            "resolved_rev": "",
-            "result_id": "",
-            "schema": "workspec.lookup.v1",
-            "spec_sha256": "7f88a637d6bf0c3cf4ba3cb9f8065afe46d66ae7d5ee1f333b403b96994e7b7b",
-            "state": "rejected",
-            "updated_at": "2026-12-25T07:16:47Z",
-            "updated_epoch_s": 1798183007,
-            "work_id": "",
-        }
+        vectors_path = REPO_ROOT / "tests" / "fixtures" / "workspec_queue_ops_vectors.json"
+        queue_vectors = json.loads(vectors_path.read_text(encoding="utf-8"))
+        real_rejected_blob = dict(queue_vectors["blob_lookup"]["rejected_snapshot"])
+        self.assertEqual(real_rejected_blob["first_operation_id"], "op_vec_001")
+        self.assertEqual(real_rejected_blob["last_operation_id"], "op_vec_001")
+        rej_idem = real_rejected_blob["idempotency_key"]
+        rej_domain = "direct:7:owner-1:8:caller-1:%d:%s" % (len(rej_idem), rej_idem)
+        rej_spec_sha = canonical_spec_sha256(queue_vectors["queue_inline_admit"]["envelope"]["spec"])
         rej_blob_path = blob_lookup_path_for_key(rej_idem)
+        rej_lookup_url = "https://example.blob.core.windows.net/floor-stg/" + rej_blob_path
         rej_queue_posts = []
         rej_http_calls = []
 
@@ -2124,45 +2850,64 @@ class TestExecCommissioningFixture(Base):
 
         tr_rej._http_once = _fake_http_rej
 
-        # (a) Direct observe_http_work + ordinary `_read_floor`: prints 'floor: state rejected' + 'error: delegation_forbidden' (never 'unknown')!
+        # (a) Direct observe_http_work + ordinary `_read_floor`: the canonical rejection stays terminal and typed.
         obs_rej = observe_http_work(transport=tr_rej, idempotency_key=rej_idem)
         self.assertEqual(obs_rej["status"], "rejected")
         self.assertTrue(obs_rej["is_terminal"])
-        self.assertEqual(obs_rej["error_code"], "delegation_forbidden")
+        self.assertEqual(obs_rej["error_code"], "authority_widening")
 
         rej_state = Path(self._td.name) / "rej-state"
         (rej_state / "cloud").mkdir(parents=True, exist_ok=True)
-        rej_rec = {
-            "worker": "pre-stg-p-085",
-            "backend": "floor",
-            "exec_transport": "queue",
-            "exec_owner": "owner-1",
-            "exec_supervisor_id": "sup-1",
-            "exec_environment": "production",
-            "work_id": "",
-            "exec_idempotency_key": rej_idem,
-            "exec_client_label": "mnd-rej.v1",
-            "repo": REPO_NAME,
-            "exec_mandate_repo": "acme-org/proj",
-            "exec_mandate_issue": 42,
-            "issue": 42,
-            "reports_to": "floor-landing-design",
-        }
-        (rej_state / "cloud" / "pre-stg-p-085.json").write_text(json.dumps(rej_rec), encoding="utf-8")
-        # Item 5: Add an already-admitted record (has work_id) and a saved-result record; neither should cause a lookup!
-        (rej_state / "cloud" / "w-admitted.json").write_text(json.dumps({
-            "worker": "w-admitted", "backend": "floor", "exec_transport": "queue",
-            "exec_owner": "owner-1", "exec_supervisor_id": "sup-1", "exec_environment": "production",
-            "work_id": "wrk-already-admitted", "exec_idempotency_key": "c-admitted-skip",
-            "repo": REPO_NAME,
-        }), encoding="utf-8")
-        (rej_state / "cloud" / "w-saved-done.json").write_text(json.dumps({
-            "worker": "w-saved-done", "backend": "floor", "exec_transport": "queue",
-            "exec_owner": "owner-1", "exec_supervisor_id": "sup-1", "exec_environment": "production",
-            "work_id": "", "exec_idempotency_key": "c-saved-skip", "repo": REPO_NAME,
-        }), encoding="utf-8")
+        def _bound_admission_fixture(worker, idem, work_id="", *, store_state="transport_queued"):
+            domain = "direct:7:owner-1:8:caller-1:%d:%s" % (len(idem), idem)
+            rec = {
+                "worker": worker,
+                "backend": "floor",
+                "exec_transport": "queue",
+                "exec_owner": "owner-1",
+                "exec_supervisor_id": "sup-1",
+                "exec_environment": "production",
+                "work_id": work_id,
+                "exec_idempotency_key": idem,
+                "exec_domain_key": domain,
+                "exec_spec_sha256": rej_spec_sha,
+                "exec_client_label": "mnd-rej.v1",
+                "repo": REPO_NAME,
+                "reports_to": "floor-landing-design",
+            }
+            cache = {
+                "spec_sha256": rej_spec_sha, "work_id": work_id,
+                "launch_meta": {"worker": worker, "idempotency_key": idem},
+            }
+            entry = {
+                "state": store_state, "spec_sha256": rej_spec_sha, "work_id": work_id,
+                "idempotency_key": idem, "owner": "owner-1", "worker": worker,
+                "supervisor_id": "sup-1", "environment": "production",
+            }
+            self.cw.save_record(rej_state, rec)
+            return rec, domain, cache, entry
+
+        rej_rec, rej_domain, rej_cache, rej_entry = _bound_admission_fixture(
+            "w-rejected-canonical", rej_idem,
+        )
+        admitted_rec, admitted_domain, admitted_cache, admitted_entry = _bound_admission_fixture(
+            "w-admitted", "c-admitted-skip", "wrk-already-admitted", store_state="admitted",
+        )
+        saved_rec, saved_domain, saved_cache, saved_entry = _bound_admission_fixture(
+            "w-saved-done", "c-saved-skip",
+        )
+        self.assertEqual(admitted_rec["work_id"], admitted_entry["work_id"])
+        (rej_state / "exec-spec-cache.json").write_text(json.dumps({"specs": {
+            rej_domain: rej_cache, admitted_domain: admitted_cache, saved_domain: saved_cache,
+        }}), encoding="utf-8")
+        (rej_state / "exec-submissions.json").write_text(json.dumps({"entries": {
+            rej_domain: rej_entry, admitted_domain: admitted_entry, saved_domain: saved_entry,
+        }}), encoding="utf-8")
         (rej_state / "exec-delivered-results.json").write_text(json.dumps({
-            "delivered": {"res-saved": {"worker": "w-saved-done", "idempotency_key": "c-saved-skip", "work_id": "wrk-s", "status": "done", "seq": 1}}
+            "delivered": {"res-saved": {
+                "worker": "w-saved-done", "idempotency_key": "c-saved-skip",
+                "work_id": "wrk-s", "status": "done", "seq": 1,
+            }}
         }), encoding="utf-8")
 
         orig_lt = self.cf._exec_http_lifecycle_transport
@@ -2172,11 +2917,11 @@ class TestExecCommissioningFixture(Base):
         try:
             buf = _io.StringIO()
             with contextlib.redirect_stdout(buf):
-                rc_read = self.cf._read_floor(types.SimpleNamespace(name="pre-stg-p-085", limit=20), rej_rec)
+                rc_read = self.cf._read_floor(types.SimpleNamespace(name="w-rejected-canonical", limit=20), rej_rec)
             self.assertEqual(rc_read, 0)
             read_out = buf.getvalue()
             self.assertIn("floor: state rejected, resolved_rev", read_out)
-            self.assertIn("error: delegation_forbidden", read_out)
+            self.assertIn("error: authority_widening", read_out)
             self.assertNotIn("state unknown", read_out)
         finally:
             self.cf._exec_http_lifecycle_transport = orig_lt
@@ -2207,8 +2952,7 @@ class TestExecCommissioningFixture(Base):
             # Send failed -> saved as notice_sent=False, NOT marked sent yet, ONLY 1 lookup (admitted & saved skipped)!
             self.assertEqual(noticed1, [])
             self.assertEqual(len(sent_notices), 0)
-            self.assertEqual(len(rej_http_calls), 1)
-            self.assertIn(rej_blob_path, rej_http_calls[0][1])
+            self.assertEqual(rej_http_calls, [("GET", rej_lookup_url)])
             saved_after_fail = json.loads(journal_file.read_text(encoding="utf-8"))
             self.assertIs(saved_after_fail["delivered"]["rejected:" + rej_idem]["notice_sent"], False)
             self.assertTrue(r_rej1._has_active_exec_works(source=prod_env))  # Still active until notice is sent!
@@ -2226,14 +2970,20 @@ class TestExecCommissioningFixture(Base):
             self.assertTrue(r_rej2._has_active_exec_works(source=prod_env))
             noticed2 = r_rej2._reconcile_rejected_admissions(tr_rej, engine=_FlakyThenOkEngine(), source=prod_env)
             self.assertEqual(len(noticed2), 1)
-            self.assertEqual(noticed2[0]["error_code"], "delegation_forbidden")
+            self.assertEqual(noticed2[0]["error_code"], "authority_widening")
             self.assertEqual(len(sent_notices), 1)
             self.assertEqual(sent_notices[0][0], "floor-landing-design")
-            self.assertIn("delegation_forbidden", sent_notices[0][1])
+            self.assertIn("authority_widening", sent_notices[0][1])
             self.assertEqual(rej_http_calls, [])               # ZERO repeat lookup!
             self.assertEqual(rej_queue_posts, [])              # ZERO ACKs and ZERO resends!
             saved_after_ok = json.loads(journal_file.read_text(encoding="utf-8"))
             self.assertIs(saved_after_ok["delivered"]["rejected:" + rej_idem]["notice_sent"], True)
+            terminal_record = json.loads((rej_state / "cloud" / "w-rejected-canonical.json").read_text(encoding="utf-8"))
+            self.assertEqual(terminal_record["work_id"], "")
+            self.assertEqual(terminal_record["exec_cancel_state"], "terminal_preserved")
+            stored_rejection = json.loads((rej_state / "exec-submissions.json").read_text(encoding="utf-8"))["entries"][rej_domain]
+            self.assertEqual(stored_rejection["state"], "rejected")
+            self.assertEqual(stored_rejection["error_code"], "authority_widening")
             self.assertFalse(r_rej2._has_active_exec_works(source=prod_env))  # Polling stopped!
             # Subsequent tick after restart: ZERO second notice, ZERO HTTP calls!
             self.assertEqual(r_rej2.tick(engine=_FlakyThenOkEngine(), env=prod_env), {"enabled": False})
@@ -2357,6 +3107,7 @@ class TestExecCommissioningFixture(Base):
             "exec_client_label": "mnd-c3.v4", "exec_mandate_repo": "acme-org/proj", "exec_mandate_issue": 42,
             "issue": 42, "repo": REPO_NAME, "reports_to": "floor-landing-design",
         }), encoding="utf-8")
+        e2e_rec_path.chmod(0o600)
         e2e_env = {
             "CW_FLOOR_EXEC_OWNER": "owner-1",
             "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-laptop-main",
@@ -2423,6 +3174,399 @@ class TestExecCommissioningFixture(Base):
         finally:
             r_e2e.close()
             _fa.build_exec_transport = orig_bet
+
+    def test_global_polling_off_keeps_linked_objective_until_ack_after_restart(self):
+        """A launched record with a registered objective remains a poll obligation after its
+        coding ACK. A restart delivers one linked failed/successful/unavailable answer exactly
+        once, for the exact landed SHA, before durable ACK-confirmed custody ends polling."""
+        import base64
+        import hashlib
+        import re as _re
+
+        from fleetkit.exec_client import blob_receipt_path, compute_result_id
+        from fleetkit.exec_client import floor_adapter as _fa
+        from fleetkit.exec_client.queue_transport import ExecQueueBlobTransport
+
+        shared_answers = {
+            item["kind"]: item["receipt"]
+            for item in json.loads((TESTS_SWITCHBOARD_DIR / "fixtures" / "objective-check-answer-vectors.json").read_text(encoding="utf-8"))
+        }
+        cases = (
+            ("met", "met", True),
+            ("terminal_preserved_landed", "met", True),
+            ("missed", "open_failed", True),
+            ("could_not_run", "open_could_not_run", True),
+            ("failed_parent_resolved_rev", "open_failed", False),
+            ("unauthorized_no_parent_land", "open_unauthorized_same_owner", False),
+            ("open_unclear_no_parent_land", "open_unclear", False),
+            ("expired_orphan_no_parent_land", "expired_orphan", False),
+            ("not_needed", "closed_not_needed", False),
+            ("wrong_sha", "met", True),
+            ("unlinked", "met", True),
+        )
+        for index, (case_name, answer_kind, parent_landed) in enumerate(cases):
+            with self.subTest(case=case_name):
+                state = Path(self._td.name) / ("objective-custody-" + case_name)
+                (state / "cloud").mkdir(parents=True)
+                coding_wid = "wrk_0123456789abcdef01234567"
+                child_wid = "wrk_abcdef0123456789abcdef01"
+                owner = "owner-1"
+                supervisor = "sup-objective-%d" % index
+                idem = "idem-objective-%d" % index
+                landed_sha = "0123456789abcdef"
+                check_sha = hashlib.sha256(("check-" + case_name).encode()).hexdigest()
+                parent_evidence = hashlib.sha256(("parent-" + case_name).encode()).hexdigest()
+                child_evidence = hashlib.sha256(("child-" + case_name).encode()).hexdigest()
+                parent_state = "done" if parent_landed else "failed"
+                parent_rid = compute_result_id(coding_wid, 1, parent_state, parent_evidence)
+                child_link_parent = (coding_wid + "-other") if case_name == "unlinked" else coding_wid
+                child_wid = child_link_parent + ":objective_check"
+                child_state = str(shared_answers[answer_kind]["terminal_state"] or "failed")
+                child_rid = compute_result_id(child_wid, 2, child_state, child_evidence)
+                parent_receipt = {
+                    "schema": "workspec.result.v1",
+                    "result_id": parent_rid,
+                    "work_id": coding_wid,
+                    "operation_id": "op-parent-%d" % index,
+                    "idempotency_key": idem,
+                    "origin": "direct",
+                    "owner": owner,
+                    "parent_work_id": "",
+                    "supervisor_id": supervisor,
+                    "supervisor_generation": 1,
+                    "seq": 1,
+                    "terminal_state": parent_state,
+                    "consumed": True,
+                    "client_label": "plain.v1",
+                    "resolved_rev": landed_sha if parent_landed else ("c" * 40 if case_name == "failed_parent_resolved_rev" else ""),
+                    "proof": {
+                        "requirement": "landed_commit",
+                        "satisfied": parent_landed,
+                        "evidence_sha256": parent_evidence,
+                        "landed_sha": landed_sha if parent_landed else "",
+                    },
+                    "artifacts": [],
+                    "error_code": "" if parent_landed else "coding_failed",
+                    "summary": "coding result landed" if parent_landed else "coding did not land",
+                }
+                child_receipt = json.loads(json.dumps(shared_answers[answer_kind]))
+                child_receipt.update({
+                    "result_id": child_rid,
+                    "work_id": child_wid,
+                    "operation_id": "op-objective-%d" % index,
+                    "idempotency_key": "idem-objective-check-%d" % index,
+                    "owner": owner,
+                    "parent_work_id": child_link_parent,
+                    "supervisor_id": supervisor,
+                    "seq": 2,
+                    "consumed": True,
+                })
+                child_receipt["proof"] = dict(child_receipt["proof"], evidence_sha256=child_evidence)
+                if case_name in ("met", "terminal_preserved_landed", "wrong_sha", "unlinked"):
+                    child_sha = "fedcba9876543210" if case_name == "wrong_sha" else landed_sha
+                    child_receipt["resolved_rev"] = child_sha
+                    child_receipt["proof"]["landed_sha"] = child_sha
+                else:
+                    self.assertEqual(child_receipt["resolved_rev"], "")
+                    self.assertEqual(child_receipt["proof"]["landed_sha"], "")
+                record = {
+                    "worker": "w-obj-%d" % index,
+                    "backend": "floor",
+                    "exec_transport": "queue",
+                    "exec_owner": owner,
+                    "exec_supervisor_id": supervisor,
+                    "exec_environment": "production",
+                    "exec_idempotency_key": idem,
+                    "exec_objective_check_status": "registered",
+                    "exec_objective_check_sha256": check_sha,
+                    "exec_cancel_state": "terminal_preserved" if case_name == "terminal_preserved_landed" else "active",
+                    "work_id": coding_wid,
+                    "repo": REPO_NAME,
+                    "reports_to": "requester-1",
+                }
+                record_path = state / "cloud" / (record["worker"] + ".json")
+                record_path.write_text(json.dumps(record), encoding="utf-8")
+                record_path.chmod(0o600)
+
+                p1 = blob_receipt_path(supervisor, 1)
+                p2 = blob_receipt_path(supervisor, 2)
+                available = [p1]
+                cursor = {
+                    "schema": "workspec.cursor.v1",
+                    "supervisor_id": supervisor,
+                    "active_generation": 1,
+                    "last_acked_seq": 0,
+                    "updated_at": "2027-01-01T00:00:00Z",
+                    "updated_epoch_s": 1900000000,
+                }
+                http_calls = []
+
+                def _http(method, url, *, body=None, headers=None, **_kw):
+                    http_calls.append((method, url))
+                    if method == "GET" and "/work/cursors/" in url:
+                        return 200, json.dumps(cursor).encode("utf-8")
+                    if method == "GET" and "comp=list" in url:
+                        names = "".join("<Blob><Name>%s</Name></Blob>" % path for path in available)
+                        return 200, (
+                            '<?xml version="1.0" encoding="utf-8"?><EnumerationResults>'
+                            '<Blobs>%s</Blobs><NextMarker /></EnumerationResults>' % names
+                        ).encode("utf-8")
+                    if method == "GET" and p1 in url:
+                        return 200, json.dumps(parent_receipt).encode("utf-8")
+                    if method == "GET" and p2 in url:
+                        return 200, json.dumps(child_receipt).encode("utf-8")
+                    if method == "POST" and "/messages" in url:
+                        match = _re.search(rb"<MessageText>([^<]+)</MessageText>", body or b"")
+                        message = json.loads(base64.b64decode(match.group(1)).decode("utf-8"))
+                        cursor["last_acked_seq"] = max(cursor["last_acked_seq"], int(message["seq"]))
+                        return 201, b""
+                    raise AssertionError("unexpected HTTP %s %s" % (method, url))
+
+                def _transport(**_kw):
+                    transport = ExecQueueBlobTransport(
+                        queue_url="https://example.queue.core.windows.net/cmd",
+                        blob_url="https://example.blob.core.windows.net/floor",
+                        azure_token_provider=lambda: "tok-objective",
+                    )
+                    transport._http_once = _http
+                    return transport
+
+                notices = []
+
+                class _Engine:
+                    def send(self, sender, target, text, **kw):
+                        notices.append((target, text, kw))
+                        return {"sent": True}
+
+                # Deliberately no CW_FLOOR_EXEC_QUEUE: only durable per-launch custody may activate polling.
+                env = {
+                    "CW_FLOOR_EXEC_QUEUE_URL": "https://example.queue.core.windows.net/cmd",
+                    "CW_FLOOR_EXEC_BLOB_URL": "https://example.blob.core.windows.net/floor",
+                    "CW_FLOOR_EXEC_OWNER": owner,
+                    "CW_FLOOR_EXEC_SUPERVISOR_ID": supervisor,
+                    "CW_FLOOR_ENVIRONMENT": "production",
+                }
+                with mock.patch.object(_fa, "build_exec_transport", side_effect=_transport), \
+                     mock.patch.object(self.cf, "_verify_exec_kernel", return_value=None):
+                    runner1 = self.cf.ExecSupervisorRunner(state, env=env)
+                    try:
+                        first = runner1.tick(engine=_Engine(), env=env)
+                        self.assertTrue(first["enabled"])
+                        self.assertEqual(cursor["last_acked_seq"], 1)
+                        self.assertTrue(runner1._has_active_exec_works(source=env))
+                    finally:
+                        runner1.close()
+
+                    # Restart the receiver after landing and only then publish the delayed linked answer.
+                    available.append(p2)
+                    runner2 = self.cf.ExecSupervisorRunner(state, env=env)
+                    try:
+                        second = runner2.tick(engine=_Engine(), env=env)
+                        self.assertTrue(second["enabled"])
+                        self.assertEqual(cursor["last_acked_seq"], 2)
+                    finally:
+                        runner2.close()
+
+                    # The remote cursor confirms seq=2 on the next restart.  Only a
+                    # compiled terminal decision may then retire objective custody.
+                    calls_before = list(http_calls)
+                    runner3 = self.cf.ExecSupervisorRunner(state, env=env)
+                    try:
+                        confirmed = runner3.tick(engine=_Engine(), env=env)
+                        self.assertEqual(confirmed["acked"], [2])
+                    finally:
+                        runner3.close()
+
+                    # A further restart is silent and makes no Queue/Blob call.
+                    calls_before = list(http_calls)
+                    runner4 = self.cf.ExecSupervisorRunner(state, env=env)
+                    try:
+                        fourth = runner4.tick(engine=_Engine(), env=env)
+                        if case_name in ("wrong_sha", "unlinked"):
+                            self.assertTrue(fourth["enabled"])
+                        else:
+                            self.assertEqual(fourth, {"enabled": False})
+                    finally:
+                        runner4.close()
+                    if case_name not in ("wrong_sha", "unlinked"):
+                        self.assertEqual(http_calls, calls_before)
+
+                    committed = json.loads(record_path.read_text(encoding="utf-8"))
+                    expected_parent_sha = landed_sha if parent_landed else ""
+                    self.assertEqual(committed.get("exec_result_landed_sha", ""), expected_parent_sha)
+                    if case_name in ("wrong_sha", "unlinked"):
+                        self.assertEqual(committed["exec_objective_check_status"], "registered")
+                    else:
+                        self.assertEqual(committed["exec_objective_check_status"], "acknowledged")
+                        self.assertEqual(committed["exec_objective_check_result_id"], child_rid)
+                        self.assertEqual(committed["exec_objective_check_landed_sha"], landed_sha if case_name in ("met", "terminal_preserved_landed") else "")
+
+                requester_notices = [text for target, text, _kw in notices if target == "requester-1"]
+                if case_name == "unlinked":
+                    self.assertEqual(len(requester_notices), 1)
+                else:
+                    self.assertEqual(len(requester_notices), 2)
+                    self.assertEqual(sum("objective" in text.lower() for text in requester_notices), 2 if parent_landed else 1)
+                    objective_wake = requester_notices[1]
+                    self.assertIn(coding_wid, objective_wake)
+                    if case_name in ("met", "terminal_preserved_landed"):
+                        self.assertIn(landed_sha, objective_wake)
+                    elif case_name == "wrong_sha":
+                        self.assertIn("commit=fedcba9876543210", objective_wake)
+                        self.assertNotIn("commit=" + landed_sha, objective_wake)
+                    else:
+                        self.assertNotIn("commit=" + landed_sha, objective_wake)
+                        self.assertIn("objective", objective_wake.lower())
+                        if case_name == "could_not_run":
+                            self.assertIn("could not run", objective_wake.lower())
+                journal = json.loads((state / "exec-delivered-results.json").read_text(encoding="utf-8"))["delivered"]
+                self.assertIn(parent_rid, journal)
+                self.assertIn(child_rid, journal)
+                self.assertEqual(journal[child_rid]["parent_work_id"], child_link_parent)
+                self.assertEqual(journal[child_rid]["work_id"], child_link_parent + ":objective_check")
+                self.assertEqual(
+                    journal[child_rid]["landed_sha"],
+                    "fedcba9876543210" if case_name == "wrong_sha" else (landed_sha if case_name in ("met", "terminal_preserved_landed", "unlinked") else ""),
+                )
+
+    def test_objective_terminal_cancellation_and_missing_policy_are_bounded(self):
+        """Registered cancellation discharges once; policy failure is visible but never ACKs."""
+        import contextlib
+        from fleetkit.exec_client.kernel import KernelError
+
+        state = Path(self._td.name) / "objective-terminal-boundaries"
+        (state / "cloud").mkdir(parents=True)
+        rec = {
+            "worker": "w-objective-terminal", "backend": "floor", "exec_transport": "queue",
+            "exec_owner": "owner-1", "exec_supervisor_id": "sup-terminal", "exec_environment": "production",
+            "work_id": "wrk_terminal", "exec_idempotency_key": "idem-terminal",
+            "exec_objective_check_status": "registered", "exec_objective_check_sha256": "c" * 64,
+            "exec_cancel_state": "cancelled", "state": "cancelled", "repo": REPO_NAME,
+        }
+        rec_path = state / "cloud" / "w-objective-terminal.json"
+        rec_path.write_text(json.dumps(rec), encoding="utf-8")
+        env = {
+            "CW_FLOOR_EXEC_OWNER": "owner-1", "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-terminal",
+            "CW_FLOOR_ENVIRONMENT": "production",
+            "CW_FLOOR_EXEC_QUEUE_URL": "https://example.queue.core.windows.net/cmd",
+            "CW_FLOOR_EXEC_BLOB_URL": "https://example.blob.core.windows.net/floor",
+        }
+        runner = self.cf.ExecSupervisorRunner(state, env=env)
+        try:
+            self.assertEqual(runner.tick(engine=types.SimpleNamespace(send=lambda *a, **k: {}), env=env), {"enabled": False})
+        finally:
+            runner.close()
+
+        rec["exec_cancel_state"] = "active"
+        rec["state"] = "running"
+        rec_path.write_text(json.dumps(rec), encoding="utf-8")
+        stderr = io.StringIO()
+        runner2 = self.cf.ExecSupervisorRunner(state, env=env)
+        try:
+            with mock.patch("fleetkit.exec_client.kernel.decide_poll_obligation", side_effect=KernelError("sha256 mismatch for test kernel")), \
+                 contextlib.redirect_stderr(stderr):
+                self.assertTrue(runner2._has_active_exec_works(source=env))
+                self.assertTrue(runner2._has_active_exec_works(source=env))
+            diagnostic = stderr.getvalue()
+            self.assertEqual(diagnostic.count("objective poll policy unavailable"), 1)
+            self.assertIn("sha256 mismatch for test kernel", diagnostic)
+            self.assertIn("next step: build/install", diagnostic)
+            self.assertEqual(json.loads(rec_path.read_text(encoding="utf-8"))["exec_objective_check_status"], "registered")
+            self.assertFalse((state / "exec-delivered-results.json").exists())
+        finally:
+            runner2.close()
+
+        # Generic indeterminate remains nonterminal outside the registered-objective boundary.
+        plain = dict(rec, exec_objective_check_status="", exec_objective_check_sha256="", state="indeterminate")
+        plain_path = state / "cloud" / "w-plain-indeterminate.json"
+        rec_path.unlink()
+        plain_path.write_text(json.dumps(plain), encoding="utf-8")
+        runner3 = self.cf.ExecSupervisorRunner(state, env=env)
+        try:
+            self.assertTrue(runner3._has_active_exec_works(source=env))
+        finally:
+            runner3.close()
+
+    def test_objective_poll_policy_has_one_raw_fact_builder(self):
+        """A source guard forbids a third Python policy/raw-shape copy."""
+        import ast
+
+        source = (REPO_ROOT / "bin" / "cloud_floor.py").read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        policy_calls = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "decide_poll_obligation":
+                policy_calls.append(node)
+        self.assertGreaterEqual(len(policy_calls), 1)
+        for call in policy_calls:
+            self.assertTrue(call.args)
+            self.assertIsInstance(call.args[0], ast.Call)
+            self.assertIsInstance(call.args[0].func, ast.Name)
+            self.assertEqual(call.args[0].func.id, "_objective_poll_raw_facts")
+
+    def test_objective_ack_record_write_failure_retries_without_overwrite(self):
+        """The receiver re-locks/re-reads the exact work and never hides an ACK write failure."""
+        import contextlib
+
+        state = Path(self._td.name) / "objective-ack-lock"
+        (state / "cloud").mkdir(parents=True)
+        record_path = state / "cloud" / "w-objective-ack.json"
+        original = {
+            "worker": "w-objective-ack", "work_id": "wrk_exact", "exec_objective_check_status": "registered",
+            "concurrent_marker": "preserved",
+        }
+        record_path.write_text(json.dumps(original), encoding="utf-8")
+        record_path.chmod(0o600)
+        stderr = io.StringIO()
+        with mock.patch.object(self.cw, "_write_private", side_effect=OSError("injected record save failure")), \
+             contextlib.redirect_stderr(stderr):
+            self.assertFalse(self.cf._mark_objective_check_acknowledged(
+                state, "wrk_exact", result_id="res-objective", seq=7, outcome="missed"
+            ))
+        self.assertIn("next retry will rewrite", stderr.getvalue())
+        self.assertEqual(json.loads(record_path.read_text(encoding="utf-8")), original)
+
+        self.assertTrue(self.cf._mark_objective_check_acknowledged(
+            state, "wrk_exact", result_id="res-objective", seq=7, outcome="missed"
+        ))
+        saved = json.loads(record_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["concurrent_marker"], "preserved")
+        self.assertEqual(saved["exec_objective_check_status"], "acknowledged")
+        self.assertEqual(saved["work_id"], "wrk_exact")
+
+        concurrent_path = state / "cloud" / "w-objective-concurrent.json"
+        concurrent = dict(original, worker="w-objective-concurrent", work_id="wrk_concurrent")
+        concurrent_path.write_text(json.dumps(concurrent), encoding="utf-8")
+        concurrent_path.chmod(0o600)
+        barrier = threading.Barrier(3)
+        results = []
+
+        def cancel_record():
+            barrier.wait()
+            results.append(self.cf._atomic_update_cloud_record(
+                concurrent_path,
+                concurrent,
+                lambda fresh: (fresh.__setitem__("exec_cancel_state", "cancelled") or True),
+            ))
+
+        def acknowledge_objective():
+            barrier.wait()
+            results.append(self.cf._mark_objective_check_acknowledged(
+                state, "wrk_concurrent", result_id="res-concurrent", seq=8, outcome="could_not_run"
+            ))
+
+        threads = [threading.Thread(target=cancel_record), threading.Thread(target=acknowledge_objective)]
+        for thread in threads:
+            thread.start()
+        barrier.wait()
+        for thread in threads:
+            thread.join(5)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(results, [True, True])
+        saved_concurrent = json.loads(concurrent_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved_concurrent["exec_cancel_state"], "cancelled")
+        self.assertEqual(saved_concurrent["exec_objective_check_status"], "acknowledged")
+        self.assertEqual(saved_concurrent["concurrent_marker"], "preserved")
 
     def test_cluster_relay_result_delivery_known_fallback_unknown_relay_down_local_and_no_record(self):
         """Rule 1-4 (#593):
@@ -2759,6 +3903,8 @@ class TestExecCommissioningFixture(Base):
         def _base_approval(*, include_plan_rev=True, include_asmt_id=True, plan_rev=None, asmt_id="asmt-shard-2"):
             rec = {
                 "mandate_id": "mnd-shard-1", "grant_version": 1, "principal_id": "owner-1",
+                "mandate_repo": "acme-org/project-repo", "mandate_issue": 604,
+                "source_body_sha256": hashlib.sha256(plan_v1.encode("utf-8")).hexdigest(),
                 "tenant_id": "tenant-1", "environment": "staging",
                 "goal_rev": revs_v1["goal_rev"],
                 "criteria_rev": revs_v1["criteria_rev"],
@@ -2827,7 +3973,7 @@ class TestExecCommissioningFixture(Base):
             args = types.SimpleNamespace(
                 name=f"w-{case_name}", repo=REPO_NAME, base="main", branch="main",
                 role="policy-auditor", agent="coder", issue=604, reports_to="cos",
-                hard="10m", idle="10m", brief_file=None,
+                hard="10m", idle="10m", brief_file=None, brief_from_issue=True, snapshot_issue=False,
                 shape=None, pr_labels=None, preview=False,
                 mandate_id="mnd-shard-1", mandate_version=1, mandate_repo="acme-org/project-repo",
             )
@@ -2882,7 +4028,7 @@ class TestExecCommissioningFixture(Base):
         ]
         rc, err, sent = _run_cli_case("replay-604", issue_body=plan_v2, comments=c_604)
         self.assertIsNone(rc)
-        self.assertIn("assessment_binding_mismatch", err)
+        self.assertIn("mandate_source_binding_mismatch", err)
         self.assertEqual(sent, [])
 
         # 1b) Changed plan + re-posted assessment reusing old assessment_id -> plan_revision_mismatch, 0 sent!
@@ -2894,7 +4040,7 @@ class TestExecCommissioningFixture(Base):
         ]
         rc, err, sent = _run_cli_case("plan-mismatch", issue_body=plan_v2, comments=c_plan_only)
         self.assertIsNone(rc)
-        self.assertIn("plan_revision_mismatch", err)
+        self.assertIn("mandate_source_binding_mismatch", err)
         self.assertEqual(sent, [])
 
         # 2) Same plan + second assessment under old approval -> assessment_binding_mismatch, 0 sent!
@@ -3193,8 +4339,8 @@ class TestExecCommissioningFixture(Base):
                 msg = json.loads(base64.b64decode(m.group(1)).decode("utf-8"))
                 if int(msg.get("seq") or 0) == 2:
                     # Verify seq 2 report file ALREADY exists on disk with exact bytes BEFORE ACK is sent!
-                    saved_files = list((st / "exec-results").glob(f"{rcpt2['result_id']}*report.md"))
-                    seq2_saved_before_ack.append(bool(saved_files) and saved_files[0].read_bytes() == rep2)
+                    saved_files = _saved_result_files(st / "exec-results", rcpt2["result_id"])
+                    seq2_saved_before_ack.append(_saved_bytes_with_sha(saved_files, rep2))
                 if "seq" in msg:
                     cur_doc["last_acked_seq"] = max(cur_doc["last_acked_seq"], int(msg["seq"]))
                 return 201, b""
@@ -3913,6 +5059,460 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
         self.assertFalse(j_max3["delivered"][rcpt_verify_fail["result_id"]]["objective_issue_comment_pending"])
         self.assertFalse(j_max3["delivered"][rcpt_verify_fail["result_id"]]["objective_issue_comment_posted"])
 
+    def test_confirmed_work_id_lag_binds_once_and_missing_binding_creates_one_duty(self):
+        """An admitted remote ID is persisted once through exact record/cache/store binding."""
+        st = Path(self._td.name) / "confirmed-work-id-lag"
+        (st / "cloud").mkdir(parents=True)
+        idem = "c-bind-lag-0000001"
+        wid = "wrk_bind_lag_00000000001"
+        spec_sha = "c" * 64
+        domain = "direct:7:owner-1:8:caller-1:%d:%s" % (len(idem), idem)
+        rec = {
+            "worker": "w-bind-lag", "url": "https://floor.example.internal",
+            "runtime_id": "floor/w-bind-lag", "backend": "floor", "mode": "orchestrator",
+            "agent": "caretaker", "exec_role": "caretaker", "exec_transport": "queue",
+            "exec_owner": "owner-1", "exec_supervisor_id": "sup-bind", "exec_environment": "production",
+            "work_id": "", "exec_idempotency_key": idem, "exec_domain_key": domain,
+            "exec_spec_sha256": spec_sha,
+        }
+        self.cw.save_record(st, dict(rec))
+        (st / "exec-spec-cache.json").write_text(json.dumps({"specs": {domain: {
+            "spec_sha256": spec_sha, "work_id": "",
+            "launch_meta": {"worker": "w-bind-lag", "idempotency_key": idem, "exec_role": "caretaker"},
+        }}}), encoding="utf-8")
+        (st / "exec-submissions.json").write_text(json.dumps({"entries": {domain: {
+            "state": "admitted", "spec_sha256": spec_sha, "work_id": "", "idempotency_key": idem,
+            "owner": "owner-1", "supervisor_id": "sup-bind", "environment": "production", "worker": "w-bind-lag",
+        }}}), encoding="utf-8")
+        observation = {"lookup_status": "admitted", "status": "admitted", "work_id": wid, "error_code": ""}
+        transport = types.SimpleNamespace(lookup_by_idempotency_key=lambda _key: None)
+        with mock.patch.object(self.cf, "_observe_pending_exec_admission", return_value=observation) as observe:
+            self.assertEqual(self.cf.confirm_caretaker_work_id(st, dict(rec), exec_transport=transport), wid)
+            bound = self.cw.load_record(st, "w-bind-lag")
+            first_bytes = (st / "cloud" / "w-bind-lag.json").read_bytes()
+            self.assertEqual(bound["work_id"], wid)
+            self.assertEqual(observe.call_count, 1)
+            self.assertEqual(self.cf.confirm_caretaker_work_id(st, bound, exec_transport=transport), wid)
+            self.assertEqual(observe.call_count, 1)
+            self.assertEqual((st / "cloud" / "w-bind-lag.json").read_bytes(), first_bytes)
+
+        missing = dict(rec, worker="w-bind-missing", runtime_id="floor/w-bind-missing")
+        missing.pop("exec_domain_key")
+        self.cw.save_record(st, missing)
+        missing_path = st / "cloud" / "w-bind-missing.json"
+        missing_before = missing_path.read_bytes()
+        with mock.patch.object(self.cf, "_observe_pending_exec_admission", return_value=observation) as observe:
+            self.assertEqual(self.cf.confirm_caretaker_work_id(st, dict(missing), exec_transport=transport), "")
+            self.assertEqual(self.cf.confirm_caretaker_work_id(st, dict(missing), exec_transport=transport), "")
+            self.assertEqual(observe.call_count, 2)
+        self.assertEqual(missing_path.read_bytes(), missing_before)
+        duties = json.loads((st / "exec-admission-recovery-duties.json").read_text(encoding="utf-8"))["duties"]
+        missing_duties = [duty for duty in duties.values() if duty["worker"] == "w-bind-missing"]
+        self.assertEqual(len(missing_duties), 1)
+        self.assertEqual(missing_duties[0]["error_code"], "incomplete_admission_binding")
+
+    def test_monotonic_exec_cancel_fields_rank_reason_and_stale_matrix(self):
+        """Cancel ownership advances only on higher rank and otherwise emits no-op merges."""
+        states = ("active", "cancelling", "cancel_unknown", "cancelled", "terminal_preserved")
+        ranks = {"active": 0, "cancelling": 1, "cancel_unknown": 1,
+                 "cancelled": 3, "terminal_preserved": 3}
+        for current in states:
+            for requested in states:
+                with self.subTest(current=current, requested=requested):
+                    fresh = {"exec_cancel_state": current}
+                    fields = self.cf._monotonic_exec_cancel_fields(fresh, requested)
+                    if ranks[requested] > ranks[current]:
+                        self.assertEqual(fields, {"exec_cancel_state": requested})
+                    elif ranks[requested] < ranks[current]:
+                        self.assertEqual(fields, {"exec_cancel_stale_reason": requested})
+                    else:
+                        self.assertEqual(fields, {})
+                    merged = dict(fresh)
+                    for key, value in fields.items():
+                        if value is self.cf._CLOUD_RECORD_REMOVE_FIELD:
+                            merged.pop(key, None)
+                        else:
+                            merged[key] = value
+                    expected_state = requested if ranks[requested] > ranks[current] else current
+                    self.assertEqual(merged["exec_cancel_state"], expected_state)
+
+        neutral = {"exec_cancel_state": "cancelling"}
+        self.assertEqual(self.cf._monotonic_exec_cancel_fields(
+            neutral, "cancel_unknown", reason_kind="approval_withdrawn", reason="withdrawn-while-running",
+        ), {
+            "exec_cancel_reason_kind": "approval_withdrawn",
+            "exec_cancel_reason": "withdrawn-while-running",
+        })
+        with_reason = dict(neutral, exec_cancel_reason_kind="approval_withdrawn",
+                           exec_cancel_reason="withdrawn-while-running")
+        self.assertEqual(self.cf._monotonic_exec_cancel_fields(
+            with_reason, "cancel_unknown", reason_kind="approval_withdrawn", reason="withdrawn-while-running",
+        ), {})
+        advanced = {
+            "exec_cancel_state": "cancel_unknown",
+            "exec_cancel_stale_reason": "active",
+        }
+        self.assertEqual(self.cf._monotonic_exec_cancel_fields(advanced, "cancelled"), {
+            "exec_cancel_state": "cancelled",
+            "exec_cancel_stale_reason": self.cf._CLOUD_RECORD_REMOVE_FIELD,
+        })
+        terminal = {"exec_cancel_state": "cancelled", "exec_cancel_stale_reason": "cancelling"}
+        self.assertEqual(self.cf._monotonic_exec_cancel_fields(terminal, "cancelling"), {})
+        self.assertEqual(self.cf._monotonic_exec_cancel_fields(
+            {"exec_cancel_state": "terminal_preserved"}, "cancelled",
+            reason_kind="approval_withdrawn", reason="withdrawn-while-running",
+        ), {
+            "exec_cancel_reason_kind": "approval_withdrawn",
+            "exec_cancel_reason": "withdrawn-while-running",
+        })
+
+        state = Path(self._td.name) / "cancel-owned-repeat"
+        (state / "cloud").mkdir(parents=True)
+        self.cw.save_record(state, {
+            "worker": "w-cancel-owned", "backend": "floor", "exec_transport": "queue",
+            "url": self.cf.ENDPOINT_URL, "runtime_id": "floor/w-cancel-owned",
+            "exec_cancel_state": "cancelled",
+        })
+        expected = self.cw.load_record(state, "w-cancel-owned")
+        original_save = self.cf.D["save_record"]
+        saves = []
+        def _count_save(state_dir, record):
+            saves.append(dict(record))
+            return original_save(state_dir, record)
+        with mock.patch.object(self.cw, "save_record", side_effect=_count_save):
+            saved, why = self.cf._persist_exec_cancel_state(state, expected, "active")
+            self.assertTrue(saved)
+            self.assertEqual(why, "saved")
+            current = self.cw.load_record(state, "w-cancel-owned")
+            saved, why = self.cf._persist_exec_cancel_state(state, current, "active")
+            self.assertTrue(saved)
+            self.assertEqual(why, "unchanged")
+        self.assertEqual(len(saves), 1)
+        self.assertEqual(self.cw.load_record(state, "w-cancel-owned")["exec_cancel_state"], "cancelled")
+        self.assertEqual(self.cw.load_record(state, "w-cancel-owned")["exec_cancel_stale_reason"], "active")
+
+    def test_unsatisfied_observed_landed_sha_is_durable_and_conflict_fenced(self):
+        """Observed commit evidence survives retries independently of objective proof."""
+        st = Path(self._td.name) / "observed-land-durable"
+        (st / "cloud").mkdir(parents=True)
+        idem = "c-observed-land-0001"
+        wid = "wrk_observed_land_0001"
+        sha = "a" * 40
+        rec = {
+            "worker": "w-observed-land", "runtime_id": "floor/w-observed-land",
+            "backend": "floor", "work_id": wid, "exec_idempotency_key": idem,
+            "exec_owner": "owner-1", "exec_supervisor_id": "sup-observed-land",
+            "exec_environment": "production",
+        }
+        self.cw.save_record(st, dict(rec))
+        kwargs = {
+            "work_id": wid, "idempotency_key": idem, "status": "done",
+            "result_id": "res-observed-land", "ended_at_epoch": 2000000000,
+            "proof_requirement": "landed_commit", "proof_satisfied": False,
+        }
+        self.assertTrue(self.cf._close_cloud_record_from_result(
+            st, rec["worker"], landed_sha=sha, **kwargs,
+        ))
+        committed = json.loads((st / "cloud" / (rec["worker"] + ".json")).read_text(encoding="utf-8"))
+        self.assertEqual(committed["exec_result_landed_sha"], sha)
+        self.assertFalse(committed["exec_result_proof_satisfied"])
+        first_bytes = (st / "cloud" / (rec["worker"] + ".json")).read_bytes()
+
+        self.assertTrue(self.cf._close_cloud_record_from_result(
+            st, rec["worker"], landed_sha="", **kwargs,
+        ))
+        self.assertEqual((st / "cloud" / (rec["worker"] + ".json")).read_bytes(), first_bytes)
+        for refused in ("b" * 40, "g" * 40, "f" * 129):
+            self.assertFalse(self.cf._close_cloud_record_from_result(
+                st, rec["worker"], landed_sha=refused, **kwargs,
+            ))
+            self.assertEqual((st / "cloud" / (rec["worker"] + ".json")).read_bytes(), first_bytes)
+        self.assertEqual(self.cf._durable_observed_landed_sha(sha), sha)
+        self.assertEqual(self.cf._durable_observed_landed_sha("g" * 40), "")
+        self.assertEqual(self.cf._durable_observed_landed_sha("f" * 129), "")
+
+    def test_admission_observation_requires_complete_exact_identity_before_store_step(self):
+        """A queued row advances only after every exact record/store/lookup fact is proven."""
+        st = Path(self._td.name) / "admission-exact-before-step"
+        (st / "cloud").mkdir(parents=True)
+        worker = "w-admission-exact"
+        idem = "c-admission-exact-0001"
+        wid = "wrk_admission_exact_0001"
+        spec_sha = "d" * 64
+        domain = "direct:7:owner-1:8:caller-1:%d:%s" % (len(idem), idem)
+        rec = {
+            "worker": worker, "runtime_id": "floor/" + worker, "backend": "floor",
+            "exec_owner": "owner-1", "exec_supervisor_id": "sup-admission",
+            "exec_environment": "production", "work_id": "",
+            "exec_idempotency_key": idem, "exec_domain_key": domain,
+            "exec_spec_sha256": spec_sha,
+        }
+        # Exact pre-upgrade row shape: the installed release did not persist
+        # admission identity metadata, so only this complete exact record/cache/lookup
+        # may migrate the queued row.
+        entry = {"state": "transport_queued", "spec_sha256": spec_sha, "work_id": ""}
+        lookup = {
+            "lookup_status": "admitted", "idempotency_key": idem, "work_id": wid,
+            "spec_sha256": spec_sha, "first_operation_id": "op-admission-1",
+            "last_operation_id": "op-admission-1", "state": "running", "error_code": "",
+        }
+
+        self.cw.save_record(st, dict(rec))
+        (st / "exec-spec-cache.json").write_text(json.dumps({"specs": {domain: {
+            "spec_sha256": spec_sha, "work_id": "",
+            "launch_meta": {"worker": worker, "idempotency_key": idem},
+        }}}), encoding="utf-8")
+        store_path = st / "exec-submissions.json"
+        store_path.write_text(json.dumps({"entries": {domain: dict(entry)}}), encoding="utf-8")
+
+        rejected_snapshot = json.loads(
+            (REPO_ROOT / "tests" / "fixtures" / "workspec_queue_ops_vectors.json").read_text(encoding="utf-8")
+        )["blob_lookup"]["rejected_snapshot"]
+        rejected = dict(rejected_snapshot, idempotency_key=idem)
+        for first_id, last_id in (("op_vec_001", "op_vec_001"), ("", "")):
+            with self.subTest(rejected_source_ids=(first_id, last_id)):
+                candidate = dict(rejected, first_operation_id=first_id, last_operation_id=last_id)
+                self.assertEqual(self.cf._admission_lookup_problem(
+                    candidate, idem_key=idem, spec_sha256=spec_sha,
+                ), "")
+        for field in ("first_operation_id", "last_operation_id"):
+            with self.subTest(rejected_source_mutation=field):
+                one_sided = dict(rejected, first_operation_id="op_vec_001", last_operation_id="op_vec_001")
+                one_sided[field] = ""
+                transport = mock.Mock()
+                transport.lookup_by_idempotency_key.return_value = one_sided
+                record_before = (st / "cloud" / (worker + ".json")).read_bytes()
+                store_before = store_path.read_bytes()
+                with mock.patch.object(SubmissionStore, "step", side_effect=AssertionError("one-sided rejection reached store step")):
+                    obs = self.cf._observe_pending_exec_admission(st, rec, transport)
+                self.assertEqual(obs["error_code"], "admission_lookup_source_mismatch")
+                self.assertEqual(obs["lookup_status"], "pending_or_unknown")
+                self.assertEqual((st / "cloud" / (worker + ".json")).read_bytes(), record_before)
+                self.assertEqual(store_path.read_bytes(), store_before)
+                transport.lookup_by_idempotency_key.assert_called_once_with(idem)
+
+        real_step = SubmissionStore.step
+        step_rows = []
+        def instrumented_step(store, *args, **kwargs):
+            step_rows.append((args, kwargs, store.get(args[0])))
+            return real_step(store, *args, **kwargs)
+
+        with mock.patch.object(SubmissionStore, "step", instrumented_step):
+            refusal = []
+            self.assertEqual(self.cf._persist_confirmed_exec_work_id(
+                st, worker, idem, wid, domain_key=domain, spec_sha256=spec_sha,
+                admitted_lookup=lookup, expected_record=rec, refusal_out=refusal,
+            ), wid)
+            self.assertEqual(refusal, [])
+            self.assertEqual(len(step_rows), 1)
+            bound = json.loads((st / "cloud" / (worker + ".json")).read_text(encoding="utf-8"))
+            self.assertEqual(bound["work_id"], wid)
+            first_record = (st / "cloud" / (worker + ".json")).read_bytes()
+            first_store = store_path.read_bytes()
+            first_entry = json.loads(first_store)["entries"][domain]
+            self.assertEqual(
+                {key: first_entry[key] for key in ("idempotency_key", "owner", "worker", "supervisor_id", "environment")},
+                {
+                    "idempotency_key": idem, "owner": "owner-1", "worker": worker,
+                    "supervisor_id": "sup-admission", "environment": "production",
+                },
+            )
+            self.assertEqual(self.cf._persist_confirmed_exec_work_id(
+                st, worker, idem, wid, domain_key=domain, spec_sha256=spec_sha,
+                admitted_lookup=lookup, expected_record=bound,
+            ), wid)
+            self.assertEqual(len(step_rows), 1)
+            self.assertEqual((st / "cloud" / (worker + ".json")).read_bytes(), first_record)
+            self.assertEqual(store_path.read_bytes(), first_store)
+
+        cases = (
+            ("lookup_status", "absent", "admission_lookup_status_mismatch"),
+            ("idempotency_key", "c-foreign", "admission_lookup_idempotency_mismatch"),
+            ("work_id", "wrk_foreign", "admission_lookup_work_id_mismatch"),
+            ("spec_sha256", "e" * 64, "admission_lookup_spec_mismatch"),
+            ("first_operation_id", "", "admission_lookup_source_mismatch"),
+        )
+        for field, wrong, expected_code in cases:
+            with self.subTest(source="lookup", field=field):
+                bad_path = Path(self._td.name) / ("admission-bad-lookup-" + field)
+                (bad_path / "cloud").mkdir(parents=True)
+                bad_rec = dict(rec, worker=worker + "-lookup")
+                bad_rec["runtime_id"] = "floor/" + bad_rec["worker"]
+                bad_domain = "direct:7:owner-1:8:caller-1:%d:%s" % (len(idem), idem)
+                bad_entry = dict(entry, worker=bad_rec["worker"])
+                self.cw.save_record(bad_path, bad_rec)
+                (bad_path / "exec-spec-cache.json").write_text(json.dumps({"specs": {bad_domain: {
+                    "spec_sha256": spec_sha, "work_id": "",
+                    "launch_meta": {"worker": bad_rec["worker"], "idempotency_key": idem},
+                }}}), encoding="utf-8")
+                bad_store = bad_path / "exec-submissions.json"
+                bad_store.write_text(json.dumps({"entries": {bad_domain: bad_entry}}), encoding="utf-8")
+                record_before = (bad_path / "cloud" / (bad_rec["worker"] + ".json")).read_bytes()
+                store_before = bad_store.read_bytes()
+                bad_lookup = dict(lookup, **{field: wrong})
+                refusal = []
+                with mock.patch.object(SubmissionStore, "step", side_effect=AssertionError("step called before identity proof")):
+                    self.assertEqual(self.cf._persist_confirmed_exec_work_id(
+                        bad_path, bad_rec["worker"], idem, wid, domain_key=bad_domain,
+                        spec_sha256=spec_sha, admitted_lookup=bad_lookup,
+                        expected_record=bad_rec, refusal_out=refusal,
+                    ), "")
+                self.assertEqual(refusal, [expected_code])
+                self.assertEqual((bad_path / "cloud" / (bad_rec["worker"] + ".json")).read_bytes(), record_before)
+                self.assertEqual(bad_store.read_bytes(), store_before)
+                self.assertTrue(self.cf._persist_admission_recovery_duty(bad_path, bad_rec, expected_code))
+                duty_values = json.loads((bad_path / "exec-admission-recovery-duties.json").read_text(encoding="utf-8"))["duties"].values()
+                self.assertEqual([x["error_code"] for x in duty_values], [expected_code])
+
+        for source, field, wrong, expected_code in (
+            ("record", "worker", "w-foreign", "worker_mismatch"),
+            ("record", "exec_idempotency_key", "c-foreign", "idempotency_key_mismatch"),
+            ("record", "exec_domain_key", domain + "-foreign", "domain_key_mismatch"),
+            ("record", "exec_spec_sha256", "e" * 64, "spec_digest_mismatch"),
+            ("record", "exec_owner", "owner-foreign", "owner_mismatch"),
+            ("record", "exec_supervisor_id", "sup-foreign", "supervisor_mismatch"),
+            ("record", "exec_environment", "staging", "environment_mismatch"),
+            ("record", "runtime_id", "floor/replaced", "runtime_generation_mismatch"),
+            ("store", "spec_sha256", "e" * 64, "stored_spec_digest_mismatch"),
+            ("store", "idempotency_key", "c-foreign", "stored_idempotency_key_mismatch"),
+            ("store", "owner", "owner-foreign", "stored_owner_mismatch"),
+            ("store", "worker", "w-foreign", "stored_worker_mismatch"),
+            ("store", "supervisor_id", "sup-foreign", "stored_supervisor_mismatch"),
+            ("store", "environment", "staging", "stored_environment_mismatch"),
+            ("store", "state", "rejected", "stored_submission_state_mismatch"),
+            ("store", "work_id", "wrk_foreign", "stored_work_id_state_mismatch"),
+        ):
+            with self.subTest(source=source, field=field):
+                bad_path = Path(self._td.name) / ("admission-bad-" + source + "-" + field)
+                (bad_path / "cloud").mkdir(parents=True)
+                bad_rec = dict(rec)
+                bad_entry = dict(entry)
+                if source == "record":
+                    bad_disk = dict(rec, **{field: wrong})
+                else:
+                    bad_disk = dict(rec)
+                    bad_entry[field] = wrong
+                if source == "record" and field == "worker":
+                    (bad_path / "cloud" / (worker + ".json")).write_text(json.dumps(bad_disk), encoding="utf-8")
+                else:
+                    self.cw.save_record(bad_path, bad_disk)
+                (bad_path / "exec-spec-cache.json").write_text(json.dumps({"specs": {domain: {
+                    "spec_sha256": spec_sha, "work_id": "",
+                    "launch_meta": {"worker": worker, "idempotency_key": idem},
+                }}}), encoding="utf-8")
+                bad_store = bad_path / "exec-submissions.json"
+                bad_store.write_text(json.dumps({"entries": {domain: bad_entry}}), encoding="utf-8")
+                record_before = (bad_path / "cloud" / (worker + ".json")).read_bytes()
+                store_before = bad_store.read_bytes()
+                refusal = []
+                with mock.patch.object(SubmissionStore, "step", side_effect=AssertionError("step called before identity proof")):
+                    self.assertEqual(self.cf._persist_confirmed_exec_work_id(
+                        bad_path, worker, idem, wid, domain_key=domain,
+                        spec_sha256=spec_sha, admitted_lookup=lookup,
+                        expected_record=bad_rec, refusal_out=refusal,
+                    ), "")
+                self.assertEqual(refusal, [expected_code])
+                self.assertEqual((bad_path / "cloud" / (worker + ".json")).read_bytes(), record_before)
+                self.assertEqual(bad_store.read_bytes(), store_before)
+
+    def test_s6b_runner_retries_cancel_when_unknown_lookup_still_reports_running(self):
+        """A lost/failed cancel reply remains pollable, then retries and closes via runner.tick."""
+        import fleetkit.exec_client.floor_adapter as _fa
+        from fleetkit.exec_client.codec import blob_lookup_path_for_key
+        from fleetkit.exec_client.queue_transport import ExecQueueBlobTransport
+
+        st = Path(self._td.name) / "s6b-cancel-retry-runner"
+        (st / "cloud").mkdir(parents=True)
+        worker = "w-s6b-retry"
+        idem = "c-s6b-retry-000001"
+        wid = "wrk_s6b_retry_0000000001"
+        self.cw.save_record(st, {
+            "worker": worker, "backend": "floor", "exec_transport": "queue",
+            "exec_owner": "owner-1", "exec_supervisor_id": "sup-s6b",
+            "exec_environment": "production", "work_id": wid,
+            "exec_idempotency_key": idem, "exec_client_label": "mnd-s6b-retry.v1",
+            "exec_mandate_repo": "acme-org/widget-service", "exec_mandate_issue": 618,
+            "issue": 618, "repo": REPO_NAME, "reports_to": "cos",
+        })
+        lk_path = blob_lookup_path_for_key(idem)
+        floor_state = {"mode": "running"}
+        posts = []
+
+        def _fake_http(method, url, *, body=None, headers=None, **_kw):
+            if method == "GET" and "/work/cursors/" in url:
+                return 200, json.dumps({
+                    "schema": "workspec.cursor.v1", "supervisor_id": "sup-s6b",
+                    "active_generation": 1, "last_acked_seq": 0,
+                    "updated_at": "2026-12-26T01:58:00Z", "updated_epoch_s": 1900000000,
+                }).encode("utf-8")
+            if method == "GET" and "comp=list" in url:
+                return 200, b'<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs /><NextMarker /></EnumerationResults>'
+            if method == "GET" and lk_path in url:
+                return 200, json.dumps({
+                    "schema": "workspec.lookup.v1", "idempotency_key": idem,
+                    "work_id": wid, "lookup_status": "admitted", "state": floor_state["mode"],
+                    "lookup_seq": len(posts) + 1, "spec_sha256": "a" * 64,
+                    "resolved_rev": "b" * 40, "result_id": "", "error_code": "",
+                    "first_operation_id": "op-1", "last_operation_id": "op-1",
+                    "updated_at": "2026-12-26T01:58:15Z", "updated_epoch_s": 1900000015,
+                }).encode("utf-8")
+            if method == "POST" and "/messages" in url:
+                posts.append(body)
+                if len(posts) == 1:
+                    return 503, b"temporarily unavailable"
+                floor_state["mode"] = "cancelling"
+                return 201, b""
+            raise AssertionError(f"unexpected HTTP {method} {url}")
+
+        def _make_tr(**_kw):
+            transport = ExecQueueBlobTransport(
+                queue_url="https://example.queue.core.windows.net/cmd-prod",
+                blob_url="https://example.blob.core.windows.net/floor-prod",
+                azure_token_provider=lambda: "tok-s6b",
+            )
+            transport._http_once = _fake_http
+            return transport
+
+        env = {
+            "CW_FLOOR_EXEC_OWNER": "owner-1",
+            "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-s6b",
+            "CW_FLOOR_ENVIRONMENT": "production",
+            "CW_FLOOR_EXEC_QUEUE_URL": "https://example.queue.core.windows.net/cmd-prod",
+            "CW_FLOOR_EXEC_BLOB_URL": "https://example.blob.core.windows.net/floor-prod",
+        }
+        runner = self.cf.ExecSupervisorRunner(st, env=env)
+        old_provider = self.cf.MANDATE_EVENTS_PROVIDER
+        try:
+            self.cf.MANDATE_EVENTS_PROVIDER = lambda _record, _env: {"lookup": "absent", "events": []}
+            with mock.patch.object(_fa, "build_exec_transport", side_effect=_make_tr):
+                first = runner.tick(env=env)
+                self.assertFalse(first["mandate_reconciled"][0]["confirmed"])
+                self.assertEqual(len(posts), 1)
+                self.assertEqual(
+                    json.loads((st / "cloud" / (worker + ".json")).read_text(encoding="utf-8"))["exec_cancel_state"],
+                    "cancel_unknown",
+                )
+
+                second = runner.tick(env=env)
+                self.assertFalse(second["mandate_reconciled"][0]["confirmed"])
+                self.assertEqual(len(posts), 2, "running lookup did not retry the cancel in the same pass")
+                stable_bytes = (st / "cloud" / (worker + ".json")).read_bytes()
+
+                third = runner.tick(env=env)
+                self.assertFalse(third["mandate_reconciled"][0]["confirmed"])
+                self.assertEqual(len(posts), 2, "cancelling lookup sent a duplicate cancel")
+                self.assertEqual((st / "cloud" / (worker + ".json")).read_bytes(), stable_bytes)
+
+                floor_state["mode"] = "cancelled"
+                terminal = runner.tick(env=env)
+                self.assertTrue(terminal["mandate_reconciled"][0]["confirmed"])
+                self.assertEqual(len(posts), 2)
+                runner.tick(env=env)
+                self.assertEqual(len(posts), 2)
+        finally:
+            self.cf.MANDATE_EVENTS_PROVIDER = old_provider
+            runner.close()
+
     def test_s6b_mandate_reconcile_uses_engine_intents_env_for_repo_with_queue_unset(self):
         """Regression (S6b / #614):
         1) With CW_FLOOR_EXEC_QUEUE and CW_FLOOR_REQUIRE_MANDATE UNSET (Mac production settings),
@@ -3930,14 +5530,24 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
         (st / "cloud").mkdir(parents=True, exist_ok=True)
         idem = "c-s6b-000000000001"
         wid = "wrk_s6b_0000000000000001"
-        (st / "cloud" / "w-s6b.json").write_text(json.dumps({
+        spec_sha = "a" * 64
+        domain = "direct:7:owner-1:8:caller-1:%d:%s" % (len(idem), idem)
+        self.cw.save_record(st, {
             "worker": "w-s6b", "backend": "floor", "exec_transport": "queue",
             "exec_owner": "owner-1", "exec_supervisor_id": "sup-s6b", "exec_environment": "production",
             "work_id": "", "exec_idempotency_key": idem,
+            "exec_domain_key": domain, "exec_spec_sha256": spec_sha,
             "exec_client_label": "mnd-s6b-618.v1",
             "exec_mandate_repo": "acme-org/proj", "exec_mandate_issue": 618,
             "issue": 618, "repo": REPO_NAME, "reports_to": "cos",
-        }), encoding="utf-8")
+        })
+        (st / "exec-spec-cache.json").write_text(json.dumps({"specs": {domain: {
+            "spec_sha256": spec_sha, "work_id": "",
+            "launch_meta": {"worker": "w-s6b", "idempotency_key": idem, "exec_role": "coder"},
+        }}}), encoding="utf-8")
+        (st / "exec-submissions.json").write_text(json.dumps({"entries": {domain: {
+            "state": "transport_queued", "spec_sha256": spec_sha, "work_id": "",
+        }}}), encoding="utf-8")
 
         ts = "2026-12-26T01:59:19Z"
         issued_ev = {
@@ -3997,6 +5607,8 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
 
         lk_path = blob_lookup_path_for_key(idem)
         queue_posts = []
+        lookup_gets = []
+        floor_state = {"mode": "running"}
         def _fake_http(method, url, *, body=None, headers=None, **_kw):
             if method == "GET" and "/work/cursors/" in url:
                 return 200, json.dumps({
@@ -4007,15 +5619,17 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
             if method == "GET" and "comp=list" in url:
                 return 200, b'<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs /><NextMarker /></EnumerationResults>'
             if method == "GET" and lk_path in url:
+                lookup_gets.append(url)
                 return 200, json.dumps({
                     "schema": "workspec.lookup.v1", "idempotency_key": idem, "work_id": wid,
-                    "lookup_status": "admitted", "state": "running", "lookup_seq": 1,
+                    "lookup_status": "admitted", "state": floor_state["mode"], "lookup_seq": len(lookup_gets),
                     "spec_sha256": "a" * 64, "resolved_rev": "b" * 40, "result_id": "",
                     "error_code": "", "first_operation_id": "op-1", "last_operation_id": "op-1",
                     "updated_at": "2026-12-26T01:58:15Z", "updated_epoch_s": 1900000015,
                 }).encode("utf-8")
             if method == "POST" and "/messages" in url:
                 queue_posts.append(body)
+                floor_state["mode"] = "cancelling"
                 return 201, b""
             raise AssertionError(f"unexpected HTTP {method} {url}")
 
@@ -4042,10 +5656,24 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
             with mock.patch.object(_fa, "build_exec_transport", side_effect=_make_tr), \
                  mock.patch.object(self.cf.subprocess, "run", side_effect=_multi_acct_gh):
                 res = runner.tick(engine=_EngWithIntents(), env=env_mac)
+                saved_after_bind = (st / "cloud" / "w-s6b.json").read_bytes()
+
+                # Accepted queue cancellation is now observed as cancelling. Two
+                # no-progress polling passes neither re-post cancel nor rewrite
+                # any record byte (including the CAS/generation token).
+                runner.tick(engine=_EngWithIntents(), env=env_mac)
+                runner.tick(engine=_EngWithIntents(), env=env_mac)
+                self.assertEqual(
+                    (st / "cloud" / "w-s6b.json").read_bytes(),
+                    saved_after_bind,
+                    "test_s6b_mandate_reconcile_uses_engine_intents_env_for_repo_with_queue_unset: "
+                    "unchanged cancelling lookups changed record bytes",
+                )
         finally:
             runner.close()
 
         self.assertTrue(res["enabled"])
+        self.assertGreaterEqual(len(lookup_gets), 3)
         self.assertEqual(len(res["mandate_reconciled"]), 1)
         self.assertTrue(res["mandate_reconciled"][0]["issue_cancel"])
         self.assertEqual(len(queue_posts), 1)
@@ -4376,12 +6004,13 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
         ev3 = hashlib.sha256(b"later-done").hexdigest()
         wid3 = "wrk_fedcba9876543210fedcba98"
         rid3 = compute_result_id(wid3, 3, "done", ev3)
+        later_landed = "d" * 40
         rcpt3 = {
             "schema": "workspec.result.v1", "result_id": rid3, "work_id": wid3, "operation_id": "op-3",
             "idempotency_key": "c-fu-3", "origin": "direct", "owner": "owner-1", "parent_work_id": "",
             "supervisor_id": "sup-fu", "supervisor_generation": 1, "seq": 3, "terminal_state": "done",
             "consumed": True, "client_label": "mnd-fu.v1", "resolved_rev": "b" * 40,
-            "proof": {"requirement": "turn_evidence", "satisfied": True, "evidence_sha256": ev3, "landed_sha": ""},
+            "proof": {"requirement": "landed_commit", "satisfied": False, "evidence_sha256": ev3, "landed_sha": later_landed},
             "artifacts": [], "error_code": "", "summary": "later job ok",
         }
         st = Path(self._td.name) / "fu-e2e"
@@ -4436,9 +6065,16 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
         self.assertIn(rid1, jdoc)
         self.assertIn(rid2, jdoc)
         self.assertIn(rid3, jdoc)
+        self.assertEqual(jdoc[rid3]["landed_sha"], later_landed)
+        self.assertFalse(jdoc[rid3]["proof_satisfied"])
         self.assertEqual(jdoc[rid1]["status"], "cancelled")
         self.assertEqual(jdoc[rid2]["resolves_result_id"], rid1)
         self.assertEqual(jdoc[rid2]["resolution_kind"], "late_observed_land")
+        self.assertEqual(jdoc[rid2]["landed_sha"], landed)
+        self.assertFalse(jdoc[rid2]["proof_satisfied"])
+        closed_followup = json.loads((st / "cloud" / "w-fu.json").read_text(encoding="utf-8"))
+        self.assertEqual(closed_followup["exec_result_landed_sha"], landed)
+        self.assertFalse(closed_followup["exec_result_proof_satisfied"])
         fu_notices = [t for _rcpt, t in notices if f"follow-up to {rid1}" in t]
         self.assertEqual(len(fu_notices), 1)
         self.assertIn(f"change is on the branch as {landed}", fu_notices[0])
@@ -5244,6 +6880,9 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
                     "record": {
                         "mandate_id": "mnd-tight",
                         "grant_version": 1,
+                        "mandate_repo": "acme-org/project-repo",
+                        "mandate_issue": 2589,
+                        "source_body_sha256": hashlib.sha256("## Goal\nSynthetic approved control.\n\n## Plan\nVerify the exact issue body.\n\n## Criteria\nOne exact submission.\n\n## Delivery\nReport only.\n".encode("utf-8")).hexdigest(),
                         "principal_id": "owner-1",
                         "tenant_id": "tenant-1",
                         "environment": "production",
@@ -5285,6 +6924,9 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
         tr = _SyntheticQueueBlobTransport()
         args = self._args(name="w-ceil-dl", role="policy-auditor")
         args.hard = "2h"  # requested deadline = now + 7200 > allowed now + 3600
+        args.mandate_id = "mnd-tight"
+        args.mandate_version = 1
+        args.mandate_repo = "acme-org/project-repo"
         env = self._env()
         env["CW_FLOOR_TENANT_ID"] = "tenant-1"
         env["CW_FLOOR_ENVIRONMENT"] = "production"

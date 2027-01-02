@@ -11,9 +11,14 @@ import contextlib
 import fcntl
 import json
 import os
+import errno
 import tempfile
 import threading
+import stat
+import time
 from pathlib import Path
+
+from fleetkit.core.safe_io import SafeIOError, read_bytes
 
 from fleetkit.exec_client.catalog import compute_child_ceiling, load_role_catalog, resolve_role
 from fleetkit.exec_client.codec import (
@@ -66,12 +71,21 @@ def _file_lock(path: Path):
             os.close(fd)
 
 
-def _atomic_write_json(path: Path, data: dict) -> None:
+def _atomic_write_json(path: Path, data: dict, *, max_bytes: int | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    if max_bytes is None:
+        encoded = None
+    else:
+        encoded = json.dumps(data, sort_keys=True, indent=2, ensure_ascii=False).encode("utf-8")
+        if len(encoded) > max_bytes:
+            raise CodecError("store_capacity_exceeded", "submission store capacity exceeded")
     fd, tmp = tempfile.mkstemp(prefix=".exec-", dir=str(path.parent))
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(data, handle, sort_keys=True, indent=2, ensure_ascii=False)
+        with os.fdopen(fd, "wb" if encoded is not None else "w", **({} if encoded is not None else {"encoding": "utf-8"})) as handle:
+            if encoded is not None:
+                handle.write(encoded)
+            else:
+                json.dump(data, handle, sort_keys=True, indent=2, ensure_ascii=False)
             handle.flush()
             os.fsync(handle.fileno())
         os.chmod(tmp, 0o600)
@@ -497,26 +511,226 @@ def evaluate_work_completion(
 class SubmissionStore:
     """Durable local submission state store backed by compiled Lean `exec.admission_step`."""
 
+    _MAX_BYTES = 4 * 1024 * 1024
+    _MAX_LEGACY_BYTES = 16 * 1024 * 1024
+    _MAX_ENTRIES = 2048
+    _ARCHIVE_MAX_ENTRIES = 2048
+    _ARCHIVE_MAX_BYTES = 4 * 1024 * 1024
+    # One production classification table. Active and unknown states are never compacted.
+    _ACTIVE_STATES = frozenset({"not_submitted", "transport_queued", "indeterminate", "admitted"})
+    _SETTLED_TERMINAL_STATES = frozenset({"rejected"})
+    _KNOWN_STATES = _ACTIVE_STATES | _SETTLED_TERMINAL_STATES
+    _MAX_PRUNE_PER_WRITE = 64
+    _ENTRY_FIELDS = frozenset({
+        "state", "spec_sha256", "work_id", "error_code", "owner", "supervisor_id",
+        "environment", "worker", "idempotency_key", "caller_fingerprint", "deadline_epoch_s",
+        "settled_at_epoch_s", "settlement_ack", "settlement_kind", "tombstone",
+        # Kept for bounded one-time readers of stores written by earlier releases.
+        "valid_json_padding",
+    })
+
     def __init__(self, path: str | Path, binary: str | None = None, expected_sha256: str | None = None):
         self.path = Path(path)
         self.binary = binary
         self.expected_sha256 = expected_sha256
 
-    def _load(self) -> dict:
-        if not self.path.exists():
-            return {"entries": {}}
-        raw = self.path.read_text(encoding="utf-8")
-        doc = parse_strict_json(raw)
-        if not isinstance(doc, dict) or not isinstance(doc.get("entries"), dict):
+    def _validate_doc(self, doc: object) -> dict:
+        if not isinstance(doc, dict) or set(doc) != {"entries"} or not isinstance(doc.get("entries"), dict):
             raise CodecError("unknown_field", "corrupt submission store")
+        entries = doc["entries"]
+        for domain_key, entry in entries.items():
+            if not isinstance(domain_key, str) or not domain_key or not isinstance(entry, dict):
+                raise CodecError("unknown_field", "corrupt submission store")
+            if set(entry) - self._ENTRY_FIELDS:
+                raise CodecError("unknown_field", "corrupt submission store entry")
+            if not isinstance(entry.get("state"), str) or not entry.get("state"):
+                raise CodecError("unknown_field", "invalid submission state")
+            if not isinstance(entry.get("spec_sha256", ""), str) or not isinstance(entry.get("work_id", ""), str):
+                raise CodecError("unknown_field", "corrupt submission identity")
         return doc
 
-    def _save(self, doc: dict) -> None:
-        _atomic_write_json(self.path, doc)
+    @property
+    def archive_path(self) -> Path:
+        return self.path.with_name(self.path.stem + "-settlement-archive" + self.path.suffix)
+
+    def _load_archive(self) -> dict:
+        try:
+            info = os.lstat(self.archive_path)
+            if not isinstance(info.st_mode, int) or info.st_size > self._ARCHIVE_MAX_BYTES:
+                raise CodecError("submission_settlement_archive_full", "submission settlement archive capacity exceeded")
+            if not stat.S_ISREG(info.st_mode):
+                raise CodecError("unsafe_submission_settlement_archive", "submission settlement archive is not a regular file")
+        except FileNotFoundError:
+            return {"entries": {}}
+        except OSError:
+            raise CodecError("unreadable_submission_settlement_archive", "submission settlement archive cannot be inspected") from None
+        try:
+            raw = read_bytes(self.archive_path, self._ARCHIVE_MAX_BYTES)
+        except OSError as err:
+            if isinstance(err, SafeIOError):
+                raise CodecError("unsafe_submission_settlement_archive", "submission settlement archive is not a bounded regular file") from None
+            raise CodecError("unreadable_submission_settlement_archive", "submission settlement archive cannot be read") from None
+        if len(raw) > self._ARCHIVE_MAX_BYTES:
+            raise CodecError("submission_settlement_archive_full", "submission settlement archive capacity exceeded")
+        try:
+            doc = parse_strict_json(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, CodecError):
+            raise CodecError("corrupt_submission_settlement_archive", "submission settlement archive is corrupt") from None
+        if not isinstance(doc, dict) or set(doc) != {"entries"} or not isinstance(doc["entries"], dict):
+            raise CodecError("corrupt_submission_settlement_archive", "submission settlement archive is corrupt")
+        if len(doc["entries"]) > self._ARCHIVE_MAX_ENTRIES:
+            raise CodecError("submission_settlement_archive_full", "submission settlement archive capacity exceeded")
+        try:
+            self._validate_entries(doc["entries"])
+        except CodecError:
+            raise CodecError("corrupt_submission_settlement_archive", "submission settlement archive is corrupt") from None
+        for entry in doc["entries"].values():
+            if not isinstance(entry, dict) or entry.get("state") != "rejected" or not str(entry.get("settlement_ack") or "").strip():
+                raise CodecError("corrupt_submission_settlement_archive", "submission settlement archive lacks exact settlement proof")
+        return doc
+
+    def _validate_entries(self, entries: dict) -> None:
+        for domain_key, entry in entries.items():
+            if not isinstance(domain_key, str) or not domain_key or not isinstance(entry, dict):
+                raise CodecError("unknown_field", "corrupt submission identity")
+            if set(entry) - self._ENTRY_FIELDS:
+                raise CodecError("unknown_field", "corrupt submission entry")
+            if not isinstance(entry.get("state"), str) or not entry.get("state"):
+                raise CodecError("unknown_field", "invalid submission state")
+            if not isinstance(entry.get("spec_sha256", ""), str) or not isinstance(entry.get("work_id", ""), str):
+                raise CodecError("unknown_field", "corrupt submission identity")
+
+    def _load_bytes(self, limit: int) -> bytes | None:
+        try:
+            os.lstat(self.path)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            raise CodecError("unreadable_submission_store", "submission store cannot be inspected") from None
+        try:
+            return read_bytes(self.path, limit)
+        except OSError as err:
+            if isinstance(err, SafeIOError):
+                raise CodecError("unsafe_submission_store", "submission store is not a bounded regular file") from None
+            if err.errno == errno.ENOENT:
+                return None
+            raise CodecError("unreadable_submission_store", "submission store cannot be read") from None
+
+    @staticmethod
+    def _tombstone(entry: dict) -> dict:
+        tombstone = {
+            key: entry[key]
+            for key in (
+                "state", "spec_sha256", "work_id", "error_code", "owner", "supervisor_id",
+                "environment", "worker", "idempotency_key", "caller_fingerprint", "settled_at_epoch_s",
+                "settlement_ack",
+            )
+            if key in entry
+        }
+        tombstone["tombstone"] = True
+        tombstone["settlement_kind"] = "consumed_refusal"
+        return tombstone
+
+    def _load(self) -> dict:
+        raw_bytes = self._load_bytes(self._MAX_LEGACY_BYTES)
+        if raw_bytes is None:
+            return {"entries": {}}
+        try:
+            doc = self._validate_doc(parse_strict_json(raw_bytes.decode("utf-8")))
+        except UnicodeDecodeError:
+            raise CodecError("unknown_field", "corrupt submission store") from None
+        if len(doc["entries"]) <= self._MAX_ENTRIES and len(raw_bytes) <= self._MAX_BYTES:
+            return doc
+        # Legacy recovery is proof-driven only. Move settled exact identities to the
+        # bounded read-through archive and leave every active/malformed byte untouched
+        # if one excess identity cannot be proven.
+        recovered = {"entries": dict(doc["entries"])}
+        if self._archive_settled_excess(recovered, required=True):
+            try:
+                _atomic_write_json(self.path, recovered, max_bytes=self._MAX_BYTES)
+            except CodecError:
+                raise CodecError("store_capacity_exceeded", "legacy submission store recovery cannot fit safely") from None
+            return recovered
+        raise CodecError("store_capacity_exceeded", "oversized submission store has unproved active entries")
+
+    def _archive_settled_excess(self, doc: dict, *, required: bool) -> bool:
+        entries = doc.get("entries") if isinstance(doc, dict) else None
+        if not isinstance(entries, dict):
+            return False
+        archive = self._load_archive()
+        candidates = [
+            (str(entry.get("settled_at_epoch_s") or entry.get("deadline_epoch_s") or 0), key, entry)
+            for key, entry in entries.items()
+            if isinstance(entry, dict) and self._settled_candidate(entry)
+        ]
+        candidates.sort(key=lambda row: (row[0], row[1]))
+        needed_count = max(0, len(entries) - self._MAX_ENTRIES)
+        needed_bytes = max(0, len(json.dumps(doc, sort_keys=True, indent=2, ensure_ascii=False).encode("utf-8")) - self._MAX_BYTES)
+        moved = 0
+        for _age, key, entry in candidates:
+            if key in archive["entries"] and archive["entries"][key] != self._tombstone(entry):
+                raise CodecError("settlement_archive_identity_conflict", "settled submission identity conflicts with archive")
+            archive["entries"][key] = self._tombstone(entry)
+            del entries[key]
+            moved += 1
+            if len(entries) <= self._MAX_ENTRIES and len(json.dumps(doc, sort_keys=True, indent=2, ensure_ascii=False).encode("utf-8")) <= self._MAX_BYTES:
+                break
+        if (needed_count and len(entries) > self._MAX_ENTRIES) or (needed_bytes and len(json.dumps(doc, sort_keys=True, indent=2, ensure_ascii=False).encode("utf-8")) > self._MAX_BYTES):
+            return False
+        if not moved:
+            return len(entries) <= self._MAX_ENTRIES and len(json.dumps(doc, sort_keys=True, indent=2, ensure_ascii=False).encode("utf-8")) <= self._MAX_BYTES
+        if len(archive["entries"]) > self._ARCHIVE_MAX_ENTRIES:
+            raise CodecError("submission_settlement_archive_full", "submission settlement archive entry capacity exceeded")
+        try:
+            _atomic_write_json(self.archive_path, archive, max_bytes=self._ARCHIVE_MAX_BYTES)
+        except CodecError:
+            raise CodecError("submission_settlement_archive_full", "submission settlement archive capacity exceeded") from None
+        return True
+
+    def _settled_candidate(self, entry: dict) -> bool:
+        return (
+            str(entry.get("state") or "") in self._SETTLED_TERMINAL_STATES
+            and bool(str(entry.get("settlement_ack") or "").strip())
+        )
+
+    def _compact_to_limit(self, doc: dict, *, protect_key: str | None) -> bool:
+        if len(json.dumps(doc, sort_keys=True, indent=2, ensure_ascii=False).encode("utf-8")) <= self._MAX_BYTES:
+            return True
+        entries = doc.get("entries") if isinstance(doc, dict) else None
+        if not isinstance(entries, dict):
+            return False
+        settled = []
+        for key, entry in entries.items():
+            if key == protect_key or not isinstance(entry, dict) or not self._settled_candidate(entry):
+                continue
+            try:
+                age = int(entry.get("settled_at_epoch_s") or entry.get("deadline_epoch_s") or 0)
+            except (TypeError, ValueError):
+                age = 0
+            compacted = self._tombstone(entry)
+            if compacted != entry:
+                settled.append((age, str(key), compacted))
+        settled.sort(key=lambda row: (row[0], row[1]))
+        for _age, key, compacted in settled[:self._MAX_PRUNE_PER_WRITE]:
+            entries[key] = compacted
+            if len(json.dumps(doc, sort_keys=True, indent=2, ensure_ascii=False).encode("utf-8")) <= self._MAX_BYTES:
+                return True
+        return len(json.dumps(doc, sort_keys=True, indent=2, ensure_ascii=False).encode("utf-8")) <= self._MAX_BYTES
+
+    def _save(self, doc: dict, *, protect_key: str | None = None) -> None:
+        """Save atomically, archiving only externally acknowledged refused identities."""
+        candidate = self._validate_doc(doc)
+        if len(candidate["entries"]) > self._MAX_ENTRIES or len(json.dumps(candidate, sort_keys=True, indent=2, ensure_ascii=False).encode("utf-8")) > self._MAX_BYTES:
+            if not self._archive_settled_excess(candidate, required=True):
+                raise CodecError("store_capacity_exceeded", "submission store has unproved active entries at capacity")
+        if not self._compact_to_limit(candidate, protect_key=protect_key):
+            raise CodecError("store_capacity_exceeded", "submission store capacity exceeded without proven-settled entries")
+        _atomic_write_json(self.path, candidate, max_bytes=self._MAX_BYTES)
 
     def get(self, domain_key: str) -> dict | None:
         with _file_lock(self.path):
-            return self._load()["entries"].get(domain_key)
+            live = self._load()["entries"].get(domain_key)
+            return live if live is not None else self._load_archive()["entries"].get(domain_key)
 
     def _step_unlocked(self, doc: dict, domain_key: str, spec_sha256: str, event: str, **event_fields) -> dict:
         cur = doc["entries"].get(domain_key) or {
@@ -536,37 +750,234 @@ class SubmissionStore:
         updated["state"] = dec["next_state"]
         updated["spec_sha256"] = cur["spec_sha256"]
         updated["work_id"] = dec["work_id"] or cur["work_id"]
-        if (
-            cur["state"] == "not_submitted"
-            and dec["next_state"] == "rejected"
-            and dec.get("error_code")
-            and not updated.get("error_code")
-        ):
+        if dec["next_state"] in ("rejected", "indeterminate") and dec.get("error_code"):
             updated["error_code"] = str(dec["error_code"])
+        elif dec["next_state"] == "admitted":
+            updated.pop("error_code", None)
         doc["entries"][domain_key] = updated
         return dec
 
-    def step(self, domain_key: str, spec_sha256: str, event: str, **event_fields) -> dict:
+    def step(
+        self,
+        domain_key: str,
+        spec_sha256: str,
+        event: str,
+        *,
+        exact_identity: dict | None = None,
+        allow_legacy_upgrade: bool = False,
+        **event_fields,
+    ) -> dict:
+        """Run one compiled transition, optionally upgrading only exact legacy identity metadata."""
         with _file_lock(self.path):
             doc = self._load()
+            archived = self._load_archive()["entries"].get(str(domain_key))
+            if isinstance(archived, dict):
+                return self._existing_rejection_reply(archived, spec_sha256, None)
+            if exact_identity is not None:
+                if not isinstance(exact_identity, dict):
+                    raise CodecError("incomplete_admission_binding", "exact admission identity is invalid")
+                cur = doc["entries"].get(str(domain_key))
+                if not isinstance(cur, dict):
+                    raise CodecError("missing_submission_entry", "exact submission entry is missing")
+                expected = {
+                    "spec_sha256": str(spec_sha256),
+                    "idempotency_key": str(exact_identity.get("idempotency_key") or "").strip(),
+                    "owner": str(exact_identity.get("owner") or "").strip(),
+                    "worker": str(exact_identity.get("worker") or "").strip(),
+                    "supervisor_id": str(exact_identity.get("supervisor_id") or "").strip(),
+                    "environment": str(exact_identity.get("environment") or "").strip(),
+                }
+                if any(not value for value in expected.values()):
+                    raise CodecError("incomplete_admission_binding", "exact admission identity is incomplete")
+                for field, wanted in expected.items():
+                    stored = str(cur.get(field) or "").strip()
+                    if stored and stored != wanted:
+                        raise CodecError(field + "_mismatch", "stored admission identity is foreign")
+                    if not stored and (not allow_legacy_upgrade or cur.get("state") != "transport_queued"):
+                        raise CodecError("incomplete_admission_binding", "stored admission identity is incomplete")
+                if allow_legacy_upgrade:
+                    updated = dict(cur)
+                    changed = False
+                    for field, wanted in expected.items():
+                        if not str(updated.get(field) or "").strip() and field != "spec_sha256":
+                            updated[field] = wanted
+                            changed = True
+                    if changed:
+                        doc["entries"][str(domain_key)] = updated
+            before = json.dumps(doc["entries"].get(str(domain_key)), sort_keys=True, separators=(",", ":"))
             dec = self._step_unlocked(doc, domain_key, spec_sha256, event, **event_fields)
-            self._save(doc)
+            after = json.dumps(doc["entries"].get(str(domain_key)), sort_keys=True, separators=(",", ":"))
+            if before != after:
+                self._save(doc, protect_key=domain_key)
             return dec
 
-    def try_begin_submit(self, domain_key: str, spec_sha256: str) -> dict:
-        """Atomically check `submit_retry` and transition `not_submitted -> transport_queued` under lock."""
+    def try_begin_submit(
+        self, domain_key: str, spec_sha256: str, *, submission_meta: dict | None = None
+    ) -> dict:
+        """Atomically check `submit_retry` and claim a fully identified queued submission."""
         with _file_lock(self.path):
             doc = self._load()
+            archived = self._load_archive()["entries"].get(str(domain_key))
+            if isinstance(archived, dict):
+                return self._existing_rejection_reply(archived, spec_sha256, submission_meta)
             pre = self._step_unlocked(doc, domain_key, spec_sha256, "submit_retry", incoming_spec_sha256=spec_sha256)
             if pre["action"] == "allow_initial_submit":
                 self._step_unlocked(doc, domain_key, spec_sha256, "queue_enqueued")
-            self._save(doc)
+                self._attach_refusal_meta(doc["entries"][domain_key], submission_meta)
+            self._save(doc, protect_key=domain_key)
             return pre
+
+    def check_confirmed_work_id(
+        self,
+        domain_key: str,
+        spec_sha256: str,
+        idempotency_key: str,
+        work_id: str,
+        *,
+        owner: str = "",
+        worker: str = "",
+        supervisor_id: str = "",
+        environment: str = "",
+    ) -> dict:
+        """Validate an exact admitted store bind without writing any byte."""
+        wid = str(work_id or "").strip()
+        idem = str(idempotency_key or "").strip()
+        sha = str(spec_sha256 or "").strip()
+        if not wid or not idem or len(sha) != 64 or not str(domain_key or "").endswith(":" + str(len(idem)) + ":" + idem):
+            return {"ok": False, "created": False, "refusal": "incomplete_admission_binding"}
+        with _file_lock(self.path):
+            doc = self._load()
+            entry = doc["entries"].get(str(domain_key))
+            if not isinstance(entry, dict):
+                return {"ok": False, "created": False, "refusal": "missing_submission_entry"}
+            if str(entry.get("state") or "") != "admitted":
+                return {"ok": False, "created": False, "refusal": "submission_not_admitted"}
+            if str(entry.get("spec_sha256") or "") != sha:
+                return {"ok": False, "created": False, "refusal": "spec_digest_mismatch"}
+            stored_idem = str(entry.get("idempotency_key") or "").strip()
+            if stored_idem and stored_idem != idem:
+                return {"ok": False, "created": False, "refusal": "idempotency_key_mismatch"}
+            stored_wid = str(entry.get("work_id") or "").strip()
+            if stored_wid and stored_wid != wid:
+                return {"ok": False, "created": False, "refusal": "work_id_conflict"}
+            for field, wanted in (("owner", owner), ("worker", worker), ("supervisor_id", supervisor_id), ("environment", environment)):
+                stored = str(entry.get(field) or "").strip()
+                if wanted and stored and stored != str(wanted).strip():
+                    return {"ok": False, "created": False, "refusal": field + "_mismatch"}
+            needs_meta = any(
+                str(wanted or "").strip() and not str(entry.get(field) or "").strip()
+                for field, wanted in (("owner", owner), ("worker", worker), ("supervisor_id", supervisor_id), ("environment", environment))
+            )
+            return {"ok": True, "created": not stored_wid or stored_idem != idem or needs_meta, "refusal": ""}
+
+    def bind_confirmed_work_id(
+        self,
+        domain_key: str,
+        spec_sha256: str,
+        idempotency_key: str,
+        work_id: str,
+        *,
+        owner: str = "",
+        worker: str = "",
+        supervisor_id: str = "",
+        environment: str = "",
+    ) -> dict:
+        """Idempotently bind one Lean-admitted store identity to an exact confirmed work ID."""
+        wid = str(work_id or "").strip()
+        idem = str(idempotency_key or "").strip()
+        sha = str(spec_sha256 or "").strip()
+        preflight = self.check_confirmed_work_id(
+            str(domain_key), sha, idem, wid,
+            owner=owner, worker=worker, supervisor_id=supervisor_id, environment=environment,
+        )
+        if not preflight.get("ok"):
+            return preflight
+        with _file_lock(self.path):
+            doc = self._load()
+            entry = doc["entries"].get(str(domain_key))
+            if not isinstance(entry, dict):
+                return {"ok": False, "created": False, "refusal": "missing_submission_entry"}
+            if str(entry.get("state") or "") != "admitted":
+                return {"ok": False, "created": False, "refusal": "submission_not_admitted"}
+            if str(entry.get("spec_sha256") or "") != sha:
+                return {"ok": False, "created": False, "refusal": "spec_digest_mismatch"}
+            stored_idem = str(entry.get("idempotency_key") or "").strip()
+            if stored_idem and stored_idem != idem:
+                return {"ok": False, "created": False, "refusal": "idempotency_key_mismatch"}
+            stored_wid = str(entry.get("work_id") or "").strip()
+            if stored_wid and stored_wid != wid:
+                return {"ok": False, "created": False, "refusal": "work_id_conflict"}
+            created = not stored_wid
+            for field, wanted in (("owner", owner), ("worker", worker), ("supervisor_id", supervisor_id), ("environment", environment)):
+                stored = str(entry.get(field) or "").strip()
+                if wanted and stored and stored != str(wanted).strip():
+                    return {"ok": False, "created": False, "refusal": field + "_mismatch"}
+            needed_meta = any(
+                str(wanted or "").strip() and not str(entry.get(field) or "").strip()
+                for field, wanted in (("owner", owner), ("worker", worker), ("supervisor_id", supervisor_id), ("environment", environment))
+            )
+            if stored_wid == wid and stored_idem == idem and not needed_meta:
+                return {"ok": True, "created": False, "refusal": ""}
+            updated = dict(entry)
+            updated["work_id"] = wid
+            updated["idempotency_key"] = idem
+            if owner:
+                updated["owner"] = str(owner)
+            if worker:
+                updated["worker"] = str(worker)
+            if supervisor_id:
+                updated["supervisor_id"] = str(supervisor_id)
+            if environment:
+                updated["environment"] = str(environment)
+            doc["entries"][str(domain_key)] = updated
+            self._save(doc, protect_key=str(domain_key))
+            return {"ok": True, "created": created, "refusal": ""}
+
+    def mark_refusal_settled(
+        self,
+        domain_key: str,
+        spec_sha256: str,
+        idempotency_key: str,
+        settlement_ack: str,
+        *,
+        error_code: str = "",
+    ) -> bool:
+        """Prove durable external consumption of one exact rejected identity."""
+        ack = str(settlement_ack or "").strip()
+        if not ack:
+            return False
+        with _file_lock(self.path):
+            doc = self._load()
+            archived = self._load_archive()["entries"].get(str(domain_key))
+            if isinstance(archived, dict):
+                return (
+                    str(archived.get("spec_sha256") or "") == str(spec_sha256 or "")
+                    and str(archived.get("idempotency_key") or "") == str(idempotency_key or "")
+                    and str(archived.get("settlement_ack") or "") == ack
+                    and (not error_code or str(archived.get("error_code") or "") == str(error_code))
+                )
+            entry = doc["entries"].get(str(domain_key))
+            if not isinstance(entry, dict) or str(entry.get("state") or "") != "rejected":
+                return False
+            if str(entry.get("spec_sha256") or "") != str(spec_sha256 or ""):
+                return False
+            stored_idem = str(entry.get("idempotency_key") or "").strip()
+            if stored_idem and stored_idem != str(idempotency_key or ""):
+                return False
+            if error_code and str(entry.get("error_code") or "") != str(error_code):
+                return False
+            updated = dict(entry)
+            updated["idempotency_key"] = str(idempotency_key)
+            updated["settlement_ack"] = ack
+            updated["settled_at_epoch_s"] = int(time.time())
+            doc["entries"][str(domain_key)] = updated
+            self._save(doc, protect_key=str(domain_key))
+            return True
 
     def _attach_refusal_meta(self, entry: dict, meta: dict | None) -> None:
         if not isinstance(meta, dict):
             return
-        for k in ("owner", "supervisor_id", "worker", "idempotency_key", "caller_fingerprint"):
+        for k in ("owner", "supervisor_id", "environment", "worker", "idempotency_key", "caller_fingerprint"):
             val = str(meta.get(k) or "").strip()
             if val and not entry.get(k):
                 entry[k] = val
@@ -617,6 +1028,9 @@ class SubmissionStore:
         """Atomically record a compiled `local_pre_send_rejected` refusal ONLY from `not_submitted` under one lock."""
         with _file_lock(self.path):
             doc = self._load()
+            archived = self._load_archive()["entries"].get(str(domain_key))
+            if isinstance(archived, dict):
+                return self._existing_rejection_reply(archived, spec_sha256, refusal_meta)
             cur = doc["entries"].get(domain_key)
             if cur is not None and cur.get("state") != "not_submitted":
                 if cur.get("state") == "rejected":
@@ -635,7 +1049,7 @@ class SubmissionStore:
                 return dict(dec, preserved_existing=True)
             dec = self._step_unlocked(doc, domain_key, spec_sha256, "local_pre_send_rejected", error_code=error_code)
             self._attach_refusal_meta(doc["entries"][domain_key], refusal_meta)
-            self._save(doc)
+            self._save(doc, protect_key=domain_key)
             return dec
 
     def try_commission_and_begin_submit(
@@ -649,23 +1063,27 @@ class SubmissionStore:
         """Atomically check state, re-evaluate compiled commissioning check, and either refuse or claim `transport_queued` under one lock."""
         with _file_lock(self.path):
             doc = self._load()
+            archived = self._load_archive()["entries"].get(str(domain_key))
+            if isinstance(archived, dict):
+                return self._existing_rejection_reply(archived, spec_sha256, refusal_meta)
             cur = doc["entries"].get(domain_key)
             if cur is not None and cur.get("state") == "rejected":
                 return self._existing_rejection_reply(cur, spec_sha256, refusal_meta)
             pre = self._step_unlocked(doc, domain_key, spec_sha256, "submit_retry", incoming_spec_sha256=spec_sha256)
             if pre["action"] != "allow_initial_submit":
                 if cur is None or cur.get("state") == "not_submitted":
-                    self._save(doc)
+                    self._save(doc, protect_key=domain_key)
                 return pre
             comm = commission_check_fn()
             if not comm.get("eligible"):
                 code = str(comm.get("error_code") or "commissioning_refused")
                 dec = self._step_unlocked(doc, domain_key, spec_sha256, "local_pre_send_rejected", error_code=code)
                 self._attach_refusal_meta(doc["entries"][domain_key], refusal_meta)
-                self._save(doc)
+                self._save(doc, protect_key=domain_key)
                 return dec
             self._step_unlocked(doc, domain_key, spec_sha256, "queue_enqueued")
-            self._save(doc)
+            self._attach_refusal_meta(doc["entries"][domain_key], refusal_meta)
+            self._save(doc, protect_key=domain_key)
             return pre
 
     def list_authorized_refusals(
@@ -681,7 +1099,10 @@ class SubmissionStore:
             return {}
         by_worker: dict[str, list[dict]] = {}
         with _file_lock(self.path):
-            entries = self._load().get("entries") or {}
+            entries = dict(self._load().get("entries") or {})
+            archive = self._load_archive().get("entries") or {}
+            for dk, ent in archive.items():
+                entries.setdefault(dk, ent)
             for dk, ent in entries.items():
                 if not isinstance(ent, dict) or ent.get("state") != "rejected":
                     continue
@@ -711,7 +1132,10 @@ class SubmissionStore:
         if not own or not sup or (not wrk and not ikey):
             return None, ""
         with _file_lock(self.path):
-            entries = self._load().get("entries") or {}
+            entries = dict(self._load().get("entries") or {})
+            archive = self._load_archive().get("entries") or {}
+            for dk, ent in archive.items():
+                entries.setdefault(dk, ent)
             matches = []
             for dk, ent in entries.items():
                 if not isinstance(ent, dict) or ent.get("state") != "rejected":

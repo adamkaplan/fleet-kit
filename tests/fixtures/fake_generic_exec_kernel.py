@@ -190,7 +190,7 @@ def _handle_admission_step(p):
         return {"next_state": st, "action": "reject", "error_code": "invalid_state_transition", "work_id": wid, "allow_new_execution": False}
     if ev == "durable_rejected":
         code = str(p.get("error_code") or "") or "unknown_field"
-        if st in ("not_submitted", "transport_queued"):
+        if st in ("not_submitted", "transport_queued", "indeterminate"):
             return {"next_state": "rejected", "action": "reject", "error_code": code, "work_id": "", "allow_new_execution": False}
         return {"next_state": st, "action": "reject", "error_code": "invalid_state_transition", "work_id": wid, "allow_new_execution": False}
     if ev == "retryable_rejected":
@@ -226,6 +226,35 @@ def _handle_admission_step(p):
         if st in ("indeterminate", "transport_queued"):
             return {"next_state": "indeterminate", "action": "remain_indeterminate", "error_code": "ambiguous_dispatch_no_replay", "work_id": "", "allow_new_execution": False}
         return {"next_state": st, "action": "unchanged", "error_code": "", "work_id": wid, "allow_new_execution": False}
+    if ev == "stored_observation":
+        expected_idem = str(p.get("expected_idempotency_key") or "")
+        lookup_status = str(p.get("lookup_status") or "not_requested")
+        lookup_idem = str(p.get("lookup_idempotency_key") or "")
+        lookup_wid = str(p.get("work_id") or "")
+        found_sha = str(p.get("found_spec_sha256") or "")
+        if st == "rejected":
+            code = str(p.get("stored_error_code") or "rejected")
+            return {"next_state": "rejected", "action": "stored_rejected", "error_code": code, "work_id": "", "allow_new_execution": False}
+        if st == "admitted":
+            if not wid:
+                return {"next_state": "admitted", "action": "reject", "error_code": "missing_work_id", "work_id": "", "allow_new_execution": False}
+            return {"next_state": "admitted", "action": "stored_admitted", "error_code": "", "work_id": wid, "allow_new_execution": False}
+        if st == "not_submitted":
+            return {"next_state": "not_submitted", "action": "remain_not_submitted", "error_code": "", "work_id": "", "allow_new_execution": False}
+        if lookup_status == "not_requested":
+            return {"next_state": st, "action": "lookup_required", "error_code": "", "work_id": "", "allow_new_execution": False}
+        if expected_idem and lookup_idem != expected_idem:
+            return {"next_state": "indeterminate", "action": "reject", "error_code": "idempotency_key_mismatch", "work_id": "", "allow_new_execution": False}
+        if lookup_status == "admitted":
+            if not lookup_wid:
+                return {"next_state": "indeterminate", "action": "reject", "error_code": "missing_work_id", "work_id": "", "allow_new_execution": False}
+            if found_sha != sha:
+                return {"next_state": "indeterminate", "action": "reject", "error_code": "spec_digest_mismatch", "work_id": "", "allow_new_execution": False}
+            return {"next_state": "admitted", "action": "recovered_admitted", "error_code": "", "work_id": lookup_wid, "allow_new_execution": False}
+        if lookup_status == "rejected":
+            code = str(p.get("lookup_error_code") or "rejected")
+            return {"next_state": "rejected", "action": "stored_lookup_rejected", "error_code": code, "work_id": "", "allow_new_execution": False}
+        return {"next_state": "indeterminate", "action": "remain_indeterminate", "error_code": "ambiguous_dispatch_no_replay", "work_id": "", "allow_new_execution": False}
     raise ValueError(f"invalid event: {ev}")
 
 
@@ -378,6 +407,8 @@ def _handle_observe_state(p):
         if rts == "cancelled":
             return {"status_word": "cancelled", "is_terminal": True}
         return {"status_word": "unknown", "is_terminal": False}
+    if ls == "rejected":
+        return {"status_word": "rejected", "is_terminal": True}
     if ls != "admitted":
         return {"status_word": "unknown", "is_terminal": False}
     if ps in ("admitted", "running", "cancelling"):
@@ -389,6 +420,41 @@ def _handle_observe_state(p):
     if ps == "cancelled":
         return {"status_word": "cancelled", "is_terminal": True}
     return {"status_word": "unknown", "is_terminal": False}
+
+
+def _handle_poll_obligation(p):
+    """Closed-shape fake for the compiled poll decision, not a finite fact-set table."""
+    bool_fields = {
+        "objective_registered", "coding_result_acked", "objective_result_acked",
+        "objective_result_linked", "parent_did_not_land", "admission_rejected", "coding_cancelled",
+    }
+    string_fields = {"objective_outcome", "expected_landed_sha", "observed_landed_sha"}
+    expected_fields = bool_fields | string_fields
+    if not isinstance(p, dict) or set(p) != expected_fields:
+        raise ValueError("exec.poll_obligation params are incomplete or unknown")
+    if any(not isinstance(p[key], bool) for key in bool_fields) or any(not isinstance(p[key], str) for key in string_fields):
+        raise ValueError("exec.poll_obligation params have invalid types")
+    outcome = p["objective_outcome"]
+    if outcome not in ("", "met", "missed", "could_not_run", "not_needed"):
+        raise ValueError("invalid objective_outcome")
+    if not p["objective_registered"]:
+        return {"keep_polling": not p["coding_result_acked"], "disposition": "coding"}
+    if p["admission_rejected"]:
+        return {"keep_polling": False, "disposition": "admission_rejected"}
+    if p["coding_cancelled"]:
+        return {"keep_polling": False, "disposition": "coding_cancelled"}
+    if not (p["objective_result_acked"] and p["objective_result_linked"]):
+        return {"keep_polling": True, "disposition": "objective_waiting"}
+    if outcome == "met":
+        terminal = bool(p["expected_landed_sha"]) and p["observed_landed_sha"] == p["expected_landed_sha"]
+        return {"keep_polling": not terminal, "disposition": "objective_answer" if terminal else "objective_waiting"}
+    if outcome in ("missed", "could_not_run"):
+        terminal = p["observed_landed_sha"] == ""
+        return {"keep_polling": not terminal, "disposition": "objective_answer" if terminal else "objective_waiting"}
+    if outcome == "not_needed":
+        terminal = p["expected_landed_sha"] == "" and p["parent_did_not_land"]
+        return {"keep_polling": not terminal, "disposition": "objective_not_needed" if terminal else "objective_waiting"}
+    return {"keep_polling": True, "disposition": "objective_waiting"}
 
 
 def _handle_artifact_read_auth(p):
@@ -424,6 +490,7 @@ _HANDLERS = {
     "exec.supervisor_register": _handle_supervisor_register,
     "exec.cancel_step": _handle_cancel_step,
     "exec.observe_state": _handle_observe_state,
+    "exec.poll_obligation": _handle_poll_obligation,
     "exec.artifact_read_auth": _handle_artifact_read_auth,
     "exec.format_summary": _handle_format_summary,
 }

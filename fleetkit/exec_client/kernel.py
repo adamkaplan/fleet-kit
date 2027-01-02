@@ -22,6 +22,7 @@ _CLIENTS: dict[str, tuple[KernelClient, threading.Lock]] = {}
 _ADMIT_DECISIONS = frozenset({"admit", "reject"})
 _SUBMISSION_STATES = frozenset({"not_submitted", "transport_queued", "admitted", "indeterminate", "rejected"})
 _TERMINAL_STATES = frozenset({"done", "failed", "cancelled", "indeterminate"})
+_POLL_DISPOSITIONS = frozenset({"coding", "objective_waiting", "objective_answer", "objective_not_needed", "admission_rejected", "coding_cancelled"})
 
 
 def _sha256_file(path: str) -> str:
@@ -183,6 +184,22 @@ def decide_cancel_step(params: dict, binary: str | None = None, expected_sha256:
     return dict(res)
 
 
+def decide_cancel_merge(params: dict, binary: str | None = None, expected_sha256: str | None = None) -> dict:
+    """Merge one exact observed cancel state into durable state using compiled policy."""
+    res = _call_serialized("exec.cancel_merge", params, binary=binary, expected_sha256=expected_sha256)
+    keys = {"next_state", "write_state", "stale_marker", "write_stale_marker", "terminal"}
+    if set(res) != keys or res.get("next_state") not in _CANCEL_STATES:
+        raise KernelError("invalid exec.cancel_merge response shape")
+    if (
+        not isinstance(res.get("write_state"), bool)
+        or not isinstance(res.get("stale_marker"), str)
+        or not isinstance(res.get("write_stale_marker"), bool)
+        or not isinstance(res.get("terminal"), bool)
+    ):
+        raise KernelError("invalid exec.cancel_merge response shape")
+    return dict(res)
+
+
 def decide_observe_state(params: dict, binary: str | None = None, expected_sha256: str | None = None) -> dict:
     """Call compiled Lean `exec.observe_state` and validate the response shape strictly."""
     res = _call_serialized("exec.observe_state", params, binary=binary, expected_sha256=expected_sha256)
@@ -190,6 +207,18 @@ def decide_observe_state(params: dict, binary: str | None = None, expected_sha25
         raise KernelError("unexpected keys in exec.observe_state response")
     if res.get("status_word") not in _OBSERVE_WORDS or not isinstance(res.get("is_terminal"), bool):
         raise KernelError("invalid exec.observe_state response shape")
+    return dict(res)
+
+
+def decide_poll_obligation(params: dict, binary: str | None = None, expected_sha256: str | None = None) -> dict:
+    """Call compiled Lean `exec.poll_obligation` and validate the response strictly."""
+    res = _call_serialized("exec.poll_obligation", params, binary=binary, expected_sha256=expected_sha256)
+    if (
+        set(res.keys()) != {"keep_polling", "disposition"}
+        or not isinstance(res.get("keep_polling"), bool)
+        or res.get("disposition") not in _POLL_DISPOSITIONS
+    ):
+        raise KernelError("invalid exec.poll_obligation response shape")
     return dict(res)
 
 

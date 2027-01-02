@@ -372,6 +372,9 @@ inductive AdmissionEvent where
   | submitRetry (incomingSpecSha256 : String)
   | lookupConfirmed (workId : String) (foundSpecSha256 : String)
   | lookupAbsentOrUnknown
+  | storedObservation (expectedIdempotencyKey : String) (storedErrorCode : String)
+      (lookupStatus : String) (lookupIdempotencyKey : String) (workId : String)
+      (foundSpecSha256 : String) (lookupErrorCode : String)
   deriving DecidableEq, Repr
 
 structure AdmissionStepInput where
@@ -416,7 +419,7 @@ def decideAdmissionStep (inp : AdmissionStepInput) : AdmissionStepDecision :=
   | .durableRejected errCode =>
       let code := if errCode.isEmpty then "unknown_field" else errCode
       match inp.state with
-      | .notSubmitted | .transportQueued =>
+      | .notSubmitted | .transportQueued | .indeterminate =>
           { nextState := .rejected, action := "reject", errorCode := code, workId := "", allowNewExecution := false }
       | other =>
           { nextState := other, action := "reject", errorCode := "invalid_state_transition", workId := inp.storedWorkId, allowNewExecution := false }
@@ -472,6 +475,35 @@ def decideAdmissionStep (inp : AdmissionStepInput) : AdmissionStepDecision :=
           { nextState := .indeterminate, action := "remain_indeterminate", errorCode := "ambiguous_dispatch_no_replay", workId := "", allowNewExecution := false }
       | other =>
           { nextState := other, action := "unchanged", errorCode := "", workId := inp.storedWorkId, allowNewExecution := false }
+  | .storedObservation expectedIdem storedError lookupStatus lookupIdem wid foundSha lookupError =>
+      match inp.state with
+      | .rejected =>
+          let code := if storedError.isEmpty then "rejected" else storedError
+          { nextState := .rejected, action := "stored_rejected", errorCode := code, workId := "", allowNewExecution := false }
+      | .admitted =>
+          if inp.storedWorkId.isEmpty then
+            { nextState := .admitted, action := "reject", errorCode := "missing_work_id", workId := "", allowNewExecution := false }
+          else
+            { nextState := .admitted, action := "stored_admitted", errorCode := "", workId := inp.storedWorkId, allowNewExecution := false }
+      | .notSubmitted =>
+          { nextState := .notSubmitted, action := "remain_not_submitted", errorCode := "", workId := "", allowNewExecution := false }
+      | .transportQueued | .indeterminate =>
+          if lookupStatus == "not_requested" then
+            { nextState := inp.state, action := "lookup_required", errorCode := "", workId := "", allowNewExecution := false }
+          else if !expectedIdem.isEmpty && lookupIdem != expectedIdem then
+            { nextState := .indeterminate, action := "reject", errorCode := "idempotency_key_mismatch", workId := "", allowNewExecution := false }
+          else if lookupStatus == "admitted" then
+            if wid.isEmpty then
+              { nextState := .indeterminate, action := "reject", errorCode := "missing_work_id", workId := "", allowNewExecution := false }
+            else if foundSha != inp.storedSpecSha256 then
+              { nextState := .indeterminate, action := "reject", errorCode := "spec_digest_mismatch", workId := "", allowNewExecution := false }
+            else
+              { nextState := .admitted, action := "recovered_admitted", errorCode := "", workId := wid, allowNewExecution := false }
+          else if lookupStatus == "rejected" then
+            let code := if lookupError.isEmpty then "rejected" else lookupError
+            { nextState := .rejected, action := "stored_lookup_rejected", errorCode := code, workId := "", allowNewExecution := false }
+          else
+            { nextState := .indeterminate, action := "remain_indeterminate", errorCode := "ambiguous_dispatch_no_replay", workId := "", allowNewExecution := false }
 
 -- ---- 3. Completion & task-proof evaluation (never exit-0 alone) ----
 
@@ -673,6 +705,47 @@ structure CancelStepDecision where
   errorCode : String
   deriving DecidableEq, Repr
 
+def cancelRank : CancelState -> Nat
+  | .active => 0
+  | .cancelling => 1
+  | .cancelUnknown => 1
+  | .cancelled => 2
+  | .terminalPreserved => 2
+
+def cancelStateName : CancelState -> String
+  | .active => "active"
+  | .cancelling => "cancelling"
+  | .cancelUnknown => "cancel_unknown"
+  | .cancelled => "cancelled"
+  | .terminalPreserved => "terminal_preserved"
+
+structure CancelMergeInput where
+  current : CancelState
+  observed : CancelState
+  staleMarker : String
+  deriving DecidableEq, Repr
+
+structure CancelMergeDecision where
+  nextState : CancelState
+  writeState : Bool
+  staleMarker : String
+  writeStaleMarker : Bool
+  terminal : Bool
+  deriving DecidableEq, Repr
+
+/-- The single authority for merging an exact observed cancel decision into durable state. -/
+def decideCancelMerge (inp : CancelMergeInput) : CancelMergeDecision :=
+  if cancelRank inp.current > cancelRank inp.observed then
+    { nextState := inp.current, writeState := false, staleMarker := cancelStateName inp.observed,
+      writeStaleMarker := inp.staleMarker != cancelStateName inp.observed,
+      terminal := cancelRank inp.current == 2 }
+  else if cancelRank inp.observed > cancelRank inp.current then
+    { nextState := inp.observed, writeState := true, staleMarker := "", writeStaleMarker := !inp.staleMarker.isEmpty,
+      terminal := cancelRank inp.observed == 2 }
+  else
+    { nextState := inp.current, writeState := false, staleMarker := inp.staleMarker, writeStaleMarker := false,
+      terminal := cancelRank inp.current == 2 }
+
 def decideCancelStep (inp : CancelStepInput) : CancelStepDecision :=
   match inp.state with
   | .cancelled =>
@@ -767,6 +840,100 @@ theorem observe_receipt_wins_over_rejected_lookup (ps : String) :
     decideObserveState { lookupStatus := "rejected", platformState := ps, hasReceipt := true,
                          receiptTerminalState := "done", receiptProofSatisfied := true } =
       { statusWord := "finished", isTerminal := true } := rfl
+
+-- A registered objective remains a durable requester polling obligation until its own linked
+-- answer is ACK-confirmed in requester custody.  A coding-receipt ACK alone cannot discharge it.
+inductive PollObjectiveOutcome where
+  | met
+  | missed
+  | couldNotRun
+  | notNeeded
+  | unknown
+  deriving DecidableEq, Repr
+
+structure PollObligationInput where
+  objectiveRegistered : Bool
+  codingResultAcked : Bool
+  objectiveResultAcked : Bool
+  objectiveResultLinked : Bool
+  objectiveOutcome : PollObjectiveOutcome
+  expectedLandedSha : String
+  observedLandedSha : String
+  parentDidNotLand : Bool
+  admissionRejected : Bool
+  codingCancelled : Bool
+  deriving DecidableEq, Repr
+
+structure PollObligationDecision where
+  keepPolling : Bool
+  disposition : String
+  deriving DecidableEq, Repr
+
+def decidePollObligation (inp : PollObligationInput) : PollObligationDecision :=
+  if !inp.objectiveRegistered then
+    { keepPolling := !inp.codingResultAcked, disposition := "coding" }
+  else if inp.admissionRejected then
+    { keepPolling := false, disposition := "admission_rejected" }
+  else if inp.codingCancelled then
+    { keepPolling := false, disposition := "coding_cancelled" }
+  else if !(inp.objectiveResultAcked && inp.objectiveResultLinked) then
+    { keepPolling := true, disposition := "objective_waiting" }
+  else match inp.objectiveOutcome with
+  | .met =>
+      let exact := inp.expectedLandedSha != "" && inp.observedLandedSha == inp.expectedLandedSha
+      { keepPolling := !exact, disposition := if exact then "objective_answer" else "objective_waiting" }
+  | .missed | .couldNotRun =>
+      -- These typed terminal answers intentionally carry no fabricated revision.
+      let terminal := inp.observedLandedSha == ""
+      { keepPolling := !terminal, disposition := if terminal then "objective_answer" else "objective_waiting" }
+  | .notNeeded =>
+      let terminal := inp.expectedLandedSha == "" && inp.parentDidNotLand
+      { keepPolling := !terminal, disposition := if terminal then "objective_not_needed" else "objective_waiting" }
+  | .unknown =>
+      { keepPolling := true, disposition := "objective_waiting" }
+
+theorem registered_objective_survives_coding_ack (linked : Bool) (sha : String) :
+    decidePollObligation { objectiveRegistered := true, codingResultAcked := true,
+                           objectiveResultAcked := false, objectiveResultLinked := linked,
+                           objectiveOutcome := .met, expectedLandedSha := sha,
+                           observedLandedSha := sha, parentDidNotLand := false,
+                           admissionRejected := false, codingCancelled := false } =
+      { keepPolling := true, disposition := "objective_waiting" } := rfl
+
+theorem linked_acked_exact_objective_ends_polling (sha : String) (h : sha ≠ "") :
+    decidePollObligation { objectiveRegistered := true, codingResultAcked := true,
+                           objectiveResultAcked := true, objectiveResultLinked := true,
+                           objectiveOutcome := .met, expectedLandedSha := sha,
+                           observedLandedSha := sha, parentDidNotLand := false,
+                           admissionRejected := false, codingCancelled := false } =
+      { keepPolling := false, disposition := "objective_answer" } := by
+  simp [decidePollObligation, h]
+
+theorem linked_negative_without_sha_ends_polling (outcome : PollObjectiveOutcome)
+    (h : outcome = .missed ∨ outcome = .couldNotRun) :
+    decidePollObligation { objectiveRegistered := true, codingResultAcked := true,
+                           objectiveResultAcked := true, objectiveResultLinked := true,
+                           objectiveOutcome := outcome, expectedLandedSha := "",
+                           observedLandedSha := "", parentDidNotLand := true,
+                           admissionRejected := false, codingCancelled := false } =
+      { keepPolling := false, disposition := "objective_answer" } := by
+  rcases h with rfl | rfl <;> rfl
+
+theorem linked_not_needed_requires_a_nonlanding_parent :
+    decidePollObligation { objectiveRegistered := true, codingResultAcked := true,
+                           objectiveResultAcked := true, objectiveResultLinked := true,
+                           objectiveOutcome := .notNeeded, expectedLandedSha := "",
+                           observedLandedSha := "", parentDidNotLand := true,
+                           admissionRejected := false, codingCancelled := false } =
+      { keepPolling := false, disposition := "objective_not_needed" } := rfl
+
+theorem terminal_parent_rejection_discards_only_objective_wait :
+    decidePollObligation { objectiveRegistered := true, codingResultAcked := false,
+                           objectiveResultAcked := false, objectiveResultLinked := false,
+                           objectiveOutcome := .unknown, expectedLandedSha := "",
+                           observedLandedSha := "", parentDidNotLand := false,
+                           admissionRejected := true, codingCancelled := false } =
+      { keepPolling := false, disposition := "admission_rejected" } := rfl
 
 -- ---- 8. Artifact read permission & summary formatting (fullresult Rules 2, 4, 8) ----
 
@@ -931,6 +1098,13 @@ theorem durable_rejected_no_execution (sha wid err : String) :
     (decideAdmissionStep { state := .notSubmitted, storedSpecSha256 := sha, storedWorkId := wid, event := .durableRejected err }).nextState = .rejected
     ∧ (decideAdmissionStep { state := .notSubmitted, storedSpecSha256 := sha, storedWorkId := wid, event := .durableRejected err }).allowNewExecution = false := by
   simp [decideAdmissionStep]
+
+theorem indeterminate_durable_rejected_is_terminal (sha err : String) :
+    decideAdmissionStep { state := .indeterminate, storedSpecSha256 := sha, storedWorkId := "", event := .durableRejected err } =
+      { nextState := .rejected, action := "reject",
+        errorCode := if err.isEmpty then "unknown_field" else err,
+        workId := "", allowNewExecution := false } := by
+  rfl
 
 /-- Retryable server rejection (e.g. quota_exceeded) returns to `notSubmitted` with zero new executions. -/
 theorem retryable_rejected_keeps_not_submitted (sha wid err : String) :

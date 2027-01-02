@@ -45,6 +45,7 @@ if str(REPO_ROOT / "bin") not in sys.path:
 
 from support.core import Base, sb
 from fleetkit import exec_client as ec
+from fleetkit.core.kernel_client import KernelError
 from fleetkit.exec_client.floor_adapter import translate_floor_workspec
 from tests.switchboard.test_exec_client_lifecycle import (
     TEST_TOKEN,
@@ -220,6 +221,402 @@ class TestExecLifecycleReview(Base):
                 rb = cf.rollback_to_pane(str(state_dir), "w-nokey", "pane-1")
                 self.assertFalse(rb["rolled_back"])
                 self.assertEqual(rb["error"], "missing_idempotency_key")
+
+    def test_evicted_journal_uses_durable_ack_for_retire_and_rollback(self):
+        http_env = mock.patch.dict(os.environ, {"CW_FLOOR_EXEC_HTTP": "1"})
+        http_env.start()
+        self.addCleanup(http_env.stop)
+        cw = sb.load_module("cloud_worker").bind(vars(sb))
+        cf = cw.cloud_floor
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td) / "state"
+            (state / "cloud").mkdir(parents=True)
+            # The delivery row was deliberately evicted; the exact acknowledged record is the
+            # durable discharge fact that all lifecycle callers must consume.
+            (state / "exec-delivered-results.json").write_text('{"delivered": {}}', encoding="utf-8")
+            sha = "0123456789abcdef"
+
+            def _record(worker, status="acknowledged"):
+                rec = {
+                    "worker": worker, "backend": "floor", "exec_transport": "http",
+                    "exec_idempotency_key": "idem-" + worker, "work_id": "wrk-" + worker,
+                    "session": "ses_0123456789abcdef", "runtime_id": "floor/ses_0123456789abcdef",
+                    "url": cf.ENDPOINT_URL, "exec_cancel_state": "terminal_preserved", "state": "done",
+                    "exec_objective_check_status": status, "exec_objective_check_sha256": "c" * 64,
+                    "exec_objective_check_result_id": "res-" + worker if status == "acknowledged" else "",
+                    "exec_objective_check_result_seq": 2 if status == "acknowledged" else 0,
+                    "exec_objective_check_outcome": "met" if status == "acknowledged" else "",
+                    "exec_objective_check_landed_sha": sha if status == "acknowledged" else "",
+                    "exec_result_proof_requirement": "landed_commit",
+                    "exec_result_proof_satisfied": True, "exec_result_landed_sha": sha,
+                }
+                cw.save_record(str(state), rec)
+                return rec
+
+            discharged_retire = _record("evicted-retire")
+            final_calls, registry_calls = [], []
+            fake_eng = types.SimpleNamespace(audit=None, actor="cli")
+            args = types.SimpleNamespace(name=discharged_retire["worker"], reason="done", undo=False)
+            with mock.patch.dict(cw.H, {
+                "build_engine": lambda *a: (fake_eng, str(state), {}),
+                "gates_caller_kind": lambda *a: ("operator", "operator"),
+            }), mock.patch.object(cw, "_may_retire", return_value=True), \
+                 mock.patch.object(cw, "_final_message", side_effect=lambda *a, **kw: final_calls.append(a)), \
+                 mock.patch.object(cw, "_registry_note", side_effect=lambda *a, **kw: registry_calls.append(a)), \
+                 mock.patch.object(cw, "_keep_boss", return_value=None):
+                self.assertEqual(cf._retire_floor(args, None, lambda: 1797875000.0, discharged_retire), 0)
+            self.assertIsNone(cw.load_record(str(state), discharged_retire["worker"]))
+            self.assertEqual(len(final_calls), 1)
+            self.assertEqual(len(registry_calls), 1)
+
+            discharged_rollback = _record("evicted-rollback")
+            out = cf.rollback_to_pane(str(state), discharged_rollback["worker"], "pane-1")
+            self.assertTrue(out["rolled_back"])
+            self.assertIsNone(cw.load_record(str(state), discharged_rollback["worker"]))
+
+            pending_retire = _record("evicted-pending-retire", status="registered")
+            args = types.SimpleNamespace(name=pending_retire["worker"], reason="done", undo=False)
+            with mock.patch.dict(cw.H, {
+                "build_engine": lambda *a: (fake_eng, str(state), {}),
+                "gates_caller_kind": lambda *a: ("operator", "operator"),
+            }), mock.patch.object(cw, "_may_retire", return_value=True), \
+                 mock.patch.object(cw, "_final_message") as final, \
+                 mock.patch.object(cw, "_registry_note") as registry, \
+                 mock.patch.object(cw, "_keep_boss") as keep:
+                self.assertEqual(cf._retire_floor(args, None, lambda: 1797875000.0, pending_retire), 0)
+            self.assertIsNotNone(cw.load_record(str(state), pending_retire["worker"]))
+            final.assert_not_called()
+            registry.assert_not_called()
+            keep.assert_not_called()
+
+            pending_rollback = _record("evicted-pending-rollback", status="registered")
+            out = cf.rollback_to_pane(str(state), pending_rollback["worker"], "pane-1")
+            self.assertFalse(out["rolled_back"])
+            self.assertEqual(out["error"], "objective_result_pending")
+            self.assertIsNotNone(cw.load_record(str(state), pending_rollback["worker"]))
+
+    def test_lifecycle_identity_binding_persistence_and_remove_before_visible_effects(self):
+        http_env = mock.patch.dict(os.environ, {"CW_FLOOR_EXEC_HTTP": "1"})
+        http_env.start()
+        self.addCleanup(http_env.stop)
+        cw = sb.load_module("cloud_worker").bind(vars(sb))
+        cf = cw.cloud_floor
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td) / "state"
+            (state / "cloud").mkdir(parents=True)
+
+            def _write(worker, **overrides):
+                rec = {
+                    "worker": worker, "backend": "floor", "exec_transport": "http",
+                    "exec_idempotency_key": "idem-" + worker, "work_id": "",
+                    "session": "ses_0123456789abcdef", "runtime_id": "floor/ses_0123456789abcdef",
+                    "url": cf.ENDPOINT_URL, "exec_cancel_state": "active", "state": "running",
+                }
+                rec.update(overrides)
+                cw.save_record(str(state), rec)
+                return rec
+
+            def _reply(record, *, next_state="cancel_unknown", allowed=False, work_id=None, idem=None):
+                return {
+                    "work_id": work_id or ("wrk-bound-" + record["worker"]),
+                    "idempotency_key": record["exec_idempotency_key"] if idem is None else idem,
+                    "decision": {
+                        "next_state": next_state, "mark_record_cancelled": next_state == "cancelled",
+                        "allow_remove_record": allowed,
+                        "label": "unknown" if next_state == "cancel_unknown" else "finished",
+                        "error_code": "cancel_outcome_unknown" if next_state == "cancel_unknown" else "",
+                    },
+                }
+
+            rb_bind = _write("rollback-bind")
+            out = cf.rollback_to_pane(str(state), rb_bind["worker"], "pane-1", cancel_fn=lambda rec: _reply(rec))
+            self.assertFalse(out["rolled_back"])
+            self.assertEqual(out["error"], "cancel_outcome_unknown")
+            disk = cw.load_record(str(state), rb_bind["worker"])
+            self.assertEqual(disk["work_id"], "wrk-bound-rollback-bind")
+            self.assertEqual(disk["exec_cancel_state"], "cancel_unknown")
+
+            retire_bind = _write("retire-bind")
+            args = types.SimpleNamespace(name=retire_bind["worker"], reason="done", undo=False)
+            fake_eng = types.SimpleNamespace(audit=None, actor="cli")
+            reply = _reply(retire_bind)
+            cancel_calls = []
+            with mock.patch.dict(cw.H, {
+                "build_engine": lambda *a: (fake_eng, str(state), {}),
+                "gates_caller_kind": lambda *a: ("operator", "operator"),
+            }), mock.patch.object(cw, "_may_retire", return_value=True), \
+                 mock.patch.object(cf, "_exec_http_lifecycle_transport", return_value=(object(), None, None, None)), \
+                 mock.patch("fleetkit.exec_client.cancel_http_work", side_effect=lambda **kw: (cancel_calls.append(kw) or reply)):
+                self.assertEqual(cf._retire_floor(args, None, lambda: 1797875000.0, retire_bind), 1)
+            disk = cw.load_record(str(state), retire_bind["worker"])
+            self.assertEqual(disk["work_id"], "wrk-bound-retire-bind")
+            self.assertEqual(disk["exec_cancel_state"], "cancel_unknown")
+            self.assertEqual(len(cancel_calls), 1)
+
+            wrong = _write("wrong-reply")
+            out = cf.rollback_to_pane(
+                str(state), wrong["worker"], "pane-1",
+                cancel_fn=lambda rec: _reply(rec, idem="idem-foreign", next_state="terminal_preserved", allowed=True),
+            )
+            self.assertFalse(out["rolled_back"])
+            self.assertEqual(out["error"], "record_changed_concurrently")
+            self.assertEqual(cw.load_record(str(state), wrong["worker"])["work_id"], "")
+
+            discharged = _write(
+                "remove-refused", exec_cancel_state="terminal_preserved", state="done",
+                exec_objective_check_status="acknowledged", exec_objective_check_sha256="c" * 64,
+                exec_objective_check_result_id="res-remove-refused", exec_objective_check_result_seq=2,
+                exec_objective_check_outcome="met", exec_objective_check_landed_sha="0123456789abcdef",
+                work_id="wrk-remove-refused", exec_result_proof_requirement="landed_commit",
+                exec_result_proof_satisfied=True, exec_result_landed_sha="0123456789abcdef",
+            )
+            args = types.SimpleNamespace(name=discharged["worker"], reason="done", undo=False)
+            with mock.patch.dict(cw.H, {
+                "build_engine": lambda *a: (fake_eng, str(state), {}),
+                "gates_caller_kind": lambda *a: ("operator", "operator"),
+            }), mock.patch.object(cw, "_may_retire", return_value=True), \
+                 mock.patch.object(cf, "_remove_cloud_record_if_expected", return_value=False), \
+                 mock.patch.object(cw, "_audit") as audit, \
+                 mock.patch.object(cw, "_final_message") as final, \
+                 mock.patch.object(cw, "_registry_note") as registry, \
+                 mock.patch.object(cw, "_keep_boss") as keep:
+                with self.assertRaises(cw.H["LaunchError"]):
+                    cf._retire_floor(args, None, lambda: 1797875000.0, discharged)
+            audit.assert_not_called()
+            final.assert_not_called()
+            registry.assert_not_called()
+            keep.assert_not_called()
+            self.assertIsNotNone(cw.load_record(str(state), discharged["worker"]))
+
+    def test_terminal_family_matrix_and_policy_unavailable_are_exact_for_both_callers(self):
+        http_env = mock.patch.dict(os.environ, {"CW_FLOOR_EXEC_HTTP": "1"})
+        http_env.start()
+        self.addCleanup(http_env.stop)
+        cw = sb.load_module("cloud_worker").bind(vars(sb))
+        cf = cw.cloud_floor
+        cases = (
+            ("met", "acknowledged", "terminal_preserved", "done", "wrk-case", True, "0123456789abcdef", "remove"),
+            ("missed", "acknowledged", "terminal_preserved", "done", "wrk-case", True, "", "remove"),
+            ("could_not_run", "acknowledged", "terminal_preserved", "failed", "wrk-case", False, "", "remove"),
+            ("not_needed", "acknowledged", "terminal_preserved", "failed", "wrk-case", False, "", "remove"),
+            ("rejected", "registered", "terminal_preserved", "", "", False, "", "remove"),
+            ("cancelled", "registered", "cancelled", "", "wrk-case", False, "", "remove"),
+            ("pending", "registered", "terminal_preserved", "done", "wrk-case", True, "", "retain"),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td) / "state"
+            (state / "cloud").mkdir(parents=True)
+            (state / "exec-delivered-results.json").write_text('{"delivered": {}}', encoding="utf-8")
+
+            def _write(worker, case):
+                outcome, status, cancel_state, parent_state, work_id, proof, landed_sha, expected = case
+                rec = {
+                    "worker": worker, "backend": "floor", "exec_transport": "http",
+                    "exec_idempotency_key": "idem-" + worker, "work_id": work_id,
+                    "session": "ses_0123456789abcdef", "runtime_id": "floor/ses_0123456789abcdef",
+                    "url": cf.ENDPOINT_URL, "exec_cancel_state": cancel_state, "state": parent_state,
+                    "exec_objective_check_status": status, "exec_objective_check_sha256": "c" * 64,
+                    "exec_objective_check_result_id": "res-" + worker if status == "acknowledged" else "",
+                    "exec_objective_check_result_seq": 2 if status == "acknowledged" else 0,
+                    "exec_objective_check_outcome": outcome if status == "acknowledged" else "",
+                    "exec_objective_check_landed_sha": landed_sha if outcome == "met" else "",
+                    "exec_result_proof_requirement": "landed_commit",
+                    "exec_result_proof_satisfied": proof,
+                    "exec_result_landed_sha": "0123456789abcdef" if proof else "",
+                    "exec_admission_rejected": outcome == "rejected",
+                }
+                cw.save_record(str(state), rec)
+                return rec, expected
+
+            fake_eng = types.SimpleNamespace(audit=None, actor="cli")
+            for caller in ("retire", "rollback"):
+                for index, case in enumerate(cases):
+                    with self.subTest(caller=caller, case=case[0]):
+                        worker = "family-%s-%d" % (caller, index)
+                        rec, expected = _write(worker, case)
+                        notices = []
+                        if caller == "retire":
+                            args = types.SimpleNamespace(name=worker, reason="done", undo=False)
+                            with mock.patch.dict(cw.H, {
+                                "build_engine": lambda *a: (fake_eng, str(state), {}),
+                                "gates_caller_kind": lambda *a: ("operator", "operator"),
+                            }), mock.patch.object(cw, "_may_retire", return_value=True), \
+                                 mock.patch.object(cw, "_final_message", side_effect=lambda *a, **kw: notices.append("final")), \
+                                 mock.patch.object(cw, "_registry_note", side_effect=lambda *a, **kw: notices.append("registry")), \
+                                 mock.patch.object(cw, "_keep_boss", side_effect=lambda *a, **kw: notices.append("keep")):
+                                self.assertEqual(cf._retire_floor(args, None, lambda: 1797875000.0, rec), 0)
+                        else:
+                            out = cf.rollback_to_pane(str(state), worker, "pane-1")
+                            if expected == "remove":
+                                self.assertTrue(out["rolled_back"])
+                            else:
+                                self.assertFalse(out["rolled_back"])
+                                self.assertEqual(out["error"], "objective_result_pending")
+                        disk = cw.load_record(str(state), worker)
+                        self.assertEqual(disk is None, expected == "remove")
+                        if caller == "retire":
+                            self.assertEqual(bool(notices), expected == "remove")
+
+            # Policy failure is an inside retain/refusal, never an audit/final/registry/removal.
+            for caller in ("retire", "rollback"):
+                worker = "unavailable-" + caller
+                rec = _write(worker, cases[0])[0]
+                unavailable = KernelError("objective kernel unavailable", "policy_unavailable")
+                if caller == "retire":
+                    args = types.SimpleNamespace(name=worker, reason="done", undo=False)
+                    with mock.patch.dict(cw.H, {
+                        "build_engine": lambda *a: (fake_eng, str(state), {}),
+                        "gates_caller_kind": lambda *a: ("operator", "operator"),
+                    }), mock.patch.object(cw, "_may_retire", return_value=True), \
+                         mock.patch.object(cf, "_objective_lifecycle_poll_obligation", side_effect=unavailable), \
+                         mock.patch.object(cw, "_final_message") as final, \
+                         mock.patch.object(cw, "_registry_note") as registry, \
+                         mock.patch.object(cw, "_keep_boss") as keep:
+                        with self.assertRaises(cw.H["LaunchError"]):
+                            cf._retire_floor(args, None, lambda: 1797875000.0, rec)
+                    final.assert_not_called()
+                    registry.assert_not_called()
+                    keep.assert_not_called()
+                else:
+                    with mock.patch.object(cf, "_objective_lifecycle_poll_obligation", side_effect=unavailable):
+                        out = cf.rollback_to_pane(str(state), worker, "pane-1")
+                    self.assertFalse(out["rolled_back"])
+                    self.assertIn("objective_policy_unavailable", out["error"])
+                self.assertIsNotNone(cw.load_record(str(state), worker))
+
+    def test_terminal_objective_retire_and_rollback_finish_only_after_compiled_discharge(self):
+        http_env = mock.patch.dict(os.environ, {"CW_FLOOR_EXEC_HTTP": "1"})
+        http_env.start()
+        self.addCleanup(http_env.stop)
+        cw = sb.load_module("cloud_worker").bind(vars(sb))
+        cf = cw.cloud_floor
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td) / "state"
+            (state / "cloud").mkdir(parents=True)
+            wid = "wrk_objective_terminal"
+            sha = "0123456789abcdef"
+            child_rid = "res_objective_terminal"
+
+            def _disk(worker):
+                path = state / "cloud" / (worker + ".json")
+                return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+
+            def _write_case(worker, acknowledged, cancel_state="terminal_preserved", session="ses_0123456789abcdef"):
+                rec = {
+                    "worker": worker, "backend": "floor", "exec_transport": "http",
+                    "exec_idempotency_key": "idem-" + worker, "work_id": wid,
+                    "session": session, "runtime_id": "floor/" + session, "url": cf.ENDPOINT_URL,
+                    "exec_cancel_state": cancel_state, "state": "done",
+                    "exec_objective_check_status": "acknowledged" if acknowledged else "registered",
+                    "exec_objective_check_sha256": "c" * 64,
+                    "exec_objective_check_result_id": child_rid if acknowledged else "",
+                    "exec_objective_check_outcome": "met" if acknowledged else "",
+                    "exec_objective_check_landed_sha": sha if acknowledged else "",
+                    "exec_result_proof_requirement": "landed_commit",
+                    "exec_result_proof_satisfied": True, "exec_result_landed_sha": sha,
+                }
+                cw.save_record(str(state), rec)
+                if acknowledged:
+                    (state / "exec-delivered-results.json").write_text(json.dumps({"delivered": {
+                        child_rid: {
+                            "work_id": wid + ":objective_check", "parent_work_id": wid,
+                            "objective_check_outcome": "met", "landed_sha": sha, "seq": 2,
+                        },
+                    }}), encoding="utf-8")
+                return rec
+
+            pending = _write_case("w-retire-pending", False)
+            retire_args = types.SimpleNamespace(name=pending["worker"], reason="done", undo=False)
+            fake_eng = types.SimpleNamespace(audit=None, actor="cli")
+            final_calls, registry_calls = [], []
+            with mock.patch.dict(cw.H, {
+                "build_engine": lambda *a: (fake_eng, str(state), {}),
+                "gates_caller_kind": lambda *a: ("operator", "operator"),
+            }), mock.patch.object(cw, "_may_retire", return_value=True), \
+                 mock.patch.object(cw, "_final_message", side_effect=lambda *a, **kw: final_calls.append(a)), \
+                 mock.patch.object(cw, "_registry_note", side_effect=lambda *a, **kw: registry_calls.append(a)), \
+                 mock.patch.object(cw, "_keep_boss", return_value=None):
+                self.assertEqual(cf._retire_floor(retire_args, None, lambda: 1797875000.0, pending), 0)
+            self.assertIsNotNone(_disk(pending["worker"]))
+            self.assertEqual(final_calls, [])
+            self.assertEqual(registry_calls, [])
+
+            discharged = _write_case("w-retire-discharged", True)
+            retire_args = types.SimpleNamespace(name=discharged["worker"], reason="done", undo=False)
+            with mock.patch.dict(cw.H, {
+                "build_engine": lambda *a: (fake_eng, str(state), {}),
+                "gates_caller_kind": lambda *a: ("operator", "operator"),
+            }), mock.patch.object(cw, "_may_retire", return_value=True), \
+                 mock.patch.object(cw, "_final_message", side_effect=lambda *a, **kw: final_calls.append(a)), \
+                 mock.patch.object(cw, "_registry_note", side_effect=lambda *a, **kw: registry_calls.append(a)), \
+                 mock.patch.object(cw, "_keep_boss", return_value=None):
+                self.assertEqual(cf._retire_floor(retire_args, None, lambda: 1797875000.0, discharged), 0)
+            self.assertIsNone(_disk(discharged["worker"]))
+            self.assertEqual(len(final_calls), 1)
+            self.assertEqual(len(registry_calls), 1)
+
+            rollback_pending = _write_case("w-rollback-pending", False)
+            out = cf.rollback_to_pane(str(state), rollback_pending["worker"], "pane-1")
+            self.assertFalse(out["rolled_back"])
+            self.assertEqual(out["error"], "objective_result_pending")
+            self.assertIsNotNone(_disk(rollback_pending["worker"]))
+
+            rollback_discharged = _write_case("w-rollback-discharged", True)
+            out = cf.rollback_to_pane(str(state), rollback_discharged["worker"], "pane-1")
+            self.assertTrue(out["rolled_back"])
+            self.assertEqual(out["state"], "finished")
+            self.assertIsNone(_disk(rollback_discharged["worker"]))
+
+            cancelled = _write_case("w-rollback-cancelled", False, cancel_state="cancelled")
+            out = cf.rollback_to_pane(str(state), cancelled["worker"], "pane-1")
+            self.assertTrue(out["rolled_back"])
+            self.assertEqual(out["state"], "cancelled")
+            self.assertIsNone(_disk(cancelled["worker"]))
+
+            replaced = _write_case("w-reused", False, cancel_state="active")
+            replacement = dict(replaced, work_id="wrk_replacement", session="ses_abcdef0123456789",
+                               runtime_id="floor/ses_abcdef0123456789", exec_idempotency_key="idem-replacement")
+
+            def cancel_while_reusing(_record):
+                replacement.pop("_local_record_token", None)
+                (state / "cloud" / (replacement["worker"] + ".json")).unlink()
+                cw.save_record(str(state), replacement)
+                return {"decision": {
+                    "next_state": "terminal_preserved", "mark_record_cancelled": False,
+                    "allow_remove_record": True, "label": "finished", "error_code": "",
+                }}
+
+            out = cf.rollback_to_pane(str(state), replaced["worker"], "pane-1", cancel_fn=cancel_while_reusing)
+            self.assertFalse(out["rolled_back"])
+            self.assertEqual(out["error"], "record_changed_concurrently")
+            self.assertEqual(_disk(replaced["worker"]), replacement)
+
+            retire_replaced = _write_case("w-retire-reused", False, cancel_state="active")
+            retire_replacement = dict(
+                retire_replaced, work_id="wrk_new_retire", session="ses_fedcba9876543210",
+                runtime_id="floor/ses_fedcba9876543210", exec_idempotency_key="idem-new-retire",
+            )
+
+            def retire_cancel_while_reusing(**_kw):
+                retire_replacement.pop("_local_record_token", None)
+                (state / "cloud" / (retire_replacement["worker"] + ".json")).unlink()
+                cw.save_record(str(state), retire_replacement)
+                return {"decision": {
+                    "next_state": "terminal_preserved", "mark_record_cancelled": False,
+                    "allow_remove_record": True, "label": "finished", "error_code": "",
+                }}
+
+            retire_args = types.SimpleNamespace(name=retire_replaced["worker"], reason="done", undo=False)
+            with mock.patch.dict(cw.H, {
+                "build_engine": lambda *a: (fake_eng, str(state), {}),
+                "gates_caller_kind": lambda *a: ("operator", "operator"),
+            }), mock.patch.object(cw, "_may_retire", return_value=True), \
+                 mock.patch.object(cf, "_exec_http_lifecycle_transport", return_value=(object(), None, None, None)), \
+                 mock.patch("fleetkit.exec_client.cancel_http_work", side_effect=retire_cancel_while_reusing):
+                with self.assertRaises(cw.H["LaunchError"]) as raised:
+                    cf._retire_floor(retire_args, None, lambda: 1797875000.0, retire_replaced)
+            self.assertIn("identity changed", str(raised.exception))
+            self.assertEqual(_disk(retire_replaced["worker"]), retire_replacement)
 
     def test_d3_shared_receipt_store_filename_and_filled_store_read_status_retire(self):
         plat, base_url = self._start_platform()

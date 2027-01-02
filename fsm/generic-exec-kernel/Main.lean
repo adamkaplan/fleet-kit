@@ -40,7 +40,9 @@ private def helloJson : Json :=
       Json.str "exec.delivery_ack",
       Json.str "exec.supervisor_register",
       Json.str "exec.cancel_step",
+      Json.str "exec.cancel_merge",
       Json.str "exec.observe_state",
+      Json.str "exec.poll_obligation",
       Json.str "exec.artifact_read_auth",
       Json.str "exec.format_summary",
       Json.str "exec.commission_check",
@@ -157,6 +159,18 @@ private def parseStrList (j : Json) (field : String) : Except String (List Strin
   | .error _ => pure []
   | _ => throw s!"{field} must be a string array"
 
+private def parseChildCeilingValue (cc : Json) : Except String ChildCeiling := do
+  let ldests ← parseStrList cc "allowed_landing_destinations"
+  pure {
+    effectClass := ← parseEffectClass (← cc.getObjValAs? String "effect_class")
+    repoAccess := ← parseRepoAccess (← cc.getObjValAs? String "repo_access")
+    landingPolicy := ← parseLandingPolicy (← cc.getObjValAs? String "landing_policy")
+    landingDestinations := ldests
+    previewAccess := ← parsePreviewAccess (← cc.getObjValAs? String "preview_access")
+    egressProfile := ← parseEgressProfile (← cc.getObjValAs? String "egress_profile")
+    githubApiAccess := ← parseOptionalGithubApiAccess cc "github_api_access"
+  }
+
 private def handleAdmit (p : Json) : Except String Json := do
   let schema ← p.getObjValAs? String "schema"
   let hasUnknownOrOriginField := (p.getObjValAs? Bool "has_unknown_or_origin_field").toOption.getD false
@@ -195,18 +209,8 @@ private def handleAdmit (p : Json) : Except String Json := do
   let childCeiling : ChildCeiling ←
     if !hasChildCeiling then
       pure defaultChildCeiling
-    else do
-      let cc ← p.getObjVal? "child_ceiling"
-      let ldests ← parseStrList cc "allowed_landing_destinations"
-      pure {
-        effectClass := ← parseEffectClass (← cc.getObjValAs? String "effect_class")
-        repoAccess := ← parseRepoAccess (← cc.getObjValAs? String "repo_access")
-        landingPolicy := ← parseLandingPolicy (← cc.getObjValAs? String "landing_policy")
-        landingDestinations := ldests
-        previewAccess := ← parsePreviewAccess (← cc.getObjValAs? String "preview_access")
-        egressProfile := ← parseEgressProfile (← cc.getObjValAs? String "egress_profile")
-        githubApiAccess := ← parseOptionalGithubApiAccess cc "github_api_access"
-      }
+    else
+      parseChildCeilingValue (← p.getObjVal? "child_ceiling")
   let deadlineEpochS ← p.getObjValAs? Nat "deadline_epoch_s"
   let timeoutSeconds ← p.getObjValAs? Nat "timeout_seconds"
   let maxSeats ← p.getObjValAs? Nat "max_seats"
@@ -274,6 +278,15 @@ private def handleAdmissionStep (p : Json) : Except String Json := do
     | "lookup_confirmed" =>
         pure (.lookupConfirmed (← p.getObjValAs? String "work_id") (← p.getObjValAs? String "found_spec_sha256"))
     | "lookup_absent_or_unknown" => pure .lookupAbsentOrUnknown
+    | "stored_observation" =>
+        pure (.storedObservation
+          (← p.getObjValAs? String "expected_idempotency_key")
+          ((p.getObjValAs? String "stored_error_code").toOption.getD "")
+          ((p.getObjValAs? String "lookup_status").toOption.getD "not_requested")
+          ((p.getObjValAs? String "lookup_idempotency_key").toOption.getD "")
+          ((p.getObjValAs? String "work_id").toOption.getD "")
+          ((p.getObjValAs? String "found_spec_sha256").toOption.getD "")
+          ((p.getObjValAs? String "lookup_error_code").toOption.getD ""))
     | other => throw s!"invalid event: {other}"
   let dec := decideAdmissionStep { state, storedSpecSha256, storedWorkId, event }
   pure (Json.mkObj [
@@ -388,6 +401,19 @@ private def cancelStateStr : CancelState -> String
   | .cancelled => "cancelled"
   | .terminalPreserved => "terminal_preserved"
 
+private def handleCancelMerge (p : Json) : Except String Json := do
+  let current ← parseCancelState (← p.getObjValAs? String "current_state")
+  let observed ← parseCancelState (← p.getObjValAs? String "observed_state")
+  let staleMarker := (p.getObjValAs? String "stale_marker").toOption.getD ""
+  let dec := decideCancelMerge { current, observed, staleMarker }
+  pure (Json.mkObj [
+    ("next_state", Json.str (cancelStateStr dec.nextState)),
+    ("write_state", Json.bool dec.writeState),
+    ("stale_marker", Json.str dec.staleMarker),
+    ("write_stale_marker", Json.bool dec.writeStaleMarker),
+    ("terminal", Json.bool dec.terminal)
+  ])
+
 private def handleCancelStep (p : Json) : Except String Json := do
   let state ← parseCancelState ((p.getObjValAs? String "state").toOption.getD "active")
   let evName ← p.getObjValAs? String "event"
@@ -424,6 +450,34 @@ private def handleObserveState (p : Json) : Except String Json := do
   pure (Json.mkObj [
     ("status_word", Json.str dec.statusWord),
     ("is_terminal", Json.bool dec.isTerminal)
+  ])
+
+private def handlePollObligation (p : Json) : Except String Json := do
+  let objectiveRegistered ← p.getObjValAs? Bool "objective_registered"
+  let codingResultAcked ← p.getObjValAs? Bool "coding_result_acked"
+  let objectiveResultAcked ← p.getObjValAs? Bool "objective_result_acked"
+  let objectiveResultLinked ← p.getObjValAs? Bool "objective_result_linked"
+  let objectiveOutcomeRaw ← p.getObjValAs? String "objective_outcome"
+  let objectiveOutcome ← match objectiveOutcomeRaw with
+    | "" => pure PollObjectiveOutcome.unknown
+    | "met" => pure PollObjectiveOutcome.met
+    | "missed" => pure PollObjectiveOutcome.missed
+    | "could_not_run" => pure PollObjectiveOutcome.couldNotRun
+    | "not_needed" => pure PollObjectiveOutcome.notNeeded
+    | _ => throw "invalid objective_outcome"
+  let expectedLandedSha ← p.getObjValAs? String "expected_landed_sha"
+  let observedLandedSha ← p.getObjValAs? String "observed_landed_sha"
+  let parentDidNotLand ← p.getObjValAs? Bool "parent_did_not_land"
+  let admissionRejected ← p.getObjValAs? Bool "admission_rejected"
+  let codingCancelled ← p.getObjValAs? Bool "coding_cancelled"
+  let dec := decidePollObligation {
+    objectiveRegistered, codingResultAcked, objectiveResultAcked,
+    objectiveResultLinked, objectiveOutcome, expectedLandedSha,
+    observedLandedSha, parentDidNotLand, admissionRejected, codingCancelled
+  }
+  pure (Json.mkObj [
+    ("keep_polling", Json.bool dec.keepPolling),
+    ("disposition", Json.str dec.disposition)
   ])
 
 private def handleArtifactReadAuth (p : Json) : Except String Json := do
@@ -546,8 +600,19 @@ private def parseMandateRecord (j : Json) : Except String MandateRecord := do
   let tenantId ← j.getObjValAs? String "tenant_id"
   let environment ← j.getObjValAs? String "environment"
   let goalRev ← j.getObjValAs? String "goal_rev"
+  let planRev := (j.getObjValAs? String "plan_rev").toOption.getD ""
   let criteriaRev ← j.getObjValAs? String "criteria_rev"
   let deliveryRev ← j.getObjValAs? String "delivery_rev"
+  let mandateRepo := (j.getObjValAs? String "mandate_repo").toOption.getD ""
+  let mandateIssue := (j.getObjValAs? Nat "mandate_issue").toOption.getD 0
+  let sourceBodySha256 := (j.getObjValAs? String "source_body_sha256").toOption.getD ""
+  let snapshotSha256 := (j.getObjValAs? String "snapshot_sha256").toOption.getD ""
+  let childCeilingOpt := (j.getObjVal? "child_ceiling").toOption
+  let hasChildCeiling := childCeilingOpt.isSome
+  let childCeiling ←
+    match childCeilingOpt with
+    | some cc => parseChildCeilingValue cc
+    | none => pure defaultChildCeiling
   let deliverableKind ← parseDeliverableKind (← j.getObjValAs? String "deliverable_kind")
   let grantedApproveActor ← j.getObjValAs? String "granted_approve_actor"
   let grantedCommissionActor ← j.getObjValAs? String "granted_commission_actor"
@@ -558,7 +623,9 @@ private def parseMandateRecord (j : Json) : Except String MandateRecord := do
   let allowedLandingDestinations ← parseStrList j "allowed_landing_destinations"
   pure {
     mandateId, grantVersion, principalId, tenantId, environment,
-    goalRev, criteriaRev, deliveryRev, deliverableKind,
+    goalRev, planRev, criteriaRev, deliveryRev,
+    mandateRepo, mandateIssue, sourceBodySha256, snapshotSha256,
+    hasChildCeiling, childCeiling, deliverableKind,
     grantedApproveActor, grantedCommissionActor, grantedChooseModeActor,
     ceiling, allowedRepos, allowedSourceRefs, allowedLandingDestinations
   }
@@ -634,22 +701,44 @@ private def handleMandateCommissionCheck (p : Json) : Except String Json := do
   let modeChooserId ← p.getObjValAs? String "mode_chooser_id"
   let actionHeld ← p.getObjValAs? Bool "action_held"
   let requestedGoalRev ← p.getObjValAs? String "requested_goal_rev"
+  let requestedSourceRepo := (p.getObjValAs? String "requested_source_repo").toOption.getD ""
+  let requestedSourceIssue := (p.getObjValAs? Nat "requested_source_issue").toOption.getD 0
+  let requestedSourceBodySha256 := (p.getObjValAs? String "requested_source_body_sha256").toOption.getD ""
+  let requestedSnapshotSha256 := (p.getObjValAs? String "requested_snapshot_sha256").toOption.getD ""
   let requestedTenantId ← p.getObjValAs? String "requested_tenant_id"
   let requestedEnvironment ← p.getObjValAs? String "requested_environment"
   let requestedRepo ← p.getObjValAs? String "requested_repo"
   let requestedSourceRef ← p.getObjValAs? String "requested_source_ref"
+  let requestedPreviewAccess ← match (p.getObjValAs? String "requested_preview_access").toOption with
+    | some s => parsePreviewAccess s
+    | none => pure .none
+  let requestedEgressProfile ← match (p.getObjValAs? String "requested_egress_profile").toOption with
+    | some s => parseEgressProfile s
+    | none => pure .standard
+  let requestedGithubApiAccess ← match (p.getObjValAs? String "requested_github_api_access").toOption with
+    | some s => parseGithubApiAccess s
+    | none => pure .none
   let requestedDeadlineEpochS ← p.getObjValAs? Nat "requested_deadline_epoch_s"
   let requestedTimeoutSeconds ← p.getObjValAs? Nat "requested_timeout_seconds"
   let requestedSeats ← p.getObjValAs? Nat "requested_seats"
   let requestedBriefBytes ← p.getObjValAs? Nat "requested_brief_bytes"
   let requestedDelegDepth ← p.getObjValAs? Nat "requested_deleg_depth"
   let requestedDelegChildren ← p.getObjValAs? Nat "requested_deleg_children"
+  let childCeilingOpt := (p.getObjVal? "child_ceiling").toOption
+  let hasChildCeiling := childCeilingOpt.isSome
+  let childCeiling ←
+    match childCeilingOpt with
+    | some cc => parseChildCeilingValue cc
+    | none => pure defaultChildCeiling
   let base ← parseCommissionCheckInput (← p.getObjVal? "base")
   let dec := decideMandateCommission {
     lookup, events, mandateId, grantVersion, commissionerId, modeChooserId, actionHeld,
-    requestedGoalRev, requestedTenantId, requestedEnvironment, requestedRepo, requestedSourceRef,
+    requestedGoalRev,
+    requestedSourceRepo, requestedSourceIssue, requestedSourceBodySha256, requestedSnapshotSha256,
+    requestedTenantId, requestedEnvironment, requestedRepo, requestedSourceRef,
+    requestedPreviewAccess, requestedEgressProfile, requestedGithubApiAccess,
     requestedDeadlineEpochS, requestedTimeoutSeconds, requestedSeats, requestedBriefBytes,
-    requestedDelegDepth, requestedDelegChildren, base
+    requestedDelegDepth, requestedDelegChildren, hasChildCeiling, childCeiling, base
   }
   pure (Json.mkObj [
     ("eligible", Json.bool dec.eligible),
@@ -1644,7 +1733,9 @@ private def dispatchMethod (method : String) (params : Json) : Except String Jso
   else if method == "exec.delivery_ack" then handleDeliveryAck params
   else if method == "exec.supervisor_register" then handleSupervisorRegister params
   else if method == "exec.cancel_step" then handleCancelStep params
+  else if method == "exec.cancel_merge" then handleCancelMerge params
   else if method == "exec.observe_state" then handleObserveState params
+  else if method == "exec.poll_obligation" then handlePollObligation params
   else if method == "exec.artifact_read_auth" then handleArtifactReadAuth params
   else if method == "exec.format_summary" then handleFormatSummary params
   else if method == "exec.commission_check" then handleCommissionCheck params
@@ -1686,7 +1777,8 @@ private def handleLine (line : String) : Json × Bool :=
           else if method == "exec.admit" || method == "exec.admission_step" ||
                   method == "exec.evaluate_completion" || method == "exec.delivery_ack" ||
                   method == "exec.supervisor_register" || method == "exec.cancel_step" ||
-                  method == "exec.observe_state" || method == "exec.artifact_read_auth" ||
+                  method == "exec.cancel_merge" || method == "exec.observe_state" || method == "exec.poll_obligation" ||
+                  method == "exec.artifact_read_auth" ||
                   method == "exec.format_summary" || method == "exec.commission_check" ||
                   method == "exec.mandate_commission_check" || method == "exec.mandate_running_action" ||
                   method == "exec.owed_duty_step" || method == "exec.bounded_wait_step" ||

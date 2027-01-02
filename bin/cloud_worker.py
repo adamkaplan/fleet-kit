@@ -31,6 +31,7 @@ import sys
 import tempfile
 import threading
 import time
+import hashlib
 import urllib.parse
 from pathlib import Path
 
@@ -269,16 +270,129 @@ def load_record(state, name):
     return record
 
 
+_RECORD_LOCKS_GUARD = threading.Lock()
+_RECORD_LOCKS = {}
+_RECORD_LOCK_LOCAL = threading.local()
+RECORD_LOCK_SHARDS = 32
+RECORD_LOCK_TIMEOUT_SECONDS = 10.0
+
+
+@contextlib.contextmanager
+def record_lock(state, name):
+    """Bounded cross-process hash-shard lock shared by every generation of ``name``."""
+    if not valid_name(name):
+        raise CloudError("not a worker name: %r" % (name,))
+    base = cloud_dir(state)
+    shard = int(hashlib.sha256(name.encode("utf-8")).hexdigest()[:8], 16) % RECORD_LOCK_SHARDS
+    lock_path = base / (".records-%02x.lock" % shard)
+    key = str(lock_path.resolve())
+    held = getattr(_RECORD_LOCK_LOCAL, "held", None)
+    if held is not None and key in held:
+        yield
+        return
+    with _RECORD_LOCKS_GUARD:
+        lock = _RECORD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _RECORD_LOCKS[key] = lock
+    with lock:
+        try:
+            fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        except OSError as err:
+            raise CloudError("the record lock shard cannot be opened") from err
+        try:
+            os.fchmod(fd, 0o600)
+            deadline = time.monotonic() + RECORD_LOCK_TIMEOUT_SECONDS
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise CloudError("timed out waiting for the record lock shard")
+                    time.sleep(0.025)
+            if held is None:
+                held = set()
+                _RECORD_LOCK_LOCAL.held = held
+            held.add(key)
+            try:
+                yield
+            finally:
+                held.discard(key)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+LOCAL_RECORD_FIELDS = frozenset({"_local_record_token", "exec_approved_order_sha256"})
+
+
+def relay_record(record):
+    """Return the public cloud record shape; local CAS/approval proof never egresses."""
+    if not isinstance(record, dict):
+        raise CloudError("the record to relay is not an object")
+    return {key: value for key, value in record.items() if key not in LOCAL_RECORD_FIELDS}
+
+
+def canonical_record_bytes(record, *, fresh_token=False):
+    """Render the exact save representation, optionally reserving the fresh local token."""
+    if not isinstance(record, dict):
+        raise CloudError("the record to save is not an object")
+    exact = dict(record)
+    if fresh_token:
+        exact["_local_record_token"] = "0" * 32
+    return (json.dumps(exact, indent=1, sort_keys=True) + "\n").encode("utf-8")
+
+
+def validate_record_size(record, *, fresh_token=True):
+    payload = canonical_record_bytes(record, fresh_token=fresh_token)
+    size = len(payload)
+    if size > RECORD_MAX:
+        raise CloudError("the record of %s is too large to save (%d bytes; limit %d)" % (
+            str((record or {}).get("worker") or "?"), size, RECORD_MAX,
+        ))
+    return payload
+
+
 def save_record(state, record):
-    _write_private(record_path(state, record["worker"]), json.dumps(record, indent=1, sort_keys=True) + "\n")
+    """CAS-like bounded write: a stale or oversize object never replaces a generation."""
+    name = record["worker"]
+    with record_lock(state, name):
+        path = record_path(state, name)
+        current = None
+        try:
+            current_raw = _read_private(path, RECORD_MAX)
+            current = parse_bounded(current_raw)
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError):
+            raise CloudError("the existing record of %s cannot be safely replaced" % name) from None
+        marker = str(record.get("_local_record_token") or "")
+        if current is not None:
+            if not isinstance(current, dict) or current.get("worker") != name:
+                raise CloudError("the existing record of %s has changed" % name)
+            current_marker = str(current.get("_local_record_token") or "")
+            if current_marker and current_marker != marker:
+                raise CloudError("the record of %s changed before it could be saved" % name)
+            if current.get("runtime_id") != record.get("runtime_id"):
+                raise CloudError("the record of %s was replaced before it could be saved" % name)
+            if current.get("exec_idempotency_key") and current.get("exec_idempotency_key") != record.get("exec_idempotency_key"):
+                raise CloudError("the admission of %s changed before its record could be saved" % name)
+        elif marker:
+            raise CloudError("the record of %s was removed before a stale save" % name)
+        record["_local_record_token"] = secrets_module.token_hex(16)
+        payload = validate_record_size(record, fresh_token=False)
+        _write_private(path, payload.decode("utf-8"))
+
 
 
 def remove_record(state, name):
-    for path in (record_path(state, name), password_path(state, name), cloud_launch_again.brief_path(state, name)):
-        try:
-            os.unlink(str(path))
-        except FileNotFoundError:
-            pass
+    with record_lock(state, name):
+        for path in (record_path(state, name), password_path(state, name), cloud_launch_again.brief_path(state, name)):
+            try:
+                os.unlink(str(path))
+            except FileNotFoundError:
+                pass
 
 
 def list_records(state):
