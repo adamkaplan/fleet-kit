@@ -149,10 +149,14 @@ func TestRepeatedEventReturnsStoredDecisionBeforeKernel(t *testing.T) {
 	}
 
 	event := DecisionEvent{
-		EventID:  "event-idempotent-claim-A",
-		Sequence: 1,
-		Kind:     "claim",
-		ItemID:   "A",
+		EventID:       "event-idempotent-claim-A",
+		InitiativeID:  "initiative-idempotent",
+		Source:        "claim",
+		Sequence:      1,
+		ContentDigest: "content-claim-A",
+		Answer:        "send",
+		Kind:          "claim",
+		ItemID:        "A",
 	}
 	first, err := loop.ApplyEvent(context.Background(), event)
 	if err != nil {
@@ -168,6 +172,14 @@ func TestRepeatedEventReturnsStoredDecisionBeforeKernel(t *testing.T) {
 	}
 	if !reflect.DeepEqual(second, first) {
 		t.Fatalf("replayed decision changed: first=%+v second=%+v", first, second)
+	}
+	changed := event
+	changed.ContentDigest = "changed-content-claim-A"
+	if _, err := loop.ApplyEvent(context.Background(), changed); !errors.Is(err, ErrEventConflict) {
+		t.Fatalf("changed durable event error = %v, want ErrEventConflict", err)
+	}
+	if after := kernelRequestCount(t, calls); after != before {
+		t.Fatalf("kernel calls increased on changed replay: before=%d after=%d", before, after)
 	}
 }
 

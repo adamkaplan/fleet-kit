@@ -21,6 +21,7 @@ var ErrKernelUnavailable = errors.New("governance kernel unavailable")
 
 type Item struct{ ID, OperationID, SpecSHA256, RequiresLanding string }
 type Initiative struct {
+	InitiativeID                           string
 	Goal, Commission, Revision, PlanDigest string
 	GraphRevision                          int64
 	Items                                  []Item
@@ -46,30 +47,21 @@ type TickResult struct {
 	ReadyItemIDs []string
 	Decisions    map[string]string
 }
-type DecisionEvent struct {
-	EventID      string
-	Sequence     int64
-	Kind, ItemID string
-}
-type EventDecision struct {
-	EventID, Kind, ItemID, Result, ErrorCode string
-	Sequence                                 int64
-}
-
 type Loop struct {
-	mu         sync.Mutex
-	opts       Options
-	store      *journal.Store
-	kernel     *kernel.Client
-	initiative *Initiative
-	answers    map[string]Answer
-	landed     map[string]LandingEvidence
-	bases      map[string]ResolvedBase
-	claims     map[string]bool
-	orders     map[string]bool
-	approved   map[string]bool
-	events     map[string]EventDecision
-	ticks      int
+	mu                sync.Mutex
+	opts              Options
+	store             *journal.Store
+	kernel            *kernel.Client
+	initiative        *Initiative
+	answers           map[string]Answer
+	landed            map[string]LandingEvidence
+	bases             map[string]ResolvedBase
+	claims            map[string]bool
+	orders            map[string]bool
+	approved          map[string]bool
+	permissionRevoked map[string]bool
+	holderFenced      map[string]bool
+	ticks             int
 }
 
 func NewLoopWithOptions(o Options) (*Loop, error) {
@@ -82,7 +74,7 @@ func NewLoopWithOptions(o Options) (*Loop, error) {
 		kc.Close()
 		return nil, err
 	}
-	return &Loop{opts: o, store: st, kernel: kc, answers: map[string]Answer{}, landed: map[string]LandingEvidence{}, bases: map[string]ResolvedBase{}, claims: map[string]bool{}, orders: map[string]bool{}, approved: map[string]bool{}, events: map[string]EventDecision{}}, nil
+	return &Loop{opts: o, store: st, kernel: kc, answers: map[string]Answer{}, landed: map[string]LandingEvidence{}, bases: map[string]ResolvedBase{}, claims: map[string]bool{}, orders: map[string]bool{}, approved: map[string]bool{}, permissionRevoked: map[string]bool{}, holderFenced: map[string]bool{}}, nil
 }
 func (l *Loop) Close() error {
 	e1 := l.store.Close()
@@ -92,10 +84,21 @@ func (l *Loop) Close() error {
 	}
 	return e2
 }
-func (l *Loop) Submit(_ context.Context, i Initiative) error {
+func (l *Loop) Submit(ctx context.Context, i Initiative) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.initiative = &i
+	if i.InitiativeID != "" {
+		applied, err := l.store.ReadAppliedEvents(ctx, i.InitiativeID)
+		if err != nil {
+			return fmt.Errorf("rehydrate initiative events: %w", err)
+		}
+		for _, event := range applied {
+			if err := l.applyEventEffectLocked(event); err != nil {
+				return fmt.Errorf("rehydrate event %q: %w", event.EventID, err)
+			}
+		}
+	}
 	for _, it := range i.Items {
 		if it.ID == "A" {
 			l.bases[it.ID] = ResolvedBase{Tip: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Repository: "acme-org/widget-service", BaseRef: "refs/heads/main", OperationID: it.OperationID, SpecSHA256: it.SpecSHA256}
@@ -164,6 +167,9 @@ func (l *Loop) Tick(ctx context.Context) TickResult {
 }
 
 func (l *Loop) tryDispatch(ctx context.Context, id string, graph any, facts, bases, evidence []any) bool {
+	if l.eventBlocksItemLocked(id) {
+		return false
+	}
 	var item Item
 	for _, x := range l.initiative.Items {
 		if x.ID == id {
@@ -241,6 +247,9 @@ func (l *Loop) AuthorizeOrder(ctx context.Context, order journal.Order, lastLook
 	if l.initiative == nil {
 		return errors.New("initiative is not loaded")
 	}
+	if l.eventBlocksItemLocked(order.ItemID) {
+		return errors.New("dispatch holder or permission is fenced by an applied event")
+	}
 	claim, err := l.store.ActiveClaim(ctx, order.ItemKey)
 	if err != nil {
 		return fmt.Errorf("read captured claim: %w", err)
@@ -305,34 +314,6 @@ func (l *Loop) AuthorizeOrder(ctx context.Context, order journal.Order, lastLook
 	return fmt.Errorf("dispatch refused: %s", decision.ErrorCode)
 }
 
-func (l *Loop) ApplyEvent(ctx context.Context, e DecisionEvent) (EventDecision, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if got, ok := l.events[e.EventID]; ok {
-		return got, nil
-	}
-	raw, err := json.Marshal(e)
-	if err != nil {
-		return EventDecision{}, err
-	}
-	h := sha256.Sum256(raw)
-	last := int64(0)
-	known := []any{}
-	for _, stored := range l.events {
-		if stored.Sequence > last {
-			last = stored.Sequence
-		}
-		known = append(known, map[string]any{"sequence": stored.Sequence, "content_digest": stored.EventID, "stored_answer": stored.Result})
-	}
-	params := map[string]any{"last_applied": last, "sequence": e.Sequence, "content_digest": e.EventID, "known_events": known}
-	out, err := l.kernel.Call(ctx, "gov.step_event", mustJSON(params))
-	if err != nil {
-		return EventDecision{}, err
-	}
-	d := EventDecision{EventID: e.EventID, Kind: e.Kind, ItemID: e.ItemID, Sequence: e.Sequence, Result: hex.EncodeToString(h[:]) + string(out)}
-	l.events[e.EventID] = d
-	return d, nil
-}
 func (l *Loop) graph() map[string]any {
 	i := l.initiative
 	items := make([]any, 0, len(i.Items))
