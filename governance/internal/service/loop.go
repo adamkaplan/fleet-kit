@@ -109,12 +109,43 @@ type Loop struct {
 	injectedClock    bool
 }
 
-func NewLoopWithOptions(o Options) (*Loop, error) {
-	kc, err := kernel.NewClient(o.KernelPath)
+// NewLoopWithOptions accepts the legacy Options-only form and the context-first
+// production form. Startup cancellation is carried through both owned children.
+func NewLoopWithOptions(first any, rest ...Options) (*Loop, error) {
+	var ctx context.Context
+	var o Options
+	switch typed := first.(type) {
+	case Options:
+		if len(rest) != 0 {
+			return nil, errors.New("invalid loop startup arguments")
+		}
+		ctx, o = context.Background(), typed
+	case context.Context:
+		if len(rest) != 1 {
+			return nil, errors.New("context-first loop startup requires options")
+		}
+		ctx, o = typed, rest[0]
+	default:
+		return nil, errors.New("invalid loop startup arguments")
+	}
+	return newLoopWithOptionsContext(ctx, o)
+}
+
+func NewLoopWithOptionsContext(ctx context.Context, o Options) (*Loop, error) {
+	return newLoopWithOptionsContext(ctx, o)
+}
+
+func newLoopWithOptionsContext(ctx context.Context, o Options) (*Loop, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	startup, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	kc, err := kernel.NewClientContext(startup, o.KernelPath)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrKernelUnavailable, err)
 	}
-	st, err := journal.Open(context.Background(), o.DatabaseURL)
+	st, err := journal.Open(startup, o.DatabaseURL)
 	if err != nil {
 		_ = kc.Close()
 		return nil, err

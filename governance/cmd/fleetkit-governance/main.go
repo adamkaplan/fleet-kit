@@ -118,7 +118,15 @@ func caretakerLaunch() error {
 	select {
 	case result := <-done:
 		if result.err != nil {
-			// Refusal and backend failure are commands, not partial launch output.
+			// A refusal is an exact kernel decision, not a generic backend
+			// failure. Report that closed non-launch shape while retaining a
+			// failing command status. No backend error body is exposed.
+			if result.out.Decision != "" {
+				if err := json.NewEncoder(os.Stdout).Encode(result.out); err != nil {
+					return errors.New("caretaker launch decision output failed")
+				}
+				return errors.New("caretaker launch refused")
+			}
 			return errors.New("caretaker launch failed")
 		}
 		return json.NewEncoder(os.Stdout).Encode(result.out)
@@ -156,7 +164,7 @@ func caretakerLaunchBounded(ctx context.Context) (kernel.CaretakerLaunchResult, 
 		return kernel.CaretakerLaunchResult{}, service.OpenCaretakerActorContextDuty(ctx, store, namespace, request.PermissionID, request.RequestKey, err)
 	}
 	request.ActorContext = actor
-	kc, err := kernel.NewClient(kernelPath)
+	kc, err := kernel.NewClientContext(ctx, kernelPath)
 	if err != nil {
 		return kernel.CaretakerLaunchResult{}, err
 	}
@@ -165,7 +173,18 @@ func caretakerLaunchBounded(ctx context.Context) (kernel.CaretakerLaunchResult, 
 	if err != nil {
 		return kernel.CaretakerLaunchResult{}, err
 	}
-	return caretaker.Launch(ctx, request)
+	out, launchErr := caretaker.Launch(ctx, request)
+	if launchErr != nil && ctx.Err() != nil && out.Decision == "" {
+		// The launch context may be canceled while service recovery attempts
+		// to persist the duty. Use one independent, bounded journal call so a
+		// pre-commit deadline is still visible and retryable.
+		recoveryCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		stable := request.RequestKey
+		aggregate := namespace + "::caretaker-duty::" + stable
+		_ = store.SaveVisibleDuty(recoveryCtx, aggregate, journal.Duty{DutyID: aggregate + "::visible", OperationID: request.OperationID, Kind: "kernel_unavailable", Owner: "caretaker-service", StableKey: stable, AvailableAt: time.Now()})
+	}
+	return out, launchErr
 }
 
 func run() error {
