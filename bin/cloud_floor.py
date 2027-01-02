@@ -10339,8 +10339,6 @@ class ExecSupervisorRunner:
         from fleetkit.exec_client import CodecError, SubmissionStore
 
         records_dir = os.path.join(self.state_dir, "cloud")
-        if not os.path.isdir(records_dir):
-            return []
         journal_doc, journal_path = self._load_delivered_journal()
         cos_agent = (D["H"].get("COS_AGENT") if isinstance(D["H"], dict) else None) or "chief-of-staff"
         saved_idem_keys = set()
@@ -10354,7 +10352,7 @@ class ExecSupervisorRunner:
                 saved_idem_keys.add(ek)
         noticed = []
         seen_pending_rejections = set()
-        for fname in sorted(os.listdir(records_dir)):
+        for fname in sorted(os.listdir(records_dir)) if os.path.isdir(records_dir) else ():
             if tick_deadline is not None and time.monotonic() >= tick_deadline:
                 break
             if not fname.endswith(".json"):
@@ -10566,6 +10564,47 @@ class ExecSupervisorRunner:
                 except OSError:
                     pass
                 noticed.append({"worker": worker_name, "idempotency_key": idem_key, "error_code": err_code})
+        # Recovery of the settlement proof is independent of the cloud record's
+        # continued visibility.  A durable notice row remains actionable even
+        # when the record has been removed, retired, or skipped by this tick.
+        settlement_changed = False
+        pending_store = None
+        for rejection in list(journal_doc["delivered"].values()):
+            if not (
+                isinstance(rejection, dict) and str(rejection.get("status") or "") == "rejected"
+                and rejection.get("notice_sent") is True and rejection.get("settlement_ack_pending") is True
+            ):
+                continue
+            idem = str(rejection.get("idempotency_key") or "").strip()
+            sweep_source = self._env if source is None else source
+            sweep_env = (str(sweep_source.get("CW_FLOOR_ENVIRONMENT") or "") if isinstance(sweep_source, dict) else "").strip() or "production"
+            if (
+                not idem
+                or str(rejection.get("owner") or "").strip() != str(self.owner or "").strip()
+                or str(rejection.get("supervisor_id") or "").strip() != str(self.supervisor_id or "").strip()
+                or str(rejection.get("environment") or "").strip() != sweep_env
+            ):
+                continue
+            try:
+                if pending_store is None:
+                    pending_store = SubmissionStore(os.path.join(str(self.state_dir), "exec-submissions.json"))
+                if pending_store.mark_refusal_settled(
+                    str(rejection.get("domain_key") or ""),
+                    str(rejection.get("spec_sha256") or ""), idem, "rejected:" + idem,
+                    error_code=str(rejection.get("error_code") or ""),
+                ):
+                    rejection["settlement_ack_pending"] = False
+                    settlement_changed = True
+            except (OSError, ValueError, CodecError, FloorError, D["CloudError"]):
+                pass
+        if settlement_changed:
+            try:
+                self._save_delivered_journal(journal_doc, journal_path)
+            except OSError:
+                # The exact journal row remains pending in the durable prior
+                # bytes; settlement is idempotent and the next tick retries it.
+                pass
+
         # Positive-evidence sweep: never infer removal from "not visited". Deadline,
         # unreadable files, and foreign ownership retain the journal. Exact worker-name
         # lookup proves removed/replaced without assuming records skipped by this tick.
@@ -10679,10 +10718,20 @@ class ExecSupervisorRunner:
             if self._pending_artifact_belongs_to_runner(ent, source=source):
                 return True
         records_dir = os.path.join(self.state_dir, "cloud")
-        if not os.path.isdir(records_dir):
-            return False
         delivered_doc = _read_safe_json_obj(os.path.join(self.state_dir, "exec-delivered-results.json"), max_bytes=2 * 1024 * 1024)
         delivered_map = delivered_doc.get("delivered") if isinstance(delivered_doc, dict) and isinstance(delivered_doc.get("delivered"), dict) else {}
+        cfg_env = (str(source_map.get("CW_FLOOR_ENVIRONMENT") or "") if isinstance(source_map, dict) else "").strip() or "production"
+        for ent in delivered_map.values():
+            if (
+                isinstance(ent, dict) and str(ent.get("status") or "") == "rejected"
+                and ent.get("notice_sent") is True and ent.get("settlement_ack_pending") is True
+                and str(ent.get("owner") or "").strip() == str(self.owner or "").strip()
+                and str(ent.get("supervisor_id") or "").strip() == str(self.supervisor_id or "").strip()
+                and str(ent.get("environment") or "").strip() == cfg_env
+            ):
+                return True
+        if not os.path.isdir(records_dir):
+            return False
         for ent in delivered_map.values():
             if (
                 isinstance(ent, dict)

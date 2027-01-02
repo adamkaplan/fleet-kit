@@ -14,7 +14,9 @@ shapes are migrated explicitly, under the same store lock: the original
 Preparation uses a different generation-scoped entries directory; the old
 manifest and entries remain unchanged until the one canonical manifest replace.
 Unknown schemas are refused rather than relabelled. The v3 manifest binds one
-opaque store ID, generation, and exact absolute base path to every entry. Each
+opaque store ID, generation, and exact absolute physical base path to every entry.
+The one recognized platform alias is `/var` to `/private/var`; arbitrary symlink
+aliases and a different manifest path are refused. Each
 domain key is hashed with SHA-256 into a sharded `*-entries/` directory and a
 separate exact membership index. The envelope, index, hash path, shard, store ID,
 generation, and base namespace must agree. An indexed but absent entry is a
@@ -34,11 +36,13 @@ without a write. Legacy rejected records with no code normalize to the compiled
 `rejected` code for replay and settlement. Authorization listings use bounded
 cursor pages and
 do not retain the process-wide submission lock between pages. A cursor carries
-the store ID, generation, durable mutation revision, and normalized
-owner/supervisor/environment scope; a legacy or foreign-scope token is refused,
-and a change between pages fails explicitly. Index/body bytes, candidates,
-time, and retained items
-are bounded. Damaged or incomplete scans are typed evidence, never an apparently
+the store ID, generation, durable mutation revision, and a SHA-256 digest of the
+normalized owner/supervisor/environment scope; a legacy or foreign-scope token
+is refused,
+and a change between pages fails explicitly. Index/body bytes, candidates, time, and retained items are bounded. A hot shard
+can exceed the old 1024-file page limit: page traversal retains only the next
+bounded candidate window while rejecting scans above their explicit absolute
+file/time ceiling. Damaged or incomplete scans are typed evidence, never an apparently
 complete absence set, and status does not turn storage failure into a rejected
 worker.
 
@@ -46,9 +50,13 @@ worker.
 
 A v2 manifest keeps its old entries directory as authority while all bound v3
 entry files are prepared in a separate generation-scoped directory. A reused
-transaction replays those exact preparations; if source facts changed, the old
-preparation is atomically renamed and garbage-collected without touching the
-canonical source. The final manifest replacement names the prepared directory.
+transaction is normalized from the finite installed v1/v2 tables or the current
+versioned `preparing`/`cutover_pending`/`committed` table. It replays exact
+preparations. If authoritative source facts change before cutover, only a
+revision-free uncommitted staging directory is atomically renamed and garbage-
+collected. A target with revision evidence, or a committed target with a missing
+manifest, is preserved byte-for-byte and reported as a conflict. The final
+manifest replacement names the prepared directory.
 
 A legacy `{"entries": ...}` file and the old settlement aggregate are inputs to
 a one-way migration:

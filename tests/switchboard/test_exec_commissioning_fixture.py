@@ -2989,6 +2989,30 @@ class TestExecCommissioningFixture(Base):
             self.assertEqual(r_rej2.tick(engine=_FlakyThenOkEngine(), env=prod_env), {"enabled": False})
             self.assertEqual(len(sent_notices), 1)
             self.assertEqual(rej_http_calls, [])
+
+            # The durable pending proof survives retirement of the cloud record.
+            # Rewind only the settlement side of the exact journal/store facts;
+            # no notice or lookup may be emitted while recovery clears the proof.
+            terminal_path = rej_state / "cloud" / "w-rejected-canonical.json"
+            terminal_path.unlink()
+            terminal_path.parent.rmdir()
+            proof_store = SubmissionStore(rej_state / "exec-submissions.json")
+            exact_rejection = proof_store.get(rej_domain)
+            exact_rejection.pop("settlement_ack", None)
+            exact_rejection.pop("settled_at_epoch_s", None)
+            proof_store._write_entry(rej_domain, exact_rejection)
+            pending_doc = json.loads(journal_file.read_text(encoding="utf-8"))
+            pending_doc["delivered"]["rejected:" + rej_idem]["settlement_ack_pending"] = True
+            journal_file.write_text(json.dumps(pending_doc), encoding="utf-8")
+            self.assertTrue(r_rej2._has_active_exec_works(source=prod_env))
+            self.assertEqual(r_rej2._reconcile_rejected_admissions(
+                tr_rej, engine=_FlakyThenOkEngine(), source=prod_env,
+            ), [])
+            self.assertEqual(proof_store.get(rej_domain)["settlement_ack"], "rejected:" + rej_idem)
+            recovered_doc = json.loads(journal_file.read_text(encoding="utf-8"))
+            self.assertIs(recovered_doc["delivered"]["rejected:" + rej_idem]["settlement_ack_pending"], False)
+            self.assertEqual(len(sent_notices), 1)
+            self.assertEqual(rej_http_calls, [])
         finally:
             r_rej2.close()
 

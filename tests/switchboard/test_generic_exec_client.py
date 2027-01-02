@@ -267,6 +267,12 @@ class TestGenericExecClient(Base):
             with self.subTest(bound=bound), tempfile.TemporaryDirectory() as td:
                 path = Path(td) / "submissions.json"
                 probe = SubmissionStore(path)
+                self.assertTrue(probe._same_store_path(
+                    "/var/tmp/widget-submissions.json", "/private/var/tmp/widget-submissions.json",
+                ))
+                self.assertFalse(probe._same_store_path(
+                    "/var/tmp/widget-submissions.json", "/private/var/tmp/foreign-submissions.json",
+                ))
                 old_dir = path.with_name(path.stem + "-entries")
                 old_dir.mkdir(mode=0o700)
                 (old_dir / "index").mkdir(mode=0o700)
@@ -475,6 +481,46 @@ class TestGenericExecClient(Base):
                 self.assertIn(raised.exception.code, ("submission_store_io_full", "submission_store_io_error"))
                 self.assertEqual(SubmissionStore(path).get("key"), exact)
 
+    def test_submission_store_repairs_owned_legacy_artifact_mode_and_refuses_foreign_owner(self):
+        from fleetkit.exec_client import CodecError, SubmissionStore
+
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "submissions.json"
+            exact = {"state": "transport_queued", "spec_sha256": "a" * 64, "work_id": ""}
+            raw = json.dumps({"entries": {"key": exact}}, sort_keys=True).encode("utf-8")
+            path.write_bytes(raw)
+            os.chmod(path, 0o600)
+            store = SubmissionStore(path)
+            store._legacy_path.write_bytes(raw)
+            os.chmod(store._legacy_path, 0o640)
+            self.assertEqual(store.get("key"), exact)
+            self.assertEqual(os.lstat(store._legacy_path).st_mode & 0o777, 0o600)
+            self.assertEqual(store._legacy_path.read_bytes(), raw)
+
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "foreign.json"
+            path.write_bytes(raw)
+            os.chmod(path, 0o600)
+            store = SubmissionStore(path)
+            store._legacy_path.write_bytes(raw)
+            os.chmod(store._legacy_path, 0o600)
+            real_lstat = os.lstat
+            foreign_uid = os.geteuid() + 1
+
+            def foreign_artifact(value):
+                info = real_lstat(value)
+                if Path(value) == store._legacy_path:
+                    changed = list(info)
+                    changed[4] = foreign_uid
+                    return os.stat_result(changed)
+                return info
+
+            with mock.patch("fleetkit.exec_client.submission_store.os.lstat", side_effect=foreign_artifact):
+                with self.assertRaises(CodecError) as refused:
+                    store.get("key")
+            self.assertEqual(refused.exception.code, "unsafe_submission_store")
+            self.assertEqual(path.read_bytes(), raw)
+
     def test_submission_store_keeps_101_separate_process_writes(self):
         from fleetkit.exec_client import SubmissionStore
 
@@ -508,6 +554,87 @@ class TestGenericExecClient(Base):
             self.assertEqual(sum(d["action"] == "allow_initial_submit" for d in decisions), len(odd) + 1)
             shared = store.get("shared-collision")
             self.assertEqual(shared["state"], "indeterminate")
+
+    def test_submission_store_old_transaction_and_8195_hot_shard_pages_exactly(self):
+        from fleetkit.exec_client import CodecError, SubmissionStore
+
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "submissions.json"
+            source = {"entries": {"old": {
+                "state": "transport_queued", "spec_sha256": "a" * 64, "work_id": "",
+            }}}
+            original = json.dumps(source, sort_keys=True).encode("utf-8")
+            path.write_bytes(original)
+            os.chmod(path, 0o600)
+            old_tx = {
+                "store_id": str(__import__("uuid").uuid4()), "generation": 1,
+                "base_path": str(path.resolve()), "sources": [],
+            }
+            Path(str(path) + ".migration-transaction").write_text(json.dumps(old_tx), encoding="utf-8")
+            os.chmod(Path(str(path) + ".migration-transaction"), 0o600)
+            self.assertEqual(SubmissionStore(path).get("old")["spec_sha256"], "a" * 64)
+
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "hot.json"
+            store = SubmissionStore(path)
+            manifest = store._ensure_manifest()
+            target_shard = "aa"
+            desired = 8195
+            keys = []
+            nonce = 0
+            while len(keys) < desired:
+                candidate = "hot-exact-%d" % nonce
+                nonce += 1
+                if store._entry_name(candidate).startswith(target_shard):
+                    keys.append(candidate)
+            shard = store.entries_dir / target_shard
+            index_shard = store.entries_dir / "index" / target_shard
+            shard.mkdir(mode=0o700, parents=True, exist_ok=True)
+            index_shard.mkdir(mode=0o700, parents=True, exist_ok=True)
+            for index, domain_key in enumerate(keys):
+                entry = {
+                    "state": "rejected", "spec_sha256": f"{index:064x}", "work_id": "",
+                    "owner": "owner-scope", "supervisor_id": "supervisor-scope",
+                    "worker": "worker-exact", "idempotency_key": "idem-%d" % index,
+                    "environment": "production", "error_code": "approval_revoked",
+                }
+                binding = store._entry_binding(domain_key, store._entry_path(domain_key), manifest)
+                entry_path = store._entry_path(domain_key)
+                index_path = store._index_path(domain_key)
+                entry_path.write_text(json.dumps({**binding, "entry": entry}, sort_keys=True), encoding="utf-8")
+                index_path.write_text(json.dumps(binding, sort_keys=True), encoding="utf-8")
+                os.chmod(entry_path, 0o600)
+                os.chmod(index_path, 0o600)
+
+            seen = set()
+            cursor = ""
+            while True:
+                page = store.list_authorized_refusal_page(
+                    owner="owner-scope", supervisor_id="supervisor-scope",
+                    environment="production", cursor=cursor, page_size=store._MAX_PAGE_FILES,
+                )
+                for item in page["by_worker"]["worker-exact"]:
+                    self.assertNotIn(item["domain_key"], seen)
+                    seen.add(item["domain_key"])
+                if not page["truncated"]:
+                    break
+                cursor = page["next_cursor"]
+            self.assertEqual(seen, set(keys))
+            self.assertTrue(all(store._entry_name(key).startswith(target_shard) for key in keys))
+
+            first = store.list_authorized_refusal_page(
+                owner="owner-scope", supervisor_id="supervisor-scope",
+                environment="production", page_size=1,
+            )
+            store._write_entry("mutation-after-page", {
+                "state": "transport_queued", "spec_sha256": "b" * 64, "work_id": "",
+            })
+            with self.assertRaises(CodecError) as changed:
+                store.list_authorized_refusal_page(
+                    owner="owner-scope", supervisor_id="supervisor-scope",
+                    environment="production", cursor=first["next_cursor"], page_size=1,
+                )
+            self.assertEqual(changed.exception.code, "submission_store_snapshot_changed")
 
     def test_submission_store_temps_are_store_owned_and_recover_post_link_hardlinks(self):
         from fleetkit.exec_client import SubmissionStore
@@ -733,6 +860,22 @@ class TestGenericExecClient(Base):
                     environment="production", cursor=page["next_cursor"], page_size=1,
                 )
             self.assertEqual(changed.exception.code, "submission_store_snapshot_changed")
+
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            final_tree = Path(td) / manifest["entries_dir"]
+            exact_final = {
+                str(item.relative_to(final_tree)): item.read_bytes()
+                for item in final_tree.rglob("*") if item.is_file()
+            }
+            path.unlink()
+            with self.assertRaises(CodecError) as preserved:
+                SubmissionStore(path).get("refusal")
+            self.assertEqual(preserved.exception.code, "submission_store_migration_conflict")
+            after = {
+                str(item.relative_to(final_tree)): item.read_bytes()
+                for item in final_tree.rglob("*") if item.is_file()
+            }
+            self.assertEqual(after, exact_final)
 
     def test_t1_direct_invented_roles_and_utf8_brief_digests(self):
         # Verify ASCII and Unicode shared brief digest vectors

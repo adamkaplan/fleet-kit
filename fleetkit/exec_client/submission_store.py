@@ -76,11 +76,13 @@ class SubmissionStore:
     _MAX_ARCHIVE_LEGACY_BYTES = 16 * 1024 * 1024
     _MAX_DOMAIN_KEY_BYTES = 16 * 1024
     _MAX_PAGE_FILES = 1024
+    _MAX_PAGE_SCAN_FILES = 128 * 1024
     _MAX_PAGE_BYTES = 8 * 1024 * 1024
     _MAX_CURSOR_BYTES = 4096
     _MAX_REVISION_BYTES = 256
     _MAX_TRANSACTION_BYTES = 64 * 1024
-    _MAX_SCAN_SECONDS = 1.0
+    _MIGRATION_TX_VERSION = 3
+    _MAX_SCAN_SECONDS = 5.0
     _ENTRY_FIELDS = frozenset({
         "state", "spec_sha256", "work_id", "error_code", "owner", "supervisor_id",
         "environment", "worker", "idempotency_key", "caller_fingerprint", "deadline_epoch_s",
@@ -172,7 +174,15 @@ class SubmissionStore:
                 raise CodecError("unsafe_submission_store", "submission temporary parent is not an owned private real directory")
             with os.scandir(fd) as children:
                 for child in children:
-                    if not self._is_private_temp_name(child.name):
+                    private_name = self._is_private_temp_name(child.name)
+                    if directory != self.path.parent and not private_name:
+                        for legacy_kind in ("exec-submission", "exec-submission-raw", "legacy-migration"):
+                            legacy = "." + legacy_kind + "-"
+                            suffix = child.name[len(legacy):] if child.name.startswith(legacy) else ""
+                            if len(suffix) == 8 and all(ch in "abcdefghijklmnopqrstuvwxyz0123456789_" for ch in suffix):
+                                private_name = True
+                                break
+                    if not private_name:
                         continue
                     try:
                         info = os.stat(child.name, dir_fd=fd, follow_symlinks=False)
@@ -492,8 +502,48 @@ class SubmissionStore:
         name = self._entry_name(domain_key)
         return self.entries_dir / "index" / name[:2] / (name[:-5] + ".idx")
 
+    @staticmethod
+    def _canonical_store_path(path: str | Path) -> Path:
+        """Resolve only the platform's exact /var alias, never an arbitrary symlink.
+
+        Production state is also checked with lstat at every use.  This additional
+        lexical walk prevents a manifest or v2 envelope from turning an ordinary
+        symlink into a store alias while retaining macOS's physical /var spelling.
+        """
+        raw_path = os.fspath(path)
+        if not os.path.isabs(raw_path) or ".." in Path(raw_path).parts:
+            raise CodecError("unsafe_submission_store", "submission store namespace is not an absolute canonical path")
+        absolute = Path(os.path.abspath(raw_path))
+        parts = absolute.parts
+        seen = Path(parts[0]) if parts else Path("/")
+        for index, part in enumerate(parts[1:], start=1):
+            seen = seen / part
+            if not seen.exists() and not seen.is_symlink():
+                continue
+            try:
+                info = os.lstat(seen)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(info.st_mode):
+                raw = os.path.join(*([str(absolute.anchor)] + list(parts[1:index + 1])))
+                target = os.path.realpath(raw)
+                if raw != "/var" or target != "/private/var":
+                    raise CodecError("unsafe_submission_store", "submission store namespace traverses an unapproved symlink")
+        normalized = os.path.normpath(str(absolute))
+        if normalized == "/var":
+            normalized = "/private/var"
+        elif normalized.startswith("/var/"):
+            normalized = "/private" + normalized
+        return Path(normalized)
+
     def _store_namespace(self) -> str:
-        return str(self.path.resolve(strict=False))
+        return str(self._canonical_store_path(self.path))
+
+    def _same_store_path(self, left: str | Path, right: str | Path) -> bool:
+        try:
+            return self._canonical_store_path(left) == self._canonical_store_path(right)
+        except (CodecError, OSError, ValueError):
+            return False
 
     def _manifest_binding(self, manifest: dict) -> dict:
         return {
@@ -572,7 +622,8 @@ class SubmissionStore:
         if (
             not isinstance(store_id, str) or len(store_id) != 36
             or manifest.get("generation") != 1
-            or manifest.get("base_path") != self._store_namespace()
+            or not isinstance(manifest.get("base_path"), str)
+            or not self._same_store_path(manifest["base_path"], self._store_namespace())
             or not isinstance(entries_name, str) or not entries_name or Path(entries_name).name != entries_name
             or manifest.get("schema") not in (self._MANIFEST_SCHEMA, self._LEGACY_MANIFEST_SCHEMA)
         ):
@@ -585,6 +636,7 @@ class SubmissionStore:
             raise CodecError("corrupt_submission_store_manifest", "legacy entry directory is unsafe")
         root = self.path.with_name(entries_name)
         self._safe_dir_info(root)
+        self._cleanup_private_temps(root)
         bound = set(manifest) == {"schema", "store_id", "generation", "base_path", "entries_dir", "legacy_files"}
         shard_names: list[str] = []
         with os.scandir(root) as root_children:
@@ -599,6 +651,7 @@ class SubmissionStore:
             info = os.lstat(shard)
             if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode) or info.st_uid != os.geteuid():
                 raise CodecError("unsafe_submission_store", "legacy submission shard is unsafe")
+            self._cleanup_private_temps(shard)
             with os.scandir(shard) as children:
                 for child in children:
                     if not (len(child.name) == 69 and child.name.endswith(".json") and all(ch in "0123456789abcdef" for ch in child.name[:-5])):
@@ -613,12 +666,16 @@ class SubmissionStore:
                     if not isinstance(domain_key, str) or child.name != self._entry_name(domain_key) or shard_name != child.name[:2]:
                         raise CodecError("submission_entry_identity_mismatch", "legacy submission entry has a foreign exact key")
                     if bound:
-                        expected_path = str(Path(manifest["base_path"]).with_name(entries_name) / shard_name / child.name)
-                        wanted = {
-                            "store_id": manifest["store_id"], "generation": manifest["generation"],
-                            "base_path": manifest["base_path"], "entry_path": expected_path, "shard": shard_name,
-                        }
-                        if any(envelope.get(field) != value for field, value in wanted.items()):
+                        expected_path = Path(manifest["base_path"]).with_name(entries_name) / shard_name / child.name
+                        if (
+                            envelope.get("store_id") != manifest["store_id"]
+                            or envelope.get("generation") != manifest["generation"]
+                            or not isinstance(envelope.get("base_path"), str)
+                            or not self._same_store_path(envelope["base_path"], manifest["base_path"])
+                            or not isinstance(envelope.get("entry_path"), str)
+                            or not self._same_store_path(envelope["entry_path"], expected_path)
+                            or envelope.get("shard") != shard_name
+                        ):
                             raise CodecError("submission_entry_namespace_mismatch", "legacy entry belongs to a foreign store")
                     entry = self._validate_entry(envelope.get("entry"))
                     logical = json.dumps(entry, sort_keys=True, indent=2, ensure_ascii=False).encode("utf-8")
@@ -641,6 +698,7 @@ class SubmissionStore:
         entries_name = str(manifest.get("entries_dir") or "")
         root = self.path.with_name(entries_name)
         self._safe_dir_info(root)
+        self._cleanup_private_temps(root)
         tree = hashlib.sha256()
         total = 0
         with os.scandir(root) as children:
@@ -654,6 +712,7 @@ class SubmissionStore:
         for shard_name in sorted(shards):
             shard = root / shard_name
             self._safe_dir_info(shard)
+            self._cleanup_private_temps(shard)
             with os.scandir(shard) as children:
                 names = sorted(child.name for child in children)
             for name in names:
@@ -669,6 +728,79 @@ class SubmissionStore:
             {"path": self.path.name, "size": len(source_raw), "sha256": hashlib.sha256(source_raw).hexdigest()},
             {"path": entries_name, "size": total, "sha256": tree.hexdigest()},
         ]
+
+    def _new_migration_tx(self, store_id: str, entries_dir: str, sources: list[dict], *, phase: str = "preparing") -> dict:
+        return {
+            "version": self._MIGRATION_TX_VERSION, "phase": phase,
+            "store_id": store_id, "generation": 1,
+            "base_path": self._store_namespace(), "entries_dir": entries_dir,
+            "sources": sources,
+        }
+
+    def _normalize_migration_tx(self, tx: object) -> dict:
+        """Recognize only the two installed old shapes and the current v3 shape."""
+        if not isinstance(tx, dict):
+            raise CodecError("submission_store_migration_conflict", "migration transaction is corrupt")
+        fields = set(tx)
+        if fields == {"version", "phase", "store_id", "generation", "base_path", "entries_dir", "sources"}:
+            if tx.get("version") != self._MIGRATION_TX_VERSION or tx.get("phase") not in ("preparing", "cutover_pending", "committed"):
+                raise CodecError("submission_store_migration_conflict", "migration transaction version or phase is unsupported")
+            entries_dir = tx.get("entries_dir")
+            normalized = tx
+        elif fields in (
+            {"store_id", "generation", "base_path", "sources"},
+            {"store_id", "generation", "base_path", "entries_dir", "sources"},
+        ):
+            entries_dir = tx.get("entries_dir") if "entries_dir" in tx else ""
+            normalized = dict(tx, version=2 if "entries_dir" in tx else 1, phase="preparing")
+        else:
+            raise CodecError("submission_store_migration_conflict", "migration transaction fields are unsupported")
+        sources = normalized.get("sources")
+        if not isinstance(sources, list):
+            raise CodecError("submission_store_migration_conflict", "migration transaction source facts are corrupt")
+        for fact in sources:
+            if not isinstance(fact, dict) or set(fact) != {"path", "size", "sha256"}:
+                raise CodecError("submission_store_migration_conflict", "migration transaction source fact is corrupt")
+            size = fact.get("size")
+            digest = fact.get("sha256")
+            name = fact.get("path")
+            if (
+                not isinstance(name, str) or not name or Path(name).name != name
+                or not isinstance(size, int) or isinstance(size, bool) or not 0 <= size <= 0x7fffffffffffffff
+                or not isinstance(digest, str) or len(digest) != 64
+                or any(ch not in "0123456789abcdef" for ch in digest)
+            ):
+                raise CodecError("submission_store_migration_conflict", "migration transaction source fact is unsafe")
+        if entries_dir and (not isinstance(entries_dir, str) or Path(entries_dir).name != entries_dir):
+            raise CodecError("submission_store_migration_conflict", "migration transaction target is unsafe")
+        try:
+            uuid.UUID(str(normalized.get("store_id") or ""))
+        except ValueError:
+            raise CodecError("submission_store_migration_conflict", "migration transaction store ID is invalid") from None
+        if normalized.get("generation") != 1 or not isinstance(normalized.get("base_path"), str):
+            raise CodecError("submission_store_migration_conflict", "migration transaction binding is invalid")
+        return normalized
+
+    def _safe_preparation_path_for_tx(self, tx: dict, fallback_name: str) -> Path:
+        requested = str(tx.get("entries_dir") or fallback_name)
+        if Path(requested).name != requested:
+            raise CodecError("submission_store_migration_conflict", "migration preparation target is unsafe")
+        return self.path.parent / requested
+
+    def _preparation_has_authoritative_writes(self, path: Path) -> bool:
+        try:
+            revision = path / self._revision_path.name
+            return revision.exists()
+        except OSError:
+            raise CodecError("unsafe_submission_store", "migration preparation authority cannot be inspected") from None
+
+    def _rebase_changed_transaction(self, tx: dict, fallback_name: str) -> tuple[str, Path]:
+        old_target = self._safe_preparation_path_for_tx(tx, fallback_name)
+        if tx.get("phase") == "committed" or self._preparation_has_authoritative_writes(old_target):
+            raise CodecError("submission_store_migration_conflict", "committed final migration tree is preserved without a manifest")
+        self._discard_preparation_path(old_target)
+        store_id = str(uuid.uuid4())
+        return store_id, self.path.parent / self._v3_entries_name(store_id)
 
     def _migrate_v2_manifest(self, manifest: dict, source_raw: bytes) -> dict:
         original_shape = {"schema", "generation", "entries_dir", "legacy_files"}
@@ -689,26 +821,28 @@ class SubmissionStore:
         tx_raw = self._read_regular(self._migration_tx_path, self._MAX_TRANSACTION_BYTES, missing=True)
         if tx_raw is None:
             store_id = store_id_hint or str(uuid.uuid4())
-            tx = {"store_id": store_id, "generation": 1, "base_path": self._store_namespace(), "sources": source_facts}
+            target = self.path.parent / self._v3_entries_name(store_id)
+            tx = self._new_migration_tx(store_id, target.name, source_facts)
             self._atomic_json(self._migration_tx_path, tx, self._MAX_TRANSACTION_BYTES)
         else:
             self._private_regular(self._migration_tx_path)
-            tx = self._parse(tx_raw, "submission_store_migration_conflict")
-            if not isinstance(tx, dict) or set(tx) != {"store_id", "generation", "base_path", "sources"}:
-                raise CodecError("submission_store_migration_conflict", "v3 migration transaction is corrupt")
-            if tx.get("generation") != 1 or tx.get("base_path") != self._store_namespace() or tx.get("sources") != source_facts:
-                old_target = self.path.parent / self._v3_entries_name(str(tx.get("store_id") or ""))
-                self._discard_preparation_path(old_target)
-                store_id = store_id_hint or str(uuid.uuid4())
-                tx = {"store_id": store_id, "generation": 1, "base_path": self._store_namespace(), "sources": source_facts}
+            tx = self._normalize_migration_tx(self._parse(tx_raw, "submission_store_migration_conflict"))
+            store_id = str(tx.get("store_id") or "")
+            fallback_name = self._v3_entries_name(store_id)
+            target = self._safe_preparation_path_for_tx(tx, fallback_name)
+            if tx.get("phase") == "committed":
+                raise CodecError("submission_store_migration_conflict", "committed final migration tree is preserved without a manifest")
+            if (
+                tx.get("generation") != 1
+                or not self._same_store_path(str(tx.get("base_path") or ""), self._store_namespace())
+                or tx.get("sources") != source_facts
+            ):
+                store_id, target = self._rebase_changed_transaction(tx, fallback_name)
+                tx = self._new_migration_tx(store_id, target.name, source_facts)
                 self._atomic_json(self._migration_tx_path, tx, self._MAX_TRANSACTION_BYTES)
-            else:
-                store_id = str(tx.get("store_id") or "")
-        try:
-            uuid.UUID(store_id)
-        except (ValueError, AttributeError):
-            raise CodecError("submission_store_migration_conflict", "v3 migration store ID is invalid") from None
-        target = self.path.parent / self._v3_entries_name(store_id)
+            elif tx.get("version") != self._MIGRATION_TX_VERSION:
+                tx = self._new_migration_tx(store_id, target.name, source_facts, phase=str(tx.get("phase") or "preparing"))
+                self._atomic_json(self._migration_tx_path, tx, self._MAX_TRANSACTION_BYTES)
         prepared = {
             "schema": self._MANIFEST_SCHEMA, "store_id": store_id, "generation": 1,
             "base_path": self._store_namespace(), "entries_dir": target.name,
@@ -726,7 +860,17 @@ class SubmissionStore:
             current = self._read_regular(self.path, self._MAX_MANIFEST_BYTES, missing=False)
             if current != source_raw or self._v2_source_facts(manifest, source_raw) != source_facts:
                 raise CodecError("submission_store_migration_conflict", "legacy v2 source changed before atomic v3 switch")
+            self._atomic_json(
+                self._migration_tx_path,
+                self._new_migration_tx(store_id, target.name, source_facts, phase="cutover_pending"),
+                self._MAX_TRANSACTION_BYTES,
+            )
             self._atomic_json(self.path, prepared, self._MAX_MANIFEST_BYTES)
+            self._atomic_json(
+                self._migration_tx_path,
+                self._new_migration_tx(store_id, target.name, source_facts, phase="committed"),
+                self._MAX_TRANSACTION_BYTES,
+            )
             self._migration_after_manifest()
             return prepared
         finally:
@@ -896,33 +1040,40 @@ class SubmissionStore:
                     continue
                 raise CodecError("submission_store_migration_conflict", "live and archived legacy identity conflict")
 
+        source_facts = [
+            {"path": original.name, "size": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+            for original, _artifact, raw, _is_archive in chosen
+        ]
         tx_raw = self._read_regular(self._migration_tx_path, self._MAX_TRANSACTION_BYTES, missing=True)
         if tx_raw is None:
             prepared_store_id = str(uuid.uuid4())
-            source_facts = [{"path": original.name, "size": len(raw), "sha256": hashlib.sha256(raw).hexdigest()} for original, _artifact, raw, _is_archive in chosen]
-            tx_doc = {"store_id": prepared_store_id, "generation": 1, "base_path": self._store_namespace(), "sources": source_facts}
-            self._atomic_json(self._migration_tx_path, tx_doc, self._MAX_TRANSACTION_BYTES)
+            target = self.path.parent / self._v3_entries_name(prepared_store_id)
+            tx = self._new_migration_tx(prepared_store_id, target.name, source_facts)
+            self._atomic_json(self._migration_tx_path, tx, self._MAX_TRANSACTION_BYTES)
         else:
             self._private_regular(self._migration_tx_path)
-            tx = self._parse(tx_raw, "submission_store_migration_conflict")
-            if not isinstance(tx, dict) or set(tx) != {"store_id", "generation", "base_path", "sources"}:
-                raise CodecError("submission_store_migration_conflict", "migration transaction is corrupt")
-            prepared_store_id = tx.get("store_id")
-            try:
-                uuid.UUID(prepared_store_id) if isinstance(prepared_store_id, str) else (_ for _ in ()).throw(ValueError())
-            except (ValueError, AttributeError):
-                raise CodecError("submission_store_migration_conflict", "migration transaction is corrupt") from None
-            expected_sources = [{"path": original.name, "size": len(raw), "sha256": hashlib.sha256(raw).hexdigest()} for original, _artifact, raw, _is_archive in chosen]
-            if tx.get("generation") != 1 or tx.get("base_path") != self._store_namespace() or tx.get("sources") != expected_sources:
-                self._discard_preparation()
-                self._ensure_entries_dir()
-                prepared_store_id = str(uuid.uuid4())
-                self._atomic_json(self._migration_tx_path, {
-                    "store_id": prepared_store_id,
-                    "generation": 1,
-                    "base_path": self._store_namespace(),
-                    "sources": expected_sources,
-                }, self._MAX_TRANSACTION_BYTES)
+            tx = self._normalize_migration_tx(self._parse(tx_raw, "submission_store_migration_conflict"))
+            prepared_store_id = str(tx.get("store_id") or "")
+            fallback_name = self.entries_dir.name
+            target = self._safe_preparation_path_for_tx(tx, fallback_name)
+            if tx.get("phase") == "committed":
+                raise CodecError("submission_store_migration_conflict", "committed final migration tree is preserved without a manifest")
+            if (
+                tx.get("generation") != 1
+                or not self._same_store_path(str(tx.get("base_path") or ""), self._store_namespace())
+                or tx.get("sources") != source_facts
+            ):
+                prepared_store_id, target = self._rebase_changed_transaction(tx, fallback_name)
+                tx = self._new_migration_tx(prepared_store_id, target.name, source_facts)
+                self._atomic_json(self._migration_tx_path, tx, self._MAX_TRANSACTION_BYTES)
+            elif tx.get("version") != self._MIGRATION_TX_VERSION:
+                tx = self._new_migration_tx(
+                    prepared_store_id, target.name, source_facts,
+                    phase=str(tx.get("phase") or "preparing"),
+                )
+                self._atomic_json(self._migration_tx_path, tx, self._MAX_TRANSACTION_BYTES)
+        self.entries_dir = target
+        self._ensure_entries_dir(cleanup=False)
         prepared_manifest = {
             "schema": self._MANIFEST_SCHEMA,
             "store_id": prepared_store_id,
@@ -966,18 +1117,17 @@ class SubmissionStore:
                         except FileNotFoundError:
                             pass
                 except FileExistsError:
+                    artifact_info = os.lstat(artifact)
+                    if (
+                        not stat.S_ISREG(artifact_info.st_mode) or stat.S_ISLNK(artifact_info.st_mode)
+                        or artifact_info.st_uid != os.geteuid()
+                    ):
+                        raise CodecError("unsafe_submission_store", "legacy artifact is not an owned private regular file")
                     existing = self._read_regular(artifact, self._MAX_LEGACY_BYTES, missing=False)
-                    if existing != raw:
-                        # The canonical v1 bytes won.  Replace the stale
-                        # preparation artifact atomically, never blind-link it.
+                    if existing != raw or artifact_info.st_nlink != 1 or (artifact_info.st_mode & 0o077):
+                        # The canonical source won.  Recreate changed bytes,
+                        # unsafe link count, or an owned mode mismatch atomically.
                         self._atomic_bytes(artifact, raw, self._MAX_LEGACY_BYTES)
-                    else:
-                        artifact_info = os.lstat(artifact)
-                        if artifact_info.st_nlink != 1:
-                            # A kill after os.link left the temporary and
-                            # artifact sharing an inode.  Recreate an ordinary
-                            # private single-link artifact before commit.
-                            self._atomic_bytes(artifact, raw, self._MAX_LEGACY_BYTES)
                 except CodecError:
                     raise
                 except OSError as err:
@@ -991,7 +1141,17 @@ class SubmissionStore:
             if original.exists() and self._read_regular(original, self._MAX_LEGACY_BYTES, missing=False) != raw:
                 raise CodecError("submission_store_migration_conflict", "legacy source changed before atomic switch")
         prepared_manifest["legacy_files"] = legacy_facts
+        self._atomic_json(
+            self._migration_tx_path,
+            self._new_migration_tx(prepared_store_id, target.name, source_facts, phase="cutover_pending"),
+            self._MAX_TRANSACTION_BYTES,
+        )
         self._atomic_json(self.path, prepared_manifest, self._MAX_MANIFEST_BYTES)
+        self._atomic_json(
+            self._migration_tx_path,
+            self._new_migration_tx(prepared_store_id, target.name, source_facts, phase="committed"),
+            self._MAX_TRANSACTION_BYTES,
+        )
         self._migration_after_manifest()
         return prepared_manifest
 
@@ -1048,10 +1208,15 @@ class SubmissionStore:
         self._atomic_json(self._revision_path, {"revision": revision}, self._MAX_REVISION_BYTES)
         return revision
 
+    @staticmethod
+    def _cursor_scope_digest(owner: str, supervisor_id: str, environment: str) -> str:
+        scope = json.dumps([owner, supervisor_id, environment], separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        return hashlib.sha256(scope).hexdigest()
+
     def _encode_page_cursor(self, token: str, manifest: dict, revision: int, *, owner: str, supervisor_id: str, environment: str) -> str:
         raw = json.dumps({
             "store_id": manifest["store_id"], "generation": manifest["generation"],
-            "owner": owner, "supervisor_id": supervisor_id, "environment": environment,
+            "scope_digest": self._cursor_scope_digest(owner, supervisor_id, environment),
             "revision": revision, "token": token,
         }, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
@@ -1068,12 +1233,13 @@ class SubmissionStore:
         except (ValueError, UnicodeError, CodecError):
             raise CodecError("invalid_submission_page", "submission page cursor is invalid") from None
         if not isinstance(doc, dict) or set(doc) != {
-            "store_id", "generation", "owner", "supervisor_id", "environment", "revision", "token",
+            "store_id", "generation", "scope_digest", "revision", "token",
         }:
             raise CodecError("invalid_submission_page", "submission page cursor fields are invalid")
         if doc.get("store_id") != manifest["store_id"] or doc.get("generation") != manifest["generation"]:
             raise CodecError("submission_store_snapshot_changed", "submission page belongs to another store generation")
-        if doc.get("owner") != owner or doc.get("supervisor_id") != supervisor_id or doc.get("environment") != environment:
+        wanted_scope = self._cursor_scope_digest(owner, supervisor_id, environment)
+        if doc.get("scope_digest") != wanted_scope:
             raise CodecError("submission_store_snapshot_changed", "submission page belongs to another authorization scope")
         revision = doc.get("revision")
         if not isinstance(revision, int) or isinstance(revision, bool) or revision < 0:
@@ -1482,6 +1648,8 @@ class SubmissionStore:
                         with os.scandir(shard_path) as files:
                             for item in files:
                                 examined += 1
+                                if examined > self._MAX_PAGE_SCAN_FILES or (examined % 1024 == 0 and time.monotonic() - started >= self._MAX_SCAN_SECONDS):
+                                    raise CodecError("submission_store_scan_bound", "submission page file scan exceeded its bound")
                                 stem_len = 64
                                 if not (len(item.name) == stem_len + len(suffix) and item.name.endswith(suffix) and all(ch in "0123456789abcdef" for ch in item.name[:-len(suffix)])):
                                     raise CodecError("corrupt_submission_entry_index", "submission membership has an invalid " + family + " candidate")
