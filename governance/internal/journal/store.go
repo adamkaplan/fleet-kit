@@ -645,6 +645,41 @@ func (s *Store) AckCommittedAfterResult(ctx context.Context, aggregate, item, re
 	return out == "t", err
 }
 
+// AckedResults returns exact durable ACK/result/order bindings. Callers use it
+// to close recovery duties after a crash between ACK commit and duty close.
+func (s *Store) AckedResults(ctx context.Context, aggregate string, itemKeys ...string) ([]UnackedResult, error) {
+	where := ""
+	if len(itemKeys) != 0 {
+		where = ` AND o.item_key IN (` + quotedList(itemKeys) + `)`
+	}
+	out, err := s.psql(ctx, `SELECT r.receipt_id,r.operation_id,r.item_id,r.work_id,r.result_id,r.digest,r.end_state,r.operation_state,r.proof_satisfied,r.event_id,r.expected_revision,o.idempotency_key,o.item_key,o.plan_digest,o.graph_revision,o.spec_sha256,o.resolved_base_digest,o.event_id,o.expected_revision,o.submission_state FROM governance_receipt_acks a JOIN governance_results r ON r.item_id=a.item_id AND r.receipt_id=a.receipt_id JOIN governance_orders o ON o.operation_id=r.operation_id AND o.item_id=r.item_id AND o.work_id=r.work_id WHERE a.aggregate_id=`+q(aggregate)+` AND a.acked_at>=r.saved_at`+where+` ORDER BY o.created_at,r.receipt_id`)
+	if err != nil {
+		return nil, err
+	}
+	var rows []UnackedResult
+	for _, line := range strings.Split(out, "\n") {
+		if line == "" {
+			continue
+		}
+		p := strings.Split(line, "\t")
+		if len(p) != 20 {
+			return nil, fmt.Errorf("bad acked result %q", line)
+		}
+		verified, e1 := strconv.ParseBool(p[8])
+		rev, e2 := strconv.ParseInt(p[10], 10, 64)
+		graph, e3 := strconv.ParseInt(p[14], 10, 64)
+		orderRev, e4 := strconv.ParseInt(p[18], 10, 64)
+		if e1 != nil || e2 != nil || e3 != nil || e4 != nil {
+			return nil, fmt.Errorf("bad acked result %q", line)
+		}
+		rows = append(rows, UnackedResult{
+			Result: Result{ReceiptID: p[0], OperationID: p[1], ItemID: p[2], WorkID: p[3], ResultID: p[4], Digest: p[5], EndState: p[6], OperationState: p[7], ProofSatisfied: verified, EventID: p[9], ExpectedRev: rev},
+			Order:  Order{OperationID: p[1], ItemID: p[2], WorkID: p[3], IdempotencyKey: p[11], ItemKey: p[12], PlanDigest: p[13], GraphRevision: graph, SpecSHA256: p[15], ResolvedBaseDigest: p[16], EventID: p[17], ExpectedRev: orderRev, SubmissionState: p[19]},
+		})
+	}
+	return rows, nil
+}
+
 // UnackedResult binds a durable terminal result to the exact saved order whose
 // operation, item and work produced it.
 type UnackedResult struct {
@@ -818,6 +853,13 @@ func (s *Store) UpdateDuty(ctx context.Context, aggregate string, d Duty) (Duty,
 	return Duty{DutyID: p[0], OperationID: p[1], Kind: p[2], AvailableAt: at, Owner: p[4], StableKey: p[5]}, nil
 }
 
+// ResultRecoveryDutyKinds is the closed set emitted by result read, save and
+// ACK reconciliation. Keeping it next to OpenResultDuties prevents a terminal
+// ACK from closing unrelated approval, event or transport duties.
+var ResultRecoveryDutyKinds = []string{
+	"result_source_unknown", "result_source_mismatch", "reconcile_result", "event_blocked",
+}
+
 // OpenResultDuties reports exact readiness/ACK recovery work for the supplied
 // item keys. It is consulted only at completion so a committed ACK cannot hide
 // a still-visible save/reconcile duty.
@@ -829,7 +871,8 @@ func (s *Store) OpenResultDuties(ctx context.Context, itemKeys ...string) (bool,
 	for _, key := range itemKeys {
 		predicates = append(predicates, `(stable_key=`+q(key)+` OR left(stable_key,length(`+q(key)+`)+2)=`+q(key+"::")+`)`)
 	}
-	out, err := s.psql(ctx, `SELECT EXISTS(SELECT 1 FROM governance_duties WHERE NOT closed AND (`+strings.Join(predicates, " OR ")+`))`)
+	kinds := quotedList(ResultRecoveryDutyKinds)
+	out, err := s.psql(ctx, `SELECT EXISTS(SELECT 1 FROM governance_duties WHERE NOT closed AND kind IN (`+kinds+`) AND (`+strings.Join(predicates, " OR ")+`))`)
 	return out == "t", err
 }
 

@@ -55,7 +55,7 @@ func NewClient(binary string) (*Client, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start kernel: %w", err)
 	}
-	c := &Client{cmd: cmd, stdin: stdin, stdout: bufio.NewReader(stdout)}
+	c := &Client{cmd: cmd, stdin: stdin, stdout: bufio.NewReaderSize(stdout, 64<<10)}
 	if _, err = c.Call(context.Background(), "kernel.hello", json.RawMessage(`{}`)); err != nil {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
@@ -99,9 +99,24 @@ func (c *Client) Call(ctx context.Context, method string, params json.RawMessage
 	if _, err = c.stdin.Write(req); err != nil {
 		return nil, fmt.Errorf("write kernel request: %w", err)
 	}
-	line, err := c.stdout.ReadBytes('\n')
-	if err != nil {
-		return nil, fmt.Errorf("read kernel response: %w", err)
+	const maxKernelResponse = 4 << 20
+	var line []byte
+	for len(line) <= maxKernelResponse {
+		part, readErr := c.stdout.ReadSlice('\n')
+		if len(part) > maxKernelResponse-len(line) {
+			return nil, errors.New("kernel response exceeds 4 MiB")
+		}
+		line = append(line, part...)
+		if readErr == nil {
+			break
+		}
+		if readErr == bufio.ErrBufferFull {
+			continue
+		}
+		return nil, fmt.Errorf("read kernel response: %w", readErr)
+	}
+	if len(line) == 0 || len(line) > maxKernelResponse {
+		return nil, errors.New("kernel response exceeds 4 MiB")
 	}
 	var resp rpcResponse
 	if err := json.Unmarshal(line, &resp); err != nil {

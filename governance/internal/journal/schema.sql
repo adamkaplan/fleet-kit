@@ -63,6 +63,46 @@ CREATE TABLE IF NOT EXISTS governance_result_saves (
   receipt_id text NOT NULL, saved_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
 
+-- Caretaker state is written by the trusted ingestion/supervisor paths and
+-- consumed as exact JSON facts. The Lean kernel remains the only policy owner.
+CREATE TABLE IF NOT EXISTS governance_caretaker_permissions (
+  permission_id text PRIMARY KEY, record jsonb NOT NULL,
+  saved_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE IF NOT EXISTS governance_caretaker_leases (
+  scope_key text PRIMARY KEY, record jsonb NOT NULL,
+  saved_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE IF NOT EXISTS governance_caretaker_services (
+  service_id text PRIMARY KEY, record jsonb NOT NULL,
+  saved_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE IF NOT EXISTS governance_caretaker_runtimes (
+  registration_id text PRIMARY KEY, request_key text NOT NULL, scope_key text NOT NULL,
+  content_digest text NOT NULL, saved_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  UNIQUE (request_key, scope_key, content_digest)
+);
+CREATE TABLE IF NOT EXISTS governance_caretaker_registry (
+  registry_key text PRIMARY KEY, request_key text NOT NULL, registration_id text NOT NULL UNIQUE REFERENCES governance_caretaker_runtimes(registration_id),
+  record jsonb NOT NULL, saved_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE IF NOT EXISTS governance_caretaker_replacements (
+  registry_key text PRIMARY KEY, request_key text NOT NULL, registration_id text NOT NULL UNIQUE REFERENCES governance_caretaker_runtimes(registration_id),
+  record jsonb NOT NULL, saved_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE IF NOT EXISTS governance_caretaker_replacement_events (
+  registration_id text PRIMARY KEY, record jsonb NOT NULL,
+  saved_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE IF NOT EXISTS governance_caretaker_retirements (
+  registration_id text PRIMARY KEY REFERENCES governance_caretaker_runtimes(registration_id),
+  saved_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE IF NOT EXISTS governance_caretaker_progress (
+  progress_key text PRIMARY KEY, request_key text NOT NULL, record jsonb NOT NULL,
+  saved_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
 -- Step-2 Rule B.  The stream key is deliberately the exact initiative plus source, so one
 -- stopped stream cannot freeze unrelated event sources in the same initiative.
 CREATE TABLE IF NOT EXISTS governance_event_streams (
