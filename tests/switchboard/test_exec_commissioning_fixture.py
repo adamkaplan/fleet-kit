@@ -39,7 +39,7 @@ REPO_NAME = "acme-org/widget-service"
 
 
 def _saved_result_files(results_dir, result_id):
-    """Find one result's post-#2679 files, with an optional 16-hex identity suffix."""
+    """Find one saved result's files, with an optional 16-hex identity suffix."""
     root = Path(results_dir)
     if not root.is_dir():
         return []
