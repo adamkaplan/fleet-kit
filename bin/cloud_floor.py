@@ -3477,8 +3477,11 @@ def _retire_floor(args, runner, now, record):
             raise LaunchError("%s: cancellation reply changed work identity; the record is unchanged" % args.name)
         if not dec["allow_remove_record"]:
             def cancel_owned(fresh):
+                fresh_wid = str(fresh.get("work_id") or "").strip()
+                if confirmed_work_id and fresh_wid and fresh_wid != confirmed_work_id:
+                    return None
                 fields = _monotonic_exec_cancel_fields(fresh, dec["next_state"])
-                if confirmed_work_id and not str(fresh.get("work_id") or "").strip():
+                if confirmed_work_id and not fresh_wid:
                     fields["work_id"] = confirmed_work_id
                 return fields
             saved, why = _merge_cloud_record(state, record, cancel_owned)
@@ -3509,11 +3512,17 @@ def _retire_floor(args, runner, now, record):
             except (D["Refusal"], KernelError, CodecError) as err:
                 raise LaunchError("%s: objective custody policy unavailable (%s); the record is retained" % (args.name, scrub(err, 120))) from None
             if obligation["keep_polling"]:
-                kept = _merge_cloud_record_owned_fields(
-                    record_path, expected_before_cancel, cancel_changes, confirmed_work_id=confirmed_work_id
-                )
+                def retain_owned(fresh):
+                    fresh_wid = str(fresh.get("work_id") or "").strip()
+                    if confirmed_work_id and fresh_wid and fresh_wid != confirmed_work_id:
+                        return None
+                    fields = _monotonic_exec_cancel_fields(fresh, dec["next_state"])
+                    if confirmed_work_id and not fresh_wid:
+                        fields["work_id"] = confirmed_work_id
+                    return fields
+                kept, why = _merge_cloud_record(state, expected_before_cancel, retain_owned)
                 if not kept:
-                    raise LaunchError("%s: terminal result is finished, but the objective-owned record could not be retained atomically" % args.name)
+                    raise LaunchError("%s: terminal result is finished, but the objective-owned record could not be retained atomically (%s)" % (args.name, scrub(why, 60)))
                 print("%s is finished; the record is retained for its registered objective result" % args.name)
                 return H["EXIT_OK"]
         if not _remove_cloud_record_if_expected(
@@ -4676,8 +4685,11 @@ def rollback_to_pane(state, name, pane_id, cancel_fn=None):
         if not isinstance(dec, dict) or not dec.get("allow_remove_record"):
             if isinstance(dec, dict) and dec.get("next_state"):
                 def cancel_owned(fresh):
+                    fresh_wid = str(fresh.get("work_id") or "").strip()
+                    if confirmed_work_id and fresh_wid and fresh_wid != confirmed_work_id:
+                        return None
                     fields = _monotonic_exec_cancel_fields(fresh, dec["next_state"])
-                    if confirmed_work_id and not str(fresh.get("work_id") or "").strip():
+                    if confirmed_work_id and not fresh_wid:
                         fields["work_id"] = confirmed_work_id
                     return fields
                 saved, why = _merge_cloud_record(state, record, cancel_owned)
@@ -4711,10 +4723,17 @@ def rollback_to_pane(state, name, pane_id, cancel_fn=None):
             except (D["Refusal"], KernelError, CodecError) as err:
                 return {"worker": name, "pane": pane_id, "rolled_back": False, "state": "finished", "error": "objective_policy_unavailable: %s" % scrub(err, 80)}
             if obligation["keep_polling"]:
-                if not _merge_cloud_record_owned_fields(
-                    record_path, expected_before_cancel, cancel_changes, confirmed_work_id=confirmed_work_id
-                ):
-                    return {"worker": name, "pane": pane_id, "rolled_back": False, "state": "finished", "error": "record_retention_failed"}
+                def retain_owned(fresh):
+                    fresh_wid = str(fresh.get("work_id") or "").strip()
+                    if confirmed_work_id and fresh_wid and fresh_wid != confirmed_work_id:
+                        return None
+                    fields = _monotonic_exec_cancel_fields(fresh, dec.get("next_state") or "active")
+                    if confirmed_work_id and not fresh_wid:
+                        fields["work_id"] = confirmed_work_id
+                    return fields
+                retained, why = _merge_cloud_record(state, expected_before_cancel, retain_owned)
+                if not retained:
+                    return {"worker": name, "pane": pane_id, "rolled_back": False, "state": "finished", "error": "record_retention_failed:%s" % why}
                 return {"worker": name, "pane": pane_id, "rolled_back": False, "state": "finished", "error": "objective_result_pending"}
         if not _remove_cloud_record_if_expected(
             record_path, expected_before_cancel, confirmed_work_id=confirmed_work_id
@@ -6171,7 +6190,9 @@ def floor_watch_sync(state_dir, records, engine=None, now=None):
             try:
                 engine.audit.append(engine.actor, "cloud.stopped", record["worker"], {"exit": 0 if s_state != "failed" else 1, "reason": s_state, "runtime_id": record.get("runtime_id"), "backend": "floor"})
                 record["stopped_audited"] = True
-                D["save_record"](state_dir, record)
+                saved, why = _merge_cloud_record(state_dir, record, {"stopped_audited": True})
+                if not saved:
+                    raise FloorError("record was not saved (%s)" % why)
             except Exception as err:   # not marked audited: the next pass tries again, and says so
                 record.pop("stopped_audited", None)
                 print("floor_watch_sync: cloud.stopped for %s was not recorded (%s)" % (scrub(record.get("worker"), 40), type(err).__name__), file=sys.stderr)
@@ -6187,7 +6208,9 @@ def floor_watch_sync(state_dir, records, engine=None, now=None):
                     woken[wkey] = True
                     _write_private(wakes_path, json.dumps(woken, sort_keys=True))
                     record["terminal_woken"] = True   # saved BEFORE the send: a failed save never leads to a second wake
-                    D["save_record"](state_dir, record)
+                    saved, why = _merge_cloud_record(state_dir, record, {"terminal_woken": True})
+                    if not saved:
+                        raise FloorError("record was not saved (%s)" % why)
                     engine.send("switchboard", boss.strip(), msg, issue=record.get("issue"), repo=record.get("repo"))
                 except Exception as err:
                     record.pop("terminal_woken", None)
@@ -6346,6 +6369,10 @@ def _cloud_record_identity_refusal(expected, fresh):
         ("exec_idempotency_key", "idempotency_key_mismatch"),
         ("exec_domain_key", "domain_key_mismatch"),
         ("exec_spec_sha256", "spec_digest_mismatch"),
+        ("exec_owner", "owner_mismatch"),
+        ("exec_supervisor_id", "supervisor_mismatch"),
+        ("exec_environment", "environment_mismatch"),
+        ("session", "session_mismatch"),
     ):
         want = str((expected or {}).get(field) or "").strip()
         got = str((fresh or {}).get(field) or "").strip()
@@ -6356,6 +6383,9 @@ def _cloud_record_identity_refusal(expected, fresh):
     if expected_wid and expected_wid != fresh_wid:
         return "work_id_conflict"
     return ""
+
+
+_CLOUD_RECORD_REMOVE_FIELD = object()
 
 
 def _merge_cloud_record(state_dir, expected, merge_fields):
@@ -6389,7 +6419,11 @@ def _merge_cloud_record(state_dir, expected, merge_fields):
             return False, "record_merge_refused"
         changed = False
         for key, value in updates.items():
-            if fresh.get(key) != value:
+            if value is _CLOUD_RECORD_REMOVE_FIELD:
+                if key in fresh:
+                    del fresh[key]
+                    changed = True
+            elif fresh.get(key) != value:
                 fresh[key] = value
                 changed = True
         if not changed:
@@ -6429,7 +6463,7 @@ def _persist_exec_cancel_state(state_dir, expected, next_state, *, reason_kind="
     )
 
 
-def _remove_exact_cloud_record(state_dir, expected, *, detail_out=None):
+def _remove_exact_cloud_record(state_dir, expected, *, detail_out=None, confirmed_work_id=""):
     """Remove only the exact identity, optionally reporting its typed refusal."""
     worker = str((expected or {}).get("worker") or "").strip()
     if not state_dir or not D["valid_name"](worker):
@@ -6453,6 +6487,12 @@ def _remove_exact_cloud_record(state_dir, expected, *, detail_out=None):
                 detail_out.append("record_removed")
             return False
         refusal = _cloud_record_identity_refusal(expected, fresh)
+        if not refusal:
+            expected_wid = str((expected or {}).get("work_id") or "").strip()
+            fresh_wid = str(fresh.get("work_id") or "").strip()
+            proved_wid = str(confirmed_work_id or "").strip()
+            if not expected_wid and fresh_wid and fresh_wid != proved_wid:
+                refusal = "work_id_conflict"
         if refusal:
             if detail_out is not None:
                 detail_out.append(refusal)
@@ -6580,9 +6620,8 @@ def _persist_confirmed_exec_work_id_unchecked(
             return refuse(str(store_result.get("refusal") or "submission_bind_failed"))
         if existing == wid:
             return wid
-        fresh["work_id"] = wid
         try:
-            D["save_record"](state_dir, fresh)
+            saved, why = _merge_cloud_record(state_dir, fresh, {"work_id": wid})
         except Exception as err:
             if created_bind == [True]:
                 _clear_exec_spec_work_id(state_dir, expected_domain, wid)
@@ -6592,6 +6631,10 @@ def _persist_confirmed_exec_work_id_unchecked(
                 file=sys.stderr,
             )
             return refuse("record_save_failed")
+        if not saved:
+            if created_bind == [True]:
+                _clear_exec_spec_work_id(state_dir, expected_domain, wid)
+            return refuse(why)
         return wid
 
 
@@ -6645,8 +6688,12 @@ def _persist_admission_recovery_duty(state_dir, rec, error_code, *, resolved=Fal
     raw_code = str(error_code or "").strip()
     if raw_code.startswith("compiled_kernel_incompatible"):
         code = "kernel_upgrade_required"
-    elif raw_code == "incomplete_admission_binding":
-        code = raw_code
+    elif raw_code in (
+        "incomplete_admission_binding", "domain_key_mismatch", "spec_digest_mismatch",
+        "domain_owner_mismatch", "idempotency_key_mismatch", "submission_not_admitted",
+        "spec_entry_missing", "spec_launch_meta_mismatch", "missing_submission_entry",
+    ):
+        code = "incomplete_admission_binding"
     else:
         return False
     worker = str(rec.get("worker") or "").strip()
@@ -6981,14 +7028,20 @@ def confirm_caretaker_work_id(state_dir, rec, *, exec_transport=None):
         _log_caretaker_lookup_recovered(worker)
     confirmed_wid = str(obs.get("work_id") or "").strip()
     if confirmed_wid and obs.get("lookup_status") == "admitted" and obs.get("status") not in ("rejected", "unknown", ""):
+        refusal = []
         saved_wid = _persist_confirmed_exec_work_id(
             state_dir, worker, idem_key, confirmed_wid,
             domain_key=str(rec.get("exec_domain_key") or ""),
             spec_sha256=str(rec.get("exec_spec_sha256") or ""),
+            refusal_out=refusal,
         )
         if saved_wid:
             rec["work_id"] = saved_wid
             _persist_admission_recovery_duty(state_dir, rec, "incomplete_admission_binding", resolved=True)
+        else:
+            _persist_admission_recovery_duty(
+                state_dir, rec, str((refusal or ["incomplete_admission_binding"])[0]),
+            )
         return saved_wid
     return ""
 
@@ -7087,8 +7140,10 @@ def record_caretaker_issue_update_wake(state_dir, *, caretaker, repo, number, ev
             msg = prefix + full_text + suffix
         seq = int(rec.get("seq", 1)) + 1
         key = send_key(rec["work_id"], 0, ckey)
+        saved, why = _merge_cloud_record(state_dir, rec, {"seq": seq})
+        if not saved:
+            raise FloorError("caretaker record sequence could not be saved (%s)" % why)
         rec["seq"] = seq
-        D["save_record"](state_dir, rec)
         doc["pending"][ckey] = {
             "caretaker": str(caretaker),
             "repo": str(repo),
@@ -7207,8 +7262,10 @@ def record_caretaker_answer_wake(state_dir, *, caretaker, repo, number, question
         # Deterministic cmd_id on (work_id, repo#number:comment:<id>) independent of local `seq`,
         # so even two daemons with different local `seq` produce the exact same cmd_id and Floor deduplicates to 1 wake.
         key = send_key(rec["work_id"], 0, ckey)
+        saved, why = _merge_cloud_record(state_dir, rec, {"seq": seq})
+        if not saved:
+            raise FloorError("caretaker record sequence could not be saved (%s)" % why)
         rec["seq"] = seq
-        D["save_record"](state_dir, rec)
         doc["pending"][ckey] = {
             "caretaker": str(caretaker),
             "repo": str(repo),
@@ -9978,15 +10035,22 @@ class ExecSupervisorRunner:
                     _log_exec_admission_lookup_recovered(worker_nm)
                 confirmed_wid = str(obs.get("work_id") or "").strip()
                 if confirmed_wid and obs.get("lookup_status") == "admitted":
+                    refusal = []
                     if _persist_confirmed_exec_work_id(
                         self.state_dir, worker_nm, idem_key, confirmed_wid,
                         domain_key=str(rec.get("exec_domain_key") or ""),
                         spec_sha256=str(rec.get("exec_spec_sha256") or ""),
+                        refusal_out=refusal,
                     ):
                         bound_rec = dict(rec)
                         bound_rec["work_id"] = confirmed_wid
                         _persist_admission_recovery_duty(
                             self.state_dir, bound_rec, "incomplete_admission_binding", resolved=True,
+                        )
+                    else:
+                        _persist_admission_recovery_duty(
+                            self.state_dir, rec,
+                            str((refusal or ["incomplete_admission_binding"])[0]),
                         )
                     continue
                 if obs.get("lookup_status") != "rejected" or not obs.get("is_terminal") or obs.get("receipt") is not None:
@@ -10372,24 +10436,34 @@ class ExecSupervisorRunner:
                 self._mandate_unreadable_alerted.discard(u_key)
             try:
                 expected_rec = dict(rec)
-                bound_wid = [""]
-                def save_mandate_fields(updated, expected=expected_rec):
+                bound_wid = [str(expected_rec.get("work_id") or "").strip()]
+                def save_mandate_fields(updated):
                     wid = str(updated.get("work_id") or "").strip()
-                    old_wid = str(expected.get("work_id") or "").strip()
+                    old_wid = str(expected_rec.get("work_id") or "").strip()
                     if wid and wid != old_wid and wid != bound_wid[0]:
                         refusal = []
                         bound = _persist_confirmed_exec_work_id(
                             self.state_dir,
-                            str(expected.get("worker") or ""),
-                            str(expected.get("exec_idempotency_key") or ""),
+                            str(expected_rec.get("worker") or ""),
+                            str(expected_rec.get("exec_idempotency_key") or ""),
                             wid,
-                            domain_key=str(expected.get("exec_domain_key") or ""),
-                            spec_sha256=str(expected.get("exec_spec_sha256") or ""),
+                            domain_key=str(expected_rec.get("exec_domain_key") or ""),
+                            spec_sha256=str(expected_rec.get("exec_spec_sha256") or ""),
                             refusal_out=refusal,
                         )
                         if bound != wid:
                             raise D["CloudError"]("mandate work_id bind refused (%s)" % ((refusal or ["work_id_bind_failed"])[0]))
                         bound_wid[0] = wid
+                        # The bind rotated the generation token. Every later owned-field
+                        # save in this reconciliation starts from that exact fresh record.
+                        refreshed = _read_safe_json_obj(
+                            os.path.join(self.state_dir, "cloud", str(expected_rec.get("worker") or "") + ".json"),
+                            max_bytes=D["RECORD_MAX"],
+                        )
+                        if not isinstance(refreshed, dict):
+                            raise D["CloudError"]("mandate record disappeared after work_id bind")
+                        expected_rec.clear()
+                        expected_rec.update(refreshed)
                     def owned(fresh):
                         fields = {}
                         if "exec_cancel_state" in updated:
@@ -10404,9 +10478,17 @@ class ExecSupervisorRunner:
                                 if key in updated:
                                     fields[key] = updated[key]
                         return fields
-                    saved, why = _merge_cloud_record(self.state_dir, expected, owned)
+                    saved, why = _merge_cloud_record(self.state_dir, expected_rec, owned)
                     if not saved:
                         raise D["CloudError"]("mandate record was not saved (%s)" % why)
+                    refreshed = _read_safe_json_obj(
+                        os.path.join(self.state_dir, "cloud", str(expected_rec.get("worker") or "") + ".json"),
+                        max_bytes=D["RECORD_MAX"],
+                    )
+                    if not isinstance(refreshed, dict):
+                        raise D["CloudError"]("mandate record disappeared after owned-field save")
+                    expected_rec.clear()
+                    expected_rec.update(refreshed)
 
                 out = reconcile_mandate_running_work(
                     rec,
@@ -10591,61 +10673,60 @@ def _confirmed_lifecycle_work_id(expected_record, result):
     return keyed, candidates[0] if keyed else ""
 
 
-def _remove_cloud_record_if_expected(path, expected_record, *, confirmed_work_id=""):
-    """Unlink one cloud record only while its exact pre-network identity still matches."""
-    path = os.fspath(path)
+def _cloud_record_path_state(path, expected_record):
+    """Return ``(state_dir, worker)`` only for this state directory's cloud record path."""
+    path = os.path.abspath(os.fspath(path))
+    worker = str((expected_record or {}).get("worker") or "").strip()
     cloud_dir = os.path.dirname(path)
-    if not os.path.isdir(cloud_dir):
+    if not worker or os.path.basename(path) != worker + ".json" or os.path.basename(cloud_dir) != "cloud":
+        return "", ""
+    return os.path.dirname(cloud_dir), worker
+
+
+def _remove_cloud_record_if_expected(path, expected_record, *, confirmed_work_id=""):
+    """Delegate removal to the one shared generation writer and exact-identity lock."""
+    state_dir, worker = _cloud_record_path_state(path, expected_record)
+    if not state_dir or not worker:
         return False
-    try:
-        lock_fd = os.open(os.path.join(cloud_dir, ".cloud-records.lock"), os.O_RDWR | os.O_CREAT, 0o600)
-    except OSError:
-        return False
-    try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        fresh = _read_safe_json_obj(path, max_bytes=65536)
-        if not _same_cloud_record_identity(fresh, expected_record, confirmed_work_id=confirmed_work_id):
-            return False
-        os.unlink(path)
-        return True
-    except (FloorError, OSError, TypeError, ValueError):
-        return False
-    finally:
-        os.close(lock_fd)
+    refusal = []
+    return _remove_exact_cloud_record(
+        state_dir, expected_record, detail_out=refusal,
+        confirmed_work_id=confirmed_work_id,
+    )
 
 
 def _atomic_update_cloud_record(path, expected_record, mutate, *, confirmed_work_id=""):
-    """Apply one shared-lock, fresh-read, conditional atomic update to a cloud record."""
-    path = os.fspath(path)
-    cloud_dir = os.path.dirname(path)
-    if not os.path.isdir(cloud_dir):
+    """Compatibility adapter: update via ``_merge_cloud_record`` and ``save_record`` only."""
+    state_dir, worker = _cloud_record_path_state(path, expected_record)
+    if not state_dir or not worker or not callable(mutate):
         return False
-    expected = expected_record if isinstance(expected_record, dict) else {}
-    lock_path = os.path.join(cloud_dir, ".cloud-records.lock")
-    try:
-        lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
-    except OSError:
-        return False
-    try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        fresh = _read_safe_json_obj(path, max_bytes=65536)
-        if not isinstance(fresh, dict):
-            return False
-        if not _same_cloud_record_identity(fresh, expected, confirmed_work_id=confirmed_work_id):
-            return False
+
+    def owned(fresh):
+        expected_wid = str((expected_record or {}).get("work_id") or "").strip()
+        fresh_wid = str(fresh.get("work_id") or "").strip()
+        proved_wid = str(confirmed_work_id or "").strip()
+        if not _same_cloud_record_identity(fresh, expected_record, confirmed_work_id=proved_wid):
+            return None
         updated = dict(fresh)
         if mutate(updated) is not True:
-            return False
-        _write_private(path, json.dumps(updated, sort_keys=True))
-        return True
-    except (FloorError, OSError, TypeError, ValueError):
-        return False
-    finally:
-        os.close(lock_fd)
+            return None
+        # A callback may change the confirmed empty-to-bound ID, never an unrelated ID.
+        updated_wid = str(updated.get("work_id") or "").strip()
+        if not expected_wid and updated_wid and updated_wid != proved_wid:
+            return None
+        if fresh_wid and not expected_wid and fresh_wid != proved_wid:
+            return None
+        delta = {key: value for key, value in updated.items() if fresh.get(key) != value}
+        for key in fresh.keys() - updated.keys():
+            delta[key] = _CLOUD_RECORD_REMOVE_FIELD
+        return delta
+
+    saved, _why = _merge_cloud_record(state_dir, expected_record, owned)
+    return saved
 
 
 def _merge_cloud_record_owned_fields(path, expected_record, changes, *, removed=(), confirmed_work_id=""):
-    """Merge only exact owned fields under the record lock, without restoring stale snapshots."""
+    """Compatibility adapter for exact owned fields through the one CAS writer."""
     if not isinstance(expected_record, dict) or not isinstance(changes, dict):
         return False
     changed = dict(changes)
@@ -10653,14 +10734,13 @@ def _merge_cloud_record_owned_fields(path, expected_record, changes, *, removed=
 
     def merge(fresh):
         for field in set(changed) | removed_fields:
-            if (
-                field == "work_id"
-                and not str(expected_record.get(field) or "").strip()
-                and str(fresh.get(field) or "").strip() == str(confirmed_work_id or "").strip()
-            ):
-                continue
             if fresh.get(field) != expected_record.get(field):
-                return False
+                if not (
+                    field == "work_id"
+                    and not str(expected_record.get(field) or "").strip()
+                    and str(fresh.get(field) or "").strip() == str(confirmed_work_id or "").strip()
+                ):
+                    return False
         for field in removed_fields:
             fresh.pop(field, None)
         fresh.update(changed)
@@ -10773,7 +10853,10 @@ def _close_cloud_record_from_result(state_dir, worker, *, work_id="", idempotenc
             changed = True
         return changed
 
-    return _atomic_update_cloud_record(rec_path, expected, close)
+    return _atomic_update_cloud_record(
+        rec_path, expected, close,
+        confirmed_work_id=wid if wid and disk_idem and disk_idem == idem else "",
+    )
 
 
 def reconcile_closed_cloud_records(state_dir, delivered_doc=None):

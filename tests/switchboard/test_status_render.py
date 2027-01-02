@@ -3,6 +3,7 @@ import contextlib
 import importlib.machinery
 import importlib.util
 import io
+import re
 import tempfile
 import types
 import unittest
@@ -266,12 +267,22 @@ class TestStatusRender(unittest.TestCase):
         cf_spec = importlib.util.spec_from_file_location("cloud_floor_close_test", REPO / "bin" / "cloud_floor.py")
         cf = importlib.util.module_from_spec(cf_spec)
         cf_spec.loader.exec_module(cf)
-        cf.D = {"parse_bounded": json.loads}
+        cw_spec = importlib.util.spec_from_file_location("cloud_worker_close_test", REPO / "bin" / "cloud_worker.py")
+        cw = importlib.util.module_from_spec(cw_spec)
+        cw_spec.loader.exec_module(cw)
+        cw.H["NAME_RE"] = re.compile(r"[a-z0-9][a-z0-9-]{0,63}", re.ASCII)
+        cf.D = {
+            "parse_bounded": json.loads, "valid_name": cw.valid_name,
+            "record_lock": cw.record_lock, "save_record": cw.save_record,
+            "remove_record": cw.remove_record, "RECORD_MAX": cw.RECORD_MAX,
+            "CloudError": cw.CloudError,
+        }
 
         with tempfile.TemporaryDirectory() as d:
             cloud = Path(d) / "cloud"
             cloud.mkdir()
-            (cloud / "ct-done-12.json").write_text(json.dumps({
+            cw.save_record(d, {
+                "worker": "ct-done-12", "url": "https://floor.example.internal", "runtime_id": "floor/ct-done-12",
                 "agent": "caretaker",
                 "mode": "orchestrator",
                 "repo": "acme-org/widget-service",
@@ -279,8 +290,9 @@ class TestStatusRender(unittest.TestCase):
                 "work_id": "wrk_done_12",
                 "exec_transport": "queue",
                 "hard_deadline": "2099-01-01T00:00:00Z",
-            }))
-            (cloud / "ct-still-live-17.json").write_text(json.dumps({
+            })
+            cw.save_record(d, {
+                "worker": "ct-still-live-17", "url": "https://floor.example.internal", "runtime_id": "floor/ct-still-live-17",
                 "agent": "caretaker",
                 "mode": "orchestrator",
                 "repo": "acme-org/widget-service",
@@ -288,9 +300,10 @@ class TestStatusRender(unittest.TestCase):
                 "work_id": "wrk_live_17",
                 "exec_transport": "queue",
                 "hard_deadline": "2099-01-01T00:00:00Z",
-            }))
+            })
             # Reused worker name whose new launch has no work_id yet must NOT be closed by an old run's receipt
-            (cloud / "ct-reused-name.json").write_text(json.dumps({
+            cw.save_record(d, {
+                "worker": "ct-reused-name", "url": "https://floor.example.internal", "runtime_id": "floor/ct-reused-name",
                 "agent": "caretaker",
                 "mode": "orchestrator",
                 "repo": "acme-org/widget-service",
@@ -299,9 +312,10 @@ class TestStatusRender(unittest.TestCase):
                 "exec_idempotency_key": "c-reused-new",
                 "exec_transport": "queue",
                 "hard_deadline": "2099-01-01T00:00:00Z",
-            }))
+            })
             # Record with empty work_id but matching exec_idempotency_key IS closed by reconcile
-            (cloud / "ct-idem-only.json").write_text(json.dumps({
+            cw.save_record(d, {
+                "worker": "ct-idem-only", "url": "https://floor.example.internal", "runtime_id": "floor/ct-idem-only",
                 "agent": "caretaker",
                 "mode": "orchestrator",
                 "repo": "acme-org/widget-service",
@@ -310,7 +324,7 @@ class TestStatusRender(unittest.TestCase):
                 "exec_idempotency_key": "c-idem-only-1",
                 "exec_transport": "queue",
                 "hard_deadline": "2099-01-01T00:00:00Z",
-            }))
+            })
             (Path(d) / "exec-delivered-results.json").write_text(json.dumps({
                 "delivered": {
                     "res_done_12": {

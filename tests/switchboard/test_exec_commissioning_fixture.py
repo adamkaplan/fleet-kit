@@ -33,8 +33,33 @@ from support.core import Base, sb
 from fleetkit.exec_client import ExecHttpClient, SubmissionStore, TransportError
 from fleetkit.exec_client.codec import LOOKUP_SCHEMA, canonical_spec_sha256, validate_lookup_response, validate_workspec
 from fleetkit.exec_client.kernel import decide_commission_check
+from fleetkit.exec_client.lifecycle import artifact_result_prefix
 
 REPO_NAME = "acme-org/widget-service"
+
+
+def _saved_result_files(results_dir, result_id):
+    """Find one result's post-#2679 files, with an optional 16-hex identity suffix."""
+    root = Path(results_dir)
+    if not root.is_dir():
+        return []
+    prefix = artifact_result_prefix(str(result_id or ""))
+    found = []
+    for path in root.iterdir():
+        if not path.is_file() or not path.name.startswith(prefix):
+            continue
+        bare = path.name[:-19] if len(path.name) >= 19 and path.name[-19:-16] == "--" and all(c in "0123456789abcdef" for c in path.name[-16:]) else path.name
+        if bare.startswith(prefix):
+            found.append(path)
+    return found
+
+
+def _saved_bytes_with_sha(paths, expected):
+    return any(
+        path.read_bytes() == expected
+        and hashlib.sha256(path.read_bytes()).hexdigest() == hashlib.sha256(expected).hexdigest()
+        for path in paths
+    )
 
 
 def _blocked_network(*_args, **_kwargs):
@@ -2295,11 +2320,11 @@ class TestExecCommissioningFixture(Base):
                 m = _re.search(rb"<MessageText>([^<]+)</MessageText>", body or b"")
                 env_obj = json.loads(base64.b64decode(m.group(1)).decode("utf-8"))
                 ack_posts.append(env_obj)
-                art_files = list(results_dir.glob("*report.txt*")) if results_dir.is_dir() else []
+                art_files = _saved_result_files(results_dir, rid)
                 saved_before_first_ack.append({
                     "receipt_store_exists": (self.state / "exec-receipts.json").is_file(),
                     "journal_exists": journal_path.is_file(),
-                    "artifact_exists": bool(art_files) and art_files[0].read_bytes() == artifact_bytes,
+                    "artifact_exists": _saved_bytes_with_sha(art_files, artifact_bytes),
                 })
                 return 201, b""
             raise AssertionError(f"unexpected HTTP {method} {url}")
@@ -3473,8 +3498,9 @@ class TestExecCommissioningFixture(Base):
             "concurrent_marker": "preserved",
         }
         record_path.write_text(json.dumps(original), encoding="utf-8")
+        record_path.chmod(0o600)
         stderr = io.StringIO()
-        with mock.patch.object(self.cf, "_write_private", side_effect=OSError("injected atomic save failure")), \
+        with mock.patch.object(self.cw, "_write_private", side_effect=OSError("injected record save failure")), \
              contextlib.redirect_stderr(stderr):
             self.assertFalse(self.cf._mark_objective_check_acknowledged(
                 state, "wrk_exact", result_id="res-objective", seq=7, outcome="missed"
@@ -3493,6 +3519,7 @@ class TestExecCommissioningFixture(Base):
         concurrent_path = state / "cloud" / "w-objective-concurrent.json"
         concurrent = dict(original, worker="w-objective-concurrent", work_id="wrk_concurrent")
         concurrent_path.write_text(json.dumps(concurrent), encoding="utf-8")
+        concurrent_path.chmod(0o600)
         barrier = threading.Barrier(3)
         results = []
 
@@ -4294,8 +4321,8 @@ class TestExecCommissioningFixture(Base):
                 msg = json.loads(base64.b64decode(m.group(1)).decode("utf-8"))
                 if int(msg.get("seq") or 0) == 2:
                     # Verify seq 2 report file ALREADY exists on disk with exact bytes BEFORE ACK is sent!
-                    saved_files = list((st / "exec-results").glob(f"{rcpt2['result_id']}*"))
-                    seq2_saved_before_ack.append(any(path.read_bytes() == rep2 for path in saved_files))
+                    saved_files = _saved_result_files(st / "exec-results", rcpt2["result_id"])
+                    seq2_saved_before_ack.append(_saved_bytes_with_sha(saved_files, rep2))
                 if "seq" in msg:
                     cur_doc["last_acked_seq"] = max(cur_doc["last_acked_seq"], int(msg["seq"]))
                 return 201, b""
@@ -5014,6 +5041,58 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
         self.assertFalse(j_max3["delivered"][rcpt_verify_fail["result_id"]]["objective_issue_comment_pending"])
         self.assertFalse(j_max3["delivered"][rcpt_verify_fail["result_id"]]["objective_issue_comment_posted"])
 
+    def test_confirmed_work_id_lag_binds_once_and_missing_binding_creates_one_duty(self):
+        """An admitted remote ID is persisted once through exact record/cache/store binding."""
+        st = Path(self._td.name) / "confirmed-work-id-lag"
+        (st / "cloud").mkdir(parents=True)
+        idem = "c-bind-lag-0000001"
+        wid = "wrk_bind_lag_00000000001"
+        spec_sha = "c" * 64
+        domain = "direct:7:owner-1:8:caller-1:%d:%s" % (len(idem), idem)
+        rec = {
+            "worker": "w-bind-lag", "url": "https://floor.example.internal",
+            "runtime_id": "floor/w-bind-lag", "backend": "floor", "mode": "orchestrator",
+            "agent": "caretaker", "exec_role": "caretaker", "exec_transport": "queue",
+            "exec_owner": "owner-1", "exec_supervisor_id": "sup-bind", "exec_environment": "production",
+            "work_id": "", "exec_idempotency_key": idem, "exec_domain_key": domain,
+            "exec_spec_sha256": spec_sha,
+        }
+        self.cw.save_record(st, dict(rec))
+        (st / "exec-spec-cache.json").write_text(json.dumps({"specs": {domain: {
+            "spec_sha256": spec_sha, "work_id": "",
+            "launch_meta": {"worker": "w-bind-lag", "idempotency_key": idem, "exec_role": "caretaker"},
+        }}}), encoding="utf-8")
+        (st / "exec-submissions.json").write_text(json.dumps({"entries": {domain: {
+            "state": "admitted", "spec_sha256": spec_sha, "work_id": "", "idempotency_key": "",
+            "owner": "owner-1", "supervisor_id": "sup-bind", "worker": "w-bind-lag",
+        }}}), encoding="utf-8")
+        observation = {"lookup_status": "admitted", "status": "admitted", "work_id": wid, "error_code": ""}
+        transport = types.SimpleNamespace(lookup_by_idempotency_key=lambda _key: None)
+        with mock.patch.object(self.cf, "_observe_pending_exec_admission", return_value=observation) as observe:
+            self.assertEqual(self.cf.confirm_caretaker_work_id(st, dict(rec), exec_transport=transport), wid)
+            bound = self.cw.load_record(st, "w-bind-lag")
+            first_bytes = (st / "cloud" / "w-bind-lag.json").read_bytes()
+            self.assertEqual(bound["work_id"], wid)
+            self.assertEqual(observe.call_count, 1)
+            self.assertEqual(self.cf.confirm_caretaker_work_id(st, bound, exec_transport=transport), wid)
+            self.assertEqual(observe.call_count, 1)
+            self.assertEqual((st / "cloud" / "w-bind-lag.json").read_bytes(), first_bytes)
+
+        missing = dict(rec, worker="w-bind-missing", runtime_id="floor/w-bind-missing")
+        missing.pop("exec_domain_key")
+        self.cw.save_record(st, missing)
+        missing_path = st / "cloud" / "w-bind-missing.json"
+        missing_before = missing_path.read_bytes()
+        with mock.patch.object(self.cf, "_observe_pending_exec_admission", return_value=observation) as observe:
+            self.assertEqual(self.cf.confirm_caretaker_work_id(st, dict(missing), exec_transport=transport), "")
+            self.assertEqual(self.cf.confirm_caretaker_work_id(st, dict(missing), exec_transport=transport), "")
+            self.assertEqual(observe.call_count, 2)
+        self.assertEqual(missing_path.read_bytes(), missing_before)
+        duties = json.loads((st / "exec-admission-recovery-duties.json").read_text(encoding="utf-8"))["duties"]
+        missing_duties = [duty for duty in duties.values() if duty["worker"] == "w-bind-missing"]
+        self.assertEqual(len(missing_duties), 1)
+        self.assertEqual(missing_duties[0]["error_code"], "incomplete_admission_binding")
+
     def test_s6b_mandate_reconcile_uses_engine_intents_env_for_repo_with_queue_unset(self):
         """Regression (S6b / #614):
         1) With CW_FLOOR_EXEC_QUEUE and CW_FLOOR_REQUIRE_MANDATE UNSET (Mac production settings),
@@ -5108,6 +5187,7 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
 
         lk_path = blob_lookup_path_for_key(idem)
         queue_posts = []
+        lookup_gets = []
         def _fake_http(method, url, *, body=None, headers=None, **_kw):
             if method == "GET" and "/work/cursors/" in url:
                 return 200, json.dumps({
@@ -5118,6 +5198,7 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
             if method == "GET" and "comp=list" in url:
                 return 200, b'<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs /><NextMarker /></EnumerationResults>'
             if method == "GET" and lk_path in url:
+                lookup_gets.append(url)
                 return 200, json.dumps({
                     "schema": "workspec.lookup.v1", "idempotency_key": idem, "work_id": wid,
                     "lookup_status": "admitted", "state": "running", "lookup_seq": 1,
@@ -5153,10 +5234,14 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
             with mock.patch.object(_fa, "build_exec_transport", side_effect=_make_tr), \
                  mock.patch.object(self.cf.subprocess, "run", side_effect=_multi_acct_gh):
                 res = runner.tick(engine=_EngWithIntents(), env=env_mac)
+                saved_after_bind = (st / "cloud" / "w-s6b.json").read_bytes()
+                runner.tick(engine=_EngWithIntents(), env=env_mac)
+                self.assertEqual((st / "cloud" / "w-s6b.json").read_bytes(), saved_after_bind)
         finally:
             runner.close()
 
         self.assertTrue(res["enabled"])
+        self.assertEqual(len(lookup_gets), 1)
         self.assertEqual(len(res["mandate_reconciled"]), 1)
         self.assertTrue(res["mandate_reconciled"][0]["issue_cancel"])
         self.assertEqual(len(queue_posts), 1)

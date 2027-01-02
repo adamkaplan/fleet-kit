@@ -7940,7 +7940,12 @@
               ],
               "allowed_landing_destinations": [
                 "refs/heads/main"
-              ]
+              ],
+              "plan_rev": "plan-r2",
+              "mandate_repo": "acme-org/project-repo",
+              "mandate_issue": 42,
+              "source_body_sha256": "body-sha-1",
+              "snapshot_sha256": ""
             }
           }
         ],
@@ -7960,6 +7965,10 @@
         "requested_brief_bytes": 512,
         "requested_deleg_depth": 0,
         "requested_deleg_children": 0,
+        "requested_source_repo": "acme-org/project-repo",
+        "requested_source_issue": 42,
+        "requested_source_body_sha256": "body-sha-1",
+        "requested_snapshot_sha256": "",
         "base": {
           "authenticated_principal_id": "owner-1",
           "approver_id": "owner-1",

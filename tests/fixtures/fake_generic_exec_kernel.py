@@ -7,7 +7,6 @@ production code (`fleetkit/exec_client/kernel.py`) NEVER falls back to this fixt
 import json
 import re
 import sys
-from pathlib import Path
 
 _SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 _EFFECT_RANK = {"read_only": 0, "artifact_only": 1, "workspace_write": 2, "land_gated": 3}
@@ -22,20 +21,6 @@ _VALID_PARENT = frozenset({"admitted", "running", "cancelling", "indeterminate",
 _VALID_SUB_STATE = frozenset({"not_submitted", "transport_queued", "admitted", "indeterminate", "rejected"})
 _VALID_CLASS = frozenset({"consumed_with_output", "consumed_valid_noop", "failed_after_consumption", "failed_execution", "unknown_outcome"})
 _VALID_DISP = frozenset({"accepted", "relaunch_requested", "escalated", "retired"})
-
-_VECTOR_PATH = Path(__file__).resolve().parents[2] / "fsm" / "generic-exec-kernel" / "vectors.json"
-try:
-    _VECTORS = json.loads(_VECTOR_PATH.read_text(encoding="utf-8"))["vectors"]
-except (OSError, ValueError, KeyError):
-    _VECTORS = []
-
-
-def _vector_result(method, params):
-    """Exact checked-in golden-vector oracle for newly joined Lean methods."""
-    for vector in _VECTORS:
-        if vector.get("method") == method and vector.get("params") == params:
-            return dict(vector["expected"])
-    return None
 
 
 def _lp(s):
@@ -206,11 +191,6 @@ def _handle_admission_step(p):
     if ev == "durable_rejected":
         code = str(p.get("error_code") or "") or "unknown_field"
         if st in ("not_submitted", "transport_queued", "indeterminate"):
-            return {"next_state": "rejected", "action": "reject", "error_code": code, "work_id": "", "allow_new_execution": False}
-        return {"next_state": st, "action": "reject", "error_code": "invalid_state_transition", "work_id": wid, "allow_new_execution": False}
-    if ev == "local_pre_send_rejected":
-        code = str(p.get("error_code") or "") or "commissioning_refused"
-        if st == "not_submitted":
             return {"next_state": "rejected", "action": "reject", "error_code": code, "work_id": "", "allow_new_execution": False}
         return {"next_state": st, "action": "reject", "error_code": "invalid_state_transition", "work_id": wid, "allow_new_execution": False}
     if ev == "retryable_rejected":
@@ -442,270 +422,6 @@ def _handle_observe_state(p):
     return {"status_word": "unknown", "is_terminal": False}
 
 
-def _handle_commission(p):
-    exact = _vector_result("exec.commission_check", p)
-    if exact is not None:
-        return exact
-
-    required = (
-        "authenticated_principal_id", "approver_id", "author_id", "assessor_id", "approval_id",
-        "assessment_id", "approved_assessment_id", "requested_deliverable_rev",
-        "approved_deliverable_rev", "assessed_deliverable_rev", "requested_plan_rev",
-        "approved_plan_rev", "assessed_plan_rev", "requested_criteria_rev",
-        "approved_criteria_rev", "assessed_criteria_rev",
-    )
-    if any(not str(p.get(key) or "") for key in required):
-        return {"eligible": False, "error_code": "missing_required_field"}
-    checks = (
-        (p["approver_id"] != p["authenticated_principal_id"], "approver_principal_mismatch"),
-        (p["author_id"] == p["approver_id"], "author_approver_conflict"),
-        (p["assessor_id"] in (p["author_id"], p["approver_id"]), "assessor_not_independent"),
-        (bool(p["approval_revoked"]), "approval_revoked"),
-        (int(p["approval_expires_epoch_s"]) <= int(p["now_epoch_s"]), "approval_stale"),
-        (p["assessment_verdict"] != "pass", "assessment_not_passed"),
-        (p["approved_assessment_id"] != p["assessment_id"], "assessment_binding_mismatch"),
-        (p["requested_deliverable_rev"] != p["approved_deliverable_rev"] or p["requested_deliverable_rev"] != p["assessed_deliverable_rev"], "deliverable_revision_mismatch"),
-        (p["requested_plan_rev"] != p["approved_plan_rev"] or p["requested_plan_rev"] != p["assessed_plan_rev"], "plan_revision_mismatch"),
-        (p["requested_criteria_rev"] != p["approved_criteria_rev"] or p["requested_criteria_rev"] != p["assessed_criteria_rev"], "criteria_revision_mismatch"),
-        (bool(p["delegation_enabled"]) and not bool(p["delegation_supported"]), "unsupported_delegation"),
-    )
-    for bad, code in checks:
-        if bad:
-            return {"eligible": False, "error_code": code}
-    writes = p["repo_access"] == "write" or p["effect_class"] in ("workspace_write", "land_gated")
-    gated = p["landing_policy"] in ("main_gated", "branch_gated")
-    if writes and not gated:
-        return {"eligible": False, "error_code": "workspace_only_coding_refused"}
-    if gated and not p["selected_landing_destination"]:
-        return {"eligible": False, "error_code": "missing_landing_destination"}
-    if writes and not p["selected_branch"]:
-        return {"eligible": False, "error_code": "missing_branch"}
-    if p["deliverable_kind"] == "report":
-        ok = (
-            p["effect_class"] in ("read_only", "artifact_only") and p["repo_access"] == "read"
-            and p["landing_policy"] == "none" and not p["selected_branch"]
-            and not p["selected_landing_destination"] and p["proof_requirement"] == "turn_evidence"
-        )
-        return {"eligible": ok, "error_code": "" if ok else "contradictory_proof"}
-    if not p["repo_landing_available"]:
-        return {"eligible": False, "error_code": "required_landed_code_unavailable"}
-    ok = (
-        p["effect_class"] == "land_gated" and p["repo_access"] == "write" and gated
-        and p["selected_branch"] and p["selected_landing_destination"]
-        and p["proof_requirement"] == "landed_commit"
-    )
-    return {"eligible": bool(ok), "error_code": "" if ok else "contradictory_proof"}
-
-
-def _handle_mandate_commission(p):
-    exact = _vector_result("exec.mandate_commission_check", p)
-    if exact is not None:
-        return exact
-
-    def refused(code):
-        return {"eligible": False, "mandate_id": "", "grant_version": 0, "error_code": code}
-
-    mid, ver = p["mandate_id"], int(p["grant_version"])
-    if p["lookup"] == "unreadable":
-        return refused("mandate_unreadable")
-    if p["lookup"] == "absent":
-        return refused("mandate_absent")
-    for event in p["events"]:
-        if event.get("kind") == "withdrawn" and event.get("mandate_id") == mid and int(event.get("grant_version") or 0) == ver:
-            return refused("mandate_withdrawn")
-    issued = [event.get("record") for event in p["events"]
-              if event.get("kind") == "issued" and event.get("record", {}).get("mandate_id") == mid
-              and int(event.get("record", {}).get("grant_version") or 0) == ver]
-    if not issued:
-        return refused("mandate_absent")
-    rec = issued[0]
-    if any(event.get("kind") == "issued" and event.get("record", {}).get("mandate_id") == mid
-           and int(event.get("record", {}).get("grant_version") or 0) > ver for event in p["events"]):
-        return refused("mandate_superseded")
-    ceiling = rec.get("ceiling") or {}
-    if int(ceiling.get("deadline_epoch_s") or 0) <= int(p["base"]["now_epoch_s"]):
-        return refused("mandate_expired")
-    if p.get("action_held"):
-        return refused("action_held")
-    if not p["base"]["approver_id"] or not p["commissioner_id"] or not p["mode_chooser_id"]:
-        return refused("missing_actor_id")
-    if p["base"]["approver_id"] != rec["granted_approve_actor"]:
-        return refused("unauthorized_approver")
-    if p["commissioner_id"] != rec["granted_commission_actor"]:
-        return refused("unauthorized_commissioner")
-    if p["mode_chooser_id"] != rec["granted_choose_mode_actor"]:
-        return refused("unauthorized_mode_chooser")
-    if p["base"]["approval_id"] != f"{mid}:{ver}":
-        return refused("approval_id_mismatch")
-    if not p["requested_goal_rev"] or p["requested_goal_rev"] != rec["goal_rev"]:
-        return refused("goal_revision_mismatch")
-    if not all((rec.get("mandate_repo"), int(rec.get("mandate_issue") or 0), rec.get("source_body_sha256"),
-                p.get("requested_source_repo"), int(p.get("requested_source_issue") or 0), p.get("requested_source_body_sha256"))) or not (
-        p["requested_source_repo"] == rec["mandate_repo"]
-        and int(p["requested_source_issue"]) == int(rec["mandate_issue"])
-        and p["requested_source_body_sha256"] == rec["source_body_sha256"]
-        and p.get("requested_snapshot_sha256", "") == rec.get("snapshot_sha256", "")
-    ):
-        return refused("mandate_source_binding_mismatch")
-    if p["base"]["deliverable_kind"] != rec["deliverable_kind"]:
-        return refused("deliverable_kind_mismatch")
-    if (p["base"]["approved_plan_rev"] != rec.get("plan_rev", "")
-            or p["base"]["approved_criteria_rev"] != rec["criteria_rev"]
-            or p["base"]["approved_deliverable_rev"] != rec["delivery_rev"]):
-        return refused("mandate_revision_mismatch")
-    if p["base"]["deliverable_kind"] == "required_landed_code" and p["base"]["landing_policy"] != ceiling.get("landing_policy"):
-        return refused("landing_policy_mismatch")
-    if p["base"].get("delegation_enabled") and not p["base"].get("delegation_supported"):
-        return refused("unsupported_delegation")
-
-    exceeds = (
-        p["requested_tenant_id"] != rec["tenant_id"] or p["requested_environment"] != rec["environment"]
-        or _EFFECT_RANK[p["base"]["effect_class"]] > _EFFECT_RANK[ceiling["effect_class"]]
-        or _REPO_RANK[p["base"]["repo_access"]] > _REPO_RANK[ceiling["repo_access"]]
-        or _LAND_RANK[p["base"]["landing_policy"]] > _LAND_RANK[ceiling["landing_policy"]]
-        or _PREVIEW_RANK[p.get("requested_preview_access", "none")] > _PREVIEW_RANK[ceiling["preview_access"]]
-        or _EGRESS_RANK[p.get("requested_egress_profile", p["base"].get("egress_profile", "read_only"))] > _EGRESS_RANK[ceiling["egress_profile"]]
-        or _GH_API_RANK[p.get("requested_github_api_access", "none")] > _GH_API_RANK[ceiling.get("github_api_access", "none")]
-        or _PROOF_RANK[ceiling["min_proof_requirement"]] > _PROOF_RANK[p["base"]["proof_requirement"]]
-        or p["requested_repo"] not in rec.get("allowed_repos", [])
-        or p["requested_source_ref"] not in rec.get("allowed_source_refs", [])
-        or (p["base"]["landing_policy"] != "none" and p["base"]["selected_landing_destination"] not in rec.get("allowed_landing_destinations", []))
-        or int(p["requested_deadline_epoch_s"]) > int(ceiling["deadline_epoch_s"])
-        or int(p["requested_timeout_seconds"]) > int(ceiling["remaining_timeout_seconds"])
-        or int(p["requested_seats"]) > int(ceiling["remaining_seats"])
-        or int(p["requested_brief_bytes"]) > int(ceiling["max_brief_bytes"])
-    )
-    if p["base"].get("delegation_enabled"):
-        requested_child = p.get("child_ceiling") or {}
-        granted_child = rec.get("child_ceiling") or {}
-        child_dest = requested_child.get("allowed_landing_destinations") or requested_child.get("landing_destinations") or []
-        granted_dest = granted_child.get("allowed_landing_destinations") or granted_child.get("landing_destinations") or []
-        if not granted_child:
-            return refused("child_ceiling_missing")
-        if not requested_child:
-            return refused("child_ceiling_request_missing")
-        for requested_key, granted_key, table, code in (
-            ("effect_class", "effect_class", _EFFECT_RANK, "child_ceiling_effect_exceeded"),
-            ("repo_access", "repo_access", _REPO_RANK, "child_ceiling_repo_exceeded"),
-            ("landing_policy", "landing_policy", _LAND_RANK, "child_ceiling_landing_exceeded"),
-        ):
-            if table.get(requested_child.get(requested_key), 99) > table.get(granted_child.get(granted_key), -1):
-                return refused(code)
-        if any(dest not in granted_dest for dest in child_dest):
-            return refused("child_ceiling_destination_exceeded")
-        for key, table, code in (
-            ("preview_access", _PREVIEW_RANK, "child_ceiling_preview_exceeded"),
-            ("egress_profile", _EGRESS_RANK, "child_ceiling_egress_exceeded"),
-            ("github_api_access", _GH_API_RANK, "child_ceiling_github_exceeded"),
-        ):
-            if table.get(requested_child.get(key, "none"), 99) > table.get(granted_child.get(key, "none"), -1):
-                return refused(code)
-        exceeds = exceeds or not ceiling.get("delegation_allowed") or (
-            int(p.get("requested_deleg_depth") or 0) > int(ceiling.get("remaining_depth") or 0)
-            or int(p.get("requested_deleg_children") or 0) > int(ceiling.get("remaining_children") or 0)
-            or not p.get("has_child_ceiling", bool(p.get("child_ceiling"))) or not rec.get("has_child_ceiling", bool(rec.get("child_ceiling")))
-            or _EFFECT_RANK.get(requested_child.get("effect_class"), 99) > _EFFECT_RANK.get(granted_child.get("effect_class"), -1)
-            or _REPO_RANK.get(requested_child.get("repo_access"), 99) > _REPO_RANK.get(granted_child.get("repo_access"), -1)
-            or _LAND_RANK.get(requested_child.get("landing_policy"), 99) > _LAND_RANK.get(granted_child.get("landing_policy"), -1)
-            or _PREVIEW_RANK.get(requested_child.get("preview_access"), 99) > _PREVIEW_RANK.get(granted_child.get("preview_access"), -1)
-            or _EGRESS_RANK.get(requested_child.get("egress_profile"), 99) > _EGRESS_RANK.get(granted_child.get("egress_profile"), -1)
-            or _GH_API_RANK.get(requested_child.get("github_api_access", "none"), 99) > _GH_API_RANK.get(granted_child.get("github_api_access", "none"), -1)
-            or any(dest not in granted_dest for dest in child_dest)
-        )
-    if exceeds:
-        return refused("mandate_ceiling_exceeded")
-    base = _handle_commission(p["base"])
-    if not base["eligible"]:
-        return refused(base["error_code"])
-    return {"eligible": True, "mandate_id": mid, "grant_version": ver, "error_code": ""}
-
-
-def _handle_mandate_running_action(p):
-    exact = _vector_result("exec.mandate_running_action", p)
-    if exact is not None:
-        return exact
-    if p["lookup"] == "unreadable":
-        return {"issue_cancel": False, "allow_new_children": False, "allow_landing": True}
-    blocked = {"issue_cancel": True, "allow_new_children": False, "allow_landing": False}
-    if p["lookup"] != "present":
-        return blocked
-    mid, ver = p["mandate_id"], int(p["grant_version"])
-    for event in p["events"]:
-        if event.get("kind") == "withdrawn" and event.get("mandate_id") == mid and int(event.get("grant_version") or 0) == ver:
-            return blocked
-    records = [event["record"] for event in p["events"] if event.get("kind") == "issued" and event["record"]["mandate_id"] == mid]
-    record = next((r for r in records if int(r["grant_version"]) == ver), None)
-    if record is None or any(int(r["grant_version"]) > ver for r in records):
-        return blocked
-    if int(record["ceiling"]["deadline_epoch_s"]) <= int(p["now_epoch_s"]):
-        return blocked
-    return {"issue_cancel": False, "allow_new_children": True, "allow_landing": True}
-
-
-def _handle_owed_duty(p):
-    exact = _vector_result("exec.owed_duty_step", p)
-    if exact is not None:
-        return exact
-    owed, closed = bool(p["has_owed_item"]), bool(p["issue_closed"])
-    elapsed = int(p["now"]) >= int(p["first_failed_at"]) + int(p["grace_seconds"])
-    if owed or closed:
-        return {"action": "surface_human" if elapsed else "wait",
-                "reason": "owed_item_undeliverable" if elapsed else "grace_period",
-                "since": int(p["first_failed_at"])}
-    if p["registered"] and not p["retired"]:
-        return {"action": "none", "reason": "quiet_post_open_wait", "since": 0}
-    return {"action": "surface_human" if elapsed else "wait",
-            "reason": "retired_or_unregistered_waiter" if elapsed else "grace_period",
-            "since": int(p["first_failed_at"])}
-
-
-def _handle_bounded_wait(p):
-    exact = _vector_result("exec.bounded_wait_step", p)
-    if exact is not None:
-        return exact
-    anchor = int(p["last_check_wake_at"]) if int(p["last_check_wake_at"]) > 0 else int(p["subscribed_at"])
-    if int(p["period_seconds"]) > 0 and int(p["now"]) >= anchor + int(p["period_seconds"]):
-        return {"action": "emit_periodic_check", "next_check_at": int(p["now"]) + int(p["period_seconds"])}
-    return {"action": "silent", "next_check_at": anchor + int(p["period_seconds"])}
-
-
-def _handle_caretaker_health(p):
-    exact = _vector_result("exec.caretaker_health_step", p)
-    if exact is not None:
-        return exact
-    if p["retired_on_order"]:
-        return {"action": "none", "reason": "retired_on_order"}
-    if not p["read_ok"]:
-        expired = int(p["read_failed_since"]) > 0 and int(p["now"]) >= int(p["read_failed_since"]) + int(p["read_grace_seconds"])
-        return {"action": "surface_unknown" if expired else "none",
-                "reason": "read_failed_past_grace" if expired else "read_failed_within_grace"}
-    deadline = int(p["grant_deadline"]) > 0 and int(p["now"]) >= int(p["grant_deadline"])
-    timed = p["error_code"] in (
-        "deadline_exceeded", "work_deadline_exceeded", "grant_expired", "grant_exhausted",
-        "budget_exhausted", "max_children_exceeded", "max_children", "time_over",
-    ) or deadline
-    state = p["state"]
-    if state == "done":
-        return {"action": "none", "reason": "caretaker_done"}
-    if state == "retired":
-        return {"action": "none", "reason": "retired_on_order"}
-    if state == "expired":
-        return {"action": "surface_time_over", "reason": "caretaker_expired"}
-    if state in ("failed", "cancelled", "stopped", "lost"):
-        return {"action": "surface_time_over" if timed else "surface_dead",
-                "reason": "caretaker_time_or_limit_over" if timed else "caretaker_dead"}
-    if state == "backoff":
-        if deadline:
-            return {"action": "surface_time_over", "reason": "caretaker_deadline_passed"}
-        expired = int(p["backoff_since"]) > 0 and int(p["now"]) >= int(p["backoff_since"]) + int(p["backoff_grace_seconds"])
-        return {"action": "surface_backoff" if expired else "none",
-                "reason": "caretaker_backoff_past_grace" if expired else "caretaker_backoff_within_grace"}
-    if state in ("running", "sleeping", "queued", "starting", "waiting", "active", "idle", "blocked"):
-        return {"action": "surface_time_over" if deadline else "none",
-                "reason": "caretaker_deadline_passed" if deadline else "caretaker_active"}
-    return {"action": "surface_unknown", "reason": "caretaker_unknown_state"}
-
-
 def _handle_poll_obligation(p):
     """Closed-shape fake for the compiled poll decision, not a finite fact-set table."""
     bool_fields = {
@@ -769,7 +485,6 @@ def _handle_format_summary(p):
 _HANDLERS = {
     "exec.admit": _handle_admit,
     "exec.admission_step": _handle_admission_step,
-    "exec.commission_check": _handle_commission,
     "exec.evaluate_completion": _handle_completion,
     "exec.delivery_ack": _handle_delivery_ack,
     "exec.supervisor_register": _handle_supervisor_register,
@@ -778,11 +493,6 @@ _HANDLERS = {
     "exec.poll_obligation": _handle_poll_obligation,
     "exec.artifact_read_auth": _handle_artifact_read_auth,
     "exec.format_summary": _handle_format_summary,
-    "exec.mandate_commission_check": _handle_mandate_commission,
-    "exec.mandate_running_action": _handle_mandate_running_action,
-    "exec.owed_duty_step": _handle_owed_duty,
-    "exec.bounded_wait_step": _handle_bounded_wait,
-    "exec.caretaker_health_step": _handle_caretaker_health,
 }
 
 
