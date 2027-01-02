@@ -130,10 +130,10 @@ func validateCaretakerResult(value any) error {
 				return errors.New("invalid caretaker replacement spawn")
 			}
 		} else if v.Decision == "replayed" {
-			if v.Generation < 1 || v.Count < 1 || v.RegistrationID == "" || v.ErrorCode != "" {
+			if v.Generation < 1 || v.Count < 1 || v.RegistrationID == "" || v.SourceEvent != "" || v.Tenant != "" || v.Environment != "" || v.Repo != "" || v.CharterKey != "" || v.ErrorCode != "" {
 				return errors.New("invalid caretaker replacement replay")
 			}
-		} else if v.Decision != "refused" || v.Generation != 0 || v.Count != 0 || v.RegistrationID != "" || v.ErrorCode == "" {
+		} else if v.Decision != "refused" || v.Generation != 0 || v.Count != 0 || v.RegistrationID != "" || v.SourceEvent != "" || v.Tenant != "" || v.Environment != "" || v.Repo != "" || v.CharterKey != "" || v.ErrorCode == "" {
 			return errors.New("invalid caretaker replacement refusal")
 		}
 	case CaretakerFenceResult:
@@ -316,7 +316,7 @@ type CaretakerProgressParams struct {
 	RequestedPlanDigest string                          `json:"requested_plan_digest"`
 	OperationID         string                          `json:"operation_id"`
 	WorkID              string                          `json:"work_id"`
-	SavedProgress       journal.SavedCaretakerProgress  `json:"saved_progress"`
+	SavedProgress       *journal.SavedCaretakerProgress `json:"saved_progress"`
 	RequestKey          string                          `json:"request_key"`
 }
 
