@@ -4505,7 +4505,7 @@ def extract_exact_plan_revisions(issue_body, *, comments=None):
     return revs
 
 
-def reconcile_mandate_running_work(record, *, lookup, events, mandate_id, grant_version, now_epoch_s, transport, save_record=None, bind_work_id=None, repeat_cancel_lookup=True):
+def reconcile_mandate_running_work(record, *, lookup, events, mandate_id, grant_version, now_epoch_s, transport, save_record=None, bind_work_id=None):
     """Evaluate running work against compiled Lean `exec.mandate_running_action` and drive
     Floor cancel retries via the existing `cancel_http_work` / `reconcile_cancel_http_work`
     loop until Floor confirms terminal state. Zero policy logic in Python; zero new store."""
@@ -4524,8 +4524,6 @@ def reconcile_mandate_running_work(record, *, lookup, events, mandate_id, grant_
         return {"action": action, "cancel_decision": None, "confirmed": False}
 
     prior_cancel = str(record.get("exec_cancel_state") or "active")
-    if prior_cancel == "cancel_unknown" and not repeat_cancel_lookup:
-        return {"action": action, "cancel_decision": None, "confirmed": False}
     idem_key = str(record.get("exec_idempotency_key") or "")
     original_wid = str(record.get("work_id") or "").strip()
     wid = original_wid
@@ -4597,6 +4595,12 @@ def reconcile_mandate_running_work(record, *, lookup, events, mandate_id, grant_
         elif prior_cancel in ("cancel_unknown", "cancelling"):
             res = reconcile_cancel_http_work(transport=transport, idempotency_key=idem_key, work_id=wid, prior_state=prior_cancel)
             dec = res["decision"]
+            if str(dec.get("next_state") or "") == "active":
+                # A point read still showing the job running did not observe the
+                # prior cancel. Retry the same cancel in this pass, and let the
+                # authoritative cancel result determine the persisted state.
+                res = cancel_http_work(transport=transport, work_id=wid, idempotency_key=idem_key, prior_state=prior_cancel)
+                dec = res["decision"]
         elif exact_lookup is not None and str(exact_lookup.get("state") or "") in ("cancelled", "done", "failed"):
             res = reconcile_cancel_http_work(transport=transport, idempotency_key=idem_key, work_id=wid, prior_state="cancel_unknown")
             dec = res["decision"]
@@ -10837,7 +10841,6 @@ class ExecSupervisorRunner:
                     transport=exec_transport,
                     save_record=save_mandate_fields,
                     bind_work_id=bind_mandate_work_id,
-                    repeat_cancel_lookup=False,
                 )
                 self._mandate_cancel_alerted.discard((str(rec.get("worker") or ""), mid, ver))
                 results.append({"worker": rec.get("worker"), "mandate_id": mid, "grant_version": ver, "confirmed": out["confirmed"], "issue_cancel": out["action"]["issue_cancel"]})

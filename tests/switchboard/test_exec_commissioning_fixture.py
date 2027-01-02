@@ -5375,6 +5375,104 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
                 self.assertEqual((bad_path / "cloud" / (worker + ".json")).read_bytes(), record_before)
                 self.assertEqual(bad_store.read_bytes(), store_before)
 
+    def test_s6b_runner_retries_cancel_when_unknown_lookup_still_reports_running(self):
+        """A lost/failed cancel reply remains pollable, then retries and closes via runner.tick."""
+        import fleetkit.exec_client.floor_adapter as _fa
+        from fleetkit.exec_client.codec import blob_lookup_path_for_key
+        from fleetkit.exec_client.queue_transport import ExecQueueBlobTransport
+
+        st = Path(self._td.name) / "s6b-cancel-retry-runner"
+        (st / "cloud").mkdir(parents=True)
+        worker = "w-s6b-retry"
+        idem = "c-s6b-retry-000001"
+        wid = "wrk_s6b_retry_0000000001"
+        self.cw.save_record(st, {
+            "worker": worker, "backend": "floor", "exec_transport": "queue",
+            "exec_owner": "owner-1", "exec_supervisor_id": "sup-s6b",
+            "exec_environment": "production", "work_id": wid,
+            "exec_idempotency_key": idem, "exec_client_label": "mnd-s6b-retry.v1",
+            "exec_mandate_repo": "acme-org/widget-service", "exec_mandate_issue": 618,
+            "issue": 618, "repo": REPO_NAME, "reports_to": "cos",
+        })
+        lk_path = blob_lookup_path_for_key(idem)
+        floor_state = {"mode": "running"}
+        posts = []
+
+        def _fake_http(method, url, *, body=None, headers=None, **_kw):
+            if method == "GET" and "/work/cursors/" in url:
+                return 200, json.dumps({
+                    "schema": "workspec.cursor.v1", "supervisor_id": "sup-s6b",
+                    "active_generation": 1, "last_acked_seq": 0,
+                    "updated_at": "2026-12-26T01:58:00Z", "updated_epoch_s": 1900000000,
+                }).encode("utf-8")
+            if method == "GET" and "comp=list" in url:
+                return 200, b'<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs /><NextMarker /></EnumerationResults>'
+            if method == "GET" and lk_path in url:
+                return 200, json.dumps({
+                    "schema": "workspec.lookup.v1", "idempotency_key": idem,
+                    "work_id": wid, "lookup_status": "admitted", "state": floor_state["mode"],
+                    "lookup_seq": len(posts) + 1, "spec_sha256": "a" * 64,
+                    "resolved_rev": "b" * 40, "result_id": "", "error_code": "",
+                    "first_operation_id": "op-1", "last_operation_id": "op-1",
+                    "updated_at": "2026-12-26T01:58:15Z", "updated_epoch_s": 1900000015,
+                }).encode("utf-8")
+            if method == "POST" and "/messages" in url:
+                posts.append(body)
+                if len(posts) == 1:
+                    return 503, b"temporarily unavailable"
+                floor_state["mode"] = "cancelling"
+                return 201, b""
+            raise AssertionError(f"unexpected HTTP {method} {url}")
+
+        def _make_tr(**_kw):
+            transport = ExecQueueBlobTransport(
+                queue_url="https://example.queue.core.windows.net/cmd-prod",
+                blob_url="https://example.blob.core.windows.net/floor-prod",
+                azure_token_provider=lambda: "tok-s6b",
+            )
+            transport._http_once = _fake_http
+            return transport
+
+        env = {
+            "CW_FLOOR_EXEC_OWNER": "owner-1",
+            "CW_FLOOR_EXEC_SUPERVISOR_ID": "sup-s6b",
+            "CW_FLOOR_ENVIRONMENT": "production",
+            "CW_FLOOR_EXEC_QUEUE_URL": "https://example.queue.core.windows.net/cmd-prod",
+            "CW_FLOOR_EXEC_BLOB_URL": "https://example.blob.core.windows.net/floor-prod",
+        }
+        runner = self.cf.ExecSupervisorRunner(st, env=env)
+        old_provider = self.cf.MANDATE_EVENTS_PROVIDER
+        try:
+            self.cf.MANDATE_EVENTS_PROVIDER = lambda _record, _env: {"lookup": "absent", "events": []}
+            with mock.patch.object(_fa, "build_exec_transport", side_effect=_make_tr):
+                first = runner.tick(env=env)
+                self.assertFalse(first["mandate_reconciled"][0]["confirmed"])
+                self.assertEqual(len(posts), 1)
+                self.assertEqual(
+                    json.loads((st / "cloud" / (worker + ".json")).read_text(encoding="utf-8"))["exec_cancel_state"],
+                    "cancel_unknown",
+                )
+
+                second = runner.tick(env=env)
+                self.assertFalse(second["mandate_reconciled"][0]["confirmed"])
+                self.assertEqual(len(posts), 2, "running lookup did not retry the cancel in the same pass")
+                stable_bytes = (st / "cloud" / (worker + ".json")).read_bytes()
+
+                third = runner.tick(env=env)
+                self.assertFalse(third["mandate_reconciled"][0]["confirmed"])
+                self.assertEqual(len(posts), 2, "cancelling lookup sent a duplicate cancel")
+                self.assertEqual((st / "cloud" / (worker + ".json")).read_bytes(), stable_bytes)
+
+                floor_state["mode"] = "cancelled"
+                terminal = runner.tick(env=env)
+                self.assertTrue(terminal["mandate_reconciled"][0]["confirmed"])
+                self.assertEqual(len(posts), 2)
+                runner.tick(env=env)
+                self.assertEqual(len(posts), 2)
+        finally:
+            self.cf.MANDATE_EVENTS_PROVIDER = old_provider
+            runner.close()
+
     def test_s6b_mandate_reconcile_uses_engine_intents_env_for_repo_with_queue_unset(self):
         """Regression (S6b / #614):
         1) With CW_FLOOR_EXEC_QUEUE and CW_FLOOR_REQUIRE_MANDATE UNSET (Mac production settings),
@@ -5470,6 +5568,7 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
         lk_path = blob_lookup_path_for_key(idem)
         queue_posts = []
         lookup_gets = []
+        floor_state = {"mode": "running"}
         def _fake_http(method, url, *, body=None, headers=None, **_kw):
             if method == "GET" and "/work/cursors/" in url:
                 return 200, json.dumps({
@@ -5483,13 +5582,14 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
                 lookup_gets.append(url)
                 return 200, json.dumps({
                     "schema": "workspec.lookup.v1", "idempotency_key": idem, "work_id": wid,
-                    "lookup_status": "admitted", "state": "running", "lookup_seq": 1,
+                    "lookup_status": "admitted", "state": floor_state["mode"], "lookup_seq": len(lookup_gets),
                     "spec_sha256": "a" * 64, "resolved_rev": "b" * 40, "result_id": "",
                     "error_code": "", "first_operation_id": "op-1", "last_operation_id": "op-1",
                     "updated_at": "2026-12-26T01:58:15Z", "updated_epoch_s": 1900000015,
                 }).encode("utf-8")
             if method == "POST" and "/messages" in url:
                 queue_posts.append(body)
+                floor_state["mode"] = "cancelling"
                 return 201, b""
             raise AssertionError(f"unexpected HTTP {method} {url}")
 
@@ -5518,21 +5618,22 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
                 res = runner.tick(engine=_EngWithIntents(), env=env_mac)
                 saved_after_bind = (st / "cloud" / "w-s6b.json").read_bytes()
 
-                # The already-ended queue request is not issued or reconciled again.
-                # The no-op second tick must leave every record byte (including the
-                # CAS token) exactly unchanged.
+                # Accepted queue cancellation is now observed as cancelling. Two
+                # no-progress polling passes neither re-post cancel nor rewrite
+                # any record byte (including the CAS/generation token).
+                runner.tick(engine=_EngWithIntents(), env=env_mac)
                 runner.tick(engine=_EngWithIntents(), env=env_mac)
                 self.assertEqual(
                     (st / "cloud" / "w-s6b.json").read_bytes(),
                     saved_after_bind,
                     "test_s6b_mandate_reconcile_uses_engine_intents_env_for_repo_with_queue_unset: "
-                    "second reconciliation changed record bytes",
+                    "unchanged cancelling lookups changed record bytes",
                 )
         finally:
             runner.close()
 
         self.assertTrue(res["enabled"])
-        self.assertEqual(len(lookup_gets), 1)
+        self.assertGreaterEqual(len(lookup_gets), 3)
         self.assertEqual(len(res["mandate_reconciled"]), 1)
         self.assertTrue(res["mandate_reconciled"][0]["issue_cancel"])
         self.assertEqual(len(queue_posts), 1)
