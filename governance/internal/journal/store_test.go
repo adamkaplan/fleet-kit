@@ -63,12 +63,22 @@ func TestTwoClaimsAtOnceYieldOneWinner(t *testing.T) {
 		if got.Err != nil {
 			t.Fatalf("claim race: %v", got.Err)
 		}
+		if got.ItemKey != claim.ItemKey || got.ItemID != claim.ItemID || got.PlanDigest != claim.PlanDigest || got.GraphRevision != claim.GraphRevision || got.HolderGen != claim.HolderGen || got.OperationID != claim.OperationID || got.ResolvedBase != claim.ResolvedBase {
+			t.Fatalf("incomplete claim race response: %+v", got)
+		}
 		if got.Granted {
 			granted++
 		}
 	}
 	if granted != 1 {
 		t.Fatalf("granted claims = %d, want 1", granted)
+	}
+	active, err := store.ActiveClaim(ctx, claim.ItemKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if active.HolderID != "holder-race-A" && active.HolderID != "holder-race-B" {
+		t.Fatalf("active holder = %q, want one exact contender", active.HolderID)
 	}
 }
 

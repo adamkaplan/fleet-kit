@@ -124,6 +124,10 @@ func TestFailClosedInputsEmitZeroOrdersAndValidCaseEmitsOne(t *testing.T) {
 				t.Fatalf("submit: %v", err)
 			}
 			_ = loop.Tick(context.Background())
+			if got := loop.OrderCount(); got != 0 {
+				t.Fatalf("orders before mandate admission = %d, want 0", got)
+			}
+			_ = loop.Tick(context.Background())
 			if got := loop.OrderCount(); got != tc.wantOrders {
 				t.Fatalf("orders = %d, want %d", got, tc.wantOrders)
 			}

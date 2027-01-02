@@ -60,30 +60,61 @@ type Claim struct {
 	OperationID, ResolvedBase   string
 }
 type ClaimResult struct {
-	Granted, Takeover     bool
-	HolderID, OperationID string
-	HolderGen             int64
-	Err                   error
+	Granted, Takeover                   bool
+	ItemKey, ItemID, PlanDigest         string
+	GraphRevision                       int64
+	HolderID, OperationID, ResolvedBase string
+	HolderGen                           int64
+	Err                                 error
 }
 
 func (s *Store) SaveClaim(ctx context.Context, c Claim) (ClaimResult, error) {
-	sql := fmt.Sprintf(`WITH changed AS (INSERT INTO governance_claims(item_key,item_id,plan_digest,graph_revision,holder_id,holder_gen,operation_id,resolved_base) VALUES (%s,%s,%s,%d,%s,%d,%s,%s) ON CONFLICT (item_key) DO UPDATE SET holder_id=EXCLUDED.holder_id,holder_gen=EXCLUDED.holder_gen,operation_id=EXCLUDED.operation_id,resolved_base=EXCLUDED.resolved_base WHERE governance_claims.holder_gen < EXCLUDED.holder_gen AND governance_claims.operation_id=EXCLUDED.operation_id RETURNING holder_id,holder_gen,operation_id) SELECT 'won',holder_id,holder_gen,operation_id FROM changed UNION ALL SELECT 'existing',holder_id,holder_gen,operation_id FROM governance_claims WHERE item_key=%s AND NOT EXISTS (SELECT 1 FROM changed);`, q(c.ItemKey), q(c.ItemID), q(c.PlanDigest), c.GraphRevision, q(c.HolderID), c.HolderGen, q(c.OperationID), q(c.ResolvedBase), q(c.ItemKey))
+	sql := fmt.Sprintf(`WITH previous AS (SELECT 1 FROM governance_claims WHERE item_key=%s), changed AS (INSERT INTO governance_claims(item_key,item_id,plan_digest,graph_revision,holder_id,holder_gen,operation_id,resolved_base) VALUES (%s,%s,%s,%d,%s,%d,%s,%s) ON CONFLICT (item_key) DO UPDATE SET holder_id=EXCLUDED.holder_id,holder_gen=EXCLUDED.holder_gen,operation_id=EXCLUDED.operation_id,resolved_base=EXCLUDED.resolved_base WHERE governance_claims.holder_gen < EXCLUDED.holder_gen AND governance_claims.operation_id=EXCLUDED.operation_id RETURNING item_key,item_id,plan_digest,graph_revision,holder_id,holder_gen,operation_id,resolved_base) SELECT CASE WHEN EXISTS (SELECT 1 FROM previous) THEN 'takeover' ELSE 'won' END,item_key,item_id,plan_digest,graph_revision,holder_id,holder_gen,operation_id,resolved_base FROM changed UNION ALL SELECT 'existing',item_key,item_id,plan_digest,graph_revision,holder_id,holder_gen,operation_id,resolved_base FROM governance_claims WHERE item_key=%s AND NOT EXISTS (SELECT 1 FROM changed);`, q(c.ItemKey), q(c.ItemKey), q(c.ItemID), q(c.PlanDigest), c.GraphRevision, q(c.HolderID), c.HolderGen, q(c.OperationID), q(c.ResolvedBase), q(c.ItemKey))
 	out, err := s.psql(ctx, sql)
 	if err != nil {
 		return ClaimResult{}, err
 	}
+	if out == "" {
+		// A concurrent unique-key winner can commit after this statement's snapshot.
+		// The ON CONFLICT branch then cannot observe it from the UNION. Re-read in a
+		// later statement, with a small bound so journal I/O cannot wait forever.
+		for attempt := 0; attempt < 3; attempt++ {
+			claim, readErr := s.ActiveClaim(ctx, c.ItemKey)
+			if readErr == nil {
+				return claimResult(false, false, claim), nil
+			}
+			if attempt != 2 {
+				select {
+				case <-ctx.Done():
+					return ClaimResult{}, ctx.Err()
+				case <-time.After(5 * time.Millisecond):
+				}
+			}
+		}
+		return ClaimResult{}, fmt.Errorf("claim conflict row not visible for %q", c.ItemKey)
+	}
+	result, err := parseClaimResult(out)
+	if err != nil {
+		return ClaimResult{}, err
+	}
+	return result, nil
+}
+
+func claimResult(granted, takeover bool, c Claim) ClaimResult {
+	return ClaimResult{Granted: granted, Takeover: takeover, ItemKey: c.ItemKey, ItemID: c.ItemID, PlanDigest: c.PlanDigest, GraphRevision: c.GraphRevision, HolderID: c.HolderID, HolderGen: c.HolderGen, OperationID: c.OperationID, ResolvedBase: c.ResolvedBase}
+}
+
+func parseClaimResult(out string) (ClaimResult, error) {
 	p := strings.Split(out, "\t")
-	if len(p) < 4 {
+	if len(p) != 9 {
 		return ClaimResult{}, fmt.Errorf("bad claim response %q", out)
 	}
-	gen, _ := strconv.ParseInt(p[2], 10, 64)
-	result := ClaimResult{HolderID: p[1], HolderGen: gen, OperationID: p[3]}
-	result.Granted = p[0] == "won"
-	result.Takeover = result.Granted && gen > 0 && c.HolderGen == gen && p[1] == c.HolderID
-	// Only an update is a takeover: distinguish insertion by checking whether another
-	// generation could have existed in the same atomic statement is intentionally not
-	// inferred in Go; the journal result's holder fields are authoritative.
-	return result, nil
+	graphRevision, graphErr := strconv.ParseInt(p[4], 10, 64)
+	holderGen, holderErr := strconv.ParseInt(p[6], 10, 64)
+	if graphErr != nil || holderErr != nil {
+		return ClaimResult{}, fmt.Errorf("bad claim response %q", out)
+	}
+	return ClaimResult{Granted: p[0] == "won" || p[0] == "takeover", Takeover: p[0] == "takeover", ItemKey: p[1], ItemID: p[2], PlanDigest: p[3], GraphRevision: graphRevision, HolderID: p[5], HolderGen: holderGen, OperationID: p[7], ResolvedBase: p[8]}, nil
 }
 func (s *Store) ActiveClaim(ctx context.Context, key string) (Claim, error) {
 	out, err := s.psql(ctx, `SELECT item_key,item_id,plan_digest,graph_revision,holder_id,holder_gen,operation_id,resolved_base FROM governance_claims WHERE item_key=`+q(key))

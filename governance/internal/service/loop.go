@@ -67,6 +67,7 @@ type Loop struct {
 	bases      map[string]ResolvedBase
 	claims     map[string]bool
 	orders     map[string]bool
+	approved   map[string]bool
 	events     map[string]EventDecision
 	ticks      int
 }
@@ -81,7 +82,7 @@ func NewLoopWithOptions(o Options) (*Loop, error) {
 		kc.Close()
 		return nil, err
 	}
-	return &Loop{opts: o, store: st, kernel: kc, answers: map[string]Answer{}, landed: map[string]LandingEvidence{}, bases: map[string]ResolvedBase{}, claims: map[string]bool{}, orders: map[string]bool{}, events: map[string]EventDecision{}}, nil
+	return &Loop{opts: o, store: st, kernel: kc, answers: map[string]Answer{}, landed: map[string]LandingEvidence{}, bases: map[string]ResolvedBase{}, claims: map[string]bool{}, orders: map[string]bool{}, approved: map[string]bool{}, events: map[string]EventDecision{}}, nil
 }
 func (l *Loop) Close() error {
 	e1 := l.store.Close()
@@ -175,6 +176,18 @@ func (l *Loop) tryDispatch(ctx context.Context, id string, graph any, facts, bas
 		return false
 	}
 	op := operation(id, item.OperationID, l.initiative.Revision)
+	mandate := l.mandateInput()
+	if !l.mandateEligible(ctx, mandate) {
+		delete(l.approved, id)
+		return false
+	}
+	// Readiness is not approval. Keep the first successful compiled mandate
+	// decision as an admission boundary; journal effects begin only on a later
+	// tick, after the exact mandate has been checked again.
+	if !l.approved[id] {
+		l.approved[id] = true
+		return false
+	}
 	claim := journal.Claim{ItemKey: l.opts.Namespace + "::" + l.initiative.Goal + "/" + l.initiative.Commission + "-" + id + "/" + l.initiative.Revision, ItemID: id, PlanDigest: l.initiative.PlanDigest, GraphRevision: l.initiative.GraphRevision, HolderID: "holder-8", HolderGen: 8, OperationID: item.OperationID, ResolvedBase: string(mustJSON(base))}
 	stored, err := l.store.ActiveClaim(ctx, claim.ItemKey)
 	if err == nil && stored.ItemID != id {
@@ -196,7 +209,7 @@ func (l *Loop) tryDispatch(ctx context.Context, id string, graph any, facts, bas
 		return false
 	}
 	existingClaim := map[string]any{"item_id": id, "plan_digest": l.initiative.PlanDigest, "graph_revision": l.initiative.GraphRevision, "holder_id": "holder-8", "holder_gen": 8, "operation": op, "resolved_base": base, "ended": false}
-	params := map[string]any{"graph": graph, "evidences": evidence, "resolved_bases": bases, "resolved_base": base, "completion_facts": facts, "permitted_ids": []string{id}, "existing_claim": existingClaim, "existing_order": nil, "last_lookup": "not_asked", "item_id": id, "operation": op, "idempotency_key": l.opts.Namespace + "::idempotency-" + id, "spec_sha256": item.SpecSHA256, "authority_id": l.opts.AuthorityID, "known_authorities": l.opts.KnownAuthorities, "approval_plan_digest": l.opts.ApprovalPlanDigest, "approval_graph_revision": l.opts.GraphRevision, "permission_expires_epoch_s": l.opts.PermissionExpiry, "now_epoch_s": l.opts.NowEpochS, "holder": holder(l.opts), "active_holder": activeHolder(), "mandate_input": l.mandateInput(), "decision_class": "approved"}
+	params := map[string]any{"graph": graph, "evidences": evidence, "resolved_bases": bases, "resolved_base": base, "completion_facts": facts, "permitted_ids": []string{id}, "existing_claim": existingClaim, "existing_order": nil, "last_lookup": "not_asked", "item_id": id, "operation": op, "idempotency_key": l.opts.Namespace + "::idempotency-" + id, "spec_sha256": item.SpecSHA256, "authority_id": l.opts.AuthorityID, "known_authorities": l.opts.KnownAuthorities, "approval_plan_digest": l.opts.ApprovalPlanDigest, "approval_graph_revision": l.opts.GraphRevision, "permission_expires_epoch_s": l.opts.PermissionExpiry, "now_epoch_s": l.opts.NowEpochS, "holder": holder(l.opts), "active_holder": activeHolder(), "mandate_input": mandate, "decision_class": "approved"}
 	if l.opts.PermissionWithdrawn {
 		params["mandate_input"].(map[string]any)["base"].(map[string]any)["approval_revoked"] = true
 	}
@@ -392,14 +405,10 @@ func (l *Loop) baseJSONFor(id string) map[string]any {
 	return map[string]any{"item_id": id, "goal": l.initiative.Goal, "commission": l.initiative.Commission + "-" + id, "revision": l.initiative.Revision, "spec_sha256": x.SpecSHA256, "repo": b.Repository, "base_ref": b.BaseRef, "tip": b.Tip, "ancestry": anc, "operation": operation(id, x.OperationID, l.initiative.Revision)}
 }
 func (l *Loop) claimedIDs() []string {
-	ids := []string{}
-	for id, v := range l.orders {
-		if v {
-			ids = append(ids, id)
-		}
-	}
-	sort.Strings(ids)
-	return ids
+	// Readiness remains a candidate projection. Local journal orders are not
+	// policy claims for this view; duplicate dispatch is fenced by l.orders and
+	// by the durable stable keys below.
+	return []string{}
 }
 func operation(item, op, rev string) map[string]any {
 	return map[string]any{"assignment": "assignment-1", "item": item, "item_revision": rev, "role": "coder", "running_number": 1}
@@ -408,6 +417,23 @@ func holder(o Options) map[string]any {
 	return map[string]any{"holder_id": "holder-8", "generation": 8, "attested": !o.PermissionWithdrawn, "lease_expires_epoch_s": o.PermissionExpiry}
 }
 func activeHolder() map[string]any { return map[string]any{"holder_id": "holder-8", "generation": 8} }
+func (l *Loop) mandateEligible(ctx context.Context, mandate map[string]any) bool {
+	out, err := l.kernel.Call(ctx, "exec.mandate_commission_check", mustJSON(mandate))
+	if err != nil {
+		return false
+	}
+	var decision struct {
+		Eligible     bool   `json:"eligible"`
+		MandateID    string `json:"mandate_id"`
+		GrantVersion int64  `json:"grant_version"`
+		ErrorCode    string `json:"error_code"`
+	}
+	if err := json.Unmarshal(out, &decision); err != nil {
+		return false
+	}
+	return decision.Eligible && decision.MandateID == "mandate-1" && decision.GrantVersion == 1 && decision.ErrorCode == ""
+}
+
 func (l *Loop) mandateInput() map[string]any {
 	o := l.opts
 	base := map[string]any{"authenticated_principal_id": o.ApproverID, "approver_id": o.ApproverID, "author_id": "author-1", "assessor_id": o.AssessorID, "approval_id": "mandate-1:1", "assessment_id": "assessment-1", "approved_assessment_id": "assessment-1", "approval_revoked": o.PermissionWithdrawn, "approval_expires_epoch_s": o.PermissionExpiry, "now_epoch_s": o.NowEpochS, "assessment_verdict": "pass", "requested_deliverable_rev": "delivery-revision-1", "approved_deliverable_rev": "delivery-revision-1", "assessed_deliverable_rev": "delivery-revision-1", "requested_plan_rev": o.ApprovalPlanDigest, "approved_plan_rev": o.ApprovalPlanDigest, "assessed_plan_rev": o.ApprovalPlanDigest, "requested_criteria_rev": "criteria-revision-1", "approved_criteria_rev": "criteria-revision-1", "assessed_criteria_rev": "criteria-revision-1", "deliverable_kind": "required_landed_code", "repo_landing_available": true, "effect_class": "land_gated", "repo_access": "write", "landing_policy": "main_gated", "proof_requirement": "landed_commit", "delegation_enabled": false, "delegation_supported": false, "selected_branch": "feat/example", "selected_landing_destination": "refs/heads/main"}
