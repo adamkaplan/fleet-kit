@@ -41,6 +41,7 @@ from fleetkit.exec_client.lifecycle import (
     fetch_and_save_all_receipt_artifacts,
     format_exec_result_wake,
 )
+
 VECTOR_PATH = REPO / "tests" / "fixtures" / "workspec_multi_artifact_vector.json"
 FAKE_EXEC_KERNEL = REPO / "tests" / "fixtures" / "fake_generic_exec_kernel.py"
 REAL_EXEC_KERNEL = REPO / "fsm" / "generic-exec-kernel" / ".lake" / "build" / "bin" / "fleet-generic-exec-kernel"
@@ -2061,6 +2062,7 @@ class TestExecMultiArtifact(Base):
         self.assertEqual(record["exec_role"], "bundle-coder")
         self.assertEqual(record["reports_to"], "req-lane")
         self.assertEqual(record["repo"], "acme-org/widget-service")
+
 
 if __name__ == "__main__":
     unittest.main()

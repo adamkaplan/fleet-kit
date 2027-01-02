@@ -10,24 +10,49 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, fields as dataclass_fields
+
+from fleetkit.exec_client.http_transport import MAX_BUNDLE_ARTIFACT_BYTES
 
 MAX_NORMALIZED_LAND_INPUT_BYTES = 16 * 1024
 LAND_DESTINATION = "refs/heads/main"
 
-# The single identity table used to validate and compare durable candidates.
-# Each pair is (candidate field, normalized receipt field).
-CANDIDATE_IDENTITY_FIELDS = (
-    ("work_id", "work_id"),
-    ("result_id", "result_id"),
-    ("repo", "repo"),
-    ("base_sha", "base_sha"),
-    ("head_sha", "candidate_head_sha"),
-    ("candidate_tree_sha", "candidate_tree_sha"),
-    ("bundle_sha256", "bundle_sha256"),
-    ("bundle_bytes", "bundle_bytes"),
-    ("destination", "destination"),
+# One table owns every identity member across the durable candidate, normalized
+# receipt, and inactive receiver request.  The derived pair views preserve the
+# verifier's established public vocabulary.
+LAND_IDENTITY_FIELDS = (
+    ("work_id", "work_id", "work_id"),
+    ("result_id", "result_id", "result_id"),
+    ("repo", "repo", "repo"),
+    ("base_sha", "base_sha", "base_sha"),
+    ("head_sha", "candidate_head_sha", "head_sha"),
+    ("candidate_tree_sha", "candidate_tree_sha", "tree_sha"),
+    ("bundle_sha256", "bundle_sha256", "bundle_sha256"),
+    ("bundle_bytes", "bundle_bytes", "bytes"),
+    ("destination", "destination", "destination"),
 )
+CANDIDATE_IDENTITY_FIELDS = tuple(
+    (candidate_field, receipt_field)
+    for candidate_field, receipt_field, _request_field in LAND_IDENTITY_FIELDS
+)
+REQUEST_IDENTITY_FIELDS = tuple(
+    (candidate_field, request_field)
+    for candidate_field, _receipt_field, request_field in LAND_IDENTITY_FIELDS
+)
+LAND_RESULT_REQUIREMENTS = (
+    ("disposition", "accepted"),
+    ("status", "done"),
+    ("exec_role", "coder"),
+    ("proof_requirement", "landed_commit"),
+    ("proof_satisfied", True),
+)
+LAND_GRANT_REQUIREMENTS = (
+    ("effect_class", "land_gated"),
+    ("repo_access", "write"),
+    ("landing_policy", "main_gated"),
+    ("proof_requirement", "landed_commit"),
+)
+LAND_REPLAY_FIELDS = ("work_id", "result_id", "repo", "destination")
 
 _CANDIDATE_KEYS = frozenset(field for field, _receipt_field in CANDIDATE_IDENTITY_FIELDS)
 _RECEIPT_IDENTITY_KEYS = frozenset(receipt_field for _field, receipt_field in CANDIDATE_IDENTITY_FIELDS)
@@ -43,29 +68,18 @@ _ADAPTER_INPUT_KEYS = frozenset({
     "saved_result",
     "verified_artifact_manifest",
     "original_grant",
-    "candidate_tree_sha",
+    "verified_candidate",
     "expected_repo",
     "destination",
 })
 _ORIGINAL_GRANT_KEYS = frozenset({
+    "work_id",
+    "result_id",
     "repo",
     "destination",
-    "effect_class",
-    "repo_access",
-    "landing_policy",
-    "proof_requirement",
-})
-_REQUEST_IDENTITY_KEYS = (
-    ("work_id", "work_id"),
-    ("result_id", "result_id"),
-    ("repo", "repo"),
-    ("base_sha", "base_sha"),
-    ("head_sha", "head_sha"),
-    ("candidate_tree_sha", "tree_sha"),
-    ("bundle_sha256", "bundle_sha256"),
-    ("bundle_bytes", "bytes"),
-)
-_REQUEST_KEYS = frozenset(request_field for _field, request_field in _REQUEST_IDENTITY_KEYS) | frozenset({"idempotency_key"})
+}) | frozenset(field for field, _expected in LAND_GRANT_REQUIREMENTS)
+_VERIFIED_CANDIDATE_KEYS = frozenset({"head_sha", "tree_sha"})
+_REQUEST_KEYS = frozenset(request_field for _field, request_field in REQUEST_IDENTITY_FIELDS) | frozenset({"idempotency_key"})
 _REPLY_PENDING_KEYS = _REQUEST_KEYS | frozenset({"state"})
 _REPLY_LANDED_KEYS = _REPLY_PENDING_KEYS | frozenset({
     "landed_sha",
@@ -125,20 +139,14 @@ class TrustedLandRequest:
     tree_sha: str
     bundle_sha256: str
     bytes: int
+    destination: str
     idempotency_key: str
 
     def as_dict(self) -> dict:
         """Return only the provisional receiver fields, never artifact data or location."""
         return {
-            "work_id": self.work_id,
-            "result_id": self.result_id,
-            "repo": self.repo,
-            "base_sha": self.base_sha,
-            "head_sha": self.head_sha,
-            "tree_sha": self.tree_sha,
-            "bundle_sha256": self.bundle_sha256,
-            "bytes": self.bytes,
-            "idempotency_key": self.idempotency_key,
+            field.name: getattr(self, field.name)
+            for field in dataclass_fields(self)
         }
 
 
@@ -183,7 +191,12 @@ def _validate_candidate(identity: object) -> dict:
     if not _SHA256_RE.fullmatch(candidate["bundle_sha256"]):
         raise _fail("land_receipt_input_invalid", "candidate identity is invalid")
     size = candidate["bundle_bytes"]
-    if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+    if (
+        isinstance(size, bool)
+        or not isinstance(size, int)
+        or size <= 0
+        or size > MAX_BUNDLE_ARTIFACT_BYTES
+    ):
         raise _fail("land_receipt_input_invalid", "candidate identity is invalid")
     if candidate["destination"] != LAND_DESTINATION:
         raise _fail("land_receipt_destination_mismatch", "candidate destination is not the exact trusted-Land route")
@@ -237,6 +250,8 @@ def _validate_receipt(receipt: object) -> dict:
     if not isinstance(receipt, dict):
         raise _fail("land_receipt_input_invalid", "Land receipt must be an object")
     state = receipt.get("state")
+    if not isinstance(state, str):
+        raise _fail("land_receipt_input_invalid", "Land receipt state is invalid", field="state")
     if state in _PENDING_STATES:
         if frozenset(receipt) not in (_PENDING_RECEIPT_KEYS, _RECEIPT_KEYS):
             raise _fail("land_receipt_input_invalid", "Land receipt has invalid keys")
@@ -297,7 +312,9 @@ def verify_trusted_land_receipt(candidate_identity: object, normalized_receipt: 
     # Compare receipt identity strictly from the one production table before
     # interpreting terminal state or any presentation text.
     for candidate_field, receipt_field in CANDIDATE_IDENTITY_FIELDS:
-        if candidate[candidate_field] != receipt[receipt_field]:
+        candidate_value = candidate[candidate_field]
+        receipt_value = receipt[receipt_field]
+        if type(receipt_value) is not type(candidate_value) or receipt_value != candidate_value:
             code = "land_receipt_destination_mismatch" if candidate_field == "destination" else "land_receipt_identity_mismatch"
             summary = "Land receipt destination mismatch" if candidate_field == "destination" else f"Land receipt identity mismatch in {candidate_field}"
             raise _fail(code, summary, field=candidate_field)
@@ -347,10 +364,8 @@ def verify_trusted_land_receipt(candidate_identity: object, normalized_receipt: 
 
 def _trusted_land_idempotency_key(candidate: dict) -> str:
     replay_resource = {
-        "work_id": candidate["work_id"],
-        "result_id": candidate["result_id"],
-        "repo": candidate["repo"],
-        "destination": candidate["destination"],
+        field: candidate[field]
+        for field in LAND_REPLAY_FIELDS
     }
     raw = json.dumps(replay_resource, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
     return "trusted-land.v1:" + hashlib.sha256(raw).hexdigest()
@@ -362,54 +377,92 @@ def _eligible_adapter_candidate(adapter_input: object) -> tuple[dict, TrustedLan
     saved_result = value["saved_result"]
     manifest = value["verified_artifact_manifest"]
     grant = value["original_grant"]
-    _bounded(saved_result, "saved result")
-    _bounded(manifest, "verified artifact manifest")
-    _bounded(grant, "original grant")
+    verified_candidate = value["verified_candidate"]
+    for external_value, label in (
+        (saved_result, "saved result"),
+        (manifest, "verified artifact manifest"),
+        (grant, "original grant"),
+        (verified_candidate, "verified candidate"),
+    ):
+        _bounded(external_value, label)
     if not isinstance(saved_result, dict) or not isinstance(manifest, dict):
         raise _fail("land_adapter_input_invalid", "saved result or artifact manifest is invalid")
     grant = _require_closed_object(grant, _ORIGINAL_GRANT_KEYS, "original grant")
+    verified_candidate = _require_closed_object(
+        verified_candidate,
+        _VERIFIED_CANDIDATE_KEYS,
+        "verified candidate",
+    )
 
-    if (
-        saved_result.get("disposition") != "accepted"
-        or saved_result.get("status") != "done"
-        or saved_result.get("proof_satisfied") is not True
-        or saved_result.get("proof_requirement") != "landed_commit"
+    if any(
+        type(saved_result.get(field)) is not type(expected) or saved_result.get(field) != expected
+        for field, expected in LAND_RESULT_REQUIREMENTS
     ):
         raise _fail("land_adapter_result_ineligible", "saved result is not an accepted landed-commit result")
-    if saved_result.get("exec_role") == "bundle-coder":
-        raise _fail("land_adapter_result_ineligible", "bundle-coder turn evidence is not a Land grant")
-    exact_grant = {
-        "effect_class": "land_gated",
-        "repo_access": "write",
-        "landing_policy": "main_gated",
-        "proof_requirement": "landed_commit",
-    }
-    if any(grant.get(field) != expected for field, expected in exact_grant.items()):
+    for identity_field in ("work_id", "result_id"):
+        saved_identity = saved_result.get(identity_field)
+        grant_identity = grant[identity_field]
+        if type(grant_identity) is not type(saved_identity) or grant_identity != saved_identity:
+            raise _fail(
+                "land_adapter_grant_identity_mismatch",
+                "original grant is not bound to the saved result",
+                field=identity_field,
+            )
+    if any(
+        type(grant[field]) is not type(expected) or grant[field] != expected
+        for field, expected in LAND_GRANT_REQUIREMENTS
+    ):
         raise _fail("land_adapter_grant_missing", "original exact main-gated grant is missing")
-    if grant["repo"] != value["expected_repo"] or saved_result.get("repo") != value["expected_repo"]:
+    if (
+        type(grant["repo"]) is not type(value["expected_repo"])
+        or grant["repo"] != value["expected_repo"]
+        or type(saved_result.get("repo")) is not type(value["expected_repo"])
+        or saved_result.get("repo") != value["expected_repo"]
+    ):
         raise _fail("land_adapter_repo_mismatch", "expected repository is not bound to the saved result and grant")
-    if grant["destination"] != value["destination"] or value["destination"] != LAND_DESTINATION:
+    if (
+        type(grant["destination"]) is not type(value["destination"])
+        or grant["destination"] != value["destination"]
+        or value["destination"] != LAND_DESTINATION
+    ):
         raise _fail("land_adapter_destination_mismatch", "destination is not the exact main-gated route")
 
     saved_manifest = saved_result.get("artifact_manifest")
-    if saved_result.get("artifact_manifest_truncated") is True or not isinstance(saved_manifest, list):
+    manifest_truncated = saved_result.get("artifact_manifest_truncated")
+    if type(manifest_truncated) is not bool or manifest_truncated or not isinstance(saved_manifest, list):
         raise _fail("land_adapter_manifest_invalid", "saved result manifest is incomplete")
     candidates = [
         item for item in saved_manifest
         if isinstance(item, dict) and item.get("path") == "candidate.bundle"
     ]
-    if len(candidates) != 1 or candidates[0] != manifest or manifest.get("path") != "candidate.bundle":
+    if len(candidates) != 1 or not isinstance(candidates[0], dict):
         raise _fail("land_adapter_artifact_mismatch", "verified candidate does not match the exact saved result manifest")
+    saved_candidate = _require_closed_object(
+        candidates[0],
+        _SAVED_ARTIFACT_KEYS,
+        "saved candidate manifest",
+    )
+    if frozenset(manifest) != _SAVED_ARTIFACT_KEYS or any(
+        type(saved_candidate[field]) is not type(manifest[field])
+        or saved_candidate[field] != manifest[field]
+        for field in _SAVED_ARTIFACT_KEYS
+    ):
+        raise _fail("land_adapter_artifact_mismatch", "verified candidate does not match the exact saved result manifest")
+    if (
+        type(verified_candidate["head_sha"]) is not type(manifest["head_sha"])
+        or verified_candidate["head_sha"] != manifest["head_sha"]
+    ):
+        raise _fail("land_adapter_tree_head_mismatch", "verified candidate tree is not bound to the saved head")
 
     candidate = derive_trusted_land_candidate_identity(
         saved_result,
         manifest,
-        value["candidate_tree_sha"],
+        verified_candidate["tree_sha"],
         destination=value["destination"],
     )
     request_values = {
         request_field: candidate[candidate_field]
-        for candidate_field, request_field in _REQUEST_IDENTITY_KEYS
+        for candidate_field, request_field in REQUEST_IDENTITY_FIELDS
     }
     request = TrustedLandRequest(
         **request_values,
@@ -424,13 +477,15 @@ def normalize_trusted_land_request(adapter_input: object) -> TrustedLandRequest:
     return request
 
 
-def _normalize_trusted_land_reply(request: TrustedLandRequest, candidate: dict, reply: object) -> dict:
+def _normalize_trusted_land_reply(request: TrustedLandRequest, reply: object) -> dict:
     if reply is None:
         raise LandReceiptPending("land_adapter_reply_missing", "Land receiver reply is pending")
     _bounded(reply, "trusted-Land receiver reply")
     if not isinstance(reply, dict):
         raise _fail("land_adapter_reply_invalid", "trusted-Land receiver reply is invalid")
     state = reply.get("state")
+    if not isinstance(state, str):
+        raise _fail("land_adapter_reply_invalid", "trusted-Land receiver state is invalid", field="state")
     if state in _PENDING_STATES:
         expected_keys = _REPLY_PENDING_KEYS
     elif state == "landed":
@@ -440,12 +495,14 @@ def _normalize_trusted_land_reply(request: TrustedLandRequest, candidate: dict, 
     reply = _require_closed_object(reply, expected_keys, "trusted-Land receiver reply")
     request_dict = request.as_dict()
     for field in _REQUEST_KEYS:
-        if reply[field] != request_dict[field]:
+        reply_value = reply[field]
+        request_value = request_dict[field]
+        if type(reply_value) is not type(request_value) or reply_value != request_value:
             raise _fail("land_adapter_reply_identity_mismatch", f"trusted-Land reply identity mismatch in {field}", field=field)
 
     normalized = {
-        receipt_field: candidate[candidate_field]
-        for candidate_field, receipt_field in CANDIDATE_IDENTITY_FIELDS
+        receipt_field: reply[request_field]
+        for _candidate_field, receipt_field, request_field in LAND_IDENTITY_FIELDS
     }
     normalized["state"] = state
     if state == "landed":
@@ -474,7 +531,7 @@ def call_trusted_land_receiver(adapter_input: object, receiver) -> dict:
         raise _fail("land_adapter_input_invalid", "trusted-Land receiver callable is invalid")
     candidate, request = _eligible_adapter_candidate(adapter_input)
     reply = receiver(request)
-    normalized = _normalize_trusted_land_reply(request, candidate, reply)
+    normalized = _normalize_trusted_land_reply(request, reply)
     verified = verify_trusted_land_receipt(candidate, normalized)
     verified["idempotency_key"] = request.idempotency_key
     return verified
