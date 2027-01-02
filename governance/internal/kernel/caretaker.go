@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+
+	"example.com/acme-org/fleet-kit/governance/internal/journal"
 )
 
 // Caretaker RPC results are deliberately closed. Unknown, missing or trailing
@@ -239,6 +241,85 @@ func strictRunningPlanResult(raw json.RawMessage) (CaretakerRunningPlanResult, e
 	return strictResult[CaretakerRunningPlanResult](raw, []string{"decision"})
 }
 
+type CaretakerLaunchParams struct {
+	Role                    string                            `json:"role"`
+	Identity                journal.CaretakerIdentity         `json:"identity"`
+	GrantIdentity           journal.CaretakerIdentity         `json:"grant_identity"`
+	Key                     string                            `json:"key"`
+	InitiativeID            string                            `json:"initiative_id"`
+	ItemKey                 string                            `json:"item_key"`
+	PlanDigest              string                            `json:"plan_digest"`
+	OperationID             string                            `json:"operation_id"`
+	GraphRevision           int64                             `json:"graph_revision"`
+	ApprovedAreas           []string                          `json:"approved_areas"`
+	Charter                 journal.CaretakerCharter          `json:"charter"`
+	FactsReadable           bool                              `json:"facts_readable"`
+	Registry                []journal.LiveCaretaker           `json:"registry"`
+	ExpectedPermissionID    string                            `json:"expected_permission_id"`
+	ExpectedGrantVersion    int64                             `json:"expected_grant_version"`
+	SavedPermission         journal.SavedCaretakerPermission  `json:"saved_permission"`
+	SavedLease              journal.SavedCaretakerLease       `json:"saved_lease"`
+	Service                 journal.CaretakerServiceIsolation `json:"service"`
+	CaretakerRegistrationID string                            `json:"caretaker_registration_id"`
+	RequestKey              string                            `json:"request_key"`
+	NowEpochS               int64                             `json:"now_epoch_s"`
+}
+
+type CaretakerReplacementParams struct {
+	Enabled                      bool                                `json:"enabled"`
+	ReplacementCount             int64                               `json:"replacement_count"`
+	CurrentGeneration            int64                               `json:"current_generation"`
+	ObservedGeneration           int64                               `json:"observed_generation"`
+	Live                         bool                                `json:"live"`
+	Successor                    *journal.CaretakerReplacementRecord `json:"successor"`
+	HealthAction                 string                              `json:"health_action"`
+	ReplacementTrigger           bool                                `json:"replacement_trigger"`
+	FactsReadable                bool                                `json:"facts_readable"`
+	Reconciled                   bool                                `json:"reconciled"`
+	Identity                     journal.CaretakerIdentity           `json:"identity"`
+	ExpectedPermissionID         string                              `json:"expected_permission_id"`
+	ExpectedGrantVersion         int64                               `json:"expected_grant_version"`
+	SavedPermission              journal.SavedCaretakerPermission    `json:"saved_permission"`
+	SavedLease                   journal.SavedCaretakerLease         `json:"saved_lease"`
+	RecordIdentity               journal.CaretakerIdentity           `json:"record_identity"`
+	RequestedIdentity            journal.CaretakerIdentity           `json:"requested_identity"`
+	InitiativeID                 string                              `json:"initiative_id"`
+	ItemKey                      string                              `json:"item_key"`
+	PlanDigest                   string                              `json:"plan_digest"`
+	OperationID                  string                              `json:"operation_id"`
+	GraphRevision                int64                               `json:"graph_revision"`
+	ApprovedAreas                []string                            `json:"approved_areas"`
+	CharterKey                   string                              `json:"charter_key"`
+	RequestKey                   string                              `json:"request_key"`
+	SourceEvent                  string                              `json:"source_event"`
+	RuntimeIdentity              string                              `json:"runtime_identity"`
+	CurrentRegistrationID        string                              `json:"current_registration_id"`
+	ReplacedRegistrationIDs      []string                            `json:"replaced_registration_ids"`
+	CaretakerRegistrationHistory []string                            `json:"caretaker_registration_history"`
+	Service                      journal.CaretakerServiceIsolation   `json:"service"`
+	NowEpochS                    int64                               `json:"now_epoch_s"`
+}
+
+type CaretakerLifecycleParams struct {
+	Role       string   `json:"role"`
+	KeyResults []string `json:"key_results"`
+}
+
+type CaretakerProgressParams struct {
+	FactsReadable       bool                            `json:"facts_readable"`
+	Identity            journal.CaretakerIdentity       `json:"identity"`
+	SavedIdentity       journal.CaretakerIdentity       `json:"saved_identity"`
+	InitiativeID        string                          `json:"initiative_id"`
+	RequiredItemKeys    []string                        `json:"required_item_keys"`
+	OwnedItemResults    []journal.CaretakerProgressItem `json:"owned_item_results"`
+	PlanDigest          string                          `json:"plan_digest"`
+	RequestedPlanDigest string                          `json:"requested_plan_digest"`
+	OperationID         string                          `json:"operation_id"`
+	WorkID              string                          `json:"work_id"`
+	SavedProgress       journal.SavedCaretakerProgress  `json:"saved_progress"`
+	RequestKey          string                          `json:"request_key"`
+}
+
 func (c *Client) caretakerCall(ctx context.Context, method string, params any) (json.RawMessage, error) {
 	b, err := json.Marshal(params)
 	if err != nil {
@@ -246,70 +327,70 @@ func (c *Client) caretakerCall(ctx context.Context, method string, params any) (
 	}
 	return c.Call(ctx, method, b)
 }
-func (c *Client) CaretakerLaunch(ctx context.Context, params any) (CaretakerLaunchResult, error) {
+func (c *Client) CaretakerLaunch(ctx context.Context, params CaretakerLaunchParams) (CaretakerLaunchResult, error) {
 	r, err := c.caretakerCall(ctx, "exec.caretaker_launch_step", params)
 	if err != nil {
 		return CaretakerLaunchResult{}, err
 	}
 	return strictResult[CaretakerLaunchResult](r, []string{"decision", "generation", "registration_id", "status", "error_code"})
 }
-func (c *Client) CaretakerLifecycle(ctx context.Context, params any) (CaretakerLifecycleResult, error) {
+func (c *Client) CaretakerLifecycle(ctx context.Context, params CaretakerLifecycleParams) (CaretakerLifecycleResult, error) {
 	r, err := c.caretakerCall(ctx, "exec.caretaker_lifecycle_step", params)
 	if err != nil {
 		return CaretakerLifecycleResult{}, err
 	}
 	return strictResult[CaretakerLifecycleResult](r, []string{"decision"})
 }
-func (c *Client) CaretakerHealth(ctx context.Context, params any) (CaretakerHealthResult, error) {
+func (c *Client) caretakerHealth(ctx context.Context, params any) (CaretakerHealthResult, error) {
 	r, err := c.caretakerCall(ctx, "exec.caretaker_health_step", params)
 	if err != nil {
 		return CaretakerHealthResult{}, err
 	}
 	return strictResult[CaretakerHealthResult](r, []string{"action", "reason"})
 }
-func (c *Client) CaretakerScopedHealth(ctx context.Context, params any) (CaretakerScopedHealthResult, error) {
+func (c *Client) caretakerScopedHealth(ctx context.Context, params any) (CaretakerScopedHealthResult, error) {
 	r, err := c.caretakerCall(ctx, "exec.caretaker_scoped_health_step", params)
 	if err != nil {
 		return CaretakerScopedHealthResult{}, err
 	}
 	return strictResult[CaretakerScopedHealthResult](r, []string{"decision", "tenant", "environment", "action", "error_code"})
 }
-func (c *Client) CaretakerReplacement(ctx context.Context, params any) (CaretakerReplacementResult, error) {
+func (c *Client) CaretakerReplacement(ctx context.Context, params CaretakerReplacementParams) (CaretakerReplacementResult, error) {
 	r, err := c.caretakerCall(ctx, "exec.caretaker_replacement_step", params)
 	if err != nil {
 		return CaretakerReplacementResult{}, err
 	}
 	return strictResult[CaretakerReplacementResult](r, []string{"decision", "source_event", "generation", "count", "tenant", "environment", "repo", "charter_key", "registration_id", "error_code"})
 }
-func (c *Client) CaretakerFence(ctx context.Context, params any) (CaretakerFenceResult, error) {
+func (c *Client) caretakerFence(ctx context.Context, params any) (CaretakerFenceResult, error) {
 	r, err := c.caretakerCall(ctx, "exec.caretaker_generation_fence", params)
 	if err != nil {
 		return CaretakerFenceResult{}, err
 	}
 	return strictResult[CaretakerFenceResult](r, []string{"decision", "generation", "error_code"})
 }
-func (c *Client) CaretakerIsolation(ctx context.Context, params any) (CaretakerIsolationResult, error) {
+func (c *Client) caretakerIsolation(ctx context.Context, params any) (CaretakerIsolationResult, error) {
 	r, err := c.caretakerCall(ctx, "exec.caretaker_environment_isolation", params)
 	if err != nil {
 		return CaretakerIsolationResult{}, err
 	}
 	return strictResult[CaretakerIsolationResult](r, []string{"decision", "key", "error_code"})
 }
-func (c *Client) CaretakerProgress(ctx context.Context, params any) (CaretakerProgressResult, error) {
+func (c *Client) CaretakerProgress(ctx context.Context, params CaretakerProgressParams) (CaretakerProgressResult, error) {
 	r, err := c.caretakerCall(ctx, "exec.initiative_progress_step", params)
 	if err != nil {
 		return CaretakerProgressResult{}, err
 	}
 	return strictResult[CaretakerProgressResult](r, []string{"decision", "error_code"})
 }
-func (c *Client) CaretakerVisibleDuty(ctx context.Context, params any) (CaretakerDutyResult, error) {
+func (c *Client) caretakerVisibleDuty(ctx context.Context, params any) (CaretakerDutyResult, error) {
 	r, err := c.caretakerCall(ctx, "exec.visible_duty_step", params)
 	if err != nil {
 		return CaretakerDutyResult{}, err
 	}
 	return strictResult[CaretakerDutyResult](r, []string{"decision"})
 }
-func (c *Client) CaretakerRunningPlan(ctx context.Context, params any) (CaretakerRunningPlanResult, error) {
+func (c *Client) caretakerRunningPlan(ctx context.Context, params any) (CaretakerRunningPlanResult, error) {
 	r, err := c.caretakerCall(ctx, "exec.running_plan_step", params)
 	if err != nil {
 		return CaretakerRunningPlanResult{}, err

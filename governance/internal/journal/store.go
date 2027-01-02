@@ -856,8 +856,14 @@ func (s *Store) UpdateDuty(ctx context.Context, aggregate string, d Duty) (Duty,
 // ResultRecoveryDutyKinds is the closed set emitted by result read, save and
 // ACK reconciliation. Keeping it next to OpenResultDuties prevents a terminal
 // ACK from closing unrelated approval, event or transport duties.
-var ResultRecoveryDutyKinds = []string{
-	"result_source_unknown", "result_source_mismatch", "reconcile_result", "event_blocked",
+var resultRecoveryDutyKinds = [...]string{
+	"result_source_unknown", "result_source_mismatch", "reconcile_result", "result_event_blocked",
+}
+
+func ResultRecoveryDutyKinds() []string {
+	out := make([]string, len(resultRecoveryDutyKinds))
+	copy(out, resultRecoveryDutyKinds[:])
+	return out
 }
 
 // OpenResultDuties reports exact readiness/ACK recovery work for the supplied
@@ -871,7 +877,7 @@ func (s *Store) OpenResultDuties(ctx context.Context, itemKeys ...string) (bool,
 	for _, key := range itemKeys {
 		predicates = append(predicates, `(stable_key=`+q(key)+` OR left(stable_key,length(`+q(key)+`)+2)=`+q(key+"::")+`)`)
 	}
-	kinds := quotedList(ResultRecoveryDutyKinds)
+	kinds := quotedList(ResultRecoveryDutyKinds())
 	out, err := s.psql(ctx, `SELECT EXISTS(SELECT 1 FROM governance_duties WHERE NOT closed AND kind IN (`+kinds+`) AND (`+strings.Join(predicates, " OR ")+`))`)
 	return out == "t", err
 }

@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"example.com/acme-org/fleet-kit/governance/internal/service"
 )
 
 func TestStrictProductionJSONRejectsExcessBeforeDecode(t *testing.T) {
@@ -25,6 +27,30 @@ func TestStrictProductionJSONRejectsExcessBeforeDecode(t *testing.T) {
 	}
 	if err := readStrictJSON(path, &got); err == nil || !strings.Contains(err.Error(), "duplicate JSON member") {
 		t.Fatalf("strict reader accepted duplicate: %v", err)
+	}
+}
+
+func TestStrictProductionJSONRejectsMissingAndNullMembers(t *testing.T) {
+	path := t.TempDir() + "/request.json"
+	valid := `{"role":"repo","identity":{"tenant":"acme","environment":"production","repo":"widget"},"key":"key","initiative_id":"initiative","item_key":"item","plan_digest":"plan","operation_id":"operation","graph_revision":1,"approved_areas":[],"charter":{"objective":"objective","key_results":[],"readable":true},"permission_id":"permission","grant_version":1,"service_id":"service","request_key":"request"}`
+	if err := os.WriteFile(path, []byte(valid), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var got service.LaunchRequest
+	if err := readStrictJSON(path, &got); err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range []string{
+		strings.Replace(valid, `,"grant_version":1`, "", 1),
+		strings.Replace(valid, `"approved_areas":[]`, `"approved_areas":null`, 1),
+		strings.Replace(valid, `"identity":{"tenant":"acme","environment":"production","repo":"widget"}`, `"identity":null`, 1),
+	} {
+		if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := readStrictJSON(path, &got); err == nil {
+			t.Fatalf("accepted invalid production shape %s", raw)
+		}
 	}
 }
 

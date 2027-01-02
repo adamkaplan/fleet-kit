@@ -47,4 +47,31 @@ exit 0; no output
 
 The worker has no prebuilt Lean artifacts or disposable PostgreSQL process configured. Pinned Lean 4.37 build/vector replay, PostgreSQL integration, race/crash/process-restart, production-binary and full-repository suites were therefore not claimed as passing. They remain heavy-executor verification items. No skipped result is represented as a pass.
 
+## 2cf join repair
+
+The repair keeps the 230 Caretaker vectors unchanged and makes the Go boundary
+strictly typed, with closed production request shapes and bounded JSON depth.
+Permission, service, replacement-event and request keys now carry the trusted
+namespace in length-prefixed database identities. Replacement commits compare the
+same namespace-local registry revision that Lean read, while lifecycle retirement
+CASes the complete saved row. Public result-duty recovery kinds are immutable to
+callers; ACK reconciliation can close only the exact result recovery family.
+
+Focused checks completed in the light worker:
+
+- `lake build` in `fsm/generic-exec-kernel`
+- Caretaker Step 3a vector guard: 230 rows, zero parser probes rejected
+- focused Go strict-shape, kernel-result and persisted-fact controls
+- Go compile-only checks for all packages
+- `git diff --check`
+- the requested Step 0a, toolchain-pin, vendored-kernel and carry controls
+- switchboard role-file and hygiene controls with zero skips
+
+The real PostgreSQL/race/crash classes were not run because no disposable database
+or process harness was configured. Full Go execution similarly lacked the required
+production binary, kernel and database environment variables. `tools/guard-set --run`
+was attempted but timed out after exposing repository-wide pre-existing failures;
+the unrelated scaffold failures were reproduced on the proof-only base. No such
+unrun or failing item is represented as a pass.
+
 The final candidate commit and tree are reported by `git` after commit and by the handoff response; a commit cannot contain its own final SHA.

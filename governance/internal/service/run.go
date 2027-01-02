@@ -468,7 +468,7 @@ func readAndSaveResult(ctx context.Context, cfg Config, loop *Loop, store *journ
 			return err
 		}
 	} else {
-		if err := loop.visibleDuty(ctx, order.OperationID, "event_blocked", order.IdempotencyKey+"::"+record.Result.ReceiptID); err != nil {
+		if err := loop.visibleDuty(ctx, order.OperationID, "result_event_blocked", order.IdempotencyKey+"::"+record.Result.ReceiptID); err != nil {
 			return fmt.Errorf("record event-blocked duty %s: %w", order.ItemID, err)
 		}
 	}
@@ -489,7 +489,7 @@ func closeResultDuties(ctx context.Context, cfg Config, loop *Loop, order journa
 	// result/ACK path. A duty for the same aggregate with another authority or
 	// event cause is never consumed as collateral.
 	for _, stable := range []string{order.IdempotencyKey, order.IdempotencyKey + "::" + receipt} {
-		for _, kind := range journal.ResultRecoveryDutyKinds {
+		for _, kind := range journal.ResultRecoveryDutyKinds() {
 			if err := loop.Journal().CloseDuties(ctx, cfg.Options.Namespace+"::run-duty::"+stable, kind); err != nil {
 				return fmt.Errorf("close result recovery duties %s: %w", order.ItemID, err)
 			}
@@ -537,7 +537,7 @@ func reconcileUnackedResultsWithHook(ctx context.Context, cfg Config, loop *Loop
 			continue
 		}
 		if blocked.Blocks(row.Result.ItemID) {
-			if dutyErr := loop.visibleDuty(ctx, row.Order.OperationID, "event_blocked", row.Order.IdempotencyKey+"::"+row.Result.ReceiptID); dutyErr != nil {
+			if dutyErr := loop.visibleDuty(ctx, row.Order.OperationID, "result_event_blocked", row.Order.IdempotencyKey+"::"+row.Result.ReceiptID); dutyErr != nil {
 				failures = append(failures, dutyErr)
 			}
 			continue

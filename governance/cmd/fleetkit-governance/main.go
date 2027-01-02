@@ -10,6 +10,8 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"syscall"
 	"time"
 
@@ -231,6 +233,11 @@ func readStrictJSON(path string, value any) error {
 	if err := rejectDuplicateJSON(raw); err != nil {
 		return err
 	}
+	if typ := reflect.TypeOf(value); typ.Kind() == reflect.Pointer {
+		if err := exactProductionShape(raw, typ.Elem()); err != nil {
+			return err
+		}
+	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(value); err != nil {
@@ -248,8 +255,11 @@ func readStrictJSON(path string, value any) error {
 
 func rejectDuplicateJSON(raw []byte) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
-	var walk func() error
-	walk = func() error {
+	var walk func(int) error
+	walk = func(depth int) error {
+		if depth > 64 {
+			return errors.New("production JSON exceeds depth limit")
+		}
 		token, err := dec.Token()
 		if err != nil {
 			return err
@@ -274,7 +284,7 @@ func rejectDuplicateJSON(raw []byte) error {
 					return fmt.Errorf("duplicate JSON member %q", name)
 				}
 				seen[name] = true
-				if err := walk(); err != nil {
+				if err := walk(depth + 1); err != nil {
 					return err
 				}
 			}
@@ -282,7 +292,7 @@ func rejectDuplicateJSON(raw []byte) error {
 			return err
 		case '[':
 			for dec.More() {
-				if err := walk(); err != nil {
+				if err := walk(depth + 1); err != nil {
 					return err
 				}
 			}
@@ -292,7 +302,7 @@ func rejectDuplicateJSON(raw []byte) error {
 			return errors.New("unexpected JSON delimiter")
 		}
 	}
-	if err := walk(); err != nil {
+	if err := walk(0); err != nil {
 		return err
 	}
 	var trailing any
@@ -301,6 +311,55 @@ func rejectDuplicateJSON(raw []byte) error {
 			return errors.New("trailing JSON")
 		}
 		return err
+	}
+	return nil
+}
+
+func exactProductionShape(raw []byte, typ reflect.Type) error {
+	for typ.Kind() == reflect.Pointer {
+		typ = typ.Elem()
+	}
+	if typ.Kind() != reflect.Struct {
+		return nil
+	}
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &object); err != nil {
+		return err
+	}
+	if object == nil {
+		return errors.New("production JSON is not an object")
+	}
+	fields := make(map[string]reflect.Type, typ.NumField())
+	for i := 0; i < typ.NumField(); i++ {
+		field := typ.Field(i)
+		name := strings.Split(field.Tag.Get("json"), ",")[0]
+		if name == "" || name == "-" {
+			continue
+		}
+		fields[name] = field.Type
+	}
+	for name := range object {
+		if _, ok := fields[name]; !ok {
+			return fmt.Errorf("production JSON member %q is unknown", name)
+		}
+	}
+	for name, fieldType := range fields {
+		member, ok := object[name]
+		if !ok {
+			return fmt.Errorf("production JSON member %q is missing", name)
+		}
+		if bytes.Equal(bytes.TrimSpace(member), []byte("null")) && fieldType.Kind() != reflect.Pointer {
+			return fmt.Errorf("production JSON member %q is null", name)
+		}
+		base := fieldType
+		for base.Kind() == reflect.Pointer {
+			base = base.Elem()
+		}
+		if base.Kind() == reflect.Struct {
+			if err := exactProductionShape(member, base); err != nil {
+				return fmt.Errorf("production JSON member %q: %w", name, err)
+			}
+		}
 	}
 	return nil
 }
