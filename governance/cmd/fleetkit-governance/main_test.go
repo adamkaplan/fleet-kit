@@ -13,6 +13,29 @@ import (
 	"example.com/acme-org/fleet-kit/governance/internal/service"
 )
 
+func TestCaretakerActorContextRequiresPrivateExactFile(t *testing.T) {
+	path := t.TempDir() + "/actor.json"
+	raw := `{"operation_id":"operation","namespace":"namespace","identity":{"tenant":"widget-team","environment":"staging","repo":"acme-org/widget-service"},"holder_id":"holder","holder_generation":2}`
+	if err := os.WriteFile(path, []byte(raw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readCaretakerActorContext(path); err == nil || !strings.Contains(err.Error(), "owner-only") {
+		t.Fatalf("accepted public actor context: %v", err)
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := readCaretakerActorContext(path); err != nil || got.OperationID != "operation" || got.HolderGeneration != 2 {
+		t.Fatalf("actor=%+v err=%v", got, err)
+	}
+	if err := os.WriteFile(path, []byte(strings.TrimSuffix(raw, "}")+`,"actor_operation_id":"forged"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readCaretakerActorContext(path); err == nil {
+		t.Fatal("accepted unknown actor-context member")
+	}
+}
+
 func TestStrictProductionJSONRejectsExcessBeforeDecode(t *testing.T) {
 	path := t.TempDir() + "/request.json"
 	if err := os.WriteFile(path, []byte(strings.Repeat("x", (1<<20)+1)), 0o600); err != nil {

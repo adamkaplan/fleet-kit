@@ -134,6 +134,7 @@ func caretakerLaunchBounded(ctx context.Context) (kernel.CaretakerLaunchResult, 
 	kernelPath := os.Getenv("GOVERNANCE_KERNEL")
 	databaseURL := os.Getenv("GOVERNANCE_DATABASE_URL")
 	namespace := os.Getenv("GOVERNANCE_CARETAKER_NAMESPACE")
+	actorContextPath := os.Getenv("GOVERNANCE_CARETAKER_ACTOR_CONTEXT_FILE")
 	if requestPath == "" || kernelPath == "" || databaseURL == "" || namespace == "" {
 		return kernel.CaretakerLaunchResult{}, errors.New("caretaker launch requires exact production configuration")
 	}
@@ -141,16 +142,25 @@ func caretakerLaunchBounded(ctx context.Context) (kernel.CaretakerLaunchResult, 
 	if err := readStrictJSON(requestPath, &request); err != nil {
 		return kernel.CaretakerLaunchResult{}, fmt.Errorf("read caretaker request: %w", err)
 	}
-	kc, err := kernel.NewClient(kernelPath)
-	if err != nil {
-		return kernel.CaretakerLaunchResult{}, err
-	}
-	defer kc.Close()
 	store, err := journal.Open(ctx, databaseURL)
 	if err != nil {
 		return kernel.CaretakerLaunchResult{}, err
 	}
 	defer store.Close()
+	actor, err := readCaretakerActorContext(actorContextPath)
+	if err != nil {
+		return kernel.CaretakerLaunchResult{}, service.OpenCaretakerActorContextDuty(ctx, store, namespace, request.PermissionID, request.RequestKey, err)
+	}
+	actor.Identity.Namespace = namespace
+	if err := service.ValidateCaretakerLaunchActorContext(ctx, store, namespace, request, actor); err != nil {
+		return kernel.CaretakerLaunchResult{}, service.OpenCaretakerActorContextDuty(ctx, store, namespace, request.PermissionID, request.RequestKey, err)
+	}
+	request.ActorContext = actor
+	kc, err := kernel.NewClient(kernelPath)
+	if err != nil {
+		return kernel.CaretakerLaunchResult{}, err
+	}
+	defer kc.Close()
 	caretaker, err := service.NewCaretakerService(kc, store, namespace)
 	if err != nil {
 		return kernel.CaretakerLaunchResult{}, err
@@ -228,6 +238,34 @@ func (r *configuredRecipient) Deliver(ctx context.Context, order journal.Order) 
 		return "", errors.New("recipient journal is not attached")
 	}
 	return r.outbox.Deliver(ctx, order)
+}
+
+func readCaretakerActorContext(path string) (service.CaretakerActorContext, error) {
+	var actor service.CaretakerActorContext
+	if path == "" {
+		return actor, errors.New("caretaker actor context is unavailable")
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return actor, fmt.Errorf("caretaker actor context unavailable: %w", err)
+	}
+	if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+		return actor, errors.New("caretaker actor context must be a regular file")
+	}
+	if info.Mode().Perm()&0o077 != 0 || info.Mode().Perm()&0o600 == 0 {
+		return actor, errors.New("caretaker actor context must be owner-only")
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || int(stat.Uid) != os.Geteuid() {
+		return actor, errors.New("caretaker actor context has a different owner")
+	}
+	if err := readStrictJSON(path, &actor); err != nil {
+		return service.CaretakerActorContext{}, fmt.Errorf("caretaker actor context malformed: %w", err)
+	}
+	if actor.OperationID == "" || actor.Namespace == "" || actor.Identity.Tenant == "" || actor.Identity.Environment == "" || actor.Identity.Repo == "" || actor.HolderID == "" || actor.HolderGeneration < 1 {
+		return service.CaretakerActorContext{}, errors.New("caretaker actor context is incomplete")
+	}
+	return actor, nil
 }
 
 func readStrictJSON(path string, value any) error { return readProductionJSON(path, value, true) }

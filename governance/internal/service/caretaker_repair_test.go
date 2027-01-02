@@ -52,7 +52,10 @@ func TestCaretakerServiceBindsActorCommitsThenReplaysAndAdvancesProgress(t *test
 		t.Fatal(err)
 	}
 	svc.SetClockForTest(func() time.Time { return time.Unix(100, 0) })
-	req := LaunchRequest{Role: "repo", Identity: identity, Key: "acme-org/widget-service", InitiativeID: "initiative-1", ItemKey: itemKey, PlanDigest: "plan-1", OperationID: operation, GraphRevision: 4, ApprovedAreas: []string{"api"}, Charter: journal.CaretakerCharter{Objective: "ship", KeyResults: []string{"open"}, Readable: true}, PermissionID: permissionID, GrantVersion: 2, ServiceID: serviceID, RequestKey: requestKey, ActorOperationID: operation + "-foreign"}
+	actor := CaretakerActorContext{OperationID: operation, Namespace: namespace, Identity: identity, HolderID: service.HolderID, HolderGeneration: service.HolderGeneration}
+	wrongActor := actor
+	wrongActor.OperationID += "-foreign"
+	req := LaunchRequest{Role: "repo", Identity: identity, Key: "acme-org/widget-service", InitiativeID: "initiative-1", ItemKey: itemKey, PlanDigest: "plan-1", OperationID: operation, GraphRevision: 4, ApprovedAreas: []string{"api"}, Charter: journal.CaretakerCharter{Objective: "ship", KeyResults: []string{"open"}, Readable: true}, PermissionID: permissionID, GrantVersion: 2, ServiceID: serviceID, RequestKey: requestKey, ActorContext: wrongActor}
 
 	if out, err := svc.Launch(ctx, req); err == nil || out != (kernel.CaretakerLaunchResult{}) {
 		t.Fatalf("wrong actor out=%+v err=%v", out, err)
@@ -63,7 +66,7 @@ func TestCaretakerServiceBindsActorCommitsThenReplaysAndAdvancesProgress(t *test
 		t.Fatalf("actor duty duties=%+v err=%v", duties, err)
 	}
 
-	req.ActorOperationID = operation
+	req.ActorContext = actor
 	_, overlapRevision, err := store.CaretakerRegistrySnapshotForNamespace(ctx, namespace)
 	if err != nil {
 		t.Fatal(err)
@@ -101,10 +104,10 @@ func TestCaretakerServiceBindsActorCommitsThenReplaysAndAdvancesProgress(t *test
 	}
 	assertCaretakerRegistryCount(t, ctx, svc, 1)
 
-	if out, err := svc.ApplyLifecycle(ctx, LifecycleRequest{RegistrationID: launched.RegistrationID, ActorOperationID: operation + "-foreign"}); err == nil || out != (kernel.CaretakerLifecycleResult{}) {
+	if out, err := svc.ApplyLifecycle(ctx, LifecycleRequest{RegistrationID: launched.RegistrationID, ActorContext: wrongActor}); err == nil || out != (kernel.CaretakerLifecycleResult{}) {
 		t.Fatalf("wrong lifecycle actor out=%+v err=%v", out, err)
 	}
-	lifecycle, err := svc.ApplyLifecycle(ctx, LifecycleRequest{RegistrationID: launched.RegistrationID, ActorOperationID: operation})
+	lifecycle, err := svc.ApplyLifecycle(ctx, LifecycleRequest{RegistrationID: launched.RegistrationID, ActorContext: actor})
 	if err != nil || lifecycle.Decision != "running" {
 		t.Fatalf("lifecycle out=%+v err=%v", lifecycle, err)
 	}
@@ -130,7 +133,10 @@ func TestCaretakerServiceBindsActorCommitsThenReplaysAndAdvancesProgress(t *test
 	event := journal.SavedCaretakerReplacementEvent{Identity: identity, RegistrationID: launched.RegistrationID, Generation: launched.Generation, Enabled: true, HealthAction: "surface_dead", ReplacementTrigger: true, Reconciled: true, RequestKey: "replace-" + namespace, SourceEvent: "event-" + namespace}
 	seedReplacementEvent(t, dsn, namespace, event)
 
-	replacement, err := svc.Replacement(ctx, ReplacementRequest{CurrentRegistrationID: launched.RegistrationID, ActorOperationID: operation})
+	rotatedActor := actor
+	rotatedActor.HolderID = rotated.HolderID
+	rotatedActor.HolderGeneration = rotated.HolderGeneration
+	replacement, err := svc.Replacement(ctx, ReplacementRequest{CurrentRegistrationID: launched.RegistrationID, ActorContext: rotatedActor})
 	if err != nil || replacement.Decision != "spawn" {
 		t.Fatalf("replacement out=%+v err=%v", replacement, err)
 	}
@@ -147,19 +153,29 @@ func TestCaretakerServiceBindsActorCommitsThenReplaysAndAdvancesProgress(t *test
 	if successor == nil || successor.Endpoint != rotated.Endpoint || successor.Repository != rotated.Repository || successor.QueueName != rotated.QueueName || successor.BlobNamespace != rotated.BlobNamespace || successor.SupervisorID != rotated.SupervisorID || successor.CharterID != rotated.CharterID || successor.EpicID != rotated.EpicID || successor.ChildLanding != rotated.ChildLanding || successor.HolderID != rotated.HolderID || successor.ServiceRegistrationID != rotated.RegistrationID {
 		t.Fatalf("successor kept mixed resources: %+v", successor)
 	}
-	replacementReplay, err := svc.Replacement(ctx, ReplacementRequest{CurrentRegistrationID: launched.RegistrationID, ActorOperationID: operation})
+	replacementReplay, err := svc.Replacement(ctx, ReplacementRequest{CurrentRegistrationID: launched.RegistrationID, ActorContext: rotatedActor})
 	if err != nil || replacementReplay.Decision != "replayed" || replacementReplay.RegistrationID != replacement.RegistrationID {
 		t.Fatalf("replacement replay out=%+v err=%v", replacementReplay, err)
 	}
 	assertCaretakerRegistryCount(t, ctx, svc, 2)
-	terminalReplay, err := svc.ApplyLifecycle(ctx, LifecycleRequest{RegistrationID: launched.RegistrationID, ActorOperationID: operation})
+	terminalReplay, err := svc.ApplyLifecycle(ctx, LifecycleRequest{RegistrationID: launched.RegistrationID, ActorContext: rotatedActor})
 	if err != nil || terminalReplay.Decision != "replayed" {
 		t.Fatalf("terminal lifecycle replay out=%+v err=%v", terminalReplay, err)
 	}
 	assertCaretakerRegistryCount(t, ctx, svc, 2)
 
-	progress := journal.SavedCaretakerProgress{RequestKey: "progress-" + namespace, Identity: identity, InitiativeID: "initiative-1", PlanDigest: "plan-1", OperationID: operation, WorkID: "work-1", RequiredItemKeys: []string{itemKey}, OwnedItemResults: []journal.CaretakerProgressItem{{ItemKey: itemKey, Fact: "satisfied"}}}
-	progressReq := InitiativeProgressRequest{Identity: identity, RequestKey: progress.RequestKey, ActorOperationID: operation, Candidate: progress}
+	progress := journal.SavedCaretakerProgress{RequestKey: "progress-" + namespace, Identity: identity, InitiativeID: "initiative-1", PlanDigest: "plan-1", OperationID: operation, WorkID: "work-1", RequiredItemKeys: []string{"forged"}, OwnedItemResults: []journal.CaretakerProgressItem{{ItemKey: "forged", Fact: "satisfied"}}}
+	order := journal.Order{OperationID: operation, IdempotencyKey: "order-" + namespace, ItemID: "A", ItemKey: itemKey, PlanDigest: "plan-1", GraphRevision: 4, SubmissionState: "admitted", WorkID: progress.WorkID}
+	if _, err := store.SaveOrder(ctx, order); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetOrderState(ctx, order.IdempotencyKey, "admitted", order.WorkID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SaveResult(ctx, journal.Result{ReceiptID: "receipt-" + namespace, OperationID: operation, ItemID: order.ItemID, WorkID: order.WorkID, ResultID: "result-" + namespace, Digest: "digest", EndState: "complete", OperationState: "complete", ProofSatisfied: true, ExpectedRev: 1}); err != nil {
+		t.Fatal(err)
+	}
+	progressReq := InitiativeProgressRequest{Identity: identity, RequestKey: progress.RequestKey, ActorContext: rotatedActor, Candidate: progress}
 	advanced, err := svc.ApplyInitiativeProgress(ctx, progressReq)
 	if err != nil || advanced.Decision != "advance" {
 		t.Fatalf("advance out=%+v err=%v", advanced, err)

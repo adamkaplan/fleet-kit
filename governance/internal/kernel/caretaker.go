@@ -332,7 +332,31 @@ func (c *Client) CaretakerLaunch(ctx context.Context, params CaretakerLaunchPara
 	if err != nil {
 		return CaretakerLaunchResult{}, err
 	}
-	return strictResult[CaretakerLaunchResult](r, []string{"decision", "generation", "registration_id", "status", "error_code"})
+	out, err := strictResult[CaretakerLaunchResult](r, []string{"decision", "generation", "registration_id", "status", "error_code"})
+	if err != nil {
+		return CaretakerLaunchResult{}, err
+	}
+	var expectedGeneration int64 = 1
+	for _, row := range params.Registry {
+		if row.Identity == params.Identity && row.InitiativeID == params.InitiativeID && row.ItemKey == params.ItemKey && row.GraphRevision == params.GraphRevision && row.Generation >= expectedGeneration {
+			expectedGeneration = row.Generation + 1
+		}
+	}
+	if out.Decision == "launched" && (out.RegistrationID != params.CaretakerRegistrationID || out.Generation != expectedGeneration || out.Status != "live") {
+		return CaretakerLaunchResult{}, errors.New("kernel launch echo does not match exact input")
+	}
+	if out.Decision == "replayed" {
+		matched := false
+		for _, row := range params.Registry {
+			if row.Identity == params.Identity && row.RequestKey == params.RequestKey && row.RegistrationID == out.RegistrationID && row.Generation == out.Generation && row.Status == out.Status {
+				matched = true
+			}
+		}
+		if !matched || out.RegistrationID != params.CaretakerRegistrationID {
+			return CaretakerLaunchResult{}, errors.New("kernel launch replay does not match exact registry")
+		}
+	}
+	return out, nil
 }
 func (c *Client) CaretakerLifecycle(ctx context.Context, params CaretakerLifecycleParams) (CaretakerLifecycleResult, error) {
 	r, err := c.caretakerCall(ctx, "exec.caretaker_lifecycle_step", params)
@@ -360,7 +384,19 @@ func (c *Client) CaretakerReplacement(ctx context.Context, params CaretakerRepla
 	if err != nil {
 		return CaretakerReplacementResult{}, err
 	}
-	return strictResult[CaretakerReplacementResult](r, []string{"decision", "source_event", "generation", "count", "tenant", "environment", "repo", "charter_key", "registration_id", "error_code"})
+	out, err := strictResult[CaretakerReplacementResult](r, []string{"decision", "source_event", "generation", "count", "tenant", "environment", "repo", "charter_key", "registration_id", "error_code"})
+	if err != nil {
+		return CaretakerReplacementResult{}, err
+	}
+	if out.Decision == "spawn" && (out.SourceEvent != params.SourceEvent || out.Generation != params.CurrentGeneration+1 || out.Count != params.ReplacementCount+1 || out.Tenant != params.Identity.Tenant || out.Environment != params.Identity.Environment || out.Repo != params.Identity.Repo || out.CharterKey != params.CharterKey || out.RegistrationID != params.RuntimeIdentity) {
+		return CaretakerReplacementResult{}, errors.New("kernel replacement echo does not match exact input")
+	}
+	if out.Decision == "replayed" {
+		if params.Successor == nil || out.RegistrationID != params.Successor.RegistrationID || out.Generation != params.Successor.SuccessorGeneration || out.Count != params.Successor.ReplacementCount {
+			return CaretakerReplacementResult{}, errors.New("kernel replacement replay does not match exact successor")
+		}
+	}
+	return out, nil
 }
 func (c *Client) caretakerFence(ctx context.Context, params any) (CaretakerFenceResult, error) {
 	r, err := c.caretakerCall(ctx, "exec.caretaker_generation_fence", params)
