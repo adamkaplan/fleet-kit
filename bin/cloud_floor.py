@@ -11487,31 +11487,46 @@ def retire_pod_launcher(state, env=None):
 def _authorized_refusal_for_read(worker_name, state):
     """Look up an owner+supervisor-scoped persisted pre-send refusal when no cloud record exists; refuses ambiguity."""
     from fleetkit.exec_client import SubmissionStore
+    from fleetkit.exec_client import CodecError
     store_path = os.path.join(str(state), "exec-submissions.json")
-    if not os.path.isfile(store_path):
-        return None, ""
-    owner, supervisor_id = _exec_supervisor_identity(_ensure_floor_settings())
-    if not owner or not supervisor_id:
-        return None, ""
-    return SubmissionStore(store_path).get_authorized_refusal(
-        owner=owner, supervisor_id=supervisor_id, worker=worker_name
-    )
+    store = SubmissionStore(store_path)
+    try:
+        if not store.authority_present():
+            return None, ""
+        owner, supervisor_id = _exec_supervisor_identity(_ensure_floor_settings())
+        if not owner or not supervisor_id:
+            return None, ""
+        environment = (_ensure_floor_settings().get("CW_FLOOR_ENVIRONMENT") or "production").strip() or "production"
+        return store.get_authorized_refusal(
+            owner=owner, supervisor_id=supervisor_id, worker=worker_name,
+            environment=environment,
+        )
+    except CodecError as err:
+        return None, err.code
 
 def _status_authorized_refusals(state, seen_workers):
     """List owner+supervisor-scoped persisted pre-send refusals for absent cloud records; flags ambiguity loudly."""
     from fleetkit.exec_client import SubmissionStore
+    from fleetkit.exec_client import CodecError
     store_path = os.path.join(str(state), "exec-submissions.json")
-    if not os.path.isfile(store_path):
-        return [], []
-    owner, supervisor_id = _exec_supervisor_identity(_ensure_floor_settings())
-    if not owner or not supervisor_id:
-        return [], []
     store = SubmissionStore(store_path)
-    by_worker = {
-        w: [(str(ent.get("domain_key") or ""), ent) for ent in items]
-        for w, items in store.list_authorized_refusals(owner=owner, supervisor_id=supervisor_id).items()
-        if w not in seen_workers
-    }
+    try:
+        if not store.authority_present():
+            return [], []
+        settings = _ensure_floor_settings()
+        owner, supervisor_id = _exec_supervisor_identity(settings)
+        if not owner or not supervisor_id:
+            return [], []
+        environment = (settings.get("CW_FLOOR_ENVIRONMENT") or "production").strip() or "production"
+        by_worker = {
+            w: [(str(ent.get("domain_key") or ""), ent) for ent in items]
+            for w, items in store.list_authorized_refusals(owner=owner, supervisor_id=supervisor_id, environment=environment).items()
+            if w not in seen_workers
+        }
+    except CodecError as err:
+        return ["      cloud submission-store: Floor refusal lookup failed (error=%s)" % scrub(err.code, 80)], [
+            {"worker": "submission-store", "backend": "floor", "state": "rejected", "error_code": err.code}
+        ]
     lines, rows = [], []
     for w in sorted(by_worker):
         items = by_worker[w]
@@ -11543,8 +11558,8 @@ def bind(namespace):
         if record is None and D["valid_name"](args.name):
             state = D["H"]["state_dir_path"]()
             ref_entry, ref_err = _authorized_refusal_for_read(args.name, state)
-            if ref_err == "ambiguous_refusal_record":
-                raise D["H"]["LaunchError"]("%s: refused: ambiguous_refusal_record" % args.name)
+            if ref_err:
+                raise D["H"]["LaunchError"]("%s: refused: %s" % (args.name, scrub(ref_err, 80)))
             if ref_entry is not None:
                 code = str(ref_entry.get("error_code") or "commissioning_refused")
                 print(scrub("floor: state rejected, resolved_rev "))

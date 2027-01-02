@@ -1563,8 +1563,12 @@ class TestExecClientWiring(Base):
                 with self.assertRaises(RuntimeError):
                     self._call_launch_floor(args_crash)
             self.assertEqual(self.server.count("POST", "/v1/work/admissions"), before_posts)
-            sub_data = json.loads((self.state / "exec-submissions.json").read_text(encoding="utf-8"))
-            self.assertTrue(any(v["state"] == "transport_queued" for v in sub_data["entries"].values()))
+            cached_domains = json.loads((self.state / "exec-spec-cache.json").read_text(encoding="utf-8"))["specs"]
+            submission_store = ec.SubmissionStore(self.state / "exec-submissions.json")
+            self.assertTrue(any(
+                (submission_store.get(domain_key) or {}).get("state") == "transport_queued"
+                for domain_key in cached_domains
+            ))
 
             # Re-run launch_floor: MUST reconcile via GET lookup (absent -> indeterminate), NEVER send POST!
             with self.assertRaises(self.m.CloudError) as cm_ind:

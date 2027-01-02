@@ -35,6 +35,8 @@ REPO = Path(__file__).resolve().parents[2]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
+from fleetkit import exec_client as ec
+
 
 def _load_switchboard():
     name = "_sb_ct_direct_test"
@@ -1934,9 +1936,9 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
                 self.assertEqual(rec_cod["work_id"], "wrk_confirmed_coder")
                 spec_doc = json.loads((state / "exec-spec-cache.json").read_text(encoding="utf-8"))
                 self.assertEqual(spec_doc["specs"][coder_domain]["work_id"], "wrk_confirmed_coder")
-                submission_doc = json.loads((state / "exec-submissions.json").read_text(encoding="utf-8"))
-                self.assertEqual(submission_doc["entries"][coder_domain]["state"], "admitted")
-                self.assertEqual(submission_doc["entries"][coder_domain]["work_id"], "wrk_confirmed_coder")
+                submission_entry = ec.SubmissionStore(state / "exec-submissions.json").get(coder_domain)
+                self.assertEqual(submission_entry["state"], "admitted")
+                self.assertEqual(submission_entry["work_id"], "wrk_confirmed_coder")
                 # (e) A same-named record replaced during lookup is never bound to the old run.
                 rec_reused = json.loads((state / "cloud" / "coder-reused.json").read_text(encoding="utf-8"))
                 self.assertEqual(rec_reused["exec_idempotency_key"], "idem-coder-new")
@@ -1976,9 +1978,9 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
                     "launch_meta": {"worker": "ct-err", "idempotency_key": "idem-ct-err", "exec_role": "caretaker"},
                 }
                 (state / "exec-spec-cache.json").write_text(json.dumps(err_spec_doc), encoding="utf-8")
-                err_store_doc = json.loads((state / "exec-submissions.json").read_text(encoding="utf-8"))
-                err_store_doc["entries"][err_domain] = {"state": "transport_queued", "spec_sha256": spec_sha, "work_id": ""}
-                (state / "exec-submissions.json").write_text(json.dumps(err_store_doc), encoding="utf-8")
+                ec.SubmissionStore(state / "exec-submissions.json").step(
+                    err_domain, spec_sha, "queue_enqueued"
+                )
                 tr_eo = _ErrThenOkTr()
                 buf = io.StringIO()
                 with redirect_stderr(buf):
@@ -2123,7 +2125,7 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
                 self.assertEqual(str(spec_doc["specs"][domain].get("work_id") or ""), final_wid if final_wid and final_store_state == "admitted" else "")
                 disk_store = None
                 if (state / "exec-submissions.json").exists():
-                    disk_store = json.loads((state / "exec-submissions.json").read_text(encoding="utf-8"))["entries"].get(domain)
+                    disk_store = ec.SubmissionStore(state / "exec-submissions.json").get(domain)
                 self.assertEqual((disk_store or {}).get("state"), final_store_state)
                 if variants.get("legacy"):
                     self.assertEqual(
@@ -2206,7 +2208,7 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
                 tr = _Transport(); runner = cf.ExecSupervisorRunner(state, env=source)
                 try:
                     runner._reconcile_rejected_admissions(tr, source=source)
-                    interim = json.loads((state / "exec-submissions.json").read_text(encoding="utf-8"))["entries"][domain]
+                    interim = ec.SubmissionStore(state / "exec-submissions.json").get(domain)
                     self.assertEqual(interim["state"], "indeterminate")
                     self.assertEqual(interim["work_id"], "")
                     runner._reconcile_rejected_admissions(tr, source=source)
@@ -2217,7 +2219,7 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
                 self.assertEqual(tr.submits, 0)
                 disk_rec = json.loads((state / "cloud" / (worker + ".json")).read_text(encoding="utf-8"))
                 disk_spec = json.loads((state / "exec-spec-cache.json").read_text(encoding="utf-8"))["specs"][domain]
-                disk_store = json.loads((state / "exec-submissions.json").read_text(encoding="utf-8"))["entries"][domain]
+                disk_store = ec.SubmissionStore(state / "exec-submissions.json").get(domain)
                 self.assertEqual(disk_rec["work_id"], "wrk_two_tick")
                 self.assertEqual(disk_spec["work_id"], "wrk_two_tick")
                 self.assertEqual(disk_store["state"], "admitted")

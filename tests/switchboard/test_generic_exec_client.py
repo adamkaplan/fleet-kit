@@ -25,6 +25,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import types
@@ -225,7 +226,7 @@ class TestGenericExecClient(Base):
                 with self.subTest(path=unsafe.name), self.assertRaises(CodecError):
                     SubmissionStore(unsafe).get("key")
 
-            with mock.patch("fleetkit.exec_client.client.read_bytes", side_effect=PermissionError("unreadable")):
+            with mock.patch("fleetkit.exec_client.submission_store.read_bytes", side_effect=PermissionError("unreadable")):
                 with self.assertRaises(CodecError):
                     SubmissionStore(good).get("key")
 
@@ -239,19 +240,298 @@ class TestGenericExecClient(Base):
                 "state": "admitted", "spec_sha256": "a", "work_id": "wrk_ok",
                 "valid_json_padding": "",
             }}}
-            empty_size = len(json.dumps(below, sort_keys=True, indent=2, ensure_ascii=False).encode("utf-8"))
-            below["entries"]["key"]["valid_json_padding"] = "x" * (store._MAX_BYTES - empty_size)
-            self.assertEqual(len(json.dumps(below, sort_keys=True, indent=2, ensure_ascii=False).encode("utf-8")), store._MAX_BYTES)
+            manifest = store._ensure_manifest()
+            envelope = {
+                **store._entry_binding("key", store._entry_path("key"), manifest),
+                "entry": below["entries"]["key"],
+            }
+            empty_size = len(json.dumps(envelope, sort_keys=True, indent=2, ensure_ascii=False).encode("utf-8"))
+            below["entries"]["key"]["valid_json_padding"] = "x" * (store._MAX_ENTRY_BYTES - empty_size)
+            envelope["entry"] = below["entries"]["key"]
+            self.assertEqual(
+                len(json.dumps(envelope, sort_keys=True, indent=2, ensure_ascii=False).encode("utf-8")),
+                store._MAX_ENTRY_BYTES,
+            )
             store._save(below)
             self.assertEqual(store.get("key")["work_id"], "wrk_ok")
-            old_bytes = path.read_bytes()
+            entry_path = store._entry_path("key")
+            old_bytes = entry_path.read_bytes()
             oversized = {"entries": {"key": dict(below["entries"]["key"])}}
             oversized["entries"]["key"]["valid_json_padding"] += "x"
             with self.assertRaises(CodecError) as raised:
                 store._save(oversized)
             self.assertEqual(raised.exception.code, "store_capacity_exceeded")
-            self.assertEqual(path.read_bytes(), old_bytes)
+            self.assertEqual(entry_path.read_bytes(), old_bytes)
             self.assertEqual(store.get("key")["work_id"], "wrk_ok")
+
+    def test_submission_store_migrates_beyond_removed_count_and_preserves_exact_states(self):
+        from fleetkit.exec_client import SubmissionStore
+
+        former_whole_store_boundary_control = 8 * 1024
+        count_control = former_whole_store_boundary_control + 3
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "submissions.json"
+            states = ("transport_queued", "indeterminate", "admitted", "rejected")
+            entries = {}
+            for index in range(count_control):
+                state = states[index % len(states)]
+                entry = {
+                    "state": state,
+                    "spec_sha256": f"{index:064x}",
+                    "work_id": f"wrk_{index:06d}" if state == "admitted" else "",
+                }
+                if state == "rejected":
+                    entry.update(error_code="commissioning_refused", settlement_ack=f"ack-{index}")
+                entries[f"exact-key-{index}"] = entry
+            path.write_text(json.dumps({"entries": entries}), encoding="utf-8")
+
+            store = SubmissionStore(path)
+            for index, key in enumerate(entries):
+                self.assertEqual(store.get(key), entries[key], "generated member %d was omitted" % index)
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["schema"], store._MANIFEST_SCHEMA)
+            self.assertTrue(store._legacy_path.is_file())
+
+    def test_submission_store_migration_phase_crashes_recover_one_exact_source(self):
+        from fleetkit.exec_client import SubmissionStore
+
+        for phase in ("_migration_after_entry_files", "_migration_after_legacy_rename", "_migration_after_manifest"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as td:
+                path = Path(td) / "submissions.json"
+                exact = {
+                    "queued": {"state": "transport_queued", "spec_sha256": "a" * 64, "work_id": ""},
+                    "active": {"state": "indeterminate", "spec_sha256": "b" * 64, "work_id": ""},
+                    "admitted": {"state": "admitted", "spec_sha256": "c" * 64, "work_id": "wrk_admitted"},
+                    "refused": {
+                        "state": "rejected", "spec_sha256": "d" * 64, "work_id": "",
+                        "error_code": "approval_revoked", "settlement_ack": "ack-refused",
+                    },
+                }
+                original = json.dumps({"entries": exact}, sort_keys=True).encode("utf-8")
+                path.write_bytes(original)
+                archived = {
+                    "old-refusal": {
+                        "state": "rejected", "spec_sha256": "e" * 64, "work_id": "",
+                        "error_code": "quota_exceeded", "settlement_ack": "ack-old",
+                        "tombstone": True, "settlement_kind": "consumed_refusal",
+                    }
+                }
+                SubmissionStore(path).archive_path.write_text(json.dumps({"entries": archived}), encoding="utf-8")
+                store = SubmissionStore(path)
+                with mock.patch.object(store, phase, side_effect=RuntimeError("simulated migration crash")):
+                    with self.assertRaisesRegex(RuntimeError, "simulated migration crash"):
+                        store.get("active")
+                restarted = SubmissionStore(path)
+                for domain_key, entry in exact.items():
+                    self.assertEqual(restarted.get(domain_key), entry)
+                self.assertEqual(restarted.get("old-refusal"), archived["old-refusal"])
+                replay = restarted.try_begin_submit("old-refusal", archived["old-refusal"]["spec_sha256"])
+                self.assertEqual(replay["action"], "reject")
+                self.assertEqual(replay["error_code"], "quota_exceeded")
+                self.assertEqual(restarted._legacy_path.read_bytes(), original)
+                self.assertTrue(restarted._legacy_archive_path.is_file())
+
+    def test_submission_store_live_rejection_and_archive_tombstone_merge_exactly(self):
+        from fleetkit.exec_client import CodecError, SubmissionStore
+
+        live = {
+            "state": "rejected", "spec_sha256": "d" * 64, "work_id": "",
+            "error_code": "approval_revoked", "settlement_ack": "ack-live",
+            "owner": "owner-scope", "supervisor_id": "supervisor-scope",
+            "worker": "worker-exact", "idempotency_key": "idem-exact",
+            "environment": "production",
+        }
+        tombstone = dict(live, tombstone=True, settlement_kind="consumed_refusal")
+        for conflict in (False, True):
+            with self.subTest(conflict=conflict), tempfile.TemporaryDirectory() as td:
+                path = Path(td) / "submissions.json"
+                path.write_text(json.dumps({"entries": {"refusal": live}}), encoding="utf-8")
+                archived = dict(tombstone)
+                if conflict:
+                    archived["error_code"] = "different_refusal"
+                SubmissionStore(path).archive_path.write_text(json.dumps({"entries": {"refusal": archived}}), encoding="utf-8")
+                store = SubmissionStore(path)
+                if conflict:
+                    with self.assertRaises(CodecError) as raised:
+                        store.get("refusal")
+                    self.assertEqual(raised.exception.code, "submission_store_migration_conflict")
+                else:
+                    self.assertEqual(store.get("refusal"), live)
+
+    def test_submission_store_full_and_rename_failures_preserve_legacy_source_and_retry(self):
+        from fleetkit.exec_client import CodecError, SubmissionStore
+
+        for failure in ("entry-full", "legacy-copy"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as td:
+                path = Path(td) / "submissions.json"
+                exact = {"state": "transport_queued", "spec_sha256": "a" * 64, "work_id": ""}
+                original = json.dumps({"entries": {"key": exact}}, sort_keys=True).encode("utf-8")
+                path.write_bytes(original)
+                store = SubmissionStore(path)
+                real_replace, real_link = os.replace, os.link
+
+                def fail_replace(source, destination):
+                    if failure == "entry-full" and Path(destination) == store._entry_path("key"):
+                        raise OSError(28, "simulated quota failure")
+                    return real_replace(source, destination)
+
+                def fail_link(source, destination):
+                    if failure == "legacy-copy" and Path(destination) == store._legacy_path:
+                        raise OSError(5, "simulated link failure")
+                    return real_link(source, destination)
+
+                with mock.patch("fleetkit.exec_client.submission_store.os.replace", side_effect=fail_replace), mock.patch("fleetkit.exec_client.submission_store.os.link", side_effect=fail_link):
+                    with self.assertRaises(CodecError) as raised:
+                        store.get("key")
+                self.assertEqual(path.read_bytes(), original)
+                self.assertIn(raised.exception.code, ("submission_store_io_full", "submission_store_io_error"))
+                self.assertEqual(SubmissionStore(path).get("key"), exact)
+
+    def test_submission_store_keeps_101_separate_process_writes(self):
+        from fleetkit.exec_client import SubmissionStore
+
+        process_count = 101
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "submissions.json"
+            env = dict(os.environ, PYTHONPATH=str(REPO_ROOT))
+            processes = []
+            for index in range(process_count):
+                domain_key = "shared-collision" if index % 2 == 0 else "proc-%d" % index
+                code = (
+                    "import json; from fleetkit.exec_client import SubmissionStore; "
+                    f"s=SubmissionStore({str(path)!r}); "
+                    f"d=s.try_begin_submit({domain_key!r}, '{index:064x}'); "
+                    "print(json.dumps(d, sort_keys=True))"
+                )
+                processes.append(subprocess.Popen(
+                    [sys.executable, "-c", code], env=env,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                ))
+            decisions = []
+            for process in processes:
+                stdout, stderr = process.communicate(timeout=60)
+                self.assertEqual(process.returncode, 0, stdout + stderr)
+                decisions.append(json.loads(stdout))
+            store = SubmissionStore(path)
+            odd = [i for i in range(process_count) if i % 2]
+            for index in odd:
+                self.assertEqual(store.get(f"proc-{index}")["spec_sha256"], f"{index:064x}")
+                self.assertEqual(store.get(f"proc-{index}")["state"], "transport_queued")
+            self.assertEqual(sum(d["action"] == "allow_initial_submit" for d in decisions), len(odd) + 1)
+            shared = store.get("shared-collision")
+            self.assertEqual(shared["state"], "indeterminate")
+
+    def test_submission_store_authorized_refusal_pagination_and_scope_are_exact(self):
+        from fleetkit.exec_client import SubmissionStore
+
+        with tempfile.TemporaryDirectory() as td:
+            store = SubmissionStore(Path(td) / "submissions.json")
+            entries = {}
+            for index in range(3):
+                entries[f"ref-{index}"] = {
+                    "state": "rejected", "spec_sha256": f"{index:064x}", "work_id": "",
+                    "owner": "owner-scope", "supervisor_id": "supervisor-scope",
+                    "worker": f"worker-{index}", "idempotency_key": f"idem-{index}",
+                    "environment": "production" if index < 2 else "staging",
+                    "error_code": "approval_revoked",
+                }
+            store._save({"entries": entries})
+            cursor = ""
+            seen_workers = set()
+            page_count = 0
+            while True:
+                page = store.list_authorized_refusal_page(
+                    owner="owner-scope", supervisor_id="supervisor-scope",
+                    environment="production", cursor=cursor, page_size=1,
+                )
+                page_count += 1
+                seen_workers.update(page["by_worker"])
+                if not page["truncated"]:
+                    break
+                self.assertNotEqual(page["next_cursor"], cursor)
+                cursor = page["next_cursor"]
+            self.assertGreater(page_count, 1)
+            self.assertEqual(seen_workers, {"worker-0", "worker-1"})
+            exact, error = store.get_authorized_refusal(
+                owner="owner-scope", supervisor_id="supervisor-scope",
+                worker="worker-0", idempotency_key="idem-0", environment="production",
+            )
+            self.assertEqual(error, "")
+            self.assertEqual(exact["domain_key"], "ref-0")
+            missing, error = store.get_authorized_refusal(
+                owner="owner-scope", supervisor_id="supervisor-scope",
+                worker="worker-2", idempotency_key="idem-2", environment="production",
+            )
+            self.assertIsNone(missing)
+            self.assertEqual(error, "")
+
+    def test_submission_store_corrupt_entry_is_per_key_and_safe_paths_are_refused(self):
+        from fleetkit.exec_client import CodecError, SubmissionStore
+
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "submissions.json"
+            store = SubmissionStore(path)
+            store._save({"entries": {
+                "healthy": {"state": "admitted", "spec_sha256": "a" * 64, "work_id": "wrk_healthy"},
+                "broken": {"state": "indeterminate", "spec_sha256": "b" * 64, "work_id": ""},
+            }})
+            broken = store._entry_path("broken")
+            broken.write_bytes(b"not json")
+            self.assertEqual(store.get("healthy")["work_id"], "wrk_healthy")
+            with self.assertRaises(CodecError):
+                store.get("broken")
+
+            other = Path(td) / "wrong-name.json"
+            wrong = SubmissionStore(other)
+            wrong._save({"entries": {"right": {"state": "transport_queued", "spec_sha256": "c" * 64, "work_id": ""}}})
+            entry = wrong._entry_path("right")
+            doc = json.loads(entry.read_text(encoding="utf-8"))
+            doc["domain_key"] = "other"
+            entry.write_text(json.dumps(doc), encoding="utf-8")
+            with self.assertRaises(CodecError) as raised:
+                wrong.get("right")
+            self.assertEqual(raised.exception.code, "submission_entry_identity_mismatch")
+
+            symlink = Path(td) / "symlink.json"
+            symlink.symlink_to(path)
+            with self.assertRaises(CodecError):
+                SubmissionStore(symlink).get("healthy")
+
+    def test_submission_store_missing_membership_and_settlement_proof_are_immutable(self):
+        from fleetkit.exec_client import CodecError, SubmissionStore
+
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "settlements.json"
+            store = SubmissionStore(path)
+            key = "exact-refusal"
+            entry = {
+                "state": "rejected", "spec_sha256": "a" * 64, "work_id": "",
+                "error_code": "approval_revoked", "idempotency_key": "idem-exact",
+            }
+            store._save({"entries": {key: entry}})
+            self.assertTrue(store.mark_refusal_settled(key, entry["spec_sha256"], entry["idempotency_key"], "ack-A"))
+            exact_bytes = store._entry_path(key).read_bytes()
+            self.assertTrue(store.mark_refusal_settled(key, entry["spec_sha256"], entry["idempotency_key"], "ack-A"))
+            self.assertEqual(store._entry_path(key).read_bytes(), exact_bytes)
+            with self.assertRaises(CodecError) as conflict:
+                store.mark_refusal_settled(key, entry["spec_sha256"], entry["idempotency_key"], "ack-B")
+            self.assertEqual(conflict.exception.code, "settlement_ack_conflict")
+            self.assertEqual(store._entry_path(key).read_bytes(), exact_bytes)
+
+            store._entry_path(key).unlink()
+            with self.assertRaises(CodecError) as missing:
+                store.get(key)
+            self.assertEqual(missing.exception.code, "missing_submission_entry")
+            self.assertEqual(store.get("never-seen"), None)
+
+            store._save({"entries": {key: entry}})
+            envelope_path = store._entry_path(key)
+            envelope = json.loads(envelope_path.read_text(encoding="utf-8"))
+            envelope["store_id"] = "00000000-0000-4000-8000-000000000000"
+            envelope_path.write_text(json.dumps(envelope), encoding="utf-8")
+            os.chmod(envelope_path, 0o600)
+            with self.assertRaises(CodecError) as foreign:
+                store.get(key)
+            self.assertEqual(foreign.exception.code, "submission_entry_namespace_mismatch")
 
     def test_t1_direct_invented_roles_and_utf8_brief_digests(self):
         # Verify ASCII and Unicode shared brief digest vectors
