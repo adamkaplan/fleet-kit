@@ -23,6 +23,7 @@ var ErrMissingSavedRecord = codeError("missing_saved_record")
 var ErrHolderLeaseMissing = codeError("holder_lease_missing")
 var ErrHolderLeaseExpired = codeError("holder_lease_expired")
 var ErrHolderGenerationStale = codeError("holder_generation_stale")
+var ErrHolderUnattested = codeError("holder_unattested")
 
 // CodedError keeps policy/kernel error names exact and machine-checkable.
 type CodedError struct{ Code string }
@@ -311,7 +312,7 @@ func dispatchErrorCode(err error) string {
 	}
 	for target, code := range map[error]string{
 		ErrHolderLeaseMissing: "holder_lease_missing", ErrHolderLeaseExpired: "holder_lease_expired",
-		ErrHolderGenerationStale: "holder_generation_stale", ErrApprovalRequired: "approval_required",
+		ErrHolderGenerationStale: "holder_generation_stale", ErrHolderUnattested: "holder_unattested", ErrApprovalRequired: "approval_required",
 		ErrMissingSavedRecord: "missing_saved_record", delivery.ErrLookupRequired: "recipient_lookup_required",
 	} {
 		if errors.Is(err, target) {
@@ -628,7 +629,7 @@ func (l *Loop) AuthorizeOrder(ctx context.Context, order journal.Order, lastLook
 	}
 	holderState, err := l.readHolderState(ctx)
 	if err != nil {
-		if errors.Is(err, ErrHolderLeaseMissing) || errors.Is(err, ErrHolderLeaseExpired) || errors.Is(err, ErrHolderGenerationStale) {
+		if errors.Is(err, ErrHolderLeaseMissing) || errors.Is(err, ErrHolderLeaseExpired) || errors.Is(err, ErrHolderGenerationStale) || errors.Is(err, ErrHolderUnattested) {
 			return err
 		}
 		return fmt.Errorf("%w: read holder lease: %v", delivery.ErrPolicyUnknown, err)
@@ -781,6 +782,39 @@ func (l *Loop) invalidResult(ctx context.Context, item Item, code string) error 
 	}
 	return codeError(code)
 }
+func decodeKernelTerminalResult(raw []byte) (bool, string, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return false, "", fmt.Errorf("decode terminal decision: %w", err)
+	}
+	terminalRaw, hasTerminal := fields["terminal"]
+	stateRaw, hasState := fields["terminal_state"]
+	if !hasTerminal || !hasState {
+		return false, "", errors.New("terminal decision is missing required fields")
+	}
+	var terminal bool
+	if err := json.Unmarshal(terminalRaw, &terminal); err != nil {
+		return false, "", fmt.Errorf("decode terminal flag: %w", err)
+	}
+	var state string
+	if err := json.Unmarshal(stateRaw, &state); err != nil {
+		return false, "", fmt.Errorf("decode terminal state: %w", err)
+	}
+	switch state {
+	case "done", "failed", "cancelled", "indeterminate":
+		if !terminal {
+			return false, "", fmt.Errorf("contradictory terminal decision %q", state)
+		}
+	case "unknown":
+		if terminal {
+			return false, "", errors.New("contradictory terminal decision unknown=true")
+		}
+	default:
+		return false, "", fmt.Errorf("unknown terminal state %q", state)
+	}
+	return terminal, state, nil
+}
+
 func (l *Loop) kernelHasTerminalResult(ctx context.Context, itemKey string) (bool, error) {
 	results, err := l.store.Results(ctx, itemKey)
 	if err != nil {
@@ -795,13 +829,11 @@ func (l *Loop) kernelHasTerminalResult(ctx context.Context, itemKey string) (boo
 		if err != nil {
 			return false, err
 		}
-		var decision struct {
-			Terminal bool `json:"terminal"`
-		}
-		if err := json.Unmarshal(out, &decision); err != nil {
+		terminal, _, err := decodeKernelTerminalResult(out)
+		if err != nil {
 			return false, err
 		}
-		if decision.Terminal {
+		if terminal {
 			return true, nil
 		}
 	}
@@ -826,15 +858,13 @@ func (l *Loop) evidenceJSON() []any {
 		if !ok || !e.Verified || e.OperationID != item.OperationID || e.SpecSHA256 != item.SpecSHA256 || e.Goal != l.initiative.Goal || e.Commission != item.Commission || e.ItemRevision != item.Revision || e.Destination == "" || e.Revision == "" {
 			continue
 		}
-		out = append(out, map[string]any{"item_id": id, "goal": l.initiative.Goal, "commission": item.Commission, "revision": item.Revision, "spec_sha256": item.SpecSHA256, "repo": item.Repository, "verified": true, "terminal_state": "done", "proof_requirement": item.ProofRequirement, "landed_dest": e.Destination, "landed_rev": e.Revision, "base_ref": item.RequiredBaseRef, "proof_satisfied": true, "operation": operationView(item)})
+		terminalState := ""
+		if answer, ok := l.answers[id]; ok {
+			terminalState = answer.Terminal
+		}
+		out = append(out, map[string]any{"item_id": id, "goal": l.initiative.Goal, "commission": item.Commission, "revision": item.Revision, "spec_sha256": item.SpecSHA256, "repo": item.Repository, "verified": true, "terminal_state": terminalState, "proof_requirement": item.ProofRequirement, "landed_dest": e.Destination, "landed_rev": e.Revision, "base_ref": item.RequiredBaseRef, "proof_satisfied": true, "operation": operationView(item)})
 	}
 	return out
-}
-func eVerifiedState(e LandingEvidence) string {
-	if e.Verified {
-		return "done"
-	}
-	return ""
 }
 func (l *Loop) baseJSON() []any {
 	ids := make([]string, 0, len(l.bases))
@@ -907,7 +937,10 @@ func (l *Loop) readHolderState(ctx context.Context) (journal.HolderState, error)
 	if got.HolderID != l.opts.HolderID || got.Generation != l.opts.HolderGeneration || got.ActiveHolderID != l.opts.HolderID || got.ActiveGeneration != l.opts.HolderGeneration {
 		return journal.HolderState{}, ErrHolderGenerationStale
 	}
-	if !got.Attested || got.LeaseExpiresEpochS <= l.nowEpoch() {
+	if !got.Attested {
+		return journal.HolderState{}, ErrHolderUnattested
+	}
+	if got.LeaseExpiresEpochS <= l.nowEpoch() {
 		return journal.HolderState{}, ErrHolderLeaseExpired
 	}
 	return got, nil

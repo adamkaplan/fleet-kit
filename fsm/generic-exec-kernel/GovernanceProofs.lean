@@ -744,6 +744,8 @@ def ackAuthorityA : AckAuthorityInput := {
   expectedOperationId := "operation-A"
   expectedItemId := "A"
   expectedSpecSha256 := itemA.specSha256
+  expectedItemKey := "item-A"
+  expectedReceiptId := "receipt-A"
   claimItemKey := "item-A"
   claimItemId := "A"
   claimOperationId := "operation-A"
@@ -776,11 +778,17 @@ theorem ack_authority_uses_only_exact_saved_facts :
     let missing := decideAckAuthority { ackAuthorityA with receiptId := "" }
     let mismatch := decideAckAuthority { ackAuthorityA with orderWorkId := "work-other" }
     let unknown := decideAckAuthority { ackAuthorityA with endState := .unknown }
+    let foreignIdempotency := decideAckAuthority { ackAuthorityA with orderIdempotencyKey := "item-other" }
+    let foreignOrder := decideAckAuthority { ackAuthorityA with orderItemKey := "item-other" }
+    let foreignReceipt := decideAckAuthority { ackAuthorityA with receiptId := "receipt-other" }
     exact.allowAck = true ∧ takeover.allowAck = true ∧
       foreign.errorCode = "holder_generation_stale" ∧ future.errorCode = "holder_generation_stale" ∧
       missing.errorCode = "missing_saved_record" ∧ mismatch.errorCode = "receipt_binding_mismatch" ∧
-      unknown.errorCode = "result_end_state_unknown" :=
-  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+      unknown.errorCode = "result_end_state_unknown" ∧
+      foreignIdempotency.errorCode = "receipt_binding_mismatch" ∧
+      foreignOrder.errorCode = "receipt_binding_mismatch" ∧
+      foreignReceipt.errorCode = "receipt_binding_mismatch" :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 theorem result_terminal_vocabulary_is_closed :
     resultEndIsTerminal .done = true ∧ resultEndIsTerminal .failed = true ∧

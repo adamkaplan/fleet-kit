@@ -24,7 +24,6 @@ var (
 	ErrRevisionConflict         = errors.New("aggregate revision conflict")
 	ErrEventConflict            = errors.New("event identity or content conflict")
 	ErrOperationFailureConflict = errors.New("operation failure identity conflict")
-	ErrSchemaShapeMismatch      = errors.New("governance_schema_shape_mismatch")
 	ErrApprovalNotFound         = errors.New("saved approval not found")
 	ErrClaimNotFound            = errors.New("active claim not found")
 	ErrOrderNotFound            = errors.New("order not found")
@@ -38,9 +37,6 @@ func Open(ctx context.Context, dsn string) (*Store, error) {
 	}
 	s := &Store{dsn: dsn}
 	if _, err := s.psql(ctx, schema); err != nil {
-		if strings.Contains(err.Error(), ErrSchemaShapeMismatch.Error()) {
-			return nil, fmt.Errorf("%w: %v", ErrSchemaShapeMismatch, err)
-		}
 		return nil, fmt.Errorf("apply governance schema: %w", err)
 	}
 	return s, nil
@@ -119,6 +115,12 @@ type HolderState struct {
 }
 
 var ErrHolderStateNotFound = errors.New("saved holder state not found")
+var ErrHolderLeaseMissing = errors.New("holder_lease_missing")
+var ErrHolderLeaseExpired = errors.New("holder_lease_expired")
+var ErrHolderGenerationStale = errors.New("holder_generation_stale")
+var ErrHolderUnattested = errors.New("holder_unattested")
+var ErrMissingSavedRecord = errors.New("missing_saved_record")
+var ErrAckBindingMismatch = errors.New("receipt_binding_mismatch")
 
 // SaveHolderState is the single CAS transition for one namespace lease. The
 // supplied ExpectedRevision is the revision observed by the caller; a real
@@ -554,55 +556,80 @@ type AckAuthority struct {
 // locked namespace lease. now is an optional test seam (positive); production
 // passes zero and expiry is evaluated with PostgreSQL clock_timestamp after the lock.
 func (s *Store) RecordAckUnderLease(ctx context.Context, aggregate, itemKey, item, receipt, namespace, holder string, generation, activeGeneration, now int64, attested bool, approved ...AckAuthority) error {
-	if len(approved) != 1 || approved[0].ClaimItemKey != itemKey || approved[0].ClaimItemID != item || approved[0].ClaimOperationID == "" || approved[0].ClaimHolderID == "" || approved[0].ClaimHolderGen < 1 ||
-		approved[0].OrderID == "" || approved[0].OrderItemKey != itemKey || approved[0].OrderItemID != item || approved[0].OrderOperationID != approved[0].ClaimOperationID ||
-		approved[0].OrderSpecSHA256 == "" || approved[0].OrderWorkID == "" || approved[0].OrderSubmissionState == "" || approved[0].ResultReceiptID != receipt ||
-		approved[0].ResultOperationID != approved[0].ClaimOperationID || approved[0].ResultItemID != item || approved[0].ResultWorkID == "" || approved[0].ResultID == "" || approved[0].ResultDigest == "" || approved[0].ResultEndState == "" ||
-		approved[0].LeaseExpiresEpochS < 1 || approved[0].ExpectedRevision < 1 {
-		return ErrHolderStateNotFound
+	if len(approved) != 1 {
+		return ErrMissingSavedRecord
 	}
 	a := approved[0]
+	if a.ClaimItemKey != itemKey || a.ClaimItemID != item || a.ClaimOperationID == "" || a.ClaimHolderID == "" || a.ClaimHolderGen < 1 ||
+		a.OrderID != itemKey || a.OrderItemKey != itemKey || a.OrderItemID != item || a.OrderOperationID != a.ClaimOperationID ||
+		a.OrderSpecSHA256 == "" || a.OrderWorkID == "" || a.OrderSubmissionState != "admitted" || a.ResultReceiptID != receipt ||
+		a.ResultOperationID != a.ClaimOperationID || a.ResultItemID != item || a.ResultWorkID == "" || a.ResultID == "" || a.ResultDigest == "" || a.ResultEndState == "" {
+		return ErrAckBindingMismatch
+	}
+	if a.LeaseExpiresEpochS < 1 || a.ExpectedRevision < 1 {
+		return ErrMissingSavedRecord
+	}
 	clock := `floor(extract(epoch FROM clock_timestamp())::numeric)::bigint`
 	if now > 0 {
 		clock = strconv.FormatInt(now, 10)
 	}
 	sql := fmt.Sprintf(`WITH locked_holder AS MATERIALIZED (
- SELECT h.namespace,h.holder_id,h.generation,h.attested,h.lease_expires_epoch_s,h.active_holder_id,h.active_generation
- FROM governance_holder_state h
- WHERE h.namespace=%s AND h.holder_id=%s AND h.generation=%d AND h.active_holder_id=%s
-   AND h.active_generation=%d AND h.attested=%s AND h.lease_expires_epoch_s=%d
-   AND h.expected_revision=%d
- FOR UPDATE OF h
+ SELECT h.namespace,h.holder_id,h.generation,h.attested,h.lease_expires_epoch_s,h.active_holder_id,h.active_generation,h.expected_revision
+ FROM governance_holder_state h WHERE h.namespace=%s FOR UPDATE OF h
+), holder_status AS (
+ SELECT h.*, CASE
+   WHEN h.holder_id<>%s OR h.generation<>%d OR h.active_holder_id<>%s OR h.active_generation<>%d OR h.expected_revision<>%d OR h.lease_expires_epoch_s<>%d THEN 'holder_generation_stale'
+   WHEN NOT h.attested OR NOT %s THEN 'holder_unattested'
+   WHEN h.lease_expires_epoch_s<=%s THEN 'holder_lease_expired'
+   ELSE '' END code FROM locked_holder h
 ), exact_result AS (
- SELECT r.saved_at FROM locked_holder h
+ SELECT r.saved_at FROM holder_status h
  JOIN governance_claims c ON c.item_key=%s AND c.item_id=%s AND c.operation_id=%s
    AND c.holder_id=%s AND c.holder_gen=%d
- JOIN governance_orders o ON o.item_key=c.item_key AND o.idempotency_key=%s
-   AND o.item_id=%s AND o.operation_id=%s AND o.spec_sha256=%s
+ JOIN governance_orders o ON o.item_key=c.item_key AND o.idempotency_key=c.item_key
+   AND o.idempotency_key=%s AND o.item_key=%s AND o.item_id=%s AND o.operation_id=%s AND o.spec_sha256=%s
    AND o.submission_state=%s AND o.work_id=%s
  JOIN governance_results r ON r.operation_id=o.operation_id AND r.item_id=o.item_id AND r.work_id=o.work_id
    AND r.receipt_id=%s AND r.operation_id=%s AND r.item_id=%s AND r.work_id=%s
    AND r.result_id=%s AND r.digest=%s AND r.end_state=%s
- WHERE h.lease_expires_epoch_s > %s
+ WHERE h.code=''
 ), saved AS (
  INSERT INTO governance_receipt_acks(aggregate_id,item_id,receipt_id,result_saved_at)
  SELECT %s,%s,%s,saved_at FROM exact_result
  ON CONFLICT (aggregate_id,item_id,receipt_id) DO NOTHING RETURNING 1
+), outcome AS (
+ SELECT CASE
+   WHEN NOT EXISTS (SELECT 1 FROM locked_holder) THEN 'holder_lease_missing'
+   WHEN (SELECT code FROM holder_status)<>'' THEN (SELECT code FROM holder_status)
+   WHEN NOT EXISTS (SELECT 1 FROM exact_result) THEN 'missing_saved_record'
+   ELSE '' END code
 )
-SELECT EXISTS(SELECT 1 FROM exact_result)`,
-		q(namespace), q(holder), generation, q(holder), activeGeneration, b(attested), a.LeaseExpiresEpochS, a.ExpectedRevision,
+SELECT code FROM outcome`,
+		q(namespace), q(holder), generation, q(holder), activeGeneration, a.ExpectedRevision, a.LeaseExpiresEpochS, b(attested), clock,
 		q(itemKey), q(item), q(a.ClaimOperationID), q(a.ClaimHolderID), a.ClaimHolderGen,
-		q(a.OrderID), q(a.OrderItemID), q(a.OrderOperationID), q(a.OrderSpecSHA256), q(a.OrderSubmissionState), q(a.OrderWorkID),
-		q(a.ResultReceiptID), q(a.ResultOperationID), q(a.ResultItemID), q(a.ResultWorkID), q(a.ResultID), q(a.ResultDigest), q(a.ResultEndState), clock,
+		q(a.OrderID), q(itemKey), q(a.OrderItemID), q(a.OrderOperationID), q(a.OrderSpecSHA256), q(a.OrderSubmissionState), q(a.OrderWorkID),
+		q(a.ResultReceiptID), q(a.ResultOperationID), q(a.ResultItemID), q(a.ResultWorkID), q(a.ResultID), q(a.ResultDigest), q(a.ResultEndState),
 		q(aggregate), q(item), q(receipt))
 	out, err := s.psql(ctx, sql)
 	if err != nil {
 		return err
 	}
-	if out != "t" {
-		return ErrHolderStateNotFound
+	switch out {
+	case "":
+		return nil
+	case ErrHolderLeaseMissing.Error():
+		return ErrHolderLeaseMissing
+	case ErrHolderLeaseExpired.Error():
+		return ErrHolderLeaseExpired
+	case ErrHolderGenerationStale.Error():
+		return ErrHolderGenerationStale
+	case ErrHolderUnattested.Error():
+		return ErrHolderUnattested
+	case ErrMissingSavedRecord.Error():
+		return ErrMissingSavedRecord
+	default:
+		return fmt.Errorf("unknown ACK authority state %q", out)
 	}
-	return nil
 }
 func (s *Store) RecordResultSaveEvent(ctx context.Context, aggregate, item, receipt string) error {
 	key := aggregate + "::" + item + "::" + receipt
@@ -837,7 +864,7 @@ func (s *Store) OpenResultDuties(ctx context.Context, itemKeys ...string) (bool,
 	for _, key := range itemKeys {
 		predicates = append(predicates, `(stable_key=`+q(key)+` OR left(stable_key,length(`+q(key)+`)+2)=`+q(key+"::")+`)`)
 	}
-	out, err := s.psql(ctx, `SELECT EXISTS(SELECT 1 FROM governance_duties WHERE NOT closed AND kind IN ('reconcile_result','reconcile_ack','result_source_mismatch') AND (`+strings.Join(predicates, " OR ")+`))`)
+	out, err := s.psql(ctx, `SELECT EXISTS(SELECT 1 FROM governance_duties WHERE NOT closed AND (`+strings.Join(predicates, " OR ")+`))`)
 	return out == "t", err
 }
 

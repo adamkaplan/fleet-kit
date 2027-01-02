@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -422,13 +421,16 @@ func readAndSaveResult(ctx context.Context, cfg Config, loop *Loop, store *journ
 	if classifyErr != nil {
 		return fmt.Errorf("classify received result %s: %w", order.ItemID, classifyErr)
 	}
-	var classified struct {
-		Terminal bool `json:"terminal"`
+	terminal, terminalState, decodeErr := decodeKernelTerminalResult(out)
+	if decodeErr != nil {
+		dutyErr := loop.visibleDuty(ctx, order.OperationID, "result_source_mismatch", order.IdempotencyKey)
+		return errors.Join(fmt.Errorf("classify result %s: %w", order.ItemID, decodeErr), dutyErr)
 	}
-	if err := json.Unmarshal(out, &classified); err != nil || !classified.Terminal {
+	if !terminal {
 		dutyErr := loop.visibleDuty(ctx, order.OperationID, "result_source_mismatch", order.IdempotencyKey)
 		return errors.Join(fmt.Errorf("result %s is not terminal", order.ItemID), dutyErr)
 	}
+	record.Result.EndState = terminalState
 	if srcIsNotExactInitiative(loop, order) {
 		return fmt.Errorf("result %s order is outside the saved initiative", order.ItemID)
 	}
@@ -532,7 +534,7 @@ func reconcileUnackedResults(ctx context.Context, cfg Config, loop *Loop, store 
 			continue
 		}
 		if ackErr := loop.RecordAck(ctx, cfg.DutyAggregate, row.Result.ItemID, row.Result.ReceiptID); ackErr != nil {
-			failures = append(failures, errors.Join(fmt.Errorf("record ack %s: %w", row.Result.ItemID, ackErr), loop.visibleDuty(ctx, row.Order.OperationID, "reconcile_ack", row.Order.IdempotencyKey+"::"+row.Result.ReceiptID)))
+			failures = append(failures, errors.Join(fmt.Errorf("record ack %s: %w", row.Result.ItemID, ackErr), loop.visibleDuty(ctx, row.Order.OperationID, dispatchErrorCode(ackErr), row.Order.IdempotencyKey+"::"+row.Result.ReceiptID)))
 			continue
 		}
 		if closeErr := closeResultDuties(ctx, cfg, loop, row.Order, row.Result.ReceiptID); closeErr != nil {
