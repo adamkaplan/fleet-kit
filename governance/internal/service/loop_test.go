@@ -22,18 +22,15 @@ import (
 )
 
 func syntheticInitiative() Initiative {
-	return Initiative{
-		Goal:          "goal-1",
-		Commission:    "commission-1",
-		Revision:      "revision-1",
-		GraphRevision: 1,
-		PlanDigest:    "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
-		Items: []Item{
-			{ID: "A", OperationID: "operation-A", SpecSHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
-			{ID: "B", OperationID: "operation-B", SpecSHA256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", RequiresLanding: "A"},
-			{ID: "C", OperationID: "operation-C", SpecSHA256: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},
-		},
+	op := func(item, operation, spec string, priority int) Item {
+		return Item{ID: item, OperationID: operation, SpecSHA256: spec, Commission: "commission-1-" + item, Revision: "revision-1", Repository: "acme-org/widget-service", RequiredBaseRef: "refs/heads/main", LandingDestination: "refs/heads/main", ProofKind: "landed_code", ProofRequirement: "landed_commit", Priority: priority, Operation: OperationRecord{Assignment: "assignment-1", Item: item, ItemRevision: "revision-1", Role: "coder", RunningNumber: 1}}
 	}
+	b := op("B", "operation-B", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", 2)
+	b.RequiresLanding = "A"
+	return Initiative{InitiativeID: "initiative-synthetic", Goal: "goal-1", Commission: "commission-1", Revision: "revision-1", GraphRevision: 1, PlanDigest: "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", Assignment: "assignment-1", PermittedItems: []string{"A", "B", "C"}, Items: []Item{
+		op("A", "operation-A", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 1), b,
+		op("C", "operation-C", "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", 3),
+	}, Edges: []GraphEdge{{Dependent: "B", Predecessor: "A", RequiredRepo: "acme-org/widget-service", RequiredLandingDestination: "refs/heads/main", RequiredBaseRef: "refs/heads/main"}}}
 }
 
 func TestOnlyVerifiedLandedAUnlocksBWhileCCanRun(t *testing.T) {
@@ -50,7 +47,7 @@ func TestOnlyVerifiedLandedAUnlocksBWhileCCanRun(t *testing.T) {
 
 	first := loop.Tick(context.Background())
 	if got := first.ReadyItemIDs; !equalStrings(got, []string{"A", "C"}) {
-		t.Fatalf("initial ready = %v, want A,C", got)
+		t.Fatalf("initial ready = %v errors=%v graph=%v bases=%v, want A,C", got, first.Errors, loop.graph(), loop.baseJSON())
 	}
 	if got := loop.OrderCount(); got != 0 {
 		t.Fatalf("initial orders = %d, want 0 before approval", got)
@@ -63,6 +60,9 @@ func TestOnlyVerifiedLandedAUnlocksBWhileCCanRun(t *testing.T) {
 	loop.AcceptWorkerAnswer("A", Answer{Terminal: "transport_queued", Verified: true})
 	if got := loop.Tick(context.Background()).ReadyItemIDs; !equalStrings(got, []string{"A", "C"}) {
 		t.Fatalf("queued answer unlocked B: %v", got)
+	}
+	if _, err := loop.Journal().SaveResult(context.Background(), journal.Result{ReceiptID: t.Name() + "::A", OperationID: "operation-A", ItemID: "A", WorkID: "work-A", ResultID: "result-A", Digest: "digest-A", EndState: "done", OperationState: "succeeded", ProofSatisfied: true, EventID: t.Name() + "::A-result", ExpectedRev: 0}); err != nil {
+		t.Fatalf("save A result: %v", err)
 	}
 	loop.AcceptLandedEvidence("A", LandingEvidence{
 		Verified:     true,
@@ -101,7 +101,7 @@ func TestFailClosedInputsEmitZeroOrdersAndValidCaseEmitsOne(t *testing.T) {
 		{"changed-plan", func(o *Options) { o.ApprovalPlanDigest = "changed" }, 0, false},
 		{"self-check", func(o *Options) { o.AssessorID = o.ApproverID }, 0, false},
 		{"withdrawn-permission", func(o *Options) { o.PermissionWithdrawn = true }, 0, false},
-		{"expired-permission", func(o *Options) { o.PermissionExpiry = 1; o.NowEpochS = 2 }, 0, false},
+		{"expired-permission", func(o *Options) { o.PermissionExpiry = 1; o.Clock = func() time.Time { return time.Unix(2, 0) } }, 0, false},
 		{"unknown-authority", func(o *Options) { o.AuthorityID = "unknown"; o.KnownAuthorities = nil }, 0, false},
 		{"missing-kernel", func(o *Options) { o.KernelPath = "" }, 0, true},
 	}
@@ -123,13 +123,12 @@ func TestFailClosedInputsEmitZeroOrdersAndValidCaseEmitsOne(t *testing.T) {
 			if err := loop.Submit(context.Background(), syntheticInitiative()); err != nil {
 				t.Fatalf("submit: %v", err)
 			}
-			_ = loop.Tick(context.Background())
-			if got := loop.OrderCount(); got != 0 {
-				t.Fatalf("orders before mandate admission = %d, want 0", got)
+			if _, err := loop.Journal().SaveApproval(context.Background(), fixtureApproval(opts, syntheticInitiative())); err != nil {
+				t.Fatalf("save trusted approval: %v", err)
 			}
-			_ = loop.Tick(context.Background())
+			result := loop.Tick(context.Background())
 			if got := loop.OrderCount(); got != tc.wantOrders {
-				t.Fatalf("orders = %d, want %d", got, tc.wantOrders)
+				t.Fatalf("orders = %d, want %d errors=%v", got, tc.wantOrders, result.Errors)
 			}
 		})
 	}
@@ -274,7 +273,7 @@ func TestRealProcessRestartPersistsExactlyOneResultPerItem(t *testing.T) {
 		if len(got[id]) != 1 {
 			t.Fatalf("results for %s = %v, want exactly one", id, got[id])
 		}
-		count, err := store.CountOrders(context.Background(), "idempotency-"+id)
+		count, err := store.CountOrdersForItem(context.Background(), id)
 		if err != nil {
 			t.Fatalf("count %s orders: %v", id, err)
 		}
@@ -374,6 +373,20 @@ func startAckingRecipient(t *testing.T) string {
 	return path
 }
 
+func fixtureApproval(o Options, i Initiative) journal.Approval {
+	key := o.ApprovalKey
+	if key == "" {
+		key = o.Namespace + "::approval::" + i.PlanDigest + "::" + o.AuthorityID
+	}
+	return journal.Approval{ApprovalKey: key, PrincipalID: o.ApproverID, ApproverID: o.ApproverID, AssessorID: o.AssessorID, PlanDigest: o.ApprovalPlanDigest, ExpiresEpochS: o.PermissionExpiry, GrantVersion: o.GrantVersion, Revoked: o.PermissionWithdrawn}
+}
+
+func mandateFixture() json.RawMessage {
+	base := map[string]any{"author_id": "author-1", "assessment_id": "assessment-1", "approved_assessment_id": "assessment-1", "assessment_verdict": "pass", "requested_deliverable_rev": "delivery-revision-1", "approved_deliverable_rev": "delivery-revision-1", "assessed_deliverable_rev": "delivery-revision-1", "requested_criteria_rev": "criteria-revision-1", "approved_criteria_rev": "criteria-revision-1", "assessed_criteria_rev": "criteria-revision-1", "deliverable_kind": "required_landed_code", "repo_landing_available": true, "effect_class": "land_gated", "repo_access": "write", "landing_policy": "main_gated", "proof_requirement": "landed_commit", "delegation_enabled": false, "delegation_supported": false, "selected_branch": "feat/example", "selected_landing_destination": "refs/heads/main"}
+	record := map[string]any{"mandate_id": "mandate-1", "grant_version": 1, "principal_id": "approver-1", "tenant_id": "tenant-1", "environment": "development", "goal_rev": "goal-1", "criteria_rev": "criteria-revision-1", "delivery_rev": "delivery-revision-1", "deliverable_kind": "required_landed_code", "granted_approve_actor": "approver-1", "granted_commission_actor": "commissioner-1", "granted_choose_mode_actor": "chooser-1", "ceiling": map[string]any{"effect_class": "land_gated", "repo_access": "write", "landing_policy": "main_gated", "preview_access": "none", "egress_profile": "standard", "github_api_access": "none", "delegation_allowed": false, "remaining_depth": 0, "remaining_children": 0, "min_proof_requirement": "landed_commit", "deadline_epoch_s": 2000, "remaining_timeout_seconds": 900, "remaining_seats": 1, "max_inflight": 1, "current_inflight": 0, "max_brief_bytes": 4096}, "allowed_repos": []string{"acme-org/widget-service"}, "allowed_source_refs": []string{"refs/heads/main"}, "allowed_landing_destinations": []string{"refs/heads/main"}}
+	return mustJSON(map[string]any{"lookup": "present", "events": []any{map[string]any{"kind": "issued", "record": record}}, "mandate_id": "mandate-1", "grant_version": 1, "commissioner_id": "commissioner-1", "mode_chooser_id": "chooser-1", "action_held": false, "requested_goal_rev": "goal-1", "requested_tenant_id": "tenant-1", "requested_environment": "development", "requested_repo": "acme-org/widget-service", "requested_source_ref": "refs/heads/main", "requested_deadline_epoch_s": 1900, "requested_timeout_seconds": 600, "requested_seats": 1, "requested_brief_bytes": 512, "requested_deleg_depth": 0, "requested_deleg_children": 0, "base": base})
+}
+
 func validOptions(t *testing.T) Options {
 	t.Helper()
 	return Options{
@@ -389,7 +402,8 @@ func validOptions(t *testing.T) Options {
 		ApproverID:               "approver-1",
 		AssessorID:               "assessor-1",
 		PermissionExpiry:         2000,
-		NowEpochS:                1000,
+		Clock:                    func() time.Time { return time.Unix(1000, 0) },
+		MandateInput:             mandateFixture(),
 		HolderID:                 "holder-test",
 		HolderGeneration:         8,
 		ActiveHolderID:           "holder-test",

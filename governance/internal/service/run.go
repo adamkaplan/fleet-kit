@@ -154,7 +154,7 @@ func validateRunConfig(cfg Config) error {
 	if cfg.Options.ApprovalPlanDigest == "" || cfg.Options.AuthorityID == "" || cfg.Options.ApproverID == "" || cfg.Options.AssessorID == "" || cfg.Options.MandateID == "" || cfg.Options.GrantVersion < 1 {
 		return errors.New("run configuration requires exact saved approval records")
 	}
-	if cfg.Initiative.Goal == "" || cfg.Initiative.Commission == "" || cfg.Initiative.Revision == "" || len(cfg.Initiative.Items) == 0 {
+	if cfg.Initiative.InitiativeID == "" || cfg.Initiative.Goal == "" || cfg.Initiative.Commission == "" || cfg.Initiative.Revision == "" || len(cfg.Initiative.Items) == 0 {
 		return errors.New("run configuration requires an exact saved initiative")
 	}
 	return nil

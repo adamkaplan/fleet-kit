@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"strings"
-	"time"
 
 	"example.com/acme-org/fleet-kit/governance/internal/journal"
 )
@@ -19,18 +18,22 @@ var ErrMalformedEventDecision = errors.New("malformed gov.step_event output")
 
 // DecisionEvent is the exact transport fact presented to the ordered-event kernel step.
 type DecisionEvent struct {
-	EventID, InitiativeID, Source, ContentDigest, Answer string
-	Sequence                                             int64
-	Kind, ItemID                                         string
+	EventID, InitiativeID, Source, ContentDigest, Answer     string
+	Sequence                                                 int64
+	Kind, ItemID                                             string
+	MandateID, HolderID, PreviousHolderID                    string
+	GrantVersion, HolderGeneration, PreviousHolderGeneration int64
 }
 
 // EventDecision is the durable answer returned by the service. Result is the kernel's
 // opaque stored_answer; it is never synthesized by the Go shell.
 type EventDecision struct {
-	EventID, InitiativeID, Source, ContentDigest string
-	Kind, ItemID, Decision, Result, ErrorCode    string
-	Sequence, LastApplied, NextSequence          int64
-	AppliedEvents, WaitingEvents                 []journal.Event
+	EventID, InitiativeID, Source, ContentDigest             string
+	Kind, ItemID, Decision, Result, ErrorCode                string
+	MandateID, HolderID, PreviousHolderID                    string
+	GrantVersion, HolderGeneration, PreviousHolderGeneration int64
+	Sequence, LastApplied, NextSequence                      int64
+	AppliedEvents, WaitingEvents                             []journal.Event
 }
 
 type kernelStreamEvent struct {
@@ -64,8 +67,21 @@ func validateEvent(e DecisionEvent) error {
 	if strings.TrimSpace(e.Kind) == "" || strings.TrimSpace(e.ItemID) == "" {
 		return errors.New("event effect kind and item are required")
 	}
-	_, err := eventEffect(e.Kind)
-	return err
+	effect, err := eventEffect(e.Kind)
+	if err != nil {
+		return err
+	}
+	switch effect {
+	case "permission_withdrawal":
+		if e.MandateID == "" || e.GrantVersion < 1 {
+			return errors.New("permission event grant identity is incomplete")
+		}
+	case "holder_change":
+		if e.HolderID == "" || e.HolderGeneration < 1 || e.PreviousHolderGeneration < 1 {
+			return errors.New("holder event generation identity is incomplete")
+		}
+	}
+	return nil
 }
 
 func eventEffect(kind string) (string, error) {
@@ -189,7 +205,10 @@ func (l *Loop) ApplyEvent(ctx context.Context, incoming DecisionEvent) (EventDec
 	return EventDecision{
 		EventID: incoming.EventID, InitiativeID: incoming.InitiativeID, Source: incoming.Source,
 		ContentDigest: incoming.ContentDigest, Kind: incoming.Kind, ItemID: incoming.ItemID,
-		Decision: *kernelDecision.Decision, Result: *kernelDecision.StoredAnswer,
+		MandateID: incoming.MandateID, GrantVersion: incoming.GrantVersion, HolderID: incoming.HolderID,
+		HolderGeneration: incoming.HolderGeneration, PreviousHolderID: incoming.PreviousHolderID,
+		PreviousHolderGeneration: incoming.PreviousHolderGeneration,
+		Decision:                 *kernelDecision.Decision, Result: *kernelDecision.StoredAnswer,
 		ErrorCode: *kernelDecision.ErrorCode, Sequence: incoming.Sequence,
 		LastApplied: *kernelDecision.LastApplied, NextSequence: *kernelDecision.NextSequence,
 		AppliedEvents: applied, WaitingEvents: held,
@@ -343,7 +362,7 @@ func (l *Loop) eventGapDutyLocked(event DecisionEvent, out *kernelEventDecision)
 	stable := event.InitiativeID + "::" + event.Source + "::" + fmt.Sprint(*out.NextSequence)
 	return &journal.Duty{
 		DutyID: "event-gap::" + stable, OperationID: operationID, Kind: "reconcile_event_order",
-		AvailableAt: time.Now().UTC(), Owner: "governance-service", StableKey: stable,
+		AvailableAt: l.now(), Owner: "governance-service", StableKey: stable,
 	}
 }
 
@@ -353,21 +372,33 @@ func eventKernelFact(event journal.Event) any {
 
 func eventFromIncoming(event DecisionEvent, answer string) journal.Event {
 	return journal.Event{EventID: event.EventID, InitiativeID: event.InitiativeID, Source: event.Source,
-		Sequence: event.Sequence, ContentDigest: event.ContentDigest, Kind: event.Kind, ItemID: event.ItemID, Answer: answer}
+		Sequence: event.Sequence, ContentDigest: event.ContentDigest, Kind: event.Kind, ItemID: event.ItemID,
+		MandateID: event.MandateID, GrantVersion: event.GrantVersion, HolderID: event.HolderID,
+		HolderGeneration: event.HolderGeneration, PreviousHolderID: event.PreviousHolderID,
+		PreviousHolderGeneration: event.PreviousHolderGeneration, Answer: answer}
 }
 
 func sameIncomingEvent(stored journal.Event, incoming DecisionEvent) bool {
 	return stored.EventID == incoming.EventID && stored.InitiativeID == incoming.InitiativeID && stored.Source == incoming.Source &&
 		stored.Sequence == incoming.Sequence && stored.ContentDigest == incoming.ContentDigest &&
-		stored.Kind == incoming.Kind && stored.ItemID == incoming.ItemID && stored.Answer == incoming.Answer
+		stored.Kind == incoming.Kind && stored.ItemID == incoming.ItemID && stored.Answer == incoming.Answer &&
+		stored.MandateID == incoming.MandateID && stored.GrantVersion == incoming.GrantVersion &&
+		stored.HolderID == incoming.HolderID && stored.HolderGeneration == incoming.HolderGeneration &&
+		stored.PreviousHolderID == incoming.PreviousHolderID && stored.PreviousHolderGeneration == incoming.PreviousHolderGeneration
 }
 
 func decisionFromStoredEvent(event journal.Event) EventDecision {
 	fact := journal.Event{EventID: event.EventID, InitiativeID: event.InitiativeID, Source: event.Source,
-		Sequence: event.Sequence, ContentDigest: event.ContentDigest, Kind: event.Kind, ItemID: event.ItemID, Answer: event.Answer}
+		Sequence: event.Sequence, ContentDigest: event.ContentDigest, Kind: event.Kind, ItemID: event.ItemID,
+		MandateID: event.MandateID, GrantVersion: event.GrantVersion, HolderID: event.HolderID,
+		HolderGeneration: event.HolderGeneration, PreviousHolderID: event.PreviousHolderID,
+		PreviousHolderGeneration: event.PreviousHolderGeneration, Answer: event.Answer}
 	decision := EventDecision{EventID: event.EventID, InitiativeID: event.InitiativeID, Source: event.Source,
 		ContentDigest: event.ContentDigest, Kind: event.Kind, ItemID: event.ItemID,
-		Decision: event.Decision, Result: event.Answer, ErrorCode: event.ErrorCode, Sequence: event.Sequence,
+		MandateID: event.MandateID, GrantVersion: event.GrantVersion, HolderID: event.HolderID,
+		HolderGeneration: event.HolderGeneration, PreviousHolderID: event.PreviousHolderID,
+		PreviousHolderGeneration: event.PreviousHolderGeneration,
+		Decision:                 event.Decision, Result: event.Answer, ErrorCode: event.ErrorCode, Sequence: event.Sequence,
 		LastApplied: event.LastApplied, NextSequence: event.NextSequence}
 	if event.Decision == "applied" {
 		decision.AppliedEvents = []journal.Event{fact}
@@ -384,16 +415,56 @@ func (l *Loop) applyEventEffectLocked(event journal.Event) error {
 	}
 	switch effect {
 	case "permission_withdrawal":
-		l.permissionRevoked[event.ItemID] = true
+		if event.MandateID == "" || event.GrantVersion < 1 {
+			return errors.New("applied permission event grant identity is incomplete")
+		}
+		l.permissionEvents[event.ItemID] = appendEventIdentity(l.permissionEvents[event.ItemID], event)
 	case "holder_change":
-		l.holderFenced[event.ItemID] = true
+		if event.HolderID == "" || event.HolderGeneration < 1 || event.PreviousHolderGeneration < 1 {
+			return errors.New("applied holder event generation identity is incomplete")
+		}
+		l.holderEvents[event.ItemID] = appendEventIdentity(l.holderEvents[event.ItemID], event)
 	}
 	return nil
 }
 
+func appendEventIdentity(events []journal.Event, incoming journal.Event) []journal.Event {
+	for _, event := range events {
+		if event.EventID == incoming.EventID && event.InitiativeID == incoming.InitiativeID && event.Source == incoming.Source {
+			return events
+		}
+	}
+	return append(events, incoming)
+}
+func eventItems(events map[string][]journal.Event, itemID string) []journal.Event {
+	out := append([]journal.Event(nil), events[itemID]...)
+	out = append(out, events["*"]...)
+	out = append(out, events["all"]...)
+	return out
+}
 func (l *Loop) eventBlocksItemLocked(itemID string) bool {
-	return l.permissionRevoked[itemID] || l.permissionRevoked["*"] || l.permissionRevoked["all"] ||
-		l.holderFenced[itemID] || l.holderFenced["*"] || l.holderFenced["all"]
+	for _, event := range eventItems(l.permissionEvents, itemID) {
+		if event.MandateID == l.opts.MandateID && event.GrantVersion == l.opts.GrantVersion {
+			return true
+		}
+	}
+	var holderChanges []journal.Event
+	for _, events := range l.holderEvents {
+		holderChanges = append(holderChanges, events...)
+	}
+	for _, event := range holderChanges {
+		if l.opts.HolderGeneration < event.HolderGeneration {
+			return true
+		}
+		if l.opts.HolderGeneration == event.HolderGeneration && event.HolderID != "" && l.opts.HolderID != event.HolderID {
+			return true
+		}
+		if event.PreviousHolderGeneration > 0 && l.opts.HolderGeneration == event.PreviousHolderGeneration &&
+			(event.PreviousHolderID == "" || l.opts.HolderID == event.PreviousHolderID) {
+			return true
+		}
+	}
+	return false
 }
 
 // RecordAck is the service ACK boundary. It observes the same durable event effects as dispatch

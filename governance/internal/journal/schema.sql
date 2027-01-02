@@ -18,10 +18,11 @@ CREATE TABLE IF NOT EXISTS governance_orders (
 CREATE TABLE IF NOT EXISTS governance_results (
   receipt_id text PRIMARY KEY, operation_id text NOT NULL, item_id text NOT NULL,
   work_id text NOT NULL, result_id text NOT NULL, digest text NOT NULL,
-  end_state text NOT NULL, proof_satisfied boolean NOT NULL, event_id text NOT NULL,
+  end_state text NOT NULL, operation_state text NOT NULL DEFAULT '', proof_satisfied boolean NOT NULL, event_id text NOT NULL,
   expected_revision bigint NOT NULL, save_count bigint NOT NULL DEFAULT 1,
   saved_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
+ALTER TABLE governance_results ADD COLUMN IF NOT EXISTS operation_state text NOT NULL DEFAULT '';
 CREATE TABLE IF NOT EXISTS governance_aggregate_revisions (
   aggregate_id text PRIMARY KEY, revision bigint NOT NULL DEFAULT 0
 );
@@ -67,6 +68,12 @@ CREATE TABLE IF NOT EXISTS governance_stream_events (
   content_digest text NOT NULL,
   kind text NOT NULL DEFAULT '',
   item_id text NOT NULL DEFAULT '',
+  mandate_id text NOT NULL DEFAULT '',
+  grant_version bigint NOT NULL DEFAULT 0,
+  holder_id text NOT NULL DEFAULT '',
+  holder_generation bigint NOT NULL DEFAULT 0,
+  previous_holder_id text NOT NULL DEFAULT '',
+  previous_holder_generation bigint NOT NULL DEFAULT 0,
   stored_answer text NOT NULL,
   state text NOT NULL CHECK (state IN ('applied', 'waiting', 'refused')),
   decision text NOT NULL DEFAULT '',
@@ -78,6 +85,12 @@ CREATE TABLE IF NOT EXISTS governance_stream_events (
 );
 ALTER TABLE governance_stream_events ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT '';
 ALTER TABLE governance_stream_events ADD COLUMN IF NOT EXISTS item_id text NOT NULL DEFAULT '';
+ALTER TABLE governance_stream_events ADD COLUMN IF NOT EXISTS mandate_id text NOT NULL DEFAULT '';
+ALTER TABLE governance_stream_events ADD COLUMN IF NOT EXISTS grant_version bigint NOT NULL DEFAULT 0;
+ALTER TABLE governance_stream_events ADD COLUMN IF NOT EXISTS holder_id text NOT NULL DEFAULT '';
+ALTER TABLE governance_stream_events ADD COLUMN IF NOT EXISTS holder_generation bigint NOT NULL DEFAULT 0;
+ALTER TABLE governance_stream_events ADD COLUMN IF NOT EXISTS previous_holder_id text NOT NULL DEFAULT '';
+ALTER TABLE governance_stream_events ADD COLUMN IF NOT EXISTS previous_holder_generation bigint NOT NULL DEFAULT 0;
 ALTER TABLE governance_stream_events ADD COLUMN IF NOT EXISTS decision text NOT NULL DEFAULT '';
 ALTER TABLE governance_stream_events ADD COLUMN IF NOT EXISTS error_code text NOT NULL DEFAULT '';
 ALTER TABLE governance_stream_events ADD COLUMN IF NOT EXISTS last_applied bigint NOT NULL DEFAULT 0;

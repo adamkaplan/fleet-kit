@@ -59,7 +59,7 @@ func TestB1ServiceWaitsThenAppliesWithdrawalAndChoiceInOrder(t *testing.T) {
 		t.Fatal("waiting B1 event emitted an order")
 	}
 	withdraw := DecisionEvent{EventID: "event-service-b1-4", InitiativeID: choice.InitiativeID, Source: choice.Source,
-		Sequence: 4, ContentDigest: "withdraw-4", Answer: "no_order", Kind: "permission_withdrawal", ItemID: "A"}
+		Sequence: 4, ContentDigest: "withdraw-4", Answer: "no_order", Kind: "permission_withdrawal", ItemID: "A", MandateID: "mandate-1", GrantVersion: 1}
 	released, err := loop.ApplyEvent(ctx, withdraw)
 	if err != nil {
 		t.Fatal(err)
@@ -85,7 +85,7 @@ func TestB2OldHolderCannotDispatchSendOrAck(t *testing.T) {
 		t.Fatalf("B2 waiting choice = %+v, %v", got, err)
 	}
 	change := DecisionEvent{EventID: "event-service-b2-4", InitiativeID: waiting.InitiativeID, Source: waiting.Source,
-		Sequence: 4, ContentDigest: "holder-4", Answer: "no_order", Kind: "holder_change", ItemID: "A"}
+		Sequence: 4, ContentDigest: "holder-4", Answer: "no_order", Kind: "holder_change", ItemID: "A", HolderID: "holder-next", HolderGeneration: 9, PreviousHolderID: "holder-test", PreviousHolderGeneration: 8}
 	if got, err := loop.ApplyEvent(ctx, change); err != nil || len(got.AppliedEvents) != 2 {
 		t.Fatalf("B2 holder release = %+v, %v", got, err)
 	}
@@ -107,12 +107,9 @@ func TestServiceEventProcessHelper(t *testing.T) {
 	if mode == "" {
 		return
 	}
-	loop, err := NewLoopWithOptions(Options{
-		KernelPath: os.Getenv("GOVERNANCE_TEST_KERNEL"), DatabaseURL: os.Getenv("GOVERNANCE_TEST_DATABASE_URL"),
-		Namespace: mode, ApprovalPlanDigest: "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
-		GraphRevision: 1, AuthorityID: "authority-1", KnownAuthorities: []string{"authority-1"}, ApproverID: "approver-1",
-		AssessorID: "assessor-1", PermissionExpiry: 2000, NowEpochS: 1000,
-	})
+	opts := validOptions(t)
+	opts.Namespace = mode
+	loop, err := NewLoopWithOptions(opts)
 	if err != nil {
 		panic(err)
 	}
