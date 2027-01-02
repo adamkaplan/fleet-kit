@@ -98,14 +98,15 @@ def main() -> int:
         ["role", "identity", "grant_identity", "key", "initiative_id", "item_key",
          "plan_digest", "operation_id", "graph_revision", "approved_areas", "charter",
          "facts_readable", "registry", "expected_permission_id", "expected_grant_version",
-         "saved_permission", "saved_lease", "service", "request_key", "now_epoch_s"])
+         "saved_permission", "saved_lease", "service", "caretaker_registration_id",
+         "request_key", "now_epoch_s"])
     permission_fields = ["readable", "present", "permission_id", "state", "initiative_id",
         "item_key", "plan_digest", "operation_id", "graph_revision", "grant_version", "identity",
         "expires_epoch_s", "approved_areas", "max_replacements", "allowed_endpoints", "allowed_repos",
         "allowed_landing_destinations", "allowed_queues", "allowed_blobs", "allowed_supervisors",
         "allowed_charters", "allowed_epics", "allowed_child_landings"]
-    lease_fields = ["readable", "present", "permission_id", "grant_version", "identity", "holder_id",
-        "holder_generation", "expires_epoch_s", "registration_id"]
+    lease_fields = ["readable", "present", "identity", "holder_id", "holder_generation",
+        "expires_epoch_s", "service_registration_id"]
     service_fields = ["identity", "service_id", "holder_id", "holder_generation", "endpoint", "repository",
         "landing_destination", "queue_name", "blob_namespace", "supervisor_id", "charter_id",
         "epic_id", "child_landing", "registration_id"]
@@ -114,14 +115,27 @@ def main() -> int:
     assert_nested_refuses(launch, "exec.caretaker_launch_step", ["service"], service_fields)
     assert_nested_refuses(launch, "exec.caretaker_launch_step", ["saved_permission", "identity"],
                           ["tenant", "environment", "repo"])
+    assert_nested_refuses(launch, "exec.caretaker_launch_step", ["saved_lease", "identity"],
+                          ["tenant", "environment", "repo"])
+    replay_launch = next(r for r in rows if r["id"] == "launch_replay_live")["params"]
+    assert_nested_refuses(replay_launch, "exec.caretaker_launch_step", ["registry", 0],
+        list(replay_launch["registry"][0]))
     replacement = next(r for r in rows if r["id"] == "replacement_dead_spawns_next_generation")["params"]
     replacement_fields = list(replacement)
     assert_parser_refuses(replacement, "exec.caretaker_replacement_step", replacement_fields)
     assert_nested_refuses(replacement, "exec.caretaker_replacement_step", ["saved_permission"], permission_fields)
     assert_nested_refuses(replacement, "exec.caretaker_replacement_step", ["saved_lease"], lease_fields)
     assert_nested_refuses(replacement, "exec.caretaker_replacement_step", ["service"], service_fields)
+    replay_replacement = next(r for r in rows if r["id"] == "replacement_successor_idempotent")["params"]
+    assert_nested_refuses(replay_replacement, "exec.caretaker_replacement_step", ["successor"],
+        list(replay_replacement["successor"]))
     isolation = next(r for r in rows if r["id"] == "isolation_exact_allowed")["params"]
     assert_parser_refuses(isolation, "exec.caretaker_environment_isolation", list(isolation))
+    progress = next(r for r in rows if r["id"] == "initiative_progress_satisfied_advance")["params"]
+    assert_parser_refuses(progress, "exec.initiative_progress_step", list(progress))
+    saved_progress = next(r for r in rows if r["id"] == "initiative_progress_saved_advance_replay")["params"]
+    assert_nested_refuses(saved_progress, "exec.initiative_progress_step", ["saved_progress"],
+        list(saved_progress["saved_progress"]))
     health = next(r for r in rows if r["id"] == "health_scoped_exact")["params"]
     assert_nested_refuses(health, "exec.caretaker_scoped_health_step", ["health"],
         ["retired_on_order", "read_ok", "read_failed_since", "state", "error_code", "now",

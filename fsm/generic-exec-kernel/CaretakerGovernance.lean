@@ -20,17 +20,24 @@ def identityComplete (i : CaretakerIdentity) : Bool :=
 def sameScope (a b : CaretakerIdentity) : Bool := identityComplete a && identityComplete b && a == b
 
 def normalizePath (s : String) : List String :=
-  s.splitOn "/" |>.filter (fun part => !part.isEmpty && part != ".")
+  s.splitOn "/"
+
+def pathCanonical (s : String) : Bool :=
+  !s.isEmpty && !s.startsWith "/" && !s.endsWith "/" &&
+  let parts := normalizePath s
+  !parts.isEmpty && parts.all (fun part => !part.isEmpty && part != "." && part != "..")
 
 def pathPrefix (parent child : String) : Bool :=
   let p := normalizePath parent
   let c := normalizePath child
-  !p.isEmpty && p.length <= c.length && p == c.take p.length
+  pathCanonical parent && pathCanonical child && !p.isEmpty &&
+  p.length <= c.length && p == c.take p.length
 
 def areaOverlaps (a b : String) : Bool := pathPrefix a b || pathPrefix b a
 
 def areasSubset (requested allowed : List String) : Bool :=
-  !requested.isEmpty && requested.all (fun a => allowed.any (fun b => pathPrefix b a))
+  !requested.isEmpty && !allowed.isEmpty && requested.all pathCanonical && allowed.all pathCanonical &&
+  requested.all (fun a => allowed.any (fun b => pathPrefix b a))
 def areasOverlap (a b : List String) : Bool := a.any (fun x => b.any (areaOverlaps x))
 
 structure Charter where
@@ -68,17 +75,15 @@ structure SavedPermission where
   allowedChildLandings : List String
   deriving DecidableEq, Repr
 
-/-- A separate, replaceable lease binds the current holder to an otherwise stable grant. -/
+/-- Service lease state is independent of any per-item permission or grant version. -/
 structure SavedLease where
   readable : Bool
   present : Bool
-  permissionId : String
-  grantVersion : Nat
   identity : CaretakerIdentity
   holderId : String
   holderGeneration : Nat
   expiresEpochS : Nat
-  registrationId : String
+  serviceRegistrationId : String
   deriving DecidableEq, Repr
 
 structure ServiceIsolation where
@@ -111,10 +116,17 @@ structure LiveCaretaker where
   permissionId : String
   grantVersion : Nat
   serviceId : String
+  serviceRegistrationId : String
   holderId : String
   endpoint : String
   repository : String
   landingDestination : String
+  queueName : String
+  blobNamespace : String
+  supervisorId : String
+  charterId : String
+  epicId : String
+  childLanding : String
   registrationId : String
   generation : Nat
   status : CaretakerStatus
@@ -140,6 +152,7 @@ structure LaunchInput where
   savedPermission : SavedPermission
   savedLease : SavedLease
   service : ServiceIsolation
+  caretakerRegistrationId : String
   requestKey : String
   nowEpochS : Nat
   deriving DecidableEq, Repr
@@ -180,7 +193,7 @@ def permissionValid (p : SavedPermission) (b : PermissionBinding) : Bool :=
   p.initiativeId == b.initiativeId && p.itemKey == b.itemKey &&
   p.planDigest == b.planDigest && p.operationId == b.operationId &&
   p.graphRevision == b.graphRevision && sameScope p.identity b.identity &&
-  p.expiresEpochS > b.nowEpochS && !p.approvedAreas.isEmpty && areasSubset b.approvedAreas p.approvedAreas &&
+  p.expiresEpochS > b.nowEpochS && areasSubset b.approvedAreas p.approvedAreas &&
   !b.endpoint.isEmpty && !b.repository.isEmpty && !b.landingDestination.isEmpty &&
   !b.queueName.isEmpty && !b.blobNamespace.isEmpty && !b.supervisorId.isEmpty &&
   !b.charterId.isEmpty && !b.epicId.isEmpty && !b.childLanding.isEmpty &&
@@ -190,13 +203,12 @@ def permissionValid (p : SavedPermission) (b : PermissionBinding) : Bool :=
   p.allowedSupervisors.contains b.supervisorId && p.allowedCharters.contains b.charterId &&
   p.allowedEpics.contains b.epicId && p.allowedChildLandings.contains b.childLanding
 
-def leaseValid (l : SavedLease) (p : SavedPermission) (s : ServiceIsolation)
+def leaseValid (l : SavedLease) (s : ServiceIsolation)
     (identity : CaretakerIdentity) (now : Nat) : Bool :=
-  l.readable && l.present && l.permissionId == p.permissionId && l.grantVersion == p.grantVersion &&
-  sameScope l.identity identity && sameScope l.identity s.identity &&
+  l.readable && l.present && sameScope l.identity identity && sameScope l.identity s.identity &&
   !l.holderId.isEmpty && l.holderGeneration > 0 && l.holderId == s.holderId &&
   l.holderGeneration == s.holderGeneration && l.expiresEpochS > now &&
-  !l.registrationId.isEmpty && l.registrationId == s.registrationId
+  !l.serviceRegistrationId.isEmpty && l.serviceRegistrationId == s.registrationId
 
 def validRoleAndKey (x : LaunchInput) : Bool :=
   match x.role with
@@ -210,7 +222,9 @@ def launchScopeComplete (x : LaunchInput) : Bool :=
   !x.operationId.isEmpty && x.graphRevision > 0 && !x.requestKey.isEmpty &&
   !x.approvedAreas.isEmpty && !x.service.serviceId.isEmpty && !x.service.holderId.isEmpty && x.service.holderGeneration > 0 &&
   !x.service.endpoint.isEmpty && !x.service.repository.isEmpty && !x.service.landingDestination.isEmpty &&
-  !x.service.registrationId.isEmpty
+  !x.service.epicId.isEmpty && !x.service.registrationId.isEmpty &&
+  !x.caretakerRegistrationId.isEmpty && x.caretakerRegistrationId != x.service.registrationId &&
+  x.approvedAreas.all pathCanonical && x.savedPermission.approvedAreas.all pathCanonical
 
 def launchBinding (x : LaunchInput) : PermissionBinding := {
   initiativeId := x.initiativeId, itemKey := x.itemKey, planDigest := x.planDigest,
@@ -224,7 +238,7 @@ def launchBinding (x : LaunchInput) : PermissionBinding := {
 
 def savedPermissionValid (x : LaunchInput) : Bool := permissionValid x.savedPermission (launchBinding x)
 def launchLeaseValid (x : LaunchInput) : Bool :=
-  leaseValid x.savedLease x.savedPermission x.service x.identity x.nowEpochS
+  leaseValid x.savedLease x.service x.identity x.nowEpochS
 
 def serviceIsolationValid (x : LaunchInput) : Bool :=
   sameScope x.service.identity x.identity && x.service.repository == x.identity.repo
@@ -240,9 +254,14 @@ def exactSavedContent (x : LaunchInput) (c : LiveCaretaker) : Bool :=
   replayScope x c && c.planDigest == x.planDigest && c.operationId == x.operationId &&
   c.approvedAreas == x.approvedAreas && c.charter == x.charter &&
   c.permissionId == x.expectedPermissionId && c.grantVersion == x.expectedGrantVersion &&
-  c.serviceId == x.service.serviceId && c.endpoint == x.service.endpoint &&
+  c.serviceId == x.service.serviceId && c.serviceRegistrationId == x.service.registrationId &&
+  c.endpoint == x.service.endpoint &&
   c.repository == x.service.repository && c.landingDestination == x.service.landingDestination &&
-  c.generation > 0 && !c.registrationId.isEmpty && !c.holderId.isEmpty && !c.serviceId.isEmpty
+  c.queueName == x.service.queueName && c.blobNamespace == x.service.blobNamespace &&
+  c.supervisorId == x.service.supervisorId && c.charterId == x.service.charterId &&
+  c.epicId == x.service.epicId && c.childLanding == x.service.childLanding &&
+  c.generation > 0 && c.registrationId == x.caretakerRegistrationId &&
+  !c.registrationId.isEmpty && !c.holderId.isEmpty && !c.serviceId.isEmpty
 
 def sameLiveCoordinate (x : LaunchInput) (c : LiveCaretaker) : Bool :=
   isLive c && sameScope c.identity x.identity && c.initiativeId == x.initiativeId &&
@@ -271,7 +290,9 @@ def decideCaretakerLaunch (x : LaunchInput) : LaunchDecision :=
       else if !launchLeaseValid x then .refused "lease_refused"
       else if x.registry.any (sameLiveCoordinate x) then .refused "initiative_item_revision_live"
       else if x.registry.any (conflictingLiveArea x) then .refused "approved_area_overlap"
-      else .launched (scopedHistoryMax x + 1) x.service.registrationId
+      else if x.registry.any (fun c => c.registrationId == x.caretakerRegistrationId) then
+        .refused "caretaker_registration_reused"
+      else .launched (scopedHistoryMax x + 1) x.caretakerRegistrationId
 
 inductive CaretakerLifecycleDecision where | running | sleep | retire deriving DecidableEq, Repr
 
@@ -314,11 +335,19 @@ structure ReplacementRecord where
   permissionId : String
   grantVersion : Nat
   serviceId : String
+  serviceRegistrationId : String
   holderId : String
   endpoint : String
   repository : String
   landingDestination : String
+  queueName : String
+  blobNamespace : String
+  supervisorId : String
+  charterId : String
+  epicId : String
+  childLanding : String
   registrationId : String
+  replacementCount : Nat
   deriving DecidableEq, Repr
 
 structure ReplacementInput where
@@ -349,6 +378,9 @@ structure ReplacementInput where
   requestKey : String
   sourceEvent : String
   runtimeIdentity : String
+  currentRegistrationId : String
+  replacedRegistrationIds : List String
+  caretakerRegistrationHistory : List String
   service : ServiceIsolation
   nowEpochS : Nat
   deriving DecidableEq, Repr
@@ -367,8 +399,12 @@ def replaceableHealth : CaretakerHealthAction → Bool
 def replacementScopeComplete (x : ReplacementInput) : Bool :=
   identityComplete x.recordIdentity &&
   !x.initiativeId.isEmpty && !x.itemKey.isEmpty && !x.planDigest.isEmpty && !x.operationId.isEmpty &&
-  x.graphRevision > 0 && !x.approvedAreas.isEmpty && !x.charterKey.isEmpty && !x.requestKey.isEmpty &&
-  !x.sourceEvent.isEmpty && !x.runtimeIdentity.isEmpty
+  x.graphRevision > 0 && !x.approvedAreas.isEmpty && x.approvedAreas.all pathCanonical &&
+  x.savedPermission.approvedAreas.all pathCanonical &&
+  !x.charterKey.isEmpty && !x.requestKey.isEmpty && !x.sourceEvent.isEmpty &&
+  !x.runtimeIdentity.isEmpty && x.runtimeIdentity != x.service.registrationId &&
+  !x.currentRegistrationId.isEmpty && x.currentRegistrationId != x.service.registrationId &&
+  !x.replacedRegistrationIds.contains x.currentRegistrationId
 
 def replacementBinding (x : ReplacementInput) : PermissionBinding := {
   initiativeId := x.initiativeId, itemKey := x.itemKey, planDigest := x.planDigest,
@@ -383,7 +419,7 @@ def replacementBinding (x : ReplacementInput) : PermissionBinding := {
 def replacementPermissionValid (x : ReplacementInput) : Bool :=
   permissionValid x.savedPermission (replacementBinding x)
 def replacementLeaseValid (x : ReplacementInput) : Bool :=
-  leaseValid x.savedLease x.savedPermission x.service x.identity x.nowEpochS
+  leaseValid x.savedLease x.service x.identity x.nowEpochS
 
 def matchingReplacementReplay (x : ReplacementInput) (s : ReplacementRecord) : Bool :=
   s.requestKey == x.requestKey && sameScope s.identity x.recordIdentity &&
@@ -393,13 +429,22 @@ def matchingReplacementReplay (x : ReplacementInput) (s : ReplacementRecord) : B
   s.graphRevision == x.graphRevision && s.charterKey == x.charterKey &&
   s.approvedAreas == x.approvedAreas && s.permissionId == x.expectedPermissionId &&
   s.grantVersion == x.expectedGrantVersion && s.serviceId == x.service.serviceId &&
-  s.endpoint == x.service.endpoint && s.repository == x.service.repository &&
-  s.landingDestination == x.service.landingDestination && s.successorGeneration > 0 &&
-  !s.registrationId.isEmpty && !s.holderId.isEmpty
+  s.serviceRegistrationId == x.service.registrationId && s.endpoint == x.service.endpoint && s.repository == x.service.repository &&
+  s.landingDestination == x.service.landingDestination &&
+  s.queueName == x.service.queueName && s.blobNamespace == x.service.blobNamespace &&
+  s.supervisorId == x.service.supervisorId && s.charterId == x.service.charterId &&
+  s.epicId == x.service.epicId && s.childLanding == x.service.childLanding &&
+  s.registrationId == x.runtimeIdentity &&
+  s.successorGeneration > 0 && !s.registrationId.isEmpty && !s.holderId.isEmpty
+
+def sameReplacementCoordinate (x : ReplacementInput) (s : ReplacementRecord) : Bool :=
+  sameScope s.identity x.recordIdentity && s.initiativeId == x.initiativeId &&
+  s.itemKey == x.itemKey && s.planDigest == x.planDigest && s.operationId == x.operationId &&
+  s.graphRevision == x.graphRevision && s.currentGeneration == x.currentGeneration &&
+  s.successorGeneration == x.currentGeneration + 1
 
 def replacementReplayKey (x : ReplacementInput) (s : ReplacementRecord) : Bool :=
-  s.requestKey == x.requestKey && sameScope s.identity x.identity && s.initiativeId == x.initiativeId &&
-  s.itemKey == x.itemKey && s.graphRevision == x.graphRevision
+  sameReplacementCoordinate x s && s.requestKey == x.requestKey
 
 def decideCaretakerReplacement (x : ReplacementInput) : ReplacementDecision :=
   if !x.enabled then .refused "replacement_disabled"
@@ -408,13 +453,20 @@ def decideCaretakerReplacement (x : ReplacementInput) : ReplacementDecision :=
   else if !sameScope x.identity x.recordIdentity || !sameScope x.requestedIdentity x.recordIdentity then
     .refused "caretaker_environment_mismatch"
   else if !replacementScopeComplete x then .refused "malformed_replacement"
-  else match x.successor.filter (replacementReplayKey x) with
+  else match x.successor.filter (fun old => sameReplacementCoordinate x old || old.requestKey == x.requestKey) with
   | some old =>
-      if matchingReplacementReplay x old then .replayed old.successorGeneration x.replacementCount old.registrationId
+      if sameReplacementCoordinate x old then
+        if replacementReplayKey x old && matchingReplacementReplay x old then
+          .replayed old.successorGeneration old.replacementCount old.registrationId
+        else .refused "successor_already_exists"
       else .refused "replacement_replay_conflict"
   | none =>
-      if !sameScope x.service.identity x.recordIdentity || x.service.repository != x.recordIdentity.repo ||
-          x.runtimeIdentity != x.service.registrationId then .refused "caretaker_environment_mismatch"
+      if !sameScope x.service.identity x.recordIdentity || x.service.repository != x.recordIdentity.repo then
+        .refused "caretaker_environment_mismatch"
+      else if x.runtimeIdentity == x.currentRegistrationId ||
+          x.caretakerRegistrationHistory.contains x.runtimeIdentity ||
+          x.replacedRegistrationIds.contains x.runtimeIdentity then
+        .refused "caretaker_registration_reused"
       else if x.currentGeneration == 0 || x.observedGeneration != x.currentGeneration || !x.live then
         .refused "stale_caretaker_generation"
       else if !replacementPermissionValid x then .refused "replacement_not_granted"
@@ -424,7 +476,7 @@ def decideCaretakerReplacement (x : ReplacementInput) : ReplacementDecision :=
       else if x.replacementCount >= x.savedPermission.maxReplacements.getD 0 then
         .refused "replacement_cap_reached"
       else .spawn x.sourceEvent (x.currentGeneration + 1) (x.replacementCount + 1)
-        x.recordIdentity x.charterKey x.service.registrationId
+        x.recordIdentity x.charterKey x.runtimeIdentity
 
 inductive FencedEffect where | initialRegister | takeover | ack | send | retire | replace deriving DecidableEq, Repr
 structure GenerationFenceInput where
@@ -494,6 +546,8 @@ structure EnvironmentIsolationInput where
   operationId : String
   graphRevision : Nat
   approvedAreas : List String
+  savedCaretakerGeneration : Nat
+  savedCaretakerRegistration : String
   generation : Nat
   registration : String
   nowEpochS : Nat
@@ -515,11 +569,13 @@ def decideEnvironmentIsolation (x : EnvironmentIsolationInput) : IsolationDecisi
   if !identityComplete x.service.identity || !sameScope x.service.identity x.requested ||
       !sameScope x.requested x.granted || x.service.repository != x.service.identity.repo then
     .refused "caretaker_environment_mismatch"
-  else if x.generation == 0 || x.registration.isEmpty || x.registration != x.service.registrationId then
-    .refused "malformed_isolation"
+  else if x.generation == 0 || x.registration.isEmpty || x.savedCaretakerGeneration == 0 ||
+      x.savedCaretakerRegistration.isEmpty || x.savedCaretakerGeneration != x.generation ||
+      x.savedCaretakerRegistration != x.registration || x.registration == x.service.registrationId then
+    .refused "caretaker_generation_identity_mismatch"
   else if !permissionValid x.savedPermission (isolationBinding x) then .refused "permission_refused"
   else if !x.savedLease.readable then .refused "lease_unreadable"
-  else if !leaseValid x.savedLease x.savedPermission x.service x.requested x.nowEpochS then
+  else if !leaseValid x.savedLease x.service x.requested x.nowEpochS then
     .refused "lease_refused"
   else .allowed (isolationKey x.granted x.generation x.registration)
 
@@ -529,33 +585,65 @@ structure ProgressItemResult where
   itemKey : String
   fact : ProgressFact
   deriving DecidableEq, Repr
+structure SavedProgressRecord where
+  requestKey : String
+  identity : CaretakerIdentity
+  initiativeId : String
+  planDigest : String
+  operationId : String
+  workId : String
+  requiredItemKeys : List String
+  ownedItemResults : List ProgressItemResult
+  deriving DecidableEq, Repr
+
 structure InitiativeProgressStep where
   factsReadable : Bool
+  identity : CaretakerIdentity
+  savedIdentity : CaretakerIdentity
   initiativeId : String
   requiredItemKeys : List String
   ownedItemResults : List ProgressItemResult
   planDigest : String
   requestedPlanDigest : String
-  savedAdvance : Bool
+  operationId : String
+  workId : String
+  savedProgress : Option SavedProgressRecord
   requestKey : String
   deriving DecidableEq, Repr
 inductive ProgressDecision where | advance | replayed | wait | refused (code : String) deriving DecidableEq, Repr
 
-def resultFor (x : InitiativeProgressStep) (item : String) : Option ProgressFact :=
-  match x.ownedItemResults.filter (fun r => r.itemKey == item) with
+def resultForItems (items : List ProgressItemResult) (item : String) : Option ProgressFact :=
+  match items.filter (fun r => r.itemKey == item) with
   | [r] => some r.fact
   | _ => none
 
+def resultFor (x : InitiativeProgressStep) (item : String) : Option ProgressFact :=
+  resultForItems x.ownedItemResults item
+
+def uniqueItemKeys (keys : List String) : Bool :=
+  keys.all (fun k => (keys.filter (fun j => j == k)).length == 1)
+
+def exactSavedProgress (x : InitiativeProgressStep) (s : SavedProgressRecord) : Bool :=
+  s.requestKey == x.requestKey && sameScope s.identity x.identity && s.initiativeId == x.initiativeId &&
+  s.planDigest == x.planDigest && s.operationId == x.operationId && s.workId == x.workId &&
+  s.requiredItemKeys == x.requiredItemKeys && s.ownedItemResults == x.ownedItemResults
+
 def decideInitiativeProgress (x : InitiativeProgressStep) : ProgressDecision :=
-  if !x.factsReadable then .wait
-  else if x.initiativeId.isEmpty || x.planDigest.isEmpty || x.requestKey.isEmpty then .refused "initiative_progress_malformed"
+  if !sameScope x.identity x.savedIdentity then .refused "initiative_progress_scope_changed"
+  else if x.initiativeId.isEmpty || x.planDigest.isEmpty || x.operationId.isEmpty ||
+      x.workId.isEmpty || x.requestKey.isEmpty then .refused "initiative_progress_malformed"
   else if x.planDigest != x.requestedPlanDigest then .refused "initiative_plan_changed"
+  else match x.savedProgress with
+  | some s =>
+      if exactSavedProgress x s then .replayed else .refused "initiative_progress_replay_conflict"
+  | none => if !x.factsReadable then .wait
   else if x.requiredItemKeys.isEmpty || x.requiredItemKeys.any (fun k => k.isEmpty) then .wait
+  else if !uniqueItemKeys x.requiredItemKeys then .refused "initiative_progress_required_items_invalid"
   else if x.requiredItemKeys.any (fun k => match resultFor x k with | some .failed => true | some .cancelled => true | _ => false) then
     .refused "initiative_item_failed"
   else if x.requiredItemKeys.any (fun k => match resultFor x k with | some .satisfiedResult => false | _ => true) then .wait
   else if x.ownedItemResults.length != x.requiredItemKeys.length then .wait
-  else if x.savedAdvance then .replayed else .advance
+  else .advance
 
 inductive VisibilityFact where | absent | unreadable | unknown | resolved deriving DecidableEq, Repr
 structure VisibleDutyLifecycle where
@@ -594,9 +682,10 @@ theorem launch_success_uses_next_scoped_generation_and_registration (x : LaunchI
     (hn : x.registry.find? (replayScope x) = none) (hi : serviceIsolationValid x = true)
     (hp : savedPermissionValid x = true) (hlr : x.savedLease.readable = true)
     (hl : launchLeaseValid x = true) (hc : x.registry.any (sameLiveCoordinate x) = false)
-    (ho : x.registry.any (conflictingLiveArea x) = false) :
-    decideCaretakerLaunch x = .launched (scopedHistoryMax x + 1) x.service.registrationId := by
-  simp [decideCaretakerLaunch, hr, hs, hn, hi, hp, hlr, hl, hc, ho]
+    (ho : x.registry.any (conflictingLiveArea x) = false)
+    (hu : x.registry.any (fun c => c.registrationId == x.caretakerRegistrationId) = false) :
+    decideCaretakerLaunch x = .launched (scopedHistoryMax x + 1) x.caretakerRegistrationId := by
+  simp [decideCaretakerLaunch, hr, hs, hn, hi, hp, hlr, hl, hc, ho, hu]
 
 theorem replay_precedes_expired_permission (x : LaunchInput) (c : LiveCaretaker)
     (hr : x.factsReadable = true) (hs : launchScopeComplete x = true)
@@ -637,34 +726,44 @@ theorem isolation_exact_resources_use_exact_registration (x : EnvironmentIsolati
     (hsi : identityComplete x.service.identity = true)
     (hs : sameScope x.service.identity x.requested = true)
     (hg : sameScope x.requested x.granted = true) (hr : x.service.repository = x.service.identity.repo)
-    (hgen : x.generation ≠ 0) (hmreg : x.registration = x.service.registrationId)
-    (hsreg : x.service.registrationId.isEmpty = false)
+    (hgen : x.generation ≠ 0) (hreg : x.registration.isEmpty = false)
+    (hsg : x.savedCaretakerGeneration = x.generation)
+    (hsreg : x.savedCaretakerRegistration = x.registration)
+    (hdiff : x.registration ≠ x.service.registrationId)
     (hp : permissionValid x.savedPermission (isolationBinding x) = true)
     (hlr : x.savedLease.readable = true)
-    (hl : leaseValid x.savedLease x.savedPermission x.service x.requested x.nowEpochS = true) :
+    (hl : leaseValid x.savedLease x.service x.requested x.nowEpochS = true) :
     decideEnvironmentIsolation x = .allowed (isolationKey x.granted x.generation x.registration) := by
-  simp [decideEnvironmentIsolation, hsi, hs, hg, hr, hgen, hmreg, hsreg, hp, hlr, hl]
+  simp [decideEnvironmentIsolation, hsi, hs, hg, hr, hgen, hreg, hsg, hsreg, hdiff, hp, hlr, hl]
 
 theorem initiative_progress_cannot_complete_without_satisfied_evidence (x : InitiativeProgressStep)
-    (hr : x.factsReadable = true) (hid : x.initiativeId.isEmpty = false) (hd : x.planDigest.isEmpty = false)
-    (hk : x.requestKey.isEmpty = false) (hp : x.planDigest = x.requestedPlanDigest)
+    (hr : x.factsReadable = true) (hsp : sameScope x.identity x.savedIdentity = true)
+    (hid : x.initiativeId.isEmpty = false) (hd : x.planDigest.isEmpty = false)
+    (hop : x.operationId.isEmpty = false) (hwork : x.workId.isEmpty = false)
+    (hk : x.requestKey.isEmpty = false) (hsave : x.savedProgress = none)
+    (hp : x.planDigest = x.requestedPlanDigest)
     (hn : x.requiredItemKeys.isEmpty = false) (hne : x.requiredItemKeys.any (fun k => k.isEmpty) = false)
+    (hu : uniqueItemKeys x.requiredItemKeys = true)
     (hf : x.requiredItemKeys.any (fun k => match resultFor x k with | some .failed => true | some .cancelled => true | _ => false) = false)
     (hw : x.requiredItemKeys.any (fun k => match resultFor x k with | some .satisfiedResult => false | _ => true) = true) :
     decideInitiativeProgress x = .wait := by
   have hreq : x.requestedPlanDigest.isEmpty = false := by simpa [hp] using hd
-  simp [decideInitiativeProgress, hr, hid, hreq, hk, hp, hn, hne, hf, hw]
+  simp [decideInitiativeProgress, hsp, hid, hreq, hop, hwork, hk, hsave, hp, hr, hn, hne, hu, hf, hw]
 
 theorem all_exact_items_advance (x : InitiativeProgressStep)
-    (hr : x.factsReadable = true) (hid : x.initiativeId.isEmpty = false) (hd : x.planDigest.isEmpty = false)
-    (hk : x.requestKey.isEmpty = false) (hp : x.planDigest = x.requestedPlanDigest)
+    (hr : x.factsReadable = true) (hsp : sameScope x.identity x.savedIdentity = true)
+    (hid : x.initiativeId.isEmpty = false) (hd : x.planDigest.isEmpty = false)
+    (hop : x.operationId.isEmpty = false) (hwork : x.workId.isEmpty = false)
+    (hk : x.requestKey.isEmpty = false) (hsave : x.savedProgress = none)
+    (hp : x.planDigest = x.requestedPlanDigest)
     (hn : x.requiredItemKeys.isEmpty = false) (hne : x.requiredItemKeys.any (fun k => k.isEmpty) = false)
+    (hu : uniqueItemKeys x.requiredItemKeys = true)
     (hf : x.requiredItemKeys.any (fun k => match resultFor x k with | some .failed => true | some .cancelled => true | _ => false) = false)
     (hw : x.requiredItemKeys.any (fun k => match resultFor x k with | some .satisfiedResult => false | _ => true) = false)
-    (hl : x.ownedItemResults.length = x.requiredItemKeys.length) (hs : x.savedAdvance = false) :
+    (hl : x.ownedItemResults.length = x.requiredItemKeys.length) :
     decideInitiativeProgress x = .advance := by
   have hreq : x.requestedPlanDigest.isEmpty = false := by simpa [hp] using hd
-  simp [decideInitiativeProgress, hr, hid, hreq, hk, hp, hn, hne, hf, hw, hl, hs]
+  simp [decideInitiativeProgress, hsp, hid, hreq, hop, hwork, hk, hsave, hp, hr, hn, hne, hu, hf, hw, hl]
 
 theorem unreadable_never_confirmed_absent (x : VisibleDutyLifecycle) (h : x.fact = .unreadable)
     (hd : x.dutyId.isEmpty = false) : decideVisibleDuty x ≠ .close ∧

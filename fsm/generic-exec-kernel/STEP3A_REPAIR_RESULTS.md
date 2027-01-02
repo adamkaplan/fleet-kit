@@ -1,47 +1,48 @@
-# Caretaker step 3a bounded repair results
+# Caretaker step 3a joint repair results
 
-Start was exactly `525a10be2f07c4c9be6007b7ea275afe27aded81`, sole parent
-`b9d6063e5be74f706d21f52c5029454d48dc3e7b`, with tree
-`8f9d681a0605b2fc75242cc2e9dd925d09a7334a`. The final candidate commit and tree
-are reported with the handoff; this file is not self-hashed.
+- Start: `fc9b48db539179d214c1cd2df175c7787cee9d0f`.
+- Base parent/tree retained unchanged at the start: `525a10be2f07c4c9be6007b7ea275afe27aded81` /
+  `3df696aed2b12cb6245b2227fcfbceb9238bccd2`.
+- Final candidate commit and tree are reported with the local bundle. This file is not self-hashed.
 
-The RED controls below are native-decide mutations of the production branch. Each
-theorem gives the production refusal and the result of the same function with exactly
-one condition removed; the passing unmutated path is also exercised. No test edits an
-input to simulate a mutant. These are compile-time controls rather than skipped or
-probabilistic tests.
+All RED controls below are native-decide mutations or exact negative vectors; all GREEN controls pass. The repair keeps
+all ten previously repaired behaviors and does not add a second policy implementation.
 
-| Point | Old defect and exact RED control | Repair and GREEN evidence | theorem/vector/RPC/source |
+| # | Old production defect / exact RED | Lean repair / GREEN evidence | Closed reviewer-CoS row |
 |---|---|---|---|
-| 1 | Same initiative/item/revision blocked another tenant/environment/repo. `mutant_overlap_fails` denied the exact coordinate while `withoutOverlap` admitted only after its one overlap branch was removed. | `sameLiveCoordinate` now requires complete exact identity, initiative, item, and graph; plan changes do not evade the live coordinate. Foreign tenant/environment/repo rows launch; exact scope refuses. | `duplicate_live_exact_coordinate_refuses`; `launch_live_foreign_{tenant,environment,repo}_allows`, `launch_same_coordinate_live_refused`; `exec.caretaker_launch_step`; `CaretakerGovernance.lean`. |
-| 2 | Replay searched request key alone. A foreign first row could hide the answer. | `replayScope` searches exact role, complete scope, initiative, item and graph; the exact key is found after foreign rows. Same scoped key changed charter/plan/operation/content conflicts before any effect. | `replay_precedes_expired_permission`; `launch_replay_foreign_same_key_listed_first_ignored`, `launch_replay_changed_charter_digest_refused`; launch RPC. |
-| 3 | Saved answers omitted charter, authority and service identities. | `LiveCaretaker` stores charter, permission ID/version, service ID, endpoint, repository, destination, holder and registration. Replay compares immutable request content and returns the saved generation/status/registration. Holder lease facts are deliberately evaluated only for a new action, so failover can replay without a second grant. | `launch_replay_live`, `launch_replay_after_retire`, `launch_replay_survives_expired_permission`, `launch_replay_survives_holder_failover`; launch RPC. |
-| 4 | Permission positivity did not bind approved areas, expected ID/version, or stable authority. | Grant is holder-independent. `permissionValid` binds readable/current permission ID, expected grant version, exact work graph, expiry, closed path-component subset, and all resource ceilings. A separate `SavedLease` binds the current holder/generation/lease and registration. | `permission_valid_binds_areas_id_and_version`; stale/wrong ID/version, absent/expired grant, parent/child/same/sibling/`cmdline` rows; `launch_*` and isolation RPCs. |
-| 5 | Replacement used a request cap and a looser scope than launch. | There is no request `replacement_cap`: `SavedPermission.maxReplacements` is authoritative, absent/null is zero. Replacement reuses `permissionValid`, `leaseValid`, the exact initiative/item/plan/operation/graph, service registration, endpoint/repository/destination and areas. | `replacement_cap_{zero,missing,equal,exceeded,one_remaining}`, `replacement_other_{initiative_id,item_key,plan_digest,operation_id,graph_revision,repo,endpoint,landing_destination,approved_area}`; replacement RPC. |
-| 6 | Isolation had no real clock/current permission/lease and could accept a mismatching registration. | Isolation now passes `now_epoch_s` through the shared permission validator, checks lease expiry/registration and exact registration equality. Expiry boundary, renewed grant, missing/foreign registration and wrong ID/version are explicit. Six fixed resources are individually bound: queue, blob, supervisor, charter, epic and child landing. | `isolation_exact_resources_use_exact_registration`; `isolation_expired_permission_refused`, `isolation_renewed_permission_allowed`, `isolation_expired_lease_refused`, `isolation_{queue_name,blob_namespace,supervisor_id,charter_id,epic_id,child_landing}_bound_refused`. |
-| 7 | A new request after retirement reset to generation 1 and launch returned the request key as registration. | `scopedHistoryMax` folds all exact scoped history (live or retired); generation is max+1. Foreign history is ignored. Launch/replacement return the service's exact registration ID. | `launch_success_uses_next_scoped_generation_and_registration`; `launch_retired_generation1_new_key_generation2`, `launch_retired_generation2_new_key_generation3`, `launch_foreign_history_does_not_advance_generation`; launch/replacement RPC. |
-| 8 | Empty progress and plan digests could advance, and “once” was a vacuous theorem. | `InitiativeProgressStep` carries full required item keys and per-item exact facts. Empty/unreadable/missing/open facts wait; failed/cancelled refuse with the exact failed-duty code; only one result per required item and all satisfied advances. `saved_advance` produces explicit `replayed`; the old “once” claim is deleted. | `initiative_progress_cannot_complete_without_satisfied_evidence`, `all_exact_items_advance`; `initiative_progress_{no_required_items,missing_item,unreadable_wait,failed_duty,cancelled_duty,mixed_blocked_wait,all_satisfied_exact,saved_advance_replay,empty_digest_refused}`. |
-| 9 | Nested scoped-health `health` accepted unknown keys and could run the classifier before wrapper-shape refusal. | `Main.lean` calls `requireExactKeys` on the nested `health` object before constructing `CaretakerHealthInput`. The Python guard probes missing, wrong type and trailing key for every nested health field, plus top-level identity mismatch. | `health_scoped_holder_mismatch_refused` (wrapper row), `scoped_health_identity_mismatch`; parser probes in `test_caretaker_step3a_vectors.py`; `exec.caretaker_scoped_health_step` returns a JSON-RPC `-32602` shape error before classification. |
-| 10 | Mutants changed inputs or allowed unconditionally. | Production launch/replacement/fence/isolation decisions are copied with exactly one check deleted: `withoutUnreadable`, `withoutOverlap`, `withoutReplacementRead`, `withoutGenerationFence`, `withoutStaleFence`, endpoint/repo/destination and scope isolation. The stale fence anchor uses the active registration and produces `allowCurrent` only in the one-condition mutant. Every denied case has a passing control. | `CaretakerGovernanceTests.lean`; `mutant_unreadable_fails`, `mutant_overlap_fails`, `mutant_replacement_unreadable_fails`, `mutant_replacement_generation_fails`, `mutant_old_generation_fails`, `resource_and_scope_mutants_are_anchored`, `path_overlap_is_component_aware`. |
-| 11 | A trivial “closed” generation theorem, unused family lists, a dead running `continue`, and claims around duties obscured real behavior. | The vacuous closed theorem and duplicate families were removed. `VisibleDutyLifecycle` maps absent/unreadable/unknown to open/keep and resolution to close. Constructor anchors are authoritative in the Python guard. Running unchanged digest/revision returns `continue`; changed digest/revision refuses before mutate/replay, and empty request is refused. | `unreadable_never_confirmed_absent`, `stale_fence_new_action_table`, `unchanged_running_order_continues`, `changed_plan_running_cannot_continue_mutate_or_replay`; `visible_duty_unknown_opens`, `running_plan_exact_mutates` (now continue), changed digest/revision rows. |
-| 12 | Missing expanded branches and parser/decision guardrows left the reviewed model open. | Added 75 expanded controls over the original 96 rows: grant/lease failover, replay ordering, component area boundaries, replacement cap/scope/time-over/replay, isolation freshness/resources, progress evidence, visible unknown, generation history, parser shapes and all emitted errors. `test_caretaker_step3a_vectors.py` derives emitted policy error classes from the model and checks them against rows instead of pinning a magic count. | `171` closed rows; `replacement_surface_time_over_spawns`, `replacement_*_lease*`, `health_scoped_identity_mismatch`, all exact parser probes. The workflow omission remains an orchestrator-owned CI gap; no workflow file is in scope or changed. |
+| 1 | Launch and replacement returned `service.registrationId` as the Caretaker ID; `runtimeIdentity == service.registrationId` was accepted. The identity theorem makes the service-ID-as-Caretaker case refuse, and reused/history cases are red vectors. | `LaunchInput.caretakerRegistrationId`, `ReplacementInput.runtimeIdentity`, registry/history uniqueness, retired registration uniqueness, fresh successor output, and separate service registration. `service_and_caretaker_identity_are_separate`, reused launch/replacement vectors, and fresh spawn/replay RPC rows pass. | Service/Caretaker identity, A/C independence, old-action refusal, fresh replacement identity, registry-history reuse. |
+| 2 | `SavedLease` carried permission ID/version and validated grant renewal as lease authority. The renewed-grant control would fail if lease validity consulted the permission. | Lease contains only readable/present, exact scope, holder/generation, expiry, and service registration. `leaseValid` is permission-independent; `permissionValid` independently validates item, operation, graph, grant, areas and six resources. `lease_survives_independent_grant_renewal` and renewed lease/permission vectors pass. | Permission-independent Step 2 service lease and independently renewed per-item grant. |
+| 3 | `normalizePath` silently removed malformed segments, accepting traversal aliases and trailing/absolute forms. The exact native-decide and RPC controls now refuse. | `pathCanonical` rejects empty components, `.`, every `..`, absolute, repeated/trailing separator forms. It is used for requested areas and saved permission areas in launch/replacement before replay and for permission/isolation validation; component prefix still allows `cmd` ↔ `cmd/floor-controller` and excludes `cmdline`. | All path/content traversal and scope ambiguity. |
+| 4 | Epic identity could be empty or loose. The empty epic case would have launched. | `launchScopeComplete`, permission binding, replacement and isolation require a nonempty exact epic and validate it against `allowed_epics`. `canonical_paths_and_epic_are_required` and empty/changed epic vectors pass. | Required nonempty epic identity. |
+| 5 | Replay compared only a partial saved record and omitted six resources. Resource-mutant RED vector changes queue/epic and must conflict. | Exact request-key namespace lookup precedes permission expiry, then compares role, full scope/work graph/content, areas, authority, service identity, endpoint/destination and queue/blob/supervisor/charter/epic/child landing. `replay_binds_all_resources` and foreign-first/changed-content/replay-before-expiry vectors pass. | Exact content-scoped replay and six-resource persistence. |
+| 6 | Existing successor lookup filtered by request key, allowing another successor at the same coordinate. Different-key successor is now a RED row. | A same-coordinate/generation successor closes the coordinate regardless of request key; exact content replays, changed content conflicts, unrelated initiative scope is independent. Successor matching includes the full graph and fresh runtime ID. | One successor per coordinate/generation; exact replay; independent scoped initiative. |
+| 7 | Isolation accepted any nonzero generation and compared Caretaker registration with the service registration. Future/stale generation and wrong/missing saved Caretaker registration are RED rows. | `EnvironmentIsolationInput` carries saved active Caretaker generation/registration. Exact generation and Caretaker ID must match; the Caretaker ID must differ from the service registration; lease still binds service registration/scope/expiry. `isolation_binds_saved_caretaker_generation_and_registration` passes. | Saved Caretaker generation/registration, stale/future action refusal, scoped lease binding. |
+| 8 | Replacement replay returned caller count and progress replay used an unscoped boolean; duplicate required keys could falsely complete. | Successor replay returns `ReplacementRecord.replacementCount`. Progress replay uses an exact `SavedProgressRecord` keyed by request, scope, initiative, operation, work, digest, required keys and results. Caller count is not policy state. Duplicate required keys refuse; missing/open/unknown remain non-advance. `one_successor_and_saved_count_are_exact` and progress exactness theorems/vectors pass. | Saved count/progress exactness and no false completion. |
 
-## Exact verification
+## Retained prior behavior
 
-All commands use pinned Lean 4.37.0 with `ELAN_NO_SYNC=1 LEAN_NUM_THREADS=1`.
+Unreadable-registry refusal, exact scoped coordinate overlap, foreign-row replay lookup, expired-permission replay, replacement read/generation fences, six permission ceilings, generation history, scoped health, visible-duty behavior, and exact running-plan handling remain covered by their original RED mutation theorems and passing controls.
 
-- `lake build`: exit 0, final line `Build completed successfully (50 jobs)`, no warnings.
-- `lake env lean CaretakerGovernance.lean`: exit 0, no output or warning.
-- `lake env lean CaretakerGovernanceTests.lean`: exit 0, no output or warning.
-- `.lake/build/bin/fleet-generic-exec-kernel --replay vectors.json`: exit 0;
-  `{"failures":[],"passed":115,"total":115}`.
-- `.lake/build/bin/fleet-generic-exec-kernel --replay caretaker-step3a-vectors.json`: exit 0;
-  `{"failures":[],"passed":171,"total":171}`.
-- `python3 test_caretaker_step3a_vectors.py`: exit 0;
-  `caretaker step3a vector guard: 171 closed rows, all derived families and parser probes present`.
-- `git diff --check`: exit 0 (run at the final source checkpoint).
+## Outside-call / IO shape and Go handoff
 
-Changed Lean source was audited for `sorry`, `admit` tactic, custom `axiom`,
-`implemented_by`, `unsafe`, and `csimp`; none is present. English words are not
-reported as proof escapes. No test is skipped. External ACR/delta review and bundle
-verification are intentionally left to the orchestrator.
+The JSON-RPC shell only parses exact shapes and calls these pure Lean decisions. It persists/returns the fresh Caretaker ID, never the service registration, for launch and replacement. `Main.lean` has closed parser fields for `caretaker_registration_id`, the separate `service_registration_id` lease, registration history, saved active Caretaker generation/registration, six successor resources, and `saved_progress` records. The parser guard probes missing, wrong-type and trailing fields, including the new runtime Caretaker ID and scope/lease fields.
+
+Future Step 3a Go inputs are explicitly: service registration; fresh Caretaker runtime ID; separate namespace lease; saved per-item permission/grant areas and max replacements; saved active Caretaker generation/registration; six fixed resources (queue, blob, supervisor, charter, epic, child landing); and full progress/duty records. Go must allocate and persist a fresh Caretaker ID before start, never reuse it, and use one Step 2 lease across A/C.
+
+## Verification
+
+With pinned Lean 4.37.0 and `ELAN_NO_SYNC=1 LEAN_NUM_THREADS=1`:
+
+- `lake build`: `Build completed successfully (50 jobs)`, zero warnings.
+- Direct Lean checks for `CaretakerGovernance.lean` and `CaretakerGovernanceTests.lean`: zero output/warnings/holes.
+- `vectors.json`: `115/115`.
+- `caretaker-step3a-vectors.json`: `197/197` expanded rows.
+- vector guard: `197 closed rows, all derived families and parser probes present`.
+- `git diff --check`: clean.
+- Production and test Lean sources contain no `sorry`, `admit` tactic, custom axiom, `unsafe`, `implemented_by`, `csimp`, or skip.
+
+## Deferred items (not product blockers in this repair)
+
+1. Workflow ACR omission in `.github/workflows/*` is orchestrator-owned CI wiring and was not changed.
+2. General completeness-guard cleanup and legacy documentation drift remain documentation/test follow-up work.
+3. External ACR/delta review and bundle verification occur at the orchestrator handoff.

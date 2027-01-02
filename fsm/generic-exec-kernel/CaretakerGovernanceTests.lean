@@ -20,9 +20,9 @@ private def permission : SavedPermission := {
   allowedCharters := [service.charterId], allowedEpics := [service.epicId],
   allowedChildLandings := [service.childLanding] }
 private def lease : SavedLease := {
-  readable := true, present := true, permissionId := permission.permissionId,
-  grantVersion := permission.grantVersion, identity := ident, holderId := service.holderId,
-  holderGeneration := service.holderGeneration, expiresEpochS := 80, registrationId := service.registrationId }
+  readable := true, present := true, identity := ident, holderId := service.holderId,
+  holderGeneration := service.holderGeneration, expiresEpochS := 80,
+  serviceRegistrationId := service.registrationId }
 private def charter : Charter := { objective := "ship", keyResults := [.open], readable := true }
 private def launch : LaunchInput := {
   role := .repo, identity := ident, grantIdentity := ident, key := ident.repo,
@@ -31,15 +31,20 @@ private def launch : LaunchInput := {
   graphRevision := permission.graphRevision, approvedAreas := ["cmd/floor-controller"], charter,
   factsReadable := true, registry := [], expectedPermissionId := permission.permissionId,
   expectedGrantVersion := permission.grantVersion, savedPermission := permission,
-  savedLease := lease, service, requestKey := "request-1", nowEpochS := 10 }
+  savedLease := lease, service, caretakerRegistrationId := "caretaker-1",
+  requestKey := "request-1", nowEpochS := 10 }
 private def oldLive : LiveCaretaker := {
   role := .repo, identity := ident, initiativeId := launch.initiativeId, itemKey := launch.itemKey,
   planDigest := launch.planDigest, operationId := launch.operationId,
   graphRevision := launch.graphRevision, approvedAreas := launch.approvedAreas, charter,
   permissionId := permission.permissionId, grantVersion := permission.grantVersion,
-  serviceId := service.serviceId, holderId := service.holderId, endpoint := service.endpoint,
+  serviceId := service.serviceId, serviceRegistrationId := service.registrationId,
+  holderId := service.holderId, endpoint := service.endpoint,
   repository := service.repository, landingDestination := service.landingDestination,
-  registrationId := "registration-1", generation := 1, status := .live,
+  queueName := service.queueName, blobNamespace := service.blobNamespace,
+  supervisorId := service.supervisorId, charterId := service.charterId,
+  epicId := service.epicId, childLanding := service.childLanding,
+  registrationId := "caretaker-1", generation := 1, status := .live,
   requestKey := "request-1" }
 
 -- Authoritative constructor/error anchors. Each identifier is backed by a vector.
@@ -68,7 +73,7 @@ private def withoutUnreadable (x : LaunchInput) : LaunchDecision :=
             else if !launchLeaseValid x then .refused "lease_refused"
             else if x.registry.any (sameLiveCoordinate x) then .refused "initiative_item_revision_live"
             else if x.registry.any (conflictingLiveArea x) then .refused "approved_area_overlap"
-            else .launched (scopedHistoryMax x + 1) x.service.registrationId
+            else .launched (scopedHistoryMax x + 1) x.caretakerRegistrationId
 
 private def withoutOverlap (x : LaunchInput) : LaunchDecision :=
   if !x.factsReadable then .refused "registry_unreadable"
@@ -82,18 +87,18 @@ private def withoutOverlap (x : LaunchInput) : LaunchDecision :=
             else if !x.savedLease.readable then .refused "lease_unreadable"
             else if !launchLeaseValid x then .refused "lease_refused"
             else if x.registry.any (sameLiveCoordinate x) then .refused "initiative_item_revision_live"
-            else .launched (scopedHistoryMax x + 1) x.service.registrationId
+            else .launched (scopedHistoryMax x + 1) x.caretakerRegistrationId
 
 private theorem mutant_unreadable_fails :
     decideCaretakerLaunch { launch with factsReadable := false } = .refused "registry_unreadable" ∧
-    withoutUnreadable { launch with factsReadable := false } = .launched 1 service.registrationId := by
+    withoutUnreadable { launch with factsReadable := false } = .launched 1 launch.caretakerRegistrationId := by
   native_decide
 private theorem mutant_overlap_fails :
     let other := { oldLive with initiativeId := "initiative-2", itemKey := "item-B", requestKey := "other" }
     decideCaretakerLaunch { launch with registry := [other] } = .refused "approved_area_overlap" ∧
-    withoutOverlap { launch with registry := [other] } = .launched 1 service.registrationId := by
+    withoutOverlap { launch with registry := [other] } = .launched 1 launch.caretakerRegistrationId := by
   native_decide
-private theorem mutant_overlap_control : withoutOverlap launch = .launched 1 service.registrationId := by native_decide
+private theorem mutant_overlap_control : withoutOverlap launch = .launched 1 launch.caretakerRegistrationId := by native_decide
 
 private def replacement : ReplacementInput := {
   enabled := true, replacementCount := 1, currentGeneration := 2, observedGeneration := 2,
@@ -105,24 +110,25 @@ private def replacement : ReplacementInput := {
   planDigest := permission.planDigest, operationId := permission.operationId,
   graphRevision := permission.graphRevision, approvedAreas := launch.approvedAreas,
   charterKey := "charter-1", requestKey := "replace-1", sourceEvent := "event-1",
-  runtimeIdentity := "runtime-9", service, nowEpochS := 10 }
+  runtimeIdentity := "caretaker-3", currentRegistrationId := "caretaker-2",
+  replacedRegistrationIds := [], caretakerRegistrationHistory := ["caretaker-2"],
+  service, nowEpochS := 10 }
 
 private def withoutReplacementRead (x : ReplacementInput) : ReplacementDecision :=
   if !x.enabled then .refused "replacement_disabled"
   else if !x.reconciled then .refused "replacement_unreconciled"
   else if !replacementScopeComplete x then .refused "malformed_replacement"
   else match x.successor.filter (replacementReplayKey x) with
-  | some old => if matchingReplacementReplay x old then .replayed old.successorGeneration x.replacementCount old.registrationId
+  | some old => if matchingReplacementReplay x old then .replayed old.successorGeneration old.replacementCount old.registrationId
                 else .refused "replacement_replay_conflict"
-  | none => if !sameScope x.service.identity x.recordIdentity || x.service.repository != x.recordIdentity.repo ||
-                x.runtimeIdentity != x.service.registrationId then .refused "caretaker_environment_mismatch"
+  | none => if !sameScope x.service.identity x.recordIdentity || x.service.repository != x.recordIdentity.repo then .refused "caretaker_environment_mismatch"
             else if x.currentGeneration == 0 || x.observedGeneration != x.currentGeneration || !x.live then .refused "stale_caretaker_generation"
             else if !replacementPermissionValid x then .refused "replacement_not_granted"
             else if !x.savedLease.readable then .refused "lease_unreadable"
             else if !replacementLeaseValid x then .refused "lease_refused"
             else if !replaceableHealth x.healthAction || !x.replacementTrigger then .refused "replacement_not_eligible"
             else if x.replacementCount >= x.savedPermission.maxReplacements.getD 0 then .refused "replacement_cap_reached"
-            else .spawn x.sourceEvent (x.currentGeneration + 1) (x.replacementCount + 1) x.recordIdentity x.charterKey x.service.registrationId
+            else .spawn x.sourceEvent (x.currentGeneration + 1) (x.replacementCount + 1) x.recordIdentity x.charterKey x.runtimeIdentity
 
 private def withoutGenerationFence (x : ReplacementInput) : ReplacementDecision :=
   if !x.enabled then .refused "replacement_disabled"
@@ -130,28 +136,27 @@ private def withoutGenerationFence (x : ReplacementInput) : ReplacementDecision 
   else if !x.reconciled then .refused "replacement_unreconciled"
   else if !replacementScopeComplete x then .refused "malformed_replacement"
   else match x.successor.filter (replacementReplayKey x) with
-  | some old => if matchingReplacementReplay x old then .replayed old.successorGeneration x.replacementCount old.registrationId
+  | some old => if matchingReplacementReplay x old then .replayed old.successorGeneration old.replacementCount old.registrationId
                 else .refused "replacement_replay_conflict"
-  | none => if !sameScope x.service.identity x.recordIdentity || x.service.repository != x.recordIdentity.repo ||
-                x.runtimeIdentity != x.service.registrationId then .refused "caretaker_environment_mismatch"
+  | none => if !sameScope x.service.identity x.recordIdentity || x.service.repository != x.recordIdentity.repo then .refused "caretaker_environment_mismatch"
             else if !replacementPermissionValid x then .refused "replacement_not_granted"
             else if !x.savedLease.readable then .refused "lease_unreadable"
             else if !replacementLeaseValid x then .refused "lease_refused"
             else if !replaceableHealth x.healthAction || !x.replacementTrigger then .refused "replacement_not_eligible"
             else if x.replacementCount >= x.savedPermission.maxReplacements.getD 0 then .refused "replacement_cap_reached"
-            else .spawn x.sourceEvent (x.currentGeneration + 1) (x.replacementCount + 1) x.recordIdentity x.charterKey x.service.registrationId
+            else .spawn x.sourceEvent (x.currentGeneration + 1) (x.replacementCount + 1) x.recordIdentity x.charterKey x.runtimeIdentity
 
 private theorem mutant_replacement_unreadable_fails :
     decideCaretakerReplacement { replacement with factsReadable := false } = .refused "replacement_facts_unreadable" ∧
     withoutReplacementRead { replacement with factsReadable := false } =
-      .spawn "event-1" 3 2 ident "charter-1" service.registrationId := by native_decide
+      .spawn "event-1" 3 2 ident "charter-1" replacement.runtimeIdentity := by native_decide
 private theorem mutant_replacement_generation_fails :
     decideCaretakerReplacement { replacement with observedGeneration := 1 } = .refused "stale_caretaker_generation" ∧
     withoutGenerationFence { replacement with observedGeneration := 1 } =
-      .spawn "event-1" 3 2 ident "charter-1" service.registrationId := by native_decide
+      .spawn "event-1" 3 2 ident "charter-1" replacement.runtimeIdentity := by native_decide
 private theorem replacement_read_and_generation_controls :
-    withoutReplacementRead replacement = .spawn "event-1" 3 2 ident "charter-1" service.registrationId ∧
-    withoutGenerationFence replacement = .spawn "event-1" 3 2 ident "charter-1" service.registrationId := by native_decide
+    withoutReplacementRead replacement = .spawn "event-1" 3 2 ident "charter-1" replacement.runtimeIdentity ∧
+    withoutGenerationFence replacement = .spawn "event-1" 3 2 ident "charter-1" replacement.runtimeIdentity := by native_decide
 
 private def fence : GenerationFenceInput := {
   hasCurrent := true, activeGeneration := 2, requestGeneration := 1,
@@ -176,7 +181,8 @@ private def isolation : EnvironmentIsolationInput := {
   expectedGrantVersion := permission.grantVersion, savedPermission := permission, savedLease := lease,
   initiativeId := permission.initiativeId, itemKey := permission.itemKey, planDigest := permission.planDigest,
   operationId := permission.operationId, graphRevision := permission.graphRevision,
-  approvedAreas := launch.approvedAreas, generation := 2, registration := service.registrationId, nowEpochS := 10 }
+  approvedAreas := launch.approvedAreas, savedCaretakerGeneration := 2,
+  savedCaretakerRegistration := "caretaker-2", generation := 2, registration := "caretaker-2", nowEpochS := 10 }
 
 private def permissionWithoutEndpoint (p : SavedPermission) (b : PermissionBinding) : Bool :=
   p.readable && p.present && p.state == "active" && !p.permissionId.isEmpty &&
@@ -214,17 +220,21 @@ private def isolateWithPermission (valid : SavedPermission → PermissionBinding
     (x : EnvironmentIsolationInput) : IsolationDecision :=
   if !identityComplete x.service.identity || !sameScope x.service.identity x.requested ||
       !sameScope x.requested x.granted || x.service.repository != x.service.identity.repo then .refused "caretaker_environment_mismatch"
-  else if x.generation == 0 || x.registration.isEmpty || x.registration != x.service.registrationId then .refused "malformed_isolation"
+  else if x.generation == 0 || x.registration.isEmpty || x.savedCaretakerGeneration != x.generation ||
+      x.savedCaretakerRegistration != x.registration || x.registration == x.service.registrationId then
+    .refused "caretaker_generation_identity_mismatch"
   else if !valid x.savedPermission (isolationBinding x) then .refused "permission_refused"
   else if !x.savedLease.readable then .refused "lease_unreadable"
-  else if !leaseValid x.savedLease x.savedPermission x.service x.requested x.nowEpochS then .refused "lease_refused"
+  else if !leaseValid x.savedLease x.service x.requested x.nowEpochS then .refused "lease_refused"
   else .allowed (isolationKey x.granted x.generation x.registration)
 
 private def withoutScopeIsolation (x : EnvironmentIsolationInput) : IsolationDecision :=
-  if x.generation == 0 || x.registration.isEmpty || x.registration != x.service.registrationId then .refused "malformed_isolation"
+  if x.generation == 0 || x.registration.isEmpty || x.savedCaretakerGeneration != x.generation ||
+      x.savedCaretakerRegistration != x.registration || x.registration == x.service.registrationId then
+    .refused "caretaker_generation_identity_mismatch"
   else if !permissionValid x.savedPermission (isolationBinding x) then .refused "permission_refused"
   else if !x.savedLease.readable then .refused "lease_unreadable"
-  else if !leaseValid x.savedLease x.savedPermission x.service x.requested x.nowEpochS then .refused "lease_refused"
+  else if !leaseValid x.savedLease x.service x.requested x.nowEpochS then .refused "lease_refused"
   else .allowed (isolationKey x.granted x.generation x.registration)
 
 private def badEndpoint := { isolation with service := { service with endpoint := "other" } }
@@ -233,18 +243,18 @@ private def badDestination := { isolation with service := { service with landing
 private def badEnvironment := { isolation with granted := { ident with environment := "production" } }
 private theorem resource_and_scope_mutants_are_anchored :
     decideEnvironmentIsolation badEndpoint = .refused "permission_refused" ∧
-    isolateWithPermission permissionWithoutEndpoint badEndpoint = .allowed (isolationKey ident 2 service.registrationId) ∧
+    isolateWithPermission permissionWithoutEndpoint badEndpoint = .allowed (isolationKey ident 2 "caretaker-2") ∧
     decideEnvironmentIsolation badRepo = .refused "permission_refused" ∧
-    isolateWithPermission permissionWithoutRepo badRepo = .allowed (isolationKey ident 2 service.registrationId) ∧
+    isolateWithPermission permissionWithoutRepo badRepo = .allowed (isolationKey ident 2 "caretaker-2") ∧
     decideEnvironmentIsolation badDestination = .refused "permission_refused" ∧
-    isolateWithPermission permissionWithoutDestination badDestination = .allowed (isolationKey ident 2 service.registrationId) ∧
+    isolateWithPermission permissionWithoutDestination badDestination = .allowed (isolationKey ident 2 "caretaker-2") ∧
     decideEnvironmentIsolation badEnvironment = .refused "caretaker_environment_mismatch" ∧
-    withoutScopeIsolation badEnvironment = .allowed (isolationKey { ident with environment := "production" } 2 service.registrationId) := by native_decide
+    withoutScopeIsolation badEnvironment = .allowed (isolationKey { ident with environment := "production" } 2 "caretaker-2") := by native_decide
 private theorem resource_controls_pass :
-    isolateWithPermission permissionWithoutEndpoint isolation = .allowed (isolationKey ident 2 service.registrationId) ∧
-    isolateWithPermission permissionWithoutRepo isolation = .allowed (isolationKey ident 2 service.registrationId) ∧
-    isolateWithPermission permissionWithoutDestination isolation = .allowed (isolationKey ident 2 service.registrationId) ∧
-    withoutScopeIsolation isolation = .allowed (isolationKey ident 2 service.registrationId) := by native_decide
+    isolateWithPermission permissionWithoutEndpoint isolation = .allowed (isolationKey ident 2 "caretaker-2") ∧
+    isolateWithPermission permissionWithoutRepo isolation = .allowed (isolationKey ident 2 "caretaker-2") ∧
+    isolateWithPermission permissionWithoutDestination isolation = .allowed (isolationKey ident 2 "caretaker-2") ∧
+    withoutScopeIsolation isolation = .allowed (isolationKey ident 2 "caretaker-2") := by native_decide
 
 private theorem path_overlap_is_component_aware :
     areaOverlaps "cmd" "cmd/floor-controller" = true ∧
@@ -257,5 +267,79 @@ private theorem stale_fence_new_action_table :
     decideGenerationFence fence = .refused "stale_caretaker_generation" ∧
     decideGenerationFence { fence with requestGeneration := 2, requestRegistration := "rid-2", effect := .ack } = .allowCurrent 2 ∧
     decideGenerationFence { fence with requestGeneration := 2, requestRegistration := "rid-2", effect := .ack, idempotentReplay := true } = .idempotentCurrent 2 := by native_decide
+
+private theorem service_and_caretaker_identity_are_separate :
+    decideCaretakerLaunch launch = .launched 1 "caretaker-1" ∧
+    decideCaretakerLaunch { launch with caretakerRegistrationId := "caretaker-2" } = .launched 1 "caretaker-2" ∧
+    decideCaretakerLaunch { launch with caretakerRegistrationId := service.registrationId } =
+      .refused "malformed_launch" := by native_decide
+
+private def renewedLaunch := { launch with
+  expectedGrantVersion := 3
+  savedPermission := { permission with grantVersion := 3 } }
+private theorem lease_survives_independent_grant_renewal :
+    decideCaretakerLaunch renewedLaunch = .launched 1 "caretaker-1" := by native_decide
+
+private theorem canonical_paths_and_epic_are_required :
+    pathCanonical "cmd/floor-controller" = true ∧ pathPrefix "cmd" "cmdline" = false ∧
+    pathCanonical "cmd/../internal" = false ∧ pathCanonical "../cmd" = false ∧
+    pathCanonical "cmd/.." = false ∧ pathCanonical "/cmd" = false ∧
+    decideCaretakerLaunch { launch with service := { service with epicId := "" } } =
+      .refused "malformed_launch" := by native_decide
+
+private theorem replay_binds_all_resources :
+    let changed := { oldLive with queueName := "queue-other" }
+    decideCaretakerLaunch { launch with registry := [changed] } =
+      .refused "request_key_content_conflict" := by native_decide
+
+private def successor : ReplacementRecord := {
+  requestKey := replacement.requestKey, sourceEvent := replacement.sourceEvent,
+  currentGeneration := replacement.currentGeneration, successorGeneration := 3,
+  identity := ident, initiativeId := replacement.initiativeId, itemKey := replacement.itemKey,
+  planDigest := replacement.planDigest, operationId := replacement.operationId,
+  graphRevision := replacement.graphRevision, charterKey := replacement.charterKey,
+  approvedAreas := replacement.approvedAreas, permissionId := permission.permissionId,
+  grantVersion := permission.grantVersion, serviceId := service.serviceId,
+  serviceRegistrationId := service.registrationId, holderId := service.holderId,
+  endpoint := service.endpoint, repository := service.repository,
+  landingDestination := service.landingDestination, queueName := service.queueName,
+  blobNamespace := service.blobNamespace, supervisorId := service.supervisorId,
+  charterId := service.charterId, epicId := service.epicId, childLanding := service.childLanding,
+  registrationId := replacement.runtimeIdentity, replacementCount := 7 }
+
+private def successorDifferentKey := { replacement with
+  successor := some successor
+  replacementCount := 9
+  requestKey := "different-key" }
+private def successorExact := { replacement with successor := some successor, replacementCount := 9 }
+private theorem one_successor_and_saved_count_are_exact :
+    decideCaretakerReplacement successorDifferentKey = .refused "successor_already_exists" ∧
+    decideCaretakerReplacement successorExact = .replayed 3 7 replacement.runtimeIdentity := by native_decide
+
+private theorem isolation_binds_saved_caretaker_generation_and_registration :
+    decideEnvironmentIsolation { isolation with savedCaretakerGeneration := 3 } =
+      .refused "caretaker_generation_identity_mismatch" ∧
+    decideEnvironmentIsolation { isolation with savedCaretakerRegistration := "other" } =
+      .refused "caretaker_generation_identity_mismatch" ∧
+    decideEnvironmentIsolation isolation = .allowed (isolationKey ident 2 "caretaker-2") := by
+  native_decide
+
+private def progressResult : ProgressItemResult := { itemKey := "item-A", fact := .satisfiedResult }
+private def progress : InitiativeProgressStep := {
+  factsReadable := true, identity := ident, savedIdentity := ident, initiativeId := "initiative-1",
+  requiredItemKeys := ["item-A"], ownedItemResults := [progressResult], planDigest := "plan-1",
+  requestedPlanDigest := "plan-1", operationId := "operation-1", workId := "work-1",
+  savedProgress := none, requestKey := "progress-1" }
+private def savedProgress : SavedProgressRecord := {
+  requestKey := progress.requestKey, identity := ident, initiativeId := progress.initiativeId,
+  planDigest := progress.planDigest, operationId := progress.operationId, workId := progress.workId,
+  requiredItemKeys := progress.requiredItemKeys, ownedItemResults := progress.ownedItemResults }
+
+private theorem progress_replay_is_exact_and_required_items_unique :
+    decideInitiativeProgress { progress with requiredItemKeys := ["item-A", "item-A"] } =
+      .refused "initiative_progress_required_items_invalid" ∧
+    decideInitiativeProgress { progress with savedProgress := some savedProgress } = .replayed ∧
+    decideInitiativeProgress { progress with savedProgress := some { savedProgress with workId := "other" } } =
+      .refused "initiative_progress_replay_conflict" := by native_decide
 
 end CaretakerGovernanceTests
