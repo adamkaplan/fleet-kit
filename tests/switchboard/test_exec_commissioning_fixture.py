@@ -5233,11 +5233,10 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
             "exec_idempotency_key": idem, "exec_domain_key": domain,
             "exec_spec_sha256": spec_sha,
         }
-        entry = {
-            "state": "transport_queued", "spec_sha256": spec_sha, "work_id": "",
-            "idempotency_key": idem, "owner": "owner-1", "worker": worker,
-            "supervisor_id": "sup-admission", "environment": "production",
-        }
+        # Exact pre-upgrade row shape: the installed release did not persist
+        # admission identity metadata, so only this complete exact record/cache/lookup
+        # may migrate the queued row.
+        entry = {"state": "transport_queued", "spec_sha256": spec_sha, "work_id": ""}
         lookup = {
             "lookup_status": "admitted", "idempotency_key": idem, "work_id": wid,
             "spec_sha256": spec_sha, "first_operation_id": "op-admission-1",
@@ -5270,6 +5269,14 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
             self.assertEqual(bound["work_id"], wid)
             first_record = (st / "cloud" / (worker + ".json")).read_bytes()
             first_store = store_path.read_bytes()
+            first_entry = json.loads(first_store)["entries"][domain]
+            self.assertEqual(
+                {key: first_entry[key] for key in ("idempotency_key", "owner", "worker", "supervisor_id", "environment")},
+                {
+                    "idempotency_key": idem, "owner": "owner-1", "worker": worker,
+                    "supervisor_id": "sup-admission", "environment": "production",
+                },
+            )
             self.assertEqual(self.cf._persist_confirmed_exec_work_id(
                 st, worker, idem, wid, domain_key=domain, spec_sha256=spec_sha,
                 admitted_lookup=lookup, expected_record=bound,

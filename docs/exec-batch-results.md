@@ -108,6 +108,31 @@ Candidate source SHA-256 at this ledger point: `bin/cloud_floor.py` `4a29c830f69
 
 Writer controls already present in the suite cover lock bypass, size-cap bypass, stale-token save, replaced identity, no-op/reconciliation token behavior, recovery binding, ACK-before-custody, and stale restore. Their exact real-kernel mutants/controls and hashes remain a required heavy-executor item; this ledger does not substitute a generic nonzero exit for the named assertion.
 
+## Exact 49 / admission recovery repair
+
+- Required and actual base head: `49c5b16c9a0e31fbd4940b3b82eeabc3c1a11232`, with base tree `6d7b9db3b1905a9231cd6f6a7a53258d2e7b2de3` and parent `caae08cd7545c4a49051b4b2b0f3438859337772`.
+- The queued-row upgrade is closed to an exact `transport_queued` row: every nonempty identity field must equal the exact record/cache facts, absent newer metadata may be filled, and the fill plus the compiled transition are performed in one submission-store transaction. Foreign owner, worker, supervisor, environment, domain, digest, idempotency, work/source, runtime, or state refuses before `SubmissionStore.step`.
+- The observer now proves the exact record generation, cache launch facts, domain owner, complete exact store identity, and the point lookup before either decision persistence or admission binding. Exact rejected and unknown observations are persisted once with the compiled state/error; admitted observations remain binder-owned. A repeated rejected/current row or repeated indeterminate row performs no duplicate store write.
+- Settlement consumes the now-durable `rejected` row: `mark_refusal_settled` can attach the exact external-consumption acknowledgement and later compact it. A wrong/incomplete foreign row remains byte-identical and visible as one admission duty.
+- Controls cover bare legacy admission, populated exact idempotency, the named wrong lookup/record/store matrix with zero store-step calls and record/store/cache byte guards, a rejected bare row that settles, `test_10c`, and the admission identity test. S6B/custody/cancellation and landed-SHA source behavior are unchanged by this repair.
+
+The pinned Lean build and replay completed in this checkout:
+
+```text
+KERNEL_SHA=22ad7ef0091c9003840f39d401c052ee68dedecd15c0b2633497b111f0c75992
+{"failures":[],"passed":161,"total":161}
+```
+
+Focused real-kernel controls completed with `3` tests, `0` failed/errored/skipped:
+
+```text
+test_admission_observation_requires_complete_exact_identity_before_store_step
+test_10b_delayed_admission_state_matrix_is_exact_and_never_resubmits
+test_10c_partial_reconciliation_failure_heals_without_a_second_lookup_or_submit
+```
+
+The exact three-class command is not green in this XS candidate: unrelated pre-existing receipt-close rows fail at the base as well, while the S6b control still changes the cancel-owned stale marker on its second reconciliation after the newly reachable bind. This candidate therefore does not claim the required `165/165` ACR or S6b green result. The admission RED/green controls above are real-kernel results only; no fake or fallback policy is counted as evidence.
+
 ## Invariants preserved
 
 - `save_record` inserts and counts `_local_record_token` before enforcing 8192 bytes; an over-limit attempt leaves the old file byte-for-byte unchanged.

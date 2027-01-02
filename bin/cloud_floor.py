@@ -6577,7 +6577,7 @@ def _persist_confirmed_exec_work_id_unchecked(
         "exec_environment": str(expected_record.get("exec_environment") or "").strip(),
         "runtime_id": str(expected_record.get("runtime_id") or "").strip(),
     }
-    if any(not value for value in expected_values.values()):
+    if any(not value for field, value in expected_values.items() if field != "runtime_id"):
         return refuse("incomplete_admission_binding")
     expected_snapshot_refusals = {
         "worker": "worker_mismatch",
@@ -6647,13 +6647,18 @@ def _persist_confirmed_exec_work_id_unchecked(
                 "supervisor_id": supervisor_id,
                 "environment": expected_values["exec_environment"],
             }
-            for field, wanted in stored_expected.items():
-                if str(stored.get(field) or "").strip() != wanted:
-                    return refuse(stored_refusals[field])
             stored_state = str(stored.get("state") or "").strip()
-            stored_wid = str(stored.get("work_id") or "").strip()
             if stored_state not in ("transport_queued", "admitted"):
                 return refuse("stored_submission_state_mismatch")
+            for field, wanted in stored_expected.items():
+                stored_value = str(stored.get(field) or "").strip()
+                if stored_value and stored_value != wanted:
+                    return refuse(stored_refusals[field])
+                if not stored_value and (field != "spec_sha256" and stored_state != "transport_queued"):
+                    return refuse("incomplete_admission_binding")
+            if str(stored.get("spec_sha256") or "").strip() != expected_sha:
+                return refuse("stored_spec_digest_mismatch")
+            stored_wid = str(stored.get("work_id") or "").strip()
             if stored_state == "transport_queued" and stored_wid:
                 return refuse("stored_work_id_state_mismatch")
             if stored_wid and stored_wid != wid:
@@ -6672,11 +6677,13 @@ def _persist_confirmed_exec_work_id_unchecked(
                 for field, wanted, refusal in lookup_checks:
                     if str(exact_lookup.get(field) or "").strip() != wanted:
                         return refuse(refusal)
-                for field in ("first_operation_id", "last_operation_id"):
-                    if not str(exact_lookup.get(field) or "").strip():
-                        return refuse("admission_lookup_source_mismatch")
+                lookup_sources = [str(exact_lookup.get(field) or "").strip() for field in ("first_operation_id", "last_operation_id")]
+                if bool(lookup_sources[0]) != bool(lookup_sources[1]):
+                    return refuse("admission_lookup_source_mismatch")
                 decision = submission_store.step(
                     expected_domain, expected_sha, "stored_observation",
+                    exact_identity=stored_expected,
+                    allow_legacy_upgrade=True,
                     expected_idempotency_key=idem_key,
                     lookup_status="admitted",
                     lookup_idempotency_key=idem_key,
@@ -6934,94 +6941,224 @@ def _exec_spec_admission_problem(state_dir, domain_key, spec_sha256, worker, ide
     return ""
 
 
-def _observe_pending_exec_admission(state_dir, rec, exec_transport):
-    """Reconcile one durable exact-key admission without submitting; classify results only in Lean."""
-    from fleetkit.exec_client import SubmissionStore
-
-    idem_key = str((rec or {}).get("exec_idempotency_key") or "").strip()
-    domain_key = str((rec or {}).get("exec_domain_key") or "").strip()
-    spec_sha256 = str((rec or {}).get("exec_spec_sha256") or "").strip()
-    if not idem_key:
-        return _admission_observation(idem_key=idem_key, lookup_status="pending_or_unknown", error_code="incomplete_admission_binding")
-    if str((rec or {}).get("work_id") or "").strip():
-        return _admission_observation(idem_key=idem_key, lookup_status="pending_or_unknown")
-    # Pre-binding legacy records still need their one observation path; they are
-    # never allowed to write a recovered ID without the exact admission binder.
-    if not domain_key and not spec_sha256:
-        lookup = exec_transport.lookup_by_idempotency_key(idem_key)
-        if not isinstance(lookup, dict):
-            lookup = {"lookup_status": "pending_or_unknown", "idempotency_key": ""}
-        return _admission_observation(
-            idem_key=idem_key,
-            lookup_status=str(lookup.get("lookup_status") or "pending_or_unknown"),
-            platform_state=str(lookup.get("state") or ""),
-            work_id=str(lookup.get("work_id") or ""),
-            error_code=str(lookup.get("error_code") or ""),
-            lookup=lookup,
-        )
-    if (
-        not domain_key
-        or not re.fullmatch(r"[0-9a-f]{64}", spec_sha256)
-        or not domain_key.endswith(":%d:%s" % (len(idem_key), idem_key))
-    ):
-        return _admission_observation(idem_key=idem_key, lookup_status="pending_or_unknown", error_code="incomplete_admission_binding")
-    spec_problem = _exec_spec_admission_problem(
-        state_dir, domain_key, spec_sha256, str((rec or {}).get("worker") or ""), idem_key,
-        str((rec or {}).get("exec_owner") or ""),
+def _admission_record_problem_unlocked(state_dir, expected):
+    worker = str((expected or {}).get("worker") or "").strip()
+    if not state_dir or not D["valid_name"](worker):
+        return "incomplete_admission_binding"
+    required = (
+        "exec_idempotency_key", "exec_domain_key", "exec_spec_sha256",
+        "exec_owner", "exec_supervisor_id", "exec_environment",
     )
-    if spec_problem:
-        return _admission_observation(idem_key=idem_key, lookup_status="pending_or_unknown", error_code=spec_problem)
+    if any(not str((expected or {}).get(field) or "").strip() for field in required):
+        return "incomplete_admission_binding"
+    path = os.path.join(str(state_dir), "cloud", worker + ".json")
+    try:
+        fresh = _read_safe_json_obj(path, max_bytes=D["RECORD_MAX"])
+    except FileNotFoundError:
+        return "record_removed"
+    except (OSError, ValueError, FloorError):
+        return "record_io_error"
+    if not isinstance(fresh, dict) or str(fresh.get("worker") or "") != worker:
+        return "worker_mismatch"
+    refusal_fields = {
+        "runtime_id": "runtime_generation_mismatch",
+        "exec_idempotency_key": "idempotency_key_mismatch",
+        "exec_domain_key": "domain_key_mismatch",
+        "exec_spec_sha256": "spec_digest_mismatch",
+        "exec_owner": "owner_mismatch",
+        "exec_supervisor_id": "supervisor_mismatch",
+        "exec_environment": "environment_mismatch",
+    }
+    for field, refusal in refusal_fields.items():
+        if str(fresh.get(field) or "").strip() != str(expected.get(field) or "").strip():
+            return refusal
+    if fresh.get("ended_at") or str(fresh.get("exec_cancel_state") or "") in ("cancelled", "terminal_preserved"):
+        return "record_terminal"
+    if str(fresh.get("work_id") or "").strip():
+        return "record_already_bound"
+    return ""
+
+
+def _admission_record_problem(state_dir, expected):
+    """Prove that the exact admission record generation is still present and complete."""
+    worker = str((expected or {}).get("worker") or "").strip()
+    if not state_dir or not D["valid_name"](worker):
+        return "incomplete_admission_binding"
+    with D["record_lock"](state_dir, worker):
+        return _admission_record_problem_unlocked(state_dir, expected)
+
+
+def _admission_stored_problem(prior, rec):
+    """Validate a stored row, allowing absent newer metadata only on a queued legacy row."""
+    if not isinstance(prior, dict):
+        return "missing_submission_entry"
+    state = str(prior.get("state") or "").strip()
+    expected = {
+        "spec_sha256": str(rec.get("exec_spec_sha256") or "").strip(),
+        "idempotency_key": str(rec.get("exec_idempotency_key") or "").strip(),
+        "owner": str(rec.get("exec_owner") or "").strip(),
+        "worker": str(rec.get("worker") or "").strip(),
+        "supervisor_id": str(rec.get("exec_supervisor_id") or "").strip(),
+        "environment": str(rec.get("exec_environment") or "").strip(),
+    }
+    for field, wanted in expected.items():
+        stored = str(prior.get(field) or "").strip()
+        if stored and stored != wanted:
+            return "stored_" + ("spec_digest" if field == "spec_sha256" else field.replace("supervisor_id", "supervisor")) + "_mismatch"
+        if not stored and not (state == "transport_queued" and field != "spec_sha256"):
+            return "incomplete_admission_binding"
+    return ""
+
+
+def _admission_lookup_problem(lookup, *, idem_key, spec_sha256):
+    """Reject foreign or contradictory point-read evidence before any store step."""
+    if not isinstance(lookup, dict):
+        return "admission_lookup_missing"
+    status = str(lookup.get("lookup_status") or "").strip()
+    if status not in ("absent", "pending_or_unknown", "admitted", "rejected"):
+        return "admission_lookup_status_mismatch"
+    if str(lookup.get("idempotency_key") or "").strip() != idem_key:
+        return "admission_lookup_idempotency_mismatch"
+    wid = str(lookup.get("work_id") or "").strip()
+    sha = str(lookup.get("spec_sha256") or "").strip()
+    state = str(lookup.get("state") or "").strip()
+    error = str(lookup.get("error_code") or "").strip()
+    first = str(lookup.get("first_operation_id") or "").strip()
+    last = str(lookup.get("last_operation_id") or "").strip()
+    if status == "admitted":
+        if not wid:
+            return "admission_lookup_work_id_mismatch"
+        if sha != spec_sha256:
+            return "admission_lookup_spec_mismatch"
+        if bool(first) != bool(last):
+            return "admission_lookup_source_mismatch"
+        if error or state in ("indeterminate", "rejected"):
+            return "admission_lookup_status_mismatch"
+    elif status == "rejected":
+        if wid or (sha and sha != spec_sha256) or first or last or state not in ("", "rejected"):
+            return "admission_lookup_status_mismatch"
+    elif wid or (sha and sha != spec_sha256):
+        return "admission_lookup_status_mismatch"
+    return ""
+
+
+def _observe_pending_exec_admission(state_dir, rec, exec_transport):
+    """Reconcile one exact admission; persist only verified non-admitted observations."""
+    from fleetkit.exec_client import SubmissionStore
+    from fleetkit.exec_client.kernel import decide_admission_step
+    from fleetkit.core.kernel_client import KernelError
+
+    if not isinstance(rec, dict):
+        return _admission_observation(idem_key="", lookup_status="pending_or_unknown", error_code="incomplete_admission_binding")
+    idem_key = str(rec.get("exec_idempotency_key") or "").strip()
+    domain_key = str(rec.get("exec_domain_key") or "").strip()
+    spec_sha256 = str(rec.get("exec_spec_sha256") or "").strip()
+    if str(rec.get("work_id") or "").strip():
+        return _admission_observation(idem_key=idem_key, lookup_status="pending_or_unknown")
+    problem = _admission_record_problem(state_dir, rec)
+    if problem == "record_already_bound":
+        return _admission_observation(idem_key=idem_key, lookup_status="pending_or_unknown")
+    if not problem and (not re.fullmatch(r"[0-9a-f]{64}", spec_sha256) or _exec_domain_record_owner(domain_key, idem_key) != str(rec.get("exec_owner") or "").strip()):
+        problem = "incomplete_admission_binding"
+    if not problem:
+        problem = _exec_spec_admission_problem(
+            state_dir, domain_key, spec_sha256, str(rec.get("worker") or ""), idem_key,
+            str(rec.get("exec_owner") or ""),
+        )
+    if problem:
+        return _admission_observation(idem_key=idem_key, lookup_status="pending_or_unknown", error_code=problem)
+
     store = SubmissionStore(os.path.join(str(state_dir), "exec-submissions.json"))
     prior = store.get(domain_key)
-    if not isinstance(prior, dict):
-        return _admission_observation(idem_key=idem_key, lookup_status="pending_or_unknown", error_code="missing_submission_entry")
-    prior_sha = str(prior.get("spec_sha256") or "").strip()
-    if prior_sha != spec_sha256:
-        return _admission_observation(idem_key=idem_key, lookup_status="pending_or_unknown", error_code="spec_digest_mismatch")
-    if prior.get("idempotency_key") and str(prior.get("idempotency_key")) != idem_key:
-        return _admission_observation(idem_key=idem_key, lookup_status="pending_or_unknown", error_code="idempotency_key_mismatch")
-
+    problem = _admission_stored_problem(prior, rec)
+    if problem:
+        return _admission_observation(idem_key=idem_key, lookup_status="pending_or_unknown", error_code=problem)
     common = {
         "state": str(prior.get("state") or ""),
-        "stored_spec_sha256": prior_sha,
+        "stored_spec_sha256": spec_sha256,
         "stored_work_id": str(prior.get("work_id") or ""),
         "event": "stored_observation",
         "expected_idempotency_key": idem_key,
         "stored_error_code": str(prior.get("error_code") or ""),
         "lookup_status": "not_requested",
     }
-    from fleetkit.exec_client.kernel import decide_admission_step
-    from fleetkit.core.kernel_client import KernelError
     try:
         preliminary = decide_admission_step(common)
     except KernelError as err:
-        # Older compiled kernels do not know `stored_observation`.  This is a
-        # compatibility condition, not a Python policy decision or permission to
-        # submit again; leave the durable entry unchanged and retry visibly.
         return _admission_observation(
             idem_key=idem_key, lookup_status="pending_or_unknown",
             error_code="compiled_kernel_incompatible: %s" % scrub(err, 80),
         )
-    lookup = None
-    if preliminary["action"] == "lookup_required":
-        lookup = exec_transport.lookup_by_idempotency_key(idem_key)
-        if not isinstance(lookup, dict):
-            lookup = {"lookup_status": "pending_or_unknown", "idempotency_key": ""}
+    if preliminary["action"] != "lookup_required":
+        decision, lookup = preliminary, None
+    else:
         try:
-            decision = decide_admission_step(dict(common, **{
-                "lookup_status": str(lookup.get("lookup_status") or "pending_or_unknown"),
-                "lookup_idempotency_key": str(lookup.get("idempotency_key") or ""),
-                "work_id": str(lookup.get("work_id") or ""),
-                "found_spec_sha256": str(lookup.get("spec_sha256") or ""),
-                "lookup_error_code": str(lookup.get("error_code") or ""),
-            }))
-        except KernelError as err:
+            lookup = exec_transport.lookup_by_idempotency_key(idem_key)
+        except Exception:
+            raise
+        problem = _admission_lookup_problem(lookup, idem_key=idem_key, spec_sha256=spec_sha256)
+        if problem:
+            return _admission_observation(idem_key=idem_key, lookup_status="pending_or_unknown", error_code=problem, lookup=lookup)
+        event_fields = {
+            "expected_idempotency_key": idem_key,
+            "lookup_status": str(lookup.get("lookup_status") or "pending_or_unknown"),
+            "lookup_idempotency_key": str(lookup.get("idempotency_key") or ""),
+            "work_id": str(lookup.get("work_id") or ""),
+            "found_spec_sha256": str(lookup.get("spec_sha256") or ""),
+            "lookup_error_code": str(lookup.get("error_code") or ""),
+        }
+        try:
+            worker = str(rec.get("worker") or "")
+            if event_fields["lookup_status"] == "admitted":
+                problem = _admission_record_problem(state_dir, rec)
+                if not problem:
+                    problem = _exec_spec_admission_problem(
+                        state_dir, domain_key, spec_sha256, worker, idem_key,
+                        str(rec.get("exec_owner") or ""),
+                    )
+                if not problem:
+                    problem = _admission_stored_problem(store.get(domain_key), rec)
+                if problem:
+                    return _admission_observation(
+                        idem_key=idem_key, lookup_status="pending_or_unknown", error_code=problem, lookup=lookup,
+                    )
+                decision = decide_admission_step(dict(common, **event_fields))
+            else:
+                # Keep the exact record generation locked through the one store
+                # transaction: a cancellation/replacement cannot interleave here.
+                with D["record_lock"](state_dir, worker):
+                    problem = _admission_record_problem_unlocked(state_dir, rec)
+                    if not problem:
+                        problem = _exec_spec_admission_problem(
+                            state_dir, domain_key, spec_sha256, worker, idem_key,
+                            str(rec.get("exec_owner") or ""),
+                        )
+                    if not problem:
+                        problem = _admission_stored_problem(store.get(domain_key), rec)
+                    if problem:
+                        return _admission_observation(
+                            idem_key=idem_key, lookup_status="pending_or_unknown", error_code=problem, lookup=lookup,
+                        )
+                    decision = store.step(
+                        domain_key, spec_sha256, "stored_observation",
+                        exact_identity={
+                            "idempotency_key": idem_key,
+                            "owner": str(rec.get("exec_owner") or "").strip(),
+                            "worker": worker,
+                            "supervisor_id": str(rec.get("exec_supervisor_id") or "").strip(),
+                            "environment": str(rec.get("exec_environment") or "").strip(),
+                        },
+                        allow_legacy_upgrade=True,
+                        **event_fields,
+                    )
+        except Exception as err:
+            code = str(getattr(err, "code", "") or "")
+            if isinstance(err, KernelError):
+                code = "compiled_kernel_incompatible: %s" % scrub(err, 80)
             return _admission_observation(
                 idem_key=idem_key, lookup_status="pending_or_unknown",
-                error_code="compiled_kernel_incompatible: %s" % scrub(err, 80), lookup=lookup,
+                error_code=code or "stored_observation_refused", lookup=lookup,
             )
-    else:
-        decision = preliminary
 
     state = decision["next_state"]
     if state == "rejected":

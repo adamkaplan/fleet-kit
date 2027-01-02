@@ -656,16 +656,62 @@ class SubmissionStore:
         updated["state"] = dec["next_state"]
         updated["spec_sha256"] = cur["spec_sha256"]
         updated["work_id"] = dec["work_id"] or cur["work_id"]
-        if dec["next_state"] == "rejected" and dec.get("error_code"):
+        if dec["next_state"] in ("rejected", "indeterminate") and dec.get("error_code"):
             updated["error_code"] = str(dec["error_code"])
+        elif dec["next_state"] == "admitted":
+            updated.pop("error_code", None)
         doc["entries"][domain_key] = updated
         return dec
 
-    def step(self, domain_key: str, spec_sha256: str, event: str, **event_fields) -> dict:
+    def step(
+        self,
+        domain_key: str,
+        spec_sha256: str,
+        event: str,
+        *,
+        exact_identity: dict | None = None,
+        allow_legacy_upgrade: bool = False,
+        **event_fields,
+    ) -> dict:
+        """Run one compiled transition, optionally upgrading only exact legacy identity metadata."""
         with _file_lock(self.path):
             doc = self._load()
+            if exact_identity is not None:
+                if not isinstance(exact_identity, dict):
+                    raise CodecError("incomplete_admission_binding", "exact admission identity is invalid")
+                cur = doc["entries"].get(str(domain_key))
+                if not isinstance(cur, dict):
+                    raise CodecError("missing_submission_entry", "exact submission entry is missing")
+                expected = {
+                    "spec_sha256": str(spec_sha256),
+                    "idempotency_key": str(exact_identity.get("idempotency_key") or "").strip(),
+                    "owner": str(exact_identity.get("owner") or "").strip(),
+                    "worker": str(exact_identity.get("worker") or "").strip(),
+                    "supervisor_id": str(exact_identity.get("supervisor_id") or "").strip(),
+                    "environment": str(exact_identity.get("environment") or "").strip(),
+                }
+                if any(not value for value in expected.values()):
+                    raise CodecError("incomplete_admission_binding", "exact admission identity is incomplete")
+                for field, wanted in expected.items():
+                    stored = str(cur.get(field) or "").strip()
+                    if stored and stored != wanted:
+                        raise CodecError(field + "_mismatch", "stored admission identity is foreign")
+                    if not stored and (not allow_legacy_upgrade or cur.get("state") != "transport_queued"):
+                        raise CodecError("incomplete_admission_binding", "stored admission identity is incomplete")
+                if allow_legacy_upgrade:
+                    updated = dict(cur)
+                    changed = False
+                    for field, wanted in expected.items():
+                        if not str(updated.get(field) or "").strip() and field != "spec_sha256":
+                            updated[field] = wanted
+                            changed = True
+                    if changed:
+                        doc["entries"][str(domain_key)] = updated
+            before = json.dumps(doc["entries"].get(str(domain_key)), sort_keys=True, separators=(",", ":"))
             dec = self._step_unlocked(doc, domain_key, spec_sha256, event, **event_fields)
-            self._save(doc, protect_key=domain_key)
+            after = json.dumps(doc["entries"].get(str(domain_key)), sort_keys=True, separators=(",", ":"))
+            if before != after:
+                self._save(doc, protect_key=domain_key)
             return dec
 
     def try_begin_submit(

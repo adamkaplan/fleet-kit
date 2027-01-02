@@ -2041,9 +2041,10 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
             ("not_submitted", "pending_or_unknown", {}, 0, "", "not_submitted", 0),
             ("transport_queued", "admitted", {}, 1, "wrk_bound", "admitted", 0),
             ("indeterminate", "rejected", {}, 1, "", "rejected", 1),
+            ("transport_queued", "rejected", {"legacy": True}, 1, "", "rejected", 1),
             ("admitted", "admitted", {}, 0, "wrk_stored", "admitted", 0),
             ("admitted", "admitted", {"stored_wid": ""}, 0, "", "admitted", 0),
-            ("transport_queued", "admitted", {"lookup_sha": "b" * 64}, 1, "", "indeterminate", 0),
+            ("transport_queued", "admitted", {"lookup_sha": "b" * 64}, 1, "", "transport_queued", 0),
             ("transport_queued", "admitted", {"record_sha": ""}, 0, "", "transport_queued", 0),
             ("transport_queued", "admitted", {"missing_store": True}, 0, "", None, 0),
             ("transport_queued", "admitted", {"record_wid": "wrk_existing"}, 0, "wrk_existing", "transport_queued", 0),
@@ -2077,7 +2078,12 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
                 entry = {
                     "state": sub_state, "spec_sha256": sha,
                     "work_id": ("wrk_stored" if sub_state == "admitted" and "stored_wid" not in variants else variants.get("stored_wid", "")),
+                    "idempotency_key": idem, "owner": "acme-owner", "worker": worker,
+                    "supervisor_id": "sup-1", "environment": "production",
                 }
+                if variants.get("legacy"):
+                    for key in ("idempotency_key", "owner", "worker", "supervisor_id", "environment"):
+                        entry.pop(key, None)
                 if not variants.get("missing_store"):
                     (state / "exec-submissions.json").write_text(json.dumps({"entries": {domain: entry}}), encoding="utf-8")
 
@@ -2119,6 +2125,15 @@ class TestQueueBlobEntraAuthAndHealth(unittest.TestCase):
                 if (state / "exec-submissions.json").exists():
                     disk_store = json.loads((state / "exec-submissions.json").read_text(encoding="utf-8"))["entries"].get(domain)
                 self.assertEqual((disk_store or {}).get("state"), final_store_state)
+                if variants.get("legacy"):
+                    self.assertEqual(
+                        {key: disk_store.get(key) for key in ("idempotency_key", "owner", "worker", "supervisor_id", "environment")},
+                        {
+                            "idempotency_key": idem, "owner": "acme-owner", "worker": worker,
+                            "supervisor_id": "sup-1", "environment": "production",
+                        },
+                    )
+                    self.assertEqual(disk_store.get("settlement_ack"), "rejected:" + idem)
                 self.assertEqual(len(sent), notices)
                 self.assertEqual(str(disk_rec.get("exec_cancel_state") or ""),
                                  "terminal_preserved" if final_store_state == "rejected" else variants.get("cancel", ""))
