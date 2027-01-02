@@ -811,6 +811,51 @@ class TestExecCommissioningFixture(Base):
             dec = decide_commission_check(p)
             self.assertEqual(dec, {"eligible": False, "error_code": "contradictory_proof"})
 
+    def test_foreign_refusal_settlement_ack_remains_pending_without_resend_or_mutation(self):
+        env = self._env()
+        state = self.state
+        worker, idem, domain = "w-foreign-ack", "idem-foreign-ack", "direct:exact-foreign-ack"
+        spec_sha = "a" * 64
+        record = {
+            "worker": worker, "backend": "floor", "runtime_id": "floor/" + worker,
+            "exec_transport": "http", "exec_owner": "owner-1", "exec_supervisor_id": "sup-1",
+            "exec_environment": "production", "exec_idempotency_key": idem,
+            "exec_domain_key": domain, "exec_spec_sha256": spec_sha,
+        }
+        self.cw.save_record(state, record)
+        store = SubmissionStore(state / "exec-submissions.json")
+        store._save({"entries": {domain: {
+            "state": "rejected", "spec_sha256": spec_sha, "work_id": "",
+            "error_code": "approval_revoked", "idempotency_key": idem,
+            "owner": "owner-1", "supervisor_id": "sup-1", "environment": "production",
+            "worker": worker, "settlement_ack": "rejected:foreign-proof",
+        }}})
+        rejection = {
+            "disposition": "rejected", "status": "rejected", "notice_sent": True,
+            "settlement_ack_pending": True, "worker": worker, "idempotency_key": idem,
+            "domain_key": domain, "spec_sha256": spec_sha, "error_code": "approval_revoked",
+            "owner": "owner-1", "supervisor_id": "sup-1", "environment": "production",
+        }
+        journal = state / "exec-delivered-results.json"
+        journal.write_text(json.dumps({"delivered": {"rejected:" + idem: rejection}}, sort_keys=True), encoding="utf-8")
+        before_entry = store._entry_path(domain).read_bytes()
+        before_journal = journal.read_bytes()
+        transport = mock.Mock(side_effect=AssertionError("foreign settlement ACK reached HTTP"))
+        engine = mock.Mock()
+        runner = self.cf.ExecSupervisorRunner(state, env=env)
+        try:
+            with redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(runner._reconcile_rejected_admissions(transport, engine=engine, source=env), [])
+            self.assertIn("settlement_ack_conflict", err.getvalue())
+        finally:
+            runner.close()
+        engine.send.assert_not_called()
+        self.assertEqual(store._entry_path(domain).read_bytes(), before_entry)
+        self.assertEqual(journal.read_bytes(), before_journal)
+        persisted = json.loads(journal.read_text(encoding="utf-8"))["delivered"]["rejected:" + idem]
+        self.assertIs(persisted["notice_sent"], True)
+        self.assertIs(persisted["settlement_ack_pending"], True)
+
     def test_s_com_6_restart_read_status_changed_issue_recipient_corrupt_cache_and_catalog_drift(self):
         with self.assertRaises(self.cf.D["Refusal"]) as cm:
             self._launch_outer(
@@ -821,9 +866,12 @@ class TestExecCommissioningFixture(Base):
 
         # Fresh restart: actual cmd_read & status_lines return original error_code verbatim for authorized owner+supervisor
         env_auth = self._env(owner="owner-1", supervisor_id="sup-1")
+        build_engine = mock.Mock(side_effect=AssertionError("persisted refusal must not build a local engine"))
         with mock.patch.dict(os.environ, env_auth, clear=False), \
              mock.patch.object(self.cf, "_ensure_floor_settings", return_value=env_auth), \
-             mock.patch.dict(self.cw.H, {"state_dir_path": lambda: self.state}), \
+             mock.patch.dict(self.cw.H, {
+                 "state_dir_path": lambda: self.state, "build_engine": build_engine,
+             }), \
              mock.patch.object(self.cw, "route", lambda _n: None), \
              mock.patch.object(self.cw, "list_records", lambda _st: []):
             buf = io.StringIO()
@@ -831,6 +879,7 @@ class TestExecCommissioningFixture(Base):
                 rc = self.cw.cmd_read(types.SimpleNamespace(name="w-persist-ref", limit=20), mock.Mock(), lambda: self.clock[0])
             self.assertEqual(rc, 0)
             self.assertIn("error: approval_revoked", buf.getvalue())
+            build_engine.assert_not_called()
             lines, rows = self.cw.status_lines(mock.Mock(), self.state)
             self.assertTrue(any("w-persist-ref" in ln and "approval_revoked" in ln for ln in lines))
             self.assertEqual(rows[0]["error_code"], "approval_revoked")
@@ -875,16 +924,23 @@ class TestExecCommissioningFixture(Base):
         store = SubmissionStore(self.state / "exec-submissions.json")
         store.record_local_pre_send_refusal(
             "direct:7:owner-1:11:requester-2:10:extra-key", "b" * 64, "approval_stale",
-            refusal_meta={"owner": "owner-1", "supervisor_id": "sup-1", "worker": "w-persist-ref", "idempotency_key": "extra-key"},
+            refusal_meta={
+                "owner": "owner-1", "supervisor_id": "sup-1", "environment": "production",
+                "worker": "w-persist-ref", "idempotency_key": "extra-key",
+            },
         )
+        build_engine = mock.Mock(side_effect=AssertionError("ambiguous refusal diagnostic must not build a local engine"))
         with mock.patch.dict(os.environ, env_auth, clear=False), \
              mock.patch.object(self.cf, "_ensure_floor_settings", return_value=env_auth), \
-             mock.patch.dict(self.cw.H, {"state_dir_path": lambda: self.state}), \
+             mock.patch.dict(self.cw.H, {
+                 "state_dir_path": lambda: self.state, "build_engine": build_engine,
+             }), \
              mock.patch.object(self.cw, "route", lambda _n: None), \
              mock.patch.object(self.cw, "list_records", lambda _st: []):
             with self.assertRaises(self.cw.H["LaunchError"]) as cm_amb:
                 self.cw.cmd_read(types.SimpleNamespace(name="w-persist-ref", limit=20), mock.Mock(), lambda: self.clock[0])
             self.assertIn("ambiguous_refusal_record", str(cm_amb.exception))
+            build_engine.assert_not_called()
             a_lines, a_rows = self.cw.status_lines(mock.Mock(), self.state)
             self.assertTrue(any("ambiguous_refusal_record" in ln for ln in a_lines))
             self.assertEqual(a_rows[0]["error_code"], "ambiguous_refusal_record")
@@ -2217,14 +2273,19 @@ class TestExecCommissioningFixture(Base):
             self.assertIn("mandate_absent", str(cm_untr.exception))
             self.assertEqual(tr_untrusted.queue_posts, [])
             env_auth = self._env(owner="owner-1", supervisor_id="sup-1")
+            env_auth["CW_FLOOR_ENVIRONMENT"] = "staging"
             out_ref = io.StringIO()
+            build_engine = mock.Mock(side_effect=AssertionError("persisted refusal must not build a local engine"))
             with mock.patch.dict(os.environ, env_auth, clear=False), \
                  mock.patch.object(self.cf, "_ensure_floor_settings", return_value=env_auth), \
-                 mock.patch.dict(self.cw.H, {"state_dir_path": lambda: self.state}), \
+                 mock.patch.dict(self.cw.H, {
+                     "state_dir_path": lambda: self.state, "build_engine": build_engine,
+                 }), \
                  mock.patch.object(self.cw, "route", lambda _w: None), \
                  redirect_stdout(out_ref):
                 rc_ref = self.cw.cmd_read(types.SimpleNamespace(name="w-untrusted-auth", limit=20), mock.Mock(), lambda: self.clock[0])
             self.assertEqual(rc_ref, self.cf.D["H"]["EXIT_OK"])
+            build_engine.assert_not_called()
             self.assertIn("floor: state rejected", out_ref.getvalue())
             self.assertIn("error: mandate_absent", out_ref.getvalue())
         finally:
@@ -2981,12 +3042,41 @@ class TestExecCommissioningFixture(Base):
             terminal_record = json.loads((rej_state / "cloud" / "w-rejected-canonical.json").read_text(encoding="utf-8"))
             self.assertEqual(terminal_record["work_id"], "")
             self.assertEqual(terminal_record["exec_cancel_state"], "terminal_preserved")
-            stored_rejection = json.loads((rej_state / "exec-submissions.json").read_text(encoding="utf-8"))["entries"][rej_domain]
+            stored_rejection = SubmissionStore(rej_state / "exec-submissions.json").get(rej_domain)
             self.assertEqual(stored_rejection["state"], "rejected")
             self.assertEqual(stored_rejection["error_code"], "authority_widening")
             self.assertFalse(r_rej2._has_active_exec_works(source=prod_env))  # Polling stopped!
             # Subsequent tick after restart: ZERO second notice, ZERO HTTP calls!
             self.assertEqual(r_rej2.tick(engine=_FlakyThenOkEngine(), env=prod_env), {"enabled": False})
+            self.assertEqual(len(sent_notices), 1)
+            self.assertEqual(rej_http_calls, [])
+
+            # The durable pending proof survives retirement of the cloud record.
+            # Rewind only the settlement side of the exact journal/store facts;
+            # no notice or lookup may be emitted while recovery clears the proof.
+            terminal_path = rej_state / "cloud" / "w-rejected-canonical.json"
+            terminal_path.unlink()
+            # The cross-generation hashed record lock is durable infrastructure,
+            # not a worker record; deleting it could split two writer generations.
+            self.assertFalse(terminal_path.exists())
+            durable_locks = list(terminal_path.parent.glob(".records-*.lock"))
+            self.assertTrue(durable_locks)
+            self.assertTrue(all(not path.name.endswith(".json") for path in durable_locks))
+            proof_store = SubmissionStore(rej_state / "exec-submissions.json")
+            exact_rejection = proof_store.get(rej_domain)
+            exact_rejection.pop("settlement_ack", None)
+            exact_rejection.pop("settled_at_epoch_s", None)
+            proof_store._write_entry(rej_domain, exact_rejection)
+            pending_doc = json.loads(journal_file.read_text(encoding="utf-8"))
+            pending_doc["delivered"]["rejected:" + rej_idem]["settlement_ack_pending"] = True
+            journal_file.write_text(json.dumps(pending_doc), encoding="utf-8")
+            self.assertTrue(r_rej2._has_active_exec_works(source=prod_env))
+            self.assertEqual(r_rej2._reconcile_rejected_admissions(
+                tr_rej, engine=_FlakyThenOkEngine(), source=prod_env,
+            ), [])
+            self.assertEqual(proof_store.get(rej_domain)["settlement_ack"], "rejected:" + rej_idem)
+            recovered_doc = json.loads(journal_file.read_text(encoding="utf-8"))
+            self.assertIs(recovered_doc["delivered"]["rejected:" + rej_idem]["settlement_ack_pending"], False)
             self.assertEqual(len(sent_notices), 1)
             self.assertEqual(rej_http_calls, [])
         finally:
@@ -5265,6 +5355,19 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
         store_path = st / "exec-submissions.json"
         store_path.write_text(json.dumps({"entries": {domain: dict(entry)}}), encoding="utf-8")
 
+        def admission_snapshot(root):
+            """Exact owned facts; durable lock files are intentionally ignored."""
+            result = {}
+            for path in Path(root).rglob("*"):
+                relative = str(path.relative_to(root))
+                if path.name.endswith(".lock"):
+                    continue
+                if path.is_dir():
+                    result[relative] = ("dir",)
+                elif path.is_file():
+                    result[relative] = ("file", path.read_bytes())
+            return result
+
         rejected_snapshot = json.loads(
             (REPO_ROOT / "tests" / "fixtures" / "workspec_queue_ops_vectors.json").read_text(encoding="utf-8")
         )["blob_lookup"]["rejected_snapshot"]
@@ -5281,14 +5384,12 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
                 one_sided[field] = ""
                 transport = mock.Mock()
                 transport.lookup_by_idempotency_key.return_value = one_sided
-                record_before = (st / "cloud" / (worker + ".json")).read_bytes()
-                store_before = store_path.read_bytes()
+                facts_before = admission_snapshot(st)
                 with mock.patch.object(SubmissionStore, "step", side_effect=AssertionError("one-sided rejection reached store step")):
                     obs = self.cf._observe_pending_exec_admission(st, rec, transport)
                 self.assertEqual(obs["error_code"], "admission_lookup_source_mismatch")
                 self.assertEqual(obs["lookup_status"], "pending_or_unknown")
-                self.assertEqual((st / "cloud" / (worker + ".json")).read_bytes(), record_before)
-                self.assertEqual(store_path.read_bytes(), store_before)
+                self.assertEqual(admission_snapshot(st), facts_before)
                 transport.lookup_by_idempotency_key.assert_called_once_with(idem)
 
         real_step = SubmissionStore.step
@@ -5309,7 +5410,7 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
             self.assertEqual(bound["work_id"], wid)
             first_record = (st / "cloud" / (worker + ".json")).read_bytes()
             first_store = store_path.read_bytes()
-            first_entry = json.loads(first_store)["entries"][domain]
+            first_entry = SubmissionStore(store_path).get(domain)
             self.assertEqual(
                 {key: first_entry[key] for key in ("idempotency_key", "owner", "worker", "supervisor_id", "environment")},
                 {
@@ -5347,8 +5448,7 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
                 }}}), encoding="utf-8")
                 bad_store = bad_path / "exec-submissions.json"
                 bad_store.write_text(json.dumps({"entries": {bad_domain: bad_entry}}), encoding="utf-8")
-                record_before = (bad_path / "cloud" / (bad_rec["worker"] + ".json")).read_bytes()
-                store_before = bad_store.read_bytes()
+                facts_before = admission_snapshot(bad_path)
                 bad_lookup = dict(lookup, **{field: wrong})
                 refusal = []
                 with mock.patch.object(SubmissionStore, "step", side_effect=AssertionError("step called before identity proof")):
@@ -5358,8 +5458,7 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
                         expected_record=bad_rec, refusal_out=refusal,
                     ), "")
                 self.assertEqual(refusal, [expected_code])
-                self.assertEqual((bad_path / "cloud" / (bad_rec["worker"] + ".json")).read_bytes(), record_before)
-                self.assertEqual(bad_store.read_bytes(), store_before)
+                self.assertEqual(admission_snapshot(bad_path), facts_before)
                 self.assertTrue(self.cf._persist_admission_recovery_duty(bad_path, bad_rec, expected_code))
                 duty_values = json.loads((bad_path / "exec-admission-recovery-duties.json").read_text(encoding="utf-8"))["duties"].values()
                 self.assertEqual([x["error_code"] for x in duty_values], [expected_code])
@@ -5402,8 +5501,7 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
                 }}}), encoding="utf-8")
                 bad_store = bad_path / "exec-submissions.json"
                 bad_store.write_text(json.dumps({"entries": {domain: bad_entry}}), encoding="utf-8")
-                record_before = (bad_path / "cloud" / (worker + ".json")).read_bytes()
-                store_before = bad_store.read_bytes()
+                facts_before = admission_snapshot(bad_path)
                 refusal = []
                 with mock.patch.object(SubmissionStore, "step", side_effect=AssertionError("step called before identity proof")):
                     self.assertEqual(self.cf._persist_confirmed_exec_work_id(
@@ -5412,8 +5510,7 @@ cf.ExecSupervisorRunner({str(stop_st)!r}, env=env).tick(engine=_E(), env=env)
                         expected_record=bad_rec, refusal_out=refusal,
                     ), "")
                 self.assertEqual(refusal, [expected_code])
-                self.assertEqual((bad_path / "cloud" / (worker + ".json")).read_bytes(), record_before)
-                self.assertEqual(bad_store.read_bytes(), store_before)
+                self.assertEqual(admission_snapshot(bad_path), facts_before)
 
     def test_s6b_runner_retries_cancel_when_unknown_lookup_still_reports_running(self):
         """A lost/failed cancel reply remains pollable, then retries and closes via runner.tick."""

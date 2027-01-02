@@ -6664,7 +6664,10 @@ def _persist_confirmed_exec_work_id_unchecked(
         try:
             from fleetkit.exec_client import SubmissionStore
             submission_store = SubmissionStore(os.path.join(str(state_dir), "exec-submissions.json"))
-            stored = submission_store.get(expected_domain)
+            # Prove the exact pre-CAS row through a read-only path.  A legacy
+            # aggregate or v2 manifest must remain byte-for-byte authoritative
+            # until every record/cache/store/lookup fact below is complete.
+            stored = submission_store.inspect_entry(expected_domain)
             if not isinstance(stored, dict):
                 return refuse("missing_submission_entry")
             stored_refusals = {
@@ -7157,7 +7160,7 @@ def _observe_pending_exec_admission(state_dir, rec, exec_transport):
         return _admission_observation(idem_key=idem_key, lookup_status="pending_or_unknown", error_code=problem)
 
     store = SubmissionStore(os.path.join(str(state_dir), "exec-submissions.json"))
-    prior = store.get(domain_key)
+    prior = store.inspect_entry(domain_key)
     problem = _admission_stored_problem(prior, rec)
     if problem:
         return _admission_observation(idem_key=idem_key, lookup_status="pending_or_unknown", error_code=problem)
@@ -7167,7 +7170,7 @@ def _observe_pending_exec_admission(state_dir, rec, exec_transport):
         "stored_work_id": str(prior.get("work_id") or ""),
         "event": "stored_observation",
         "expected_idempotency_key": idem_key,
-        "stored_error_code": str(prior.get("error_code") or ""),
+        "stored_error_code": str(prior.get("error_code") or "rejected").strip(),
         "lookup_status": "not_requested",
     }
     try:
@@ -7205,7 +7208,7 @@ def _observe_pending_exec_admission(state_dir, rec, exec_transport):
                         str(rec.get("exec_owner") or ""),
                     )
                 if not problem:
-                    problem = _admission_stored_problem(store.get(domain_key), rec)
+                    problem = _admission_stored_problem(store.inspect_entry(domain_key), rec)
                 if problem:
                     return _admission_observation(
                         idem_key=idem_key, lookup_status="pending_or_unknown", error_code=problem, lookup=lookup,
@@ -7222,7 +7225,7 @@ def _observe_pending_exec_admission(state_dir, rec, exec_transport):
                             str(rec.get("exec_owner") or ""),
                         )
                     if not problem:
-                        problem = _admission_stored_problem(store.get(domain_key), rec)
+                        problem = _admission_stored_problem(store.inspect_entry(domain_key), rec)
                     if problem:
                         return _admission_observation(
                             idem_key=idem_key, lookup_status="pending_or_unknown", error_code=problem, lookup=lookup,
@@ -10336,11 +10339,9 @@ class ExecSupervisorRunner:
         - Saves a rejection with `notice_sent=False` before notifying and retries it without a repeat lookup.
         - Sends zero ACKs and never submits a work item again.
         """
-        from fleetkit.exec_client import SubmissionStore
+        from fleetkit.exec_client import CodecError, SubmissionStore
 
         records_dir = os.path.join(self.state_dir, "cloud")
-        if not os.path.isdir(records_dir):
-            return []
         journal_doc, journal_path = self._load_delivered_journal()
         cos_agent = (D["H"].get("COS_AGENT") if isinstance(D["H"], dict) else None) or "chief-of-staff"
         saved_idem_keys = set()
@@ -10354,7 +10355,16 @@ class ExecSupervisorRunner:
                 saved_idem_keys.add(ek)
         noticed = []
         seen_pending_rejections = set()
-        for fname in sorted(os.listdir(records_dir)):
+        settlement_errors_logged = set()
+
+        def _log_settlement_duty_once(err):
+            code = err.code if isinstance(err, CodecError) else type(err).__name__
+            marker = str(code)
+            if marker in settlement_errors_logged:
+                return
+            settlement_errors_logged.add(marker)
+            print("exec_supervisor: refusal settlement/store recovery pending (error=%s)" % scrub(marker, 80), file=sys.stderr)
+        for fname in sorted(os.listdir(records_dir)) if os.path.isdir(records_dir) else ():
             if tick_deadline is not None and time.monotonic() >= tick_deadline:
                 break
             if not fname.endswith(".json"):
@@ -10377,22 +10387,20 @@ class ExecSupervisorRunner:
                 # Retry proof only: never re-send a notice or re-lookup after notice_sent.
                 try:
                     store = SubmissionStore(os.path.join(str(self.state_dir), "exec-submissions.json"))
-                    stored = store.get(str(existing_rej.get("domain_key") or rec.get("exec_domain_key") or ""))
-                    needs_ack = not (isinstance(stored, dict) and str(stored.get("settlement_ack") or "").strip())
-                    if needs_ack:
-                        settled = store.mark_refusal_settled(
-                            str(existing_rej.get("domain_key") or rec.get("exec_domain_key") or ""),
-                            str(existing_rej.get("spec_sha256") or rec.get("exec_spec_sha256") or ""),
-                            str(existing_rej.get("idempotency_key") or idem_key),
-                            rej_key,
-                            error_code=str(existing_rej.get("error_code") or ""),
-                        )
-                        existing_rej["settlement_ack_pending"] = not settled
-                    else:
-                        existing_rej["settlement_ack_pending"] = False
+                    # Always perform the exact settlement CAS.  A nonempty but
+                    # foreign ACK is pending conflict, not durable proof.
+                    settled = store.mark_refusal_settled(
+                        str(existing_rej.get("domain_key") or rec.get("exec_domain_key") or ""),
+                        str(existing_rej.get("spec_sha256") or rec.get("exec_spec_sha256") or ""),
+                        str(existing_rej.get("idempotency_key") or idem_key),
+                        "rejected:" + str(existing_rej.get("idempotency_key") or idem_key),
+                        error_code=str(existing_rej.get("error_code") or ""),
+                    )
+                    existing_rej["settlement_ack_pending"] = not settled
                     self._save_delivered_journal(journal_doc, journal_path)
-                except (OSError, ValueError, FloorError, D["CloudError"]):
+                except (OSError, ValueError, CodecError, FloorError, D["CloudError"]) as err:
                     existing_rej["settlement_ack_pending"] = True
+                    _log_settlement_duty_once(err)
                 continue
             pending_retry = isinstance(existing_rej, dict) and existing_rej.get("notice_sent") is False
             if pending_retry:
@@ -10564,11 +10572,53 @@ class ExecSupervisorRunner:
                             existing_rej["settlement_ack_pending"] = False
                             self._save_delivered_journal(journal_doc, journal_path)
                     except Exception as err:
+                        _log_settlement_duty_once(err)
                         print("exec_supervisor: refusal settlement proof not saved for %s (%s)" %
                               (scrub(worker_name, 48), scrub(type(err).__name__, 40)), file=sys.stderr)
                 except OSError:
                     pass
                 noticed.append({"worker": worker_name, "idempotency_key": idem_key, "error_code": err_code})
+        # Recovery of the settlement proof is independent of the cloud record's
+        # continued visibility.  A durable notice row remains actionable even
+        # when the record has been removed, retired, or skipped by this tick.
+        settlement_changed = False
+        pending_store = None
+        for rejection in list(journal_doc["delivered"].values()):
+            if not (
+                isinstance(rejection, dict) and str(rejection.get("status") or "") == "rejected"
+                and rejection.get("notice_sent") is True and rejection.get("settlement_ack_pending") is True
+            ):
+                continue
+            idem = str(rejection.get("idempotency_key") or "").strip()
+            sweep_source = self._env if source is None else source
+            sweep_env = (str(sweep_source.get("CW_FLOOR_ENVIRONMENT") or "") if isinstance(sweep_source, dict) else "").strip() or "production"
+            if (
+                not idem
+                or str(rejection.get("owner") or "").strip() != str(self.owner or "").strip()
+                or str(rejection.get("supervisor_id") or "").strip() != str(self.supervisor_id or "").strip()
+                or str(rejection.get("environment") or "").strip() != sweep_env
+            ):
+                continue
+            try:
+                if pending_store is None:
+                    pending_store = SubmissionStore(os.path.join(str(self.state_dir), "exec-submissions.json"))
+                if pending_store.mark_refusal_settled(
+                    str(rejection.get("domain_key") or ""),
+                    str(rejection.get("spec_sha256") or ""), idem, "rejected:" + idem,
+                    error_code=str(rejection.get("error_code") or ""),
+                ):
+                    rejection["settlement_ack_pending"] = False
+                    settlement_changed = True
+            except (OSError, ValueError, CodecError, FloorError, D["CloudError"]) as err:
+                _log_settlement_duty_once(err)
+        if settlement_changed:
+            try:
+                self._save_delivered_journal(journal_doc, journal_path)
+            except OSError:
+                # The exact journal row remains pending in the durable prior
+                # bytes; settlement is idempotent and the next tick retries it.
+                pass
+
         # Positive-evidence sweep: never infer removal from "not visited". Deadline,
         # unreadable files, and foreign ownership retain the journal. Exact worker-name
         # lookup proves removed/replaced without assuming records skipped by this tick.
@@ -10682,10 +10732,20 @@ class ExecSupervisorRunner:
             if self._pending_artifact_belongs_to_runner(ent, source=source):
                 return True
         records_dir = os.path.join(self.state_dir, "cloud")
-        if not os.path.isdir(records_dir):
-            return False
         delivered_doc = _read_safe_json_obj(os.path.join(self.state_dir, "exec-delivered-results.json"), max_bytes=2 * 1024 * 1024)
         delivered_map = delivered_doc.get("delivered") if isinstance(delivered_doc, dict) and isinstance(delivered_doc.get("delivered"), dict) else {}
+        cfg_env = (str(source_map.get("CW_FLOOR_ENVIRONMENT") or "") if isinstance(source_map, dict) else "").strip() or "production"
+        for ent in delivered_map.values():
+            if (
+                isinstance(ent, dict) and str(ent.get("status") or "") == "rejected"
+                and ent.get("notice_sent") is True and ent.get("settlement_ack_pending") is True
+                and str(ent.get("owner") or "").strip() == str(self.owner or "").strip()
+                and str(ent.get("supervisor_id") or "").strip() == str(self.supervisor_id or "").strip()
+                and str(ent.get("environment") or "").strip() == cfg_env
+            ):
+                return True
+        if not os.path.isdir(records_dir):
+            return False
         for ent in delivered_map.values():
             if (
                 isinstance(ent, dict)
@@ -11487,31 +11547,46 @@ def retire_pod_launcher(state, env=None):
 def _authorized_refusal_for_read(worker_name, state):
     """Look up an owner+supervisor-scoped persisted pre-send refusal when no cloud record exists; refuses ambiguity."""
     from fleetkit.exec_client import SubmissionStore
+    from fleetkit.exec_client import CodecError
     store_path = os.path.join(str(state), "exec-submissions.json")
-    if not os.path.isfile(store_path):
-        return None, ""
-    owner, supervisor_id = _exec_supervisor_identity(_ensure_floor_settings())
-    if not owner or not supervisor_id:
-        return None, ""
-    return SubmissionStore(store_path).get_authorized_refusal(
-        owner=owner, supervisor_id=supervisor_id, worker=worker_name
-    )
+    store = SubmissionStore(store_path)
+    try:
+        if not store.authority_present():
+            return None, ""
+        owner, supervisor_id = _exec_supervisor_identity(_ensure_floor_settings())
+        if not owner or not supervisor_id:
+            return None, ""
+        environment = (_ensure_floor_settings().get("CW_FLOOR_ENVIRONMENT") or "production").strip() or "production"
+        return store.get_authorized_refusal(
+            owner=owner, supervisor_id=supervisor_id, worker=worker_name,
+            environment=environment,
+        )
+    except CodecError as err:
+        return None, err.code
 
 def _status_authorized_refusals(state, seen_workers):
     """List owner+supervisor-scoped persisted pre-send refusals for absent cloud records; flags ambiguity loudly."""
     from fleetkit.exec_client import SubmissionStore
+    from fleetkit.exec_client import CodecError
     store_path = os.path.join(str(state), "exec-submissions.json")
-    if not os.path.isfile(store_path):
-        return [], []
-    owner, supervisor_id = _exec_supervisor_identity(_ensure_floor_settings())
-    if not owner or not supervisor_id:
-        return [], []
     store = SubmissionStore(store_path)
-    by_worker = {
-        w: [(str(ent.get("domain_key") or ""), ent) for ent in items]
-        for w, items in store.list_authorized_refusals(owner=owner, supervisor_id=supervisor_id).items()
-        if w not in seen_workers
-    }
+    try:
+        if not store.authority_present():
+            return [], []
+        settings = _ensure_floor_settings()
+        owner, supervisor_id = _exec_supervisor_identity(settings)
+        if not owner or not supervisor_id:
+            return [], []
+        environment = (settings.get("CW_FLOOR_ENVIRONMENT") or "production").strip() or "production"
+        by_worker = {
+            w: [(str(ent.get("domain_key") or ""), ent) for ent in items]
+            for w, items in store.list_authorized_refusals(owner=owner, supervisor_id=supervisor_id, environment=environment).items()
+            if w not in seen_workers
+        }
+    except CodecError as err:
+        # Storage integrity/incomplete evidence is not a worker refusal.
+        # Report the failure without fabricating admission state.
+        return ["      cloud submission-store: Floor refusal lookup failed (error=%s)" % scrub(err.code, 80)], []
     lines, rows = [], []
     for w in sorted(by_worker):
         items = by_worker[w]
@@ -11543,8 +11618,8 @@ def bind(namespace):
         if record is None and D["valid_name"](args.name):
             state = D["H"]["state_dir_path"]()
             ref_entry, ref_err = _authorized_refusal_for_read(args.name, state)
-            if ref_err == "ambiguous_refusal_record":
-                raise D["H"]["LaunchError"]("%s: refused: ambiguous_refusal_record" % args.name)
+            if ref_err:
+                raise D["H"]["LaunchError"]("%s: refused: %s" % (args.name, scrub(ref_err, 80)))
             if ref_entry is not None:
                 code = str(ref_entry.get("error_code") or "commissioning_refused")
                 print(scrub("floor: state rejected, resolved_rev "))
