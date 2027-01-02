@@ -44,8 +44,31 @@ CREATE TABLE IF NOT EXISTS governance_duties (
 CREATE TABLE IF NOT EXISTS governance_receipt_acks (
   aggregate_id text NOT NULL, item_id text NOT NULL, receipt_id text NOT NULL,
   result_saved_at timestamptz NOT NULL, acked_at timestamptz NOT NULL DEFAULT clock_timestamp(),
-  PRIMARY KEY (aggregate_id, item_id)
+  PRIMARY KEY (aggregate_id, item_id, receipt_id)
 );
+-- A clean test schema uses the receipt-scoped key above.  Open also repairs an
+-- older bootstrap of this otherwise additive schema without making any claim
+-- about deployed data.
+DO $acks$
+BEGIN
+  IF EXISTS (
+    SELECT 1
+    FROM pg_constraint c
+    WHERE c.conrelid = 'governance_receipt_acks'::regclass
+      AND c.contype = 'p'
+      AND pg_get_constraintdef(c.oid) <> 'PRIMARY KEY (aggregate_id, item_id, receipt_id)'
+  ) THEN
+    ALTER TABLE governance_receipt_acks DROP CONSTRAINT governance_receipt_acks_pkey;
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'governance_receipt_acks'::regclass AND contype = 'p'
+  ) THEN
+    ALTER TABLE governance_receipt_acks ADD CONSTRAINT governance_receipt_acks_pkey
+      PRIMARY KEY (aggregate_id, item_id, receipt_id);
+  END IF;
+END
+$acks$;
 CREATE TABLE IF NOT EXISTS governance_result_saves (
   id bigserial PRIMARY KEY, aggregate_id text NOT NULL, item_id text NOT NULL,
   receipt_id text NOT NULL, saved_at timestamptz NOT NULL DEFAULT clock_timestamp()

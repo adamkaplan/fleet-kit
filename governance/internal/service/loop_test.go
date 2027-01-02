@@ -294,7 +294,7 @@ func TestRealProcessRestartPersistsExactlyOneResultPerItem(t *testing.T) {
 		if saves != 1 {
 			t.Fatalf("result saves for %s = %d, want 1", id, saves)
 		}
-		ackedAfterSave, err := store.AckCommittedAfterResult(context.Background(), "initiative-synthetic", id)
+		ackedAfterSave, err := store.AckCommittedAfterResult(context.Background(), "initiative-synthetic", id, t.Name()+"::receipt-"+id)
 		if err != nil {
 			t.Fatalf("read %s ACK ordering: %v", id, err)
 		}

@@ -117,11 +117,20 @@ func (s testResults) Result(_ context.Context, order journal.Order) (service.Res
 		if err := json.Unmarshal(raw, &records); err != nil {
 			return service.ResultRecord{}, err
 		}
-		for _, record := range records {
-			if record.State == service.ResultStateRunning && (record.ItemID == order.ItemID || record.Result.ItemID == order.ItemID) {
+		for i := range records {
+			record := records[i]
+			if (record.State == service.ResultStateResult || record.State == "") && record.Result.OperationID == order.OperationID && record.Result.ItemID == order.ItemID && record.Result.WorkID == order.WorkID {
 				return record, nil
 			}
-			if record.Result.OperationID == order.OperationID && record.Result.ItemID == order.ItemID && record.Result.WorkID == order.WorkID {
+		}
+		for _, record := range records {
+			if record.Result.OperationID != "" && record.Result.ItemID == order.ItemID && (record.Result.OperationID != order.OperationID || record.Result.WorkID != order.WorkID) && (record.State == service.ResultStateResult || record.State == "") {
+				return service.ResultRecord{}, fmt.Errorf("result_source_mismatch: saved terminal for item %s does not match operation/work", order.ItemID)
+			}
+		}
+		for i := range records {
+			record := records[i]
+			if record.State == service.ResultStateRunning && record.Result.OperationID == order.OperationID && record.Result.ItemID == order.ItemID && record.Result.WorkID == order.WorkID {
 				return record, nil
 			}
 		}

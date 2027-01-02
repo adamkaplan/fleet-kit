@@ -28,6 +28,143 @@ func (h *afterSaveEvent) Reach(point string, loop *Loop) {
 	_, h.err = loop.ApplyEvent(context.Background(), h.event)
 }
 
+func TestSavedUnackedResultRetriesSameProcess(t *testing.T) {
+	cfg := group2Run(t)
+	loop, err := NewLoopWithOptions(cfg.Options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer loop.Close()
+	if err := loop.Submit(context.Background(), cfg.Initiative); err != nil {
+		t.Fatal(err)
+	}
+	key := cfg.Options.Namespace + "::idempotency-A"
+	order := journal.Order{OperationID: "operation-A", IdempotencyKey: key, ItemID: "A", ItemKey: initiativeItemKeys(cfg)[0], PlanDigest: cfg.Initiative.PlanDigest, GraphRevision: cfg.Initiative.GraphRevision, SpecSHA256: cfg.Initiative.Items[0].SpecSHA256, ResolvedBaseDigest: "base", EventID: "order-A", SubmissionState: "admitted", WorkID: "work-A"}
+	if _, err := loop.Journal().SaveOrder(context.Background(), order); err != nil {
+		t.Fatal(err)
+	}
+	if err := loop.Journal().SetOrderState(context.Background(), order.IdempotencyKey, "admitted", order.WorkID); err != nil {
+		t.Fatal(err)
+	}
+	result := journal.Result{ReceiptID: key + "::receipt", OperationID: order.OperationID, ItemID: "A", WorkID: order.WorkID, ResultID: "result-A", Digest: "digest", EndState: "done", EventID: "event-A"}
+	if _, err := loop.Journal().SaveResult(context.Background(), result); err != nil {
+		t.Fatal(err)
+	}
+	source := &endingResults{ending: map[string]string{"A": "done"}}
+	blocked := BlockedScope{"A": true}
+	if err := reconcileUnackedResults(context.Background(), cfg, loop, loop.Journal(), source, blocked); err != nil {
+		t.Fatal(err)
+	}
+	if ack, err := loop.Journal().AckCommittedAfterResult(context.Background(), cfg.DutyAggregate, "A", result.ReceiptID); err != nil || ack {
+		t.Fatalf("blocked ACK=%v err=%v", ack, err)
+	}
+	if err := reconcileUnackedResults(context.Background(), cfg, loop, loop.Journal(), source, nil); err != nil {
+		t.Fatal(err)
+	}
+	if ack, err := loop.Journal().AckCommittedAfterResult(context.Background(), cfg.DutyAggregate, "A", result.ReceiptID); err != nil || !ack {
+		t.Fatalf("released ACK=%v err=%v", ack, err)
+	}
+}
+
+func TestRestartContinuesPastFencedResult(t *testing.T) {
+	cfg := group2Run(t)
+	loop, err := NewLoopWithOptions(cfg.Options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer loop.Close()
+	if err := loop.Submit(context.Background(), cfg.Initiative); err != nil {
+		t.Fatal(err)
+	}
+	for n, item := range []string{"A", "C"} {
+		i := n
+		if item == "C" {
+			i = 2
+		}
+		key := cfg.Options.Namespace + "::idempotency-" + item
+		order := journal.Order{OperationID: "operation-" + item, IdempotencyKey: key, ItemID: item, ItemKey: initiativeItemKeys(cfg)[i], PlanDigest: cfg.Initiative.PlanDigest, GraphRevision: cfg.Initiative.GraphRevision, SpecSHA256: cfg.Initiative.Items[i].SpecSHA256, ResolvedBaseDigest: "base", EventID: "order-" + item, SubmissionState: "admitted", WorkID: "work-" + item}
+		if _, err := loop.Journal().SaveOrder(context.Background(), order); err != nil {
+			t.Fatal(err)
+		}
+		if err := loop.Journal().SetOrderState(context.Background(), order.IdempotencyKey, "admitted", order.WorkID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := loop.Journal().SaveResult(context.Background(), journal.Result{ReceiptID: key + "::receipt", OperationID: order.OperationID, ItemID: item, WorkID: order.WorkID, ResultID: "result-" + item, Digest: "digest", EndState: "done", EventID: "event-" + item}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	trigger := `CREATE FUNCTION fail_ack_a() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.item_id='A' THEN RAISE EXCEPTION 'injected A ACK fence'; END IF; RETURN NEW; END $$; CREATE TRIGGER fail_ack_a BEFORE INSERT ON governance_receipt_acks FOR EACH ROW EXECUTE FUNCTION fail_ack_a();`
+	cmd := exec.Command("psql", cfg.Options.DatabaseURL, "-X", "-q", "-v", "ON_ERROR_STOP=1", "-c", trigger)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("trigger: %v: %s", err, out)
+	}
+	defer func() {
+		_ = exec.Command("psql", cfg.Options.DatabaseURL, "-X", "-q", "-c", `DROP TRIGGER IF EXISTS fail_ack_a ON governance_receipt_acks; DROP FUNCTION IF EXISTS fail_ack_a();`).Run()
+	}()
+	if err := rehydrateResults(context.Background(), cfg.DutyAggregate, loop, loop.Journal(), &endingResults{ending: map[string]string{"A": "done", "C": "done"}}, cfg); err == nil {
+		t.Fatal("A ACK failure was not returned")
+	}
+	if ack, err := loop.Journal().AckCommittedAfterResult(context.Background(), cfg.DutyAggregate, "C", cfg.Options.Namespace+"::idempotency-C::receipt"); err != nil || !ack {
+		t.Fatalf("C continued ACK=%v err=%v", ack, err)
+	}
+}
+
+func TestWholeInitiativeAndKnownEventBlocking(t *testing.T) {
+	cfg := group2Run(t)
+	loop, err := NewLoopWithOptions(cfg.Options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer loop.Close()
+	if err := loop.Submit(context.Background(), cfg.Initiative); err != nil {
+		t.Fatal(err)
+	}
+	whole := eventSequence{events: []DecisionEvent{{EventID: "whole", InitiativeID: cfg.Initiative.InitiativeID, Source: "permission", Sequence: 1, ContentDigest: "whole", Kind: "permission_withdrawal", ItemID: "unknown-item", Answer: "withdrawn"}}}
+	blocked, err := readEvents(context.Background(), cfg, loop, &whole)
+	if err != nil || !blocked.Blocks("A") || !blocked.Blocks("C") {
+		t.Fatalf("whole blocked=%v err=%v", blocked, err)
+	}
+
+	cfgKnown := group2Run(t)
+	cfgKnown.Initiative.InitiativeID += "-known"
+	loopKnown, err := NewLoopWithOptions(cfgKnown.Options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer loopKnown.Close()
+	if err := loopKnown.Submit(context.Background(), cfgKnown.Initiative); err != nil {
+		t.Fatal(err)
+	}
+	known := eventSequence{events: []DecisionEvent{{EventID: "known-b", InitiativeID: cfgKnown.Initiative.InitiativeID, Source: "permission", Sequence: 1, ContentDigest: "known-b", Kind: "permission_withdrawal", ItemID: "B", Answer: "withdrawn"}}}
+	blocked, err = readEvents(context.Background(), cfgKnown, loopKnown, &known)
+	if err != nil || !blocked.Blocks("B") || blocked.Blocks("A") || blocked.Blocks("C") {
+		t.Fatalf("known blocked=%v err=%v", blocked, err)
+	}
+}
+
+func TestReadEventsProcessesAllErrors(t *testing.T) {
+	cfg := group2Run(t)
+	loop, err := NewLoopWithOptions(cfg.Options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer loop.Close()
+	if err := loop.Submit(context.Background(), cfg.Initiative); err != nil {
+		t.Fatal(err)
+	}
+	source := eventSequence{events: []DecisionEvent{
+		{EventID: "foreign", InitiativeID: cfg.Initiative.InitiativeID + "-foreign", Source: "permission", Sequence: 1, ContentDigest: "foreign", Kind: "permission_withdrawal", ItemID: "A"},
+		{EventID: "withdraw-c", InitiativeID: cfg.Initiative.InitiativeID, Source: "permission", Sequence: 1, ContentDigest: "withdraw-c", Kind: "permission_withdrawal", ItemID: "C", Answer: "withdrawn"},
+	}}
+	blocked, err := readEvents(context.Background(), cfg, loop, &source)
+	if err == nil || !strings.Contains(err.Error(), "belongs to initiative") {
+		t.Fatalf("error=%v", err)
+	}
+	if !blocked.Blocks("A") || !blocked.Blocks("C") {
+		t.Fatalf("later C was not applied, blocked=%v", blocked)
+	}
+}
+
 func TestRunHolderEventAfterResultSaveBlocksAck(t *testing.T) {
 	cfg := group2Run(t)
 	cfg.MaxTicks = 2
@@ -45,7 +182,7 @@ func TestRunHolderEventAfterResultSaveBlocksAck(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	acked, err := store.AckCommittedAfterResult(context.Background(), cfg.DutyAggregate, "A")
+	acked, err := store.AckCommittedAfterResult(context.Background(), cfg.DutyAggregate, "A", cfg.Options.Namespace+"::idempotency-A::receipt")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -214,7 +351,7 @@ func TestWaitingEventDoesNotBlockResultSave(t *testing.T) {
 	if err != nil || count != 1 {
 		t.Fatalf("A saves=%d err=%v", count, err)
 	}
-	if ack, err := store.AckCommittedAfterResult(context.Background(), cfg.DutyAggregate, "A"); err != nil || ack {
+	if ack, err := store.AckCommittedAfterResult(context.Background(), cfg.DutyAggregate, "A", cfg.Options.Namespace+"::idempotency-A::receipt"); err != nil || ack {
 		t.Fatalf("A ack=%v err=%v", ack, err)
 	}
 }
@@ -250,7 +387,7 @@ func TestRunDutyAndSaveEventErrorsPropagate(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "record result save event") {
 		t.Fatalf("save-event error=%v", err)
 	}
-	if ack, ackErr := loop2.Journal().AckCommittedAfterResult(context.Background(), cfg2.DutyAggregate, "A"); ackErr != nil || ack {
+	if ack, ackErr := loop2.Journal().AckCommittedAfterResult(context.Background(), cfg2.DutyAggregate, "A", cfg2.Options.Namespace+"::idempotency-A::receipt"); ackErr != nil || ack {
 		t.Fatalf("ack=%v err=%v", ack, ackErr)
 	}
 }

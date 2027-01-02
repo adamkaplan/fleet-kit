@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"example.com/acme-org/fleet-kit/governance/internal/journal"
@@ -28,6 +30,31 @@ func TestFileRunningResultIsNormalPoll(t *testing.T) {
 	}
 	if _, err := (fileResults{path: path}).Result(context.Background(), order); err == nil {
 		t.Fatal("corrupt source treated as running")
+	}
+}
+
+func TestFileResultExactTerminalIdentity(t *testing.T) {
+	order := journal.Order{OperationID: "operation-A", ItemID: "A", WorkID: "work-current"}
+	terminal := service.ResultRecord{State: service.ResultStateResult, Result: journal.Result{ReceiptID: "current", OperationID: order.OperationID, ItemID: "A", WorkID: order.WorkID, ResultID: "result-current"}}
+	wrong := service.ResultRecord{State: service.ResultStateResult, Result: journal.Result{ReceiptID: "old", OperationID: order.OperationID, ItemID: "A", WorkID: "work-old", ResultID: "result-old"}}
+	running := service.ResultRecord{State: service.ResultStateRunning, Result: journal.Result{OperationID: "operation-old", ItemID: "A", WorkID: "work-old"}, ItemID: "A"}
+	write := func(records []service.ResultRecord) fileResults {
+		path := filepath.Join(t.TempDir(), "results.json")
+		raw, err := json.Marshal(records)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return fileResults{path: path}
+	}
+	got, err := write([]service.ResultRecord{running, wrong, terminal}).Result(context.Background(), order)
+	if err != nil || got.Result.ReceiptID != "current" {
+		t.Fatalf("terminal-first got=%+v err=%v", got, err)
+	}
+	if _, err := write([]service.ResultRecord{wrong}).Result(context.Background(), order); err == nil || !strings.Contains(err.Error(), "result_source_mismatch") {
+		t.Fatalf("wrong work err=%v", err)
 	}
 }
 

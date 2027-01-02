@@ -3,6 +3,7 @@ package delivery
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os/exec"
 	"strings"
 	"testing"
@@ -88,6 +89,75 @@ func TestDutyKindRevisionConflictReopensAndReschedules(t *testing.T) {
 	future, err := cmd.CombinedOutput()
 	if err != nil || strings.TrimSpace(string(future)) != "t" {
 		t.Fatalf("duty not durably future=%q err=%v", strings.TrimSpace(string(future)), err)
+	}
+}
+
+func TestAckKeyIncludesReceipt(t *testing.T) {
+	store, err := journal.Open(context.Background(), requiredEnv(t, "GOVERNANCE_TEST_DATABASE_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	for i, receipt := range []string{t.Name() + "-old", t.Name() + "-new"} {
+		result := journal.Result{ReceiptID: receipt, OperationID: t.Name() + "-operation", ItemID: "A", WorkID: t.Name() + "-work", ResultID: fmt.Sprintf("result-%d", i), Digest: receipt, EndState: "done", EventID: fmt.Sprintf("event-%d", i)}
+		if _, err := store.SaveResult(context.Background(), result); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.RecordAck(context.Background(), t.Name(), "A", receipt); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.RecordAck(context.Background(), t.Name(), "A", receipt); err != nil {
+			t.Fatalf("duplicate %d: %v", i, err)
+		}
+		acked, err := store.AckCommittedAfterResult(context.Background(), t.Name(), "A", receipt)
+		if err != nil || !acked {
+			t.Fatalf("receipt %d ACK=%v err=%v", i, acked, err)
+		}
+	}
+}
+
+func TestAtomicDutyKindUpdateOverTwoHundredChanges(t *testing.T) {
+	store, err := journal.Open(context.Background(), requiredEnv(t, "GOVERNANCE_TEST_DATABASE_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	order := journal.Order{OperationID: "operation-many-revisions", IdempotencyKey: t.Name() + "-key", ItemID: "A", ItemKey: t.Name(), ResolvedBaseDigest: "base"}
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	out := Outbox{Store: store, Namespace: t.Name(), Now: func() time.Time { return now }}
+	for i := 0; i < 205; i++ {
+		kind := []string{"reconcile_order", "permission_refused"}[i%2]
+		err := out.saveDuty(context.Background(), order, kind, errors.New("state transition"))
+		if err != nil {
+			t.Fatalf("transition %d: %v", i, err)
+		}
+	}
+	_, duties, err := store.ReadProjection(context.Background(), out.recoveryAggregate(order))
+	if err != nil || len(duties) != 1 || duties[0].Kind != "reconcile_order" || !duties[0].AvailableAt.Equal(now.Add(time.Minute)) {
+		t.Fatalf("duties=%+v err=%v want kind reconcile_order at %s", duties, err, now.Add(time.Minute))
+	}
+	cmd := exec.Command("psql", requiredEnv(t, "GOVERNANCE_TEST_DATABASE_URL"), "-X", "-q", "-At", "-v", "ON_ERROR_STOP=1", "-c", `SELECT count(*) FROM governance_duties WHERE aggregate_id='`+out.recoveryAggregate(order)+`'`)
+	outText, err := cmd.CombinedOutput()
+	if err != nil || strings.TrimSpace(string(outText)) != "1" {
+		t.Fatalf("rows=%q err=%v", strings.TrimSpace(string(outText)), err)
+	}
+}
+
+func TestDutyAvailableAtSurvivesFreshOutbox(t *testing.T) {
+	store, err := journal.Open(context.Background(), requiredEnv(t, "GOVERNANCE_TEST_DATABASE_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	order := journal.Order{OperationID: "operation-durable-time", IdempotencyKey: t.Name() + "-key", ItemID: "A", SubmissionState: "transport_queued"}
+	future := time.Now().UTC().Add(10 * time.Minute).Truncate(time.Microsecond)
+	first := Outbox{Store: store, Namespace: t.Name(), LookupDeadline: future, Now: func() time.Time { return future.Add(-time.Minute) }}
+	if err := first.saveDuty(context.Background(), order, "reconcile_order", errors.New("unknown")); err != nil {
+		t.Fatal(err)
+	}
+	fresh := Outbox{Store: store, Namespace: t.Name(), Now: func() time.Time { return future.Add(-time.Second) }}
+	if due, blocked, err := fresh.recoveryDuty(context.Background(), order); err != nil || due || !blocked {
+		t.Fatalf("fresh recovery due=%v future=%v err=%v", due, blocked, err)
 	}
 }
 

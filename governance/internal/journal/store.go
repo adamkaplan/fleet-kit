@@ -397,16 +397,70 @@ func (s *Store) ResultSaveCount(ctx context.Context, aggregate, item string) (in
 	return strconv.Atoi(out)
 }
 func (s *Store) RecordAck(ctx context.Context, aggregate, item, receipt string) error {
-	_, err := s.psql(ctx, `WITH saved AS (SELECT saved_at FROM governance_results WHERE item_id=`+q(item)+` AND receipt_id=`+q(receipt)+`) INSERT INTO governance_receipt_acks(aggregate_id,item_id,receipt_id,result_saved_at) SELECT `+q(aggregate)+`,`+q(item)+`,`+q(receipt)+`,saved_at FROM saved ON CONFLICT DO NOTHING`)
-	return err
+	out, err := s.psql(ctx, `WITH saved AS (SELECT saved_at FROM governance_results WHERE item_id=`+q(item)+` AND receipt_id=`+q(receipt)+`), ins AS (INSERT INTO governance_receipt_acks(aggregate_id,item_id,receipt_id,result_saved_at) SELECT `+q(aggregate)+`,`+q(item)+`,`+q(receipt)+`,saved_at FROM saved ON CONFLICT (aggregate_id,item_id,receipt_id) DO NOTHING RETURNING 1) SELECT EXISTS(SELECT 1 FROM saved)`)
+	if err != nil {
+		return err
+	}
+	if out != "t" {
+		return ErrResultConflict
+	}
+	return nil
 }
 func (s *Store) RecordResultSaveEvent(ctx context.Context, aggregate, item, receipt string) error {
-	_, err := s.psql(ctx, `INSERT INTO governance_result_saves(aggregate_id,item_id,receipt_id) VALUES (`+q(aggregate)+`,`+q(item)+`,`+q(receipt)+`)`)
+	key := aggregate + "::" + item + "::" + receipt
+	_, err := s.psql(ctx, `BEGIN; DO $save$ BEGIN PERFORM pg_advisory_xact_lock(hashtext(`+q(key)+`)); INSERT INTO governance_result_saves(aggregate_id,item_id,receipt_id) SELECT `+q(aggregate)+`,`+q(item)+`,`+q(receipt)+` WHERE NOT EXISTS (SELECT 1 FROM governance_result_saves WHERE aggregate_id=`+q(aggregate)+` AND item_id=`+q(item)+` AND receipt_id=`+q(receipt)+`); END $save$; COMMIT;`)
 	return err
 }
-func (s *Store) AckCommittedAfterResult(ctx context.Context, aggregate, item string) (bool, error) {
-	out, err := s.psql(ctx, `SELECT EXISTS(SELECT 1 FROM governance_receipt_acks a JOIN governance_results r ON r.item_id=a.item_id AND r.receipt_id=a.receipt_id WHERE a.aggregate_id=`+q(aggregate)+` AND a.item_id=`+q(item)+` AND a.acked_at>=r.saved_at)`)
+func (s *Store) AckCommittedAfterResult(ctx context.Context, aggregate, item, receipt string) (bool, error) {
+	if receipt == "" {
+		return false, errors.New("exact ACK receipt is required")
+	}
+	where := `a.aggregate_id=` + q(aggregate) + ` AND a.item_id=` + q(item) + ` AND a.receipt_id=` + q(receipt) + ` AND r.receipt_id=` + q(receipt)
+	out, err := s.psql(ctx, `SELECT EXISTS(SELECT 1 FROM governance_receipt_acks a JOIN governance_results r ON r.item_id=a.item_id AND r.receipt_id=a.receipt_id WHERE `+where+` AND a.acked_at>=r.saved_at)`)
 	return out == "t", err
+}
+
+// UnackedResult binds a durable terminal result to the exact saved order whose
+// operation, item and work produced it.
+type UnackedResult struct {
+	Result Result
+	Order  Order
+}
+
+// UnackedResults returns only exact result/order pairs for which this aggregate
+// has not committed the same receipt. A new receipt for an item is independent
+// of an older ACK.
+func (s *Store) UnackedResults(ctx context.Context, aggregate string, itemKeys ...string) ([]UnackedResult, error) {
+	where := ""
+	if len(itemKeys) != 0 {
+		where = ` AND o.item_key IN (` + quotedList(itemKeys) + `)`
+	}
+	out, err := s.psql(ctx, `SELECT r.receipt_id,r.operation_id,r.item_id,r.work_id,r.result_id,r.digest,r.end_state,r.proof_satisfied,r.event_id,r.expected_revision,o.idempotency_key,o.item_key,o.plan_digest,o.graph_revision,o.spec_sha256,o.resolved_base_digest,o.event_id,o.expected_revision,o.submission_state FROM governance_results r JOIN governance_orders o ON o.operation_id=r.operation_id AND o.item_id=r.item_id AND o.work_id=r.work_id WHERE NOT EXISTS (SELECT 1 FROM governance_receipt_acks a WHERE a.aggregate_id=`+q(aggregate)+` AND a.item_id=r.item_id AND a.receipt_id=r.receipt_id AND a.acked_at>=r.saved_at)`+where+` ORDER BY o.created_at,r.receipt_id`)
+	if err != nil {
+		return nil, err
+	}
+	var rows []UnackedResult
+	for _, line := range strings.Split(out, "\n") {
+		if line == "" {
+			continue
+		}
+		p := strings.Split(line, "\t")
+		if len(p) != 19 {
+			return nil, fmt.Errorf("bad unacked result %q", line)
+		}
+		verified, e1 := strconv.ParseBool(p[7])
+		rev, e2 := strconv.ParseInt(p[9], 10, 64)
+		graph, e3 := strconv.ParseInt(p[13], 10, 64)
+		orderRev, e4 := strconv.ParseInt(p[17], 10, 64)
+		if e1 != nil || e2 != nil || e3 != nil || e4 != nil {
+			return nil, fmt.Errorf("bad unacked result %q", line)
+		}
+		rows = append(rows, UnackedResult{
+			Result: Result{ReceiptID: p[0], OperationID: p[1], ItemID: p[2], WorkID: p[3], ResultID: p[4], Digest: p[5], EndState: p[6], ProofSatisfied: verified, EventID: p[8], ExpectedRev: rev},
+			Order:  Order{OperationID: p[1], ItemID: p[2], WorkID: p[3], IdempotencyKey: p[10], ItemKey: p[11], PlanDigest: p[12], GraphRevision: graph, SpecSHA256: p[14], ResolvedBaseDigest: p[15], EventID: p[16], ExpectedRev: orderRev, SubmissionState: p[18]},
+		})
+	}
+	return rows, nil
 }
 
 func quotedList(values []string) string {
@@ -472,7 +526,7 @@ func (s *Store) ReadProjection(ctx context.Context, aggregate string) (map[strin
 		p := strings.SplitN(line, "\t", 2)
 		facts[p[0]] = []byte(p[1])
 	}
-	do, err := s.psql(ctx, `SELECT duty_id,operation_id,kind,available_at::text FROM governance_duties WHERE aggregate_id=`+q(aggregate)+` AND NOT closed ORDER BY duty_id`)
+	do, err := s.psql(ctx, `SELECT duty_id,operation_id,kind,to_char(available_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') FROM governance_duties WHERE aggregate_id=`+q(aggregate)+` AND NOT closed ORDER BY duty_id`)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -482,7 +536,13 @@ func (s *Store) ReadProjection(ctx context.Context, aggregate string) (map[strin
 			continue
 		}
 		p := strings.Split(line, "\t")
-		tm, _ := time.Parse(time.RFC3339, p[3])
+		if len(p) != 4 {
+			return nil, nil, fmt.Errorf("bad saved duty %q", line)
+		}
+		tm, err := time.Parse(time.RFC3339Nano, p[3])
+		if err != nil {
+			return nil, nil, fmt.Errorf("bad saved duty available_at %q: %w", p[3], err)
+		}
 		ds = append(ds, Duty{DutyID: p[0], OperationID: p[1], Kind: p[2], AvailableAt: tm})
 	}
 	return facts, ds, nil
@@ -494,6 +554,41 @@ func (s *Store) CloseDuty(ctx context.Context, id string) error {
 
 func (s *Store) RescheduleDuty(ctx context.Context, id string, availableAt time.Time) error {
 	_, err := s.psql(ctx, `UPDATE governance_duties SET available_at=`+q(availableAt.Format(time.RFC3339Nano))+`,closed=false WHERE duty_id=`+q(id))
+	return err
+}
+
+// UpdateDuty atomically makes one open duty represent the exact aggregate.
+// The transaction lock is on the aggregate, so changing kind does not require
+// guessing an event revision and cannot create multiple open duties.
+func (s *Store) UpdateDuty(ctx context.Context, aggregate string, d Duty) (Duty, error) {
+	if aggregate == "" || d.DutyID == "" || d.OperationID == "" || d.Kind == "" || d.Owner == "" {
+		return Duty{}, errors.New("duty identity is incomplete")
+	}
+	available := d.AvailableAt.UTC().Format(time.RFC3339Nano)
+	statements := `BEGIN; DO $duty$ BEGIN PERFORM pg_advisory_xact_lock(hashtext(` + q(aggregate) + `)); UPDATE governance_duties SET closed=true WHERE aggregate_id=` + q(aggregate) + `; END $duty$; `
+	statements += fmt.Sprintf(`INSERT INTO governance_duties(duty_id,aggregate_id,operation_id,kind,available_at,owner,stable_key,closed) VALUES (%s,%s,%s,%s,%s,%s,%s,false) ON CONFLICT(duty_id) DO UPDATE SET aggregate_id=EXCLUDED.aggregate_id,operation_id=EXCLUDED.operation_id,kind=EXCLUDED.kind,available_at=EXCLUDED.available_at,owner=EXCLUDED.owner,stable_key=EXCLUDED.stable_key,closed=false;`, q(d.DutyID), q(aggregate), q(d.OperationID), q(d.Kind), q(available), q(d.Owner), q(d.StableKey))
+	statements += ` SELECT duty_id,operation_id,kind,to_char(available_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),owner,stable_key FROM governance_duties WHERE duty_id=` + q(d.DutyID) + `; COMMIT;`
+	out, err := s.psql(ctx, statements)
+	if err != nil {
+		return Duty{}, err
+	}
+	p := strings.Split(out, "\t")
+	if len(p) != 6 {
+		return Duty{}, fmt.Errorf("bad updated duty %q", out)
+	}
+	at, err := time.Parse(time.RFC3339Nano, p[3])
+	if err != nil {
+		return Duty{}, fmt.Errorf("bad updated duty time %q: %w", p[3], err)
+	}
+	return Duty{DutyID: p[0], OperationID: p[1], Kind: p[2], AvailableAt: at, Owner: p[4], StableKey: p[5]}, nil
+}
+
+func (s *Store) CloseDuties(ctx context.Context, aggregate, kind string) error {
+	where := `aggregate_id=` + q(aggregate)
+	if kind != "" {
+		where += ` AND kind=` + q(kind)
+	}
+	_, err := s.psql(ctx, `UPDATE governance_duties SET closed=true WHERE `+where)
 	return err
 }
 
