@@ -105,14 +105,30 @@ from fleetkit.exec_client.supervisor import (
     SupervisorLoop,
     SupervisorReceiptStore,
 )
+from fleetkit.exec_client.trusted_land import (
+    CANDIDATE_IDENTITY_FIELDS,
+    LAND_DESTINATION,
+    LandReceiptError,
+    LandReceiptInputError,
+    LandReceiptPending,
+    LandReceiptRefusal,
+    derive_trusted_land_candidate_identity,
+    verify_trusted_land_receipt,
+)
 
 __all__ = [
     "ACK_CURSOR_SCHEMA",
     "ACK_DISPOSITIONS",
+    "CANDIDATE_IDENTITY_FIELDS",
     "CodecError",
     "ExecHttpClient",
     "ExecHttpTransport",
     "ExecQueueBlobTransport",
+    "LAND_DESTINATION",
+    "LandReceiptError",
+    "LandReceiptInputError",
+    "LandReceiptPending",
+    "LandReceiptRefusal",
     "MAX_BUNDLE_ARTIFACT_BYTES",
     "OBJECTIVE_CHECK_MAX_MESSAGE_BYTES",
     "OBJECTIVE_CHECK_SCHEMA",
@@ -150,6 +166,7 @@ __all__ = [
     "decide_supervisor_register",
     "default_azure_storage_token_provider",
     "derive_artifacts_blob_url",
+    "derive_trusted_land_candidate_identity",
     "evaluate_work_completion",
     "exec_queue_enabled",
     "fetch_and_save_all_receipt_artifacts",
@@ -190,5 +207,6 @@ __all__ = [
     "validate_supervisor_id",
     "validate_supervisor_register_envelope",
     "validate_workspec",
+    "verify_trusted_land_receipt",
     "work_artifact_blob_path",
 ]
